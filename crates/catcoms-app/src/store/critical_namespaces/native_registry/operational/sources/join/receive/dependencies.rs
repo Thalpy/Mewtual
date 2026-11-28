@@ -398,53 +398,98 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextJoinedDependencyExchange, V2MemberSaveRefusal> {
+        self.prepare_dependency_if_missing(
+            (Ok(exchange), |_| Ok(false)),
+            selection,
+            (channel, action),
+            (frame_depth, parent, provenance),
+            caller,
+            rng,
+        )?
+        .ok_or(V2MemberSaveRefusal::Failed)
+    }
+
+    /// Use one checked physical receiver for local coverage and the exact
+    /// request. The route is only a snapshot until the request is sent.
+    pub(super) fn prepare_dependency_if_missing(
+        self,
+        (exchange, covers): (
+            Result<NativeChatMemberDependencyExchange, V2MemberSaveRefusal>,
+            impl FnOnce(&ReceiverSource<'_, R>) -> Result<bool, V2MemberSaveRefusal>,
+        ),
+        selection: &NativeTextJoinedRowSelection,
+        (channel, action): (u128, ActionId),
+        (frame_depth, parent, provenance): (
+            Option<u8>,
+            Option<&RequestCancellation>,
+            DependencyProvenance,
+        ),
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<NativeTextJoinedDependencyExchange>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
-        let (requester, provider) = exchange.route_data();
-        let route = V2MemberDependencyRoute {
-            requester,
-            provider,
+        let prepared = self.with_member_receiver(selection, &caller, |source| {
+            if covers(&source)? {
+                return Ok(None);
+            }
+            let exchange = exchange?;
+            let (requester, provider) = exchange.route_data();
+            let route = V2MemberDependencyRoute {
+                requester,
+                provider,
+            };
+            let observation = exchange.observe_route();
+            let connection = exchange.observe_connection();
+            if !observation.is_current_cached() {
+                return Err(Refusal::Stale);
+            }
+            let approval = if provenance.requires_holder_approval() {
+                Some(
+                    source
+                        .require_history_peer(selection, provider, &connection)?
+                        .1,
+                )
+            } else {
+                None
+            };
+            let fee = source
+                .metadata
+                .reserve_join_node(REPLY_FEE)
+                .map_err(|_| Refusal::Busy)?;
+            let request = if provenance.uses_archive_wire() {
+                source.node.prepare_member_archive_relay_request(
+                    source.prefix,
+                    channel,
+                    route,
+                    action,
+                    rng,
+                )
+            } else {
+                source.node.prepare_member_dependency_request(
+                    source.prefix,
+                    channel,
+                    route,
+                    action,
+                    rng,
+                )
+            }
+            .map_err(|_| Refusal::Failed)?;
+            let (observed, auth) = source.effect_data()?;
+            Ok(Some((
+                exchange,
+                route,
+                observation,
+                request,
+                approval,
+                observed,
+                auth,
+                fee,
+            )))
+        })?;
+        let Some((exchange, route, observation, request, approval, observed, auth, fee)) = prepared
+        else {
+            return Ok(None);
         };
-        let observation = exchange.observe_route();
-        let connection = exchange.observe_connection();
-        let (request, approval, observed, auth, fee) =
-            self.with_member_receiver(selection, &caller, |source| {
-                if !observation.is_current_cached() {
-                    return Err(Refusal::Stale);
-                }
-                let approval = if provenance.requires_holder_approval() {
-                    Some(
-                        source
-                            .require_history_peer(selection, provider, &connection)?
-                            .1,
-                    )
-                } else {
-                    None
-                };
-                let fee = source
-                    .metadata
-                    .reserve_join_node(REPLY_FEE)
-                    .map_err(|_| Refusal::Busy)?;
-                let request = if provenance.uses_archive_wire() {
-                    source.node.prepare_member_archive_relay_request(
-                        source.prefix,
-                        channel,
-                        route,
-                        action,
-                        rng,
-                    )
-                } else {
-                    source.node.prepare_member_dependency_request(
-                        source.prefix,
-                        channel,
-                        route,
-                        action,
-                        rng,
-                    )
-                }
-                .map_err(|_| Refusal::Failed)?;
-                let (observed, auth) = source.effect_data()?;
-                Ok((request, approval, observed, auth, fee))
-            })?;
         if !observation.is_current_cached() {
             return Err(Refusal::Stale);
         }
@@ -468,7 +513,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         };
         let (signal, invocation) = self.dependency_signal(selection, caller, auth, observed);
         let signal = signal.retain_custody(Arc::new(JoinFramePayment { _fee: fee }));
-        Ok(NativeTextJoinedDependencyExchange {
+        Ok(Some(NativeTextJoinedDependencyExchange {
             exchange,
             selected: selection.clone(),
             channel,
@@ -478,7 +523,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             provenance,
             signal,
             invocation,
-        })
+        }))
     }
 
     pub fn open_dependency_response(

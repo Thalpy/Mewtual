@@ -11,8 +11,11 @@ expiry, connection and row identity. One paid exact fetch per joined row
 keeps its queue place until the original entry or ancestry deadline.
 Inventory can run while that fetch waits. A retired page cancels the
 wait. Once admitted, native row capture and the wire request keep their
-short limits. A paid reply keeps its row queue position across replay
-turns. Catalogue maintenance backs off when it cannot acquire the row
+short limits. The single inventory task also keeps its row queue position
+until its bounded admission period ends or a continuation page retires.
+On an ordinary offered ID, local coverage and request preparation use the
+same checked physical receiver. A paid reply keeps its row queue position
+across replay turns. Catalogue maintenance backs off when it cannot acquire the row
 and continues any partial batch that made progress. The desktop worker
 rotates bounded turns through approved contacts. Joined message reads use
 the guarded archive first, including when a delayed live notice concerns a recovered

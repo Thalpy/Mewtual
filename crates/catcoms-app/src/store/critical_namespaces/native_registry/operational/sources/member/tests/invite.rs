@@ -4942,9 +4942,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 let mut discovered = Vec::new();
                 let mut last_stage = None;
                 for entry in page.data().unwrap().entries() {
-                    let exchange = third_row().prepare_discovered_original(
+                    let exchange = third_row().prepare_uncovered_discovered_original(
                         &third_selection, &page, entry.action, fresh.clone(), &mut third_rng,
-                    ).unwrap();
+                    ).unwrap().expect("the recipient lacks this offered original");
                     let (reply, served) = tokio::time::timeout(Duration::from_secs(10), async {
                         tokio::join!(exchange.receive(), serve(&mut service, &mut history_rng))
                     }).await.unwrap();
@@ -4987,6 +4987,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     );
                     discovered.push((entry.action, entry.ordinal));
                     if entry.action == deepest {
+                        assert!(third_row().prepare_uncovered_discovered_original(
+                            &third_selection, &page, entry.action, fresh.clone(), &mut third_rng,
+                        ).unwrap().is_none(), "a selected original satisfies the same live offer");
                         last_stage = Some(stage);
                     }
                 }
@@ -4997,6 +5000,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 third_selection.replace_history_contact_for_test(provider, third_own);
                 third_selection.replace_history_contact_for_test(provider, own_add);
                 assert!(page.data().is_none(), "reapproval revived an old page");
+                assert!(matches!(third_row().prepare_uncovered_discovered_original(
+                    &third_selection, &page, deepest, fresh.clone(), &mut third_rng,
+                ), Err(V2MemberSaveRefusal::Stale)), "reapproval must not cover an expired offer");
                 assert_eq!(
                     third_row().select_discovered_archive(&last_stage.unwrap(), &fresh, &mut third_rng),
                     Err(V2MemberSaveRefusal::Stale),
@@ -5065,6 +5071,14 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert_eq!(recovered_row().selected_discovered_target(
                     &selection, &echo, deepest, &fresh,
                 ), Ok(None));
+                assert!(recovered_row().prepare_uncovered_discovered_original(
+                    &selection, &echo, deepest, fresh.clone(), &mut history_rng,
+                ).unwrap().is_none(), "an eligible own Create still covers the live offer");
+                for mutation in [edited.0, deleted.0] {
+                    assert!(recovered_row().prepare_uncovered_discovered_original(
+                        &selection, &echo, mutation, fresh.clone(), &mut history_rng,
+                    ).unwrap().is_some(), "local edits and deletes do not cover archive custody");
+                }
                 drop(echo);
                 let exchange = recovered_row().prepare_history_exchange(
                     &selection, channel, author, fresh.clone(), &mut history_rng,

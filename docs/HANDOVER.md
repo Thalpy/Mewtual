@@ -20,6 +20,15 @@ switch remains off.
 
 ## Combined focused Chat V2 history and vault recovery
 
+The ordinary history worker keeps the single inventory task queued within
+one admission window. It gives up a continuation if its original page
+retires. An offered ID now checks local coverage and prepares any exact
+fetch under the same checked physical receiver. On Windows, the native
+five-client bridge with solo reopen and warm/cold founder recovery passed.
+Nested recovery received its own Delete and the carried Edit and Delete,
+but missed the deepest reply before the unchanged 45-second test deadline.
+The hosted native bubbles lane now also runs that nested case.
+
 At 9a69779e, the focused five-client Windows native bridge passed. Each
 holder recovered four missing signed originals across the only remaining
 TCP connection with live receive parked. Both verified the nine exact

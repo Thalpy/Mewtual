@@ -27,6 +27,7 @@ const RESCAN_MS: u64 = 30_000;
 const REVIEW_POLL_MS: u64 = 5_000;
 const REVIEW_CHECK_TIP_MS: u64 = 30_000;
 const APPROVAL_COMPLETIONS: usize = 64;
+const INVENTORY_ADMISSION_MS: u64 = 15_000;
 const REPLAY_MS: u64 = 15_000;
 const MAX_ARCHIVE_SWEEP_PAGES: u16 = 256;
 const MAX_ARCHIVE_CONTINUATION_FAILURES: u8 = 3;
@@ -930,10 +931,21 @@ async fn scan_inventory(
     let peer = sweep.peer;
     let archive = sweep.archive;
     let channel = source.channel();
-    let request = with_row_until(
+    // Only this row's single inventory task queues. Keep its original
+    // FIFO position through a busy period instead of repeatedly dropping
+    // it after a short turn. Admission, capture and wire work stay bounded.
+    let queued_until = SystemClock
+        .monotonic_ms()
+        .saturating_add(INVENTORY_ADMISSION_MS);
+    let observed_page = page.clone();
+    let prepared = with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN, None),
+        (
+            Some(queued_until),
+            Duration::from_millis(INVENTORY_ADMISSION_MS),
+            Some(TURN),
+        ),
         move |original, row, _, scope| match page {
             Some(page) => {
                 original.prepare_history_continuation(&row, &page, scope, &mut OsCryptoRng)
@@ -945,8 +957,16 @@ async fn scan_inventory(
                 .prepare_history_exchange(&row, channel, peer, scope, &mut OsCryptoRng)
                 .map(Some),
         },
-    )
-    .await?;
+    );
+    let request = if let Some(page) = observed_page {
+        tokio::select! {
+            biased;
+            _ = page.retired() => None,
+            request = prepared => request,
+        }
+    } else {
+        prepared.await
+    }?;
     let exchange = match request {
         Ok(Some(exchange)) => exchange,
         Ok(None) => {
@@ -1082,47 +1102,43 @@ async fn fetch_entry(
             if !page.is_current_cached() {
                 return Err(V2MemberSaveRefusal::Stale);
             }
-            let local = if !check_local {
-                None
-            } else if matches!(&request, ExactRequest::Offered(_)) {
-                original.selected_discovered_target(&row, &page, action, &scope)?
-            } else {
-                original.selected_archive_target_data(&row, channel, action, &scope)?
-            };
-            if local.is_some() && page.is_current_cached() {
-                return Ok(Fetch::Covered);
-            }
-            // Own Create already projects from the same durable outbox.
-            // Edits and deletes must still reach an older received copy,
-            // and targeted replay must check the exact signed digest.
-            if check_local && matches!(&request, ExactRequest::Offered(_)) {
-                match original.covers_discovered_own_create(&row, &page, action, &scope) {
-                    Ok(true) => return Ok(Fetch::Covered),
-                    Ok(false) | Err(V2MemberSaveRefusal::Busy) => {}
-                    Err(error) => return Err(error),
-                }
-            }
             match request {
-                ExactRequest::Offered(action) => original.prepare_discovered_original(
-                    &row,
-                    &page,
-                    action,
-                    scope,
-                    &mut OsCryptoRng,
-                ),
+                ExactRequest::Offered(action) if check_local => original
+                    .prepare_uncovered_discovered_original(
+                        &row,
+                        &page,
+                        action,
+                        scope,
+                        &mut OsCryptoRng,
+                    )
+                    .map(|exchange| exchange.map_or(Fetch::Covered, Fetch::Request)),
+                ExactRequest::Offered(action) => original
+                    .prepare_discovered_original(&row, &page, action, scope, &mut OsCryptoRng)
+                    .map(Fetch::Request),
                 ExactRequest::Parent {
                     proof,
                     holder_outbox,
-                } => original.prepare_archive_parent_request(
-                    &row,
-                    &page,
-                    &proof,
-                    holder_outbox,
-                    scope,
-                    &mut OsCryptoRng,
-                ),
+                } => {
+                    if check_local
+                        && original
+                            .selected_archive_target_data(&row, channel, action, &scope)?
+                            .is_some()
+                        && page.is_current_cached()
+                    {
+                        return Ok(Fetch::Covered);
+                    }
+                    original
+                        .prepare_archive_parent_request(
+                            &row,
+                            &page,
+                            &proof,
+                            holder_outbox,
+                            scope,
+                            &mut OsCryptoRng,
+                        )
+                        .map(Fetch::Request)
+                }
             }
-            .map(Fetch::Request)
         },
     );
     let fetched = tokio::select! {

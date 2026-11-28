@@ -121,6 +121,7 @@ jobs:
               'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
               'mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog',
               'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
+              'mounted_history_discovers_disconnected_originals_and_covers_their_archive',
               'removed_admission_ranges_',
           ]
           code, summaries, timed_out, _ = guard['run_logged'](
@@ -128,7 +129,7 @@ jobs:
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, 26)
+          guard['validate'](''.join(summaries), code, 27)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -384,6 +385,7 @@ jobs:
                   ('native-five-node-bubbles', 'native_text::tests::chat_bubbles::native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge', 1),
                   ('native-linked-stage-profile', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
                   ('native-founder-outbox', 'native_text::tests::chat_bubbles::native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_parked', 1),
+                  ('native-nested-history', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
               ]
           elif scope == 'native-review':
               cases = held_review + two_row_founders + [

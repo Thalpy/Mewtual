@@ -8,8 +8,8 @@ use super::dependencies::{
 use super::*;
 use crate::store::persistence::v2_member_outbox::{DispositionCode, MemberEntryStatus};
 use catcoms_net::{
-    NativeChatMemberDependencyIncoming, NativeChatMemberDependencyObservation,
-    NativeChatMemberInventoryExchange,
+    NativeChatMemberDependencyExchange, NativeChatMemberDependencyIncoming,
+    NativeChatMemberDependencyObservation, NativeChatMemberInventoryExchange,
 };
 use catcoms_replication::chat::Body;
 use catcoms_rt::{ConnectionLease, TransportError};
@@ -257,6 +257,114 @@ impl NativeTextJoinedHistoryExchange {
     }
 }
 
+impl<R: CryptoRngCore> ReceiverSource<'_, R> {
+    fn selected_discovered_target(
+        &self,
+        page: &NativeTextJoinedHistoryPage,
+        action: ActionId,
+    ) -> Result<Option<ActionId>, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !self
+            .store
+            .has_mounted_shared_history()
+            .map_err(|_| Refusal::Busy)?
+        {
+            return Err(Refusal::Unavailable);
+        }
+        let record = self
+            .store
+            .read_shared_history_record(self.history_scope(page.query.channel), action)
+            .map_err(|_| Refusal::Failed)?;
+        let Some(record) = record else {
+            return Ok(None);
+        };
+        match page.page {
+            HistoryPage::Own(_)
+                if record.admission.as_bytes() != page.query.admission.as_bytes() =>
+            {
+                return Err(Refusal::Stale);
+            }
+            HistoryPage::Archive { .. } => {
+                let verifier = self
+                    .prefix
+                    .selected_member_verifier()
+                    .map_err(|_| Refusal::Stale)?;
+                verifier
+                    .observe_live_member(record.admission)
+                    .map_err(|_| Refusal::Stale)?;
+                verifier
+                    .admission(record.admission)
+                    .and_then(|author| {
+                        author
+                            .admission_data()
+                            .matches_action_delegation(record.original.action())
+                    })
+                    .map_err(|_| Refusal::Stale)?;
+            }
+            HistoryPage::Own(_) => {}
+        }
+        Ok(Some(
+            record
+                .original
+                .action()
+                .spec()
+                .body
+                .create()
+                .unwrap_or(action),
+        ))
+    }
+
+    fn covers_discovered_own_create(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        action: ActionId,
+    ) -> Result<bool, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !matches!(&page.page, HistoryPage::Archive { .. }) {
+            return Ok(false);
+        }
+        let Some(saved) = self.read_selected_own_history_action(selection, action) else {
+            return Ok(false);
+        };
+        let admission = self.registration.selected_data().1;
+        if saved.receipt().admission != admission
+            || saved.action().spec().realm.channel() != page.query.channel
+            || !matches!(saved.action().spec().body, Body::Create { .. })
+            || saved.status() == MemberEntryStatus::Settled(DispositionCode::Held)
+        {
+            return Ok(false);
+        }
+        let verifier = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| Refusal::Stale)?;
+        verifier
+            .observe_live_member(admission)
+            .map_err(|_| Refusal::Stale)?;
+        Ok(verifier
+            .admission(admission)
+            .and_then(|author| {
+                author
+                    .admission_data()
+                    .matches_action_delegation(saved.action())
+            })
+            .is_ok())
+    }
+}
+
+impl NativeTextJoinedHistoryPage {
+    fn offered_provenance(&self) -> DependencyProvenance {
+        match &self.page {
+            HistoryPage::Own(_) => DependencyProvenance::ApprovedAuthor(self.query.admission),
+            HistoryPage::Archive { proof, .. } => DependencyProvenance::ArchivePage {
+                proof: proof.clone(),
+                own_author: None,
+            },
+        }
+    }
+}
+
 impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     /// Select an already authenticated archive entry before sending an exact
     /// fetch. A successful lookup supplies its Create target for UI invalidation.
@@ -272,54 +380,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Err(Refusal::Stale);
         }
         let selected = self.with_member_receiver(selection, caller, |source| {
-            if !source
-                .store
-                .has_mounted_shared_history()
-                .map_err(|_| Refusal::Busy)?
-            {
-                return Err(Refusal::Unavailable);
-            }
-            let record = source
-                .store
-                .read_shared_history_record(source.history_scope(page.query.channel), action)
-                .map_err(|_| Refusal::Failed)?;
-            let Some(record) = record else {
-                return Ok(None);
-            };
-            match page.page {
-                HistoryPage::Own(_)
-                    if record.admission.as_bytes() != page.query.admission.as_bytes() =>
-                {
-                    return Err(Refusal::Stale);
-                }
-                HistoryPage::Archive { .. } => {
-                    let verifier = source
-                        .prefix
-                        .selected_member_verifier()
-                        .map_err(|_| Refusal::Stale)?;
-                    verifier
-                        .observe_live_member(record.admission)
-                        .map_err(|_| Refusal::Stale)?;
-                    verifier
-                        .admission(record.admission)
-                        .and_then(|author| {
-                            author
-                                .admission_data()
-                                .matches_action_delegation(record.original.action())
-                        })
-                        .map_err(|_| Refusal::Stale)?;
-                }
-                HistoryPage::Own(_) => {}
-            }
-            Ok(Some(
-                record
-                    .original
-                    .action()
-                    .spec()
-                    .body
-                    .create()
-                    .unwrap_or(action),
-            ))
+            source.selected_discovered_target(page, action)
         })?;
         if !page.query.is_current(selection) {
             return Err(Refusal::Stale);
@@ -345,32 +406,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Ok(false);
         }
         let covered = self.with_member_receiver(selection, caller, |source| {
-            let Some(saved) = source.read_selected_own_history_action(selection, action) else {
-                return Ok(false);
-            };
-            let admission = source.registration.selected_data().1;
-            if saved.receipt().admission != admission
-                || saved.action().spec().realm.channel() != page.query.channel
-                || !matches!(saved.action().spec().body, Body::Create { .. })
-                || saved.status() == MemberEntryStatus::Settled(DispositionCode::Held)
-            {
-                return Ok(false);
-            }
-            let verifier = source
-                .prefix
-                .selected_member_verifier()
-                .map_err(|_| Refusal::Stale)?;
-            verifier
-                .observe_live_member(admission)
-                .map_err(|_| Refusal::Stale)?;
-            Ok(verifier
-                .admission(admission)
-                .and_then(|author| {
-                    author
-                        .admission_data()
-                        .matches_action_delegation(saved.action())
-                })
-                .is_ok())
+            source.covers_discovered_own_create(selection, page, action)
         })?;
         if !page.query.is_current(selection) {
             return Err(Refusal::Stale);
@@ -565,14 +601,44 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if !page.query.is_current(selection) || !page.page.contains(action) {
             return Err(Refusal::Stale);
         }
-        let provenance = match &page.page {
-            HistoryPage::Own(_) => DependencyProvenance::ApprovedAuthor(page.query.admission),
-            HistoryPage::Archive { proof, .. } => DependencyProvenance::ArchivePage {
-                proof: proof.clone(),
-                own_author: None,
-            },
-        };
+        let provenance = page.offered_provenance();
         self.prepare_page_exact(selection, page, action, provenance, caller, rng)
+    }
+
+    /// Recheck local custody and prepare the exact fetch on one physical
+    /// receiver. `None` means the current offer was already covered locally.
+    /// Call the unconditional preparation when an ancestry proof requires
+    /// replaying the original signed bytes even after a local archive hit.
+    pub fn prepare_uncovered_discovered_original(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        action: ActionId,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<NativeTextJoinedDependencyExchange>, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !page.query.is_current(selection) || !page.page.contains(action) {
+            return Err(Refusal::Stale);
+        }
+        let route = self.capture_page_request(page);
+        let prepared = self.prepare_dependency_if_missing(
+            (route, |source: &ReceiverSource<'_, R>| {
+                if source.selected_discovered_target(page, action)?.is_some() {
+                    return Ok(true);
+                }
+                source.covers_discovered_own_create(selection, page, action)
+            }),
+            selection,
+            (page.query.channel, action),
+            (None, Some(&page.query.signal), page.offered_provenance()),
+            caller,
+            rng,
+        )?;
+        if !page.query.is_current(selection) {
+            return Err(Refusal::Stale);
+        }
+        Ok(prepared)
     }
 
     /// Fetch the exact missing parent proved by a child on this archive page.
@@ -609,6 +675,21 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextJoinedDependencyExchange, V2MemberSaveRefusal> {
+        let exchange = self.capture_page_request(page)?;
+        self.prepare_dependency_on(
+            exchange,
+            selection,
+            (page.query.channel, action),
+            (None, Some(&page.query.signal), provenance),
+            caller,
+            rng,
+        )
+    }
+
+    fn capture_page_request(
+        &self,
+        page: &NativeTextJoinedHistoryPage,
+    ) -> Result<NativeChatMemberDependencyExchange, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let exchange = self
             .dependency_lane()?
@@ -620,14 +701,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         {
             return Err(Refusal::Stale);
         }
-        self.prepare_dependency_on(
-            exchange,
-            selection,
-            (page.query.channel, action),
-            (None, Some(&page.query.signal), provenance),
-            caller,
-            rng,
-        )
+        Ok(exchange)
     }
 
     pub fn open_history_response(
