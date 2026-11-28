@@ -810,8 +810,10 @@ async fn turn_exact(
         }
     };
     #[cfg(test)]
+    let requested = planned.request.action();
+    #[cfg(test)]
     eprintln!(
-        "chat history worker preparing {} entry {}",
+        "chat history worker preparing {} entry {} for {action:?}, requesting {requested:?}",
         if sweep.archive {
             "archive"
         } else {
@@ -819,7 +821,15 @@ async fn turn_exact(
         },
         sweep.next_entry,
     );
-    match fetch_entry(state, source, page.clone(), planned, Some(deadline), parked).await {
+    let fetched = fetch_entry(state, source, page.clone(), planned, Some(deadline), parked).await;
+    #[cfg(test)]
+    if let Some(result) = &fetched {
+        eprintln!(
+            "chat history worker fetch {requested:?} for entry {} ({action:?}): {result:?}",
+            sweep.next_entry
+        );
+    }
+    match fetched {
         Some(EntryResult::Covered) => sweep.finish_original(true),
         Some(EntryResult::Empty) => sweep.holder_archive_empty(),
         Some(EntryResult::Deferred) => sweep.finish_original(false),
@@ -990,6 +1000,7 @@ enum Fetch {
     Request(NativeTextJoinedDependencyExchange),
 }
 
+#[cfg_attr(test, derive(Debug))]
 enum EntryResult {
     Covered,
     Empty,

@@ -495,6 +495,14 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     .await
     .expect("both original live receive loops are parked before dialing the bridge");
 
+    assert_eq!(
+        holder_left.await_epoch("cold holder-left", 4).await,
+        selected_head
+    );
+    assert_eq!(
+        holder_right.await_epoch("cold holder-right", 4).await,
+        selected_head
+    );
     let left_contact = holder_left.share().await;
     let right_contact = holder_right.share().await;
     for holder in [&holder_left, &holder_right] {
@@ -510,16 +518,48 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
         holder_left.grant("holder-left", right_contact.peer, offline),
         holder_right.grant("holder-right", left_contact.peer, offline),
     );
-    let bridge = async |holder: &Desktop, remote: &Bubble| {
-        for (id, original) in remote.originals {
-            assert_eq!(holder.await_original(id, BRIDGE_SELECTION).await, original);
+    let mut received_left = [false; 4];
+    let mut received_right = [false; 4];
+    let bridge = async |holder: &Desktop, remote: &Bubble, received: &mut [bool; 4]| {
+        // Check outstanding originals in turn. A late first record must
+        // not hide progress on the other records in the timeout report.
+        loop {
+            for (index, (id, original)) in remote.originals.iter().copied().enumerate() {
+                if received[index] {
+                    continue;
+                }
+                if let Ok(Some(found)) = holder.selected(id).await {
+                    assert_eq!(found, original);
+                    received[index] = true;
+                }
+                SystemClock.sleep(Duration::from_millis(150)).await;
+            }
+            if received.iter().all(|present| *present) {
+                return;
+            }
         }
     };
-    timeout(BRIDGE_SELECTION, async {
-        tokio::join!(bridge(&holder_left, &right), bridge(&holder_right, &left))
+    let settled = timeout(BRIDGE_SELECTION, async {
+        tokio::join!(
+            bridge(&holder_left, &right, &mut received_left),
+            bridge(&holder_right, &left, &mut received_right),
+        )
     })
-    .await
-    .expect("the passive bridge selects both signed unions while live receive is parked");
+    .await;
+    let missing = |bubble: &Bubble, received: [bool; 4]| {
+        bubble
+            .originals
+            .iter()
+            .zip(received)
+            .filter_map(|((id, _), present)| (!present).then_some(*id))
+            .collect::<Vec<_>>()
+    };
+    assert!(
+        settled.is_ok(),
+        "passive bridge stalled with live receive parked. Missing on left: {:?}. Missing on right: {:?}",
+        missing(&right, received_left),
+        missing(&left, received_right),
+    );
     require_union(&holder_left, &left, &right, (base_id, base)).await;
     require_union(&holder_right, &left, &right, (base_id, base)).await;
     park_left.release.notify_one();
