@@ -263,6 +263,13 @@ impl ColdJoinedSelection {
 }
 
 impl ServerStore {
+    pub(in crate::store) fn uses_ranges_review(&self) -> bool {
+        self.current_layout_policy
+            .as_ref()
+            .and_then(|p| p.native_registry.as_ref())
+            .and_then(|h| h.lifecycle())
+            .is_some_and(|h| h.accepts_ranges_review())
+    }
     fn require_no_linked_review_declaration_debt(&self) -> Result<(), AppError> {
         self.require_no_prior_governance_declaration_debts()?;
         review_hold::require_no_scratch(self)?;
@@ -309,6 +316,21 @@ impl ServerStore {
     pub(in crate::store) fn select_joined_pin_catalog(
         &self,
     ) -> Result<ColdJoinedSelection, AppError> {
+        if self.uses_ranges_review() {
+            // This carrier is classified before *all* old declaration and
+            // native repair gates. No other profile may reinterpret its seed.
+            let mut recovered = review_receive::ranges_declaration::recover(self)?;
+            let pair = if recovered.is_none() {
+                indexed_join::IndexedJoinStage::capture_if_staged(self)?
+            } else {
+                None
+            };
+            let selected = self.select_joined_pin_catalog_with(None, pair)?;
+            if let Some(recovered) = recovered.as_mut() {
+                recovered.require(self, &selected)?;
+            }
+            return Ok(selected);
+        }
         if self.uses_linked_review_replay() {
             // Cover this exact transaction before any ordinary inventory
             // gate sees its shared name. The strict reader then captures

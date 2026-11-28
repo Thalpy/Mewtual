@@ -140,6 +140,9 @@ impl ServerStore {
         &self,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<bool, AppError> {
+        if self.uses_ranges_review() {
+            return self.select_ranges_review_receiver_before_native_startup(rng);
+        }
         Ok(self
             .cover_initial_review_receiver(None, |_| Ok(()), rng)?
             .is_some())
@@ -151,6 +154,9 @@ impl ServerStore {
         before_write: impl FnOnce(usize) -> Result<(), AppError>,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<Option<(OpenedArchiveObject, SelectedReviewReceiver)>, AppError> {
+        if self.uses_ranges_review() {
+            return self.cover_warm_ranges_review_receiver(original, before_write, rng);
+        }
         self.cover_initial_review_receiver(Some(original), before_write, rng)?
             .map(|(current, mount)| Ok((current, mount.ok_or_else(denied)?)))
             .transpose()

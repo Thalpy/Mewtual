@@ -26,8 +26,10 @@ The first five-node native run stopped during its governing catch-up.
 After queuing governing work behind the row's other activity, the
 Windows hosted rerun reached the offline chat bubbles and then timed
 out waiting for the bridge's temporary discovery grant. The linked
-Stage case passed in the same Windows job. The next native validation
-checks cancellation-aware scheduling for the discovery exchange.
+Stage case passed in the same Windows job. A later local Windows run
+with cancellation-aware discovery obtained both temporary grants and
+recovered several exact originals. It reached the unchanged bridge
+deadline before the test demonstrated the full signed union on both sides.
 
 The pinned Windows and Linux predecessor checks passed for both the
 linked rejoin and the range archive. Each older binary accepted its
@@ -39,6 +41,20 @@ The focused founder test passed with 20 active Admissions and distinct
 MLS devices. It accepted the actual last Welcome, reopened the same
 founder catalog and roster, and reproduced the exact signed Welcome
 delivery. The group-scale connected convergence test remains open.
+
+## First-admission range archive and review storage
+
+The App now has an explicit profile for a fresh registered A1 with
+RangesV2 and the ordinary review receiver. The cold Windows TCP
+registration fixture passed. It checks exact claim and Stage recovery,
+the same selected archive and Welcome files, and refusal before
+mutation when a late scratch or equal-byte replacement appears.
+
+The warm Windows TCP fixture also passed. It reopens the original Pending,
+selects review storage before publishing the registered row, and reads a
+signed review reply on that same row. Native desktop dispatch, A2 and
+populated migration, and ordinary history plus receipt acceptance are
+still pending. Shipping remains disabled.
 
 ## Stream the checked governing prefix during founder restore
 

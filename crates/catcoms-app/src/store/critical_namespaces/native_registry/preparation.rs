@@ -80,6 +80,12 @@ impl NativeRegistryHandler {
         executing: bool,
     ) -> Result<super::super::pending_join_codec::Parsed<'a>, AppError> {
         use super::super::{pending_join_codec as grammar, shared_history_namespace::Opening};
+        if self
+            .lifecycle()
+            .is_some_and(|handler| handler.accepts_ranges_review())
+        {
+            return grammar::parse_ranges_review_family(plain, domain, executing);
+        }
         if let Some(format) = self
             .lifecycle()
             .and_then(|handler| handler.indexed_history_format())

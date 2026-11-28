@@ -12,8 +12,19 @@ Missing/damaged selected range files refuse rather than imply absence. This
 optional path cannot disable independent ordinary canonical reads or relay.
 Each sweep retains only two paid exact offers; older/foreign tokens refuse
 before a new locator scan. Any selected-read revision change can invalidate
-it, so progress under sustained archive writes is not guaranteed. These
-changes remain disabled by default and their new focused tests are pending.
+it, so progress under sustained archive writes is not guaranteed. This
+provider remains disabled by default.
+
+An explicit RangesV2 startup profile supports the ordinary review
+receiver for a freshly registered first admission. Before covering the
+declaration it checks the original native row, pin, Pending and Welcome,
+and the authenticated empty indexed Head and companion marker. The
+covered claim binds their authenticated contents and the two catalog
+frames. Once cold recovery observes the files, it keeps those physical
+identities through selection and retirement. It refuses a scratch that
+appears after preflight or a Stage replaced after observation. The native
+shipping profile remains unchanged. Installed A2 and populated archive
+migration remain outside this profile.
 
 The native Chat V2 founder can inspect the locally selected received
 archive, including the exact original bodies of messages that were edited

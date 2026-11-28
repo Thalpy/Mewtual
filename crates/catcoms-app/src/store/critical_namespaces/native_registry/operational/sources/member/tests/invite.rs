@@ -132,6 +132,16 @@ fn mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder(
 }
 
 #[test]
+fn mounted_ranges_review_recovers_the_original_registered_a1_and_archive() {
+    run_mounted_successor(MountedSuccessor::RangesReview);
+}
+
+#[test]
+fn mounted_ranges_review_enrolls_before_publishing_the_original_joined_row() {
+    run_mounted_successor(MountedSuccessor::RangesReviewWarm);
+}
+
+#[test]
 fn mounted_history_discovers_disconnected_originals_and_covers_their_archive() {
     run_mounted_successor(MountedSuccessor::MissedHistory);
 }
@@ -226,6 +236,8 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
 enum MountedSuccessor {
     PassiveRelay,
     PassiveIndexedRelay,
+    RangesReview,
+    RangesReviewWarm,
     OfflineDelivery,
     IndexedRelay(IndexedRelayFixture),
     MissedHistory,
@@ -539,6 +551,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges))) => 0xe890,
         (false, Some(MountedSuccessor::PassiveRelay)) => 0xe8a0,
         (false, Some(MountedSuccessor::PassiveIndexedRelay)) => 0xe8b0,
+        (false, Some(MountedSuccessor::RangesReview)) => 0xe8e0,
+        (false, Some(MountedSuccessor::RangesReviewWarm)) => 0xe8f0,
         (false, Some(MountedSuccessor::Remove)) => 0xe790,
         (false, Some(MountedSuccessor::RemovedReview)) => 0xe830,
         (false, Some(MountedSuccessor::RemovedReviewRanges)) => 0xe8c0,
@@ -568,7 +582,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
     );
     let (owner, row) = if matches!(
         successor,
-        Some(MountedSuccessor::WarmReview | MountedSuccessor::WarmReviewMutation)
+        Some(
+            MountedSuccessor::WarmReview
+                | MountedSuccessor::WarmReviewMutation
+                | MountedSuccessor::RangesReviewWarm
+        )
     ) {
         let creation = || {
             owner
@@ -600,10 +618,34 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         successor,
         Some(MountedSuccessor::PassiveIndexedRelay | MountedSuccessor::RemovedReviewRanges)
     );
-    let (vault, budget) = if range_holder {
+    let ranges_review = successor == Some(MountedSuccessor::RangesReview);
+    let ranges_review_warm = successor == Some(MountedSuccessor::RangesReviewWarm);
+    let (vault, budget) = if range_holder || ranges_review || ranges_review_warm {
         super::super::super::tests::selected_indexed_joined(dir.path(), true)
     } else {
         selected_joined(dir.path())
+    };
+    let vault = if ranges_review_warm {
+        drop(vault);
+        let mut prepare_rng = rand_chacha::ChaCha20Rng::seed_from_u64(seed + 7);
+        NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+            dir.path(),
+            SECRET,
+            &mut prepare_rng,
+            current_policy(),
+        )
+        .unwrap()
+        .into_native_vault_without_registered_row(
+            (
+                Arc::new(AtomicU64::new(7)),
+                Arc::new(AtomicU64::new(7)),
+                Arc::new(AtomicBool::new(false)),
+            ),
+            budget.clone(),
+        )
+        .unwrap()
+    } else {
+        vault
     };
     let original = vault
         .capture_native_sources::<catcoms_net::MeshService, rand_chacha::ChaCha20Rng>(
@@ -681,7 +723,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
     assert!(waiting.receive().await.is_err());
     let warm_review = matches!(
         successor,
-        Some(MountedSuccessor::WarmReview | MountedSuccessor::WarmReviewCut)
+        Some(
+            MountedSuccessor::WarmReview
+                | MountedSuccessor::WarmReviewCut
+                | MountedSuccessor::RangesReviewWarm
+        )
     );
     let mut warm_review_pool = None;
     let (original, vault) = if recover_stage || warm_review {
@@ -706,12 +752,18 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .archive
             .with_checkpoint_join_execution(2, 10_000)
             .unwrap();
-        let cold = crate::store::NativeTextJoinedStorage::open_for_native_startup(
-            dir.path(),
-            SECRET,
-            &mut rng,
-            current,
-        )
+        // Pending already belongs to the selected range layout. Reopen with
+        // that layout's explicit capability before receiving the Welcome.
+        let cold = if ranges_review_warm {
+            NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+                dir.path(),
+                SECRET,
+                &mut rng,
+                current,
+            )
+        } else {
+            NativeTextJoinedStorage::open_for_native_startup(dir.path(), SECRET, &mut rng, current)
+        }
         .unwrap();
         assert_eq!(cold.row_count_data().unwrap(), 0);
         assert!(cold.pending_join_data().unwrap() == Some(selected));
@@ -1027,7 +1079,31 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .map(|path| std::fs::read(path).unwrap());
         assert!(!review.exists());
 
-        if successor == Some(MountedSuccessor::WarmReviewCut) {
+        if ranges_review_warm {
+            assert_eq!(register(&mut rng).unwrap(), row);
+            let selected = inspect()
+                .select_registered_with_review_storage(&fresh, &mut rng)
+                .unwrap();
+            assert_eq!(selected.id_data(), row.id);
+            assert_eq!(selected.request_data(), registration.request);
+            assert_eq!(
+                selected.member_outbox_context_id_data(),
+                original_member_outbox
+            );
+            assert!(selected.same_original(
+                &inspect()
+                    .select_registered_with_review_storage(&fresh, &mut rng)
+                    .unwrap()
+            ));
+            warm_review_authority::prove_empty_review_on_original_live_owner(
+                (&owner, founder_row, &founder, &founder_budget),
+                (&selected, &vault, &budget),
+                &original,
+                &invite,
+                &fresh,
+            )
+            .await;
+        } else if successor == Some(MountedSuccessor::WarmReviewCut) {
             let (interrupted, reached) =
                 with_receiver_fault(ReceiverFault::CatalogSelected, || {
                     inspect().select_registered_with_review_storage(&fresh, &mut rng)
@@ -1142,12 +1218,21 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         .await
         .unwrap();
         drop((retirement, original, vault));
-        let cold = crate::store::NativeTextJoinedStorage::open_for_native_startup(
-            dir.path(),
-            SECRET,
-            &mut rng,
-            current_policy(),
-        )
+        let cold = if ranges_review_warm {
+            NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+                dir.path(),
+                SECRET,
+                &mut rng,
+                current_policy(),
+            )
+        } else {
+            NativeTextJoinedStorage::open_for_native_startup(
+                dir.path(),
+                SECRET,
+                &mut rng,
+                current_policy(),
+            )
+        }
         .unwrap();
         assert_eq!(cold.row_count_data().unwrap(), 1);
         assert_eq!(
@@ -1169,7 +1254,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         );
         return;
     }
-    if successor == Some(MountedSuccessor::MissedHistory) {
+    if matches!(
+        successor,
+        Some(MountedSuccessor::MissedHistory | MountedSuccessor::RangesReview)
+    ) {
         assert_eq!(register(&mut rng).unwrap().id, 1);
         assert!(!outbox_path.exists());
     } else if !recover_stage {
@@ -2311,7 +2399,17 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         }
         .unwrap()
     }
-    let mut cold = open_holder(dir.path(), &mut rng, range_holder);
+    let mut cold = if ranges_review {
+        NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+            dir.path(),
+            SECRET,
+            &mut rng,
+            current_policy(),
+        )
+        .unwrap()
+    } else {
+        open_holder(dir.path(), &mut rng, range_holder)
+    };
     if range_holder {
         use crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat;
         cold.actual_store_for_test()
@@ -2333,6 +2431,148 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         Some(local_transport)
     );
     assert_eq!(std::fs::read(&path).unwrap(), ciphertext);
+    if ranges_review {
+        use crate::store::critical_namespaces::{governance_layout::GOVERNANCE_SEED, Slot};
+        use crate::store::persistence::governance_layout::joined::{
+            review_receive::{with_receiver_fault, with_receiver_hook, ReceiverFault},
+            shared_history::{DIRECTORY_NAME, INDEXED_MARKER_NAME},
+        };
+        use crate::store::persistence::v2_shared_history::INDEXED_HEAD_NAME;
+
+        let catalog = dir.path().join(Slot::Current.name());
+        let stage = dir.path().join(Slot::Stage.name());
+        let head = dir.path().join(DIRECTORY_NAME).join(INDEXED_HEAD_NAME);
+        let marker = dir.path().join(INDEXED_MARKER_NAME);
+        let claim = dir.path().join(GOVERNANCE_SEED);
+        let receiver = dir
+            .path()
+            .join("chat-critical-namespaces.review-receiver.marker");
+        let base = std::fs::read(&catalog).unwrap();
+        let role_digest = |path: &std::path::Path| blake3::hash(&std::fs::read(path).unwrap());
+        let protected =
+            [&head, &marker, &index, &path, &outcome_path].map(|path| role_digest(path));
+        let file_id = |path: &std::path::Path| {
+            catcoms_storage::kept::session_id(&std::fs::File::open(path).unwrap()).unwrap()
+        };
+
+        let scratch = dir
+            .path()
+            .join("chat-critical-namespaces.review-receiver.claim");
+        let competing = scratch.clone();
+        let (refused, reached) = with_receiver_hook(
+            ReceiverFault::CatalogPreflight,
+            move || std::fs::write(competing, b"").unwrap(),
+            || cold.select_review_storage_before_joined_startup(&mut rng),
+        );
+        assert!(refused.is_err() && reached);
+        assert_eq!(std::fs::metadata(&scratch).unwrap().len(), 0);
+        assert!(std::fs::read(&catalog).unwrap() == base);
+        assert!(!claim.exists() && !stage.exists() && !receiver.exists());
+        std::fs::remove_file(&scratch).unwrap();
+
+        let (result, reached) = with_receiver_fault(ReceiverFault::CatalogClaim, || {
+            cold.select_review_storage_before_joined_startup(&mut rng)
+        });
+        assert!(result.is_err() && reached);
+        drop(cold);
+        let claimed = role_digest(&claim);
+        assert!(std::fs::read(&catalog).unwrap() == base);
+        assert!(!stage.exists() && !receiver.exists());
+
+        let old_open = |rng: &mut rand_chacha::ChaCha20Rng| {
+            NativeTextJoinedStorage::open_for_ranges_native_startup(
+                dir.path(),
+                SECRET,
+                rng,
+                current_policy(),
+            )
+        };
+        let new_open = |rng: &mut rand_chacha::ChaCha20Rng| {
+            NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+                dir.path(),
+                SECRET,
+                rng,
+                current_policy(),
+            )
+        };
+        assert!(old_open(&mut rng).is_err());
+        assert_eq!(role_digest(&claim), claimed);
+        assert!(std::fs::read(&catalog).unwrap() == base);
+        let (result, reached) =
+            with_receiver_fault(ReceiverFault::CatalogStage, || new_open(&mut rng));
+        assert!(result.is_err() && reached);
+        let staged = role_digest(&stage);
+        let original_stage = file_id(&stage);
+        let original_receiver = role_digest(&receiver);
+        assert!(old_open(&mut rng).is_err());
+        assert_eq!(role_digest(&stage), staged);
+        assert_eq!(file_id(&stage), original_stage);
+        assert_eq!(role_digest(&claim), claimed);
+
+        let parked = stage.with_extension("original-stage-test");
+        let visible_stage = stage.clone();
+        let parked_stage = parked.clone();
+        let (refused, reached) = with_receiver_hook(
+            ReceiverFault::CatalogClaim,
+            move || {
+                std::fs::rename(&visible_stage, &parked_stage).unwrap();
+                std::fs::copy(&parked_stage, &visible_stage).unwrap();
+            },
+            || new_open(&mut rng),
+        );
+        assert!(refused.is_err() && reached);
+        assert!(std::fs::read(&catalog).unwrap() == base);
+        assert_eq!(role_digest(&claim), claimed);
+        assert_eq!(role_digest(&stage), staged);
+        assert_ne!(file_id(&stage), original_stage);
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::rename(parked, &stage).unwrap();
+
+        let competing = scratch.clone();
+        let (refused, reached) = with_receiver_hook(
+            ReceiverFault::CatalogStage,
+            move || std::fs::write(competing, b"late competing scratch").unwrap(),
+            || new_open(&mut rng),
+        );
+        assert!(refused.is_err() && reached);
+        assert!(std::fs::read(&catalog).unwrap() == base);
+        assert_eq!(role_digest(&claim), claimed);
+        assert_eq!(file_id(&stage), original_stage);
+        assert_eq!(std::fs::read(&scratch).unwrap(), b"late competing scratch");
+        std::fs::remove_file(scratch).unwrap();
+
+        let (result, reached) =
+            with_receiver_fault(ReceiverFault::CatalogSelected, || new_open(&mut rng));
+        assert!(result.is_err() && reached);
+        assert!(!stage.exists());
+        assert_eq!(role_digest(&catalog), staged);
+        assert_eq!(file_id(&catalog), original_stage);
+        assert_eq!(role_digest(&claim), claimed);
+        assert!(old_open(&mut rng).is_err());
+
+        let settled = new_open(&mut rng).unwrap();
+        assert!(!claim.exists());
+        assert_eq!(role_digest(&catalog), staged);
+        assert_eq!(file_id(&catalog), original_stage);
+        assert_eq!(role_digest(&receiver), original_receiver);
+        assert_eq!(
+            [&head, &marker, &index, &path, &outcome_path].map(|path| role_digest(path)),
+            protected
+        );
+        assert_eq!(
+            settled.recovered_join_registration_data().unwrap(),
+            Some(registration)
+        );
+        assert!(settled
+            .actual_store_for_test()
+            .unwrap()
+            .has_mounted_review_receiver()
+            .unwrap());
+        assert!(!settled
+            .select_review_storage_before_joined_startup(&mut rng)
+            .unwrap());
+        return;
+    }
     if successor == Some(MountedSuccessor::RemovedReview) {
         use crate::store::persistence::governance_layout::joined::review_receive::{
             with_receiver_fault, ReceiverFault,

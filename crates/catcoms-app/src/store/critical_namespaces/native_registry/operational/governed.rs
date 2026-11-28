@@ -256,6 +256,36 @@ impl NativeTextJoinedStorage {
             Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2))
     }
 
+    /// Explicit fresh A1 RangesV2 + ordinary-v1 review enrollment. The
+    /// range declaration must already be selected; ID9/linked receivers and
+    /// competing claims are refused before any older repair gate. This is
+    /// not used by desktop startup or by the plain range opener.
+    pub fn open_for_ranges_review_native_startup(
+        directory: &std::path::Path,
+        secret: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+    ) -> Result<Self, AppError> {
+        let opened = Self {
+            pending: None,
+            recovered_tcp: None,
+            index: upgrade_source::owning::Store::open_ranges_review_startup(
+                directory,
+                secret,
+                rng,
+                current,
+                Self::opening_policy()?,
+            )?,
+        };
+        if opened.index.has_rejoin_evidence()?
+            || (opened.row_count_data()? == 1
+                && opened.recovered_join_registration_data()?.is_none())
+        {
+            return Err(refused());
+        }
+        Ok(opened)
+    }
+
     fn open_native_storage(
         directory: &std::path::Path,
         secret: &[u8],

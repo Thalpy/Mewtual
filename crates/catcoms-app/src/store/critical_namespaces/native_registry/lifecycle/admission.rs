@@ -43,6 +43,7 @@ pub(in crate::store) struct Handler {
     >,
     rejoin_startup: bool,
     linked_review_replay: bool,
+    ranges_review: bool,
 }
 impl Handler {
     pub(in crate::store::critical_namespaces::native_registry) fn payment_tail(
@@ -87,6 +88,7 @@ impl Handler {
             indexed_history: None,
             rejoin_startup: false,
             linked_review_replay: false,
+            ranges_review: false,
         })
     }
     pub(in crate::store::critical_namespaces::native_registry) fn with_joined_pin_layout(
@@ -149,6 +151,18 @@ impl Handler {
 
     pub(in crate::store) fn accepts_linked_review_replay(&self) -> bool {
         self.linked_review_replay
+    }
+
+    /// Explicit pre-publication A1 enrollment profile; never inferred from
+    /// filenames or enabled by the ordinary indexed opener.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_ranges_review(self) -> Self {
+        let mut value = self.with_rejoin_startup().with_indexed_ranges();
+        value.ranges_review = true;
+        value
+    }
+
+    pub(in crate::store) fn accepts_ranges_review(&self) -> bool {
+        self.ranges_review
     }
 
     pub(in crate::store) fn shared_history_opening(&self) -> Opening {

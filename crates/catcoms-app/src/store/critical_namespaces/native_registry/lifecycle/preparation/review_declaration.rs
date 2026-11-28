@@ -21,6 +21,47 @@ pub(in crate::store) struct VerifiedRecipientReviewParent {
 }
 
 impl VerifiedRecipientReviewParent {
+    /// Dedicated combined declaration loan. Shared claim/Stage are checked by
+    /// that owner; no generic native repair or registered-row recapture occurs.
+    pub(in crate::store) fn capture_ranges(
+        store: &ServerStore,
+        expected: crate::store::NativeTextJoinedRegistrationData,
+    ) -> Result<Self, AppError> {
+        let policy = store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(refused)?;
+        let native = ReviewDeclarationInventory::capture_linked_read(
+            store,
+            policy.native_pool.as_ref().ok_or_else(refused)?,
+        )?;
+        let layout = native.linked_layout(store)?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let plain = Zeroizing::new(unseal(&key, &unframe(native.catalog().0)?)?);
+        let parsed = grammar::parse_ranges_review_family(&plain, &layout.vault, true)?;
+        if parsed.current_layout != Some(layout) {
+            return Err(refused());
+        }
+        let original = NativeCapabilityData::for_current_data(layout, &layout.encode_data()?)?;
+        let index = authenticate_fixed_index(
+            &key,
+            Capability { original },
+            parsed.native_registry_payload.ok_or_else(refused)?,
+            native.index_and_marker(),
+        )?;
+        if index.rows.len() != 1 {
+            return Err(refused());
+        }
+        super::super::joined::require_original(&index, expected)?;
+        let value = Self {
+            native,
+            layout,
+            group: expected.group,
+            context: expected.context,
+        };
+        value.require_preserved(store)?;
+        Ok(value)
+    }
     pub(in crate::store) fn capture(store: &ServerStore) -> Result<Self, AppError> {
         use super::super::data::Backend;
         let policy = store

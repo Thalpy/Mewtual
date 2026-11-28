@@ -206,3 +206,33 @@ pub(super) fn cover_file(
     result.require(root, name, expected)?;
     Ok(result)
 }
+
+/// Complete the observed output on its original object. If no object was
+/// observed, only a newly created file can become this transaction's Stage.
+pub(super) fn cover_observed_file(
+    root: &HeldDirectory,
+    name: &str,
+    expected: &[u8],
+    observed: Option<&OpenedArchiveObject>,
+) -> Result<CoveredFile, AppError> {
+    root.require()?;
+    let path = root.child(name);
+    let mut file = if let Some((original, prefix)) = observed {
+        if !expected.starts_with(prefix) {
+            return Err(denied());
+        }
+        let id = session_id(original).map_err(io)?;
+        exact_held(&path, original, id, prefix)?;
+        let reopened = open_exact_write(&path, WriteMode::Existing)?;
+        if reopened.1 != id {
+            return Err(denied());
+        }
+        reopened
+    } else {
+        open_exact_write(&path, WriteMode::Create)?
+    };
+    finish_exact_write(&path, &mut file, expected)?;
+    let mut covered = CoveredFile(file);
+    covered.require(root, name, expected)?;
+    Ok(covered)
+}

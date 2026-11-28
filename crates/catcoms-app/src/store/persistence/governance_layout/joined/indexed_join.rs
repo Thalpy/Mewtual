@@ -263,7 +263,12 @@ fn require_no_other_debt(store: &ServerStore) -> Result<(), AppError> {
     use crate::store::persistence::native_registry::{lifecycle, operational};
     use critical_namespaces::native_registry::preparation as native;
     store.require_no_prior_governance_declaration_debts()?;
-    indexed_history_declaration::require_no_successor_evidence(store)?;
+    if store.uses_ranges_review() {
+        review_receive::ranges_declaration::require_no_other_debt(store)?;
+        review_receive::require_no_claim_stage(store)?;
+    } else {
+        indexed_history_declaration::require_no_successor_evidence(store)?;
+    }
     for (root, name) in [
         (false, governance::GOVERNANCE_SEED),
         (false, indexed_history_declaration::CLAIM_STAGE_NAME),

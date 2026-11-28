@@ -18,6 +18,7 @@ mod manifest;
 mod objects;
 mod observation;
 mod plan;
+pub(super) mod ranges_declaration;
 mod read;
 mod transaction_check;
 mod wal;

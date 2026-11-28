@@ -12,6 +12,7 @@ enum ColdOpening {
     LinkedRejoinReview,
     IndexedNativeStartup,
     RangesNativeStartup,
+    RangesReviewStartup,
     #[cfg(test)]
     SelectedSharedHistory,
 }
@@ -1020,6 +1021,23 @@ impl Store {
         )
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn open_ranges_review_startup(
+        dir: &std::path::Path,
+        passphrase: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+        policy: Policy,
+    ) -> Result<Self, AppError> {
+        Self::open_governed_family(
+            dir,
+            passphrase,
+            rng,
+            current,
+            policy,
+            ColdOpening::RangesReviewStartup,
+        )
+    }
+
     #[cfg(test)]
     pub(in crate::store::critical_namespaces::native_registry) fn open_selected_shared_history(
         dir: impl AsRef<std::path::Path>,
@@ -1071,6 +1089,7 @@ impl Store {
             ColdOpening::RangesNativeStartup => {
                 handler = handler.with_rejoin_startup().with_indexed_ranges()
             }
+            ColdOpening::RangesReviewStartup => handler = handler.with_ranges_review(),
             _ => {}
         }
         let linked = handler.accepts_linked_review_replay();
@@ -1101,6 +1120,7 @@ impl Store {
             ColdOpening::NativeStartup
                 | ColdOpening::IndexedNativeStartup
                 | ColdOpening::RangesNativeStartup
+                | ColdOpening::RangesReviewStartup
         );
         if native_startup && value.physical.rejoin_catalog_selected()? && count != 1 {
             return Err(refused());
@@ -1114,12 +1134,14 @@ impl Store {
                 | ColdOpening::RangesNativeStartup,
                 0,
             ) => JoinedPinOpening::NativeWithoutRow,
+            (ColdOpening::RangesReviewStartup, 0) => JoinedPinOpening::NativeWithoutRow,
             (
                 ColdOpening::NativeStartup
                 | ColdOpening::IndexedNativeStartup
                 | ColdOpening::RangesNativeStartup,
                 1,
-            )
+            ) => JoinedPinOpening::Any,
+            (ColdOpening::RangesReviewStartup, 1)
             | (ColdOpening::Governed | ColdOpening::Joined, _) => JoinedPinOpening::Any,
             #[cfg(test)]
             (ColdOpening::SelectedSharedHistory, _) => JoinedPinOpening::Any,

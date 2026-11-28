@@ -612,6 +612,43 @@ pub(super) fn parse_indexed_shared_history_format<'a>(
     Ok(parsed)
 }
 
+/// Explicit fresh A1 range/review profile. The receiver is optional only
+/// while its independently authenticated declaration still owns the original
+/// range catalog. No ID9, linked receiver or founder role is understood here.
+pub(super) fn parse_ranges_review_family<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+    executing: bool,
+) -> Result<Parsed<'a>, AppError> {
+    let parsed = parse_known(
+        plain,
+        domain,
+        SupportedLayout {
+            joined_pin: true,
+            shared_history: true,
+            indexed_history: Some(
+                super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2,
+            ),
+            review_receive: true,
+            ..SupportedLayout::GOVERNANCE_LAYOUT
+                .executing(executing)
+                .member_outbox(true)
+                .native_registry(Some(3))
+        },
+    )?;
+    if parsed.current_layout.is_none()
+        || parsed.governance.is_none()
+        || parsed.member_outbox.is_none()
+        || parsed.joined_pin_payload.is_none()
+        || parsed.shared_history_payload.is_none()
+        || parsed.indexed_history_payload.is_none()
+        || parsed.native_registry_version != Some(3)
+    {
+        return Err(refused());
+    }
+    Ok(parsed)
+}
+
 /// The closed ID9 grammar. Normal openers remain on their original family;
 /// the retired-vault declaration can authenticate its prepared successor.
 pub(super) fn parse_rejoin_native_registry_layout<'a>(

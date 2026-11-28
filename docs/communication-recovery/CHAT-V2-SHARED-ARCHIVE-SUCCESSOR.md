@@ -17,6 +17,19 @@ that receipt to supply the display.
 
 ## Storage and compatibility
 
+An explicit opened profile can add the ordinary ID12 receiver to a
+registered first admission with an empty RangesV2 archive. Its distinct
+claim covers both encrypted catalogs, the exact indexed marker and keyed
+empty Head, and the original registry, pin, Pending and Welcome files.
+The same synced Stage supplies the selected successor after interruption.
+
+The focused Windows test used a mounted TCP Welcome, interrupted the
+claim, Stage and selected catalog, and recovered the original Stage.
+It also rejected a late scratch and an equal-byte Stage replacement
+without adopting either file. The existing ordinary ID12 marker format
+is preserved. The new profile still needs native desktop wiring and
+acceptance with both ordinary history and an approved review receipt.
+
 Keep the original signed bundle and stable vault/group/Profile/tenure/channel
 scope, including its stable creation identity. Replace the bounded directory inventory with a versioned critical
 archive descriptor and an authenticated, scope-bound selector. The selector
