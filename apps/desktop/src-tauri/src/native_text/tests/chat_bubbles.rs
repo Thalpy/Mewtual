@@ -20,13 +20,21 @@ struct Desktop {
 
 impl Desktop {
     async fn unlock(path: &Path, pause: Option<&Arc<AdmissionBarrier>>) -> Self {
+        Self::unlock_profile(path, pause, ReviewLayoutFixture::Normal).await
+    }
+
+    async fn unlock_profile(
+        path: &Path,
+        pause: Option<&Arc<AdmissionBarrier>>,
+        profile: ReviewLayoutFixture,
+    ) -> Self {
         let (app, window, queue) = app(path.to_owned(), None, true);
-        if let Some(pause) = pause {
-            *app.state::<AppState>()
-                .native_text
-                .join_history_receive_edge
-                .lock()
-                .unwrap() = Some(pause.clone());
+        {
+            let state = app.state::<AppState>();
+            *state.native_text.review_layout_fixture.lock().unwrap() = profile;
+            if let Some(pause) = pause {
+                *state.native_text.join_history_receive_edge.lock().unwrap() = Some(pause.clone());
+            }
         }
         unlock_current(&app, &window, &queue).await;
         Self {
@@ -38,7 +46,16 @@ impl Desktop {
     }
 
     async fn reopen(path: &Path, pause: Option<&Arc<AdmissionBarrier>>, prior: &Value) -> Self {
-        let mut desktop = Self::unlock(path, pause).await;
+        Self::reopen_profile(path, pause, prior, ReviewLayoutFixture::Normal).await
+    }
+
+    async fn reopen_profile(
+        path: &Path,
+        pause: Option<&Arc<AdmissionBarrier>>,
+        prior: &Value,
+        profile: ReviewLayoutFixture,
+    ) -> Self {
+        let mut desktop = Self::unlock_profile(path, pause, profile).await;
         let resume = resume_request(&desktop.window);
         run(&desktop.queue).await;
         let resumed = found_value(resume.await.unwrap());
@@ -605,6 +622,156 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
     assert!(joined.visible(create).await.is_null());
     joined.close().await;
     founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_range_a1_enrolls_and_reopens_exact_signed_history() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("range-recipient");
+    let profile = ReviewLayoutFixture::RangesA1;
+    let mut joined = Desktop::unlock_profile(&path, None, profile).await;
+    let head = path.join("chat-v2-received-history/archive-indexed.head");
+    let journal = path.join("chat-critical-namespaces.review-receiver.marker");
+    let snapshot = || {
+        let mut protected = std::collections::BTreeMap::new();
+        for folder in ["", "chat-v2-received-history", "chat-v2-review-received"] {
+            let dir = path.join(folder);
+            if !dir.exists() {
+                continue;
+            }
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                if !entry.file_type().unwrap().is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                if folder.is_empty()
+                    && !(name
+                        .to_string_lossy()
+                        .starts_with("chat-critical-namespaces")
+                        || name == "native-registry.bin")
+                {
+                    continue;
+                }
+                let path = entry.path();
+                let file = std::fs::File::open(&path).unwrap();
+                let identity = catcoms_storage::kept::session_id(&file).unwrap();
+                protected.insert(path.clone(), (identity, std::fs::read(&path).unwrap()));
+            }
+        }
+        protected
+    };
+    let initial_head = std::fs::read(&head).unwrap();
+    let initial = snapshot();
+    assert!(
+        !journal.exists(),
+        "the empty recipient has no review enrollment yet"
+    );
+
+    let refused = found_request(&joined.window, 1, "Range recipients cannot found");
+    run(&joined.queue).await;
+    assert!(matches!(
+        refused.await.unwrap(),
+        tauri::ipc::InvokeResponse::Err(_)
+    ));
+    assert!(joined
+        .app
+        .state::<AppState>()
+        .servers
+        .lock()
+        .await
+        .is_empty());
+    assert!(
+        snapshot() == initial,
+        "refused founding must leave the range vault unchanged"
+    );
+
+    let group = "Range recipient history";
+    let mut founder = Desktop::unlock(&temp.path().join("founder"), None).await;
+    let request = found_request(&founder.window, 2, group);
+    run(&founder.queue).await;
+    founder.row = found_value(request.await.unwrap());
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let bytes = hex::decode(invite.as_str().unwrap()).unwrap();
+    let packet = catcoms_app::store::NativeTextInvitePacketData::decode(&bytes).unwrap();
+    let admission = OwnerFactId::from_bytes(packet.binding().spec_data().anchor.admission);
+    joined.row = joined.join_founder(&invite, group).await;
+    let original_row = joined.row.clone();
+    let enrolled = std::fs::read(&journal).unwrap();
+    assert_eq!(std::fs::read(&head).unwrap(), initial_head);
+    let review_page = json!({"backend":"text-v2", "scope":"reviewed-archive-index",
+                             "status":"current", "ids":[], "next":null});
+    assert_eq!(
+        joined
+            .row_command(
+                "get_message_page",
+                history::BUSY,
+                json!({"reviewedAfter":null})
+            )
+            .await,
+        review_page,
+    );
+
+    let id = founder
+        .save(
+            "send_message",
+            81,
+            json!({"text":"Original range message","replyTo":null}),
+        )
+        .await;
+    let original = joined
+        .await_original("range recipient", "founder create", id)
+        .await;
+    assert_eq!(
+        original,
+        (admission, founder.founder_outbox_original(id).await)
+    );
+    let selected_head = std::fs::read(&head).unwrap();
+    assert_ne!(selected_head, initial_head);
+    joined.close().await;
+    founder.close().await;
+
+    // The shipping opener has no authority to reinterpret this vault as ID8.
+    let before_refusal = snapshot();
+    let (app, window, queue) = app(path.clone(), None, true);
+    let generation = app
+        .state::<AppState>()
+        .ui_session_generation
+        .load(Ordering::SeqCst);
+    let unlock = invoke(&window, &generation.to_string(), SECRET);
+    run(&queue).await;
+    assert!(matches!(
+        unlock.await.unwrap(),
+        tauri::ipc::InvokeResponse::Err(_)
+    ));
+    assert!(app.state::<AppState>().store.lock().await.is_none());
+    drop(window);
+    drop(app);
+    assert!(
+        snapshot() == before_refusal,
+        "default refusal must preserve protected files"
+    );
+    assert_eq!(std::fs::read(&head).unwrap(), selected_head);
+    assert_eq!(std::fs::read(&journal).unwrap(), enrolled);
+
+    let joined = Desktop::reopen_profile(&path, None, &original_row, profile).await;
+    assert_eq!(joined.selected(id).await.unwrap(), Some(original));
+    assert_eq!(joined.visible(id).await["text"], "Original range message");
+    assert_eq!(
+        joined
+            .row_command(
+                "get_message_page",
+                history::BUSY,
+                json!({"reviewedAfter":null})
+            )
+            .await,
+        review_page,
+    );
+    assert_eq!(std::fs::read(&head).unwrap(), selected_head);
+    assert_eq!(std::fs::read(&journal).unwrap(), enrolled);
+    joined.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -40,6 +40,7 @@ enum ReviewLayoutFixture {
     Normal,
     BeforeReceiver,
     LinkedRejoin,
+    RangesA1,
 }
 
 pub(super) struct Registry {

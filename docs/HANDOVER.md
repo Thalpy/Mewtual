@@ -126,6 +126,15 @@ signed review reply on that same row. Native desktop dispatch, A2 and
 populated migration, and ordinary history plus receipt acceptance are
 still pending. Shipping remains disabled.
 
+The native `RangesA1` fixture now selects the fresh archive before it
+publishes a row and uses the explicit range-review opener both then and
+on cold restart. Its TCP acceptance checks the prepublication review
+journal, the selected ordinary original and its author, the reviewed
+history cursor, and the protected files across founding refusal and
+default-opener refusal. The focused `native-ranges-a1` CI lane runs this
+fixture on Windows and Linux. Selection stays test-only. First-declaration
+restart, native approval receipts, A2 and populated migration remain open.
+
 All five focused App tests passed on the combined Windows build at
 8a1beb54. They cover these two first-admission cases, passive discovery
 on the original TCP connection, exact passive range relay, and recovery

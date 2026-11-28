@@ -1502,6 +1502,11 @@ impl SourceWork {
         &self,
     ) -> Result<(), AppError> {
         let store = self.physical.current()?.checked_store()?;
+        // This profile can reopen only a registered A1 recipient. Refuse a
+        // founder before device preparation and any founder storage writes.
+        if store.uses_ranges_review() {
+            return Err(refused());
+        }
         let configured = store
             .archive_bootstrap_policy
             .as_ref()

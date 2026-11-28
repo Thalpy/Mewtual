@@ -129,11 +129,21 @@ impl Bootstrap {
                         let open = |rng: &mut OsCryptoRng| {
                             let current = current_policy().map_err(|_| FAILED)?;
                             #[cfg(test)]
-                            if row.review_layout_fixture == ReviewLayoutFixture::LinkedRejoin {
-                                return NativeTextJoinedStorage::open_for_linked_rejoin_review(
-                                    directory, secret, rng, current,
-                                )
-                                .map_err(|_| EXISTING);
+                            match row.review_layout_fixture {
+                                ReviewLayoutFixture::LinkedRejoin => {
+                                    return NativeTextJoinedStorage::open_for_linked_rejoin_review(
+                                        directory, secret, rng, current,
+                                    )
+                                    .map_err(|_| EXISTING);
+                                }
+                                ReviewLayoutFixture::RangesA1 => {
+                                    return NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+                                        directory, secret, rng, current,
+                                    )
+                                    .map_err(|_| EXISTING);
+                                }
+                                ReviewLayoutFixture::Normal
+                                | ReviewLayoutFixture::BeforeReceiver => {}
                             }
                             NativeTextJoinedStorage::open_for_native_startup(
                                 directory, secret, rng, current,
@@ -145,7 +155,11 @@ impl Bootstrap {
                         // A joined vault needs at most its recipient journal.
                         for _ in 0..2 {
                             #[cfg(test)]
-                            if row.review_layout_fixture != ReviewLayoutFixture::Normal {
+                            if matches!(
+                                row.review_layout_fixture,
+                                ReviewLayoutFixture::LinkedRejoin
+                                    | ReviewLayoutFixture::BeforeReceiver
+                            ) {
                                 break;
                             }
                             let changed = storage
@@ -343,7 +357,16 @@ impl Bootstrap {
                     }
                 }
                 Self::Joining(mut original) => {
-                    if let Err(_error) = original.retry_with_shared_history(&mut rng) {
+                    #[cfg(test)]
+                    let ranges = row.review_layout_fixture == ReviewLayoutFixture::RangesA1;
+                    #[cfg(not(test))]
+                    let ranges = false;
+                    let selected = if ranges {
+                        original.retry_with_indexed_ranges(&mut rng)
+                    } else {
+                        original.retry_with_shared_history(&mut rng)
+                    };
+                    if let Err(_error) = selected {
                         #[cfg(test)]
                         eprintln!("native startup refused during joined selection: {_error}");
                         *self = Self::Joining(original);
@@ -351,6 +374,15 @@ impl Bootstrap {
                     }
                     match (*original).into_vault() {
                         Ok(owner) => {
+                            if ranges {
+                                // Only the explicit opener configures review
+                                // for the authenticated range archive. Retire
+                                // the unpublished pre-row mount before any
+                                // native source captures it.
+                                drop(owner);
+                                *self = Self::Existing;
+                                continue;
+                            }
                             *self = Self::Ready(StartupReady::Active(
                                 super::sources::ReadyBundle::new(owner, &source_policy)?,
                             ))
