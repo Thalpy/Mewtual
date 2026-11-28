@@ -125,6 +125,25 @@ pub(in crate::store::persistence) struct IndexedHeadOwner {
     retiring: Arc<Mutex<Option<IndexedRetirement>>>,
 }
 impl IndexedHeadOwner {
+    /// Narrow declaration-only proof. The owner retains this very Head file;
+    /// a digest is returned only after the keyed initial-v2 check and cannot
+    /// be used to adopt a later replacement or a populated archive.
+    pub(in crate::store::persistence) fn empty_ranges_digest(
+        &self,
+        key: &[u8; 32],
+    ) -> Result<[u8; 32], AppError> {
+        let _gate = self.gate.try_lock().map_err(|_| refused())?;
+        if self.format != IndexedHistoryFormat::RangesV2
+            || self.retiring.try_lock().map_err(|_| refused())?.is_some()
+        {
+            return Err(refused());
+        }
+        self.directory.require()?;
+        let mut head = self.head.try_lock().map_err(|_| refused())?;
+        head.require()?;
+        verify_empty_indexed_ranges_head(key, IndexedRangesLayout(self.layout.0), &head.bytes)?;
+        Ok(*blake3::hash(&head.bytes).as_bytes())
+    }
     pub(in crate::store::persistence) fn require_original_file(
         &self,
         file: &File,

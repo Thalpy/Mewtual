@@ -89,3 +89,41 @@ pub(super) fn verify_declaration(
     }
     Ok(())
 }
+
+/// Same ordinary ID12 descriptor, inserted only into the explicit v2 range
+/// family. Catalog-pair validation preserves every other entry byte for byte.
+pub(super) fn prepare_ranges_declaration(
+    original: &[u8],
+    domain: &[u8; 32],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let parent = catalog::parse_ranges_review_family(original, domain, true)?;
+    if parent.review_receive_payload.is_some() {
+        return Err(refused());
+    }
+    let value = descriptor(
+        parent.current_layout.ok_or_else(refused)?,
+        parent.joined_pin_payload.ok_or_else(refused)?,
+        parent.native_registry_payload.ok_or_else(refused)?,
+        parent.shared_history_payload.ok_or_else(refused)?,
+    );
+    let next = catalog_declaration::insert_entry_data(original, domain, ID, VERSION, &value)?;
+    verify_ranges_declaration(original, &next, domain)?;
+    Ok(next)
+}
+
+pub(super) fn verify_ranges_declaration(
+    original: &[u8],
+    updated: &[u8],
+    domain: &[u8; 32],
+) -> Result<(), AppError> {
+    let old = catalog::parse_ranges_review_family(original, domain, true)?;
+    if old.review_receive_payload.is_some() {
+        return Err(refused());
+    }
+    catalog_declaration::validate_insert_pair_data(original, updated, domain, ID, VERSION)?;
+    let new = catalog::parse_ranges_review_family(updated, domain, true)?;
+    if new.review_receive_payload.is_none() {
+        return Err(refused());
+    }
+    Ok(())
+}

@@ -37,6 +37,18 @@ fn summary(
 }
 
 impl ServerStore {
+    /// Authenticate the exact ID5 leaf held by the combined pre-gate owner.
+    /// Parsing DATA here grants no catalog transition or native authority.
+    pub(in crate::store) fn require_ranges_review_member_marker(
+        &self, catalog: &[u8], marker: &[u8],
+    ) -> Result<(), AppError> {
+        let key = Zeroizing::new(self.keys.db_key()?);
+        let plain = Zeroizing::new(unseal(&key, &unframe(catalog)?)?);
+        let parsed = pending_join_codec::parse_ranges_review_family(
+            &plain, &self.chat_vault_domain()?, true)?;
+        crate::store::critical_namespaces::member_outbox_layout::codec::require_marker(
+            &key, parsed.member_outbox.ok_or_else(refused)?, marker)
+    }
     /// Negative format fence for the explicit indexed opener, before it
     /// reaches unrelated repair gates. Raw Parsed/summary types stay private
     /// to the namespace module; this check grants no mount or write receipt.
@@ -56,6 +68,14 @@ impl ServerStore {
         }
         let key = Zeroizing::new(self.keys.db_key()?);
         let plain = Zeroizing::new(unseal(&key, &unframe(current)?)?);
+        if self.uses_ranges_review() {
+            pending_join_codec::parse_ranges_review_family(
+                &plain,
+                &self.chat_vault_domain()?,
+                true,
+            )?;
+            return Ok(());
+        }
         pending_join_codec::parse_indexed_shared_history_format(
             &plain,
             &self.chat_vault_domain()?,

@@ -33,6 +33,8 @@ pub(super) fn require_no_linked_a1_pin_stage(store: &ServerStore) -> Result<(), 
 const SOURCE_FEE: usize = 12 * MAX_FRAME + 4 * 1024 * 1024;
 const SOURCE_ID_DOMAIN: &str = "catcoms/private-chat-v2-native-pending-source-id/v1";
 mod registration;
+mod review_parent;
+pub(super) use review_parent::SettledReviewA1;
 pub(super) mod welcome;
 pub(in crate::store) use registration::JoinedRegistrationDependency;
 pub(in crate::store) use welcome::RecoveredMemberPrefix;

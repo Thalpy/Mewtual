@@ -1,5 +1,15 @@
 # Threat model; client integrity & enforcement boundaries
 
+An explicit RangesV2 startup profile supports the ordinary review
+receiver for a freshly registered first admission. Before covering the
+declaration it checks the original native row, pin, Pending and Welcome,
+and the authenticated empty indexed Head and companion marker. The
+covered claim binds those exact files and the two catalog frames.
+Recovery keeps the same file identities when selecting and retiring
+the declaration. A late scratch or replaced Stage cannot supply that
+authority. The native shipping profile remains unchanged. Installed A2
+and populated archive migration remain outside this profile.
+
 The native Chat V2 founder can inspect the locally selected received
 archive, including the exact original bodies of messages that were edited
 or deleted. Native checks the original founder row, channel, authentication

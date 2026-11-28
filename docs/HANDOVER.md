@@ -1,5 +1,19 @@
 # Mewtual; Handover
 
+## First-admission range archive and review storage
+
+The App now has an explicit profile for a fresh registered A1 with
+RangesV2 and the ordinary review receiver. The cold Windows TCP
+registration fixture passed. It checks exact claim and Stage recovery,
+the same selected archive and Welcome files, and refusal before
+mutation when a late scratch or equal-byte replacement appears.
+
+The warm Windows TCP fixture also passed. It reopens the original Pending,
+selects review storage before publishing the registered row, and reads a
+signed review reply on that same row. Native desktop dispatch, A2 and
+populated migration, and ordinary history plus receipt acceptance are
+still pending. Shipping remains disabled.
+
 ## Stream the checked governing prefix during founder restore
 
 Cold founder recovery replays selected signed Add and Remove records in

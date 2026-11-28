@@ -47,6 +47,27 @@ impl IndexedArchiveMount {
 }
 
 impl SelectedSharedHistory {
+    /// Fresh combined declaration input, never a general archive snapshot.
+    /// Its caller retains this owner and rechecks the same proof at every cut.
+    pub(in crate::store::persistence::governance_layout::joined) fn empty_ranges_parent(
+        &self,
+        store: &ServerStore,
+    ) -> Result<([u8; 32], [u8; 32], [u8; 32]), AppError> {
+        let indexed = self.indexed.as_ref().ok_or_else(denied)?;
+        self.require(store)?;
+        let names = bounded_entries(&self.directory, 1)?;
+        if names.as_slice() != [crate::store::persistence::v2_shared_history::INDEXED_HEAD_NAME] {
+            return Err(denied());
+        }
+        let key = member_outbox_key(store)?;
+        let head = indexed.head.empty_ranges_digest(&key)?;
+        self.require(store)?;
+        Ok((
+            indexed.layout.0,
+            *blake3::hash(&indexed.marker.1).as_bytes(),
+            head,
+        ))
+    }
     /// Negative overlap check for the declaration/recovery's actual files.
     /// This neither reopens names nor adopts a caller's decoded binding;
     /// the physical caller still brackets it with its original proof.

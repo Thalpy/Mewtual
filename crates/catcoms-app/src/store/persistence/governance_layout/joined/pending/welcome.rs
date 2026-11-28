@@ -490,6 +490,24 @@ impl ClosedOutcome {
 }
 
 impl RecoveredWelcome {
+    /// Retain a complete initial Welcome and prove that no later membership
+    /// file/header/selector exists. This read never covers or repairs a role.
+    pub(super) fn pristine_review_inventory(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+    ) -> Result<member_add::LinkedMembershipInventory, AppError> {
+        let outcome = self.outcome.as_ref().ok_or_else(denied)?;
+        let epoch = outcome.graph.epoch_data();
+        let cut = outcome.member_adds.linked_review_cut(
+            store,
+            context,
+            epoch,
+            member_add::LinkedMemberCut::Continuing(epoch),
+        )?;
+        self.registration_files()?;
+        member_add::LinkedMembershipInventory::capture(store, cut)
+    }
     pub(super) fn has_selected_outcome(&self) -> bool {
         self.outcome.is_some()
     }
