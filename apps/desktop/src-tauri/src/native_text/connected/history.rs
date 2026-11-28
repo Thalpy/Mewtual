@@ -1074,12 +1074,18 @@ async fn fetch_entry(
     )
     .await
     else {
+        #[cfg(test)]
+        eprintln!("chat history exact fetch could not use its original row");
         return Some(EntryResult::LocallyBusy);
     };
     let exchange = match fetch {
         Ok(Fetch::Covered) => return Some(EntryResult::Covered),
         Ok(Fetch::Request(exchange)) => exchange,
-        Err(V2MemberSaveRefusal::Busy) => return Some(EntryResult::LocallyBusy),
+        Err(V2MemberSaveRefusal::Busy) => {
+            #[cfg(test)]
+            eprintln!("chat history exact fetch preparation was busy");
+            return Some(EntryResult::LocallyBusy);
+        }
         Err(failure) => {
             #[cfg(test)]
             eprintln!("chat history worker could not prepare exact fetch: {failure:?}");
@@ -1093,6 +1099,8 @@ async fn fetch_entry(
     }
     let requested = tokio::time::timeout(request_time, exchange.receive()).await;
     if matches!(&requested, Ok(Err(TransportError::Busy))) {
+        #[cfg(test)]
+        eprintln!("chat history exact fetch transport was busy");
         return Some(EntryResult::LocallyBusy);
     }
     #[cfg(test)]

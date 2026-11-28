@@ -31,11 +31,14 @@ with cancellation-aware discovery obtained both temporary grants and
 recovered several exact originals. It reached the unchanged bridge
 deadline before the test demonstrated the full signed union on both sides.
 
-The Linux run at 1e736b2f passed the 26-case range and relay lane and the
-native linked Stage case. The five-client native case timed out waiting
-for a signed original in a local receiver's archive before reaching
-bridge verification. The earlier diagnostics identify the original
-but do not establish which phase or peer missed it.
+The hosted runs at 1e736b2f passed the native linked Stage case on both
+platforms and the 26-case range and relay lane on Linux. The Linux
+five-client case timed out waiting for an original in a local receiver's
+archive before reaching bridge verification. Its log could identify
+the original only. The Windows case reached the bridge. Exact fetches
+repeatedly reported `LocallyBusy`, and neither side confirmed its four
+missing records. The revised test output distinguishes row access,
+request preparation, and transport.
 
 The pinned Windows and Linux predecessor checks passed for both the
 linked rejoin and the range archive. Each older binary accepted its
