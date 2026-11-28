@@ -20,6 +20,15 @@ switch remains off.
 
 ## Combined focused Chat V2 history and vault recovery
 
+At 9a69779e, the focused five-client Windows native bridge passed. Each
+holder recovered four missing signed originals across the only remaining
+TCP connection with live receive parked. Both verified the nine exact
+originals, including their common parent. One holder reopened alone with
+the same signed union and visible messages. The 20–50-peer connected matrix
+and repeated acceptance on both platforms are still pending.
+The focused Linux job at 111919ff also passed the five-client bridge
+and linked Stage recovery on that earlier diagnostic checkpoint.
+
 At combined commit 5153b2ac, all 17 focused Windows App tests passed.
 They cover the funded 80-peer responder limit, original sweep approval,
 mutually exclusive storage claims, both indexed JOIN Stage formats,
