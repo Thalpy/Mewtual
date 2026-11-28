@@ -679,14 +679,17 @@ pub(super) fn recover(
                 .pool
                 .try_reserve(governance::codec::DECLARATION_FEE)?;
             let inventory = store.read_governance_inventory(&fee)?;
-            if inventory.seed.is_some() || inventory.stage.is_some() {
+            if inventory.seed.is_some() {
                 return Err(denied());
             }
             require_no_successor_evidence(store)?;
             let current = inventory.current.as_ref().ok_or_else(denied)?;
-            // Ordinary JOIN Stage recovery remains a separate owner
-            // increment. No duplicate/successor Stage is guessed away here.
             store.require_indexed_catalog_format(format, &current.1)?;
+            if let Some(stage) = &inventory.stage {
+                // Classification only: the typed joined pair below retains
+                // both objects until the common authorized JOIN settler.
+                store.require_indexed_catalog_format(format, &stage.1)?;
+            }
             exact_held(
                 &fixed(store, false, critical_namespaces::Slot::Current.name())?,
                 &current.0,
@@ -884,7 +887,7 @@ pub(super) fn recover(
     }))
 }
 
-fn require_no_successor_evidence(store: &ServerStore) -> Result<(), AppError> {
+pub(super) fn require_no_successor_evidence(store: &ServerStore) -> Result<(), AppError> {
     review_receive::require_no_claim_stage(store)?;
     review_receive::require_no_linked_claim_scratch(store)?;
     review_hold::require_no_scratch(store)?;

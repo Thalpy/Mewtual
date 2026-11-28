@@ -4879,6 +4879,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             }
             drop(current);
 
+            let registered_stage = matches!(
+                successor,
+                MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges)
+            ).then(|| {
+                use crate::store::critical_namespaces::Slot;
+                let current = third_dir.path().join(Slot::Current.name());
+                let stage = third_dir.path().join(Slot::Stage.name());
+                let current_bytes = std::fs::read(&current).unwrap();
+                assert!(!stage.exists());
+                // Exercise the registered-A1 cold path with its actual
+                // settled Welcome, Index, archive Head and duplicate Stage.
+                std::fs::write(&stage, &current_bytes).unwrap();
+                (current, stage, current_bytes)
+            });
             use crate::store::NativeTextJoinedStorage;
             let open = match successor {
                 MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges) =>
@@ -4888,6 +4902,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 _ => NativeTextJoinedStorage::open_for_native_startup,
             };
             let storage = open(third_dir.path(), SECRET, &mut third_rng, current_policy()).unwrap();
+            if let Some((current, stage, before)) = registered_stage {
+                assert_eq!(std::fs::read(current).unwrap(), before);
+                assert!(!stage.exists(), "the original indexed startup must retire its duplicate Stage");
+            }
             assert_eq!(
                 storage.recovered_join_registration_data().unwrap(),
                 Some(recipient)

@@ -151,18 +151,26 @@ fn ranges_history_physical_mounted_append_point_target_and_cold_reopen() {
     }
     let head = temp.path().join(DIRECTORY_NAME).join(INDEXED_HEAD_NAME);
     let selected = fs::read(&head).unwrap();
+    let key = zeroize::Zeroizing::new(store.keys.db_key().unwrap());
     drop(vault);
-    // No declaration claim covers this ordinary duplicate. This slice
-    // preserves/refuses it; it does not claim cold JOIN Stage settlement.
+    // A common ordinary duplicate keeps the very same selected Current and
+    // archive, including different encryption of the same authenticated
+    // plaintext. This is separate from the dedicated declaration claim path.
     let current = temp.path().join(Slot::Current.name());
     let catalog = fs::read(&current).unwrap();
     let generic_stage = temp.path().join(Slot::Stage.name());
-    fs::write(&generic_stage, &catalog).unwrap();
-    assert!(open(temp.path()).is_err());
-    assert_eq!(fs::read(&generic_stage).unwrap(), catalog);
+    let plain = zeroize::Zeroizing::new(
+        catcoms_crypto::unseal(&key, &crate::store::unframe(&catalog).unwrap()).unwrap(),
+    );
+    let duplicate_frame =
+        crate::store::frame(&catcoms_crypto::seal(&key, &plain, &mut rng).unwrap());
+    assert_ne!(duplicate_frame, catalog);
+    fs::write(&generic_stage, &duplicate_frame).unwrap();
+    let duplicate = open(temp.path()).unwrap();
+    assert!(!generic_stage.exists());
     assert_eq!(fs::read(&current).unwrap(), catalog);
     assert_eq!(fs::read(&head).unwrap(), selected);
-    fs::remove_file(&generic_stage).unwrap();
+    drop(duplicate);
     assert!(NativeTextJoinedStorage::open_for_native_startup(
         temp.path(),
         SECRET,

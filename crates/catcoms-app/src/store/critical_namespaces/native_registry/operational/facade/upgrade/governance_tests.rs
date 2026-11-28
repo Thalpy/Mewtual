@@ -1837,5 +1837,6 @@ fn native_governance_authenticated_invalid_seed_is_preserved() {
     }
 }
 
+mod indexed_join;
 mod ranges;
 mod relay;
