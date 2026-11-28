@@ -529,8 +529,10 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         }
         let state = app.state::<AppState>();
         if waiting.is_none() {
-            let Some(local) = source.member_work.try_background() else {
-                continue;
+            // Governing progress must survive another worker's periodic
+            // local turn. Queue once and release the permit before TCP.
+            let Some(local) = source.member_work.foreground(scope.clone()).await else {
+                return;
             };
             let Some((prepared, row)) = source.capture_joined(&state).await else {
                 continue;
@@ -551,8 +553,10 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             };
             waiting = Some(response);
         }
-        let Some(local) = source.member_work.try_background() else {
-            continue;
+        // Hold the paid reply while waiting; applying it rechecks the
+        // original request, selected parent and connection after the wait.
+        let Some(local) = source.member_work.foreground(scope.clone()).await else {
+            return;
         };
         let Some((prepared, row)) = source.capture_joined(&state).await else {
             continue;
@@ -907,10 +911,24 @@ async fn serve_governing<R: tauri::Runtime>(
         if !responder.is_current() {
             continue;
         }
-        let Some(local) = source.member_work.try_background() else {
+        // Keep one already admitted request behind local work. A lost
+        // requester or retired row still revokes it before any disk read.
+        let waiting = responder.cancellation_authority();
+        let local = tokio::select! {
+            biased;
+            _ = waiting.revoked() => continue,
+            local = source.member_work.foreground(source.negative()) => local,
+        };
+        let Some(local) = local else {
             continue;
         };
-        let Some(prepared) = source.capture(&app.state::<AppState>()).await else {
+        let state = app.state::<AppState>();
+        let prepared = tokio::select! {
+            biased;
+            _ = waiting.revoked() => continue,
+            prepared = source.capture(&state) => prepared,
+        };
+        let Some(prepared) = prepared else {
             continue;
         };
         let scope = source.negative();

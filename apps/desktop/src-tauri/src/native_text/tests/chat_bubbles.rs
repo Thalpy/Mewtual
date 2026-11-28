@@ -112,9 +112,11 @@ impl Desktop {
 
     async fn await_epoch(
         &self,
+        peer_label: &str,
         epoch: u64,
     ) -> catcoms_replication::chat::owner_header::OwnerHeaderId {
-        timeout(LOCAL_SELECTION, async {
+        let mut last = None;
+        let selected = timeout(LOCAL_SELECTION, async {
             loop {
                 let observed = self
                     .inspect_joined(|prepared, row, _, scope| {
@@ -124,16 +126,42 @@ impl Desktop {
                     })
                     .await;
                 if let Ok((head, current)) = observed {
-                    assert!(current <= epoch);
+                    assert!(
+                        current <= epoch,
+                        "{peer_label} passed expected epoch {epoch}"
+                    );
                     if current == epoch {
                         return head;
                     }
                 }
+                last = Some(observed);
                 SystemClock.sleep(Duration::from_millis(150)).await;
             }
         })
-        .await
-        .expect("installed native governing worker must apply each real Add")
+        .await;
+        if let Ok(head) = selected {
+            return head;
+        }
+
+        // Probe the mounted worker's actual outgoing lane only on failure.
+        // Preparing a route while waiting would compete for worker resources.
+        let route = timeout(
+            Duration::from_secs(3),
+            self.inspect_joined(|prepared, row, _, scope| {
+                prepared.prepare_governing_exchange(&row, scope).map(|_| ())
+            }),
+        )
+        .await;
+        let state = self.app.state::<AppState>();
+        let id = self.row["server"].as_u64().unwrap();
+        let worker = joined_work(&state, id)
+            .await
+            .joined_worker_generation
+            .load(Ordering::SeqCst);
+        panic!(
+            "{peer_label} failed to select epoch {epoch}, last selected {last:?}, \
+             original governing route {route:?}, worker generation {worker}"
+        );
     }
 
     async fn share(&self) -> Contact {
@@ -388,9 +416,13 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     let [author_left, holder_left, holder_right, author_right]: [Desktop; 4] = peers
         .try_into()
         .unwrap_or_else(|_| panic!("four independently joined native vaults"));
-    let selected_head = author_right.await_epoch(4).await;
-    for peer in [&author_left, &holder_left, &holder_right] {
-        assert_eq!(peer.await_epoch(4).await, selected_head);
+    let selected_head = author_right.await_epoch("author-right", 4).await;
+    for (label, peer) in [
+        ("author-left", &author_left),
+        ("holder-left", &holder_left),
+        ("holder-right", &holder_right),
+    ] {
+        assert_eq!(peer.await_epoch(label, 4).await, selected_head);
     }
     let left_writer = author_left.share().await;
     let right_writer = author_right.share().await;
