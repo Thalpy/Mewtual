@@ -37,6 +37,33 @@ retirement of the original file loan. The App checks cover exact birth
 catalog data and held-file custody, including replacement, truncation,
 growth, and in-place changes.
 
+## Discover current chat members over an existing connection
+
+The native Chat V2 preview can verify both current members on an attached
+TCP actor. It caches one signed card per selected head and keeps temporary
+ordinary-history grants under the same authenticated peer lifetime. The
+worker rotates candidates on its own bounded lane and reuses the next
+candidate while transport capacity is busy. A changed row or governing head
+retires the original grant. An explicit approval displaces a conflicting
+temporary grant. The collection reserves 192 KiB for its bounded control
+and joined state, including the new grants and native history sweep state.
+
+The focused App tests passed on Windows. Two genuine joined peers already
+connected by TCP discover each other, page the holder's history, and fetch
+an exact original with no saved contact approval. A conflicting explicit
+replacement cancels both the parked request and the old inventory grant.
+The test also verifies that passive discovery supplies no governing
+exchange. The Net delivery and sizing tests passed.
+
+The first Windows native run exposed a timeout in the ordinary joined
+publication control. The original outbox worker could give up its turn
+when another task held the row lock, then wait for its periodic retry.
+Publication now queues for a cancellation-aware local turn and releases
+the permit before transport. The native regression held the real row
+permit, observed the publication wait, then checked the original arrived
+over TCP and its outbox recorded submission. Both focused native tests
+passed on rerun. The Chat V2 shipping switch remains off.
+
 ## Reconnect to the original A1 founder after explicit approval
 
 The original joined row can remember a user-approved founder address after

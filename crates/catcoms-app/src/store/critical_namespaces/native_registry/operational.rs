@@ -66,6 +66,10 @@ pub use sources::{
     NativeTextSourceRetirementRefusal, NativeTextSourceRetirementStatus, NativeTextSources,
     NativeTextUiAddRetirement,
 };
+pub use sources::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
 mod ui_state;
 mod work_retirement;
 pub use work_retirement::{NativeTextWorkRetirement, NativeTextWorkRetirementPreparation};

@@ -11,7 +11,7 @@ The indexed default switch and larger quotas remain future work.
 [Storage draft](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
 
 The disabled Chat V2 joined source can discover missed IDs one bounded page
-at a time on an approved member's existing native connection. Discovery uses
+ at a time on an approved member's existing native connection. Discovery uses
 the peer's selected outbox and leaves fetching and admission to the existing
 exact-original path. The native recovery worker rotates through approved
 members, stages verified originals separately from the hot ledger, and
@@ -21,6 +21,12 @@ while the author is offline and still has an open Admission.
 The desktop also sweeps a holder's archive inventory. Each holder builds its
 bounded index locally and offers eligible IDs from a snapshot over the
 original approved connection.
+An attached native Chat V2 row can also verify both sides of an already open
+connection and retain a temporary ordinary-history grant. The native worker
+uses its own probe cadence and shares one signed card and authenticated
+session per row. It binds each grant to the actual Noise peer lifetime and
+the selected governing head. The archive, governing, and moderation
+authorities retain their existing checks.
 A separate founder-only read opens exact selected originals from this
 archive without recovering an in-flight archive write. It returns a paid
 page with the original runtime already restored. [Audit interface](INTERFACES.md).

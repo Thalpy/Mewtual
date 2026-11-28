@@ -1,0 +1,210 @@
+//! Passive member discovery belongs to the original native joined worker.
+//! Its bounded network waits do not occupy ordinary history or review work.
+use super::*;
+use catcoms_app::store::NativeTextJoinedDiscovery;
+use catcoms_net::NativeChatMemberDependencyRequests;
+use catcoms_rt::PeerId;
+use catcoms_sync::owner_v2::OpenedV2MemberDiscovery;
+use std::time::Duration;
+
+const TURN: Duration = Duration::from_millis(750);
+const INGRESS_TURN: Duration = Duration::from_millis(100);
+const REQUEST: Duration = Duration::from_secs(2);
+
+pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
+    let state = app.state::<AppState>();
+    let mut stop = source.negative();
+    // Only this already installed native Text V2 row opts in. Every
+    // authenticated peer on its own attached TCP actor is a candidate.
+    // This policy makes no address or sibling-socket distinction.
+    let (session, requests) = loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return,
+            _ = SystemClock.sleep(TURN) => {},
+        }
+        let Some(local) = source.member_work().try_background() else {
+            continue;
+        };
+        let Some((prepared, row)) = source.capture_joined(&state).await else {
+            continue;
+        };
+        let caller = stop.clone();
+        let attached = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            prepared.open_member_discovery(&row, &caller)
+        })
+        .await;
+        match attached {
+            Ok(Ok(value)) => break value,
+            Err(_) => return,
+            Ok(Err(_)) => {}
+        }
+    };
+    let session = Arc::new(session);
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => {},
+        _ = serve(&state, source, session.clone(), requests) => {},
+        _ = scan(&state, source, session) => {},
+    }
+}
+
+async fn serve(
+    state: &AppState,
+    source: &Arc<Source>,
+    session: Arc<NativeTextJoinedDiscovery>,
+    mut requests: NativeChatMemberDependencyRequests,
+) {
+    while let Some(incoming) = requests.next().await {
+        if !incoming
+            .current_data()
+            .is_some_and(|(_, wire)| OpenedV2MemberDiscovery::recognizes(wire))
+        {
+            continue;
+        }
+        SystemClock.sleep(INGRESS_TURN).await;
+        if incoming.current_data().is_none() {
+            continue;
+        }
+        let Some(local) = source.member_work().try_background() else {
+            continue;
+        };
+        let Some((prepared, row)) = source.capture_joined(state).await else {
+            continue;
+        };
+        let session = session.clone();
+        let caller = source.negative();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            prepared.serve_discovery_probe(&row, &session, incoming, caller, &mut OsCryptoRng)
+        })
+        .await;
+    }
+}
+
+async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoinedDiscovery>) {
+    let mut cursor = ProbeCursor::default();
+    loop {
+        SystemClock.sleep(TURN).await;
+        let Some(peer) = cursor.pick(|after| session.next_connected_after(after)) else {
+            continue;
+        };
+        let Some(local) = source.member_work().try_background() else {
+            continue;
+        };
+        let Some((prepared, row)) = source.capture_joined(state).await else {
+            continue;
+        };
+        let caller = source.negative();
+        let original = session.clone();
+        let Ok(Ok(())) = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            prepared.refresh_discovery_card(&row, &original, &caller)
+        })
+        .await
+        else {
+            continue;
+        };
+
+        let Some(local) = source.member_work().try_background() else {
+            continue;
+        };
+        let Some((prepared, row)) = source.capture_joined(state).await else {
+            continue;
+        };
+        let original = session.clone();
+        let caller = source.negative();
+        let prepared = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            prepared.prepare_discovery_probe(&row, &original, peer, caller, &mut OsCryptoRng)
+        })
+        .await;
+        let probe = match prepared {
+            Ok(Ok(probe)) => probe,
+            Ok(Err(V2MemberSaveRefusal::Busy)) => continue,
+            Ok(Err(_)) => {
+                cursor.complete();
+                continue;
+            }
+            Err(_) => return,
+        };
+        // No native row permit or metadata guard crosses the wait. Net keeps
+        // its lower permit through an eventual response or actual failure.
+        let reply = tokio::select! {
+            _ = SystemClock.sleep(REQUEST) => Err(catcoms_rt::TransportError::Timeout(peer)),
+            reply = probe.receive() => reply,
+        };
+        cursor.on_transport(&reply);
+        let Ok(reply) = reply else {
+            continue;
+        };
+        let Some(local) = source.member_work().try_background() else {
+            continue;
+        };
+        let Some((prepared, row)) = source.capture_joined(state).await else {
+            continue;
+        };
+        let original = session.clone();
+        let caller = source.negative();
+        let _ = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            prepared.accept_discovery_reply(&row, &original, reply, &caller)
+        })
+        .await;
+    }
+}
+
+#[derive(Default)]
+struct ProbeCursor {
+    previous: Option<PeerId>,
+    pending: Option<PeerId>,
+}
+
+impl ProbeCursor {
+    /// A timed-out observer can leave the lower slot occupied. Keep the
+    /// actual next peer through Busy, even if the sorted snapshot changes.
+    fn pick(&mut self, next: impl FnOnce(Option<PeerId>) -> Option<PeerId>) -> Option<PeerId> {
+        self.pending = self.pending.or_else(|| next(self.previous));
+        self.pending
+    }
+
+    fn complete(&mut self) {
+        self.previous = self.pending.take();
+    }
+
+    fn on_transport<T>(&mut self, reply: &Result<T, catcoms_rt::TransportError>) {
+        if !matches!(reply, Err(catcoms_rt::TransportError::Busy)) {
+            self.complete();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use catcoms_rt::TransportError;
+
+    #[test]
+    fn passive_discovery_busy_lower_slot_cannot_skip_the_next_peer() {
+        let silent = PeerId::from_u64(1);
+        let healthy = PeerId::from_u64(3);
+        let arriving = PeerId::from_u64(2);
+        let mut cursor = ProbeCursor::default();
+        assert_eq!(cursor.pick(|_| Some(silent)), Some(silent));
+        cursor.on_transport::<()>(&Err(TransportError::Timeout(silent)));
+        assert_eq!(cursor.pick(|_| Some(healthy)), Some(healthy));
+        for _ in 0..50 {
+            cursor.on_transport::<()>(&Err(TransportError::Busy));
+            assert_eq!(cursor.pick(|_| Some(arriving)), Some(healthy));
+        }
+        cursor.on_transport(&Ok(()));
+        assert_eq!(
+            cursor.pick(|previous| {
+                assert_eq!(previous, Some(healthy));
+                Some(arriving)
+            }),
+            Some(arriving)
+        );
+    }
+}

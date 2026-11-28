@@ -241,7 +241,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             self.with_member_receiver(selection, &caller, |source| {
                 let (peer, wire) = request.current_data().ok_or(Refusal::Cancelled)?;
                 let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
-                let (admission, approval) = source.require_history_peer(selection, peer)?;
+                let (admission, approval) =
+                    source.require_history_peer(selection, peer, &connection)?;
                 let fee = source
                     .metadata
                     .reserve_join_node(REPLY_FEE)

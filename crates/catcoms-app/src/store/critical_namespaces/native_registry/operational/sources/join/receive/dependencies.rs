@@ -405,13 +405,18 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             provider,
         };
         let observation = exchange.observe_route();
+        let connection = exchange.observe_connection();
         let (request, approval, observed, auth, fee) =
             self.with_member_receiver(selection, &caller, |source| {
                 if !observation.is_current_cached() {
                     return Err(Refusal::Stale);
                 }
                 let approval = if provenance.requires_holder_approval() {
-                    Some(source.require_history_peer(selection, provider)?.1)
+                    Some(
+                        source
+                            .require_history_peer(selection, provider, &connection)?
+                            .1,
+                    )
                 } else {
                     None
                 };
@@ -788,7 +793,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     provider: source.node.local_peer_data(),
                 };
                 let approval = if archive_relay {
-                    Some(source.require_history_peer(selection, requester)?.1)
+                    let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
+                    Some(
+                        source
+                            .require_history_peer(selection, requester, &connection)?
+                            .1,
+                    )
                 } else {
                     None
                 };

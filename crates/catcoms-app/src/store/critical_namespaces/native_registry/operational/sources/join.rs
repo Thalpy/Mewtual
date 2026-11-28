@@ -32,8 +32,8 @@ use catcoms_replication::chat::owner_facts::OwnerFactId;
 use catcoms_replication::chat::owner_header::OwnerHeaderId;
 use catcoms_replication::chat::{owner_header::OwnerBodyId, owner_state::transition::ReplayMath};
 use catcoms_rt::{
-    Clock, NativeChatKeyEnds, NativeChatKeyPurpose, NativeChatSourceClose, NativeChatUiCommand,
-    PeerId, RequestAuthority, RequestCancellation, SystemClock,
+    Clock, ConnectionLease, NativeChatKeyEnds, NativeChatKeyPurpose, NativeChatSourceClose,
+    NativeChatUiCommand, PeerId, RequestAuthority, RequestCancellation, SystemClock,
 };
 use catcoms_sync::{
     ClosedV2JoinedNode, NativeV2JoinKeyEntry, V2JoinedRuntimeInputs, V2PendingJoinContextData,
@@ -43,6 +43,10 @@ use std::{
     sync::{OnceLock, Weak},
     time::Duration,
 };
+
+pub const MAX_NATIVE_HISTORY_PEERS: usize =
+    MAX_APPROVED_MEMBER_PEERS + receive::PASSIVE_DISCOVERY_PEERS;
+pub const NATIVE_HISTORY_SWEEP_METADATA_BYTES: usize = 256;
 use tokio::sync::watch;
 
 mod publication;
@@ -62,6 +66,9 @@ pub use receive::{
     NativeTextJoinedMemberIngressPreparation, NativeTextJoinedMemberLedger,
     NativeTextJoinedMemberProjection, NativeTextJoinedMemberReceiver,
     NativeTextJoinedReceivedOriginal,
+};
+pub use receive::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
 };
 mod reconnect;
 pub use receive::NativeTextJoinedSavedContactApprovals;
@@ -128,6 +135,8 @@ pub(super) fn invoice<R: CryptoRngCore>() -> usize {
         + 2 * std::mem::size_of::<NativeChatKeyEnds>()
         + std::mem::size_of::<JoinedRowSelection>() + 512 // bounded original row name and its handles
         + MAX_APPROVED_MEMBER_PEERS * 1024 // one approval watch and its waiters per installed contact
+        + receive::PASSIVE_DISCOVERY_PEERS * 1024 // independently retained native peer proof and watch
+        + 2 * MAX_NATIVE_HISTORY_PEERS * NATIVE_HISTORY_SWEEP_METADATA_BYTES // two bounded native inventory lanes per peer
         + 4096 // original joined Source counter, cuts, and their Arc allocations
         + 6 * std::mem::size_of::<usize>()
 }
@@ -697,8 +706,9 @@ struct JoinedRowSelection {
     request: [u8; 32],
     member_outbox: MemberOutboxContextId,
     scope: Arc<Scope>,
-    retired: AtomicBool,
+    retired: Arc<AtomicBool>,
     governing_peers: Mutex<[Option<InstalledMemberPeer>; MAX_APPROVED_MEMBER_PEERS]>,
+    passive_history_peers: Mutex<receive::PassiveHistoryPeers>,
     archive_relay: Mutex<receive::ArchiveRelayState>,
     contact_approval_generation: Mutex<watch::Sender<bool>>,
     contact_forget_generation: Mutex<watch::Sender<bool>>,
@@ -821,6 +831,14 @@ impl NativeTextJoinedRowSelection {
             })
             .or_else(|| peers.iter().position(Option::is_none))
             .ok_or_else(refused)?;
+        // Keep the explicit→passive lock order used by proof admission. An
+        // explicit replacement must retire a conflicting parked grant
+        // before exposing the replacement identity to the history reader.
+        self.original
+            .passive_history_peers
+            .try_lock()
+            .map_err(|_| refused())?
+            .retire_conflicts(original.peer, original.admission);
         if peers[index]
             .as_ref()
             .is_none_or(|slot| slot.contact.admission != original.admission)
@@ -921,9 +939,11 @@ impl NativeTextJoinedRowSelection {
     fn approved_history_peer(
         &self,
         peer: PeerId,
+        connection: &ConnectionLease,
         selected: &ReplayMath,
     ) -> Option<(OwnerBodyId, RequestCancellation)> {
-        self.original
+        let approved = self
+            .original
             .governing_peers
             .try_lock()
             .ok()?
@@ -937,7 +957,16 @@ impl NativeTextJoinedRowSelection {
                     slot.contact.admission,
                     RequestCancellation::new(slot.live.subscribe(), None),
                 )
-            })
+            });
+        // The explicit path remains available even if the independent
+        // passive discovery table is temporarily locked.
+        approved.or_else(|| {
+            self.original
+                .passive_history_peers
+                .try_lock()
+                .ok()?
+                .approved(peer, connection, selected)
+        })
     }
 
     /// Bounded candidates for the automatic history worker. Each exchange
@@ -946,14 +975,27 @@ impl NativeTextJoinedRowSelection {
         if !self.is_current_cached() {
             return Some(Vec::new());
         }
-        let peers = self.original.governing_peers.try_lock().ok()?;
-        Some(
-            peers
-                .iter()
-                .flatten()
-                .map(|slot| slot.contact.peer)
-                .collect(),
-        )
+        let mut peers: Vec<_> = self
+            .original
+            .governing_peers
+            .try_lock()
+            .ok()?
+            .iter()
+            .flatten()
+            .map(|slot| slot.contact.peer)
+            .collect();
+        // This short lock only reads cached negatives. There is no member
+        // lookup, key work or I/O under it. A complete snapshot avoids
+        // retiring healthy pages merely because a new grant just arrived.
+        if let Ok(mut passive) = self.original.passive_history_peers.lock() {
+            passive.prune();
+            for peer in passive.live_peers() {
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+        }
+        Some(peers)
     }
 
     #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -967,6 +1009,16 @@ impl NativeTextJoinedRowSelection {
             admission: OwnerBodyId::from_bytes(*admission.as_bytes()),
         })
         .unwrap();
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn restore_history_contact_for_test(
+        &self,
+        peer: PeerId,
+        admission: OwnerBodyId,
+    ) {
+        self.install_governing_peer(ApprovedMemberPeer { peer, admission }, true)
+            .unwrap();
     }
 
     fn governing_connection(
@@ -1135,8 +1187,9 @@ impl<R: CryptoRngCore> MountedNode<R> {
                     request: data.request,
                     member_outbox,
                     scope: scope.clone(),
-                    retired: AtomicBool::new(false),
+                    retired: Arc::new(AtomicBool::new(false)),
                     governing_peers: Mutex::new(std::array::from_fn(|_| None)),
+                    passive_history_peers: Mutex::new(receive::PassiveHistoryPeers::default()),
                     archive_relay: Mutex::new(receive::ArchiveRelayState::default()),
                     contact_approval_generation: Mutex::new(watch::channel(false).0),
                     contact_forget_generation: Mutex::new(watch::channel(false).0),

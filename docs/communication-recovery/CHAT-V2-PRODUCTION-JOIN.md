@@ -735,3 +735,45 @@ live Admission at the actual selected head before attempting a route. Both
 peers need an authenticated live connection before history recovery starts.
 **Forget saved contacts** clears the disk record and revokes pending restored
 work. A later governing head needs a fresh contact approval for cold startup.
+
+## Discover members on existing authenticated connections
+
+The passive discovery exchange proves that both connection endpoints hold
+current Admissions in the same selected group. The request and reply use
+separate keys derived from the selected Profile, governing Header, epoch,
+and ordered transport peers. The encrypted reply binds the exact request.
+Each side also checks the signed contact against the expected Noise peer.
+Only a verified current requester receives a reply. The encrypted proof
+includes a signed listener port. Discovery does not use it to dial.
+
+The Sync exchange is independent of native dispatch. Native must capture
+the original authenticated connection and current row through verification
+and reply delivery. It must reuse one paid current signed proof per row and
+governing head. An incoming request cannot request a new signature. Any
+discovered contact should expire with its original connection, membership,
+or row. This is for ordinary history on existing connections. It grants no
+standing address approval or access to removed-member review.
+
+The native transport reserves kind 34 with a 256-byte ceiling in each
+direction. The request and response share an isolated discovery budget with
+one live request per driver and eight across the process. Each original
+native actor owns a separate outbound slot, and discovery admission returns
+no addresses or dial capability. A client unaware of kind 34 treats it as
+unknown. The native joined worker uses this lane on the attached row when
+Chat V2 is selected. The released desktop keeps Chat V2 off. The existing
+Noise peer lease covers all sibling sockets
+in its uninterrupted lifetime. Use it only under a policy authorizing the
+peer as a whole. A policy tied to a particular route needs narrower proof.
+
+The joined worker allows up to 64 temporary ordinary-history contacts,
+keeps a separate cadence for discovery, and holds up to eight ordinary
+history pages. A busy lower probe keeps its next candidate until the
+transport can attempt it. A conflicting explicit approval invalidates the
+older temporary grant, including a parked reply. Forget saved contacts
+clears the standing record. Independently verified peers already connected
+can still serve ordinary history.
+
+The initial exchange requires the same selected head and epoch on both
+sides. Peers with different heads still use the existing governing recovery
+route. Native integration and mixed-version acceptance need to pass before
+release.

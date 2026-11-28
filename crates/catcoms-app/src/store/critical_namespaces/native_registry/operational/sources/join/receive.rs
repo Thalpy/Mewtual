@@ -41,6 +41,7 @@ mod archive_discovery;
 mod contact;
 mod contact_recovery;
 mod dependencies;
+mod discovery;
 mod founder_consent;
 mod governing;
 mod history_discovery;
@@ -53,6 +54,10 @@ pub use dependencies::{
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyExchange,
     NativeTextJoinedDependencyProvider, NativeTextJoinedDependencyResponse,
 };
+pub use discovery::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+};
+pub(super) use discovery::{PassiveHistoryPeers, PASSIVE_DISCOVERY_PEERS};
 pub(super) use founder_consent::FounderRouteConsentState;
 pub use founder_consent::{
     NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,

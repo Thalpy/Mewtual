@@ -29,9 +29,11 @@ original Remove before selecting an effect. Version 1 private headers
 provide no public case transition evidence.
 
 Chat V2 history discovery can reveal IDs and the scanned ordinal range of a
-current member's outbox to a peer with an explicitly approved signed contact
-and the current channel exporter. The native Source binds contact Admission
-and original connection into admission and revocation. The service reads one
+current member's outbox to an authorized current peer with the channel
+exporter. Authorization can come from an explicitly approved contact or a
+temporary passive proof on the original attached native actor. The native
+Source binds the contact Admission and original authenticated peer lifetime
+into admission and revocation. The service reads one
 paid window and excludes other channels, Admissions and Held originals.
 Replies authenticate only that request and offer no proof of global absence,
 authorization to write, or remote custody. The receiver verifies signed

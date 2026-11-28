@@ -443,7 +443,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 if !observation.is_current_cached() {
                     return Err(Refusal::Stale);
                 }
-                let (admission, approval) = source.require_history_peer(selection, provider)?;
+                let (admission, approval) =
+                    source.require_history_peer(selection, provider, &connection)?;
                 if previous.is_some_and(|previous| {
                     !previous.is_current(selection)
                         || previous.admission != admission
@@ -601,7 +602,11 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Err(Refusal::Stale);
         }
         let page = self.with_member_receiver(selection, caller, |source| {
-            if source.require_history_peer(selection, query.peer)?.0 != query.admission {
+            if source
+                .require_history_peer(selection, query.peer, &query.connection)?
+                .0
+                != query.admission
+            {
                 return Err(Refusal::Stale);
             }
             let access = source
@@ -655,7 +660,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         let (reply, approval, observed, auth, fee) =
             self.with_member_receiver(selection, &caller, |source| {
                 let (requester, wire) = request.current_data().ok_or(Refusal::Cancelled)?;
-                let (_, approval) = source.require_history_peer(selection, requester)?;
+                let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
+                let (_, approval) =
+                    source.require_history_peer(selection, requester, &connection)?;
                 let fee = source
                     .metadata
                     .reserve_join_node(REPLY_FEE)
@@ -719,6 +726,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         &self,
         selection: &NativeTextJoinedRowSelection,
         peer: PeerId,
+        connection: &ConnectionLease,
     ) -> Result<(OwnerBodyId, RequestCancellation), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let replay = self
@@ -727,7 +735,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .map_err(|_| Refusal::Unavailable)?
             .replay_data();
         selection
-            .approved_history_peer(peer, replay)
+            .approved_history_peer(peer, connection, replay)
             .ok_or(Refusal::Stale)
     }
 

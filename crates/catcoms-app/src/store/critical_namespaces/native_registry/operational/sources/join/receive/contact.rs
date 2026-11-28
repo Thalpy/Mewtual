@@ -10,6 +10,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
     ) -> Result<[u8; V2_MEMBER_CONTACT_BYTES], V2MemberSaveRefusal> {
+        self.sign_contact_for_selected_head(selection, caller)
+            .map(|(card, _)| card)
+    }
+
+    pub(super) fn sign_contact_for_selected_head(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+    ) -> Result<([u8; V2_MEMBER_CONTACT_BYTES], (OwnerHeaderId, u64)), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let mut ends = NativeChatKeyEnds::new();
         self.original
@@ -89,12 +98,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     self.original
                         .require_current(caller)
                         .map_err(|_| Refusal::Cancelled)?;
-                    node.sign_member_contact_native(
-                        prefix,
-                        (&peer, port),
-                        (&native, &mut cut, &mut ends),
-                    )
-                    .map_err(|_| Refusal::Failed)
+                    let card = node
+                        .sign_member_contact_native(
+                            prefix,
+                            (&peer, port),
+                            (&native, &mut cut, &mut ends),
+                        )
+                        .map_err(|_| Refusal::Failed)?;
+                    let (head, _, epoch) = node.selected_join_data().map_err(|_| Refusal::Stale)?;
+                    Ok((card, (head, epoch)))
                 },
             )?
         };
