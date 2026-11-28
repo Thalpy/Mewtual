@@ -126,6 +126,10 @@ pub use critical_namespaces::{
     NativeTextJoinedDelivery, NativeTextJoinedExchange, NativeTextJoinedInstallation,
 };
 pub use critical_namespaces::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
+pub use critical_namespaces::{
     NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberSaveJob,
 };
 pub use critical_namespaces::{

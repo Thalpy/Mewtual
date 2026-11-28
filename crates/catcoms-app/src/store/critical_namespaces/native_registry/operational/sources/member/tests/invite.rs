@@ -107,6 +107,11 @@ fn mounted_join_request_applies_the_next_governing_add_under_its_original_row() 
 }
 
 #[test]
+fn mounted_passive_discovery_grants_only_ordinary_history_on_the_original_tcp() {
+    run_mounted_successor(MountedSuccessor::PassiveRelay);
+}
+
+#[test]
 fn mounted_history_discovers_disconnected_originals_and_covers_their_archive() {
     run_mounted_successor(MountedSuccessor::MissedHistory);
 }
@@ -184,6 +189,7 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountedSuccessor {
+    PassiveRelay,
     OfflineDelivery,
     MissedHistory,
     Remove,
@@ -485,6 +491,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, None) => 0xe760,
         (true, _) => 0xe770,
         (false, Some(MountedSuccessor::OfflineDelivery)) => 0xe780,
+        (false, Some(MountedSuccessor::PassiveRelay)) => 0xe890,
         (false, Some(MountedSuccessor::Remove)) => 0xe790,
         (false, Some(MountedSuccessor::RemovedReview)) => 0xe830,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
@@ -1351,7 +1358,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             )).unwrap());
             return;
         }
-        if successor == Some(MountedSuccessor::OfflineDelivery) {
+        if matches!(
+            successor,
+            Some(MountedSuccessor::OfflineDelivery | MountedSuccessor::PassiveRelay)
+        ) {
             let create = original.action_id_data();
             let edit = Body::Edit {
                 create,
@@ -4026,8 +4036,85 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .unwrap().is_none());
                 let peer = local_transport.0;
                 let holder_contact = recovered_row().sign_member_contact(&selection, &fresh).unwrap();
-                let proof = third_row().prepare_member_contact(&third_selection, &holder_contact, host, fresh.clone())
-                    .unwrap().connect_for_contact_approval(&scheduler, third_selection.capture_contact_consent().unwrap()).await.unwrap();
+                let connect = || async {
+                    third_row().prepare_member_contact(&third_selection, &holder_contact, host, fresh.clone())
+                        .unwrap().connect_for_contact_approval(&scheduler, third_selection.capture_contact_consent().unwrap()).await.unwrap()
+                };
+                let proof = connect().await;
+                let proof = if successor == MountedSuccessor::PassiveRelay {
+                    // Authorize the actual TCP connection without installing a
+                    // manual or persisted history approval on either row.
+                    drop(proof);
+                    assert!(third_selection.history_peer_candidates().unwrap().is_empty());
+                    assert!(selection.history_peer_candidates().unwrap().is_empty());
+                    let (discover_c, _requests_c) = third_row().open_member_discovery(&third_selection, &fresh).unwrap();
+                    let (discover_b, mut requests_b) = recovered_row().open_member_discovery(&selection, &fresh).unwrap();
+                    third_row().refresh_discovery_card(&third_selection, &discover_c, &fresh).unwrap();
+                    recovered_row().refresh_discovery_card(&selection, &discover_b, &fresh).unwrap();
+                    let probe = third_row().prepare_discovery_probe(&third_selection, &discover_c, peer, fresh.clone(), &mut third_rng).unwrap();
+                    let serve_probe = async {
+                        let incoming = requests_b.next().await.unwrap();
+                        recovered_row().serve_discovery_probe(&selection, &discover_b, incoming, fresh.clone(), &mut history_rng).unwrap();
+                    };
+                    let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(probe.receive(), serve_probe) }).await.unwrap();
+                    third_row().accept_discovery_reply(&third_selection, &discover_c, reply.unwrap(), &fresh).unwrap();
+                    assert_eq!(third_selection.history_peer_candidates().unwrap(), [peer]);
+                    let card = catcoms_sync::V2MemberContactData::decode(&contact).unwrap();
+                    let third_peer = catcoms_rt::PeerId::new(*blake3::hash(card.address_data().0).as_bytes());
+                    assert_eq!(selection.history_peer_candidates().unwrap(), [third_peer]);
+                    assert!(third_row().read_member_contact_approvals(&third_selection, &fresh).unwrap().is_empty());
+                    assert!(recovered_row().read_member_contact_approvals(&selection, &fresh).unwrap().is_empty());
+                    assert!(third_row().prepare_governing_exchange(&third_selection, fresh.clone()).is_err());
+
+                    assert!((0..=256).any(|_| recovered_row()
+                        .maintain_archive_relay_catalogue(&selection, channel, &fresh).unwrap()));
+                    let mut holder = recovered_row().attach_dependency_provider(&selection, fresh.clone()).unwrap();
+                    let inventory = third_row().prepare_archive_history_exchange(
+                        &third_selection, channel, peer, fresh.clone(), &mut third_rng,
+                    ).unwrap();
+                    let serve_inventory = async {
+                        let incoming = holder.next().await.unwrap();
+                        recovered_row().serve_dependency_request(&selection, channel, incoming, fresh.clone(), &mut history_rng).unwrap();
+                    };
+                    let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(inventory.receive(), serve_inventory) }).await.unwrap();
+                    let offer = third_row().open_history_response(&third_selection, reply.unwrap(), &fresh).unwrap();
+                    assert!((0..8).any(|index| offer.action_at(index) == Some(action)));
+                    let probe = third_row().prepare_discovered_original(
+                        &third_selection, &offer, action, fresh.clone(), &mut third_rng,
+                    ).unwrap();
+                    let serve_original = async {
+                        let incoming = holder.next().await.unwrap();
+                        recovered_row().serve_dependency_request(&selection, channel, incoming, fresh.clone(), &mut history_rng).unwrap();
+                    };
+                    let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(probe.receive(), serve_original) }).await.unwrap();
+                    let original = third_row().prepare_discovered_archive(&third_selection, reply.unwrap(), fresh.clone()).unwrap().unwrap();
+                    assert_eq!(original.original_digest_for_test(), digest);
+                    let parked = third_row().prepare_archive_relay_exchange(
+                        &third_selection, channel, peer, action, fresh.clone(), &mut third_rng,
+                    ).unwrap();
+                    // Model a separately trusted manual identity for the same
+                    // live Admission. The old passive grant loses its parked
+                    // request before this replacement can be used. The fixture's
+                    // following explicit equal contact save clears the test restore.
+                    let replacement = catcoms_rt::PeerId::from_u64(0xe893);
+                    let current_admission = catcoms_sync::V2MemberContactData::decode(&holder_contact)
+                        .unwrap().admission_data();
+                    third_selection.restore_history_contact_for_test(replacement, current_admission);
+                    assert_eq!(third_selection.history_peer_candidates().unwrap(), [replacement]);
+                    assert!(matches!(parked.receive().await, Err(catcoms_rt::TransportError::Cancelled)));
+                    assert!(third_row().prepare_archive_relay_exchange(
+                        &third_selection, channel, peer, action, fresh.clone(), &mut third_rng,
+                    ).is_err());
+                    assert!(third_row().prepare_discovered_original(
+                        &third_selection, &offer, action, fresh.clone(), &mut third_rng,
+                    ).is_err());
+                    drop((discover_b, discover_c, holder, original, offer));
+                    assert_eq!(third_selection.history_peer_candidates().unwrap(), [replacement]);
+                    assert!(selection.history_peer_candidates().unwrap().is_empty());
+                    connect().await
+                } else {
+                    proof
+                };
                 third_row().remember_member_contact(
                     &third_selection, holder_contact, proof, &fresh, &mut third_rng,
                 ).unwrap();

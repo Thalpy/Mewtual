@@ -2,8 +2,8 @@
 use super::sources::NativeTextSourceRetirementRefusal;
 use super::*;
 use catcoms_net::{
-    MeshConnectionDial, MeshService, NativeChatJoinIngress, NativeChatMemberDependencies,
-    NativeChatMemberIngress, NativeTcpPreparation,
+    MeshConnectionDial, MeshService, NativeChatDiscovery, NativeChatJoinIngress,
+    NativeChatMemberDependencies, NativeChatMemberIngress, NativeTcpPreparation,
 };
 use catcoms_rt::{MeshTransport, PeerId};
 use std::sync::{Mutex, TryLockError};
@@ -21,6 +21,7 @@ struct Attempt {
     members: Option<NativeChatMemberIngress>,
     dependencies: Option<NativeChatMemberDependencies>,
     governing: Option<NativeChatJoinIngress>,
+    discovery: Option<NativeChatDiscovery>,
     dial: Option<MeshConnectionDial>,
     listener: Option<([u8; 38], u16)>,
     #[cfg(test)]
@@ -104,6 +105,7 @@ impl Transport {
                 members: None,
                 dependencies: None,
                 governing: None,
+                discovery: None,
                 dial: None,
                 listener: None,
                 #[cfg(test)]
@@ -123,6 +125,7 @@ impl Transport {
                     attempt.members = service.native_chat_member_ingress();
                     attempt.dependencies = service.native_chat_member_dependencies();
                     attempt.governing = service.native_chat_governing_ingress();
+                    attempt.discovery = service.native_chat_discovery();
                     attempt.dial = Some(service.capture_connection_dial());
                     attempt.state = State::Idle(Box::new(service));
                 }
@@ -204,6 +207,18 @@ impl Transport {
             .as_ref()
             .filter(|attempt| matches!(attempt.state, State::Attached))
             .and_then(|attempt| attempt.governing.clone())
+            .ok_or_else(refused)
+    }
+
+    /// Discovery is available only after the original native actor belongs
+    /// to an attached row, never while the invitation loan owns it.
+    pub(super) fn capture_attached_discovery(&self) -> Result<NativeChatDiscovery, AppError> {
+        self.attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Attached))
+            .and_then(|attempt| attempt.discovery.clone())
             .ok_or_else(refused)
     }
 

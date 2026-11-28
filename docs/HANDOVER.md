@@ -1,5 +1,24 @@
 # Mewtual; Handover
 
+## Discover current chat members over an existing connection
+
+The native Chat V2 preview can verify both current members on an attached
+TCP actor. It caches one signed card per selected head and keeps temporary
+ordinary-history grants under the same authenticated peer lifetime. The
+worker rotates candidates on its own bounded lane and reuses the next
+candidate while transport capacity is busy. A changed row or governing head
+retires the original grant. An explicit approval displaces a conflicting
+temporary grant. The collection reserves 192 KiB for its bounded control
+and joined state, including the new grants and native history sweep state.
+
+The focused App tests passed on Windows. Two genuine joined peers already
+connected by TCP discover each other, page the holder's history, and fetch
+an exact original with no saved contact approval. A conflicting explicit
+replacement cancels both the parked request and the old inventory grant.
+The test also verifies that passive discovery supplies no governing
+exchange. The Net delivery and sizing tests passed. The desktop worker's
+focused native validation remains open, and the shipping switch is off.
+
 ## Reconnect to the original A1 founder after explicit approval
 
 The original joined row can remember a user-approved founder address after

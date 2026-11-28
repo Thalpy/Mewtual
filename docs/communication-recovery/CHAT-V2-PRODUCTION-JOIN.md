@@ -758,13 +758,22 @@ The native transport reserves kind 34 with a 256-byte ceiling in each
 direction. The request and response share an isolated discovery budget with
 one live request per driver and eight across the process. Each original
 native actor owns a separate outbound slot, and discovery admission returns
-no addresses or dial capability. The oldest compatible binary treats the
-new kind as unknown. The current receiver has no desktop discovery
-subscriber yet. The existing Noise peer lease covers all sibling sockets
+no addresses or dial capability. A client unaware of kind 34 treats it as
+unknown. The native joined worker uses this lane on the attached row when
+Chat V2 is selected. The released desktop keeps Chat V2 off. The existing
+Noise peer lease covers all sibling sockets
 in its uninterrupted lifetime. Use it only under a policy authorizing the
 peer as a whole. A policy tied to a particular route needs narrower proof.
 
+The joined worker allows up to 64 temporary ordinary-history contacts,
+keeps a separate cadence for discovery, and holds up to eight ordinary
+history pages. A busy lower probe keeps its next candidate until the
+transport can attempt it. A conflicting explicit approval invalidates the
+older temporary grant, including a parked reply. Forget saved contacts
+clears the standing record. Independently verified peers already connected
+can still serve ordinary history.
+
 The initial exchange requires the same selected head and epoch on both
 sides. Peers with different heads still use the existing governing recovery
-route. Fair candidate rotation, native transport acceptance and mixed-version
-behavior need to be verified before this path is enabled.
+route. Native integration and mixed-version acceptance need to pass before
+release.

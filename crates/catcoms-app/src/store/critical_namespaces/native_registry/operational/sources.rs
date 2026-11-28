@@ -38,6 +38,10 @@ pub use join::{
     NativeTextJoinedRowSelection, NativeTextJoinedSavedContactApprovals,
     NativeTextJoinedSelectionPreparation,
 };
+pub use join::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
 mod member;
 mod network;
 mod recovered_founder;
@@ -61,7 +65,9 @@ pub use retirement::{
 pub use ui_add_retirement::NativeTextUiAddRetirement;
 
 const MAX_SOURCES: usize = 64;
-const CONTROL_BYTES: usize = 64 * 1024;
+// The collection owns a single joined row. Pay its discovery grants and
+// native sweep state here, alongside the original mounted-join invoice.
+const CONTROL_BYTES: usize = 192 * 1024;
 const ENTRY_BYTES: usize = 512 * 1024;
 
 /// Original affine-entry book. Captures keep only Weak; any temporary strong

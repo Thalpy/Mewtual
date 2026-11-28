@@ -1,5 +1,6 @@
 //! Native connected request dispatch for the exact mounted row.
 mod contact_recovery;
+mod discovery;
 mod history;
 
 use super::*;
@@ -450,6 +451,7 @@ async fn start_dependencies<R: tauri::Runtime>(
                     history::recover(&app, &source),
                     contact_recovery::restore(&app, &source),
                     contact_recovery::restore_founder(&app, &source),
+                    discovery::run(&app, &source),
                     async {
                         if let Some((initial, payment)) = receive {
                             #[cfg(test)]

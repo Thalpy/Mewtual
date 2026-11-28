@@ -5,7 +5,7 @@ use catcoms_app::store::{
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
     NativeTextJoinedDependencyExchange, NativeTextJoinedDependencyResponse,
     NativeTextJoinedHistoryPage, NativeTextReviewApprovalStatus, NativeTextReviewHeaderPollStatus,
-    NativeTextReviewHeaderStatus,
+    NativeTextReviewHeaderStatus, MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 use catcoms_replication::chat::{owner_bodies::ReviewStreamEntryId, ActionId};
 use catcoms_rt::TransportError;
@@ -33,6 +33,7 @@ const MAX_ARCHIVE_ANCESTRY_REQUESTS: u8 = 24;
 const ARCHIVE_ANCESTRY_MS: u64 = 45_000;
 const EXACT_ENTRY_MS: u64 = 15_000;
 const MAX_EXACT_TURNS_BEFORE_DISCOVERY: u8 = 2;
+const MAX_RETAINED_PEER_PAGES: usize = 8;
 
 struct ReviewPollSchedule {
     due: u64,
@@ -265,6 +266,7 @@ struct PeerSweep {
     ancestry: Option<ArchiveAncestry>,
     due: u64,
 }
+const _: () = assert!(size_of::<PeerSweep>() <= NATIVE_HISTORY_SWEEP_METADATA_BYTES);
 
 impl PeerSweep {
     fn new(peer: PeerId, archive: bool) -> Self {
@@ -285,7 +287,7 @@ impl PeerSweep {
         }
     }
 
-    fn due_turn(&self, now: u64, inventory_idle: bool) -> Option<HistoryTurn> {
+    fn due_turn(&self, now: u64, inventory_idle: bool, can_open_page: bool) -> Option<HistoryTurn> {
         if now < self.due {
             return None;
         }
@@ -296,7 +298,7 @@ impl PeerSweep {
         {
             return Some(HistoryTurn::Exact);
         }
-        inventory_idle.then_some(HistoryTurn::Discovery)
+        (inventory_idle && (self.page.is_some() || can_open_page)).then_some(HistoryTurn::Discovery)
     }
 
     fn rescan_after(&mut self, delay: u64) {
@@ -362,7 +364,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         return;
     };
     let mut scope = source.negative();
-    let mut peers: VecDeque<PeerSweep> = VecDeque::new();
+    let mut peers: VecDeque<PeerSweep> = VecDeque::with_capacity(2 * MAX_NATIVE_HISTORY_PEERS);
     let mut pending_cursor = 0;
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
     let mut catalogue_due = 0;
@@ -507,10 +509,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             }
         }
         let now = SystemClock.monotonic_ms();
+        let can_open_page =
+            peers.iter().filter(|sweep| sweep.page.is_some()).count() < MAX_RETAINED_PEER_PAGES;
         if inventory.is_empty() && !review_frozen {
-            let ordinary_due = peers
-                .iter()
-                .any(|sweep| sweep.due_turn(now, true) == Some(HistoryTurn::Discovery));
+            let ordinary_due = peers.iter().any(|sweep| {
+                sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
+            });
             if let Some(check_tip) = review_schedule.start(now, ordinary_due) {
                 let app = app.clone();
                 let source = source.clone();
@@ -531,9 +535,11 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 });
             }
         }
-        let ordinary_due = peers
-            .iter()
-            .any(|sweep| sweep.due_turn(now, inventory.is_empty()).is_some());
+        let ordinary_due = peers.iter().any(|sweep| {
+            sweep
+                .due_turn(now, inventory.is_empty(), can_open_page)
+                .is_some()
+        });
         if let Some(contact) = review_contact.as_ref().filter(|_| {
             !review_frozen && now >= approvals.due && !(approvals.owe_ordinary && ordinary_due)
         }) {
@@ -556,7 +562,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let Some((index, kind)) = select_due_turn(
             peers
                 .iter()
-                .map(|sweep| sweep.due_turn(now, inventory.is_empty())),
+                .map(|sweep| sweep.due_turn(now, inventory.is_empty(), can_open_page)),
             &mut exact_turns,
         ) else {
             continue;
