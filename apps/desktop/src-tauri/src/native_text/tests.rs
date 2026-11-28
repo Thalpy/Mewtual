@@ -4,6 +4,8 @@ use super::*;
 use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
+mod linked_rejoin_predecessor;
+
 const SECRET: &str = "native text fixture secret";
 type Queue = Arc<StdMutex<Vec<Task>>>;
 type Reply = oneshot::Receiver<tauri::ipc::InvokeResponse>;
@@ -1808,12 +1810,16 @@ enum MembershipAfterRemove {
     RejoinActive,
     RejoinLinked,
     RejoinLinkedStage,
+    RejoinLinkedPredecessor,
     RejoinRouted,
 }
 
 impl MembershipAfterRemove {
     fn linked_review(self) -> bool {
-        matches!(self, Self::RejoinLinked | Self::RejoinLinkedStage)
+        matches!(
+            self,
+            Self::RejoinLinked | Self::RejoinLinkedStage | Self::RejoinLinkedPredecessor
+        )
     }
 
     fn activates_replacement(self) -> bool {
@@ -2456,7 +2462,11 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         }
         (member, window, queue)
     };
-    let member_path = root.path().join("member");
+    let member_path = if scenario == MembershipAfterRemove::RejoinLinkedPredecessor {
+        linked_rejoin_predecessor::fixture_root().join("ordinary")
+    } else {
+        root.path().join("member")
+    };
     let (member, window, member_queue) = member_app(member_path.clone());
     unlock_current(&founder, &main, &founder_queue).await;
     unlock_current(&member, &window, &member_queue).await;
@@ -3414,6 +3424,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 | MembershipAfterRemove::RejoinActive
                 | MembershipAfterRemove::RejoinLinked
                 | MembershipAfterRemove::RejoinLinkedStage
+                | MembershipAfterRemove::RejoinLinkedPredecessor
         ) {
             let admit = |owner: &catcoms_app::store::NativeTextRemovedJoinedVault, generation| {
                 let mut prepared = owner
@@ -3504,6 +3515,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         | MembershipAfterRemove::RejoinActive
                         | MembershipAfterRemove::RejoinLinked
                         | MembershipAfterRemove::RejoinLinkedStage
+                        | MembershipAfterRemove::RejoinLinkedPredecessor
                 ) {
                     let result = if scenario.activates_replacement() {
                         let (revoke, signal) = tokio::sync::watch::channel(false);
@@ -3568,7 +3580,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         | MembershipAfterRemove::RejoinIndex
                         | MembershipAfterRemove::RejoinActive
                         | MembershipAfterRemove::RejoinLinked
-                        | MembershipAfterRemove::RejoinLinkedStage,
+                        | MembershipAfterRemove::RejoinLinkedStage
+                        | MembershipAfterRemove::RejoinLinkedPredecessor,
                 ) {
                     let result = reopened
                         .cover_rejoin_prefix(&local_ui, invitation, &caller, &mut OsCryptoRng)
@@ -3605,6 +3618,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         | MembershipAfterRemove::RejoinActive
                         | MembershipAfterRemove::RejoinLinked
                         | MembershipAfterRemove::RejoinLinkedStage
+                        | MembershipAfterRemove::RejoinLinkedPredecessor
                 ) {
                     let installed = reopened
                         .cover_rejoin_index(&local_ui, invitation, &caller, &mut OsCryptoRng)
@@ -3718,6 +3732,14 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         std::fs::write(&catalog, &bytes).unwrap();
                         for (role, saved) in roles.iter().zip(&parked) {
                             std::fs::rename(saved, role).unwrap();
+                        }
+                        if scenario == MembershipAfterRemove::RejoinLinkedPredecessor {
+                            linked_rejoin_predecessor::export(
+                                &member_path,
+                                &caller,
+                                expected.row.id,
+                            );
+                            return;
                         }
                         let mut review = if linked_review {
                             Some(
