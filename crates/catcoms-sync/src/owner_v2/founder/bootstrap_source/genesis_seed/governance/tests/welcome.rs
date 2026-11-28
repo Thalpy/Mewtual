@@ -463,15 +463,19 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     node.materialize_welcome_data().unwrap();
     let header = node.signed_admission_data().unwrap();
     let (admission, output) = node.unsigned_admission_data().unwrap();
-    let encoded = V2GoverningJoinPrefixData::encode(
-        first,
-        &[V2GoverningJoinStepData {
-            header,
-            image: output.image_data(),
-            body: ReplayBody::Admission(admission),
-        }],
+    let later_step = || V2GoverningJoinStepData {
+        header,
+        image: output.image_data(),
+        body: ReplayBody::Admission(admission),
+    };
+    V2GoverningJoinPrefixData::validate_encoding(first, &[later_step()]).unwrap();
+    assert!(V2GoverningJoinPrefixData::validate_encoding(first, &[]).is_err());
+    assert!(V2GoverningJoinPrefixData::validate_encoding(
+        &first[..first.len() - 1],
+        &[later_step()]
     )
-    .unwrap();
+    .is_err());
+    let encoded = V2GoverningJoinPrefixData::encode(first, &[later_step()]).unwrap();
     let result = node.completed_add_data().unwrap();
     let remove_admission = admission.id();
     let removed_id = admission.admission_id();
@@ -658,8 +662,35 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     )
     .unwrap();
     assert_eq!(reopened.fingerprint_data(), expected);
+    drop(reopened);
+    let restore_steps = |selected, steps, expected| {
+        PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+            original,
+            expected,
+            selected,
+            steps,
+            result.secret_snapshot_data(),
+            payment(),
+        )
+    };
+    let selected = Some(admission.admission_id());
+    let steps = || [only_first.add_step_for_tests(), later_step()].into_iter();
+    let reopened = restore_steps(selected, steps(), expected).unwrap();
+    assert_eq!(reopened.fingerprint_data(), expected);
+    drop(reopened);
+    assert!(restore_steps(None, steps(), expected).is_err());
+    assert!(restore_steps(
+        selected,
+        [later_step(), only_first.add_step_for_tests()].into_iter(),
+        expected,
+    )
+    .is_err());
     let mut wrong = expected;
     wrong.authenticator[0] ^= 1;
+    assert!(restore_steps(selected, steps(), wrong).is_err());
+    let mut wrong_head = expected;
+    wrong_head.header = header.spec().parent;
+    assert!(restore_steps(selected, steps(), wrong_head).is_err());
     assert!(
         PreparedV2FounderRecoveredAdd::restore_from_governing_prefix(
             original,
@@ -1079,6 +1110,42 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     )
     .unwrap();
     assert_eq!(restored.fingerprint_data(), selected_remove);
+    let steps = || {
+        [
+            only_first.add_step_for_tests(),
+            V2GoverningJoinStepData {
+                header: &retained_later.0,
+                body: ReplayBody::Admission(&retained_later.1),
+                image: &retained_later.2,
+            },
+            V2GoverningJoinStepData {
+                header: &header,
+                body: ReplayBody::Removal(removal.unsigned.body_data()),
+                image: removal.unsigned.image_data(),
+            },
+        ]
+        .into_iter()
+    };
+    let streamed = PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+        original,
+        selected_remove,
+        None,
+        steps(),
+        snapshot,
+        payment(),
+    )
+    .unwrap();
+    assert_eq!(streamed.fingerprint_data(), restored.fingerprint_data());
+    drop(streamed);
+    assert!(PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+        original,
+        selected_remove,
+        None,
+        steps().take(2),
+        snapshot,
+        payment(),
+    )
+    .is_err());
     assert_eq!(candidate.as_ref().unwrap().selected_epoch_data(), epoch);
     let selected = V2HostSelectionExpectation::from_trusted_host(header.id(), header.spec().state);
     assert!(recovered

@@ -159,6 +159,15 @@ impl<'a> V2FirstAddProofData<'a> {
         self.add.image()
     }
 
+    #[cfg(test)]
+    pub(crate) fn add_step_for_tests(&self) -> crate::V2GoverningJoinStepData<'_> {
+        crate::V2GoverningJoinStepData {
+            header: self.add.header(),
+            body: ReplayBody::Admission(&self.admission),
+            image: self.add.image(),
+        }
+    }
+
     pub(super) fn profile_data(&self) -> &SignedOwnerProfile {
         &self.profile
     }

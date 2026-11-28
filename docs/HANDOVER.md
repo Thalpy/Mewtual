@@ -1,5 +1,20 @@
 # Mewtual; Handover
 
+## Stream the checked governing prefix during founder restore
+
+Cold founder recovery replays selected signed Add and Remove records in
+order. It builds the complete encoded prefix only when there is a Welcome
+reply to serve. After packing, it checks the same predecessor chain and
+selected Current again before releasing bytes. The Welcome framing and
+existing 64-step and byte limits are unchanged.
+
+The focused Sync Add/Remove replay test and two App restore tests passed
+on Windows. The App tests check exact pinned ancestry and a write to the
+first Add after the Welcome was packed. The larger debug replay fixture
+uses the same 8 MiB test-thread stack as the existing mounted fixtures.
+Long-lived membership churn beyond the current wire/storage bound remains
+open.
+
 ## Preserve the catalog used to bind an installed rejoin
 
 Installed A2 recovery checks the exact seven selected replacement files and

@@ -205,8 +205,7 @@ impl CompleteStagedAdd {
         // Independently prove that the closed SDK restores to the same signed
         // Header, epoch, state and authenticator as the replayed Core prefix.
         // This uses retained snapshots only, outside the physical writer.
-        let proof = V2GoverningJoinPrefixData::decode(&chain.prefix)?;
-        let sdk = PreparedV2FounderRecoveredAdd::restore_from_governing_prefix(
+        let sdk = PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
             source.data(),
             V2InstalledFounderAddData {
                 epoch: selected.transition.epoch,
@@ -214,8 +213,8 @@ impl CompleteStagedAdd {
                 header: selected.transition.header,
                 state: selected.transition.state,
             },
-            chain.journal.selected_admission().ok_or_else(refused)?,
-            &proof,
+            Some(chain.journal.selected_admission().ok_or_else(refused)?),
+            chain.public_steps().map(|step| step.proof_data()),
             chain.journal.snapshot_data()?,
             restore_admission(store)?,
         )?;

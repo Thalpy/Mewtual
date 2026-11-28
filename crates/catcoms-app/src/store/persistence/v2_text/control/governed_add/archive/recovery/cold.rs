@@ -1040,6 +1040,7 @@ impl HeldColdFounderAdd {
         source: &RetainedBootstrapSourceData,
     ) -> Result<PreparedV2FounderRecoveredAdd, AppError> {
         self.require_current(store, source)?;
+        self.recovered.require_predecessor_contents(source)?;
         let head = self.files.selected.transition;
         let expected = V2InstalledFounderAddData {
             epoch: head.epoch,
@@ -1060,27 +1061,17 @@ impl HeldColdFounderAdd {
                 )?
             }
             ColdRecoveredArchive::Later(chain) => {
-                let proof = V2GoverningJoinPrefixData::decode(&chain.prefix)?;
-                let snapshot = chain.journal.snapshot_data()?;
-                match chain.journal.selected_admission() {
-                    Some(joined) => PreparedV2FounderRecoveredAdd::restore_from_governing_prefix(
-                        source.data(),
-                        expected,
-                        joined,
-                        &proof,
-                        snapshot,
-                        admission,
-                    )?,
-                    None => PreparedV2FounderRecoveredAdd::restore_selected_removal(
-                        source.data(),
-                        expected,
-                        &proof,
-                        snapshot,
-                        admission,
-                    )?,
-                }
+                PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+                    source.data(),
+                    expected,
+                    chain.journal.selected_admission(),
+                    chain.public_steps().map(|step| step.proof_data()),
+                    chain.journal.snapshot_data()?,
+                    admission,
+                )?
             }
         };
+        self.recovered.require_predecessor_contents(source)?;
         self.require_current(store, source)?;
         Ok(restored)
     }

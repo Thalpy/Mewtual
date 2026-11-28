@@ -79,10 +79,23 @@ async fn native_runtime_invite_returns_only_the_original_installed_join_response
     native_governed_add_fixture(JoinCase::NativeResponse).await;
 }
 
-#[tokio::test]
-async fn native_runtime_invite_returns_only_the_original_installed_join_response_into_one_joined_runtime(
-) {
-    native_governed_add_fixture(JoinCase::WarmRuntime).await;
+#[test]
+fn native_runtime_invite_returns_only_the_original_installed_join_response_into_one_joined_runtime()
+{
+    // The debug fixture holds multiple live and cold vaults on one thread,
+    // like the mounted-join fixtures below. Give that harness the same stack.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(native_governed_add_fixture(JoinCase::WarmRuntime));
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
 #[tokio::test]
@@ -5915,6 +5928,20 @@ async fn native_governed_add_fixture(case: JoinCase) {
         &vault,
         &budget,
     );
+    let named_archives = || {
+        let head = only_named(directory.path(), "head.bin");
+        std::fs::read_dir(head.parent().unwrap())
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                let name = entry.file_name();
+                let name = name.to_str().unwrap();
+                name.len() == 70 && name.starts_with("h-") && name.ends_with(".bin")
+            })
+            .map(|entry| entry.path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let genesis_archives = (case == JoinCase::WarmRuntime).then(named_archives);
     let (_sender, receiver) = tokio::sync::watch::channel(false);
     let negative = RequestCancellation::new(receiver, None);
     let saved = prepare(&owner, &row, &vault, &budget)
@@ -6457,6 +6484,10 @@ async fn native_governed_add_fixture(case: JoinCase) {
             ..sign_request(&message)
         };
         let head = only_named(directory.path(), "text.add.response.v2").with_file_name("head.bin");
+        let first_archives = named_archives();
+        let mut first = first_archives.difference(genesis_archives.as_ref().unwrap());
+        let first_archive = first.next().expect("the covered first Add archive");
+        assert!(first.next().is_none());
         let next =
             || prepare(&owner, &row, &vault, &budget).save_invite([58; 32], 60_000, &negative);
         let next_saved = next().unwrap();
@@ -6709,6 +6740,24 @@ async fn native_governed_add_fixture(case: JoinCase) {
         .prepare_recovered_founder()
         .unwrap_or_else(|(_, error)| panic!("cold later founder refused: {error}"));
         assert_eq!(cold.restore_first_add(&negative).unwrap(), (later_head, 2));
+        // The lazy Welcome builder must reprove the same first Add even
+        // after an original SDK and Core have already been restored.
+        let original_first = std::fs::read(first_archive).unwrap();
+        let mut damaged = original_first.clone();
+        damaged[0] ^= 1;
+        use crate::store::persistence::v2_text::BEFORE_PACKED_GOVERNING_REPLY_RECHECK;
+        let (file, bytes) = (first_archive.clone(), damaged.clone());
+        BEFORE_PACKED_GOVERNING_REPLY_RECHECK.with(|slot| {
+            assert!(slot
+                .replace(Some(Box::new(move || std::fs::write(file, bytes).unwrap())))
+                .is_none());
+        });
+        assert!(cold
+            .encode_recovered_join_delivery(&next_wire, &negative)
+            .is_err());
+        BEFORE_PACKED_GOVERNING_REPLY_RECHECK.with(|slot| assert!(slot.take().is_none()));
+        assert_eq!(std::fs::read(first_archive).unwrap(), damaged);
+        std::fs::write(first_archive, original_first).unwrap();
         assert_eq!(
             cold.encode_recovered_join_delivery(&next_wire, &negative)
                 .unwrap(),
