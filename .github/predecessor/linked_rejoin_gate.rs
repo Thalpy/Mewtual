@@ -77,11 +77,11 @@ fn source_policy() -> NativeTextSourcePolicy {
         ArchiveFounderPolicy::new(
             FounderSnapshotLimits::new(SEALED, PAYLOAD, PAYLOAD).unwrap(),
             3,
-            CAPACITY,
+            CAPACITY as u64,
         )
         .unwrap(),
         GenesisSeedBudget::new(SEALED, PAYLOAD, PAYLOAD, 1024 * 1024, 16 * 1024 * 1024).unwrap(),
-        V2TextHostPolicy::new(CAPACITY, 1024 * 1024).unwrap(),
+        V2TextHostPolicy::new(CAPACITY as u128, 1024 * 1024).unwrap(),
     )
     .unwrap();
     let pool =
