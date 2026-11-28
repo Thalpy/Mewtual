@@ -581,7 +581,10 @@ mod tests {
             Err(TransportError::NoResponse)
         ));
         let _response = discovery.clone().retain(196).unwrap();
-        assert!(matches!(discovery.retain(196), Err(TransportError::NoResponse)));
+        assert!(matches!(
+            discovery.retain(196),
+            Err(TransportError::NoResponse)
+        ));
         let _first = ordinary
             .charge_request(256, peer, Some(CHAT_V2_DEPENDENCY_KIND))
             .unwrap();

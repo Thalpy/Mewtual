@@ -197,11 +197,8 @@ impl ReviewEndpoint<'_> {
             .try_into()
             .map_err(|_| SyncError::Malformed)?;
         data(read.finish())?;
-        let requester = V2MemberContactData::require_connected_proof(
-            verifier,
-            self.route.requester,
-            proof,
-        )?;
+        let requester =
+            V2MemberContactData::require_connected_proof(verifier, self.route.requester, proof)?;
         Ok(OpenedV2ReviewDelivery {
             binding: self.binding(query, wire),
             requester,
