@@ -257,11 +257,13 @@ impl Desktop {
         .await
     }
 
-    async fn await_original(&self, id: ActionId, bound: Duration) -> Original {
-        timeout(bound, async {
+    async fn await_original(&self, recipient: &str, operation: &str, id: ActionId) -> Original {
+        let mut last_observation = None;
+        timeout(LOCAL_SELECTION, async {
             loop {
-                if let Ok(Some(selected)) = self.selected(id).await {
-                    return selected;
+                match self.selected(id).await {
+                    Ok(Some(selected)) => return selected,
+                    other => last_observation = Some(other),
                 }
                 SystemClock.sleep(Duration::from_millis(150)).await;
             }
@@ -269,8 +271,8 @@ impl Desktop {
         .await
         .unwrap_or_else(|_| {
             panic!(
-                "the original {} did not reach the selected archive",
-                id_hex(id)
+                "{recipient} never selected {operation} ({}). Last archive observation was {last_observation:?}",
+                id_hex(id),
             )
         })
     }
@@ -315,6 +317,7 @@ fn id_hex(id: ActionId) -> String {
 async fn write_bubble(
     author: &Desktop,
     holder: &Desktop,
+    holder_name: &str,
     admission: OwnerFactId,
     base: ActionId,
     token: u8,
@@ -327,7 +330,7 @@ async fn write_bubble(
             json!({"text":format!("{label} original"),"replyTo":null}),
         )
         .await;
-    let first = holder.await_original(removed, LOCAL_SELECTION).await;
+    let first = holder.await_original(holder_name, "create", removed).await;
     let edit = author
         .save(
             "edit_message",
@@ -336,7 +339,7 @@ async fn write_bubble(
                    "text":format!("{label} edit")}),
         )
         .await;
-    let revised = holder.await_original(edit, LOCAL_SELECTION).await;
+    let revised = holder.await_original(holder_name, "edit", edit).await;
     assert_eq!(
         holder.visible(removed).await["text"],
         format!("{label} edit")
@@ -348,7 +351,7 @@ async fn write_bubble(
             json!({"messageId":id_hex(removed),"expectedRevision":id_hex(edit)}),
         )
         .await;
-    let deleted = holder.await_original(delete, LOCAL_SELECTION).await;
+    let deleted = holder.await_original(holder_name, "delete", delete).await;
     assert!(holder.visible(removed).await.is_null());
     let survivor = author
         .save(
@@ -357,7 +360,7 @@ async fn write_bubble(
             json!({"text":label,"replyTo":id_hex(base)}),
         )
         .await;
-    let retained = holder.await_original(survivor, LOCAL_SELECTION).await;
+    let retained = holder.await_original(holder_name, "reply", survivor).await;
     let originals = [
         (removed, first),
         (edit, revised),
@@ -443,9 +446,19 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
             json!({"text":"Before the split","replyTo":null}),
         )
         .await;
-    let base = holder_left.await_original(base_id, LOCAL_SELECTION).await;
-    for peer in [&author_left, &holder_right, &author_right] {
-        assert_eq!(peer.await_original(base_id, LOCAL_SELECTION).await, base);
+    let base = holder_left
+        .await_original("holder-left", "founder create before the split", base_id)
+        .await;
+    for (name, peer) in [
+        ("author-left", &author_left),
+        ("holder-right", &holder_right),
+        ("author-right", &author_right),
+    ] {
+        assert_eq!(
+            peer.await_original(name, "founder create before the split", base_id)
+                .await,
+            base
+        );
     }
     founder.close().await;
 
@@ -455,6 +468,7 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
         write_bubble(
             &author_left,
             &holder_left,
+            "holder-left",
             left_writer.admission,
             base_id,
             42,
@@ -463,6 +477,7 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
         write_bubble(
             &author_right,
             &holder_right,
+            "holder-right",
             right_writer.admission,
             base_id,
             48,

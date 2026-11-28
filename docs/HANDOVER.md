@@ -31,6 +31,12 @@ with cancellation-aware discovery obtained both temporary grants and
 recovered several exact originals. It reached the unchanged bridge
 deadline before the test demonstrated the full signed union on both sides.
 
+The Linux run at 1e736b2f passed the 26-case range and relay lane and the
+native linked Stage case. The five-client native case timed out waiting
+for a signed original in a local receiver's archive before reaching
+bridge verification. The earlier diagnostics identify the original
+but do not establish which phase or peer missed it.
+
 The pinned Windows and Linux predecessor checks passed for both the
 linked rejoin and the range archive. Each older binary accepted its
 compatible controls and refused covered newer layouts without changing
@@ -55,6 +61,11 @@ selects review storage before publishing the registered row, and reads a
 signed review reply on that same row. Native desktop dispatch, A2 and
 populated migration, and ordinary history plus receipt acceptance are
 still pending. Shipping remains disabled.
+
+All five focused App tests passed on the combined Windows build at
+8a1beb54. They cover these two first-admission cases, passive discovery
+on the original TCP connection, exact passive range relay, and recovery
+of a removed member's signed original in the authorized review journal.
 
 ## Stream the checked governing prefix during founder restore
 
