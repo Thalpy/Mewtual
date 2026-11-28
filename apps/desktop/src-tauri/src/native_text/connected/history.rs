@@ -1309,16 +1309,37 @@ async fn with_row_until<T: Send + 'static>(
 ) -> Option<T> {
     // A blocking cut retains the original row, native permit, and fees until
     // the actual work leaves, even if lock drops the async observer earlier.
+    #[cfg(test)]
+    let mut admission_step = "starting row admission";
     let admit = async {
         loop {
+            #[cfg(test)]
+            {
+                admission_step = "waiting for the row permit";
+            }
             let permit = source.member_work.foreground(source.negative()).await?;
+            #[cfg(test)]
+            {
+                admission_step = "capturing the selected row";
+            }
             match source.try_capture_joined(state).await {
                 Ok((original, row)) => return Some((permit, original, row)),
                 Err(JoinedCaptureRefusal::TableBusy) => {
                     drop(permit);
+                    #[cfg(test)]
+                    {
+                        admission_step = "retrying a busy server table";
+                    }
                     SystemClock.sleep(REPLAY_TURN).await;
                 }
-                Err(JoinedCaptureRefusal::Stale) => return None,
+                Err(JoinedCaptureRefusal::Stale) => {
+                    #[cfg(test)]
+                    {
+                        drop(permit);
+                        eprintln!("chat history could no longer capture the original row");
+                    }
+                    return None;
+                }
             }
         }
     };
@@ -1326,13 +1347,23 @@ async fn with_row_until<T: Send + 'static>(
     if wait.is_zero() {
         return None;
     }
-    let (permit, original, row) = tokio::time::timeout(wait, admit).await.ok()??;
+    let admitted = tokio::time::timeout(wait, admit).await;
+    #[cfg(test)]
+    if admitted.is_err() {
+        eprintln!("chat history reached its local wait limit while {admission_step}");
+    }
+    let (permit, original, row) = admitted.ok()??;
     let source = source.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
         if time_remaining(deadline, TURN).is_zero() {
+            #[cfg(test)]
+            {
+                drop(permit);
+                eprintln!("chat history reached its original deadline before the blocking cut");
+            }
             return None;
         }
+        let _permit = permit;
         Some(perform(
             original,
             row,

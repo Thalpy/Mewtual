@@ -27,7 +27,17 @@ originals, including their common parent. One holder reopened alone with
 the same signed union and visible messages. The 20–50-peer connected matrix
 and repeated acceptance on both platforms are still pending.
 The focused Linux job at 111919ff also passed the five-client bridge
-and linked Stage recovery on that earlier diagnostic checkpoint.
+and linked Stage recovery on that earlier diagnostic checkpoint. Its
+Windows job passed linked Stage recovery and reached the bridge, but
+both holders missed their four originals after repeated row-access
+failures. That job used the earlier code without founder catch-up.
+
+At 79d68c23, the focused native provider test twice passed the new
+table-contention assertion on the original TCP request. Both runs then
+missed the deepest reply and carried edit and delete before the
+existing automatic-history deadline with live receive parked. The own
+delete was recovered. The provider change does not close that later
+recovery gap.
 
 At combined commit 5153b2ac, all 17 focused Windows App tests passed.
 They cover the funded 80-peer responder limit, original sweep approval,
