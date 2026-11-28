@@ -126,10 +126,10 @@ signed review reply on that same row. Native desktop dispatch, A2 and
 populated migration, and ordinary history plus receipt acceptance are
 still pending. Shipping remains disabled.
 
-The native `RangesA1` fixture now selects the fresh archive before it
-publishes a row and uses the explicit range-review opener both then and
-on cold restart. Its TCP acceptance checks the prepublication review
-journal, the selected ordinary original and its author, the reviewed
+The native `RangesA1` fixture selects the fresh archive and review policy
+under the same exclusive owner before it publishes a row. Its cold restart
+uses the explicit range-review opener. Its TCP acceptance checks the
+prepublication review journal, the selected original and its author, the reviewed
 history cursor, and the protected files across founding refusal and
 default-opener refusal. The focused `native-ranges-a1` CI lane runs this
 fixture on Windows and Linux. Selection stays test-only. First-declaration

@@ -88,6 +88,63 @@ fn save(store: &crate::store::ServerStore, action: &SignedAction, rng: &mut ChaC
 
 #[cfg(test)]
 #[test]
+fn ranges_review_keeps_one_owner_and_rejects_a_plain_range_retry() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe581);
+    let mut upgrade = base(path, &mut rng);
+    interrupt_after_indexed_claim_for_test();
+    assert!(upgrade.retry_with_ranges_review_archive(&mut rng).is_err());
+    let mut upgrade = match upgrade.into_vault() {
+        Err(original) => original,
+        Ok(_) => panic!("an interrupted archive claim cannot publish a vault"),
+    };
+    assert!(upgrade.retry_with_indexed_ranges(&mut NeverRng).is_err());
+    assert!(upgrade.retry_with_shared_history(&mut NeverRng).is_err());
+    upgrade
+        .retry_with_ranges_review_archive(&mut NeverRng)
+        .unwrap();
+    let snapshot = || {
+        [
+            path.join(crate::store::critical_namespaces::Slot::Current.name()),
+            path.join(INDEXED_MARKER_NAME),
+            path.join(DIRECTORY_NAME).join(INDEXED_HEAD_NAME),
+        ]
+        .map(|path| {
+            let file = std::fs::File::open(&path).unwrap();
+            let identity = catcoms_storage::kept::session_id(&file).unwrap();
+            (identity, std::fs::read(path).unwrap())
+        })
+    };
+    let selected = snapshot();
+    upgrade
+        .retry_with_ranges_review_archive(&mut NeverRng)
+        .unwrap();
+    assert!(upgrade.retry_with_indexed_ranges(&mut NeverRng).is_err());
+    assert!(snapshot() == selected);
+
+    let owner = upgrade.into_vault().ok().unwrap();
+    let reopen = |rng: &mut ChaCha20Rng| {
+        NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+            path,
+            SECRET,
+            rng,
+            current_policy(),
+        )
+    };
+    assert!(
+        reopen(&mut rng).is_err(),
+        "handoff kept the exclusive vault lease"
+    );
+    drop(owner);
+    let opened = reopen(&mut rng).unwrap();
+    assert!(opened.recovered_join_registration_data().unwrap().is_none());
+    assert!(opened.actual_store_for_test().unwrap().uses_ranges_review());
+    assert!(snapshot() == selected);
+}
+
+#[cfg(test)]
+#[test]
 fn ranges_history_physical_mounted_append_point_target_and_cold_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let mut rng = ChaCha20Rng::seed_from_u64(0xe580);
@@ -95,6 +152,9 @@ fn ranges_history_physical_mounted_append_point_target_and_cold_reopen() {
     upgrade.retry_with_indexed_ranges(&mut rng).unwrap();
     upgrade.retry_with_indexed_ranges(&mut NeverRng).unwrap();
     assert!(upgrade.retry_with_indexed_history(&mut NeverRng).is_err());
+    assert!(upgrade
+        .retry_with_ranges_review_archive(&mut NeverRng)
+        .is_err());
     drop(upgrade.into_vault().ok().unwrap());
     let vault = open(temp.path()).unwrap();
     assert!(vault.recovered_join_registration_data().unwrap().is_none());

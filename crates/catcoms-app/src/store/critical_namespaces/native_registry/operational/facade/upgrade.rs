@@ -85,6 +85,7 @@ impl NativeTextGovernanceUpgrade {
             history: None,
             indexed: None,
             indexed_requested: None,
+            indexed_base_ready: false,
             complete: false,
             original: self,
             _metadata: metadata,
@@ -136,7 +137,8 @@ pub struct NativeTextJoinedVaultUpgrade {
     joined: Option<JoinedPinDeclaration>,
     history: Option<SharedHistoryDeclaration>,
     indexed: Option<Box<IndexedHistoryDeclaration>>,
-    indexed_requested: Option<IndexedArchiveFormat>,
+    indexed_requested: Option<(IndexedArchiveFormat, bool)>,
+    indexed_base_ready: bool,
     complete: bool,
     original: NativeTextGovernanceUpgrade,
     _metadata: CatalogReadReservation,
@@ -145,6 +147,11 @@ pub struct NativeTextJoinedVaultUpgrade {
 impl NativeTextJoinedVaultUpgrade {
     /// Finish the original declaration outside all native guards.
     pub fn retry(&mut self, rng: &mut impl CryptoRngCore) -> Result<(), AppError> {
+        self.advance_joined_pin(rng)?;
+        self.require_complete()
+    }
+
+    fn advance_joined_pin(&mut self, rng: &mut impl CryptoRngCore) -> Result<(), AppError> {
         if !self.complete {
             let Some(Phase::Selected3(index)) = self
                 .original
@@ -161,7 +168,7 @@ impl NativeTextJoinedVaultUpgrade {
             )?;
             self.complete = true;
         }
-        self.require_complete()
+        Ok(())
     }
 
     /// Fresh desktop vaults select their archive before making any native
@@ -173,8 +180,13 @@ impl NativeTextJoinedVaultUpgrade {
         if self.indexed_requested.is_some() {
             return Err(refused());
         }
-        if self.history.is_none() {
-            self.retry(rng)?;
+        self.advance_shared_history(rng)
+    }
+
+    fn advance_shared_history(&mut self, rng: &mut impl CryptoRngCore) -> Result<(), AppError> {
+        let starting = self.history.is_none();
+        if starting {
+            self.advance_joined_pin(rng)?;
         }
         let Some(Phase::Selected3(index)) = self
             .original
@@ -184,8 +196,17 @@ impl NativeTextJoinedVaultUpgrade {
         else {
             return Err(refused());
         };
+        if starting {
+            if index.native_row_count_data()? != 0 {
+                return Err(refused());
+            }
+            index.require_joined_pin_layout(self.joined.as_ref().ok_or_else(refused)?)?;
+        }
         index.advance_shared_history_layout(&mut self.joined, &mut self.history, rng)?;
-        self.require_complete()
+        if index.native_row_count_data()? != 0 {
+            return Err(refused());
+        }
+        index.require_shared_history_layout(self.history.as_ref().ok_or_else(refused)?)
     }
 
     /// Continue the same unexposed empty vault into the indexed archive.
@@ -195,7 +216,7 @@ impl NativeTextJoinedVaultUpgrade {
         &mut self,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
-        self.retry_with_indexed_format(IndexedArchiveFormat::ActionV1, rng)
+        self.retry_with_indexed_format((IndexedArchiveFormat::ActionV1, false), rng)
     }
     /// Fresh-only explicit range archive. No exposed owner, selected v1
     /// archive, populated ID8 or installed A2 can be upgraded by this path.
@@ -203,19 +224,33 @@ impl NativeTextJoinedVaultUpgrade {
         &mut self,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
-        self.retry_with_indexed_format(IndexedArchiveFormat::RangesV2, rng)
+        self.retry_with_indexed_format((IndexedArchiveFormat::RangesV2, false), rng)
     }
-    fn retry_with_indexed_format(
+
+    /// Select the fresh range archive and its A1 recipient review profile
+    /// on the original exclusive owner before it can publish a native row.
+    pub fn retry_with_ranges_review_archive(
         &mut self,
-        format: IndexedArchiveFormat,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
-        if self.indexed_requested.is_some_and(|old| old != format) {
+        self.retry_with_indexed_format((IndexedArchiveFormat::RangesV2, true), rng)
+    }
+
+    fn retry_with_indexed_format(
+        &mut self,
+        profile: (IndexedArchiveFormat, bool),
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        if self.indexed_requested.is_some_and(|old| old != profile) {
             return Err(refused());
         }
-        if self.indexed_requested.is_none() {
-            self.retry_with_shared_history(rng)?;
-            self.indexed_requested = Some(format);
+        // A failure preparing ID8 must leave this same private owner tied
+        // to the chosen profile. After handing ID8 off to the indexed plan,
+        // a missing declaration must never regenerate the lower plan.
+        self.indexed_requested = Some(profile);
+        if !self.indexed_base_ready {
+            self.advance_shared_history(rng)?;
+            self.indexed_base_ready = true;
         }
         let Some(Phase::Selected3(index)) = self
             .original
@@ -225,7 +260,7 @@ impl NativeTextJoinedVaultUpgrade {
         else {
             return Err(refused());
         };
-        index.advance_indexed_history_layout(&mut self.history, &mut self.indexed, format, rng)?;
+        index.advance_indexed_history_layout(&mut self.history, &mut self.indexed, profile, rng)?;
         self.require_complete()
     }
 
@@ -244,7 +279,7 @@ impl NativeTextJoinedVaultUpgrade {
         if index.native_row_count_data()? != 0 {
             return Err(refused());
         }
-        if let Some(format) = self.indexed_requested {
+        if let Some((format, ranges_review)) = self.indexed_requested {
             if self
                 .indexed
                 .as_ref()
@@ -252,8 +287,10 @@ impl NativeTextJoinedVaultUpgrade {
             {
                 return Err(refused());
             }
-            return index
-                .require_indexed_history_layout(self.indexed.as_deref().ok_or_else(refused)?);
+            return index.require_indexed_history_layout(
+                self.indexed.as_deref().ok_or_else(refused)?,
+                ranges_review,
+            );
         }
         if let Some(history) = &self.history {
             return index.require_shared_history_layout(history);

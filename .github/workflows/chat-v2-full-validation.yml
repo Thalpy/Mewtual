@@ -116,6 +116,7 @@ jobs:
           command = [
               'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
               '--test-threads=1', 'indexed_ranges_v2_', 'ranges_history_physical_',
+              'ranges_review_keeps_one_owner_and_rejects_a_plain_range_retry',
               'indexed_archive_pair_encoder_',
               'indexed_join_stage_',
               'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
@@ -128,7 +129,7 @@ jobs:
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, 26)
+          guard['validate'](''.join(summaries), code, 27)
           PY
       - uses: actions/upload-artifact@v4
         if: always()

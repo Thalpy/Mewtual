@@ -362,7 +362,7 @@ impl Bootstrap {
                     #[cfg(not(test))]
                     let ranges = false;
                     let selected = if ranges {
-                        original.retry_with_indexed_ranges(&mut rng)
+                        original.retry_with_ranges_review_archive(&mut rng)
                     } else {
                         original.retry_with_shared_history(&mut rng)
                     };
@@ -374,15 +374,6 @@ impl Bootstrap {
                     }
                     match (*original).into_vault() {
                         Ok(owner) => {
-                            if ranges {
-                                // Only the explicit opener configures review
-                                // for the authenticated range archive. Retire
-                                // the unpublished pre-row mount before any
-                                // native source captures it.
-                                drop(owner);
-                                *self = Self::Existing;
-                                continue;
-                            }
                             *self = Self::Ready(StartupReady::Active(
                                 super::sources::ReadyBundle::new(owner, &source_policy)?,
                             ))

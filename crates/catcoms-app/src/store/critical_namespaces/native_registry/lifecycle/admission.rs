@@ -156,7 +156,13 @@ impl Handler {
     /// Explicit pre-publication A1 enrollment profile; never inferred from
     /// filenames or enabled by the ordinary indexed opener.
     pub(in crate::store::critical_namespaces::native_registry) fn with_ranges_review(self) -> Self {
-        let mut value = self.with_rejoin_startup().with_indexed_ranges();
+        self.with_rejoin_startup().with_warm_ranges_review()
+    }
+
+    /// Install the same A1 grammar on an unpublished warm owner. This does
+    /// not grant the cold startup or rejoin recovery capabilities.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_warm_ranges_review(self) -> Self {
+        let mut value = self.with_indexed_ranges();
         value.ranges_review = true;
         value
     }

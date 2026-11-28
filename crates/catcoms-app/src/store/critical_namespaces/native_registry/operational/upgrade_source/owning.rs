@@ -967,19 +967,20 @@ impl Store {
         &mut self,
         previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
         declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
-        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        profile: (crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat, bool),
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
         Arc::get_mut(&mut self.physical)
             .ok_or_else(refused)?
-            .advance_indexed_history_layout(previous, declaration, format, rng)
+            .advance_indexed_history_layout(previous, declaration, profile, rng)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn require_indexed_history_layout(
         &self,
         declaration: &crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration,
+        ranges_review: bool,
     ) -> Result<(), AppError> {
-        self.physical.require_indexed_history_layout(declaration)
+        self.physical.require_indexed_history_layout(declaration, ranges_review)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn open_native_startup(

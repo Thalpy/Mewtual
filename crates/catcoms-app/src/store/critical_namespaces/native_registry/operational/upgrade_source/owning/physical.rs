@@ -1033,15 +1033,18 @@ impl Physical {
         &mut self,
         previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
         declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
-        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        (format, ranges_review): (crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat, bool),
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
         self.cell.get_mut().map_err(|_| refused())?.require_idle()?;
         self.handler.require()?;
         self.handler.require_idle_cached()?;
-        let handler = match format {
-            crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 => self.handler.clone().with_indexed_history(),
-            crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2 => self.handler.clone().with_indexed_ranges(),
+        use crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat;
+        let handler = match (format, ranges_review) {
+            (IndexedArchiveFormat::ActionV1, false) => self.handler.clone().with_indexed_history(),
+            (IndexedArchiveFormat::RangesV2, false) => self.handler.clone().with_indexed_ranges(),
+            (IndexedArchiveFormat::RangesV2, true) => self.handler.clone().with_warm_ranges_review(),
+            (IndexedArchiveFormat::ActionV1, true) => return Err(refused()),
         };
         self.current
             .as_mut()
@@ -1059,13 +1062,35 @@ impl Physical {
     pub(super) fn require_indexed_history_layout(
         &self,
         declaration: &crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration,
+        ranges_review: bool,
     ) -> Result<(), AppError> {
         self.handler.require()?;
         self.handler.require_idle_cached()?;
-        if self.handler.indexed_history_format() != Some(declaration.format()) {
+        if self.handler.indexed_history_format() != Some(declaration.format())
+            || self.handler.accepts_ranges_review() != ranges_review
+        {
             return Err(refused());
         }
         let store = self.current()?.checked_store()?;
+        let policies = [
+            store.current_layout_policy.as_ref(),
+            store.governance_layout_policy.as_ref().map(|policy| &policy.current),
+        ];
+        for policy in policies {
+            let Some(NativeRegistryHandler::GovernedLifecycle(selected)) =
+                policy.and_then(|policy| policy.native_registry.as_ref())
+            else {
+                return Err(refused());
+            };
+            if !self.handler.same(selected)
+                || selected.indexed_history_format() != Some(declaration.format())
+                || selected.accepts_ranges_review() != ranges_review
+                || selected.accepts_rejoin_startup()
+                || selected.accepts_linked_review_replay()
+            {
+                return Err(refused());
+            }
+        }
         store.require_mounted_shared_history()?;
         store.require_mounted_indexed_history_format(declaration.format())?;
         declaration.require_promoted(store)
