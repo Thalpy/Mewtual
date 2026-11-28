@@ -89,10 +89,12 @@ use catcoms_rt::{
     ProtocolId, RendezvousRegistration, RequestCancellation, Responder, SharedRequestKeepalive,
     SystemClock, Topic, TransportError, TransportEvent, CHAT_V2_DEPENDENCY_KIND,
     CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES, CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES,
-    CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
-    CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES, CHAT_V2_JOIN_KIND, CHAT_V2_JOIN_REQUEST_MAX_BYTES,
-    CHAT_V2_JOIN_RESPONSE_MAX_BYTES, FILE_BRIDGE_KIND, FILE_SERVICE_REQUEST_MAX_BYTES,
-    FILE_SERVICE_RESPONSE_MAX_BYTES, FILE_SOURCE_KIND, MAX_PEER_DIAL_BATCH,
+    CHAT_V2_DISCOVERY_KIND, CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES,
+    CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES, CHAT_V2_GOVERNING_KIND,
+    CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES, CHAT_V2_JOIN_KIND,
+    CHAT_V2_JOIN_REQUEST_MAX_BYTES, CHAT_V2_JOIN_RESPONSE_MAX_BYTES, FILE_BRIDGE_KIND,
+    FILE_SERVICE_REQUEST_MAX_BYTES, FILE_SERVICE_RESPONSE_MAX_BYTES, FILE_SOURCE_KIND,
+    MAX_PEER_DIAL_BATCH,
 };
 use futures::stream::FuturesUnordered;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
@@ -132,9 +134,10 @@ pub use native_chat_members::{
 };
 mod native_chat_member_dependencies;
 pub use native_chat_member_dependencies::{
-    NativeChatMemberDependencies, NativeChatMemberDependencyExchange,
-    NativeChatMemberDependencyIncoming, NativeChatMemberDependencyObservation,
-    NativeChatMemberDependencyRequests, NativeChatMemberInventoryExchange,
+    NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatMemberDependencies,
+    NativeChatMemberDependencyExchange, NativeChatMemberDependencyIncoming,
+    NativeChatMemberDependencyObservation, NativeChatMemberDependencyRequests,
+    NativeChatMemberInventoryExchange,
 };
 mod publication;
 
@@ -464,6 +467,10 @@ impl BytesCodec {
             Some(CHAT_V2_GOVERNING_KIND) => (
                 CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
                 CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
+            ),
+            Some(CHAT_V2_DISCOVERY_KIND) => (
+                CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES,
+                CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,
             ),
             _ => (MAX_FRAME, MAX_FRAME),
         };
@@ -3689,6 +3696,7 @@ struct Actor {
     native_chat_join: Option<Arc<native_chat_join::Slot>>,
     native_chat_dependencies: Option<Arc<native_chat_join::Slot>>,
     native_chat_governing: Option<Arc<native_chat_join::Slot>>,
+    native_chat_discovery: Option<(Arc<native_chat_join::Slot>, Arc<event_dispatch::Budget>)>,
     native_member_gossip: Option<native_chat_members::Registration>,
     delivery: event_dispatch::Dispatcher,
     delivery_budget: Arc<event_dispatch::Budget>,
@@ -5519,6 +5527,11 @@ impl Actor {
                             Some(self.native_chat_dependencies.as_deref())
                         }
                         Some(CHAT_V2_GOVERNING_KIND) => Some(self.native_chat_governing.as_deref()),
+                        Some(CHAT_V2_DISCOVERY_KIND) => Some(
+                            self.native_chat_discovery
+                                .as_ref()
+                                .map(|(slot, _)| slot.as_ref()),
+                        ),
                         _ => None,
                     };
                     let (native_slot, service) = if let Some(dedicated) = dedicated {
@@ -5531,26 +5544,29 @@ impl Actor {
                     } else {
                         (None, None)
                     };
-                    let Some(credit) =
-                        self.delivery_budget
-                            .charge_request(request.len(), from, kind)
-                    else {
+                    let budget = if kind == Some(CHAT_V2_DISCOVERY_KIND) {
+                        let Some((_, budget)) = &self.native_chat_discovery else {
+                            return;
+                        };
+                        budget
+                    } else {
+                        &self.delivery_budget
+                    };
+                    let Some(credit) = budget.charge_request(request.len(), from, kind) else {
                         tracing::trace!(?from, kind = ?request.first(), bytes = request.len(),
                             "inbound request refused before application delivery");
                         return;
                     };
                     let (authority, terminal) =
                         event_dispatch::IngressAuthority::new(ingress.clone(), service);
-                    let (responder, rx) = Responder::channel_owned(
-                        credit.clone(),
-                        authority.clone(),
-                        self.delivery_budget.clone(),
-                    );
-                    let responder = if kind == Some(CHAT_V2_DEPENDENCY_KIND) {
-                        responder.with_original_connection(ingress.clone())
-                    } else {
-                        responder
-                    };
+                    let (responder, rx) =
+                        Responder::channel_owned(credit.clone(), authority.clone(), budget.clone());
+                    let responder =
+                        if matches!(kind, Some(CHAT_V2_DEPENDENCY_KIND | CHAT_V2_DISCOVERY_KIND)) {
+                            responder.with_original_connection(ingress.clone())
+                        } else {
+                            responder
+                        };
                     let event = TransportEvent::Request {
                         from,
                         proto: ProtocolId(RR_PROTOCOL),
@@ -5918,8 +5934,10 @@ pub struct MeshService {
     native_chat_join: Option<NativeChatJoinIngress>,
     native_chat_dependencies: Option<NativeChatJoinIngress>,
     native_chat_governing: Option<NativeChatJoinIngress>,
+    native_chat_discovery: Option<NativeChatJoinIngress>,
     native_chat_dependency_outbound: Option<Arc<Semaphore>>,
     native_chat_inventory_outbound: Option<Arc<Semaphore>>,
+    native_chat_discovery_outbound: Option<Arc<Semaphore>>,
     native_member_gossip_slot: Option<Arc<Semaphore>>,
     #[cfg(test)]
     test_event_tx: mpsc::Sender<TransportEvent>,
@@ -6133,8 +6151,15 @@ impl MeshService {
         let native_chat_governing = governing_slot
             .as_ref()
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
+        let discovery_slot = native
+            .as_ref()
+            .map(|_| Arc::new(native_chat_join::Slot::default()));
+        let native_chat_discovery = discovery_slot
+            .as_ref()
+            .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
         let native_chat_dependency_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         let native_chat_inventory_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
+        let native_chat_discovery_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         let native_member_gossip_slot = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         #[cfg(test)]
         let test_event_tx = event_tx.clone();
@@ -6176,6 +6201,8 @@ impl MeshService {
             native_chat_join: join_slot,
             native_chat_dependencies: dependency_slot,
             native_chat_governing: governing_slot,
+            native_chat_discovery: discovery_slot
+                .map(|slot| (slot, event_dispatch::Budget::native_discovery())),
             native_member_gossip: None,
             delivery: event_dispatch::Dispatcher::default(),
             delivery_budget: delivery_budget.clone(),
@@ -6253,8 +6280,10 @@ impl MeshService {
             native_chat_join,
             native_chat_dependencies,
             native_chat_governing,
+            native_chat_discovery,
             native_chat_dependency_outbound,
             native_chat_inventory_outbound,
+            native_chat_discovery_outbound,
             native_member_gossip_slot,
             #[cfg(test)]
             test_event_tx,
@@ -6297,6 +6326,19 @@ impl MeshService {
             connections: Arc::downgrade(&self.connection_leases),
             outbound: Arc::downgrade(self.native_chat_dependency_outbound.as_ref()?),
             inventory_outbound: Arc::downgrade(self.native_chat_inventory_outbound.as_ref()?),
+            local: self.local,
+        })
+    }
+
+    /// Capture discovery only from this original native TCP actor. This
+    /// capability cannot dial or authorize a member's history.
+    pub fn native_chat_discovery(&self) -> Option<NativeChatDiscovery> {
+        Some(NativeChatDiscovery {
+            ingress: self.native_chat_discovery.clone()?,
+            commands: self.cmd_tx.downgrade(),
+            connections: Arc::downgrade(&self.connection_leases),
+            snapshots: self.connection_snapshot_rx.clone(),
+            outbound: Arc::downgrade(self.native_chat_discovery_outbound.as_ref()?),
             local: self.local,
         })
     }

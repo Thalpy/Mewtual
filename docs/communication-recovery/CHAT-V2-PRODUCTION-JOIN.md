@@ -754,6 +754,16 @@ discovered contact should expire with its original connection, membership,
 or row. This is for ordinary history on existing connections. It grants no
 standing address approval or access to removed-member review.
 
+The native transport reserves kind 34 with a 256-byte ceiling in each
+direction. The request and response share an isolated discovery budget with
+one live request per driver and eight across the process. Each original
+native actor owns a separate outbound slot, and discovery admission returns
+no addresses or dial capability. The oldest compatible binary treats the
+new kind as unknown. The current receiver has no desktop discovery
+subscriber yet. The existing Noise peer lease covers all sibling sockets
+in its uninterrupted lifetime. Use it only under a policy authorizing the
+peer as a whole. A policy tied to a particular route needs narrower proof.
+
 The initial exchange requires the same selected head and epoch on both
 sides. Peers with different heads still use the existing governing recovery
 route. Fair candidate rotation, native transport acceptance and mixed-version

@@ -13,9 +13,9 @@ const EXACT: &str = "mewtual/chat/member-discovery-exact-request/v1";
 type Proof = [u8; V2MemberContactData::CONNECTED_PROOF_BYTES];
 const REQUEST_BYTES: usize = REQUEST.len() + OVERHEAD + size_of::<Proof>();
 const REPLY_BYTES: usize = REPLY.len() + OVERHEAD + size_of::<Proof>();
-// One additional byte is the outer native dependency kind.
-const _: () = assert!(REQUEST_BYTES < catcoms_rt::CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES);
-const _: () = assert!(REPLY_BYTES <= 256);
+// One additional byte is the outer native discovery kind.
+const _: () = assert!(REQUEST_BYTES < catcoms_rt::CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES);
+const _: () = assert!(REPLY_BYTES <= catcoms_rt::CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES);
 
 catcoms_rt::redacted_debug! {
     DiscoveryEndpoint<'_>;
@@ -76,6 +76,12 @@ impl OpenedV2MemberDiscovery {
 
     pub fn requester_data(&self) -> &DiscoveredV2Member {
         &self.requester
+    }
+
+    /// Take the checked requester for an ephemeral host grant after preparing
+    /// the reply. The host still owns the original connection and row checks.
+    pub fn into_requester(self) -> DiscoveredV2Member {
+        self.requester
     }
 }
 
