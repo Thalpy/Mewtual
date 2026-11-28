@@ -16,8 +16,16 @@ connected by TCP discover each other, page the holder's history, and fetch
 an exact original with no saved contact approval. A conflicting explicit
 replacement cancels both the parked request and the old inventory grant.
 The test also verifies that passive discovery supplies no governing
-exchange. The Net delivery and sizing tests passed. The desktop worker's
-focused native validation remains open, and the shipping switch is off.
+exchange. The Net delivery and sizing tests passed.
+
+The first Windows native run exposed a timeout in the ordinary joined
+publication control. The original outbox worker could give up its turn
+when another task held the row lock, then wait for its periodic retry.
+Publication now queues for a cancellation-aware local turn and releases
+the permit before transport. The native regression held the real row
+permit, observed the publication wait, then checked the original arrived
+over TCP and its outbox recorded submission. Both focused native tests
+passed on rerun. The Chat V2 shipping switch remains off.
 
 ## Reconnect to the original A1 founder after explicit approval
 

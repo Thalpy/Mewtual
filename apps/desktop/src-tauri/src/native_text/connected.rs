@@ -657,7 +657,36 @@ async fn publish_debt(
     source: &Arc<Source>,
     local: &server_table::NativeMemberWork,
 ) -> bool {
-    let Some(preparation_guard) = local.try_background() else {
+    // A ready outbox turn must be able to queue behind local work. A
+    // background discovery pass can otherwise consume the try-lock edge
+    // and postpone a committed message until the next periodic retry.
+    // The waiter holds no UI or Store guard and the permit ends before IO
+    // on the transport.
+    let permit = local.foreground(source.negative());
+    #[cfg(test)]
+    let permit = async {
+        let probe = state
+            .native_text
+            .publication_turn_probe
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(probe) = probe {
+            probe.before.wait_once().await;
+            let mut permit = std::pin::pin!(permit);
+            std::future::poll_fn(|context| {
+                let result = std::future::Future::poll(permit.as_mut(), context);
+                if result.is_pending() {
+                    probe.queued.notify_one();
+                }
+                result
+            })
+            .await
+        } else {
+            permit.await
+        }
+    };
+    let Some(preparation_guard) = permit.await else {
         return false;
     };
     let Some(original) = capture_publication(state, source).await else {

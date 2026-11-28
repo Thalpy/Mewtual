@@ -35,6 +35,11 @@ pub(super) struct HistoryReplyProbe {
     pub(super) attempts: std::sync::atomic::AtomicUsize,
 }
 
+pub(super) struct PublicationTurnProbe {
+    pub(super) before: Arc<AdmissionBarrier>,
+    pub(super) queued: Notify,
+}
+
 fn existing_backend(invoke: tauri::ipc::Invoke<MockRuntime>) -> bool {
     invoke.resolver.reject("existing backend");
     true
@@ -5224,18 +5229,51 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         (listener, changes)
     });
     let member_text = "Joined message on the founder's installed receiver";
+    let publication = (!block_delete_archive).then(|| {
+        let probe = Arc::new(PublicationTurnProbe {
+            before: AdmissionBarrier::new(),
+            queued: Notify::new(),
+        });
+        *state.native_text.publication_turn_probe.lock().unwrap() = Some(probe.clone());
+        probe
+    });
     let send = native_send_request(&joiner_window, &original, 20, member_text);
     run(&joiner_queue).await;
     let send = found_value(send.await.unwrap());
     let member_action = send["message_id"].as_str().unwrap();
     assert_eq!(send["ordinal"], "0");
-    timeout(Duration::from_secs(18), async {
+    if let Some(publication) = publication {
+        timeout(
+            Duration::from_secs(6),
+            publication.before.arrived.notified(),
+        )
+        .await
+        .expect("the original joined publication worker reached its preparation turn");
+        let local = joined_work(&state, id).await;
+        let scope = keep_session::current(&state, generation).unwrap();
+        let holder = timeout(Duration::from_secs(3), local.foreground(scope))
+            .await
+            .expect("acquire the original row's local work permit")
+            .unwrap();
+        publication.before.release.notify_one();
+        timeout(Duration::from_secs(3), publication.queued.notified())
+            .await
+            .expect("the outbox turn waits for the original row instead of dropping it");
+        // Release the holder and require real TCP and durable checkpoint
+        // success within the existing publication bound.
+        drop(holder);
+    }
+    let mut phase = "founder received view";
+    let mut admitted_reads = 0;
+    let mut refused_reads = 0;
+    let outcome = timeout(Duration::from_secs(18), async {
         loop {
             let received = invite_command(&founder_window, "get_message_page",
                 archive_request(&found, serde_json::json!({"receivedAction":member_action})));
             let task = founder_queue.lock().unwrap().pop();
             if let Some(task) = task { task.await; }
             if let tauri::ipc::InvokeResponse::Ok(body) = received.await.unwrap() {
+                admitted_reads += 1;
                 let body: serde_json::Value = body.deserialize().unwrap();
                 if !body["item"].is_null() {
                     assert_eq!(body, serde_json::json!({
@@ -5244,23 +5282,35 @@ async fn native_text_connected_join(block_delete_archive: bool) {
                     }));
                     break;
                 }
+            } else {
+                refused_reads += 1;
             }
             SystemClock.sleep(Duration::from_millis(35)).await;
         }
+        phase = "joined outbox checkpoint";
+        admitted_reads = 0;
+        refused_reads = 0;
         loop {
             let page = native_history_request(&joiner_window, &original, "0", None, 8);
             let task = joiner_queue.lock().unwrap().pop();
             if let Some(task) = task { task.await; }
             if let tauri::ipc::InvokeResponse::Ok(body) = page.await.unwrap() {
+                admitted_reads += 1;
                 let body: serde_json::Value = body.deserialize().unwrap();
                 if body["items"][0]["status"] == "submitted" {
                     assert_eq!(body["items"][0]["action"], member_action);
                     break;
                 }
+            } else {
+                refused_reads += 1;
             }
             SystemClock.sleep(Duration::from_millis(35)).await;
         }
-    }).await.expect("the native founder received the member's original over TCP and the joined outbox checkpointed");
+    }).await;
+    assert!(
+        outcome.is_ok(),
+        "native member publication timed out in {phase} after {admitted_reads} admitted and {refused_reads} refused reads"
+    );
 
     let page = command_value_after_busy(
         &founder_window,
