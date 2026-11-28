@@ -41,14 +41,26 @@ impl ServerStore {
             ),
             None => None,
         };
-        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+        let result = self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
             let work = pool.try_reserve_classified(INDEXED_ACTION_PAGE_WORK_FEE, || {
                 AppError::ChatV2ArchiveBusy
             })?;
             // Nest the typed result so the outer mounted-file final check
             // still runs, including when the inner cursor reports Stale.
             Ok(disk.indexed_action_page(key, cursor, None, &self._session, work))
-        })?
+        })?;
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Ok(page) = &result {
+            // Fixed DATA instrumentation at the actual successful mounted
+            // locator-read boundary. Cached wire retries never enter here.
+            RELAY_SCANS.with(|slot| {
+                if let Some((pages, rows, maximum)) = slot.get() {
+                    let scanned = page.scanned_rows_data();
+                    slot.set(Some((pages + 1, rows + scanned, maximum.max(scanned))));
+                }
+            });
+        }
+        result
     }
 
     /// Final negative on the SAME physical mount and retained Head. It grants
@@ -62,4 +74,37 @@ impl ServerStore {
             Ok(disk.require_indexed_relay_page(key, page, &self._session))
         })?
     }
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+thread_local! {
+    static RELAY_SCANS: std::cell::Cell<Option<(usize, usize, usize)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Same-thread, fixed scalar observation only: no callback, account, File,
+/// Source, key or ability to change the selected result. It is deliberately
+/// !Send so a test cannot mistake another worker's TLS for its own evidence.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) struct RelayScanObservation(std::marker::PhantomData<*mut ()>);
+#[cfg(all(test, any(windows, target_os = "linux")))]
+catcoms_rt::redacted_debug! { RelayScanObservation; }
+#[cfg(all(test, any(windows, target_os = "linux")))]
+impl RelayScanObservation {
+    pub(in crate::store) fn counts(&self) -> (usize, usize, usize) {
+        RELAY_SCANS.with(|slot| {
+            slot.get()
+                .expect("active same-thread relay scan observation")
+        })
+    }
+}
+#[cfg(all(test, any(windows, target_os = "linux")))]
+impl Drop for RelayScanObservation {
+    fn drop(&mut self) {
+        RELAY_SCANS.with(|slot| slot.set(None));
+    }
+}
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) fn observe_relay_scans_for_test() -> RelayScanObservation {
+    RELAY_SCANS.with(|slot| assert!(slot.replace(Some((0, 0, 0))).is_none()));
+    RelayScanObservation(std::marker::PhantomData)
 }

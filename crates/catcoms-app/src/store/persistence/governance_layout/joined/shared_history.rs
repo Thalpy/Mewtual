@@ -24,6 +24,8 @@ use catcoms_storage::private_chat_page::PrivateChatPageId;
 mod indexed;
 mod relay;
 pub(in crate::store) use indexed::INDEXED_MARKER_NAME;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) use relay::observe_relay_scans_for_test;
 
 pub(in crate::store) const MARKER_NAME: &str = "chat-critical-namespaces.shared-history.marker";
 pub(in crate::store) const DIRECTORY_NAME: &str = "chat-v2-received-history";

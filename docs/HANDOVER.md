@@ -8,9 +8,15 @@ previous exact offers per approved connection, with independent work and
 retained payments, instead of an ordinary whole-archive catalogue. Legacy ID8
 and the separate capped removed-review compatibility path remain available.
 Source/connection/member cancellation and exact known-ID fetch are unchanged.
-Focused mounted Store and metadata-cache regressions are authored but have
-not been compiled or run for this increment; primary owns that queue and the
-full suites. Continuous archive writes can force repeated cursor restarts,
+Primary passed eight focused relay/physical checks and 18 indexed engine/seed
+tests for the first relay increment. The Windows three-vault TCP regression
+passed. The third vault selects ID13 before its first Source and Pending,
+receives 17 signed originals, and serves three pages with exact retry and
+body checks. The same case checks old connection retirement and the exact
+Head and selected records after cold reopen. The requester already owns
+the fetched original. First-time import across an indexed route and a
+filtered-empty page after real removal still need separate TCP cases.
+Continuous archive writes can force repeated cursor restarts,
 so the 2,048 cap and default-ID8/off boundaries remain. No wire change or
 larger archive claim follows.
 

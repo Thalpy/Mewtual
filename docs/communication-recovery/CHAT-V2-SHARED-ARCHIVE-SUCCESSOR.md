@@ -122,6 +122,28 @@ Quiet-root completion is required now; churn-tolerant discovery, target and
 Admission indexes and native/real-network acceptance remain necessary before
 raising the archive limit or selecting this backing by default.
 
+A three-vault TCP fixture passed on Windows in 185 seconds. It selects ID13
+on the third vault
+before its first Source and A1 Pending. The two other vaults keep ID8. It uses
+their actual admitted signing, publication, receiving and archive selection to
+give that holder 17 distinct originals, then checks three real authenticated
+inventory replies, current/previous retries, stale-token refusal without a new
+successful locator page, and an exact signed original over the same TCP route.
+The scoped implementation rejects that unknown token before Store admission;
+the fixed scalar probe itself records only successful mounted scans. The fetched
+operation is already in the requester's own outbox, so this establishes the
+holder's selected body/provenance rather than first discovery of unknown data.
+The fixture also retains a parked page through actual Source/TCP retirement
+and checks the exact indexed Head and reachability of all selected point records
+after cold reopen, rather than comparing every signed envelope digest anew.
+The shared scenario retains its deliberate old-writer compatibility edit before
+a later valid Delete completes the durable ancestry; the exact fetched Create
+uses the fully ordinary admitted send/receive/archive path. The fixed scalar
+test probe changes no production result or admission.
+Genuine removed-author filtered-empty TCP progress still needs a separate
+fourth-current-role case; no synthetic membership or new founder request API
+is used to claim that coverage.
+
 The current binary wrote four mixed-version fixtures and reopened the three
 indexed fixtures. The separate Windows and Linux CI gate checks the pinned
 ID8 binary against a covered claim by itself, a complete catalog Stage, and

@@ -169,6 +169,15 @@ pub struct NativeTextJoinedHistoryPage {
 }
 
 impl NativeTextJoinedHistoryPage {
+    /// Observation of the actual originally captured TCP generation only.
+    /// Test DATA cannot mint a connection, rebind a page or authorize a fetch.
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn original_connection_live_for_test(
+        &self,
+    ) -> bool {
+        self.query.connection.is_live()
+    }
+
     pub fn data(&self) -> Option<&V2MemberHistoryPage> {
         match &self.page {
             HistoryPage::Own(page) if self.is_current_cached() => Some(page),

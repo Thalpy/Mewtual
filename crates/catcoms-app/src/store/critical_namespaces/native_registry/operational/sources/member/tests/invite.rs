@@ -13,6 +13,7 @@ use catcoms_rt::{Clock, SystemClock};
 use std::cell::Cell;
 use std::time::Duration;
 
+mod indexed_relay;
 mod review_projection;
 mod warm_review_authority;
 mod warm_review_mutation;
@@ -112,6 +113,11 @@ fn mounted_history_discovers_disconnected_originals_and_covers_their_archive() {
 }
 
 #[test]
+fn mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root() {
+    run_mounted_successor(MountedSuccessor::IndexedRelay);
+}
+
+#[test]
 fn mounted_founder_never_projects_an_uncertain_received_create() {
     run_mounted_successor(MountedSuccessor::UnsettledCreate);
 }
@@ -185,6 +191,7 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountedSuccessor {
     OfflineDelivery,
+    IndexedRelay,
     MissedHistory,
     Remove,
     RemovedReview,
@@ -485,6 +492,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, None) => 0xe760,
         (true, _) => 0xe770,
         (false, Some(MountedSuccessor::OfflineDelivery)) => 0xe780,
+        (false, Some(MountedSuccessor::IndexedRelay)) => 0xe880,
         (false, Some(MountedSuccessor::Remove)) => 0xe790,
         (false, Some(MountedSuccessor::RemovedReview)) => 0xe830,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
@@ -1351,7 +1359,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             )).unwrap());
             return;
         }
-        if successor == Some(MountedSuccessor::OfflineDelivery) {
+        if matches!(
+            successor,
+            Some(MountedSuccessor::OfflineDelivery | MountedSuccessor::IndexedRelay)
+        ) {
             let create = original.action_id_data();
             let edit = Body::Edit {
                 create,
@@ -2383,7 +2394,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         let invite_two =
             crate::store::NativeTextInvitePacketData::decode(issued.packet_bytes_data()).unwrap();
         let third_dir = tempfile::tempdir().unwrap();
-        let (third_vault, third_budget) = selected_joined(third_dir.path());
+        let (third_vault, third_budget) = if successor == MountedSuccessor::IndexedRelay {
+            super::super::super::tests::selected_indexed_joined(third_dir.path())
+        } else {
+            selected_joined(third_dir.path())
+        };
         let third = third_vault
             .capture_native_sources::<catcoms_net::MeshService, rand_chacha::ChaCha20Rng>(
                 policy().prepare().unwrap(),
@@ -4169,6 +4184,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             let mut edit_waiting_for_archive = None;
             let held_edit_token = [0xc5; 32];
             let legacy_edit_token = [0xc7; 32];
+            let mut indexed_originals = Vec::new();
             let mut save_receive = async |draft: V2MemberSignRequest<'_>| {
                 let work = || V2MemberSignRequest { ..draft };
                 assert_eq!(
@@ -4205,6 +4221,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .unwrap()
                         .original_bytes(),
                 );
+                if successor == MountedSuccessor::IndexedRelay {
+                    indexed_originals.push((action, original_digest));
+                }
                 let send = async {
                     loop {
                         let send = recovered_row()
@@ -4392,6 +4411,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 ..offline
             };
             let deleted = save_receive(V2MemberSignRequest { ..delete }).await;
+            if successor == MountedSuccessor::IndexedRelay {
+                // Together with the two genuinely relayed founder originals
+                // and four B Create/Edit/Delete records this gives exactly17
+                // selected C originals: three raw pages, never a fake bundle.
+                for nonce in 0..11 {
+                    let body = Body::Create { text: format!("Indexed TCP original {nonce}"), reply_to: None };
+                    save_receive(V2MemberSignRequest { token: [0xd0 + nonce; 32], body: &body, ..offline }).await;
+                }
+            }
             let mut chain = Vec::new();
             let mut returned_reply = None;
             if missed_history {
@@ -4623,6 +4651,27 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(recovered_row().select_discovered_archive(&stage, &fresh, &mut history_rng).unwrap().is_some());
                 returned_reply = Some((action, deepest));
             }
+            let indexed_old_page = if successor == MountedSuccessor::IndexedRelay {
+                let fetch = *indexed_originals.last().unwrap();
+                let mut expected = indexed_originals;
+                expected.push((founder_archived.unwrap(), founder_archive_digest.unwrap()));
+                expected.push(founder_archive_edit.unwrap());
+                expected.sort_unstable_by_key(|entry| entry.0);
+                assert_eq!(expected.len(), 17);
+                assert!(expected.windows(2).all(|pair| pair[0].0 < pair[1].0));
+                let contact = catcoms_sync::V2MemberContactData::decode(&contact).unwrap();
+                let peer = catcoms_rt::PeerId::new(*blake3::hash(contact.address_data().0).as_bytes());
+                let page = Box::pin(indexed_relay::exercise(indexed_relay::Context {
+                    provider: third_row, requester: recovered_row,
+                    provider_row: &third_selection, requester_row: &selection,
+                    channel, peer, expected: &expected, fetch, caller: &fresh,
+                    provider_rng: &mut third_rng, requester_rng: &mut history_rng,
+                })).await;
+                let head = std::fs::read(third_dir.path().join(
+                    crate::store::persistence::governance_layout::joined::shared_history::DIRECTORY_NAME,
+                ).join(crate::store::persistence::v2_shared_history::INDEXED_HEAD_NAME)).unwrap();
+                Some((page, expected, head))
+            } else { None };
             let recipient = third_row()
                 .inspect_registration(&invite_two, third_token, &fresh)
                 .unwrap()
@@ -4642,6 +4691,24 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             };
             for sources in [&mounted_sources, &third] {
                 retire(sources).await;
+            }
+            if let Some((page, _, _)) = &indexed_old_page {
+                assert!(!page.original_connection_live_for_test(), "the actual old TCP generation drained, independently of the row flag");
+                assert!(!page.is_current_cached(), "actual original row/route retirement cancels the parked page");
+                // Whole-source retirement intentionally closes the factory
+                // before a fresh row preparation can be obtained. The normal
+                // command() fixture unwraps that positive factory, so using it
+                // here would panic before reaching the continuation check.
+                // Reprove the same vault and independently live UI, then pin
+                // the actual Source refusal and preserved outer custody.
+                assert!(mounted_sources.is_from_original_vault_cached(&mounted_vault));
+                assert!(!mounted_sources.scope.is_open());
+                let mut candidate = mounted_vault.capture_ui(7, budget.prepare().unwrap()).finish().unwrap();
+                let mut ui = Some(mounted_vault.admit_ui(&mut candidate).unwrap());
+                mounted_vault.require_ui(ui.as_ref().unwrap()).unwrap();
+                assert!(mounted_vault.bind_native_source_command(&mut ui).is_err(),
+                    "a live UI cannot mint a command for the permanently closed original Sources");
+                assert!(ui.is_some(), "refusal preserves the same paid caller capture for outside-guard disposal");
             }
             drop((mounted_sources, mounted_vault, third, third_vault));
             let storage = crate::store::NativeTextJoinedStorage::open_for_native_startup(
@@ -4706,13 +4773,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             }
             drop(current);
 
-            let storage = crate::store::NativeTextJoinedStorage::open_for_native_startup(
-                third_dir.path(),
-                SECRET,
-                &mut third_rng,
-                current_policy(),
-            )
-            .unwrap();
+            let storage = if successor == MountedSuccessor::IndexedRelay {
+                crate::store::NativeTextJoinedStorage::open_for_indexed_native_startup(
+                    third_dir.path(), SECRET, &mut third_rng, current_policy(),
+                )
+            } else {
+                crate::store::NativeTextJoinedStorage::open_for_native_startup(
+                    third_dir.path(), SECRET, &mut third_rng, current_policy(),
+                )
+            }.unwrap();
             assert_eq!(
                 storage.recovered_join_registration_data().unwrap(),
                 Some(recipient)
@@ -4739,6 +4808,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
             let recipient_row = || sources.capture_joined_selection(command(&vault, &third_budget));
             let current = recipient_row().select_registered(&fresh).unwrap();
+            if let Some((old, originals, head)) = &indexed_old_page {
+                assert!(!old.is_current_cached(), "cold same-label recovery cannot revive the old original route/page");
+                assert_eq!(std::fs::read(third_dir.path().join(
+                    crate::store::persistence::governance_layout::joined::shared_history::DIRECTORY_NAME,
+                ).join(crate::store::persistence::v2_shared_history::INDEXED_HEAD_NAME)).unwrap(), *head);
+                for (action, _) in originals {
+                    let target = if [edited.0, selected_edit.0, deleted.0].contains(action) { created.0 }
+                        else if *action == founder_archive_edit.unwrap().0 { founder_archived.unwrap() }
+                        else { *action };
+                    assert_eq!(recipient_row().selected_archive_target_data(
+                        &current, channel, *action, &fresh,
+                    ).unwrap(), Some(target), "every exact selected signed original remains reachable after cold reopen");
+                }
+            }
             if !missed_history {
                 let holder = reopened_row().select_registered(&fresh).unwrap();
                 assert!(holder.history_peer_candidates().unwrap().is_empty());
@@ -4770,6 +4853,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     }
                 }).await.expect("passive consent restores once the holder observes the inbound lease");
                 assert_eq!(current.history_peer_candidates().unwrap().as_slice(), &[local_transport.0]);
+                if let Some((old, _, _)) = &indexed_old_page {
+                    assert!(!old.original_connection_live_for_test(), "same-peer cold reconnect never revives the old lease");
+                    assert!(matches!(reopened_row().prepare_history_continuation(
+                        &holder, old, fresh.clone(), &mut history_rng,
+                    ), Err(V2MemberSaveRefusal::Stale)));
+                }
 
                 assert!((0..=256).any(|_| reopened_row()
                     .maintain_archive_relay_catalogue(&holder, channel, &fresh).unwrap()));
