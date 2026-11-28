@@ -85,6 +85,10 @@ pub use operational::{
 pub use operational::{
     NativeTextJoinedDelivery, NativeTextJoinedExchange, NativeTextJoinedInstallation,
 };
+pub use operational::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
 pub use operational::{NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberSaveJob};
 pub use operational::{
     NativeTextJoinedRecovery, NativeTextJoinedRuntime, NativeTextRejoinDelivery,

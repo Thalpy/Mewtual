@@ -718,7 +718,9 @@ mod tests {
                 entries: (1..=9)
                     .map(|i| ArchiveRelayEntry {
                         action: ActionId::from_bytes([i; 32]),
-                        admission: OwnerBodyId::from_bytes([4; 32]),
+                        admission: catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes(
+                            [4; 32],
+                        ),
                     })
                     .collect(),
                 scope,
