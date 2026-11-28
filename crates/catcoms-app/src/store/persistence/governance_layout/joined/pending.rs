@@ -14,6 +14,22 @@ use critical_namespaces::joined_pin::pending::{
 
 const PENDING_NAME: &str = "chat-critical-namespaces.joined-pending.bin";
 const INDEX_STAGE: &str = "chat-critical-namespaces.joined-pin.stage";
+pub(super) const LINKED_A1_ROLES: [(&str, usize); 4] = [
+    (INDEX_NAME, MAX_INDEX_FRAME),
+    (PENDING_NAME, MAX_FRAME),
+    (
+        welcome::ENTRY,
+        critical_namespaces::joined_pin::welcome::ENTRY_FRAME,
+    ),
+    (
+        welcome::OUTCOME,
+        critical_namespaces::joined_pin::welcome::OUTCOME_FRAME,
+    ),
+];
+
+pub(super) fn require_no_linked_a1_pin_stage(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, INDEX_STAGE)?)
+}
 const SOURCE_FEE: usize = 12 * MAX_FRAME + 4 * 1024 * 1024;
 const SOURCE_ID_DOMAIN: &str = "catcoms/private-chat-v2-native-pending-source-id/v1";
 mod registration;
@@ -60,6 +76,26 @@ pub(super) struct SelectedPending {
 }
 
 impl SelectedPending {
+    pub(super) fn registration_data(
+        &self,
+    ) -> Result<Option<NativeTextJoinedRegistrationData>, AppError> {
+        let selected = self
+            .welcome
+            .as_ref()
+            .and_then(welcome::RecoveredWelcome::selected_data);
+        let (Some(transport), Some(selected)) = (self._pending.transport_data()?, selected) else {
+            return Ok(None);
+        };
+        let (request, context) = self._pending.pending_data();
+        NativeTextJoinedRegistrationData::from_selection(
+            request.request_bytes_data(),
+            context,
+            transport,
+            selected,
+        )
+        .map(Some)
+    }
+
     pub(super) fn finish_core(&mut self) -> Result<(), AppError> {
         if let Some(welcome) = self.welcome.as_mut() {
             welcome.finish_core()?;
@@ -72,6 +108,12 @@ pub(super) struct WarmSelection<'a> {
     original_pending: &'a CreatedStage,
     previous_index: &'a SelectedPinIndex,
     stage: &'a mut Option<CreatedStage>,
+}
+
+pub(super) enum Selection<'a> {
+    Recover,
+    SelectedOnly,
+    Warm(WarmSelection<'a>),
 }
 
 pub(super) fn require_pending_names(
@@ -100,8 +142,13 @@ pub(super) fn select(
     directory: &GovernanceDirectoryCapture,
     catalog: (&File, &[u8]),
     index_fee: CatalogReadReservation,
-    mut warm: Option<WarmSelection<'_>>,
+    mode: Selection<'_>,
 ) -> Result<SelectedPinIndex, AppError> {
+    let selected_only = matches!(&mode, Selection::SelectedOnly);
+    let mut warm = match mode {
+        Selection::Warm(selection) => Some(selection),
+        _ => None,
+    };
     let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
     let fee = policy
         .current
@@ -118,7 +165,7 @@ pub(super) fn select(
     let Some(original) = read(&pending_path, MAX_FRAME)? else {
         // This profile inserts its first pin only through the exact covered
         // Pending. A selected pin already names its original acceptance.
-        if warm.is_some() || !index.index.is_empty() {
+        if selected_only || warm.is_some() || !index.index.is_empty() {
             return Err(denied());
         }
         require_pending_names(store, None)?;
@@ -146,6 +193,9 @@ pub(super) fn select(
         return Err(denied());
     }
     let selected = index.selected.1.as_slice();
+    if selected_only && selected != after {
+        return Err(denied());
+    }
     let welcome = if selected == after && warm.is_none() {
         absent(&stage_path)?;
         store.require_governance_directory_matches_root_if_mounted(directory)?;
@@ -157,6 +207,13 @@ pub(super) fn select(
         welcome::require_absent(store)?;
         None
     };
+    if selected_only
+        && !welcome
+            .as_ref()
+            .is_some_and(welcome::RecoveredWelcome::has_selected_outcome)
+    {
+        return Err(denied());
+    }
     if selected == before {
         let mut cold_stage;
         let stage = if let Some(owned) = warm.as_mut() {
@@ -236,6 +293,7 @@ pub(in crate::store) struct JoinedPendingIo {
     directory: GovernanceDirectoryCapture,
     catalog: OpenedArchiveObject,
     welcome: Option<welcome::WarmWelcome>,
+    review_reopen_required: bool,
     _fee: CatalogReadReservation,
     _catalog_fee: CatalogReadReservation,
 }
@@ -259,6 +317,35 @@ std::thread_local! {
 }
 
 impl ServerStore {
+    pub(super) fn linked_a1_cut(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removed: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<
+        crate::store::critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut,
+        AppError,
+    > {
+        let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+        let selected = slot.as_ref().ok_or_else(denied)?;
+        selected.require(self)?;
+        let original = selected.pending.as_ref().ok_or_else(denied)?;
+        if original.registration_data()? != Some(registration) {
+            return Err(denied());
+        }
+        let cut = original
+            .welcome
+            .as_ref()
+            .ok_or_else(denied)?
+            .linked_terminal_cut(
+                self,
+                registration.context,
+                registration.selected_data().2,
+                removed,
+            )?;
+        selected.require(self)?;
+        Ok(cut)
+    }
+
     pub(in crate::store) fn encode_recovered_member_successor(
         &self,
         expected: NativeTextJoinedRegistrationData,
@@ -589,6 +676,7 @@ impl ServerStore {
                 Zeroizing::new(original_catalog.current.1.to_vec()),
             ),
             welcome: None,
+            review_reopen_required: false,
             _fee: fee,
             _catalog_fee: catalog_fee,
         };
@@ -672,6 +760,7 @@ impl ServerStore {
             directory: inventory.directory,
             catalog,
             welcome: None,
+            review_reopen_required: false,
             _fee: fee,
             _catalog_fee: catalog_fee,
         };
@@ -708,25 +797,30 @@ impl ServerStore {
         let Some(pending) = original.pending.as_ref() else {
             return Ok(None);
         };
-        let selected = pending
-            .welcome
-            .as_ref()
-            .and_then(welcome::RecoveredWelcome::selected_data);
-        let receipt = if let (Some(transport), Some(selected)) =
-            (pending._pending.transport_data()?, selected)
-        {
-            let (request, context) = pending._pending.pending_data();
-            Some(NativeTextJoinedRegistrationData::from_selection(
-                request.request_bytes_data(),
-                context,
-                transport,
-                selected,
-            )?)
-        } else {
-            None
-        };
+        let receipt = pending.registration_data()?;
         original.require(self)?;
         Ok(receipt)
+    }
+
+    /// Borrow the request of this exact recovered registration after
+    /// Welcome. The pre-Welcome retry API intentionally refuses this state.
+    pub(in crate::store) fn with_recovered_registration_request<T>(
+        &self,
+        receipt: NativeTextJoinedRegistrationData,
+        inspect: impl FnOnce(&[u8]) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.validate_mounted_governance_layout()?;
+        let guard = self.joined_pin_index.lock().map_err(|_| denied())?;
+        let original = guard.as_ref().ok_or_else(denied)?;
+        original.require(self)?;
+        let pending = original.pending.as_ref().ok_or_else(denied)?;
+        if pending.registration_data()? != Some(receipt) {
+            return Err(denied());
+        }
+        let (request, _) = pending._pending.pending_data();
+        let result = inspect(request.request_bytes_data())?;
+        original.require(self)?;
+        Ok(result)
     }
 
     pub(in crate::store) fn recovered_join_transport_seed(
@@ -1169,7 +1263,7 @@ impl JoinedPendingIo {
             &self.directory,
             (&self.catalog.0, &self.catalog.1),
             index_fee,
-            Some(WarmSelection {
+            Selection::Warm(WarmSelection {
                 original_pending: claim,
                 previous_index,
                 stage: &mut self.stage,

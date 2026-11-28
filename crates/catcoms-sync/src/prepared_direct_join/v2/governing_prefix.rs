@@ -81,16 +81,52 @@ impl<'a> V2GoverningJoinPrefixData<'a> {
         first: &[u8],
         successors: &[V2GoverningJoinStepData<'_>],
     ) -> Result<Vec<u8>, SyncError> {
-        if successors.is_empty() || successors.len() >= MAX_V2_GOVERNING_JOIN_STEPS {
-            return Err(SyncError::Malformed);
-        }
-        V2FirstAddProofData::decode(first)?;
+        Self::check_encoding_inputs(first, successors.len())?;
         let malformed = |_| SyncError::Malformed;
         let mut e = Encoder::new();
         e.put_bytes(TAG).map_err(malformed)?;
         e.put_u16(VERSION);
         e.put_bytes(first).map_err(malformed)?;
         e.put_u16(successors.len() as u16);
+        Self::visit_encoded_successors(first, successors, |row, body| {
+            e.put_bytes(row).map_err(malformed)?;
+            e.put_bytes(body).map_err(malformed)?;
+            Ok(())
+        })?;
+        let bytes = e.finish();
+        V2GoverningJoinPrefixData::decode(&bytes)?;
+        Ok(bytes)
+    }
+
+    /// Check the exact legacy encoding and size without retaining a packed
+    /// prefix. A local archive may keep its original records separately and
+    /// assemble bytes only when it actually serves that Welcome.
+    pub fn validate_encoding(
+        first: &[u8],
+        successors: &[V2GoverningJoinStepData<'_>],
+    ) -> Result<(), SyncError> {
+        Self::check_encoding_inputs(first, successors.len())?;
+        Self::visit_encoded_successors(first, successors, |row, body| {
+            let header = HeaderRow::decode(row).map_err(|_| SyncError::JoinRejected)?;
+            BodyData::read(header.header().spec().kind, body)?;
+            Ok(())
+        })
+    }
+
+    fn check_encoding_inputs(first: &[u8], count: usize) -> Result<(), SyncError> {
+        if !(1..MAX_V2_GOVERNING_JOIN_STEPS).contains(&count) {
+            return Err(SyncError::Malformed);
+        }
+        V2FirstAddProofData::decode(first)?;
+        Ok(())
+    }
+
+    fn visit_encoded_successors(
+        first: &[u8],
+        successors: &[V2GoverningJoinStepData<'_>],
+        mut visit: impl FnMut(&[u8], &[u8]) -> Result<(), SyncError>,
+    ) -> Result<(), SyncError> {
+        let mut len = 4 + TAG.len() + 2 + 4 + first.len() + 2;
         for original in successors {
             let body = match (original.header.spec().kind, &original.body) {
                 (HeaderKind::Admission, ReplayBody::Admission(body)) => body.encode(),
@@ -100,15 +136,16 @@ impl<'a> V2GoverningJoinPrefixData<'a> {
             };
             let row = encode_header_row(original.header, original.image)
                 .map_err(|_| SyncError::JoinRejected)?;
-            if e.len() + 8 + row.len() + body.len() > MAX_V2_GOVERNING_JOIN_PREFIX_BYTES {
+            len += 8 + row.len() + body.len();
+            if len > MAX_V2_GOVERNING_JOIN_PREFIX_BYTES {
                 return Err(SyncError::Malformed);
             }
-            e.put_bytes(&row).map_err(malformed)?;
-            e.put_bytes(&body).map_err(malformed)?;
+            visit(&row, &body)?;
         }
-        let bytes = e.finish();
-        V2GoverningJoinPrefixData::decode(&bytes)?;
-        Ok(bytes)
+        match successors.last().map(|step| step.header.spec().kind) {
+            Some(HeaderKind::Admission | HeaderKind::Removal) => Ok(()),
+            _ => Err(SyncError::JoinRejected),
+        }
     }
 
     pub fn decode(raw: &'a [u8]) -> Result<Self, SyncError> {

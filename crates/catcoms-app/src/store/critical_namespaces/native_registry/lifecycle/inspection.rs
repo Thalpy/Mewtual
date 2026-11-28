@@ -53,21 +53,25 @@ impl Handler {
             layout,
             &layout.encode_data()?,
         )?;
-        if self.accepts_rejoin_startup() {
+        let rejoin = if self.accepts_linked_review_replay() {
+            true
+        } else if self.accepts_rejoin_startup() {
             let key = Zeroizing::new(store.keys.db_key()?);
-            let rejoin = super::super::super::rejoin_namespace::has_rejoin_descriptor(
+            super::super::super::rejoin_namespace::has_rejoin_descriptor(
                 &key,
                 inventory.catalog(),
                 &expected.vault,
-            )?;
-            if rejoin
-                && (inventory.seed().is_some()
-                    || inventory.catalog_stage().is_some()
-                    || inventory.index_stage().is_some()
-                    || inventory.has_upgrade_outputs())
-            {
-                return Err(refused());
-            }
+            )?
+        } else {
+            false
+        };
+        if rejoin
+            && (inventory.seed().is_some()
+                || inventory.catalog_stage().is_some()
+                || inventory.index_stage().is_some()
+                || inventory.has_upgrade_outputs())
+        {
+            return Err(refused());
         }
         if let Some(raw) = inventory.seed() {
             let key = Zeroizing::new(store.keys.db_key()?);

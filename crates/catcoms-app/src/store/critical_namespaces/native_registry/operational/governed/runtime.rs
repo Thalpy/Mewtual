@@ -891,29 +891,7 @@ impl NativeTextJoinedStorage {
                 .map_err(|(_, error)| error)?
                 .into_recovered_joined_membership(session, ui_budget, policy, negative);
         }
-        let (_, fee) = self.index.joined_exchange_resources(
-            runtime_invoice::<catcoms_rt::MemNetwork, R>() + 16 * 1024,
-        )?;
-        // The retired proof needs its complete local MLS graph for replay,
-        // but only in isolation. Its old TCP port and keys stay unused.
-        let predecessor = catcoms_rt::Hub::new().join(first.transport_data().0);
-        let mut inputs = Some((predecessor, first_rng, first_clock));
-        let mut node = None;
-        let removal = self
-            .index
-            .attach_recovered_joined_node(&mut inputs, &mut node)?
-            .ok_or_else(refused)?;
-        let first_node = node.as_ref().ok_or_else(refused)?;
-        if first_node.original_join_data() != first.selected_data()
-            || first_node.local_peer_data() != first.transport_data().0
-            || negative.is_cancelled()
-        {
-            return Err(refused());
-        }
-        drop((node, inputs, fee));
-        if removal.1 != first.selected_data().1 || removal.2 <= first.selected_data().2 {
-            return Err(refused());
-        }
+        let removal = self.replay_terminal_original(first, (first_rng, first_clock), negative)?;
         if !indexed_rejoin {
             let (generation, authorized, requested) = session;
             let (authorized, requested) = retired_ui.unwrap_or((authorized, requested));
@@ -939,6 +917,120 @@ impl NativeTextJoinedStorage {
             (session, ui_budget, policy),
             negative,
         )
+    }
+
+    fn replay_terminal_original<R: CryptoRngCore>(
+        &mut self,
+        first: NativeTextJoinedRegistrationData,
+        (rng, clock): (R, Box<dyn catcoms_rt::Clock + Send>),
+        negative: &RequestCancellation,
+    ) -> Result<SelectedRejoinRemoval, AppError> {
+        let (_, fee) = self.index.joined_exchange_resources(
+            runtime_invoice::<catcoms_rt::MemNetwork, R>() + 16 * 1024,
+        )?;
+        // The retired proof needs its complete local MLS graph for replay,
+        // but only in isolation. Its old TCP port and keys stay unused.
+        let predecessor = catcoms_rt::Hub::new().join(first.transport_data().0);
+        let mut inputs = Some((predecessor, rng, clock));
+        let mut node = None;
+        let removal = self
+            .index
+            .attach_recovered_joined_node(&mut inputs, &mut node)?
+            .ok_or_else(refused)?;
+        let first_node = node.as_ref().ok_or_else(refused)?;
+        if first_node.original_join_data() != first.selected_data()
+            || first_node.local_peer_data() != first.transport_data().0
+            || negative.is_cancelled()
+        {
+            return Err(refused());
+        }
+        drop((node, inputs, fee));
+        if removal.1 != first.selected_data().1 || removal.2 <= first.selected_data().2 {
+            return Err(refused());
+        }
+        Ok(removal)
+    }
+
+    /// Produce a fully selected fixture only from a genuine terminal A1
+    /// and continuing A2 reconstructed on separate isolated networks.
+    /// This test helper writes no names and grants no migration authority.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub fn prepare_test_linked_rejoin_review<R: CryptoRngCore>(
+        mut self,
+        negative: &RequestCancellation,
+        first_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        active_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        self.replay_linked_review_parent(negative, first_runtime, active_runtime)?;
+        self.index.linked_review_fixture_files(rng)
+    }
+
+    /// Select review storage for a previously installed A2. Consume the
+    /// unpublished original owner and independently replay both MLS graphs.
+    /// The caller must use the explicit linked opener after admission.
+    pub fn cover_linked_review_before_native_startup<R: CryptoRngCore>(
+        mut self,
+        negative: &RequestCancellation,
+        first_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        active_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        let selected = self.replay_linked_review_parent(negative, first_runtime, active_runtime)?;
+        self.index
+            .cover_linked_review_storage(selected, negative, rng)
+    }
+
+    /// Native acceptance hook for the synchronous writer's pre-selection cut.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_linked_review_stage_fault_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        crate::store::persistence::governance_layout::joined::review_receive::with_linked_review_stage_fault_for_test(run)
+    }
+
+    fn replay_linked_review_parent<R: CryptoRngCore>(
+        &mut self,
+        negative: &RequestCancellation,
+        first_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        (mut active_rng, active_clock): (R, Box<dyn catcoms_rt::Clock + Send>),
+    ) -> Result<u64, AppError> {
+        if self.pending.is_some()
+            || self.recovered_tcp.is_some()
+            || self.row_count_data()? != 1
+            || negative.is_cancelled()
+            || !self.index.has_rejoin_index()?
+            || !self.index.rejoin_catalog_selected()?
+        {
+            return Err(refused());
+        }
+        let first = self
+            .recovered_join_registration_data()?
+            .ok_or_else(refused)?;
+        self.index.require_registered_native_join(first)?;
+        let removal = self.replay_terminal_original(first, first_runtime, negative)?;
+        let active = self
+            .index
+            .recover_installed_rejoin(first, removal, negative, &mut active_rng)?
+            .ok_or_else(refused)?;
+        let (_, _fee) = self
+            .index
+            .joined_exchange_resources(runtime_invoice::<catcoms_rt::MemNetwork, R>())?;
+        let network = catcoms_rt::Hub::new().join(active.transport_data().0);
+        let mut inputs = Some((network, active_rng, active_clock));
+        let mut node = None;
+        self.index.attach_recovered_rejoin(&mut inputs, &mut node)?;
+        let node = node.as_ref().ok_or_else(refused)?;
+        if node.original_join_data() != active.selected_data()
+            || node.local_peer_data() != active.transport_data().0
+            || negative.is_cancelled()
+        {
+            return Err(refused());
+        }
+        self.index.require_registered_native_join(active)?;
+        let (_, admission, epoch) = node.selected_join_data()?;
+        if admission != active.selected_data().1 {
+            return Err(refused());
+        }
+        Ok(epoch)
     }
 }
 type StartupUiAtoms = (
@@ -1002,13 +1094,16 @@ fn finish_recovered_node<R: CryptoRngCore>(
     negative: &RequestCancellation,
 ) -> Result<NativeTextJoinedRecovery<R>, AppError> {
     let budget = policy.prepare()?;
+    // Optional historical identity only. Malformed/missing files, pending
+    // stages and ID9/A2 never prevent ordinary startup or authorize a dial.
+    let founder = index.optional_a1_founder_peer(receipt).ok().flatten();
     let vault =
         crate::store::NativeTextVault::from_recovered_joined_index(index, session, ui_budget)?;
     let mut sources = vault
         .capture_native_sources(budget)
         .finish()
         .map_err(|_| refused())?;
-    sources.install_recovered_joined(node, receipt, transport, fee)?;
+    sources.install_recovered_joined(node, receipt, transport, fee, founder)?;
     if negative.is_cancelled() {
         return Err(refused());
     }

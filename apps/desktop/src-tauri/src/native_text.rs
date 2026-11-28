@@ -33,10 +33,22 @@ const ENABLED: bool = false;
 const MAX_SECRET: usize = 4096;
 type Task = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReviewLayoutFixture {
+    #[default]
+    Normal,
+    BeforeReceiver,
+    LinkedRejoin,
+}
+
 pub(super) struct Registry {
     pub(super) selected: bool,
     inflight: Arc<Semaphore>,
     removed_post_checks: Arc<Semaphore>,
+    founder_route_requests: Arc<Semaphore>,
+    #[cfg(test)]
+    founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     bootstrap: Arc<StdMutex<Option<boot::Bootstrap>>>,
     retired_authorized: Arc<AtomicU64>,
     retired_lock_requested: Arc<AtomicBool>,
@@ -60,6 +72,8 @@ pub(super) struct Registry {
     history_capture_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     join_startup_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    review_layout_fixture: StdMutex<ReviewLayoutFixture>,
     #[cfg(test)]
     join_history_receive_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
@@ -162,6 +176,9 @@ impl Default for Registry {
             selected: false,
             inflight: Arc::new(Semaphore::new(1)),
             removed_post_checks: Arc::new(Semaphore::new(1)),
+            founder_route_requests: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            founder_route_edge: StdMutex::new(None),
             bootstrap: Arc::new(StdMutex::new(Some(boot::Bootstrap::Fresh))),
             retired_authorized: Arc::new(AtomicU64::new(0)),
             retired_lock_requested: Arc::new(AtomicBool::new(true)),
@@ -185,6 +202,8 @@ impl Default for Registry {
             history_capture_edge: StdMutex::new(None),
             #[cfg(test)]
             join_startup_edge: StdMutex::new(None),
+            #[cfg(test)]
+            review_layout_fixture: StdMutex::new(ReviewLayoutFixture::default()),
             #[cfg(test)]
             join_history_receive_edge: StdMutex::new(None),
             #[cfg(test)]

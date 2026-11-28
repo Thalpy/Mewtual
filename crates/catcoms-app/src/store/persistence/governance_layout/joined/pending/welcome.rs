@@ -70,7 +70,7 @@ impl WarmWelcome {
             welcome,
             (&mut selected.core, node),
             delivery,
-            caller,
+            (caller, || Ok(())),
             rng,
         )
     }
@@ -338,7 +338,8 @@ impl JoinedCore {
             + V2GeneralPrefixVerifier::metadata_layout_bytes()
             + ProjectionGroup::initial_metadata_layout_bytes()
             + 4 * std::mem::size_of::<JoinedCore>()
-            + PreparedV2JoinedPrefix::retired_history_layout_bytes();
+            + PreparedV2JoinedPrefix::retired_history_layout_bytes()
+            + PreparedV2JoinedPrefix::review_ancestry_layout_bytes();
         let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
         let bytes = CORE_FEE
             .checked_add(delivery.len().checked_mul(2).ok_or_else(denied)?)
@@ -489,6 +490,30 @@ impl ClosedOutcome {
 }
 
 impl RecoveredWelcome {
+    pub(super) fn has_selected_outcome(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub(super) fn linked_terminal_cut(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        birth_epoch: u64,
+        removed: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut, AppError>
+    {
+        self.require(store)?;
+        let outcome = self.outcome.as_ref().ok_or_else(denied)?;
+        let result = outcome.member_adds.linked_review_cut(
+            store,
+            context,
+            birth_epoch,
+            member_add::LinkedMemberCut::Terminal(removed),
+        )?;
+        self.require(store)?;
+        Ok(result)
+    }
+
     pub(super) fn encode_member_successor(
         &self,
         store: &ServerStore,
@@ -567,7 +592,7 @@ impl RecoveredWelcome {
             &outcome.file.1,
             (&mut selected.core, node),
             delivery,
-            caller,
+            (caller, || Ok(())),
             rng,
         )
     }

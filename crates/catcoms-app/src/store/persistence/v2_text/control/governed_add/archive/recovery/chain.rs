@@ -60,7 +60,6 @@ pub(super) struct RecoveredArchiveChain {
     successors: Vec<PublicStep>,
     prior_requests: Vec<PriorRequest>,
     consumed_nonces: Vec<[u8; 16]>,
-    pub(super) prefix: Vec<u8>,
 }
 
 impl RecoveredArchiveChain {
@@ -146,7 +145,7 @@ impl RecoveredArchiveChain {
         let journal = replay.verify_membership(key, raw_head, latest_archive, trusted)?;
         successors.push(journal.public_step(&mut public_bytes)?);
         let steps: Vec<_> = successors.iter().map(PublicStep::proof_data).collect();
-        let prefix = V2GoverningJoinPrefixData::encode(&first_proof, &steps)?;
+        V2GoverningJoinPrefixData::validate_encoding(&first_proof, &steps)?;
         // In-place changes during the forward replay keep the same file ID.
         // Recheck each authenticated archive digest before publishing the chain.
         for original in &predecessors {
@@ -162,7 +161,6 @@ impl RecoveredArchiveChain {
             successors,
             prior_requests,
             consumed_nonces: replay.nonces,
-            prefix,
         };
         chain.require_original_predecessors(directory)?;
         Ok(chain)
@@ -217,11 +215,22 @@ impl RecoveredArchiveChain {
         }
         if let RecoveredMembershipJournal::Add(journal) = &self.journal {
             if journal.request.as_slice() == request {
+                let first = self.first.first_proof(trusted)?;
+                let steps: Vec<_> = self.successors.iter().map(PublicStep::proof_data).collect();
+                let proof = V2GoverningJoinPrefixData::encode(&first, &steps)?;
+                let delivery = V2GoverningJoinDeliveryData::encode(&journal.response, &proof)?;
+                #[cfg(all(test, any(windows, target_os = "linux")))]
+                crate::store::persistence::v2_text::BEFORE_PACKED_GOVERNING_REPLY_RECHECK.with(
+                    |slot| {
+                        if let Some(hook) = slot.take() {
+                            hook();
+                        }
+                    },
+                );
+                // Lazy encoding takes additional work. Reprove the contents
+                // of the original inodes after building the exact reply.
                 require_exact_predecessors(directory, &self.predecessors)?;
-                return Ok(Some(V2GoverningJoinDeliveryData::encode(
-                    &journal.response,
-                    &self.prefix,
-                )?));
+                return Ok(Some(delivery));
             }
         }
         let requested = blake3::hash(request);
@@ -615,7 +624,7 @@ impl PublicStep {
         )?)
     }
 
-    fn proof_data(&self) -> V2GoverningJoinStepData<'_> {
+    pub(super) fn proof_data(&self) -> V2GoverningJoinStepData<'_> {
         V2GoverningJoinStepData {
             header: &self.header,
             image: &self.image,

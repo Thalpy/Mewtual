@@ -9,6 +9,7 @@ enum ColdOpening {
     Joined,
     IdleJoined,
     NativeStartup,
+    LinkedRejoinReview,
     #[cfg(test)]
     SelectedSharedHistory,
 }
@@ -453,12 +454,27 @@ impl Store {
         self.physical.recovered_join_registration_data()
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn optional_a1_founder_peer(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+    ) -> Result<Option<catcoms_rt::PeerId>, AppError> {
+        self.physical.optional_a1_founder_peer(data)
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn select_review_storage_before_founder_startup(
         &self,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<bool, AppError> {
         self.physical
             .select_review_storage_before_founder_startup(rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn select_review_storage_before_joined_startup(
+        &self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<bool, AppError> {
+        self.physical
+            .select_review_storage_before_joined_startup(rng)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn require_review_hold_founder(
@@ -722,13 +738,32 @@ impl Store {
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn attach_recovered_rejoin<
+        T: catcoms_rt::MeshTransport,
         R: CryptoRngCore,
     >(
         &self,
-        inputs: &mut Option<JoinedRuntimeInputs<catcoms_net::MeshService, R>>,
-        output: &mut Option<catcoms_sync::ClosedV2JoinedNode<catcoms_net::MeshService, R>>,
+        inputs: &mut Option<JoinedRuntimeInputs<T, R>>,
+        output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
     ) -> Result<(), AppError> {
         self.physical.attach_recovered_rejoin(inputs, output)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_linked_review_storage(
+        &self,
+        epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.physical
+            .cover_linked_review_storage(epoch, caller, rng)
+    }
+
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn linked_review_fixture_files(
+        &self,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        self.physical.linked_review_fixture_files(rng)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn select_retired_rejoin_catalog(
@@ -942,6 +977,23 @@ impl Store {
         )
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn open_linked_rejoin_review(
+        dir: &std::path::Path,
+        passphrase: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+        policy: Policy,
+    ) -> Result<Self, AppError> {
+        Self::open_governed_family(
+            dir,
+            passphrase,
+            rng,
+            current,
+            policy,
+            ColdOpening::LinkedRejoinReview,
+        )
+    }
+
     #[cfg(test)]
     pub(in crate::store::critical_namespaces::native_registry) fn open_selected_shared_history(
         dir: impl AsRef<std::path::Path>,
@@ -986,8 +1038,10 @@ impl Store {
                 handler = handler.with_shared_history_layout(Opening::Required)
             }
             ColdOpening::NativeStartup => handler = handler.with_rejoin_startup(),
+            ColdOpening::LinkedRejoinReview => handler = handler.with_linked_review_replay(),
             _ => {}
         }
+        let linked = handler.accepts_linked_review_replay();
         let physical = physical::Physical::allocate(handler.clone());
         current.native_registry = Some(NativeRegistryHandler::GovernanceOpening(handler.clone()));
         let governance = crate::store::V2GovernanceLayoutPolicy::for_native(current)?;
@@ -1007,6 +1061,9 @@ impl Store {
             .expect("unexposed original governed physical")
             .install(current);
         let count = value.row_count_data()?;
+        if linked && (count != 1 || !value.has_rejoin_index()?) {
+            return Err(refused());
+        }
         if matches!(opening, ColdOpening::NativeStartup)
             && value.physical.rejoin_catalog_selected()?
             && count != 1
@@ -1019,6 +1076,7 @@ impl Store {
             (ColdOpening::NativeStartup, 1) | (ColdOpening::Governed | ColdOpening::Joined, _) => {
                 JoinedPinOpening::Any
             }
+            (ColdOpening::LinkedRejoinReview, 1) => JoinedPinOpening::Any,
             #[cfg(test)]
             (ColdOpening::SelectedSharedHistory, _) => JoinedPinOpening::Any,
             _ => return Err(refused()),
@@ -1033,7 +1091,7 @@ impl Store {
             .finish_governed_cold(
                 &tail,
                 joined,
-                matches!((opening, count), (ColdOpening::NativeStartup, 1)),
+                linked || matches!((opening, count), (ColdOpening::NativeStartup, 1)),
             )
         {
             drop(value);

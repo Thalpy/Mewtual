@@ -13,12 +13,12 @@ use catcoms_app::store::{
 use catcoms_rt::{RequestCancellation, TransportEvent};
 
 type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
-type JoinedPreparation = (
+pub(super) type JoinedPreparation = (
     NativeTextJoinedSelectionPreparation<OsCryptoRng>,
     NativeTextJoinedRowSelection,
 );
 
-enum JoinedCaptureRefusal {
+pub(super) enum JoinedCaptureRefusal {
     TableBusy,
     Stale,
 }
@@ -167,7 +167,7 @@ impl Source {
         self.try_capture_joined(state).await.ok()
     }
 
-    async fn try_capture_joined(
+    pub(super) async fn try_capture_joined(
         &self,
         state: &AppState,
     ) -> Result<JoinedPreparation, JoinedCaptureRefusal> {
@@ -449,6 +449,7 @@ async fn start_dependencies<R: tauri::Runtime>(
                     serve_joined_governing(&app, &source),
                     history::recover(&app, &source),
                     contact_recovery::restore(&app, &source),
+                    contact_recovery::restore_founder(&app, &source),
                     async {
                         if let Some((initial, payment)) = receive {
                             #[cfg(test)]

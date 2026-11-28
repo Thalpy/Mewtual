@@ -6,7 +6,11 @@ use catcoms_sync::{
 };
 use codec::{JoinedMembershipCandidate, RetiredJoinedMembership};
 mod header_witness;
+mod linked_cut;
 use header_witness::HeaderWitness;
+pub(in crate::store::persistence::governance_layout::joined) use linked_cut::{
+    HeldLinkedRole, LinkedMemberCut, LinkedMembershipInventory,
+};
 
 const MAX_EPOCH: u64 = MAX_V2_GOVERNING_JOIN_STEPS as u64;
 const RECORD_FEE: usize = 8 * (codec::MEMBER_ADD_FRAME + codec::MEMBER_SELECTION_FRAME + 1) + 4096;
@@ -61,12 +65,20 @@ fn selection_path(
     context: V2PendingJoinContextData,
     epoch: u64,
 ) -> Result<PathBuf, AppError> {
+    selection_path_for(store, &context.original_pending, epoch)
+}
+
+fn selection_path_for(
+    store: &ServerStore,
+    original_pending: &[u8; 32],
+    epoch: u64,
+) -> Result<PathBuf, AppError> {
     fixed(
         store,
         false,
         &format!(
             "chat-critical-namespaces.joined-member-selected.{}.{epoch}.bin",
-            hex::encode(context.original_pending)
+            hex::encode(original_pending)
         ),
     )
 }
@@ -74,6 +86,14 @@ fn selection_path(
 fn path(
     store: &ServerStore,
     context: V2PendingJoinContextData,
+    epoch: u64,
+) -> Result<PathBuf, AppError> {
+    path_for(store, &context.original_pending, epoch)
+}
+
+fn path_for(
+    store: &ServerStore,
+    original_pending: &[u8; 32],
     epoch: u64,
 ) -> Result<PathBuf, AppError> {
     if !(2..=MAX_EPOCH).contains(&epoch) {
@@ -84,7 +104,7 @@ fn path(
         false,
         &format!(
             "chat-critical-namespaces.joined-member-add.{}.{epoch}.bin",
-            hex::encode(context.original_pending)
+            hex::encode(original_pending)
         ),
     )
 }
@@ -236,7 +256,10 @@ impl MemberAdds {
         welcome: &[u8],
         (core, node): (&mut PreparedV2JoinedPrefix, &mut ClosedV2JoinedNode<T, R>),
         delivery: &[u8],
-        caller: &catcoms_rt::RequestCancellation,
+        (caller, require_catalog): (
+            &catcoms_rt::RequestCancellation,
+            impl Fn() -> Result<(), AppError>,
+        ),
         rng: &mut impl catcoms_rt::CryptoRngCore,
     ) -> Result<RetiredJoinedMembership, AppError> {
         let require_live = || {
@@ -245,7 +268,15 @@ impl MemberAdds {
             }
             store.validate_mounted_governance_layout()
         };
-        require_live()?;
+        let require_write = || {
+            require_live()?;
+            require_catalog()?;
+            if caller.is_cancelled() {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        require_write()?;
         if self.evicted || self.fork.is_some() {
             return Err(denied());
         }
@@ -271,7 +302,7 @@ impl MemberAdds {
             (&mut self.first, &mut self.fork),
             (core, node),
             frame.header_data(),
-            &require_live,
+            &require_write,
             rng,
         )?;
         if self.pending.is_none() {
@@ -320,12 +351,12 @@ impl MemberAdds {
         {
             return Err(denied());
         }
-        require_live()?;
+        require_write()?;
         write_held(store, &pending.path, &pending.sealed, &mut pending.original)?;
         let opened = codec::open_member_add(&key, context, predecessor, &pending.sealed)?;
         let selected = opened.require_original_candidate(&context.vault, &pending.candidate)?;
         let fetch = node.member_add_request_data(core)?;
-        require_live()?;
+        require_write()?;
         self.first.as_ref().ok_or_else(denied)?.require_current()?;
         write_held(
             store,
@@ -347,6 +378,9 @@ impl MemberAdds {
             &pending.sealed,
         )?;
         pending.selection.require_current()?;
+        // The exact selector was already admitted and covered. Finishing
+        // its in-memory transition must preserve an actual terminal result
+        // even when the caller's final catalog reproof subsequently refuses.
         require_live()?;
         let retired = install_transition(core, node, &mut pending.candidate, selected)?;
         let witness = self.first.take();

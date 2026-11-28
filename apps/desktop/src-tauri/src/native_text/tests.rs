@@ -1781,6 +1781,21 @@ async fn native_text_rejoin_activates_the_replacement_row_on_startup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_restores_the_exact_replacement() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinkedStage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_preserves_an_intervening_replacement_add() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinkedAfterAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_routes_same_vault_rejoin_and_drains_the_original_file_loan() {
     native_text_membership_removal_reopen(MembershipAfterRemove::RejoinRouted).await;
 }
@@ -1796,7 +1811,23 @@ enum MembershipAfterRemove {
     RejoinPrefix,
     RejoinIndex,
     RejoinActive,
+    RejoinLinked,
+    RejoinLinkedStage,
+    RejoinLinkedAfterAdd,
     RejoinRouted,
+}
+
+impl MembershipAfterRemove {
+    fn linked_review(self) -> bool {
+        matches!(
+            self,
+            Self::RejoinLinked | Self::RejoinLinkedStage | Self::RejoinLinkedAfterAdd
+        )
+    }
+
+    fn activates_replacement(self) -> bool {
+        self == Self::RejoinActive || self.linked_review()
+    }
 }
 
 async fn check_routed_rejoin(
@@ -1916,7 +1947,267 @@ async fn check_routed_rejoin(
         assert!(catcoms_storage::vault::acquire_vault_session(&path).is_ok());
     }
     let invite = hex::decode(invite.as_str().unwrap()).unwrap();
-    check_active_rejoin(path, old_port, founder, (retired, None, &invite)).await;
+    check_active_rejoin(
+        path,
+        old_port,
+        founder,
+        (retired, None, &invite),
+        (false, None),
+        None,
+    )
+    .await;
+}
+
+async fn reconnect_rejoin_fixture(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    row: &serde_json::Value,
+    invite: &[u8],
+) {
+    let exact = invite_command(
+        window,
+        "join_server",
+        serde_json::json!({
+            "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
+            "displayName": "Member", "serverName": "Joined group", "isDm": false,
+            "allowSwitchboards": false,
+        }),
+    );
+    run(queue).await;
+    let returned = found_value(exact.await.unwrap());
+    assert_eq!(returned["server"], row["server"]);
+    assert_eq!(returned["context"], row["context"]);
+}
+
+struct InterveningRejoinAdd {
+    replacement: serde_json::Value,
+    newcomer: serde_json::Value,
+    covered: [(PathBuf, Vec<u8>); 3],
+}
+
+impl InterveningRejoinAdd {
+    fn require_roster(&self, roster: &serde_json::Value) {
+        let members = roster["members"].as_array().unwrap();
+        assert_eq!(members.len(), 3);
+        assert!(members.iter().any(|entry| entry["founder"] == true));
+        assert!(members.iter().any(|entry| {
+            entry["admission"] == self.replacement
+                && entry["you"] == true
+                && entry["founder"] == false
+        }));
+        assert!(members.iter().any(|entry| {
+            entry["admission"] == self.newcomer
+                && entry["you"] == false
+                && entry["founder"] == false
+        }));
+    }
+
+    fn require_exact_files(&self) {
+        for (path, original) in &self.covered {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                original,
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+async fn rejoin_roster_at(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    row: &serde_json::Value,
+    phase: &str,
+) -> serde_json::Value {
+    let result = command_after_busy(
+        window,
+        queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        serde_json::json!({"server": row["server"], "expectedContext": row["context"]}),
+    )
+    .await;
+    match result {
+        tauri::ipc::InvokeResponse::Ok(body) => body.deserialize().unwrap(),
+        tauri::ipc::InvokeResponse::Err(error) => {
+            panic!("rejoin roster {phase} refused: {error:?}")
+        }
+    }
+}
+
+async fn select_intervening_rejoin_add(
+    (member_path, newcomer_path): (&Path, PathBuf),
+    (founder, founder_queue, founder_row): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    (expected_row, registration, replacement_invite): (
+        u64,
+        catcoms_app::store::NativeTextJoinedRegistrationData,
+        &[u8],
+    ),
+) -> InterveningRejoinAdd {
+    use tauri::Listener;
+
+    let (_, replacement_admission, original_epoch) = registration.selected_data();
+    let epoch = original_epoch + 1;
+    let selector_suffix = format!(".{epoch}.bin");
+    let selected_paths = || {
+        std::fs::read_dir(member_path)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.starts_with("chat-critical-namespaces.joined-member-selected.")
+                    && name.ends_with(&selector_suffix))
+                .then(|| entry.path())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(selected_paths().is_empty());
+    let (member, window, queue) = app(member_path.to_owned(), None, true);
+    *member
+        .state::<AppState>()
+        .native_text
+        .review_layout_fixture
+        .lock()
+        .unwrap() = ReviewLayoutFixture::BeforeReceiver;
+    unlock_current(&member, &window, &queue).await;
+    let resume = resume_request(&window);
+    run(&queue).await;
+    let resumed = found_value(resume.await.unwrap());
+    let [active] = resumed["servers"].as_array().unwrap().as_slice() else {
+        panic!("the direct catalog must restore exactly the replacement");
+    };
+    assert_eq!(active["server"].as_u64(), Some(expected_row));
+    let (roster, work) = timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = invite_command(
+                &window,
+                "get_native_chat_members",
+                serde_json::json!({"server": active["server"], "expectedContext": active["context"]}),
+            );
+            let work = queue.lock().unwrap().pop();
+            if let Some(work) = work {
+                break (reply, work);
+            }
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("only early Busy may decline the intended worker cut");
+            };
+            assert_eq!(error.0, serde_json::json!(membership::BUSY));
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original row reaches the membership worker");
+    {
+        let state = member.state::<AppState>();
+        // The command has captured this row. Contend only the worker's
+        // second table capture, before it borrows the original source.
+        let _table = state.servers.lock().await;
+        timeout(Duration::from_secs(5), work)
+            .await
+            .expect("the contended membership command returns promptly");
+        let tauri::ipc::InvokeResponse::Err(error) = roster.await.unwrap() else {
+            panic!("table contention needs a retryable membership reply");
+        };
+        assert_eq!(error.0, serde_json::json!(membership::BUSY));
+    }
+    let before = rejoin_roster_at(&window, &queue, active, "on the same row after Busy").await;
+    assert_eq!(before["members"].as_array().unwrap().len(), 2);
+    reconnect_rejoin_fixture(&window, &queue, active, replacement_invite).await;
+
+    let (notice, selected_add) = oneshot::channel();
+    member.once_any("chat-v2-membership", move |event| {
+        let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = notice.send(value);
+    });
+    let invite = command_value_after_busy(
+        founder,
+        founder_queue,
+        "mint_invite_fresh",
+        invite_mint::BUSY,
+        serde_json::json!({
+            "server": founder_row["server"], "expectedContext": founder_row["context"],
+        }),
+    )
+    .await;
+    assert_ne!(invite, serde_json::json!(hex::encode(replacement_invite)));
+    let (newcomer, newcomer_window, newcomer_queue) = app(newcomer_path, None, true);
+    unlock_current(&newcomer, &newcomer_window, &newcomer_queue).await;
+    let request = invite_command(
+        &newcomer_window,
+        "join_server",
+        serde_json::json!({
+            "inviteHex": invite, "approvedHost": "127.0.0.1", "displayName": "Newcomer",
+            "serverName": "Joined group", "isDm": false, "allowSwitchboards": false,
+        }),
+    );
+    timeout(Duration::from_secs(45), run(&newcomer_queue))
+        .await
+        .expect("the third member joins the real founder over TCP");
+    let joined = found_value(request.await.unwrap());
+    assert_eq!(
+        timeout(Duration::from_secs(45), selected_add)
+            .await
+            .expect("the existing A2 applies the founder's next Add over TCP")
+            .unwrap(),
+        serde_json::json!({
+            "server": active["server"], "context": active["context"], "removed": false,
+        }),
+    );
+    let newcomer_roster = rejoin_roster_at(
+        &newcomer_window,
+        &newcomer_queue,
+        &joined,
+        "on the newcomer after Join",
+    )
+    .await;
+    let newcomer_admission = &newcomer_roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["you"] == true && entry["founder"] == false)
+        .expect("the third member has its own new Admission")["admission"];
+    let replacement = serde_json::json!(hex::encode(replacement_admission.as_bytes()));
+    assert_ne!(&replacement, newcomer_admission);
+    let paths = selected_paths();
+    let [selector] = paths.as_slice() else {
+        panic!("the A2 vault must cover exactly one selector at epoch {epoch}");
+    };
+    let name = selector.file_name().unwrap().to_str().unwrap();
+    let member_add =
+        selector.with_file_name(name.replace("joined-member-selected", "joined-member-add"));
+    let header = |kind| {
+        selector.with_file_name(
+            name.replace("joined-member-selected", "joined-member-header")
+                .replace(&selector_suffix, &format!(".{epoch}.{kind}.bin")),
+        )
+    };
+    assert!(!header("conflict").exists());
+    let result = InterveningRejoinAdd {
+        replacement,
+        newcomer: newcomer_admission.clone(),
+        covered: [selector.clone(), member_add, header("first")].map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!bytes.is_empty());
+            (path, bytes)
+        }),
+    };
+    let a2_roster = rejoin_roster_at(&window, &queue, active, "on A2 after its live Add").await;
+    result.require_roster(&a2_roster);
+    for desktop in [&member, &newcomer] {
+        let state = desktop.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+    }
+    result
 }
 
 async fn check_active_rejoin(
@@ -1928,11 +2219,24 @@ async fn check_active_rejoin(
         &serde_json::Value,
     ),
     (retired, expected, invite): (&serde_json::Value, Option<u64>, &[u8]),
+    (linked_review, staged): (bool, Option<LinkedReviewStage>),
+    intervening: Option<&InterveningRejoinAdd>,
 ) {
     // Rejoining must work even if another process owns A1's old port.
     let _occupied_a1 = std::net::TcpListener::bind(("0.0.0.0", old_port)).unwrap();
-    let (member, window, queue) = app(path, None, true);
+    let (member, window, queue) = app(path.clone(), None, true);
+    if linked_review {
+        *member
+            .state::<AppState>()
+            .native_text
+            .review_layout_fixture
+            .lock()
+            .unwrap() = ReviewLayoutFixture::LinkedRejoin;
+    }
     unlock_current(&member, &window, &queue).await;
+    if let Some(staged) = staged {
+        staged.require_selected(&path);
+    }
     let resume = resume_request(&window);
     run(&queue).await;
     let result = found_value(resume.await.unwrap());
@@ -1944,6 +2248,71 @@ async fn check_active_rejoin(
         assert_eq!(active_id, expected);
     }
     assert_ne!(active["context"], retired["context"]);
+    if let Some(addition) = intervening {
+        addition.require_exact_files();
+        // Check the increment before reconnecting: the three Admissions must
+        // come from replay of the already selected local Add.
+        let roster =
+            rejoin_roster_at(&window, &queue, active, "on linked A2 before reconnect").await;
+        addition.require_roster(&roster);
+    }
+    if linked_review {
+        let reviewed = command_value_after_busy(
+            &window,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            removal_history_args(active, serde_json::json!({"reviewedAfter": null})),
+        )
+        .await;
+        assert_eq!(
+            reviewed,
+            serde_json::json!({
+                "backend": "text-v2", "scope": "reviewed-archive-index",
+                "status": "current", "ids": [], "next": null
+            }),
+        );
+        let witness = path.join("chat-critical-namespaces.rejoin-review-parent.bin");
+        let parked = witness.with_extension("original-a2-test");
+        std::fs::rename(&witness, &parked).unwrap();
+        std::fs::copy(&parked, &witness).unwrap();
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let read = invite_command(
+                    &window,
+                    "get_message_page",
+                    removal_history_args(active, serde_json::json!({"reviewedAfter": null})),
+                );
+                run(&queue).await;
+                match read.await.unwrap() {
+                    tauri::ipc::InvokeResponse::Err(error)
+                        if error.0 == serde_json::json!(history::BUSY) =>
+                    {
+                        SystemClock.sleep(Duration::from_millis(20)).await;
+                    }
+                    tauri::ipc::InvokeResponse::Err(_) => break,
+                    tauri::ipc::InvokeResponse::Ok(_) => {
+                        panic!("the new file cannot authorize the already mounted row");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("equal-byte file replacement causes a refusal beyond ordinary Busy");
+        std::fs::remove_file(&witness).unwrap();
+        std::fs::rename(parked, &witness).unwrap();
+        assert_eq!(
+            command_value_after_busy(
+                &window,
+                &queue,
+                "get_message_page",
+                history::BUSY,
+                removal_history_args(active, serde_json::json!({"reviewedAfter": null})),
+            )
+            .await,
+            reviewed,
+        );
+    }
     let old = native_send_request(&window, retired, 190, "The removed row cannot publish");
     let old_work = queue.lock().unwrap().pop();
     if let Some(work) = old_work {
@@ -1951,19 +2320,24 @@ async fn check_active_rejoin(
     }
     refused(old.await.unwrap());
 
-    let exact = invite_command(
+    reconnect_rejoin_fixture(&window, &queue, active, invite).await;
+    let a2_context = serde_json::json!({
+        "server": active_id, "expectedContext": active["context"],
+    });
+    let a2_roster = rejoin_roster_at(&window, &queue, active, "on A2 after reconnect").await;
+    assert_eq!(a2_roster["canRememberFounderRoute"], false);
+    let mut a2_consent = a2_context;
+    a2_consent["inviteHex"] = hex::encode(invite).into();
+    a2_consent["approvedHost"] = "127.0.0.1".into();
+    let rejected = command_after_busy(
         &window,
-        "join_server",
-        serde_json::json!({
-            "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
-            "displayName": "Member", "serverName": "Joined group", "isDm": false,
-            "allowSwitchboards": false,
-        }),
-    );
-    run(&queue).await;
-    let returned = found_value(exact.await.unwrap());
-    assert_eq!(returned["server"].as_u64(), Some(active_id));
-    assert_eq!(returned["context"], active["context"]);
+        &queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        a2_consent,
+    )
+    .await;
+    refused(rejected);
 
     let post = native_send_request(&window, active, 191, "Saved by the replacement admission");
     run(&queue).await;
@@ -2019,16 +2393,22 @@ async fn check_active_rejoin(
         let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
         let _ = notice.send(value);
     });
-    let roster = command_value_after_busy(
-        founder, founder_queue, "get_native_chat_members", membership::BUSY,
-        serde_json::json!({"server": founder_row["server"], "expectedContext": founder_row["context"]}),
-    ).await;
+    let roster = rejoin_roster_at(
+        founder,
+        founder_queue,
+        founder_row,
+        "on the founder before A2 removal",
+    )
+    .await;
     let replacement = roster["members"]
         .as_array()
         .unwrap()
         .iter()
-        .find(|member| member["founder"] == false)
-        .expect("the replacement is the only nonfounder admission");
+        .find(|member| match intervening {
+            Some(addition) => member["admission"] == addition.replacement,
+            None => member["founder"] == false,
+        })
+        .expect("the founder's selected roster includes the original A2 Admission");
     let result = command_value_after_busy(
         founder,
         founder_queue,
@@ -2057,6 +2437,258 @@ async fn check_active_rejoin(
     drop((close, state));
 }
 
+struct LinkedReviewFixture {
+    fixed: [(PathBuf, Vec<u8>); 7],
+    staged: Option<LinkedReviewStage>,
+}
+
+const LINKED_CATALOG_STAGE: &str = "chat-critical-namespaces.replace.tmp";
+const LINKED_REVIEW_CLAIM: &str = "chat-critical-namespaces.governance.seed";
+const LINKED_REVIEW_SCRATCH: &str = "chat-critical-namespaces.review-receiver.linked-claim";
+
+struct LinkedReviewStage {
+    file: std::fs::File,
+    bytes: Vec<u8>,
+    outputs: [(PathBuf, Vec<u8>); 3],
+}
+
+impl LinkedReviewStage {
+    fn require_selected(self, path: &Path) {
+        let selected = path.join("chat-critical-namespaces.bin");
+        let current = std::fs::File::open(&selected).unwrap();
+        assert_eq!(
+            catcoms_storage::kept::session_id(&current).unwrap(),
+            catcoms_storage::kept::session_id(&self.file).unwrap(),
+            "native unlock must select the original physical Stage",
+        );
+        assert_eq!(std::fs::read(selected).unwrap(), self.bytes);
+        for (file, bytes) in self.outputs {
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+        }
+        for name in [
+            LINKED_CATALOG_STAGE,
+            LINKED_REVIEW_CLAIM,
+            LINKED_REVIEW_SCRATCH,
+        ] {
+            let error = std::fs::symlink_metadata(path.join(name)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}
+
+async fn prepare_linked_review_fixture(
+    path: &Path,
+    caller: &catcoms_rt::RequestCancellation,
+    interrupt_stage: bool,
+) -> LinkedReviewFixture {
+    use catcoms_app::store::NativeTextJoinedStorage;
+    let fixed = [
+        "rejoin-attempt",
+        "rejoin-pending",
+        "rejoin-received",
+        "rejoin-welcome-attempt",
+        "rejoin-outcome",
+        "rejoin-initial-prefix",
+        "rejoin-native-index",
+    ]
+    .map(|role| {
+        let file = path.join(format!("chat-critical-namespaces.{role}.bin"));
+        let bytes = std::fs::read(&file).unwrap();
+        (file, bytes)
+    });
+    let open_original = || {
+        NativeTextJoinedStorage::open_for_native_startup(
+            path,
+            SECRET.as_bytes(),
+            &mut OsCryptoRng,
+            boot::current_policy().unwrap(),
+        )
+    };
+    let open_linked = || {
+        NativeTextJoinedStorage::open_for_linked_rejoin_review(
+            path,
+            SECRET.as_bytes(),
+            &mut OsCryptoRng,
+            boot::current_policy().unwrap(),
+        )
+    };
+    assert!(
+        open_linked().is_err(),
+        "the profile requires an actual linked selection"
+    );
+    let marker = path.join("chat-critical-namespaces.review-receiver.marker");
+    let predecessor = path.join("chat-critical-namespaces.rejoin-review-parent.bin");
+    assert!(!marker.exists() && !predecessor.exists());
+    let current = path.join("chat-critical-namespaces.bin");
+    let born = std::fs::read(&current).unwrap();
+    let cover = || {
+        open_original()
+            .unwrap()
+            .cover_linked_review_before_native_startup(
+                caller,
+                (OsCryptoRng, Box::new(SystemClock)),
+                (OsCryptoRng, Box::new(SystemClock)),
+                &mut OsCryptoRng,
+            )
+    };
+    if interrupt_stage {
+        let (result, reached) =
+            NativeTextJoinedStorage::with_linked_review_stage_fault_for_test(cover);
+        assert!(reached, "interrupt the genuine writer at the synced Stage");
+        assert!(matches!(result, Err(catcoms_app::AppError::Io(_))));
+        assert!(catcoms_storage::vault::acquire_vault_session(path).is_ok());
+        assert_eq!(std::fs::read(&current).unwrap(), born);
+        assert_eq!(std::fs::read(&predecessor).unwrap(), born);
+        let staged = check_ordinary_unlock_refuses_linked_stage(path, &fixed).await;
+        return LinkedReviewFixture {
+            fixed,
+            staged: Some(staged),
+        };
+    }
+    cover().unwrap();
+    assert_eq!(std::fs::read(&predecessor).unwrap(), born);
+    assert!(
+        open_original().is_err(),
+        "ordinary startup must refuse the future catalog layout"
+    );
+    let parked = path.join("rejoin-parent.original-for-test");
+    std::fs::rename(&predecessor, &parked).unwrap();
+    assert!(
+        open_linked().is_err(),
+        "a missing birth frame cannot make a new mount"
+    );
+    assert!(!predecessor.exists());
+    std::fs::rename(parked, &predecessor).unwrap();
+    let selected = std::fs::read(&current).unwrap();
+    for (name, bytes) in [
+        ("chat-critical-namespaces.replace.tmp", selected.as_slice()),
+        (
+            "chat-critical-namespaces.shared-history.claim",
+            &b"prior claim"[..],
+        ),
+        ("chat-critical-namespaces.rejoin.stage", born.as_slice()),
+    ] {
+        let stage = path.join(name);
+        std::fs::write(&stage, bytes).unwrap();
+        assert!(
+            open_linked().is_err(),
+            "the linked reader must preserve {name}"
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        std::fs::remove_file(stage).unwrap();
+    }
+    let intent = path.join("chat-owner-operations.replace.tmp");
+    let same_intent = std::fs::read(path.join("chat-owner-operations.bin")).unwrap();
+    std::fs::write(&intent, &same_intent).unwrap();
+    assert!(
+        open_linked().is_err(),
+        "the linked reader must also preserve an older owner-intent Stage",
+    );
+    assert_eq!(std::fs::read(&intent).unwrap(), same_intent);
+    std::fs::remove_file(intent).unwrap();
+    for (file, bytes) in &fixed {
+        assert_eq!(&std::fs::read(file).unwrap(), bytes);
+    }
+    LinkedReviewFixture {
+        fixed,
+        staged: None,
+    }
+}
+
+async fn check_ordinary_unlock_refuses_linked_stage(
+    path: &Path,
+    fixed: &[(PathBuf, Vec<u8>); 7],
+) -> LinkedReviewStage {
+    use catcoms_storage::kept::session_id;
+    let stage = path.join(LINKED_CATALOG_STAGE);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE. This test
+        // observes the Stage without keeping recovery from renaming it.
+        options.share_mode(0x1 | 0x2 | 0x4);
+    }
+    let file = options.open(&stage).unwrap();
+    let bytes = std::fs::read(&stage).unwrap();
+    let outputs = [
+        "chat-critical-namespaces.rejoin-review-parent.bin",
+        "chat-critical-namespaces.review-receiver.marker",
+        "chat-v2-review-received/manifest.current",
+    ]
+    .map(|name| {
+        let path = path.join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let protected = [
+        "chat-critical-namespaces.bin",
+        LINKED_REVIEW_CLAIM,
+        "chat-critical-namespaces.joined-pin.index",
+        "chat-critical-namespaces.shared-history.marker",
+        "chat-owner-v2/layout.bin",
+        "chat-owner-v2/current-layout.bin",
+        "chat-owner-v2/governance-layout.bin",
+        "chat-owner-v2/member-outbox-layout.bin",
+        "chat-owner-v2/native-registry-layout.bin",
+        "chat-owner-v2/native-registry.bin",
+    ]
+    .map(|name| {
+        let file = path.join(name);
+        let bytes = std::fs::read(&file).unwrap();
+        (file, bytes)
+    });
+    assert_ne!(bytes, protected[0].1);
+    assert!(
+        !protected[1].1.is_empty(),
+        "the real shared claim is covered"
+    );
+    let (legacy, window, queue) = app(path.to_path_buf(), None, true);
+    {
+        let state = legacy.state::<AppState>();
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let reply = invoke(&window, &generation, SECRET);
+        run(&queue).await;
+        let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+            panic!("ordinary startup cannot repair this linked claim");
+        };
+        assert_eq!(
+            error.0,
+            serde_json::json!("Could not unlock the existing Chat V2 vault.")
+        );
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    drop((window, legacy));
+
+    assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+    assert_eq!(
+        session_id(&options.open(&stage).unwrap()).unwrap(),
+        session_id(&file).unwrap(),
+        "ordinary startup must preserve the actual Stage",
+    );
+    for (name, before) in protected.iter().chain(outputs.iter()).chain(fixed.iter()) {
+        assert_eq!(
+            &std::fs::read(name).unwrap(),
+            before,
+            "preserve {}",
+            name.display()
+        );
+    }
+    let error = std::fs::symlink_metadata(path.join(LINKED_REVIEW_SCRATCH)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(catcoms_storage::vault::acquire_vault_session(path).is_ok());
+    LinkedReviewStage {
+        file,
+        bytes,
+        outputs,
+    }
+}
+
 async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) {
     let join_after_restart = matches!(
         scenario,
@@ -2069,8 +2701,21 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
     let root = tempfile::tempdir().unwrap();
     let founder_path = root.path().join("founder");
     let (founder, main, founder_queue) = app(founder_path.clone(), None, true);
+    let linked_review = scenario.linked_review();
+    let member_app = |path| {
+        let (member, window, queue) = app(path, None, true);
+        if linked_review {
+            *member
+                .state::<AppState>()
+                .native_text
+                .review_layout_fixture
+                .lock()
+                .unwrap() = ReviewLayoutFixture::BeforeReceiver;
+        }
+        (member, window, queue)
+    };
     let member_path = root.path().join("member");
-    let (member, window, member_queue) = app(member_path.clone(), None, true);
+    let (member, window, member_queue) = member_app(member_path.clone());
     unlock_current(&founder, &main, &founder_queue).await;
     unlock_current(&member, &window, &member_queue).await;
     let found = found_request(&main, 1, "Founder group");
@@ -2226,7 +2871,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
     drop((close, state));
     drop((window, member));
     let removed_response = |path: std::path::PathBuf| async move {
-        let (app, main, queue) = app(path, None, true);
+        let (app, main, queue) = member_app(path);
         let state = app.state::<AppState>();
         let generation = state
             .ui_session_generation
@@ -2846,7 +3491,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         let caller = catcoms_rt::RequestCancellation::new(signal, None);
         let attempt = member_path.join("chat-critical-namespaces.rejoin-attempt.bin");
         let pending = member_path.join("chat-critical-namespaces.rejoin-pending.bin");
-        let token = if scenario == MembershipAfterRemove::RejoinActive {
+        let token = if scenario.activates_replacement() {
             joining::request_token(&replacement)
         } else {
             [95; 32]
@@ -2868,7 +3513,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             .finish()
             .unwrap();
         let ui = retired.admit_rejoin_ui(&mut candidate).unwrap();
-        let saved = if scenario == MembershipAfterRemove::RejoinActive {
+        let saved = if scenario.activates_replacement() {
             let expired = (&replacement, token, u64::MAX);
             assert!(matches!(
                 retired.cover_rejoin_pending(&ui, expired, &caller, &mut NeverRng),
@@ -2927,11 +3572,11 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         drop((old_ui, ui, candidate, retired));
         wait_for_original_vault().await;
 
-        if scenario == MembershipAfterRemove::RejoinActive {
+        if scenario.activates_replacement() {
             // Restore only the genuine catalog from before ID9. The two
             // files for the exact covered Pending still bind ID9 ciphertext.
             std::fs::write(&catalog, &before).unwrap();
-            let (device, window, work) = app(member_path.clone(), None, true);
+            let (device, window, work) = member_app(member_path.clone());
             unlock_current(&device, &window, &work).await;
             let input = serde_json::json!({
                 "inviteHex": hex::encode(&replacement_bytes),
@@ -3025,7 +3670,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 | MembershipAfterRemove::RejoinPrefix
                 | MembershipAfterRemove::RejoinIndex
                 | MembershipAfterRemove::RejoinActive
-        ) {
+        ) || linked_review
+        {
             let admit = |owner: &catcoms_app::store::NativeTextRemovedJoinedVault, generation| {
                 let mut prepared = owner
                     .prepare_rejoin_ui(generation, ui_budget.prepare().unwrap())
@@ -3113,8 +3759,9 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         | MembershipAfterRemove::RejoinPrefix
                         | MembershipAfterRemove::RejoinIndex
                         | MembershipAfterRemove::RejoinActive
-                ) {
-                    let result = if scenario == MembershipAfterRemove::RejoinActive {
+                ) || linked_review
+                {
+                    let result = if scenario.activates_replacement() {
                         let (revoke, signal) = tokio::sync::watch::channel(false);
                         let original = catcoms_rt::RequestCancellation::new(signal, None);
                         let entry =
@@ -3176,7 +3823,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                     MembershipAfterRemove::RejoinPrefix
                         | MembershipAfterRemove::RejoinIndex
                         | MembershipAfterRemove::RejoinActive,
-                ) {
+                ) || linked_review
+                {
                     let result = reopened
                         .cover_rejoin_prefix(&local_ui, invitation, &caller, &mut OsCryptoRng)
                         .unwrap()
@@ -3209,7 +3857,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 let covered_index = if matches!(
                     scenario,
                     MembershipAfterRemove::RejoinIndex | MembershipAfterRemove::RejoinActive
-                ) {
+                ) || linked_review
+                {
                     let installed = reopened
                         .cover_rejoin_index(&local_ui, invitation, &caller, &mut OsCryptoRng)
                         .unwrap()
@@ -3291,7 +3940,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                     assert_eq!(std::fs::read(&index_path).unwrap(), raw);
                     drop((ui, capture, cold));
                     wait_for_original_vault().await;
-                    if scenario == MembershipAfterRemove::RejoinActive {
+                    if scenario.activates_replacement() {
                         // Put back the real pre-ID9 catalog and park the three
                         // original Remove files. A2's surviving Index must
                         // prevent this partial rollback from restoring A1.
@@ -3323,13 +3972,52 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         for (role, saved) in roles.iter().zip(&parked) {
                             std::fs::rename(saved, role).unwrap();
                         }
+                        let intervening = if scenario == MembershipAfterRemove::RejoinLinkedAfterAdd
+                        {
+                            let before = covered_prefix.as_ref().unwrap().0.registration;
+                            let addition = select_intervening_rejoin_add(
+                                (&member_path, root.path().join("newcomer")),
+                                (&main, &founder_queue, &found),
+                                (expected.row.id, before, &replacement_bytes),
+                            )
+                            .await;
+                            wait_for_original_vault().await;
+                            Some(addition)
+                        } else {
+                            None
+                        };
+                        let mut review = if linked_review {
+                            Some(
+                                prepare_linked_review_fixture(
+                                    &member_path,
+                                    &caller,
+                                    scenario == MembershipAfterRemove::RejoinLinkedStage,
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
                         check_active_rejoin(
                             member_path.clone(),
                             old_port.get(),
                             (&main, &founder_queue, &found),
                             (&joined, Some(expected.row.id), &replacement_bytes),
+                            (
+                                linked_review,
+                                review.as_mut().and_then(|prepared| prepared.staged.take()),
+                            ),
+                            intervening.as_ref(),
                         )
                         .await;
+                        if let Some(addition) = intervening {
+                            addition.require_exact_files();
+                        }
+                        if let Some(review) = review {
+                            for (path, bytes) in review.fixed {
+                                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                            }
+                        }
                     }
                     return;
                 }
@@ -3512,6 +4200,16 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
     let review_cover =
         std::fs::read(&review_marker).expect("cold founder provisions review storage");
     assert_eq!(review_cover.len(), 32);
+    let decision_marker = founder_path.join("chat-critical-namespaces.review-decision.marker");
+    let decision_head = founder_path
+        .join("chat-v2-review-decisions")
+        .join("head.current");
+    let review_catalog = founder_path.join("chat-critical-namespaces.bin");
+    let decision_cover = std::fs::read(&decision_marker).expect("startup covers both declarations");
+    let decision_empty = std::fs::read(&decision_head).expect("startup covers the empty head");
+    assert_eq!(decision_cover.len(), 32);
+    assert_eq!(decision_empty.len(), 32);
+    let selected_catalog = std::fs::read(&review_catalog).unwrap();
     let mut held = serde_json::json!({
         "server": found["server"], "channel": found["channel"], "expectedContext": found["context"],
         "heldAfter": null, "limit": 2,
@@ -3584,6 +4282,9 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         "cold replay returns the exact original packet"
     );
     assert_eq!(std::fs::read(review_marker).unwrap(), review_cover);
+    assert_eq!(std::fs::read(decision_marker).unwrap(), decision_cover);
+    assert_eq!(std::fs::read(decision_head).unwrap(), decision_empty);
+    assert_eq!(std::fs::read(review_catalog).unwrap(), selected_catalog);
     if join_after_restart {
         fn group_directory(dir: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
             assert!(depth < 12, "isolated fixture tree");
@@ -4364,6 +5065,253 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_original_founder_address_reconnects_only_after_explicit_consent() {
+    use catcoms_app::store::{NativeTextFounderRouteAttempt, V2MemberSaveRefusal};
+
+    async fn attempt(
+        state: &AppState,
+        id: u64,
+    ) -> Result<Option<NativeTextFounderRouteAttempt>, V2MemberSaveRefusal> {
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let caller = keep_session::current(state, generation).unwrap();
+        let _local = joined_work(state, id)
+            .await
+            .foreground(caller)
+            .await
+            .unwrap();
+        let (prepared, selection, _, caller) = capture_joined_worker(state, id, generation).await;
+        tauri::async_runtime::spawn_blocking(move || {
+            prepared.prepare_saved_founder_reconnect(&selection, caller)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn close(state: &AppState) {
+        let _closing = register_vault_close(state).await.unwrap();
+        sources::close_server_rows(state, &SystemClock)
+            .await
+            .unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let founder_path = dir.path().join("founder");
+    let joiner_path = dir.path().join("joiner");
+    let (founder, founder_window, founder_queue) = app(founder_path.clone(), None, true);
+    let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
+    unlock_current(&founder, &founder_window, &founder_queue).await;
+    unlock_current(&joiner, &joiner_window, &joiner_queue).await;
+
+    let found = found_request(&founder_window, 1, "Standing founder route");
+    run(&founder_queue).await;
+    let found = found_value(found.await.unwrap());
+    let mint = || async {
+        let response = invite_command(
+            &founder_window,
+            "mint_invite_fresh",
+            serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
+        );
+        run(&founder_queue).await;
+        found_value(response.await.unwrap())
+    };
+    let accepted = mint().await;
+    let joined = invite_command(
+        &joiner_window,
+        "join_server",
+        serde_json::json!({
+            "inviteHex": accepted, "approvedHost": "127.0.0.1", "displayName": "Member",
+            "serverName": "Standing founder route", "isDm": false, "allowSwitchboards": false,
+        }),
+    );
+    timeout(Duration::from_secs(45), run(&joiner_queue))
+        .await
+        .unwrap();
+    let joined = found_value(joined.await.unwrap());
+    let id = joined["server"].as_u64().unwrap();
+    let request =
+        serde_json::json!({"server": joined["server"], "expectedContext": joined["context"]});
+    let path = joiner_path.join("chat-v2-a1-founder-consent.bin");
+    let identity_hint = joiner_path.join("chat-v2-a1-founder-peer.bin");
+    assert!(identity_hint.is_file());
+    assert!(
+        !path.exists(),
+        "ordinary Join must leave only the inert identity hint"
+    );
+    let state = joiner.state::<AppState>();
+    assert!(attempt(&state, id).await.unwrap().is_none());
+
+    let roster = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(roster["canRememberFounderRoute"], true);
+    let remember = |invite: &serde_json::Value, host| {
+        let mut payload = request.clone();
+        payload["inviteHex"] = invite.clone();
+        payload["approvedHost"] = serde_json::json!(host);
+        payload
+    };
+    let other = mint().await;
+    let bad = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        remember(&other, "127.0.0.1"),
+    )
+    .await;
+    refused(bad);
+    let different_endpoint = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        remember(&accepted, "127.0.0.2"),
+    )
+    .await;
+    refused(different_endpoint);
+    assert!(!path.exists());
+
+    {
+        let edge = AdmissionBarrier::new();
+        *state.native_text.founder_route_edge.lock().unwrap() = Some(edge.clone());
+        let old_remember = command_after_busy(
+            &joiner_window,
+            &joiner_queue,
+            "remember_native_chat_founder_route",
+            membership::BUSY,
+            remember(&accepted, "127.0.0.1"),
+        );
+        tokio::pin!(old_remember);
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = edge.arrived.notified() => {}
+                _ = &mut old_remember => panic!("Remember must reach its bounded network wait"),
+            }
+        })
+        .await
+        .expect("the approved route has released its local turn before dialing");
+        let history = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        serde_json::json!({
+            "server": joined["server"], "channel": joined["channel"],
+            "expectedContext": joined["context"], "start": "0", "endExclusive": null, "limit": 8,
+        }),
+    )
+    .await;
+        assert_eq!(history["scope"], "own-saved-originals");
+        let cancelled = command_value_after_busy(
+            &joiner_window,
+            &joiner_queue,
+            "forget_native_chat_founder_route",
+            membership::BUSY,
+            request.clone(),
+        )
+        .await;
+        assert!(cancelled.is_null());
+        edge.release.notify_one();
+        refused(old_remember.await);
+    }
+    assert!(attempt(&state, id).await.unwrap().is_none());
+
+    let saved = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        remember(&accepted, "127.0.0.1"),
+    )
+    .await;
+    assert!(saved.is_null());
+    assert!(attempt(&state, id).await.unwrap().is_some());
+    assert!(path.is_file());
+    close(&state).await;
+    close(&founder.state::<AppState>()).await;
+    drop((joiner_window, joiner, founder_window, founder));
+
+    // No route command or invitation is submitted after reopening either actor.
+    let (founder, founder_window, founder_queue) = app(founder_path, None, true);
+    let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
+    unlock_current(&founder, &founder_window, &founder_queue).await;
+    unlock_current(&joiner, &joiner_window, &joiner_queue).await;
+    let state = joiner.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let caller = keep_session::current(&state, generation).unwrap();
+    let work = joined_work(&state, id).await;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let ready = {
+                let _local = work.foreground(caller.clone()).await.unwrap();
+                let (prepared, selection, _, negative) =
+                    capture_joined_worker(&state, id, generation).await;
+                tauri::async_runtime::spawn_blocking(move || {
+                    prepared
+                        .prepare_governing_exchange(&selection, negative)
+                        .is_ok()
+                })
+                .await
+                .unwrap()
+            };
+            if ready {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the reopened joined worker must reach its original founder");
+
+    let queued = attempt(&state, id).await.unwrap().unwrap();
+    let stage = joiner_path.join("chat-v2-a1-founder-consent.stage");
+    std::fs::create_dir(&stage).unwrap();
+    let failed = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "forget_native_chat_founder_route",
+        membership::BUSY,
+        request.clone(),
+    )
+    .await;
+    refused(failed);
+    assert!(queued.connect(&state.endpoint_dials).await.is_err());
+    assert!(
+        attempt(&state, id).await.unwrap().is_none(),
+        "the older durable approval must stay suppressed"
+    );
+    assert!(path.is_file() && stage.is_dir());
+    std::fs::remove_dir(stage).unwrap();
+    let cleared = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "forget_native_chat_founder_route",
+        membership::BUSY,
+        request,
+    )
+    .await;
+    assert!(cleared.is_null());
+    assert!(attempt(&state, id).await.unwrap().is_none());
+    close(&state).await;
+    close(&founder.state::<AppState>()).await;
+    drop((caller, work, joiner_window, joiner, founder_window, founder));
+
+    let (joiner, window, queue) = app(joiner_path, None, true);
+    unlock_current(&joiner, &window, &queue).await;
+    let state = joiner.state::<AppState>();
+    assert!(
+        attempt(&state, id).await.unwrap().is_none(),
+        "covered Forget survives cold open"
+    );
+    close(&state).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_expired_preview_reproves_the_original_pending_after_restart() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("joiner");
@@ -4633,7 +5581,8 @@ async fn native_text_unconfirmed_delete_invalidates_the_visible_founder_message(
 
 async fn native_text_connected_join(block_delete_archive: bool) {
     let root = tempfile::tempdir().unwrap();
-    let (founder, founder_window, founder_queue) = app(root.path().join("founder"), None, true);
+    let founder_path = root.path().join("founder");
+    let (founder, founder_window, founder_queue) = app(founder_path.clone(), None, true);
     let joiner_path = root.path().join("joiner");
     let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
     unlock_current(&founder, &founder_window, &founder_queue).await;
@@ -4641,6 +5590,11 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let found = found_request(&founder_window, 1, "Founder group");
     run(&founder_queue).await;
     let found = found_value(found.await.unwrap());
+    assert!(
+        founder_path.join("chat-v2-removed-holds").is_dir()
+            && founder_path.join("chat-v2-review-decisions").is_dir(),
+        "first native Found publishes only after its exact original review mounts"
+    );
     let listing = resume_request(&founder_window);
     run(&founder_queue).await;
     let listing = found_value(listing.await.unwrap());
@@ -4700,15 +5654,18 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     })
     .await
     .expect("the native Join completes over the founder TCP actor");
-    assert!(
-        matches!(initial_response, tauri::ipc::InvokeResponse::Ok(_)),
-        "initial native join after metadata capture release"
-    );
+    if let tauri::ipc::InvokeResponse::Err(error) = &initial_response {
+        panic!("initial native join after metadata capture release refused: {error:?}");
+    }
     let original = found_value(initial_response);
     assert_eq!(original["backend"], "text-v2");
     assert_eq!(original["name"], "My joined group");
     assert_eq!(original["display_name"], "Member");
     assert_eq!(original["channel"], found["channel"]);
+    assert!(
+        joiner_path.join("chat-v2-review-received").is_dir(),
+        "the first native joined result already has its original receiver"
+    );
     timeout(Duration::from_secs(5), startup.arrived.notified())
         .await
         .expect("Join published before starting the original row workers");
@@ -4791,6 +5748,21 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         body["expectedContext"] = row["context"].clone();
         body
     };
+    let reviewed = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        archive_request(&original, serde_json::json!({ "reviewedAfter": null })),
+    )
+    .await;
+    assert_eq!(
+        reviewed,
+        serde_json::json!({
+            "backend": "text-v2", "scope": "reviewed-archive-index",
+            "status": "current", "ids": [], "next": null
+        })
+    );
     let empty_archive = serde_json::json!({
         "backend":"text-v2","scope":"received-archive-index","available":true,"ids":[],"more":false,
     });

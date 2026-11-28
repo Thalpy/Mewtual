@@ -19,6 +19,7 @@ pub(in crate::store) struct InstalledRejoin {
     prefix: Box<RejoinPrefixOwner>,
     index: RejoinIndexOwner,
     additions: MemberAdds,
+    catalog: InstalledCatalogWitness,
     // Retain the original authenticated Index3 and its physical mount while
     // using the successor. Commands can never infer authority from a new
     // file captured at an old pathname.
@@ -26,6 +27,89 @@ pub(in crate::store) struct InstalledRejoin {
 }
 
 impl InstalledRejoin {
+    pub(in crate::store) fn cover_linked_review_storage(
+        &self,
+        store: &ServerStore,
+        selected_epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        use crate::store::persistence::governance_layout::joined::review_receive::linked_declaration;
+
+        if caller.is_cancelled() {
+            return Err(denied());
+        }
+        let cuts = self.linked_review_membership_cuts(store, selected_epoch)?;
+        let original = self.inventory.inventory.catalog();
+        let id = self.inventory.inventory.catalog_identity();
+        linked_declaration::select(
+            store,
+            (original, id),
+            cuts,
+            || {
+                if self.linked_review_membership_cuts(store, selected_epoch)? != cuts
+                    || caller.is_cancelled()
+                {
+                    return Err(denied());
+                }
+                Ok(())
+            },
+            rng,
+        )
+    }
+
+    pub(in crate::store::persistence::governance_layout::joined) fn linked_review_membership_cuts(
+        &self,
+        store: &ServerStore,
+        selected_epoch: u64,
+    ) -> Result<
+        [critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut; 2],
+        AppError,
+    > {
+        use crate::store::persistence::governance_layout::joined::pending::welcome::member_add::LinkedMemberCut;
+
+        self.require_files(store)?;
+        let first = store.linked_a1_cut(self.original.0, self.original.1)?;
+        let continuing = self.additions.linked_review_cut(
+            store,
+            self.replacement.context,
+            self.replacement.selected_data().2,
+            LinkedMemberCut::Continuing(selected_epoch),
+        )?;
+        self.require_files(store)?;
+        Ok([first, continuing])
+    }
+
+    /// Export encrypted fixture files only after the original A2 graph was
+    /// attached and all pre-migration leaves still match.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(in crate::store) fn linked_review_fixture_files(
+        &self,
+        store: &ServerStore,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        use crate::store::persistence::governance_layout::joined::rejoin::pending::replay_catalog::REVIEW_PREDECESSOR;
+        use crate::store::persistence::governance_layout::joined::review_receive;
+
+        self.require_files(store)?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let domain = store.chat_vault_domain()?;
+        let original = self.inventory.inventory.catalog();
+        let (current, marker) =
+            rejoin_namespace::seal_test_linked_review_catalog(&key, original, &domain, rng)?;
+        let manifest = review_receive::seal_initial_linked_fixture_manifest(&key, &marker, rng)?;
+        self.require_files(store)?;
+        Ok([
+            (REVIEW_PREDECESSOR, original.to_vec()),
+            (review_receive::MARKER_NAME, marker.to_vec()),
+            (
+                "chat-v2-review-received/manifest.current",
+                manifest.to_vec(),
+            ),
+            (critical_namespaces::Slot::Current.name(), current.to_vec()),
+        ])
+    }
+
     fn require_files(&self, store: &ServerStore) -> Result<(), AppError> {
         self.inventory.inventory.require(store)?;
         store.require_recovered_joined_removal(self.original.0, self.original.1)?;
@@ -61,6 +145,7 @@ impl InstalledRejoin {
             .ok_or_else(denied)?
             .require(&fixed(store, false, PREFIX)?)?;
         self.index.record.require(&fixed(store, false, INDEX)?)?;
+        self.catalog.require(store, &self.inventory.inventory)?;
         self.inventory.inventory.require(store)
     }
 
@@ -129,12 +214,14 @@ impl InstalledRejoin {
         self.require_node(node)?;
         let core = Arc::get_mut(&mut self.prefix.core).ok_or_else(denied)?;
         let outcome = self.welcome.outcome.as_ref().ok_or_else(denied)?;
+        let catalog = &self.catalog;
+        let inventory = &self.inventory.inventory;
         let retired = self.additions.cover(
             (store, self.replacement.context),
             &outcome.frame,
             (&mut core.core, node),
             delivery,
-            caller,
+            (caller, || catalog.require_linked(store, inventory)),
             rng,
         )?;
         Ok((retired, self.require_files(store)))
@@ -270,7 +357,7 @@ impl ServerStore {
         let mut welcome = None;
         let mut prefix = None;
         let mut index = None;
-        let selected = self.recover_rejoin_index(
+        let (selected, catalog) = self.recover_rejoin_index_with_catalog(
             &inventory.inventory,
             original,
             (
@@ -296,6 +383,7 @@ impl ServerStore {
             prefix,
             index: index.ok_or_else(denied)?,
             additions: MemberAdds::default(),
+            catalog,
             inventory,
         };
         owner.row(self, replacement)?;

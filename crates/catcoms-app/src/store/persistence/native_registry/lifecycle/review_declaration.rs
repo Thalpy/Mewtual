@@ -1,6 +1,7 @@
-//! The fixed native file roles that stay unchanged across a founder-only
-//! catalog declaration. The parent must independently authenticate and hold
-//! the exact governance claim, Catalog Stage, joined pins and ID8 owner.
+//! The fixed native file roles unchanged across a review catalog declaration.
+//! Its owner independently holds the exact claim, Catalog Stage and other
+//! fixed evidence. The linked sibling retains native input without excluding
+//! the separately proved installed rejoin.
 use super::*;
 
 pub(in crate::store) const REVIEW_INVENTORY_FEE: usize = 3 * native::MAX_CATALOG_FRAME
@@ -22,7 +23,17 @@ impl ReviewDeclarationInventory {
         store: &ServerStore,
         pool: &critical::read_pool::CriticalCatalogReadPool,
     ) -> Result<Self, AppError> {
-        let fee = pool.try_reserve(REVIEW_INVENTORY_FEE)?;
+        let value = Self::capture_base(store, pool)?;
+        value.require_original(store)?;
+        Ok(value)
+    }
+
+    fn capture_base(
+        store: &ServerStore,
+        pool: &critical::read_pool::CriticalCatalogReadPool,
+    ) -> Result<Self, AppError> {
+        let fee =
+            pool.try_reserve_classified(REVIEW_INVENTORY_FEE, || AppError::ChatV2RegistryBusy)?;
         let value = Self {
             expected: ExpectedCurrentInputs::capture(store, &fee, pool)?,
             base: operational::IndexSnapshot::capture_lifecycle_inventory(store)?,
@@ -30,8 +41,37 @@ impl ReviewDeclarationInventory {
             _physical: store._session.retain_for_physical_work(),
             _fee: fee,
         };
-        value.require_original(store)?;
         Ok(value)
+    }
+
+    /// DATA-only native file custody while a linked declaration owns
+    /// the shared claim or has already selected Current. The caller must
+    /// prove the exact installed A2 and the complete lower role footprint.
+    pub(in crate::store) fn capture_linked_read(
+        store: &ServerStore,
+        pool: &critical::read_pool::CriticalCatalogReadPool,
+    ) -> Result<Self, AppError> {
+        let value = Self::capture_base(store, pool)?;
+        value.require_linked_preserved(store)?;
+        Ok(value)
+    }
+
+    pub(in crate::store) fn linked_layout(
+        &self,
+        store: &ServerStore,
+    ) -> Result<critical::archive_current_namespace_codec::CurrentLayoutData, AppError> {
+        self.require_linked_preserved(store)?;
+        self.expected.authenticate(store)
+    }
+
+    /// Stable fixed role order for the linked declaration's parent digest.
+    pub(in crate::store) fn linked_root_frames(&self) -> [&[u8]; 4] {
+        [
+            self.expected.archive.raw(),
+            self.expected.current.raw(),
+            self.base.marker(),
+            self.base.index(),
+        ]
     }
 
     pub(in crate::store) fn layout(
@@ -61,12 +101,22 @@ impl ReviewDeclarationInventory {
     /// Used after the catalog writer has proved that its actual Stage inode
     /// is Current. The catalog and governance claim have their own roles.
     pub(in crate::store) fn require_preserved(&self, store: &ServerStore) -> Result<(), AppError> {
+        if store.has_rejoin_evidence()? {
+            return Err(denied());
+        }
+        self.require_linked_preserved(store)
+    }
+
+    pub(in crate::store) fn require_linked_preserved(
+        &self,
+        store: &ServerStore,
+    ) -> Result<(), AppError> {
         self.expected.require(store)?;
         store.require_original_physical_mount(&self.mount)?;
         self.base.require_directories(store)?;
         operational::refuse_upgrade_debt(store)?;
         refuse_upgrade_debt(store)?;
-        if self.base.stage.is_some() || store.has_rejoin_evidence()? {
+        if self.base.stage.is_some() {
             return Err(denied());
         }
         for name in [
