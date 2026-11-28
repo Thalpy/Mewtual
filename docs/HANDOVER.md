@@ -36,7 +36,9 @@ At 1d26ddf2, hosted Linux passed the linked Stage. It stopped the bridge
 case before the split because the left holder had not selected the
 founder's Create, and stopped the separate founder case at a missed warm
 Edit. The logs place both failures before exact transport, with repeated
-timeouts while waiting for a row permit.
+timeouts while waiting for a row permit. Hosted Windows passed the linked
+Stage, missed the same warm founder Edit, and timed out after reaching
+the bridge.
 
 At 79d68c23, the focused native provider test twice passed the new
 table-contention assertion on the original TCP request. Both runs then
@@ -53,6 +55,13 @@ contention and the paid reply keeping its place ahead of a later waiter.
 Its later four-record acceptance still failed on the current code:
 only the own delete was present before the existing deadline. The
 deepest reply and the carried edit and delete were missing.
+
+A second focused Windows run at 86fbc229 passed the warm and cold
+founder outbox case. At the five-client bridge deadline, the left holder
+had recovered all four remote originals and the right holder had
+confirmed none of its four. The bridge still fails its complete union
+assertion. Its timeout path now closes both native vaults before
+reporting the same missing exact IDs.
 
 At combined commit 5153b2ac, all 17 focused Windows App tests passed.
 They cover the funded 80-peer responder limit, original sweep approval,

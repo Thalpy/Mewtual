@@ -782,18 +782,22 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
             .filter_map(|((id, _), present)| (!present).then_some(*id))
             .collect::<Vec<_>>()
     };
+    if settled.is_ok() {
+        require_union(&holder_left, &left, &right, (base_id, base)).await;
+        require_union(&holder_right, &left, &right, (base_id, base)).await;
+    }
+    // Retire the original worker lifetimes even on timeout so this
+    // fixture cannot leave active vaults behind for a later native test.
+    park_left.release.notify_one();
+    park_right.release.notify_one();
+    holder_right.close().await;
+    holder_left.close().await;
     assert!(
         settled.is_ok(),
         "passive bridge stalled with live receive parked. Missing on left: {:?}. Missing on right: {:?}",
         missing(&right, received_left),
         missing(&left, received_right),
     );
-    require_union(&holder_left, &left, &right, (base_id, base)).await;
-    require_union(&holder_right, &left, &right, (base_id, base)).await;
-    park_left.release.notify_one();
-    park_right.release.notify_one();
-    holder_right.close().await;
-    holder_left.close().await;
 
     let solo = Desktop::reopen(&left_path, None, &left_row).await;
     require_union(&solo, &left, &right, (base_id, base)).await;
