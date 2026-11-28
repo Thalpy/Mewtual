@@ -1,0 +1,493 @@
+//! Four real joined peers form two offline bubbles, then exchange their
+//! selected history through a single authenticated TCP connection.
+use super::*;
+use catcoms_replication::chat::{owner_facts::OwnerFactId, ActionId};
+use catcoms_rt::PeerId;
+use serde_json::{json, Value};
+
+const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
+const LOCAL_SELECTION: Duration = Duration::from_secs(45);
+const BRIDGE_SELECTION: Duration = Duration::from_secs(90);
+type Original = (OwnerFactId, [u8; 32]);
+
+struct Desktop {
+    app: tauri::App<MockRuntime>,
+    window: tauri::WebviewWindow<MockRuntime>,
+    queue: Queue,
+    row: Value,
+}
+
+impl Desktop {
+    async fn unlock(path: &Path, pause: Option<&Arc<AdmissionBarrier>>) -> Self {
+        let (app, window, queue) = app(path.to_owned(), None, true);
+        if let Some(pause) = pause {
+            *app.state::<AppState>()
+                .native_text
+                .join_history_receive_edge
+                .lock()
+                .unwrap() = Some(pause.clone());
+        }
+        unlock_current(&app, &window, &queue).await;
+        Self {
+            app,
+            window,
+            queue,
+            row: Value::Null,
+        }
+    }
+
+    async fn reopen(path: &Path, pause: Option<&Arc<AdmissionBarrier>>, prior: &Value) -> Self {
+        let mut desktop = Self::unlock(path, pause).await;
+        let resume = resume_request(&desktop.window);
+        run(&desktop.queue).await;
+        let resumed = found_value(resume.await.unwrap());
+        let [row] = resumed["servers"].as_array().unwrap().as_slice() else {
+            panic!("a cold bubble holder has its one original Chat V2 row");
+        };
+        for field in ["server", "context", "channel"] {
+            assert_eq!(row[field], prior[field]);
+        }
+        desktop.row = row.clone();
+        desktop
+    }
+
+    async fn close(self) {
+        {
+            let state = self.app.state::<AppState>();
+            let _close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            assert!(state.store.lock().await.is_none());
+            assert!(state.servers.lock().await.is_empty());
+        }
+        drop(self);
+    }
+
+    async fn row_command(&self, command: &str, busy: &str, extra: Value) -> Value {
+        command_value_after_busy(
+            &self.window,
+            &self.queue,
+            command,
+            busy,
+            removal_history_args(&self.row, extra),
+        )
+        .await
+    }
+
+    async fn member_command(&self, command: &str, busy: &str, mut extra: Value) -> Value {
+        extra["server"] = self.row["server"].clone();
+        extra["expectedContext"] = self.row["context"].clone();
+        command_value_after_busy(&self.window, &self.queue, command, busy, extra).await
+    }
+
+    async fn inspect_joined<T: Send + 'static>(
+        &self,
+        inspect: impl FnOnce(
+                catcoms_app::store::NativeTextJoinedSelectionPreparation<OsCryptoRng>,
+                catcoms_app::store::NativeTextJoinedRowSelection,
+                u128,
+                catcoms_rt::RequestCancellation,
+            ) -> T
+            + Send
+            + 'static,
+    ) -> T {
+        let state = self.app.state::<AppState>();
+        let id = self.row["server"].as_u64().unwrap();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let local = joined_work(&state, id).await;
+        let permit = local
+            .foreground(keep_session::current(&state, generation).unwrap())
+            .await
+            .unwrap();
+        let (prepared, selected, channel, scope) =
+            capture_joined_worker(&state, id, generation).await;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            inspect(prepared, selected, channel, scope)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn await_epoch(
+        &self,
+        epoch: u64,
+    ) -> catcoms_replication::chat::owner_header::OwnerHeaderId {
+        timeout(LOCAL_SELECTION, async {
+            loop {
+                let observed = self
+                    .inspect_joined(|prepared, row, _, scope| {
+                        prepared
+                            .member_add_request_data(&row, &scope)
+                            .map(|request| request.parent_data())
+                    })
+                    .await;
+                if let Ok((head, current)) = observed {
+                    assert!(current <= epoch);
+                    if current == epoch {
+                        return head;
+                    }
+                }
+                SystemClock.sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("installed native governing worker must apply each real Add")
+    }
+
+    async fn share(&self) -> Contact {
+        let code = self
+            .member_command("share_native_chat_contact", membership::BUSY, json!({}))
+            .await;
+        let bytes = hex::decode(code.as_str().unwrap()).unwrap();
+        let card = catcoms_sync::V2MemberContactData::decode(&bytes).unwrap();
+        Contact {
+            code,
+            peer: PeerId::new(*blake3::hash(card.address_data().0).as_bytes()),
+            admission: OwnerFactId::from_bytes(*card.admission_data().as_bytes()),
+        }
+    }
+
+    /// Join a bubble with the normal explicit one-shot native contact flow.
+    async fn connect_once(&self, destination: &Contact) {
+        let result = self
+            .member_command(
+                "connect_native_chat_contact",
+                membership::BUSY,
+                json!({"contact":destination.code,"approvedHost":"127.0.0.1","remember":false}),
+            )
+            .await;
+        assert!(result.is_null());
+    }
+
+    async fn open_bridge_route(&self, destination: &Contact) {
+        let raw = hex::decode(destination.code.as_str().unwrap()).unwrap();
+        let (attempt, consent) = self
+            .inspect_joined(move |prepared, row, _, scope| {
+                let consent = row.capture_contact_consent().unwrap();
+                let attempt = prepared
+                    .prepare_member_contact(&row, &raw, std::net::Ipv4Addr::LOCALHOST.into(), scope)
+                    .unwrap();
+                (attempt, consent)
+            })
+            .await;
+        let state = self.app.state::<AppState>();
+        let proof = timeout(
+            LOCAL_SELECTION,
+            attempt.connect_for_contact_approval(&state.endpoint_dials, consent),
+        )
+        .await
+        .expect("the original holder connects to the other signed TCP peer")
+        .unwrap();
+        // This cut creates the actual approved connection but deliberately
+        // drops the proof before Remember can install a history grant. The
+        // normal one-shot IPC also grants the dialer an in-memory contact,
+        // which would mask a broken passive discovery path on that side.
+        drop(proof);
+    }
+
+    async fn grant(&self, expected: PeerId, offline: [PeerId; 2]) {
+        timeout(LOCAL_SELECTION, async {
+            loop {
+                let (grants, saved) = self
+                    .inspect_joined(|prepared, row, _, scope| {
+                        (
+                            row.history_peer_candidates(),
+                            prepared.read_member_contact_approvals(&row, &scope),
+                        )
+                    })
+                    .await;
+                if let (Some(grants), Ok(saved)) = (grants, saved) {
+                    assert!(saved.is_empty(), "the history edge must stay temporary");
+                    if grants == [expected] && offline.iter().all(|peer| !grants.contains(peer)) {
+                        return;
+                    }
+                }
+                SystemClock.sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("the sole authenticated TCP bridge earns a temporary history grant");
+    }
+
+    async fn selected(
+        &self,
+        id: ActionId,
+    ) -> Result<Option<Original>, catcoms_app::store::V2MemberSaveRefusal> {
+        self.inspect_joined(move |prepared, row, channel, scope| {
+            prepared.selected_archive_original_for_test(&row, channel, id, &scope)
+        })
+        .await
+    }
+
+    async fn await_original(&self, id: ActionId, bound: Duration) -> Original {
+        timeout(bound, async {
+            loop {
+                if let Ok(Some(selected)) = self.selected(id).await {
+                    return selected;
+                }
+                SystemClock.sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "the original {} did not reach the selected archive",
+                id_hex(id)
+            )
+        })
+    }
+
+    async fn save(&self, command: &str, token: u8, mut extra: Value) -> ActionId {
+        extra["retryToken"] = json!(hex::encode([token; 32]));
+        let receipt = self.row_command(command, sending::BUSY, extra).await;
+        assert_eq!(receipt["disposition"], "saved-local");
+        ActionId::from_bytes(
+            membership::decode_exact_hex(receipt["message_id"].as_str().unwrap()).unwrap(),
+        )
+    }
+
+    async fn visible(&self, target: ActionId) -> Value {
+        self.row_command(
+            "get_message_page",
+            history::BUSY,
+            json!({"receivedAction": id_hex(target)}),
+        )
+        .await["item"]
+            .clone()
+    }
+}
+
+struct Contact {
+    code: Value,
+    peer: PeerId,
+    admission: OwnerFactId,
+}
+
+struct Bubble {
+    removed: ActionId,
+    survivor: ActionId,
+    label: &'static str,
+    originals: [(ActionId, Original); 4],
+}
+
+fn id_hex(id: ActionId) -> String {
+    hex::encode(id.as_bytes())
+}
+
+async fn write_bubble(
+    author: &Desktop,
+    holder: &Desktop,
+    admission: OwnerFactId,
+    base: ActionId,
+    token: u8,
+    label: &'static str,
+) -> Bubble {
+    let removed = author
+        .save(
+            "send_message",
+            token,
+            json!({"text":format!("{label} original"),"replyTo":null}),
+        )
+        .await;
+    let first = holder.await_original(removed, LOCAL_SELECTION).await;
+    let edit = author
+        .save(
+            "edit_message",
+            token + 1,
+            json!({"messageId":id_hex(removed),"expectedRevision":id_hex(removed),
+                   "text":format!("{label} edit")}),
+        )
+        .await;
+    let revised = holder.await_original(edit, LOCAL_SELECTION).await;
+    assert_eq!(
+        holder.visible(removed).await["text"],
+        format!("{label} edit")
+    );
+    let delete = author
+        .save(
+            "delete_message",
+            token + 2,
+            json!({"messageId":id_hex(removed),"expectedRevision":id_hex(edit)}),
+        )
+        .await;
+    let deleted = holder.await_original(delete, LOCAL_SELECTION).await;
+    assert!(holder.visible(removed).await.is_null());
+    let survivor = author
+        .save(
+            "send_message",
+            token + 3,
+            json!({"text":label,"replyTo":id_hex(base)}),
+        )
+        .await;
+    let retained = holder.await_original(survivor, LOCAL_SELECTION).await;
+    let originals = [
+        (removed, first),
+        (edit, revised),
+        (delete, deleted),
+        (survivor, retained),
+    ];
+    for (_, original) in &originals {
+        assert_eq!(original.0, admission);
+    }
+    Bubble {
+        removed,
+        survivor,
+        label,
+        originals,
+    }
+}
+
+async fn require_union(
+    holder: &Desktop,
+    left: &Bubble,
+    right: &Bubble,
+    base: (ActionId, Original),
+) {
+    assert_eq!(holder.selected(base.0).await.unwrap(), Some(base.1));
+    for bubble in [left, right] {
+        for (id, original) in &bubble.originals {
+            assert_eq!(holder.selected(*id).await.unwrap(), Some(*original));
+        }
+        assert!(holder.visible(bubble.removed).await.is_null());
+        assert_eq!(holder.visible(bubble.survivor).await["text"], bubble.label);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut founder = Desktop::unlock(&root.join("founder"), None).await;
+    let request = found_request(&founder.window, 1, "Offline bubbles");
+    run(&founder.queue).await;
+    founder.row = found_value(request.await.unwrap());
+
+    let mut peers = Vec::with_capacity(4);
+    for name in ["author-left", "holder-left", "holder-right", "author-right"] {
+        let invite = founder
+            .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+            .await;
+        let mut joined = Desktop::unlock(&root.join(name), None).await;
+        joined.row = timeout(
+            LOCAL_SELECTION,
+            command_value_after_busy(
+                &joined.window,
+                &joined.queue,
+                "join_server",
+                JOIN_BUSY,
+                json!({"inviteHex":invite,"approvedHost":"127.0.0.1","displayName":name,
+                       "serverName":"Offline bubbles","isDm":false,"allowSwitchboards":false}),
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the real TCP Welcome must register {name}"));
+        peers.push(joined);
+    }
+    let [author_left, holder_left, holder_right, author_right]: [Desktop; 4] = peers
+        .try_into()
+        .unwrap_or_else(|_| panic!("four independently joined native vaults"));
+    let selected_head = author_right.await_epoch(4).await;
+    for peer in [&author_left, &holder_left, &holder_right] {
+        assert_eq!(peer.await_epoch(4).await, selected_head);
+    }
+    let left_writer = author_left.share().await;
+    let right_writer = author_right.share().await;
+    assert_ne!(left_writer.admission, right_writer.admission);
+
+    let base_id = founder
+        .save(
+            "send_message",
+            41,
+            json!({"text":"Before the split","replyTo":null}),
+        )
+        .await;
+    let base = holder_left.await_original(base_id, LOCAL_SELECTION).await;
+    for peer in [&author_left, &holder_right, &author_right] {
+        assert_eq!(peer.await_original(base_id, LOCAL_SELECTION).await, base);
+    }
+    founder.close().await;
+
+    holder_left.connect_once(&left_writer).await;
+    holder_right.connect_once(&right_writer).await;
+    let (left, right) = tokio::join!(
+        write_bubble(
+            &author_left,
+            &holder_left,
+            left_writer.admission,
+            base_id,
+            42,
+            "Left reply"
+        ),
+        write_bubble(
+            &author_right,
+            &holder_right,
+            right_writer.admission,
+            base_id,
+            48,
+            "Right reply"
+        ),
+    );
+    // The independent groups could obtain the common parent while the
+    // founder lived. Neither holder has selected an action from the other.
+    for (holder, absent) in [(&holder_left, &right), (&holder_right, &left)] {
+        for (id, _) in absent.originals {
+            assert_eq!(holder.selected(id).await.unwrap(), None);
+        }
+    }
+    author_left.close().await;
+    author_right.close().await;
+
+    let left_path = root.join("holder-left");
+    let right_path = root.join("holder-right");
+    let left_row = holder_left.row.clone();
+    let right_row = holder_right.row.clone();
+    holder_left.close().await;
+    holder_right.close().await;
+    let park_left = AdmissionBarrier::new();
+    let park_right = AdmissionBarrier::new();
+    let holder_left = Desktop::reopen(&left_path, Some(&park_left), &left_row).await;
+    let holder_right = Desktop::reopen(&right_path, Some(&park_right), &right_row).await;
+    timeout(LOCAL_SELECTION, async {
+        tokio::join!(park_left.arrived.notified(), park_right.arrived.notified());
+    })
+    .await
+    .expect("both original live receive loops are parked before dialing the bridge");
+
+    let left_contact = holder_left.share().await;
+    let right_contact = holder_right.share().await;
+    for holder in [&holder_left, &holder_right] {
+        assert!(holder
+            .inspect_joined(|_, row, _, _| row.history_peer_candidates())
+            .await
+            .unwrap()
+            .is_empty());
+    }
+    holder_left.open_bridge_route(&right_contact).await;
+    let offline = [left_writer.peer, right_writer.peer];
+    tokio::join!(
+        holder_left.grant(right_contact.peer, offline),
+        holder_right.grant(left_contact.peer, offline),
+    );
+    let bridge = async |holder: &Desktop, remote: &Bubble| {
+        for (id, original) in remote.originals {
+            assert_eq!(holder.await_original(id, BRIDGE_SELECTION).await, original);
+        }
+    };
+    timeout(BRIDGE_SELECTION, async {
+        tokio::join!(bridge(&holder_left, &right), bridge(&holder_right, &left))
+    })
+    .await
+    .expect("the passive bridge selects both signed unions while live receive is parked");
+    require_union(&holder_left, &left, &right, (base_id, base)).await;
+    require_union(&holder_right, &left, &right, (base_id, base)).await;
+    park_left.release.notify_one();
+    park_right.release.notify_one();
+    holder_right.close().await;
+    holder_left.close().await;
+
+    let solo = Desktop::reopen(&left_path, None, &left_row).await;
+    require_union(&solo, &left, &right, (base_id, base)).await;
+    solo.close().await;
+}

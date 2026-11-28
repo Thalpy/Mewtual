@@ -969,6 +969,30 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         })
     }
 
+    /// Native acceptance evidence for the exact bytes already selected on
+    /// this row. It supplies neither a transport query nor projection data.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn selected_archive_original_for_test(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<Option<(OwnerFactId, [u8; 32])>, V2MemberSaveRefusal> {
+        self.with_member_receiver(selection, caller, |source| {
+            source
+                .store
+                .read_selected_shared_history_record(source.history_scope(channel), action)
+                .map(|record| {
+                    record.map(|record| {
+                        let digest = blake3::hash(record.original.original_bytes());
+                        (record.admission, *digest.as_bytes())
+                    })
+                })
+                .map_err(|_| V2MemberSaveRefusal::Failed)
+        })
+    }
+
     fn require_member_ingress(&self) -> Result<NativeChatMemberIngress, V2MemberSaveRefusal> {
         self.original
             .tcp

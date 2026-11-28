@@ -4,6 +4,8 @@ use super::*;
 use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
+mod chat_bubbles;
+
 const SECRET: &str = "native text fixture secret";
 type Queue = Arc<StdMutex<Vec<Task>>>;
 type Reply = oneshot::Receiver<tauri::ipc::InvokeResponse>;
