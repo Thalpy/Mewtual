@@ -2,6 +2,7 @@
 //! approval and current admission on the native connection before serving or
 //! using a page. These IDs carry no authority to render or accept an action.
 use super::*;
+use catcoms_replication::chat::V2GeneralPrefixVerifier;
 
 catcoms_rt::redacted_debug! {
     PreparedV2MemberHistoryRequest;
@@ -108,6 +109,45 @@ impl V2JoinedMemberHistoryAccess<'_> {
             page,
             rng,
         )
+    }
+}
+
+impl V2FounderMemberDependencyAccess<'_> {
+    fn require_history_requester(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        requester: &super::discovery::DiscoveredV2Member,
+    ) -> Result<V2MemberDependencyRoute, SyncError> {
+        let local = self.discovery_founder(verifier)?;
+        requester.require_recipient(verifier, (local, self.local))?;
+        Ok(self.route_data(requester.peer_data()))
+    }
+
+    /// Open a founder's own-outbox page only for a verified Discovery
+    /// requester of this exact founder and current selected verifier. App
+    /// separately checks that the proof still owns the original TCP lease.
+    pub fn open_member_history_request(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        requester: &super::discovery::DiscoveredV2Member,
+        wire: &[u8],
+    ) -> Result<OpenedV2MemberHistoryRequest, SyncError> {
+        let route = self.require_history_requester(verifier, requester)?;
+        OpenedV2MemberHistoryRequest::open(self.group, self.device, self.scope, route, wire)
+    }
+
+    /// The reply continues to prove the same requester, role, channel and
+    /// exact request. It carries only the bounded own-outbox page built by App.
+    pub fn seal_member_history_reply(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        requester: &super::discovery::DiscoveredV2Member,
+        request: &OpenedV2MemberHistoryRequest,
+        page: &V2MemberHistoryPage,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Vec<u8>, SyncError> {
+        let route = self.require_history_requester(verifier, requester)?;
+        request.seal_reply(self.group, self.device, &self.scope, route, page, rng)
     }
 }
 

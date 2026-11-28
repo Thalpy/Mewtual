@@ -104,6 +104,14 @@ impl V2LiveMemberObservation {
             && self.group.live()
             && self.admission.is_open_data()
     }
+
+    /// Check that this observation belongs to the exact current verifier.
+    /// A separately restored verifier can have identical signed history.
+    pub fn is_current_in(&self, verifier: &V2GeneralPrefixVerifier) -> bool {
+        Arc::ptr_eq(&self.group, &verifier.group)
+            && Arc::ptr_eq(&self.selected_sequence, &verifier.selected_sequence)
+            && self.is_live_cached()
+    }
 }
 impl std::fmt::Debug for V2LiveMemberObservation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

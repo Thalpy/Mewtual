@@ -6,6 +6,10 @@ catcoms_rt::redacted_debug! {
 
 use super::*;
 use crate::store::persistence::native_registry::network::NetworkDependency;
+use crate::store::persistence::v2_member_transport::founder_history::{
+    prepare_discovery_reply, prepare_outbox_inventory_reply, read_selected_outbox_inventory,
+    FounderHistoryProvider, MemberContactKeys, FOUNDER_DISCOVERY_REPLY_FEE,
+};
 use crate::store::persistence::v2_member_transport::{
     archive_founder_member, first_founder_missing, prepare_founder_dependency_exchange,
     prepare_founder_dependency_reply, project_founder_member, FounderDependencyReply,
@@ -108,6 +112,85 @@ impl NativeTextColdFounderMemberReceiver {
 }
 
 impl NativeTextColdFounderSource {
+    pub(in crate::store::critical_namespaces::native_registry) fn prepare_discovery_reply(
+        &mut self,
+        channel: u128,
+        (incoming, session): (&NativeChatMemberDependencyIncoming, &FounderHistoryProvider),
+        keys: MemberContactKeys<'_>,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<FounderDependencyReply, AppError> {
+        if !self.runtime_member_discovery()?.0.owns_request(incoming) {
+            return Err(refused());
+        }
+        self.restore_first_add(caller)?;
+        let (mount, fee) = self
+            .work
+            .recovered_founder_resources(FOUNDER_DISCOVERY_REPLY_FEE)?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let sdk = self.sdk.as_mut().ok_or_else(refused)?;
+        sdk.bind_native_member_discovery_source(verifier, self.source.data(), keys.0, keys.1)?;
+        let provider =
+            sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let reply =
+            prepare_discovery_reply(provider, verifier, (incoming, session), keys, fee, rng)
+                .map_err(receive_refusal)?;
+        self.restore_first_add(caller)?;
+        Ok(reply)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn prepare_own_history_reply(
+        &mut self,
+        channel: u128,
+        incoming: &NativeChatMemberDependencyIncoming,
+        session: &FounderHistoryProvider,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<FounderDependencyReply, AppError> {
+        if !self.runtime_dependency_lane()?.owns_request(incoming) {
+            return Err(refused());
+        }
+        self.restore_first_add(caller)?;
+        let (mount, fee) = self
+            .work
+            .recovered_founder_resources(FOUNDER_DISCOVERY_REPLY_FEE)?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let provider = self
+            .sdk
+            .as_ref()
+            .ok_or_else(refused)?
+            .select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let context = history::outbox_context(&self.selection, &self.source)?.id();
+        let admission = self
+            .source
+            .data()
+            .genesis_public_data()
+            .admission_data()
+            .admission_id();
+        let reply =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    prepare_outbox_inventory_reply(
+                        provider,
+                        verifier,
+                        (incoming, session),
+                        fee,
+                        rng,
+                        |cursor| {
+                            read_selected_outbox_inventory(
+                                store,
+                                context,
+                                (admission, channel),
+                                cursor,
+                            )
+                        },
+                    )
+                    .map_err(receive_refusal)
+                })?;
+        self.restore_first_add(caller)?;
+        Ok(reply)
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn prepare_dependency_reply(
         &mut self,
         channel: u128,

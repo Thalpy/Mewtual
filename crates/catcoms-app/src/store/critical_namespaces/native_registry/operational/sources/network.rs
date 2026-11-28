@@ -52,6 +52,7 @@ pub(super) struct Reservation {
     pub(super) governing_ingress: Option<catcoms_net::NativeChatJoinIngress>,
     pub(super) member_ingress: Option<catcoms_net::NativeChatMemberIngress>,
     pub(super) dependency_lane: Option<catcoms_net::NativeChatMemberDependencies>,
+    pub(super) member_discovery: Option<super::selection::FounderDiscoveryListener>,
     factory_started: bool,
     tcp: Option<catcoms_net::NativeTcpPreparation>,
     transport_build: TransportBuild,
@@ -129,6 +130,7 @@ impl Reservation {
             governing_ingress: None,
             member_ingress: None,
             dependency_lane: None,
+            member_discovery: None,
             factory_started: false,
             tcp: None,
             transport_build: TransportBuild::Fresh,
@@ -803,6 +805,10 @@ impl<R: CryptoRngCore> NativeTextCreationJob<catcoms_net::MeshService, R> {
             network.governing_ingress = transport.native_chat_governing_ingress();
             network.member_ingress = transport.native_chat_member_ingress();
             network.dependency_lane = transport.native_chat_member_dependencies();
+            network.member_discovery = transport.native_chat_discovery().and_then(|lane| {
+                let peer = actual.to_bytes().try_into().ok()?;
+                Some((lane, (peer, network.port)))
+            });
             body.transport = Some(transport); // cache before every late check
             network.actual_peer = Some(actual.to_string());
         }

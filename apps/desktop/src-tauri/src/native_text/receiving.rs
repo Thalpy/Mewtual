@@ -373,10 +373,21 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             continue;
         };
         while let Some(request) = provider.next().await {
-            let Some(permit) = local.foreground(scope.clone()).await else {
+            let waiting = request.cancellation_authority();
+            let permit = tokio::select! {
+                biased;
+                _ = waiting.revoked() => continue,
+                permit = local.foreground(scope.clone()) => permit,
+            };
+            let Some(permit) = permit else {
                 return;
             };
-            let Some(preparation) = source.capture(&state).await else {
+            let captured = tokio::select! {
+                biased;
+                _ = waiting.revoked() => continue,
+                captured = source.capture(&state) => captured,
+            };
+            let Some(preparation) = captured else {
                 continue;
             };
             let processed = tauri::async_runtime::spawn_blocking(move || {

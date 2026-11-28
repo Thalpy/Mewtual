@@ -137,8 +137,8 @@ pub(super) fn invoice<R: CryptoRngCore>() -> usize {
         + std::mem::size_of::<JoinedRowSelection>() + 512 // bounded original row name and its handles
         + ARCHIVE_RELAY_SWEEP_BYTES // fixed boxed responder sweep slots
         + MAX_APPROVED_MEMBER_PEERS * 1024 // one approval watch and its waiters per installed contact
-        + receive::PASSIVE_DISCOVERY_PEERS * 1024 // independently retained native peer proof and watch
-        + 2 * MAX_NATIVE_HISTORY_PEERS * NATIVE_HISTORY_SWEEP_METADATA_BYTES // two bounded native inventory lanes per peer
+        + (receive::PASSIVE_DISCOVERY_PEERS + 1) * 1024 // independently retained ordinary and founder proofs
+        + (2 * MAX_NATIVE_HISTORY_PEERS + 1) * NATIVE_HISTORY_SWEEP_METADATA_BYTES // ordinary own/archive lanes, plus the separate founder outbox
         + 4096 // original joined Source counter, cuts, and their Arc allocations
         + 6 * std::mem::size_of::<usize>()
 }
@@ -998,6 +998,19 @@ impl NativeTextJoinedRowSelection {
             }
         }
         Some(peers)
+    }
+
+    /// This lease can recover the original founder's own outbox only.
+    /// The ordinary candidates still authorize their existing archive lanes.
+    pub fn founder_own_history_peer(&self) -> Option<PeerId> {
+        if !self.is_current_cached() {
+            return None;
+        }
+        self.original
+            .passive_history_peers
+            .lock()
+            .ok()?
+            .founder_outbox_peer()
     }
 
     #[cfg(all(test, any(windows, target_os = "linux")))]

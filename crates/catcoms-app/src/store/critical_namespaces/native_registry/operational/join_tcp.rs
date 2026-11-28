@@ -283,6 +283,18 @@ impl Loan {
         self.transport.as_deref().ok_or_else(refused)
     }
 
+    pub(super) fn listener_data(&self) -> Result<([u8; 38], u16), AppError> {
+        self.borrow()?;
+        self.original
+            .attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Loaned))
+            .and_then(|attempt| attempt.listener)
+            .ok_or_else(refused)
+    }
+
     pub(super) fn take(&mut self) -> Result<MeshService, AppError> {
         self.transport
             .take()

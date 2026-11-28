@@ -1,5 +1,9 @@
 //! One paid founder receiver ledger in the original selected text host.
 use super::*;
+use crate::store::persistence::v2_member_transport::founder_history::{
+    prepare_discovery_reply, prepare_outbox_inventory_reply, read_selected_outbox_inventory,
+    FOUNDER_DISCOVERY_REPLY_FEE,
+};
 use crate::store::persistence::v2_member_transport::{
     first_founder_missing, original_review_anchor, prepare_founder_dependency_exchange,
     prepare_founder_dependency_reply, prepare_founder_review_delivery_reply,
@@ -100,6 +104,54 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                     .prepare_governed_member_subscription(store, verifier, channel)
                     .map_err(|_| Refusal::Unavailable)?;
                 Ok(FounderReceiveOutcome::Subscription(topic, observation, fee))
+            }
+            FounderReceiveOperation::Discovery(incoming, session, keys) => {
+                let fee = pool
+                    .try_reserve(FOUNDER_DISCOVERY_REPLY_FEE)
+                    .map_err(|_| Refusal::Busy)?;
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let reply = prepare_discovery_reply(
+                    provider,
+                    verifier,
+                    (incoming, session),
+                    keys,
+                    fee,
+                    rng,
+                )?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(FounderReceiveOutcome::Dependency(reply))
+            }
+            FounderReceiveOperation::OwnHistory(incoming, session) => {
+                let fee = pool
+                    .try_reserve(FOUNDER_DISCOVERY_REPLY_FEE)
+                    .map_err(|_| Refusal::Busy)?;
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let context = lane.outbox_context().ok_or(Refusal::Unavailable)?;
+                let reply = prepare_outbox_inventory_reply(
+                    provider,
+                    verifier,
+                    (incoming, session),
+                    fee,
+                    rng,
+                    |cursor| {
+                        read_selected_outbox_inventory(
+                            store,
+                            context,
+                            (lane.admission, channel),
+                            cursor,
+                        )
+                    },
+                )?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(FounderReceiveOutcome::Dependency(reply))
             }
             FounderReceiveOperation::Dependency(incoming) => {
                 let fee = pool

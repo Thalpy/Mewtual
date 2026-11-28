@@ -115,7 +115,36 @@ impl PreparedV2FounderRecoveredAdd {
             member: self.member.as_ref().ok_or_else(unavailable)?,
             local,
             observation,
+            native: self.native_origin.as_ref(),
         })
+    }
+
+    /// Bind a recovered founder's contact capability to the proven source
+    /// without requiring it to make a local edit or sign a review decision.
+    /// App supplies the source opened from the same protected current files.
+    pub fn bind_native_member_discovery_source(
+        &mut self,
+        verifier: &V2GeneralPrefixVerifier,
+        original: &OpenedBootstrapSourceData,
+        native: &catcoms_rt::NativeChatSourceObservation,
+        cut: &catcoms_rt::NativeChatPreparedKeyCut,
+    ) -> Result<(), SyncError> {
+        if self.source != original.source_id_data()
+            || !self.group.is_designated_committer(&self.device)
+        {
+            return Err(unavailable());
+        }
+        self.bound_member(verifier)?;
+        cut.preflight(native, catcoms_rt::NativeChatKeyPurpose::MemberContact)
+            .map_err(|_| unavailable())?;
+        match self.native_origin.as_ref() {
+            Some(bound) if bound.same_original(native) => Ok(()),
+            Some(_) => Err(unavailable()),
+            None => {
+                self.native_origin = Some(native.clone());
+                Ok(())
+            }
+        }
     }
 
     pub fn open_member_envelope(

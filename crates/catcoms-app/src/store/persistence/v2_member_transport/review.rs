@@ -101,6 +101,7 @@ pub(in crate::store) fn prepare_founder_review_delivery_reply(
         wire: bytes::Bytes::from(wire),
         observation: provider.into_observation(),
         requester: Some(request.into_requester()),
+        approval: None,
         fee,
     })
 }

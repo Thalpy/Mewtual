@@ -4,6 +4,8 @@
 use super::*;
 use std::sync::Weak;
 
+pub(super) type FounderDiscoveryListener = (catcoms_net::NativeChatDiscovery, ([u8; 38], u16));
+
 /// Association issued only by the actual retained, durably activated runtime.
 /// Clone copies a paid metadata handle; native must separately bound/fund its
 /// invocation wrappers. Selection alone authorizes no SDK, read, sign or save.
@@ -21,6 +23,7 @@ pub(super) struct Selection<T: MeshTransport, R: CryptoRngCore> {
     pub(super) governing_ingress: Option<catcoms_net::NativeChatJoinIngress>,
     pub(super) member_ingress: Option<catcoms_net::NativeChatMemberIngress>,
     pub(super) dependency_lane: Option<catcoms_net::NativeChatMemberDependencies>,
+    pub(super) member_discovery: Option<FounderDiscoveryListener>,
     pub(super) source_close: catcoms_rt::NativeChatSourceClose,
     pub(super) recovered_founder: bool,
     // LAST: actual weak RuntimeCell allocation and all copied metadata must
@@ -72,6 +75,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
                     .network
                     .as_ref()
                     .and_then(|network| network.dependency_lane.clone()),
+                member_discovery: body
+                    .network
+                    .as_ref()
+                    .and_then(|network| network.member_discovery.clone()),
                 source_close: body.source_close.clone(),
                 recovered_founder: false,
                 _metadata: body._metadata.clone(),
