@@ -6,7 +6,8 @@ use crate::store::persistence::v2_text::{
     private_index::{
         encode_private_leaf_data, PrivateIndexContextData, PrivateIndexKindData,
         PrivateIndexLeafRowData, PrivateIndexNodeFrame, PrivateIndexPathData,
-        PrivateIndexSuccessorData, PrivateIndexValueData, SharedArchiveIndexValueData,
+        PrivateIndexSuccessorData, PrivateIndexValueData, SharedArchiveDirectoryValueData,
+        SharedArchiveIndexValueData,
     },
     TextContextIdData, TextRootData,
 };
@@ -19,10 +20,12 @@ use catcoms_storage::private_chat_page::{open_private_chat_page, PreparedPrivate
 mod codec;
 mod index;
 mod page;
+mod ranges;
 pub(in crate::store::persistence) use page::INDEXED_ACTION_PAGE_WORK_FEE;
 pub(in crate::store) use page::{IndexedActionPage, IndexedActionPageError};
 #[cfg(test)]
 use page::{INDEXED_ACTION_PAGE_RETAINED_FEE, INDEXED_ACTION_PAGE_SCAN};
+pub(in crate::store) use ranges::{IndexedRangePage, IndexedRangeQuery};
 #[cfg(test)]
 mod tests;
 mod write;
@@ -39,6 +42,33 @@ const WAL_CAP: usize = 1024
     + MAX_PATH * (118 + 8)
     + MAX_OUTPUTS * (118 + 4 + MAX_INDEX_FRAME_BYTES);
 const _: () = assert!(WAL_CAP <= MAX_FILE);
+// With the unchanged 2,048-record quota, a valid tree cannot reach height
+// two: its minimum is two branches * 96 children * 16 leaf rows = 3,072.
+// Deliberately keep this proof in the format rather than silently widening
+// the outbox's physical file cap when a future archive quota changes.
+const RANGE_PATH: usize = 2;
+const RANGE_OUTPUTS: usize = 2 * RANGE_PATH + 1;
+const RANGE_ROLES: usize = 5;
+const RANGE_TOTAL_PATH: usize = RANGE_ROLES * RANGE_PATH;
+const RANGE_TOTAL_OUTPUTS: usize = RANGE_ROLES * RANGE_OUTPUTS;
+pub(in crate::store) const INDEXED_RANGES_HEAD_CAP: usize = INDEXED_HEAD_CAP + 2 * 118;
+const RANGES_WAL_PLAIN_CAP: usize = 2048
+    + 2 * INDEXED_RANGES_HEAD_CAP
+    + MAX_SHARED_HISTORY_BUNDLE
+    + RANGE_TOTAL_PATH * (118 + 8)
+    + RANGE_TOTAL_OUTPUTS * (118 + 4 + MAX_INDEX_FRAME_BYTES);
+const RANGES_WAL_CAP: usize = RANGES_WAL_PLAIN_CAP + 128;
+const _: () = assert!(
+    MAX_SHARED_HISTORY_RECORDS
+        < 2 * catcoms_replication::chat::cold_index::MIN_CHILD_BRANCH_ROWS
+            * catcoms_replication::chat::cold_index::MIN_CHILD_LEAF_ROWS
+);
+const _: () = assert!(RANGES_WAL_CAP <= MAX_FILE);
+pub(in crate::store::persistence) const INDEXED_RANGES_DISK_FEE: usize = DISK_FEE
+    + 4 * RANGES_WAL_CAP
+    + 4 * INDEXED_RANGES_HEAD_CAP
+    + 4 * RANGE_TOTAL_PATH * (MAX_INDEX_FRAME_BYTES + MAX_INDEX_NODE_BYTES + 1024)
+    + 4 * RANGE_TOTAL_OUTPUTS * (MAX_INDEX_FRAME_BYTES + MAX_INDEX_NODE_BYTES + 1024);
 /// Existing DISK_FEE also pays legacy bounded relay/target materialization.
 /// This additional class pays cumulative retained path/output/WAL requests;
 /// it is reserved before prepare, never borrowed from a returned record.
@@ -56,11 +86,39 @@ pub(in crate::store::persistence) struct IndexedHistoryLayout(
     pub(in crate::store::persistence) [u8; 32],
 );
 
+/// A separate layout expectation supplied by the future physical catalog
+/// issuer. The DATA is not a mount: capture still retains the exact Head
+/// and directory, and no ordinary opener selects this format by presence.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::store) struct IndexedRangesLayout(pub(in crate::store::persistence) [u8; 32]);
+catcoms_rt::redacted_debug! { IndexedRangesLayout; }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexedHistoryFormat {
+    ActionV1,
+    RangesV2,
+}
+impl IndexedHistoryFormat {
+    fn head_cap(self) -> usize {
+        match self {
+            Self::ActionV1 => INDEXED_HEAD_CAP,
+            Self::RangesV2 => INDEXED_RANGES_HEAD_CAP,
+        }
+    }
+    fn wal_cap(self) -> usize {
+        match self {
+            Self::ActionV1 => WAL_CAP,
+            Self::RangesV2 => RANGES_WAL_CAP,
+        }
+    }
+}
+
 /// Same paid warm selection across temporary and installed disks. The
 /// namespace owner retains the actual selected File, not just its digest.
 #[derive(Clone)]
 pub(in crate::store::persistence) struct IndexedHeadOwner {
     layout: IndexedHistoryLayout,
+    format: IndexedHistoryFormat,
     directory: Arc<HeldDirectory>,
     head: Arc<Mutex<HeldIndexFile>>,
     gate: Arc<Mutex<u64>>,
@@ -92,12 +150,42 @@ impl IndexedHeadOwner {
         key: &[u8; 32],
         layout: IndexedHistoryLayout,
     ) -> Result<Self, AppError> {
-        let mut head = HeldIndexFile::read(directory.child(INDEXED_HEAD_NAME), INDEXED_HEAD_CAP)?;
-        verify_indexed_history_head(key, layout.0, &head.bytes)?;
+        Self::capture_format(directory, key, layout, IndexedHistoryFormat::ActionV1)
+    }
+    pub(in crate::store::persistence) fn capture_ranges(
+        directory: &HeldDirectory,
+        key: &[u8; 32],
+        layout: IndexedRangesLayout,
+    ) -> Result<Self, AppError> {
+        Self::capture_format(
+            directory,
+            key,
+            IndexedHistoryLayout(layout.0),
+            IndexedHistoryFormat::RangesV2,
+        )
+    }
+    fn capture_format(
+        directory: &HeldDirectory,
+        key: &[u8; 32],
+        layout: IndexedHistoryLayout,
+        format: IndexedHistoryFormat,
+    ) -> Result<Self, AppError> {
+        let mut head = HeldIndexFile::read(directory.child(INDEXED_HEAD_NAME), format.head_cap())?;
+        if format == IndexedHistoryFormat::ActionV1 {
+            verify_indexed_history_head(key, layout.0, &head.bytes)?;
+        } else {
+            let selected = codec::Head::open_format(key, layout, &head.bytes, format)?;
+            if selected.count > MAX_SHARED_HISTORY_RECORDS as u64
+                || selected.bytes > 256 * 1024 * 1024
+            {
+                return Err(refused());
+            }
+        }
         head.require()?;
         directory.require()?;
         Ok(Self {
             layout,
+            format,
             directory: Arc::new(directory.try_clone()?),
             head: Arc::new(Mutex::new(head)),
             gate: Arc::new(Mutex::new(0)),
@@ -108,7 +196,10 @@ impl IndexedHeadOwner {
         &self,
         other: &Self,
     ) -> Result<bool, AppError> {
-        if self.layout != other.layout || !self.directory.same_original(&other.directory) {
+        if self.layout != other.layout
+            || self.format != other.format
+            || !self.directory.same_original(&other.directory)
+        {
             return Ok(false);
         }
         if Arc::ptr_eq(&self.head, &other.head) {
@@ -149,6 +240,32 @@ pub(in crate::store) fn prepare_empty_indexed_history_head(
     rng: &mut dyn CryptoRngCore,
 ) -> Result<Zeroizing<Vec<u8>>, AppError> {
     codec::Head::empty().seal(key, IndexedHistoryLayout(layout), rng)
+}
+
+/// Exact initial v2 ciphertext, paid and held by the declaring owner. This
+/// never creates a file, adopts a catalog or upgrades an ID13-v1 mount.
+pub(in crate::store) fn prepare_empty_indexed_ranges_head(
+    key: &[u8; 32],
+    layout: IndexedRangesLayout,
+    rng: &mut dyn CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    codec::Head::empty_ranges().seal(key, IndexedHistoryLayout(layout.0), rng)
+}
+pub(in crate::store) fn verify_empty_indexed_ranges_head(
+    key: &[u8; 32],
+    layout: IndexedRangesLayout,
+    bytes: &[u8],
+) -> Result<(), AppError> {
+    if codec::Head::open_format(
+        key,
+        IndexedHistoryLayout(layout.0),
+        bytes,
+        IndexedHistoryFormat::RangesV2,
+    )? != codec::Head::empty_ranges()
+    {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 pub(in crate::store) fn verify_empty_indexed_history_head(
@@ -260,7 +377,13 @@ impl SharedHistoryDisk {
     }
 
     pub(in crate::store::persistence) fn disk_fee(&self) -> usize {
-        if self.indexed.is_some() {
+        if self
+            .indexed
+            .as_ref()
+            .is_some_and(|owner| owner.format == IndexedHistoryFormat::RangesV2)
+        {
+            INDEXED_RANGES_DISK_FEE
+        } else if self.indexed.is_some() {
             INDEXED_DISK_FEE
         } else {
             DISK_FEE
@@ -294,7 +417,7 @@ impl SharedHistoryDisk {
             ),
             bytes: original.bytes.clone(),
         };
-        let head = codec::Head::open(key, layout, &file.bytes)?;
+        let head = codec::Head::open_format(key, layout, &file.bytes, owner.format)?;
         head.require_scope(self.scope)?;
         if head.count > self.quota.records as u64 || head.bytes > self.quota.bytes as u64 {
             return Err(refused());
@@ -349,7 +472,7 @@ impl SharedHistoryDisk {
         action: ActionId,
     ) -> Result<Option<(SelectedHistoryRecord, OwnerFactId, AssembledActionOriginal)>, AppError>
     {
-        self.indexed_read_selected_checked(key, action, None, || Ok(()))
+        self.indexed_read_selected_checked(key, action, None, false, || Ok(()))
     }
 
     pub(super) fn indexed_read_selected_checked(
@@ -357,6 +480,7 @@ impl SharedHistoryDisk {
         key: &[u8; 32],
         action: ActionId,
         expected: Option<SharedArchiveIndexValueData>,
+        complete: bool,
         mut final_check: impl FnMut() -> Result<(), AppError>,
     ) -> Result<Option<(SelectedHistoryRecord, OwnerFactId, AssembledActionOriginal)>, AppError>
     {
@@ -367,7 +491,24 @@ impl SharedHistoryDisk {
         if expected.is_some() && row != expected {
             return Err(refused());
         }
+        let has_create = if complete {
+            row.map(|row| self.require_range_links(key, head, row, None, &mut pages))
+                .transpose()?
+                .unwrap_or(true)
+        } else {
+            true
+        };
         let mut result = row.map(|row| self.indexed_original(key, row)).transpose()?;
+        if !has_create
+            && result.as_ref().is_some_and(|opened| {
+                matches!(
+                    opened.original.action().spec().body,
+                    catcoms_replication::chat::Body::Create { .. }
+                )
+            })
+        {
+            return Err(refused());
+        }
         for page in &mut pages {
             page.require()?;
         }
@@ -431,6 +572,18 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         scratch: &CatalogReadReservation,
     ) -> Result<Vec<ActionId>, AppError> {
+        if self
+            .indexed
+            .as_ref()
+            .is_some_and(|owner| owner.format == IndexedHistoryFormat::RangesV2)
+        {
+            scratch.validate(&self.pool, self.disk_fee())?;
+            return self.indexed_range_actions(
+                key,
+                target.map_or(IndexedRangeQuery::CreateTargets, IndexedRangeQuery::Target),
+                session,
+            );
+        }
         Ok(self
             .indexed_inventory(key, session, scratch)?
             .into_iter()

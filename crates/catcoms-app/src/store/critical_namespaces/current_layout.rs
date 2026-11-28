@@ -713,9 +713,11 @@ impl V2CurrentLayoutStore {
         handler: super::native_registry::preparation::NativeRegistryHandler,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
-        if !handler.lifecycle().is_some_and(|owner| owner.accepts_indexed_history())
-            || self.governance.as_ref().is_none_or(|g| !g.is_live_cached())
-        {
+        let format = handler
+            .lifecycle()
+            .and_then(|owner| owner.indexed_history_format())
+            .ok_or_else(refused)?;
+        if self.governance.as_ref().is_none_or(|g| !g.is_live_cached()) {
             return Err(refused());
         }
         if declaration.is_none() {
@@ -726,14 +728,31 @@ impl V2CurrentLayoutStore {
             // Only one paid native inventory can be live. The new owner
             // independently acquires the same Current, archive and witnesses.
             drop(previous.take());
-            *declaration = Some(Box::new(store.prepare_empty_indexed_history_declaration(rng)?));
+            *declaration = Some(Box::new(match format {
+                super::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 => {
+                    store.prepare_empty_indexed_history_declaration(rng)?
+                }
+                super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2 => {
+                    store.prepare_empty_indexed_history_declaration_for(format, rng)?
+                }
+            }));
         }
         let declaration = declaration.as_mut().ok_or_else(refused)?;
+        if declaration.format() != format {
+            return Err(refused());
+        }
         declaration.promote(&self.store)?;
-        self.store.current_layout_policy.as_mut().ok_or_else(refused)?
+        self.store
+            .current_layout_policy
+            .as_mut()
+            .ok_or_else(refused)?
             .native_registry = Some(handler.clone());
-        self.store.governance_layout_policy.as_mut().ok_or_else(refused)?
-            .current.native_registry = Some(handler);
+        self.store
+            .governance_layout_policy
+            .as_mut()
+            .ok_or_else(refused)?
+            .current
+            .native_registry = Some(handler);
         self.store.install_warm_indexed_history(declaration)
     }
 

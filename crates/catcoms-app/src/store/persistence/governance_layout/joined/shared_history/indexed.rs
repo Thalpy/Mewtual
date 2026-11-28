@@ -1,8 +1,9 @@
 //! Closed physical handshake for the companion catalog owner. This does
 //! not detect mode from file presence and never creates a missing Head.
 use super::*;
+use crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat;
 use crate::store::persistence::v2_shared_history::disk::indexed::{
-    IndexedHeadOwner, IndexedHistoryLayout,
+    IndexedHeadOwner, IndexedHistoryLayout, IndexedRangesLayout,
 };
 
 pub(in crate::store) const INDEXED_MARKER_NAME: &str =
@@ -10,12 +11,14 @@ pub(in crate::store) const INDEXED_MARKER_NAME: &str =
 
 pub(super) struct IndexedArchiveMount {
     layout: IndexedHistoryLayout,
+    format: IndexedArchiveFormat,
     marker: OpenedArchiveObject,
     head: IndexedHeadOwner,
 }
 impl IndexedArchiveMount {
     pub(super) fn matches_original(&self, other: &Self) -> Result<bool, AppError> {
         Ok(self.layout == other.layout
+            && self.format == other.format
             && self.head.matches_original(&other.head)?
             && self.marker.1 == other.marker.1
             && session_id(&self.marker.0).map_err(io)?
@@ -23,6 +26,16 @@ impl IndexedArchiveMount {
     }
 
     pub(super) fn require(&self, store: &ServerStore) -> Result<(), AppError> {
+        if store
+            .current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|handler| handler.lifecycle())
+            .and_then(|handler| handler.indexed_history_format())
+            != Some(self.format)
+        {
+            return Err(denied());
+        }
         self.head.require()?;
         exact_held(
             &fixed(store, false, INDEXED_MARKER_NAME)?,
@@ -72,21 +85,47 @@ impl SelectedSharedHistory {
         layout: CurrentLayoutData,
         vault_key: &[u8; 32],
     ) -> Result<Self, AppError> {
+        Self::capture_indexed_format(
+            store,
+            descriptor,
+            companion,
+            layout,
+            vault_key,
+            IndexedArchiveFormat::ActionV1,
+        )
+    }
+    pub(in crate::store::persistence::governance_layout::joined) fn capture_indexed_format(
+        store: &ServerStore,
+        descriptor: &[u8],
+        companion: &[u8],
+        layout: CurrentLayoutData,
+        vault_key: &[u8; 32],
+        format: IndexedArchiveFormat,
+    ) -> Result<Self, AppError> {
         let mut mounted = Self::capture(store, descriptor, layout, vault_key)?;
         let binding: [u8; 32] = companion.try_into().map_err(|_| denied())?;
         let marker = read(&fixed(store, false, INDEXED_MARKER_NAME)?, 32)?.ok_or_else(denied)?;
         let expected =
-            crate::store::critical_namespaces::indexed_shared_history_namespace::marker_data(
-                vault_key, companion,
+            crate::store::critical_namespaces::indexed_shared_history_namespace::marker_data_for(
+                format, vault_key, companion,
             )?;
         if marker.1.as_slice() != expected {
             return Err(denied());
         }
         let key = member_outbox_key(store)?;
-        let head =
-            IndexedHeadOwner::capture(&mounted.directory, &key, IndexedHistoryLayout(binding))?;
+        let head = match format {
+            IndexedArchiveFormat::ActionV1 => {
+                IndexedHeadOwner::capture(&mounted.directory, &key, IndexedHistoryLayout(binding))?
+            }
+            IndexedArchiveFormat::RangesV2 => IndexedHeadOwner::capture_ranges(
+                &mounted.directory,
+                &key,
+                IndexedRangesLayout(binding),
+            )?,
+        };
         mounted.indexed = Some(IndexedArchiveMount {
             layout: IndexedHistoryLayout(binding),
+            format,
             marker,
             head,
         });
@@ -119,5 +158,39 @@ impl SelectedSharedHistory {
                 key,
             )
         }
+    }
+}
+
+impl ServerStore {
+    /// Inspect the actual retained cold selection BEFORE its final proof
+    /// moves that same owner into the installed mount. No later file read
+    /// is inserted after the native cold-tail fence.
+    pub(in crate::store) fn require_cold_indexed_history_format(
+        &self,
+        expected: IndexedArchiveFormat,
+    ) -> Result<(), AppError> {
+        let selected = self.joined_pin_selection.try_lock().map_err(|_| denied())?;
+        let archive = selected
+            .as_ref()
+            .and_then(|selected| selected.shared_history.as_ref())
+            .ok_or_else(denied)?;
+        if archive.indexed.as_ref().map(|index| index.format) != Some(expected) {
+            return Err(denied());
+        }
+        Ok(())
+    }
+    /// Final negative on the actual constructor-selected archive, not a
+    /// decoded mode/status label. Used before exposing the explicit opener.
+    pub(in crate::store) fn require_mounted_indexed_history_format(
+        &self,
+        expected: IndexedArchiveFormat,
+    ) -> Result<(), AppError> {
+        let slot = self.shared_history_mount.try_lock().map_err(|_| denied())?;
+        let mounted = slot.as_ref().ok_or_else(denied)?;
+        mounted.require(self)?;
+        if mounted.indexed.as_ref().map(|index| index.format) != Some(expected) {
+            return Err(denied());
+        }
+        Ok(())
     }
 }

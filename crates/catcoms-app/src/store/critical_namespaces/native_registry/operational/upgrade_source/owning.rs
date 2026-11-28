@@ -10,6 +10,7 @@ enum ColdOpening {
     IdleJoined,
     NativeStartup,
     IndexedNativeStartup,
+    RangesNativeStartup,
     #[cfg(test)]
     SelectedSharedHistory,
 }
@@ -945,11 +946,12 @@ impl Store {
         &mut self,
         previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
         declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
+        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
         Arc::get_mut(&mut self.physical)
             .ok_or_else(refused)?
-            .advance_indexed_history_layout(previous, declaration, rng)
+            .advance_indexed_history_layout(previous, declaration, format, rng)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn require_indexed_history_layout(
@@ -965,7 +967,7 @@ impl Store {
         rng: &mut impl CryptoRngCore,
         current: crate::store::V2CurrentLayoutPolicy,
         policy: Policy,
-        indexed: bool,
+        indexed: Option<crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat>,
     ) -> Result<Self, AppError> {
         Self::open_governed_family(
             dir,
@@ -973,7 +975,11 @@ impl Store {
             rng,
             current,
             policy,
-            if indexed { ColdOpening::IndexedNativeStartup } else { ColdOpening::NativeStartup },
+            match indexed {
+                None => ColdOpening::NativeStartup,
+                Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1) => ColdOpening::IndexedNativeStartup,
+                Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2) => ColdOpening::RangesNativeStartup,
+            },
         )
     }
 
@@ -1024,6 +1030,9 @@ impl Store {
             ColdOpening::IndexedNativeStartup => {
                 handler = handler.with_rejoin_startup().with_indexed_history()
             }
+            ColdOpening::RangesNativeStartup => {
+                handler = handler.with_rejoin_startup().with_indexed_ranges()
+            }
             _ => {}
         }
         let physical = physical::Physical::allocate(handler.clone());
@@ -1045,19 +1054,30 @@ impl Store {
             .expect("unexposed original governed physical")
             .install(current);
         let count = value.row_count_data()?;
-        let native_startup = matches!(opening, ColdOpening::NativeStartup | ColdOpening::IndexedNativeStartup);
-        if native_startup
-            && value.physical.rejoin_catalog_selected()?
-            && count != 1
-        {
+        let native_startup = matches!(
+            opening,
+            ColdOpening::NativeStartup
+                | ColdOpening::IndexedNativeStartup
+                | ColdOpening::RangesNativeStartup
+        );
+        if native_startup && value.physical.rejoin_catalog_selected()? && count != 1 {
             return Err(refused());
         }
         let joined = match (opening, count) {
             (ColdOpening::IdleJoined, 0) => JoinedPinOpening::Idle,
-            (ColdOpening::NativeStartup | ColdOpening::IndexedNativeStartup, 0) => JoinedPinOpening::NativeWithoutRow,
-            (ColdOpening::NativeStartup | ColdOpening::IndexedNativeStartup, 1) | (ColdOpening::Governed | ColdOpening::Joined, _) => {
-                JoinedPinOpening::Any
-            }
+            (
+                ColdOpening::NativeStartup
+                | ColdOpening::IndexedNativeStartup
+                | ColdOpening::RangesNativeStartup,
+                0,
+            ) => JoinedPinOpening::NativeWithoutRow,
+            (
+                ColdOpening::NativeStartup
+                | ColdOpening::IndexedNativeStartup
+                | ColdOpening::RangesNativeStartup,
+                1,
+            )
+            | (ColdOpening::Governed | ColdOpening::Joined, _) => JoinedPinOpening::Any,
             #[cfg(test)]
             (ColdOpening::SelectedSharedHistory, _) => JoinedPinOpening::Any,
             _ => return Err(refused()),
@@ -1069,11 +1089,7 @@ impl Store {
         // On failure the destination must close before the tail is destroyed.
         if let Err(error) = Arc::get_mut(&mut value.physical)
             .ok_or_else(refused)?
-            .finish_governed_cold(
-                &tail,
-                joined,
-                native_startup && count == 1,
-            )
+            .finish_governed_cold(&tail, joined, native_startup && count == 1)
         {
             drop(value);
             drop(tail);

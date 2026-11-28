@@ -18,7 +18,8 @@ const PAGE_PATH_BYTES: usize = 2 * PAGE_NAMED_PATH_BYTES;
 /// Scratch is independent of archive count. Keep every exact node File
 /// until the final root check, and pay the overlapping raw/copy/AEAD/path
 /// buffers before entering the archive gate. This charge ends on return.
-pub(in crate::store::persistence) const INDEXED_ACTION_PAGE_WORK_FEE: usize = 4 * INDEXED_HEAD_CAP
+pub(in crate::store::persistence) const INDEXED_ACTION_PAGE_WORK_FEE: usize = 4
+    * INDEXED_RANGES_HEAD_CAP
     + 4 * PAGE_PATH_BYTES
     + PAGE_NODE_READS
         * (MAX_INDEX_FRAME_BYTES + PAGE_PATH_BYTES + std::mem::size_of::<HeldIndexFile>())
@@ -34,7 +35,7 @@ pub(in crate::store::persistence) const INDEXED_ACTION_PAGE_RETAINED_FEE: usize 
     + std::mem::size_of::<Mutex<u64>>()
     + std::mem::size_of::<Mutex<Option<IndexedRetirement>>>()
     + std::mem::size_of::<HeldDirectory>()
-    + 4 * INDEXED_HEAD_CAP
+    + 4 * INDEXED_RANGES_HEAD_CAP
     + 2 * PAGE_PATH_BYTES
     + 256;
 
@@ -110,6 +111,7 @@ impl PagePosition {
 
 enum PageQuery<'a> {
     Snapshot(Option<&'a IndexedActionCursor>),
+    Range(IndexedRangeQuery, Option<&'a IndexedActionCursor>),
     Relay(Option<&'a IndexedActionCursor>),
     Retry(&'a IndexedActionPage),
 }
@@ -117,8 +119,15 @@ enum PageQuery<'a> {
 impl<'a> PageQuery<'a> {
     fn prior(&self) -> Option<&'a IndexedActionCursor> {
         match self {
-            Self::Snapshot(cursor) | Self::Relay(cursor) => *cursor,
+            Self::Snapshot(cursor) | Self::Range(_, cursor) | Self::Relay(cursor) => *cursor,
             Self::Retry(page) => Some(&page.cursor),
+        }
+    }
+
+    fn range(&self) -> Option<IndexedRangeQuery> {
+        match self {
+            Self::Range(query, _) => Some(*query),
+            _ => None,
         }
     }
 }
@@ -130,6 +139,7 @@ pub(in crate::store::persistence) struct IndexedActionCursor {
     selected: PageRoot,
     position: PagePosition,
     filter: IndexedActionPageFilter,
+    range: Option<IndexedRangeQuery>,
 }
 catcoms_rt::redacted_debug! { IndexedActionCursor; }
 
@@ -290,6 +300,76 @@ impl PageReads<'_> {
         Ok(())
     }
 
+    fn range_next(
+        &mut self,
+        key: &[u8; 32],
+        layout: IndexedHistoryLayout,
+        head: codec::Head,
+        query: IndexedRangeQuery,
+        after: Option<ActionId>,
+    ) -> Result<(ActionId, Option<SharedArchiveIndexValueData>), AppError> {
+        let mut count = 0;
+        let scope = self.disk.scope;
+        // At the current quota these trees have at most two levels. Bound
+        // the successor and both exact point descents by the same paid
+        // per-row read budget and hold every File through the final check.
+        let mut read = |id| {
+            Self::read(
+                self.disk,
+                &mut self.files,
+                &mut count,
+                READS_PER_SUCCESSOR,
+                id,
+            )
+        };
+        let found = self
+            .indexes
+            .next_value(self.root, after.map(|id| *id.as_bytes()), &mut read)?
+            .ok_or_else(refused)?;
+        let action = ActionId::from_bytes(found.key);
+        let canonical = index::ActionIndex::new(key, layout, scope);
+        let row = match found.value {
+            PrivateIndexValueData::SharedArchive(row) => {
+                if !query.matches(row)
+                    || canonical.lookup(head.root, action, &mut read)? != Some(row)
+                {
+                    return Err(refused());
+                }
+                Some(row)
+            }
+            PrivateIndexValueData::SharedArchiveDirectory(value)
+                if query == IndexedRangeQuery::CreateTargets =>
+            {
+                ranges::require_root(value.root, head.count)?;
+                let bucket = index::ActionIndex::for_range(
+                    key,
+                    layout,
+                    scope,
+                    ranges::Role::TargetBucket,
+                    value.range,
+                );
+                let in_bucket = bucket.lookup(Some(value.root), action, &mut read)?;
+                let selected = canonical.lookup(head.root, action, &mut read)?;
+                if value.has_create {
+                    let row = selected.ok_or_else(refused)?;
+                    if row.action != row.target || in_bucket != Some(row) {
+                        return Err(refused());
+                    }
+                    Some(row)
+                } else {
+                    // A filtered row still proves exact absence in both
+                    // the bucket and canonical root. Missing Files refuse.
+                    if in_bucket.is_some() || selected.is_some() {
+                        return Err(refused());
+                    }
+                    None
+                }
+            }
+            _ => return Err(refused()),
+        };
+        Ok((action, row))
+    }
+
     fn read(
         disk: &SharedHistoryDisk,
         files: &mut Vec<HeldIndexFile>,
@@ -316,6 +396,32 @@ impl SharedHistoryDisk {
         page: &IndexedActionPage,
         session: &VaultSessionGuard,
     ) -> PageResult<()> {
+        if page.cursor.range.is_some() {
+            return Err(IndexedActionPageError::Stale);
+        }
+        self.require_indexed_page(key, page, session)
+    }
+
+    #[cfg(test)]
+    pub(in crate::store::persistence) fn require_indexed_range_page(
+        &self,
+        key: &[u8; 32],
+        page: &IndexedRangePage,
+        query: IndexedRangeQuery,
+        session: &VaultSessionGuard,
+    ) -> PageResult<()> {
+        if page.cursor.range != Some(query) {
+            return Err(IndexedActionPageError::Stale);
+        }
+        self.require_indexed_page(key, page, session)
+    }
+
+    fn require_indexed_page(
+        &self,
+        key: &[u8; 32],
+        page: &IndexedActionPage,
+        session: &VaultSessionGuard,
+    ) -> PageResult<()> {
         self.require_key(key)?;
         let owner = self.indexed.as_ref().ok_or_else(refused)?;
         if !page.cursor.selected.has_owner(self, owner) {
@@ -336,6 +442,22 @@ impl SharedHistoryDisk {
         work: CatalogReadReservation,
     ) -> PageResult<IndexedActionPage> {
         self.indexed_page_query(key, PageQuery::Snapshot(cursor), filter, session, work)
+    }
+
+    /// Range pages remain bound to one exact selected Head. The caller
+    /// separately proves target or Admission eligibility before exposure.
+    pub(in crate::store::persistence) fn indexed_range_page(
+        &self,
+        key: &[u8; 32],
+        previous: Option<&IndexedRangePage>,
+        query: IndexedRangeQuery,
+        session: &VaultSessionGuard,
+        work: CatalogReadReservation,
+    ) -> PageResult<IndexedRangePage> {
+        let cursor = previous
+            .map(|page| page.next_cursor().ok_or(IndexedActionPageError::Stale))
+            .transpose()?;
+        self.indexed_page_query(key, PageQuery::Range(query, cursor), None, session, work)
     }
 
     /// Continue a finite ordinary relay sweep through authenticated additive
@@ -404,10 +526,12 @@ impl SharedHistoryDisk {
         let _lease = session.retain_for_physical_work();
         let revision = self.gate.try_lock().map_err(lock_error)?;
         self.indexed_clean()?;
+        let range = query.range();
         if let Some(cursor) = query.prior() {
             if !cursor.selected.has_owner(self, owner)
                 || cursor.filter != filter
-                || (matches!(query, PageQuery::Snapshot(_))
+                || cursor.range != range
+                || (matches!(query, PageQuery::Snapshot(_) | PageQuery::Range(..))
                     && cursor.selected.revision != *revision)
             {
                 return Err(IndexedActionPageError::Stale);
@@ -418,6 +542,21 @@ impl SharedHistoryDisk {
         #[cfg(test)]
         work.before_read_buffer();
         let (mut head_file, head) = self.indexed_head(key)?;
+        let mut files = Vec::with_capacity(PAGE_NODE_READS);
+        let (root, count, indexes) = if let Some(query) = range {
+            let root = self.indexed_range_root(key, head, query, &mut files)?;
+            (
+                root,
+                root.map_or(0, |root| root.summary.keys),
+                self.indexed_range_index(key, query)?,
+            )
+        } else {
+            (
+                head.root,
+                head.count,
+                index::ActionIndex::new(key, owner.layout, self.scope),
+            )
+        };
         let selected = PageRoot {
             gate: Arc::downgrade(&self.gate),
             head: Arc::downgrade(&owner.head),
@@ -427,19 +566,24 @@ impl SharedHistoryDisk {
             generation: head.generation,
             native: head_file.file.1,
             digest: *blake3::hash(&head_file.bytes).as_bytes(),
-            root: head.root,
-            count: head.count,
+            root,
+            count,
             scope: self.scope.id(),
             layout: owner.layout,
         };
         let mut reads = PageReads {
             disk: self,
-            indexes: index::ActionIndex::new(key, owner.layout, self.scope),
-            root: head.root,
-            files: Vec::with_capacity(PAGE_NODE_READS),
+            indexes,
+            root,
+            files,
         };
         let (rows, position, scanned, more) = match query {
-            PageQuery::Snapshot(cursor) => snapshot_rows(&mut reads, &selected, cursor, filter)?,
+            PageQuery::Snapshot(cursor) => snapshot_rows(&selected, cursor, filter, |after| {
+                reads.next(after).map(|row| (row.action, Some(row)))
+            })?,
+            PageQuery::Range(query, cursor) => snapshot_rows(&selected, cursor, None, |after| {
+                reads.range_next(key, owner.layout, head, query, after)
+            })?,
             PageQuery::Relay(cursor) => relay_rows(&mut reads, &selected, cursor, filter)?,
             PageQuery::Retry(page) => retry_rows(&mut reads, &selected, page)?,
         };
@@ -455,6 +599,7 @@ impl SharedHistoryDisk {
                 selected,
                 position,
                 filter,
+                range,
             },
             scanned,
             more,
@@ -466,10 +611,12 @@ impl SharedHistoryDisk {
 type PageRows = (Vec<SharedArchiveIndexValueData>, PagePosition, usize, bool);
 
 fn snapshot_rows(
-    reads: &mut PageReads<'_>,
     selected: &PageRoot,
     cursor: Option<&IndexedActionCursor>,
     filter: IndexedActionPageFilter,
+    mut next: impl FnMut(
+        Option<ActionId>,
+    ) -> Result<(ActionId, Option<SharedArchiveIndexValueData>), AppError>,
 ) -> PageResult<PageRows> {
     let (mut after, mut total) = if let Some(cursor) = cursor {
         let Some(SnapshotPosition { after, scanned }) = cursor.position.snapshot else {
@@ -489,13 +636,13 @@ fn snapshot_rows(
     let count = (selected.count - total).min(INDEXED_ACTION_PAGE_SCAN as u64) as usize;
     let mut rows = Vec::with_capacity(INDEXED_ACTION_PAGE_SCAN);
     for _ in 0..count {
-        let row = reads.next(after)?;
-        if after.is_some_and(|previous| row.action <= previous) {
+        let (action, row) = next(after)?;
+        if after.is_some_and(|previous| action <= previous) {
             return Err(refused().into());
         }
-        after = Some(row.action);
+        after = Some(action);
         total += 1;
-        if filter.is_none_or(|id| row.admission == id) {
+        if let Some(row) = row.filter(|row| filter.is_none_or(|id| row.admission == id)) {
             rows.push(row);
         }
     }

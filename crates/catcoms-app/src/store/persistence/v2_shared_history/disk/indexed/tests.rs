@@ -8,6 +8,7 @@ use rand_chacha::ChaCha20Rng;
 use rand_core::{RngCore, SeedableRng};
 
 mod page;
+mod ranges;
 
 const KEY: [u8; 32] = [73; 32];
 const LAYOUT: IndexedHistoryLayout = IndexedHistoryLayout([74; 32]);
@@ -39,6 +40,10 @@ fn scope() -> SharedHistoryScope {
     }
 }
 fn action(nonce: u8, body: Body) -> SignedAction {
+    let parent = match &body {
+        Body::Create { reply_to, .. } => *reply_to,
+        _ => body.create(),
+    };
     SignedAction::sign(
         &DeviceKeypair::from_seed(&[7; 32]),
         ActionSpec {
@@ -47,7 +52,7 @@ fn action(nonce: u8, body: Body) -> SignedAction {
             grant: GrantId::from_bytes([9; 32]),
             nonce: [nonce; 16],
             presented_ms: u64::from(nonce),
-            parents: vec![],
+            parents: parent.into_iter().collect(),
             body,
         },
     )
@@ -557,7 +562,7 @@ fn indexed_archive_payload_identity_survives_the_final_blocking_read_check() {
     let parked = temp.path().join("original-exact-payload");
     let mut checked = false;
     assert!(disk
-        .indexed_read_selected_checked(&KEY, expected.action, None, || {
+        .indexed_read_selected_checked(&KEY, expected.action, None, false, || {
             checked = true;
             std::fs::rename(&payload, &parked).unwrap();
             std::fs::write(&payload, &bytes).unwrap();

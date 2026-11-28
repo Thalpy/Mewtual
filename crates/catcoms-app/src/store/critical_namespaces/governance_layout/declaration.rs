@@ -8,6 +8,7 @@ pub(in crate::store) struct JoinedCatalogDescriptors<'a> {
         governance_namespace_codec::capability::GovernanceCapabilityData,
     pub(in crate::store) shared_history: Option<&'a [u8]>,
     pub(in crate::store) indexed_history: Option<&'a [u8]>,
+    pub(in crate::store) indexed_history_version: Option<u32>,
     pub(in crate::store) review_hold: Option<&'a [u8]>,
     pub(in crate::store) review_decision: Option<&'a [u8]>,
     pub(in crate::store) review_receive: Option<&'a [u8]>,
@@ -36,6 +37,33 @@ fn summary(
 }
 
 impl ServerStore {
+    /// Negative format fence for the explicit indexed opener, before it
+    /// reaches unrelated repair gates. Raw Parsed/summary types stay private
+    /// to the namespace module; this check grants no mount or write receipt.
+    pub(in crate::store) fn require_indexed_catalog_format(
+        &self,
+        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        current: &[u8],
+    ) -> Result<(), AppError> {
+        let configured = self
+            .current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|handler| handler.lifecycle())
+            .and_then(|handler| handler.indexed_history_format());
+        if configured != Some(format) {
+            return Err(refused());
+        }
+        let key = Zeroizing::new(self.keys.db_key()?);
+        let plain = Zeroizing::new(unseal(&key, &unframe(current)?)?);
+        pending_join_codec::parse_indexed_shared_history_format(
+            &plain,
+            &self.chat_vault_domain()?,
+            true,
+            format,
+        )?;
+        Ok(())
+    }
     /// Classify the bound warm catalog without adopting any physical object.
     pub(in crate::store) fn founder_review_catalog_step(
         &self,
@@ -117,6 +145,7 @@ impl ServerStore {
             governance: parsed.governance.ok_or_else(refused)?,
             shared_history: parsed.shared_history_payload,
             indexed_history: parsed.indexed_history_payload,
+            indexed_history_version: parsed.indexed_history_version,
             review_hold: parsed.review_hold_payload,
             review_decision: parsed.review_decision_payload,
             review_receive: parsed.review_receive_payload,

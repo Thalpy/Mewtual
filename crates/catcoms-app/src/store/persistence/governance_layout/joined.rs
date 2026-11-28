@@ -356,13 +356,19 @@ impl ServerStore {
                     .shared_history
                     .map(|descriptor| {
                         if let Some(indexed) = parsed.indexed_history {
-                            return shared_history::SelectedSharedHistory::capture_indexed(
+                            let format = critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::from_version(
+                                parsed.indexed_history_version.ok_or_else(denied)?)?;
+                            if format == critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 {
+                                return shared_history::SelectedSharedHistory::capture_indexed(
                                 self,
                                 descriptor,
                                 indexed,
                                 parsed.layout,
                                 &key,
                             );
+                            }
+                            return shared_history::SelectedSharedHistory::capture_indexed_format(self, descriptor,
+                                indexed, parsed.layout, &key, format);
                         }
                         shared_history::SelectedSharedHistory::capture(
                             self,

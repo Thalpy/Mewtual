@@ -1,12 +1,17 @@
 //! Native pre-row issuance of the indexed companion. The previous archive
 //! must be empty and the declaration keeps the original ID8 files in place.
 use super::*;
+use crate::store::persistence::v2_shared_history::disk::indexed::{
+    prepare_empty_indexed_ranges_head, verify_empty_indexed_ranges_head, IndexedRangesLayout,
+    INDEXED_RANGES_HEAD_CAP,
+};
 use crate::store::{
     critical_namespaces::{
         indexed_shared_history_namespace::bootstrap::{
             AuthenticatedArchiveSeed, IndexedArchiveDeclaration, IndexedArchiveParent,
             PreparedArchiveDeclaration,
         },
+        indexed_shared_history_namespace::IndexedArchiveFormat,
         native_registry::verify_indexed_history_parent,
     },
     persistence::{
@@ -22,12 +27,60 @@ use crate::store::{
 };
 use shared_history::{SelectedSharedHistory, INDEXED_MARKER_NAME};
 
+fn head_cap(format: IndexedArchiveFormat) -> usize {
+    match format {
+        IndexedArchiveFormat::ActionV1 => INDEXED_HEAD_CAP,
+        IndexedArchiveFormat::RangesV2 => INDEXED_RANGES_HEAD_CAP,
+    }
+}
+fn seed_cap(format: IndexedArchiveFormat) -> usize {
+    match format {
+        IndexedArchiveFormat::ActionV1 => {
+            critical_namespaces::indexed_shared_history_namespace::bootstrap::MAX_SEED
+        }
+        IndexedArchiveFormat::RangesV2 => {
+            critical_namespaces::indexed_shared_history_namespace::bootstrap::MAX_RANGES_SEED
+        }
+    }
+}
+fn verify_head(
+    format: IndexedArchiveFormat,
+    key: &[u8; 32],
+    layout: &[u8; 32],
+    frame: &[u8],
+) -> Result<(), AppError> {
+    match format {
+        IndexedArchiveFormat::ActionV1 => verify_empty_indexed_history_head(key, *layout, frame),
+        IndexedArchiveFormat::RangesV2 => {
+            verify_empty_indexed_ranges_head(key, IndexedRangesLayout(*layout), frame)
+        }
+    }
+}
+fn open_seed(
+    format: IndexedArchiveFormat,
+    key: &[u8; 32],
+    frame: &[u8],
+) -> Result<AuthenticatedArchiveSeed, AppError> {
+    match format {
+        IndexedArchiveFormat::ActionV1 => AuthenticatedArchiveSeed::open(key, frame),
+        IndexedArchiveFormat::RangesV2 => AuthenticatedArchiveSeed::open_for(format, key, frame),
+    }
+}
+
 pub(in crate::store) const CLAIM_STAGE_NAME: &str =
     "chat-critical-namespaces.indexed-shared-history.claim";
 
 #[cfg(test)]
 thread_local! {
     static INTERRUPT_AFTER_CLAIM: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+#[cfg(test)]
+type FinalSelectionCut = Option<Box<dyn FnOnce()>>;
+#[cfg(test)]
+thread_local! { static FINAL_SELECTION_CUT: std::cell::RefCell<FinalSelectionCut> = const { std::cell::RefCell::new(None) }; }
+#[cfg(test)]
+pub(in crate::store) fn set_indexed_final_selection_cut_for_test(cut: Box<dyn FnOnce()>) {
+    FINAL_SELECTION_CUT.with(|slot| assert!(slot.borrow_mut().replace(cut).is_none()));
 }
 
 #[cfg(test)]
@@ -37,6 +90,10 @@ pub(in crate::store) fn interrupt_after_indexed_claim_for_test() {
 
 const _: () = assert!(
     critical_namespaces::indexed_shared_history_namespace::bootstrap::MAX_SEED
+        <= governance::codec::MAX_SEED_FRAME
+);
+const _: () = assert!(
+    critical_namespaces::indexed_shared_history_namespace::bootstrap::MAX_RANGES_SEED
         <= governance::codec::MAX_SEED_FRAME
 );
 
@@ -207,6 +264,13 @@ impl ServerStore {
         &self,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<IndexedHistoryDeclaration, AppError> {
+        self.prepare_empty_indexed_history_declaration_for(IndexedArchiveFormat::ActionV1, rng)
+    }
+    pub(in crate::store) fn prepare_empty_indexed_history_declaration_for(
+        &self,
+        format: IndexedArchiveFormat,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<IndexedHistoryDeclaration, AppError> {
         let _physical = self._session.retain_for_physical_work();
         absent(&fixed(self, false, CLAIM_STAGE_NAME)?)?;
         absent(&fixed(self, false, INDEXED_MARKER_NAME)?)?;
@@ -214,13 +278,25 @@ impl ServerStore {
         let original = Original::capture(self, &db_key)?;
         let parent = original.parent();
         let key = member_outbox_key(self)?;
-        let prepared = PreparedArchiveDeclaration::prepare(
-            &db_key,
-            parent,
-            &original.current.1,
-            |layout, rng| prepare_empty_indexed_history_head(&key, *layout, rng),
-            rng,
-        )?;
+        let prepared = match format {
+            IndexedArchiveFormat::ActionV1 => PreparedArchiveDeclaration::prepare(
+                &db_key,
+                parent,
+                &original.current.1,
+                |layout, rng| prepare_empty_indexed_history_head(&key, *layout, rng),
+                rng,
+            )?,
+            IndexedArchiveFormat::RangesV2 => PreparedArchiveDeclaration::prepare_for(
+                format,
+                &db_key,
+                parent,
+                &original.current.1,
+                |layout, rng| {
+                    prepare_empty_indexed_ranges_head(&key, IndexedRangesLayout(*layout), rng)
+                },
+                rng,
+            )?,
+        };
         original.require(self, false)?;
         Ok(IndexedHistoryDeclaration {
             original,
@@ -237,6 +313,9 @@ impl ServerStore {
 }
 
 impl IndexedHistoryDeclaration {
+    pub(in crate::store) fn format(&self) -> IndexedArchiveFormat {
+        self.prepared.format
+    }
     #[cfg(test)]
     pub(in crate::store) fn prepared_seed_for_test(&self) -> &[u8] {
         &self.prepared.seed
@@ -249,9 +328,9 @@ impl IndexedHistoryDeclaration {
         let _physical = store._session.retain_for_physical_work();
         let db_key = Zeroizing::new(store.keys.db_key()?);
         let key = member_outbox_key(store)?;
-        let seed = AuthenticatedArchiveSeed::open(&db_key, &self.prepared.seed)?;
+        let seed = open_seed(self.format(), &db_key, &self.prepared.seed)?;
         let selected = seed.validate(&db_key, self.parent, |layout, frame| {
-            verify_empty_indexed_history_head(&key, *layout, frame)
+            verify_head(self.format(), &key, layout, frame)
         })?;
         let current = fixed(store, false, critical_namespaces::Slot::Current.name())?;
         let stage = fixed(store, false, critical_namespaces::Slot::Stage.name())?;
@@ -289,13 +368,29 @@ impl IndexedHistoryDeclaration {
             #[cfg(test)]
             governance::before_stage_selection_for_test();
             self.require_preselection(store, &claim)?;
+            #[cfg(test)]
+            if let Some(cut) = FINAL_SELECTION_CUT.with(|slot| slot.borrow_mut().take()) {
+                cut();
+            }
+            // Slow original/namespace walks precede the last complete
+            // output proof. Native identity alone cannot detect an in-place
+            // rewrite of the SAME Stage object before its rename.
             self.require_outputs(store, &stage, &selected)?;
-            self.require_preselection(store, &claim)?;
-            let stage_file = self.stage.as_ref().ok_or_else(denied)?;
-            held(
+            exact_held(
+                &current,
+                &self.original.current.0,
+                session_id(&self.original.current.0).map_err(io)?,
+                selected.original,
+            )?;
+            exact_retained(
+                &claim,
+                self.claim.as_ref().ok_or_else(denied)?,
+                &self.prepared.seed,
+            )?;
+            exact_retained(
                 &stage,
-                &stage_file.file,
-                stage_file.identity.ok_or_else(denied)?,
+                self.stage.as_ref().ok_or_else(denied)?,
+                selected.candidate,
             )?;
             install_catalog_stage(&stage, &current).map_err(io)?;
         }
@@ -309,8 +404,8 @@ impl IndexedHistoryDeclaration {
         absent(&stage)?;
         if !self.claim_retired {
             self.original.require(store, true)?;
-            self.require_outputs(store, &current, &selected)?;
             require_no_successor_evidence(store)?;
+            self.require_outputs(store, &current, &selected)?;
             exact_retained(
                 &claim,
                 self.claim.as_ref().ok_or_else(denied)?,
@@ -424,9 +519,9 @@ impl IndexedHistoryDeclaration {
         )?)?;
         let db_key = Zeroizing::new(store.keys.db_key()?);
         let key = member_outbox_key(store)?;
-        let seed = AuthenticatedArchiveSeed::open(&db_key, &self.prepared.seed)?;
+        let seed = open_seed(self.format(), &db_key, &self.prepared.seed)?;
         let selected = seed.validate(&db_key, self.parent, |layout, frame| {
-            verify_empty_indexed_history_head(&key, *layout, frame)
+            verify_head(self.format(), &key, layout, frame)
         })?;
         self.original.require(store, true)?;
         require_no_successor_evidence(store)?;
@@ -458,21 +553,25 @@ impl ServerStore {
         opened.validate_original(self)?;
         let db_key = Zeroizing::new(self.keys.db_key()?);
         let key = member_outbox_key(self)?;
-        let seed = AuthenticatedArchiveSeed::open(&db_key, &declaration.prepared.seed)?;
+        let seed = open_seed(declaration.format(), &db_key, &declaration.prepared.seed)?;
         let selected = seed.validate(&db_key, declaration.parent, |layout, frame| {
-            verify_empty_indexed_history_head(&key, *layout, frame)
+            verify_head(declaration.format(), &key, layout, frame)
         })?;
         if *blake3::hash(selected.candidate).as_bytes() != opened.selected.framed {
             return Err(denied());
         }
         let plain = Zeroizing::new(unseal(&db_key, &unframe(selected.candidate)?)?);
         let descriptors = self.parse_joined_catalog_descriptors(&plain)?;
-        let mounted = SelectedSharedHistory::capture_indexed(
+        if descriptors.indexed_history_version != Some(declaration.format().version()) {
+            return Err(denied());
+        }
+        let mounted = SelectedSharedHistory::capture_indexed_format(
             self,
             descriptors.shared_history.ok_or_else(denied)?,
             descriptors.indexed_history.ok_or_else(denied)?,
             descriptors.layout,
             &db_key,
+            declaration.format(),
         )?;
         let marker = declaration.marker.as_ref().ok_or_else(denied)?;
         let head = declaration.head.as_ref().ok_or_else(denied)?;
@@ -554,9 +653,45 @@ impl RecoveredIndexedDeclaration {
 pub(super) fn recover(
     store: &ServerStore,
 ) -> Result<Option<RecoveredIndexedDeclaration>, AppError> {
+    let format = store
+        .current_layout_policy
+        .as_ref()
+        .and_then(|policy| policy.native_registry.as_ref())
+        .and_then(|handler| handler.lifecycle())
+        .and_then(|handler| handler.indexed_history_format())
+        .ok_or_else(denied)?;
     let claim_path = fixed(store, false, governance::GOVERNANCE_SEED)?;
     let scratch = fixed(store, false, CLAIM_STAGE_NAME)?;
     if absent(&claim_path).is_ok() && absent(&scratch).is_ok() {
+        if format == IndexedArchiveFormat::RangesV2 {
+            // Negative mode fence before unrelated JOIN/review recovery.
+            // A valid bare ID8 is not an admitted range declaration, even
+            // when the later final mount check would eventually refuse it.
+            let _physical = store._session.retain_for_physical_work();
+            let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
+            let fee = policy
+                .current
+                .archive
+                .pending
+                .pool
+                .try_reserve(governance::codec::DECLARATION_FEE)?;
+            let inventory = store.read_governance_inventory(&fee)?;
+            if inventory.seed.is_some() || inventory.stage.is_some() {
+                return Err(denied());
+            }
+            require_no_successor_evidence(store)?;
+            let current = inventory.current.as_ref().ok_or_else(denied)?;
+            // Ordinary JOIN Stage recovery remains a separate owner
+            // increment. No duplicate/successor Stage is guessed away here.
+            store.require_indexed_catalog_format(format, &current.1)?;
+            exact_held(
+                &fixed(store, false, critical_namespaces::Slot::Current.name())?,
+                &current.0,
+                session_id(&current.0).map_err(io)?,
+                &current.1,
+            )?;
+            store.require_governance_directory_matches_root_if_mounted(&inventory.directory)?;
+        }
         return Ok(None);
     }
     let _physical = store._session.retain_for_physical_work();
@@ -568,26 +703,36 @@ pub(super) fn recover(
         .pool
         .try_reserve(governance::codec::DECLARATION_FEE)?;
     let inventory = store.read_governance_inventory(&fee)?;
-    let scratch_file = read(
-        &scratch,
-        critical_namespaces::indexed_shared_history_namespace::bootstrap::MAX_SEED,
-    )?;
+    let scratch_file = read(&scratch, seed_cap(format))?;
     let ((claim_file, claim_bytes), staged) = match (inventory.seed, scratch_file) {
         (Some(canonical), None) => (canonical, false),
         (None, Some(staged)) => (staged, true),
         _ => return Err(denied()),
     };
     let db_key = Zeroizing::new(store.keys.db_key()?);
-    let seed = match AuthenticatedArchiveSeed::open(&db_key, &claim_bytes) {
+    let seed = match open_seed(format, &db_key, &claim_bytes) {
         Ok(seed) => Some(seed),
         Err(_)
             if staged
                 && inventory.stage.is_none()
-                && AuthenticatedArchiveSeed::is_incomplete_scratch(&db_key, &claim_bytes) =>
+                && match format {
+                    IndexedArchiveFormat::ActionV1 => {
+                        AuthenticatedArchiveSeed::is_incomplete_scratch(&db_key, &claim_bytes)
+                    }
+                    IndexedArchiveFormat::RangesV2 => {
+                        AuthenticatedArchiveSeed::is_incomplete_scratch_for(
+                            format,
+                            &db_key,
+                            &claim_bytes,
+                        )
+                    }
+                } =>
         {
             None
         }
         Err(error) if staged => return Err(error),
+        Err(error) if format == IndexedArchiveFormat::RangesV2 => return Err(error),
+        Err(error) if AuthenticatedArchiveSeed::is_known_family(&claim_bytes) => return Err(error),
         Err(_) => return Ok(None),
     };
     require_no_successor_evidence(store)?;
@@ -649,12 +794,17 @@ pub(super) fn recover(
         sync_directory(&store.dir).map_err(io)?;
         absent(&scratch)?;
         require_uncovered()?;
+        if format == IndexedArchiveFormat::RangesV2 {
+            // Only the proven private scratch retired. No range owner or
+            // ordinary repair may escape this incomplete opening attempt.
+            return Err(denied());
+        }
         return Ok(None);
     };
     let parent = original.parent();
     let key = member_outbox_key(store)?;
     let checked = seed.validate(&db_key, parent, |layout, frame| {
-        verify_empty_indexed_history_head(&key, *layout, frame)
+        verify_head(format, &key, layout, frame)
     })?;
     let moved = original.current.1.as_slice() == checked.candidate;
     if (moved && (inventory.stage.is_some() || staged))
@@ -665,7 +815,7 @@ pub(super) fn recover(
     let marker_path = fixed(store, false, INDEXED_MARKER_NAME)?;
     let marker = read(&marker_path, checked.marker.len())?;
     let head_path = original.archive_directory.child(INDEXED_HEAD_NAME);
-    let head = read(&head_path, INDEXED_HEAD_CAP)?;
+    let head = read(&head_path, head_cap(format))?;
     if staged && (marker.is_some() || head.is_some() || inventory.stage.is_some()) {
         return Err(denied());
     }
@@ -704,7 +854,10 @@ pub(super) fn recover(
     let mut declaration = IndexedHistoryDeclaration {
         original,
         parent,
-        prepared: PreparedArchiveDeclaration { seed: claim_bytes },
+        prepared: PreparedArchiveDeclaration {
+            seed: claim_bytes,
+            format,
+        },
         claim_stage,
         claim,
         marker,

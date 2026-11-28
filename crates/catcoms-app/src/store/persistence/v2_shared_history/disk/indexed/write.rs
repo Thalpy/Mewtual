@@ -24,7 +24,7 @@ impl SharedHistoryDisk {
         self.indexed_clean()?;
         let (mut head_file, head) = self.indexed_head(key)?;
         if let Some((_, saved_admission, saved)) =
-            self.indexed_read_selected(key, expected.action)?
+            self.indexed_read_selected_checked(key, expected.action, None, true, || Ok(()))?
         {
             if saved_admission != admission || saved.original_bytes() != original.original_bytes() {
                 return Err(refused());
@@ -39,12 +39,33 @@ impl SharedHistoryDisk {
         let indexes = index::ActionIndex::new(key, self.indexed_layout()?, self.scope);
         let row = row(expected, admission, original, bundle);
         let mut dependencies = Vec::with_capacity(4 * MAX_PATH);
-        let (root, pages, path) = indexes.prepare(
+        let (root, mut pages, mut path) = indexes.prepare(
             head.root,
             row,
             |id| self.indexed_page(id, &mut dependencies),
             rng,
         )?;
+        let (range_roots, range_paths) = if head.ranges.is_some() {
+            let (roots, paths) = self.prepare_range_paths(
+                key,
+                head,
+                row,
+                matches!(
+                    original.action().spec().body,
+                    catcoms_replication::chat::Body::Create { .. }
+                ),
+                ranges::Build {
+                    action: root,
+                    originals: &mut path,
+                    outputs: &mut pages,
+                    files: &mut dependencies,
+                },
+                rng,
+            )?;
+            (Some(roots), Some(paths))
+        } else {
+            (None, None)
+        };
         let bytes = successor_bytes(
             head,
             bundle.len(),
@@ -64,24 +85,46 @@ impl SharedHistoryDisk {
             count: head.count.checked_add(1).ok_or_else(refused)?,
             bytes,
             previous: *blake3::hash(&head_file.bytes).as_bytes(),
-            transaction: codec::Wal::commitment(
+            transaction: if range_paths.is_none() {
+                codec::Wal::commitment(&head_file.bytes, expected, bundle, &path, &borrowed)?
+            } else {
+                codec::Wal::commitment_paths(
+                    &head_file.bytes,
+                    expected,
+                    bundle,
+                    &path,
+                    &borrowed,
+                    range_paths,
+                )?
+            },
+            root: Some(root),
+            ranges: range_roots,
+        };
+        if let Some(paths) = range_paths {
+            paths.require_heads(head, next)?;
+        }
+        let next_frame = next.seal(key, self.indexed_layout()?, rng)?;
+        let wal = if range_paths.is_none() {
+            codec::Wal::encode(
                 &head_file.bytes,
+                &next_frame,
                 expected,
                 bundle,
                 &path,
-                &borrowed,
-            )?,
-            root: Some(root),
+                &pages,
+            )?
+        } else {
+            codec::Wal::encode_paths(
+                &head_file.bytes,
+                &next_frame,
+                expected,
+                bundle,
+                &path,
+                &pages,
+                range_paths,
+            )?
         };
-        let next_frame = next.seal(key, self.indexed_layout()?, rng)?;
-        let wal = codec::Wal::encode(
-            &head_file.bytes,
-            &next_frame,
-            expected,
-            bundle,
-            &path,
-            &pages,
-        )?;
+        let wal = self.seal_indexed_wal(key, wal, rng)?;
         for file in &mut dependencies {
             file.require()?;
         }
@@ -116,7 +159,7 @@ impl SharedHistoryDisk {
             self.indexed_head(key)?;
             return Ok(None);
         }
-        let mut wal = HeldIndexFile::read(self.directory.child(WAL), WAL_CAP)?;
+        let mut wal = HeldIndexFile::read(self.directory.child(WAL), self.indexed_wal_cap()?)?;
         let ready = self.finish_indexed_wal(key, &mut wal)?;
         self.begin_indexed_retirement(&wal, ready)?;
         drop(wal);
@@ -144,15 +187,16 @@ impl SharedHistoryDisk {
             }
             return Ok(None);
         }
-        let mut held = HeldIndexFile::read(self.directory.child(WAL), WAL_CAP)?;
-        let wal = codec::Wal::decode(&held.bytes)?;
+        let mut held = HeldIndexFile::read(self.directory.child(WAL), self.indexed_wal_cap()?)?;
+        let opened = self.open_indexed_wal(key, &held.bytes)?;
+        let wal = codec::Wal::decode(opened.as_ref())?;
         self.authenticate_indexed_wal(key, &wal)?;
         let (mut selected, _) = self.indexed_head(key)?;
         if selected.bytes.as_slice() != wal.old && selected.bytes.as_slice() != wal.next {
             return Err(refused());
         }
         let mut stage = if observe(&self.directory.child(STAGE))? == Presence::Present {
-            let stage = HeldIndexFile::read(self.directory.child(STAGE), INDEXED_HEAD_CAP)?;
+            let stage = HeldIndexFile::read(self.directory.child(STAGE), self.indexed_head_cap()?)?;
             if stage.bytes.as_slice() != wal.next {
                 return Err(refused());
             }
@@ -165,6 +209,8 @@ impl SharedHistoryDisk {
         }
         selected.require()?;
         let record = wal.record;
+        drop(wal);
+        drop(opened);
         held.require()?;
         Ok(Some(PendingIndexedWrite {
             record,
@@ -177,10 +223,17 @@ impl SharedHistoryDisk {
         &self,
         key: &[u8; 32],
         wal: &codec::Wal<'_>,
-    ) -> Result<(codec::Head, codec::Head, SharedArchiveIndexValueData), AppError> {
+    ) -> Result<(codec::Head, codec::Head, SharedArchiveIndexValueData, bool), AppError> {
         let layout = self.indexed_layout()?;
-        let old = codec::Head::open(key, layout, wal.old)?;
-        let next = codec::Head::open(key, layout, wal.next)?;
+        let format = self.indexed.as_ref().ok_or_else(refused)?.format;
+        let old = codec::Head::open_format(key, layout, wal.old, format)?;
+        let next = codec::Head::open_format(key, layout, wal.next, format)?;
+        if old.ranges.is_some() != wal.paths.is_some() {
+            return Err(refused());
+        }
+        if let Some(paths) = wal.paths {
+            paths.require_heads(old, next)?;
+        }
         old.require_scope(self.scope)?;
         next.require_scope(self.scope)?;
         let (admission, original) = open_shared_history_bundle(
@@ -190,17 +243,22 @@ impl SharedHistoryDisk {
             wal.bundle,
         )?;
         let row = row(wal.record, admission, &original, wal.bundle);
+        let is_create = matches!(
+            original.action().spec().body,
+            catcoms_replication::chat::Body::Create { .. }
+        );
         if next.generation != old.generation.checked_add(1).ok_or_else(refused)?
             || next.count != old.count.checked_add(1).ok_or_else(refused)?
             || next.scope != Some(self.scope.id())
             || next.previous != *blake3::hash(wal.old).as_bytes()
             || next.transaction
-                != codec::Wal::commitment(
+                != codec::Wal::commitment_paths(
                     wal.old,
                     wal.record,
                     wal.bundle,
                     &wal.original,
                     &wal.outputs,
+                    wal.paths,
                 )?
             || next.bytes
                 != successor_bytes(
@@ -215,7 +273,7 @@ impl SharedHistoryDisk {
         {
             return Err(refused());
         }
-        Ok((old, next, row))
+        Ok((old, next, row, is_create))
     }
 
     fn finish_indexed_wal(
@@ -223,8 +281,9 @@ impl SharedHistoryDisk {
         key: &[u8; 32],
         wal_file: &mut HeldIndexFile,
     ) -> Result<ReadyIndexedRetirement, AppError> {
-        let wal = codec::Wal::decode(&wal_file.bytes)?;
-        let (old, next, row) = self.authenticate_indexed_wal(key, &wal)?;
+        let opened = self.open_indexed_wal(key, &wal_file.bytes)?;
+        let wal = codec::Wal::decode(opened.as_ref())?;
+        let (old, next, row, is_create) = self.authenticate_indexed_wal(key, &wal)?;
         let (mut selected_file, selected) = self.indexed_head(key)?;
         let already_selected = selected_file.bytes.as_slice() == wal.next;
         if !already_selected && selected_file.bytes.as_slice() != wal.old {
@@ -236,21 +295,23 @@ impl SharedHistoryDisk {
         let indexes = index::ActionIndex::new(key, self.indexed_layout()?, self.scope);
         let mut source_files = Vec::with_capacity(4 * MAX_PATH);
         if !already_selected {
-            let original = indexes.verify(
-                old.root,
-                next.root.ok_or_else(refused)?,
-                row,
-                &wal.outputs,
-                |id| self.indexed_page(id, &mut source_files),
-            )?;
-            if original.as_slice()
-                != wal
-                    .original
+            if wal.paths.is_some() {
+                self.verify_range_paths(key, (old, next), row, is_create, &wal, &mut source_files)?;
+            } else {
+                let original = indexes.verify(
+                    old.root,
+                    next.root.ok_or_else(refused)?,
+                    row,
+                    &wal.outputs,
+                    |id| self.indexed_page(id, &mut source_files),
+                )?;
+                if !original
                     .iter()
-                    .map(|(node, _)| *node)
-                    .collect::<Vec<_>>()
-            {
-                return Err(refused());
+                    .copied()
+                    .eq(wal.original.iter().map(|(node, _)| *node))
+                {
+                    return Err(refused());
+                }
             }
             for (node, length) in &wal.original {
                 let file = source_files
@@ -330,7 +391,8 @@ impl SharedHistoryDisk {
         } else if observe(&self.directory.child(STAGE))? != Presence::Absent {
             // A duplicate exact stage is attributable to this admitted WAL;
             // malformed/replaced stage evidence is preserved and refuses.
-            let mut duplicate = HeldIndexFile::read(self.directory.child(STAGE), INDEXED_HEAD_CAP)?;
+            let mut duplicate =
+                HeldIndexFile::read(self.directory.child(STAGE), self.indexed_head_cap()?)?;
             if duplicate.bytes.as_slice() != wal.next {
                 return Err(refused());
             }
@@ -356,15 +418,31 @@ impl SharedHistoryDisk {
         {
             return Err(refused());
         }
+        self.require_range_links(
+            key,
+            next,
+            row,
+            wal.paths.as_ref().map(|paths| (paths, is_create)),
+            &mut selected_paths,
+        )?;
         for path in &mut selected_paths {
             path.require()?;
         }
         // Only derived old paths can retire. Release all of OUR source
         // handles before the Windows true-absence barrier for those names.
         drop(source_files);
-        for (depth, (old, size)) in wal.original.iter().copied().enumerate() {
+        for (offset, (old, size)) in wal.original.iter().copied().enumerate() {
+            let (range_index, selected_root, depth) = if wal.paths.is_some() {
+                self.range_old_page_index(key, &wal, row, offset)?
+            } else {
+                (
+                    index::ActionIndex::new(key, self.indexed_layout()?, self.scope),
+                    next.root.ok_or_else(refused)?,
+                    offset,
+                )
+            };
             let mut pivots = Vec::with_capacity(4 * MAX_PATH);
-            indexes.require_old_unreachable(next.root.ok_or_else(refused)?, old, |id| {
+            range_index.require_old_unreachable(selected_root, old, |id| {
                 self.indexed_page(id, &mut pivots)
             })?;
             let path = self.directory.child(&index_name(old.page));
@@ -373,9 +451,14 @@ impl SharedHistoryDisk {
                 if obsolete.bytes.len() != size {
                     return Err(refused());
                 }
-                indexes.require_old_page(old, depth, &obsolete.bytes)?;
+                range_index.require_old_page(old, depth, &obsolete.bytes)?;
                 for pivot in &mut pivots {
                     pivot.require()?;
+                }
+                // Bucket roots are reached through these actual selected
+                // directory Files, not merely a root named inside the WAL.
+                for selected in &mut selected_paths {
+                    selected.require()?;
                 }
                 selected_file.require()?;
                 require_exact_held(&wal_file.name, &mut wal_file.file, &wal_file.bytes)?;
@@ -453,14 +536,14 @@ impl SharedHistoryDisk {
         // A cleanup retry must re-open the actual selected index path,
         // not infer selection from the still-readable immutable bundle.
         let selected = self
-            .indexed_read_selected_checked(key, expected.action, Some(expected), || {
+            .indexed_read_selected_checked(key, expected.action, Some(expected), true, || {
                 for page in &proof.obsolete {
                     require_absent(&self.directory.child(&index_name(*page)))?;
                 }
                 require_absent(&self.directory.child(STAGE))?;
                 let path = self.directory.child(WAL);
                 if let Some(original) = proof.wal.as_ref() {
-                    let mut wal = HeldIndexFile::read(path.clone(), WAL_CAP)?;
+                    let mut wal = HeldIndexFile::read(path.clone(), self.indexed_wal_cap()?)?;
                     if wal.file.1 != original.1
                         || wal.bytes.len() != proof.wal_bytes
                         || *blake3::hash(&wal.bytes).as_bytes() != proof.wal_digest

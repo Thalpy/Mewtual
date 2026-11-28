@@ -7,6 +7,33 @@ pub(super) struct ActionIndex {
     context: PrivateIndexContextData,
 }
 impl ActionIndex {
+    /// Range keys have their own family, kind and exact range binding. A
+    /// page from another bucket cannot be replayed even with equal keys.
+    pub(super) fn for_range(
+        key: &[u8; 32],
+        layout: IndexedHistoryLayout,
+        scope: SharedHistoryScope,
+        role: ranges::Role,
+        range: [u8; 32],
+    ) -> Self {
+        let family = Zeroizing::new(blake3::derive_key(
+            "catcoms/private-chat-indexed-history-range-page-key/v2",
+            key,
+        ));
+        let mut h = blake3::Hasher::new_keyed(&family);
+        h.update(&layout.0);
+        h.update(&scope.id());
+        h.update(&[role.code()]);
+        h.update(&range);
+        let key = Zeroizing::new(*h.finalize().as_bytes());
+        Self {
+            context: PrivateIndexContextData {
+                cid: TextContextIdData::from_bytes(blake3::derive_key(CONTEXT, &*key)),
+                kind: role.kind(),
+            },
+            key,
+        }
+    }
     pub(super) fn new(
         key: &[u8; 32],
         layout: IndexedHistoryLayout,
@@ -29,11 +56,22 @@ impl ActionIndex {
         action: ActionId,
         read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
     ) -> Result<Option<SharedArchiveIndexValueData>, AppError> {
+        self.lookup_value(root, *action.as_bytes(), read)?
+            .map(row)
+            .transpose()
+    }
+    pub(super) fn lookup_value(
+        &self,
+        root: Option<NodeRefData>,
+        key: [u8; 32],
+        read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
+    ) -> Result<Option<PrivateIndexLeafRowData>, AppError> {
         let Some(root) = root else {
             return Ok(None);
         };
-        let path = self.path(root, *action.as_bytes(), read)?;
-        path.row_data().map_err(|_| refused())?.map(row).transpose()
+        self.path(root, key, read)?
+            .row_data()
+            .map_err(|_| refused())
     }
     fn path(
         &self,
@@ -55,16 +93,26 @@ impl ActionIndex {
         after: Option<ActionId>,
         mut read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
     ) -> Result<Option<SharedArchiveIndexValueData>, AppError> {
+        self.next_value(root, after.map(|id| *id.as_bytes()), &mut read)?
+            .map(row)
+            .transpose()
+    }
+    pub(super) fn next_value(
+        &self,
+        root: Option<NodeRefData>,
+        after: Option<[u8; 32]>,
+        mut read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
+    ) -> Result<Option<PrivateIndexLeafRowData>, AppError> {
         let Some(root) = root else {
             return Ok(None);
         };
-        let mut key = after.map_or([0; 32], |id| *id.as_bytes());
+        let mut key = after.unwrap_or([0; 32]);
         let mut exclusive = after.is_some();
         // One successor boundary per level plus the actual found descent.
         for _ in 0..=MAX_PATH {
             let path = self.path(root, key, &mut read)?;
             match path.successor_data(exclusive).map_err(|_| refused())? {
-                PrivateIndexSuccessorData::Row(found) => return row(found).map(Some),
+                PrivateIndexSuccessorData::Row(found) => return Ok(Some(found)),
                 PrivateIndexSuccessorData::End => return Ok(None),
                 PrivateIndexSuccessorData::NextLower(next) => {
                     if next <= key {
@@ -77,18 +125,18 @@ impl ActionIndex {
         }
         Err(refused())
     }
-    pub(super) fn rewrite(
+    fn rewrite_value(
         &self,
         root: Option<NodeRefData>,
-        replacement: SharedArchiveIndexValueData,
+        expected: Option<PrivateIndexValueData>,
+        replacement: PrivateIndexLeafRowData,
         mut read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
         mut output: impl FnMut(&[u8], NodeSummaryData) -> Result<NodeRefData, AppError>,
     ) -> Result<(NodeRefData, Vec<NodeRefData>), AppError> {
-        let replacement = PrivateIndexLeafRowData {
-            key: *replacement.action.as_bytes(),
-            value: PrivateIndexValueData::SharedArchive(replacement),
-        };
         let Some(root) = root else {
+            if expected.is_some() {
+                return Err(refused());
+            }
             let plain =
                 encode_private_leaf_data(self.context, &[replacement], NodePlacementData::Root)
                     .map_err(|_| refused())?;
@@ -99,7 +147,7 @@ impl ActionIndex {
             return Ok((output(&plain, summary)?, Vec::new()));
         };
         let path = self.path(root, replacement.key, &mut read)?;
-        if path.row_data().map_err(|_| refused())?.is_some() {
+        if path.row_data().map_err(|_| refused())?.map(|row| row.value) != expected {
             return Err(refused());
         }
         path.rewrite_selected_path(self.context, &replacement, &self.key, read, output)
@@ -118,16 +166,42 @@ impl ActionIndex {
         ),
         AppError,
     > {
+        self.prepare_value(
+            root,
+            None,
+            PrivateIndexLeafRowData {
+                key: *row.action.as_bytes(),
+                value: PrivateIndexValueData::SharedArchive(row),
+            },
+            read,
+            rng,
+        )
+    }
+    pub(super) fn prepare_value(
+        &self,
+        root: Option<NodeRefData>,
+        expected: Option<PrivateIndexValueData>,
+        row: PrivateIndexLeafRowData,
+        read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<
+        (
+            NodeRefData,
+            Vec<(NodeRefData, PreparedPrivateChatPage)>,
+            Vec<(NodeRefData, usize)>,
+        ),
+        AppError,
+    > {
         let mut outputs = Vec::with_capacity(MAX_OUTPUTS);
         let mut read = read;
         let original = if let Some(root) = root {
-            self.path(root, *row.action.as_bytes(), &mut read)?
+            self.path(root, row.key, &mut read)?
                 .original_frame_sizes_data()
                 .collect()
         } else {
             Vec::new()
         };
-        let (next, _) = self.rewrite(root, row, read, |plain, summary| {
+        let (next, _) = self.rewrite_value(root, expected, row, read, |plain, summary| {
             if outputs.len() == MAX_OUTPUTS {
                 return Err(refused());
             }
@@ -149,16 +223,38 @@ impl ActionIndex {
         pages: &[(NodeRefData, &[u8])],
         read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
     ) -> Result<Vec<NodeRefData>, AppError> {
+        self.verify_value(
+            old,
+            next,
+            None,
+            PrivateIndexLeafRowData {
+                key: *row.action.as_bytes(),
+                value: PrivateIndexValueData::SharedArchive(row),
+            },
+            pages,
+            read,
+        )
+    }
+    pub(super) fn verify_value(
+        &self,
+        old: Option<NodeRefData>,
+        next: NodeRefData,
+        expected: Option<PrivateIndexValueData>,
+        row: PrivateIndexLeafRowData,
+        pages: &[(NodeRefData, &[u8])],
+        read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
+    ) -> Result<Vec<NodeRefData>, AppError> {
         let mut outputs = pages.iter();
-        let (actual, original) = self.rewrite(old, row, read, |plain, summary| {
-            let (expected, bytes) = outputs.next().ok_or_else(refused)?;
-            if expected.summary != summary
-                || open_private_chat_page(&self.key, expected.page, bytes)?.as_slice() != plain
-            {
-                return Err(refused());
-            }
-            Ok(*expected)
-        })?;
+        let (actual, original) =
+            self.rewrite_value(old, expected, row, read, |plain, summary| {
+                let (expected, bytes) = outputs.next().ok_or_else(refused)?;
+                if expected.summary != summary
+                    || open_private_chat_page(&self.key, expected.page, bytes)?.as_slice() != plain
+                {
+                    return Err(refused());
+                }
+                Ok(*expected)
+            })?;
         if actual != next || outputs.next().is_some() {
             return Err(refused());
         }

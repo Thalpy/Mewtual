@@ -528,7 +528,7 @@ fn indexed_history_physical_recovers_exact_owned_stage_and_old_mode_refuses() {
         .unwrap_err();
     assert!(
         stage.is_file(),
-        "expected a refusal after Stage, got {refusal}; indexed requested={}, prepared={}, claim={}, marker={}, head={}",
+        "expected a refusal after Stage, got {refusal}; indexed requested={:?}, prepared={}, claim={}, marker={}, head={}",
         upgrade.indexed_requested,
         upgrade.indexed.is_some(),
         claim.is_file(),
@@ -1837,4 +1837,5 @@ fn native_governance_authenticated_invalid_seed_is_preserved() {
     }
 }
 
+mod ranges;
 mod relay;

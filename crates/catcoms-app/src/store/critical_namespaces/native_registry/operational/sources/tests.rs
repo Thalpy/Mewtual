@@ -120,6 +120,7 @@ pub(super) fn selected_joined(
 #[cfg(any(windows, target_os = "linux"))]
 pub(super) fn selected_indexed_joined(
     path: &std::path::Path,
+    ranges: bool,
 ) -> (NativeTextVault, NativeUiInvocationBudget) {
     selected_with_archive(
         path,
@@ -129,7 +130,11 @@ pub(super) fn selected_indexed_joined(
             Arc::new(AtomicU64::new(7)),
             Arc::new(AtomicBool::new(false)),
         ),
-        TestArchive::Indexed,
+        if ranges {
+            TestArchive::IndexedRanges
+        } else {
+            TestArchive::Indexed
+        },
     )
 }
 
@@ -137,6 +142,8 @@ enum TestArchive {
     Original,
     #[cfg(any(windows, target_os = "linux"))]
     Indexed,
+    #[cfg(any(windows, target_os = "linux"))]
+    IndexedRanges,
 }
 
 fn selected_governed_or_joined(
@@ -227,6 +234,8 @@ fn selected_with_archive(
             TestArchive::Original => joined.retry_with_shared_history(&mut rng).unwrap(),
             #[cfg(any(windows, target_os = "linux"))]
             TestArchive::Indexed => joined.retry_with_indexed_history(&mut rng).unwrap(),
+            #[cfg(any(windows, target_os = "linux"))]
+            TestArchive::IndexedRanges => joined.retry_with_indexed_ranges(&mut rng).unwrap(),
         }
         joined.into_vault().ok().unwrap()
     } else {

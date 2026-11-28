@@ -114,7 +114,12 @@ fn mounted_history_discovers_disconnected_originals_and_covers_their_archive() {
 
 #[test]
 fn mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root() {
-    run_mounted_successor(MountedSuccessor::IndexedRelay);
+    run_mounted_successor(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action));
+}
+
+#[test]
+fn mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog() {
+    run_mounted_successor(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges));
 }
 
 #[test]
@@ -191,7 +196,7 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountedSuccessor {
     OfflineDelivery,
-    IndexedRelay,
+    IndexedRelay(IndexedRelayFixture),
     MissedHistory,
     Remove,
     RemovedReview,
@@ -203,6 +208,12 @@ enum MountedSuccessor {
     JoinedLedgerReplay,
     DenseArchive,
     LargeArchive,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IndexedRelayFixture {
+    Action,
+    Ranges,
 }
 
 #[test]
@@ -492,7 +503,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, None) => 0xe760,
         (true, _) => 0xe770,
         (false, Some(MountedSuccessor::OfflineDelivery)) => 0xe780,
-        (false, Some(MountedSuccessor::IndexedRelay)) => 0xe880,
+        // Each live topology derives multiple participant keys from its
+        // base seed. Parallel fixtures must use disjoint seed ranges.
+        (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action))) => 0xe880,
+        (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges))) => 0xe890,
         (false, Some(MountedSuccessor::Remove)) => 0xe790,
         (false, Some(MountedSuccessor::RemovedReview)) => 0xe830,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
@@ -1361,7 +1375,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         }
         if matches!(
             successor,
-            Some(MountedSuccessor::OfflineDelivery | MountedSuccessor::IndexedRelay)
+            Some(MountedSuccessor::OfflineDelivery | MountedSuccessor::IndexedRelay(_))
         ) {
             let create = original.action_id_data();
             let edit = Body::Edit {
@@ -2394,8 +2408,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         let invite_two =
             crate::store::NativeTextInvitePacketData::decode(issued.packet_bytes_data()).unwrap();
         let third_dir = tempfile::tempdir().unwrap();
-        let (third_vault, third_budget) = if successor == MountedSuccessor::IndexedRelay {
-            super::super::super::tests::selected_indexed_joined(third_dir.path())
+        let (third_vault, third_budget) = if let MountedSuccessor::IndexedRelay(mode) = successor {
+            super::super::super::tests::selected_indexed_joined(
+                third_dir.path(),
+                mode == IndexedRelayFixture::Ranges,
+            )
         } else {
             selected_joined(third_dir.path())
         };
@@ -4221,7 +4238,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .unwrap()
                         .original_bytes(),
                 );
-                if successor == MountedSuccessor::IndexedRelay {
+                if matches!(successor, MountedSuccessor::IndexedRelay(_)) {
                     indexed_originals.push((action, original_digest));
                 }
                 let send = async {
@@ -4411,7 +4428,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 ..offline
             };
             let deleted = save_receive(V2MemberSignRequest { ..delete }).await;
-            if successor == MountedSuccessor::IndexedRelay {
+            if matches!(successor, MountedSuccessor::IndexedRelay(_)) {
                 // Together with the two genuinely relayed founder originals
                 // and four B Create/Edit/Delete records this gives exactly17
                 // selected C originals: three raw pages, never a fake bundle.
@@ -4651,7 +4668,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(recovered_row().select_discovered_archive(&stage, &fresh, &mut history_rng).unwrap().is_some());
                 returned_reply = Some((action, deepest));
             }
-            let indexed_old_page = if successor == MountedSuccessor::IndexedRelay {
+            let indexed_old_page = if matches!(successor, MountedSuccessor::IndexedRelay(_)) {
                 let fetch = *indexed_originals.last().unwrap();
                 let mut expected = indexed_originals;
                 expected.push((founder_archived.unwrap(), founder_archive_digest.unwrap()));
@@ -4776,15 +4793,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             }
             drop(current);
 
-            let storage = if successor == MountedSuccessor::IndexedRelay {
-                crate::store::NativeTextJoinedStorage::open_for_indexed_native_startup(
-                    third_dir.path(), SECRET, &mut third_rng, current_policy(),
-                )
-            } else {
-                crate::store::NativeTextJoinedStorage::open_for_native_startup(
-                    third_dir.path(), SECRET, &mut third_rng, current_policy(),
-                )
-            }.unwrap();
+            use crate::store::NativeTextJoinedStorage;
+            let open = match successor {
+                MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges) =>
+                    NativeTextJoinedStorage::open_for_ranges_native_startup,
+                MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action) =>
+                    NativeTextJoinedStorage::open_for_indexed_native_startup,
+                _ => NativeTextJoinedStorage::open_for_native_startup,
+            };
+            let storage = open(third_dir.path(), SECRET, &mut third_rng, current_policy()).unwrap();
             assert_eq!(
                 storage.recovered_join_registration_data().unwrap(),
                 Some(recipient)

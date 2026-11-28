@@ -22,8 +22,19 @@ sweep finds inserts behind the frontier or beyond the original cutoff.
 All 15 focused Windows App tests passed in the append run. The real TCP
 fixture sends one more signed original between pages two and three,
 checks both retry windows and cold-reopens the resulting 18 originals.
-The Windows ID8 predecessor gate passed. Its Linux run remains queued.
+The pinned ID8 predecessor gate passed on Windows and Linux.
 The 2,048 cap and default-ID8/off boundaries still apply.
+
+## Fresh range archive profile
+
+The explicit fresh ID13 version 2 profile stores one signed original with
+canonical, target and Admission indexes. Windows passed all 13 focused
+engine, physical issuance, JOIN encoding and TCP checks. The indexed holder
+selected the profile before its first Pending, received 18 originals and
+reopened the same indexed Head after continuing an in-flight sweep.
+Ordinary JOIN Stage recovery, populated-vault migration and predecessor
+tests against ID13-v2 remain open.
+[Range archive details](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
 
 ## Remember the original A1 founder identity
 

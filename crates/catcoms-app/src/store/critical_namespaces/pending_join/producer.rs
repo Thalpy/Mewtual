@@ -881,6 +881,18 @@ fn archive_suffix_length(current: &codec::Parsed<'_>) -> Result<usize, AppError>
         (Some(1..=3), Some(payload)) => 12usize.checked_add(payload.len()).ok_or_else(refused)?,
         _ => return Err(refused()),
     };
+    match (
+        current.indexed_history_version,
+        current.indexed_history_payload,
+    ) {
+        (None, None) => (),
+        (Some(version), Some(_)) => {
+            super::super::indexed_shared_history_namespace::IndexedArchiveFormat::from_version(
+                version,
+            )?;
+        }
+        _ => return Err(refused()),
+    }
     let history_extensions = [
         current.shared_history_payload,
         current.rejoin_payload,
@@ -1011,7 +1023,17 @@ fn append_original_archive(
         ),
         (
             indexed_shared_history_namespace::ID,
-            indexed_shared_history_namespace::VERSION,
+            match (
+                current.indexed_history_version,
+                current.indexed_history_payload,
+            ) {
+                (None, None) => indexed_shared_history_namespace::VERSION,
+                (Some(version), Some(_)) => {
+                    indexed_shared_history_namespace::IndexedArchiveFormat::from_version(version)?;
+                    version
+                }
+                _ => return Err(refused()),
+            },
             current.indexed_history_payload,
         ),
     ] {

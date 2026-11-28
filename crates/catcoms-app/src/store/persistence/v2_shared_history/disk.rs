@@ -239,7 +239,7 @@ impl SharedHistoryDisk {
             {
                 return Err(refused());
             }
-            let selected = self.indexed_read_selected_checked(key, action, None, || {
+            let selected = self.indexed_read_selected_checked(key, action, None, false, || {
                 if let Some(pending) = pending.as_mut() {
                     pending.require(&self.directory)?;
                 } else {
@@ -903,7 +903,7 @@ impl PreparedSharedHistorySave {
         key: &[u8; 32],
     ) -> Result<Option<SelectedHistoryRecord>, AppError> {
         let read = if disk.indexed.is_some() {
-            disk.indexed_read_selected_checked(key, self.expected.action, None, || {
+            disk.indexed_read_selected_checked(key, self.expected.action, None, true, || {
                 disk.directory.sync()
             })?
         } else {

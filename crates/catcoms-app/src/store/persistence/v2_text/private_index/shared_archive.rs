@@ -20,8 +20,12 @@ catcoms_rt::redacted_debug! { SharedArchiveIndexValueData; }
 
 impl SharedArchiveIndexValueData {
     pub(super) fn require_key(self, context: PrivateIndexContextData, key: [u8; 32]) -> Result<()> {
-        if context.kind != PrivateIndexKindData::SharedArchiveAction
-            || self.action.as_bytes() != &key
+        if !matches!(
+            context.kind,
+            PrivateIndexKindData::SharedArchiveAction
+                | PrivateIndexKindData::SharedArchiveTargetBucket
+                | PrivateIndexKindData::SharedArchiveAdmissionBucket
+        ) || self.action.as_bytes() != &key
             || self.manifest.as_bytes() == &[0; 32]
             || self.admission.as_bytes() == &[0; 32]
             || self.bundle_bytes == 0
