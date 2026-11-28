@@ -42,7 +42,11 @@ async fn dense_governance_fixture() {
     const MEMBERS: u8 = 20;
     let directory = tempfile::tempdir().unwrap();
     let (vault, budget) = selected_joined(directory.path());
-    let (owner, row) = active(&vault, &budget, 0xe8d0);
+    let (owner, row) = activate(
+        prepared_mesh_founder_with_clock(&vault, &budget, 0xe8d0, Box::new(SystemClock)),
+        &vault,
+        &budget,
+    );
     let (_live, signal) = tokio::sync::watch::channel(false);
     let caller = RequestCancellation::new(signal, None);
     let capture = || {
