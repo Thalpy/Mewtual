@@ -41,7 +41,7 @@ fn open(path: &Path, format: IndexedArchiveFormat) -> Result<NativeTextJoinedSto
 }
 
 #[cfg(test)]
-fn staged(path: &Path, format: IndexedArchiveFormat, seed: u64) -> Vec<u8> {
+pub(super) fn staged(path: &Path, format: IndexedArchiveFormat, seed: u64) -> Vec<u8> {
     let mut rng = ChaCha20Rng::seed_from_u64(seed);
     let mut governance = original(path, &mut rng).prepare_governance().unwrap();
     governance.retry(&mut rng).unwrap();
