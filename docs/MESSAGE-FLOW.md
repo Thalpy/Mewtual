@@ -18,7 +18,9 @@ entry when the required ancestors are available.
 The opt-in indexed holder can continue its ordinary inventory while new
 messages arrive. Each continuation verifies the last raw locator and the
 first page's fixed upper locator under the current archive Head. A fresh
-sweep can find records inserted behind the earlier cursor.
+sweep can find records inserted behind the earlier cursor. The caller and
+holder keep the original grant for any continuation. An equal current
+grant can authorize a new sweep after the old one is retired.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
 The disabled Chat V2 path can exchange one founder review header or one

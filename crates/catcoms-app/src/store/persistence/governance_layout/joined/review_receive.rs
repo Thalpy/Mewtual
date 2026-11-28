@@ -56,6 +56,12 @@ pub(super) fn seal_initial_linked_fixture_manifest(
     manifest::ManifestKey::new(key, marker).seal_initial(rng)
 }
 
+/// Linked review owns a separate pre-claim file. Indexed profile recovery
+/// cannot retire a shared claim or repair its catalog while that debt exists.
+pub(super) fn require_no_linked_claim_scratch(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, linked_declaration::SCRATCH_NAME)?)
+}
+
 pub(super) fn require_absent(store: &ServerStore) -> Result<(), AppError> {
     require_no_claim_stage(store)?;
     absent(&fixed(store, false, MARKER_NAME)?)?;

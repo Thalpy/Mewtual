@@ -246,6 +246,15 @@ impl ServerStore {
         review_hold::require_no_scratch(self)?;
         review_receive::require_no_claim_stage(self)?;
         absent(&fixed(self, false, shared_history::CLAIM_STAGE_NAME)?)?;
+        // A different explicit storage profile may have started writing
+        // before its shared claim was published. Preserve all of that
+        // evidence before linked recovery can promote its own Stage.
+        absent(&fixed(
+            self,
+            false,
+            indexed_history_declaration::CLAIM_STAGE_NAME,
+        )?)?;
+        absent(&fixed(self, false, shared_history::INDEXED_MARKER_NAME)?)?;
         rejoin::require_no_rejoin_catalog_stage(self)
     }
 
@@ -300,6 +309,7 @@ impl ServerStore {
             .and_then(|handler| handler.lifecycle())
             .is_some_and(|handler| handler.accepts_indexed_history())
         {
+            review_receive::require_no_linked_claim_scratch(self)?;
             indexed_history_declaration::recover(self)?
         } else {
             None

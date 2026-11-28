@@ -372,6 +372,9 @@ impl IndexedHistoryDeclaration {
             if let Some(cut) = FINAL_SELECTION_CUT.with(|slot| slot.borrow_mut().take()) {
                 cut();
             }
+            // Recheck the other storage profiles after the final test cut.
+            // New private scratch must still fence this promotion.
+            require_no_successor_evidence(store)?;
             // Slow original/namespace walks precede the last complete
             // output proof. Native identity alone cannot detect an in-place
             // rewrite of the SAME Stage object before its rename.
@@ -883,6 +886,7 @@ pub(super) fn recover(
 
 fn require_no_successor_evidence(store: &ServerStore) -> Result<(), AppError> {
     review_receive::require_no_claim_stage(store)?;
+    review_receive::require_no_linked_claim_scratch(store)?;
     review_hold::require_no_scratch(store)?;
     review_hold::require_absent(store)?;
     review_decision::require_absent(store)?;

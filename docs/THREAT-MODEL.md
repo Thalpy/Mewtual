@@ -47,6 +47,9 @@ the same owner it point-checks the full original cutoff and last raw locator
 before scanning. An already issued continuation also requires exact checks
 of its offered rows and current author delegation. The original and current
 contact approvals and physical mount must still authorize the reply.
+Legacy inventory replies also retain both grants through transport. On
+the requesting side a continuation keeps its first grant independently
+of the most recent call, so paging never extends an expired grant.
 Tokens older than the retained windows or from a replaced connection refuse.
 An approved current member can observe aggregate raw progress through empty
 filtered pages; those pages expose neither filtered ActionIds nor bodies.

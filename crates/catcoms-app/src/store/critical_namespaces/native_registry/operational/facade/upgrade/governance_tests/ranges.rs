@@ -276,6 +276,28 @@ fn ranges_history_physical_claim_and_partial_outputs_recover_exact_without_mode_
             assert_eq!(fs::read(&current).unwrap(), before);
             assert_eq!(fs::read(&claim).unwrap(), covered);
         }
+        // The indexed opener has enough authentic evidence to repair these
+        // files. A different profile's private scratch still fences every
+        // write, even though that profile hasn't selected a shared claim.
+        let foreign = temp
+            .path()
+            .join("chat-critical-namespaces.review-receiver.linked-claim");
+        fs::write(&foreign, b"foreign linked profile evidence").unwrap();
+        let interrupted_outputs = [&stage, &marker, &head].map(|path| fs::read(path).ok());
+        assert!(open(temp.path()).is_err());
+        assert_eq!(fs::read(&current).unwrap(), before);
+        assert_eq!(fs::read(&claim).unwrap(), covered);
+        assert_eq!(
+            fs::read(&foreign).unwrap(),
+            b"foreign linked profile evidence"
+        );
+        for (path, expected) in [&stage, &marker, &head]
+            .into_iter()
+            .zip(interrupted_outputs)
+        {
+            assert_eq!(fs::read(path).ok(), expected);
+        }
+        fs::remove_file(&foreign).unwrap();
         let recovered = open(temp.path()).unwrap();
         recovered
             .actual_store_for_test()
@@ -435,6 +457,47 @@ fn ranges_history_physical_final_same_inode_stage_change_preserves_original_and_
     assert_eq!(fs::read(&current).unwrap(), candidate);
     assert!(!claim.exists());
     assert!(!covered.is_empty());
+    drop(upgrade.into_vault().ok().unwrap());
+    assert_eq!(open(temp.path()).unwrap().row_count_data().unwrap(), 0);
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_history_physical_final_linked_scratch_preserves_original_and_claim() {
+    use crate::store::persistence::governance_layout::joined::indexed_history_declaration::set_indexed_final_selection_cut_for_test;
+    let temp = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe58b);
+    let mut upgrade = base(temp.path(), &mut rng);
+    let current = temp.path().join(Slot::Current.name());
+    let before = fs::read(&current).unwrap();
+    let stage = temp.path().join(Slot::Stage.name());
+    let claim = temp.path().join(governance::GOVERNANCE_SEED);
+    let competing = temp
+        .path()
+        .join("chat-critical-namespaces.review-receiver.linked-claim");
+    let cut_paths = [stage.clone(), claim.clone(), competing.clone()];
+    let expected = Arc::new(std::sync::Mutex::new(None));
+    let captured = expected.clone();
+    set_indexed_final_selection_cut_for_test(Box::new(move || {
+        *captured.lock().unwrap() = Some([
+            fs::read(&cut_paths[0]).unwrap(),
+            fs::read(&cut_paths[1]).unwrap(),
+        ]);
+        fs::write(&cut_paths[2], b"late linked declaration scratch").unwrap();
+    }));
+    assert!(upgrade.retry_with_indexed_ranges(&mut rng).is_err());
+    let [stage_bytes, claim_bytes] = expected.lock().unwrap().take().unwrap();
+    assert_eq!(fs::read(&current).unwrap(), before);
+    assert_eq!(fs::read(&stage).unwrap(), stage_bytes);
+    assert_eq!(fs::read(&claim).unwrap(), claim_bytes);
+    assert_eq!(
+        fs::read(&competing).unwrap(),
+        b"late linked declaration scratch"
+    );
+    fs::remove_file(competing).unwrap();
+    upgrade.retry_with_indexed_ranges(&mut NeverRng).unwrap();
+    assert_eq!(fs::read(&current).unwrap(), stage_bytes);
+    assert!(!claim.exists());
     drop(upgrade.into_vault().ok().unwrap());
     assert_eq!(open(temp.path()).unwrap().row_count_data().unwrap(), 0);
 }

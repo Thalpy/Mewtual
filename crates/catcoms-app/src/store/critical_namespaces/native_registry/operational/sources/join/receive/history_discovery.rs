@@ -100,6 +100,7 @@ struct HistoryQuery {
     channel: u128,
     observation: NativeChatMemberDependencyObservation,
     connection: ConnectionLease,
+    sweep_approval: RequestCancellation,
     signal: RequestCancellation,
     _fee: CatalogReadReservation,
 }
@@ -145,6 +146,21 @@ impl RequestAuthority for HistoryContactScope {
 }
 
 impl HistoryQuery {
+    fn constrain_turn(
+        previous: Option<&RequestCancellation>,
+        current: RequestCancellation,
+        caller: RequestCancellation,
+    ) -> (RequestCancellation, RequestCancellation) {
+        let signal = HistoryContactScope::constrain(current.clone(), caller);
+        match previous {
+            Some(first) => (
+                first.clone(),
+                HistoryContactScope::constrain(first.clone(), signal),
+            ),
+            None => (current, signal),
+        }
+    }
+
     fn is_current(&self, selection: &NativeTextJoinedRowSelection) -> bool {
         selection.same_original(&self.row)
             && selection.is_current_cached()
@@ -489,7 +505,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     request, admission, approval, observed, parked, auth, wire_fee, page_fee,
                 ))
             })?;
-        let caller = HistoryContactScope::constrain(approval, caller);
+        // Preserve the grant which started the sweep at the lower transport
+        // edge. Carry only that grant forward, so paging cannot accumulate
+        // old deadlines, cancellation scopes or native custody.
+        let (sweep_approval, caller) = HistoryQuery::constrain_turn(
+            previous.map(|page| &page.sweep_approval),
+            approval,
+            caller,
+        );
         let (wire, invocation) = self.dependency_signal(selection, caller.clone(), auth, observed);
         Ok(NativeTextJoinedHistoryExchange {
             transport,
@@ -501,6 +524,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 channel,
                 observation,
                 connection,
+                sweep_approval,
                 signal: parked.constrain(caller),
                 _fee: page_fee,
             },
@@ -776,5 +800,35 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             })
             .collect();
         V2MemberHistoryPage::new(cursor, page.end_exclusive(), entries).map_err(|_| Refusal::Failed)
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+
+    #[test]
+    fn history_continuation_preserves_the_first_approval_without_old_turn_custody() {
+        let (old_approval, old) = watch::channel(false);
+        let (_new_approval, new) = watch::channel(false);
+        let (old_turn, first_caller) = watch::channel(false);
+        let (_new_turn, next_caller) = watch::channel(false);
+        let new = RequestCancellation::new(new, None);
+        let next_caller = RequestCancellation::new(next_caller, None);
+        let (original, first) = HistoryQuery::constrain_turn(
+            None,
+            RequestCancellation::new(old, None),
+            RequestCancellation::new(first_caller, None),
+        );
+        let (_, continuation) =
+            HistoryQuery::constrain_turn(Some(&original), new.clone(), next_caller.clone());
+        old_turn.send_replace(true);
+        assert!(first.is_cancelled());
+        assert!(!continuation.is_cancelled());
+
+        old_approval.send_replace(true);
+        assert!(continuation.is_cancelled());
+        let (_, restarted) = HistoryQuery::constrain_turn(None, new, next_caller);
+        assert!(!restarted.is_cancelled());
     }
 }

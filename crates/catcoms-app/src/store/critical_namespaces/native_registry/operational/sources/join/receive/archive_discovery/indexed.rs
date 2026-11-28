@@ -165,14 +165,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .try_lock()
             .map_err(|_| Refusal::Busy)?;
         relay.expire(request.scope, request.now);
-        let index = relay
-            .indexed_sweeps
-            .iter()
-            .position(|slot| {
-                slot.as_ref()
-                    .is_some_and(|sweep| sweep.peer == request.peer)
-            })
-            .or_else(|| relay.indexed_sweeps.iter().position(Option::is_none))
+        let index = ordinary_sweep_slot(&relay.indexed_sweeps, |sweep| sweep.peer == request.peer)
             .ok_or(Refusal::Busy)?;
         let slot = &mut relay.indexed_sweeps[index];
         let same = slot

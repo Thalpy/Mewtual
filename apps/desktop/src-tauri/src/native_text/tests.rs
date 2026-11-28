@@ -2391,40 +2391,64 @@ async fn check_ordinary_unlock_refuses_linked_stage(
         !protected[1].1.is_empty(),
         "the real shared claim is covered"
     );
-    let (legacy, window, queue) = app(path.to_path_buf(), None, true);
-    {
-        let state = legacy.state::<AppState>();
-        let generation = state
-            .ui_session_generation
-            .load(Ordering::SeqCst)
-            .to_string();
-        let reply = invoke(&window, &generation, SECRET);
-        run(&queue).await;
-        let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
-            panic!("ordinary startup cannot repair this linked claim");
-        };
-        assert_eq!(
-            error.0,
-            serde_json::json!("Could not unlock the existing Chat V2 vault.")
-        );
-        assert!(state.store.lock().await.is_none());
-        assert!(state.servers.lock().await.is_empty());
-    }
-    drop((window, legacy));
+    // An explicit linked opener can recover the original Stage only when an
+    // indexed declaration has left no competing evidence, including before
+    // that declaration publishes its shared claim.
+    for foreign in [
+        None,
+        Some("chat-critical-namespaces.indexed-shared-history.claim"),
+        Some("chat-critical-namespaces.indexed-shared-history.marker"),
+    ] {
+        let competing = foreign.map(|name| path.join(name));
+        if let Some(file) = &competing {
+            std::fs::write(file, b"foreign indexed profile evidence").unwrap();
+        }
+        let (member, window, queue) = app(path.to_path_buf(), None, true);
+        {
+            let state = member.state::<AppState>();
+            if foreign.is_some() {
+                *state.native_text.review_layout_fixture.lock().unwrap() =
+                    ReviewLayoutFixture::LinkedRejoin;
+            }
+            let generation = state
+                .ui_session_generation
+                .load(Ordering::SeqCst)
+                .to_string();
+            let reply = invoke(&window, &generation, SECRET);
+            run(&queue).await;
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("startup must preserve the pending linked Stage: {foreign:?}");
+            };
+            assert_eq!(
+                error.0,
+                serde_json::json!("Could not unlock the existing Chat V2 vault.")
+            );
+            assert!(state.store.lock().await.is_none());
+            assert!(state.servers.lock().await.is_empty());
+        }
+        drop((window, member));
 
-    assert_eq!(std::fs::read(&stage).unwrap(), bytes);
-    assert_eq!(
-        session_id(&options.open(&stage).unwrap()).unwrap(),
-        session_id(&file).unwrap(),
-        "ordinary startup must preserve the actual Stage",
-    );
-    for (name, before) in protected.iter().chain(outputs.iter()).chain(fixed.iter()) {
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
         assert_eq!(
-            &std::fs::read(name).unwrap(),
-            before,
-            "preserve {}",
-            name.display()
+            session_id(&options.open(&stage).unwrap()).unwrap(),
+            session_id(&file).unwrap(),
+            "a refusal must preserve the actual Stage",
         );
+        for (name, before) in protected.iter().chain(outputs.iter()).chain(fixed.iter()) {
+            assert_eq!(
+                &std::fs::read(name).unwrap(),
+                before,
+                "preserve {}",
+                name.display()
+            );
+        }
+        if let Some(competing) = competing {
+            assert_eq!(
+                std::fs::read(&competing).unwrap(),
+                b"foreign indexed profile evidence"
+            );
+            std::fs::remove_file(competing).unwrap();
+        }
     }
     let error = std::fs::symlink_metadata(path.join(LINKED_REVIEW_SCRATCH)).unwrap_err();
     assert_eq!(error.kind(), std::io::ErrorKind::NotFound);

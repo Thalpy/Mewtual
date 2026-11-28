@@ -47,6 +47,7 @@ use std::{
 pub const MAX_NATIVE_HISTORY_PEERS: usize =
     MAX_APPROVED_MEMBER_PEERS + receive::PASSIVE_DISCOVERY_PEERS;
 pub const NATIVE_HISTORY_SWEEP_METADATA_BYTES: usize = 256;
+pub(super) const ARCHIVE_RELAY_SWEEP_BYTES: usize = receive::ArchiveRelayState::SWEEP_BYTES;
 use tokio::sync::watch;
 
 mod publication;
@@ -134,6 +135,7 @@ pub(super) fn invoice<R: CryptoRngCore>() -> usize {
         + std::mem::size_of::<join_tcp::Transport>()
         + 2 * std::mem::size_of::<NativeChatKeyEnds>()
         + std::mem::size_of::<JoinedRowSelection>() + 512 // bounded original row name and its handles
+        + ARCHIVE_RELAY_SWEEP_BYTES // fixed boxed responder sweep slots
         + MAX_APPROVED_MEMBER_PEERS * 1024 // one approval watch and its waiters per installed contact
         + receive::PASSIVE_DISCOVERY_PEERS * 1024 // independently retained native peer proof and watch
         + 2 * MAX_NATIVE_HISTORY_PEERS * NATIVE_HISTORY_SWEEP_METADATA_BYTES // two bounded native inventory lanes per peer

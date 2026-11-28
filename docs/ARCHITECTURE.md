@@ -7,6 +7,9 @@ remote reads never settle its WAL. The original ID8 relay and separately paid,
 still-capped removed-review compatibility catalogue remain unchanged. An
 ordinary indexed sweep retains its first upper locator and its last scanned
 locator. It can continue on a newer Head of the same owner after verifying both.
+Both ordinary relay modes reserve a sweep slot for each of the 16
+explicit and 64 temporary history peers. Removed-review and governing
+sweeps keep their own limits.
 The indexed default switch and larger quotas remain future work.
 [Storage draft](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
 

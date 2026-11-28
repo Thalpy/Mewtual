@@ -67,7 +67,7 @@ pub use ui_add_retirement::NativeTextUiAddRetirement;
 const MAX_SOURCES: usize = 64;
 // The collection owns a single joined row. Pay its discovery grants and
 // native sweep state here, alongside the original mounted-join invoice.
-const CONTROL_BYTES: usize = 192 * 1024;
+const CONTROL_BYTES: usize = 192 * 1024 + join::ARCHIVE_RELAY_SWEEP_BYTES;
 const ENTRY_BYTES: usize = 512 * 1024;
 
 /// Original affine-entry book. Captures keep only Weak; any temporary strong

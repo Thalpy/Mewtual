@@ -45,8 +45,11 @@ ordinary-history grants under the same authenticated peer lifetime. The
 worker rotates candidates on its own bounded lane and reuses the next
 candidate while transport capacity is busy. A changed row or governing head
 retires the original grant. An explicit approval displaces a conflicting
-temporary grant. The collection reserves 192 KiB for its bounded control
-and joined state, including the new grants and native history sweep state.
+temporary grant. The collection reserves 192 KiB for bounded control and
+joined state, plus the exact bounded allocation for ordinary relay slots.
+Both ordinary relay modes can retain a sweep for each of the 80 admitted
+history peers. Continuing a sweep still requires its original grant at
+the requester and responder, together with current authority.
 
 The focused App tests passed on Windows. Two genuine joined peers already
 connected by TCP discover each other, page the holder's history, and fetch

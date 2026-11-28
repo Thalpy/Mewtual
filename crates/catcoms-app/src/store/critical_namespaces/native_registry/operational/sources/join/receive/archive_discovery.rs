@@ -61,16 +61,43 @@ impl RelaySweep {
     }
 }
 
-#[derive(Default)]
 pub(in crate::store::critical_namespaces::native_registry::operational::sources::join) struct ArchiveRelayState
 {
     catalogue: Option<Arc<ArchiveCatalogue>>,
-    sweeps: [Option<RelaySweep>; MAX_APPROVED_MEMBER_PEERS],
+    sweeps: Box<[Option<RelaySweep>]>,
     // Mode DATA comes only from local selected-mount maintenance. Every remote
     // page independently rechecks that mount; this flag grants no authority.
     indexed_scope: Option<RelayScope>,
-    indexed_sweeps: [Option<indexed::IndexedSweep>; MAX_APPROVED_MEMBER_PEERS],
+    indexed_sweeps: Box<[Option<indexed::IndexedSweep>]>,
     pub(super) review: ReviewRelayState,
+}
+
+impl Default for ArchiveRelayState {
+    fn default() -> Self {
+        // Allocate all paid slots at selection, off the native worker stack.
+        // A remote request can reuse a slot, but cannot grow either slab.
+        Self {
+            catalogue: None,
+            sweeps: (0..MAX_NATIVE_HISTORY_PEERS).map(|_| None).collect(),
+            indexed_scope: None,
+            indexed_sweeps: (0..MAX_NATIVE_HISTORY_PEERS).map(|_| None).collect(),
+            review: ReviewRelayState::default(),
+        }
+    }
+}
+
+impl ArchiveRelayState {
+    pub(in crate::store::critical_namespaces::native_registry::operational::sources::join)
+    const SWEEP_BYTES: usize = MAX_NATIVE_HISTORY_PEERS
+        * (size_of::<Option<RelaySweep>>() + size_of::<Option<indexed::IndexedSweep>>());
+}
+
+/// Prefer the requesting peer's slot, even if an earlier slot is free.
+fn ordinary_sweep_slot<T>(slots: &[Option<T>], same_peer: impl Fn(&T) -> bool) -> Option<usize> {
+    slots
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(&same_peer))
+        .or_else(|| slots.iter().position(Option::is_none))
 }
 
 struct RelayRequest {
@@ -86,8 +113,17 @@ struct RelayRequest {
 struct PreparedRelayPage {
     sweep: usize,
     catalogue: Arc<ArchiveCatalogue>,
+    approval: RequestCancellation,
     entries: std::ops::Range<usize>,
     next: Option<V2ArchiveHistoryCursor>,
+}
+
+impl PreparedRelayPage {
+    fn reply_approval(&self, current: RequestCancellation) -> RequestCancellation {
+        // An equal current grant can coexist with the one that made this
+        // cursor. Hold both until the original responder admits the reply.
+        HistoryContactScope::constrain(self.approval.clone(), current)
+    }
 }
 
 /// Readiness of the ordinary indexed lane is installed separately. Healthy
@@ -143,14 +179,7 @@ impl ArchiveRelayState {
             return Err(Refusal::Cancelled);
         }
         self.expire(request.scope, request.now);
-        let index = self
-            .sweeps
-            .iter()
-            .position(|slot| {
-                slot.as_ref()
-                    .is_some_and(|sweep| sweep.peer == request.peer)
-            })
-            .or_else(|| self.sweeps.iter().position(Option::is_none))
+        let index = ordinary_sweep_slot(&self.sweeps, |sweep| sweep.peer == request.peer)
             .ok_or(Refusal::Busy)?;
         let slot = &mut self.sweeps[index];
         let catalogue = self
@@ -189,6 +218,7 @@ impl ArchiveRelayState {
         Ok(PreparedRelayPage {
             sweep: index,
             catalogue: sweep.catalogue.clone(),
+            approval: sweep.approval.clone(),
             entries: start..end,
             next,
         })
@@ -370,7 +400,13 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .try_lock()
                     .map_err(|_| Refusal::Busy)?
                     .finish_page(&prepared, source.node.member_history_time_ms())?;
-                Ok((reply, approval, observed, auth, fee))
+                Ok((
+                    reply,
+                    prepared.reply_approval(approval),
+                    observed,
+                    auth,
+                    fee,
+                ))
             })?;
         if !waiting.authorized() {
             return Err(Refusal::Cancelled);
@@ -584,6 +620,7 @@ mod tests {
             ..ArchiveRelayState::default()
         };
         let (approval, live) = watch::channel(false);
+        let (new_approval, current) = watch::channel(false);
         let connection = ConnectionLease::default();
         let request = |cursor, connection: &ConnectionLease| RelayRequest {
             peer: PeerId::from_u64(5),
@@ -631,9 +668,96 @@ mod tests {
         assert!(state
             .prepare_page(request(new_cursor, &replacement), &mut rng)
             .is_err());
+        let continuation = RelayRequest {
+            approval: RequestCancellation::new(current.clone(), None),
+            ..request(new_cursor, &connection)
+        };
+        let prepared = state.prepare_page(continuation, &mut rng).unwrap();
+        state.finish_page(&prepared, 7).unwrap();
+        let current = RequestCancellation::new(current, None);
+        let transport_signal = prepared.reply_approval(current.clone());
+        assert!(!transport_signal.is_cancelled());
+
+        // The reply is ready to cross the lower edge. Revoking the original
+        // grant still cancels it even though the equal replacement is live.
         approval.send_replace(true);
+        assert!(transport_signal.is_cancelled());
+        assert!(!current.is_cancelled());
+        assert!(connection.is_live());
         assert!(state
-            .prepare_page(request(new_cursor, &connection), &mut rng)
+            .prepare_page(
+                RelayRequest {
+                    approval: current.clone(),
+                    ..request(new_cursor, &connection)
+                },
+                &mut rng,
+            )
             .is_err());
+        assert!(state
+            .prepare_page(
+                RelayRequest {
+                    approval: current,
+                    ..request(None, &connection)
+                },
+                &mut rng,
+            )
+            .is_ok());
+        drop(new_approval);
+    }
+
+    #[test]
+    fn ordinary_archive_history_relay_can_serve_every_approved_peer_without_evicting_cursors() {
+        let scope = RelayScope {
+            head: OwnerHeaderId::from_bytes([1; 32]),
+            epoch: 2,
+            channel: 3,
+        };
+        let pool = CriticalCatalogReadPool::new(CATALOGUE_FEE).unwrap();
+        let mut state = ArchiveRelayState {
+            catalogue: Some(Arc::new(ArchiveCatalogue {
+                entries: (1..=9)
+                    .map(|i| ArchiveRelayEntry {
+                        action: ActionId::from_bytes([i; 32]),
+                        admission: OwnerBodyId::from_bytes([4; 32]),
+                    })
+                    .collect(),
+                scope,
+                created_ms: 0,
+                _fee: pool.try_reserve(CATALOGUE_FEE).unwrap(),
+            })),
+            ..ArchiveRelayState::default()
+        };
+        let (_approval, live) = watch::channel(false);
+        let origins: Vec<_> = (0..=MAX_NATIVE_HISTORY_PEERS)
+            .map(|i| (PeerId::from_u64(i as u64 + 1), ConnectionLease::default()))
+            .collect();
+        let request = |i: usize, cursor| RelayRequest {
+            peer: origins[i].0,
+            admission: OwnerBodyId::from_bytes([i as u8; 32]),
+            connection: origins[i].1.clone(),
+            approval: RequestCancellation::new(live.clone(), None),
+            scope,
+            cursor,
+            now: 7,
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(9);
+        let cursors: Vec<_> = (0..MAX_NATIVE_HISTORY_PEERS)
+            .map(|i| {
+                let page = state.prepare_page(request(i, None), &mut rng).unwrap();
+                state.finish_page(&page, 7).unwrap();
+                page.next.unwrap()
+            })
+            .collect();
+
+        assert!(matches!(
+            state.prepare_page(request(MAX_NATIVE_HISTORY_PEERS, None), &mut rng),
+            Err(V2MemberSaveRefusal::Busy)
+        ));
+        for (i, cursor) in cursors.into_iter().enumerate() {
+            let page = state
+                .prepare_page(request(i, Some(cursor)), &mut rng)
+                .unwrap();
+            assert_eq!(page.entries, 8..9);
+        }
     }
 }
