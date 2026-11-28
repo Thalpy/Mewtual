@@ -29,6 +29,14 @@ mod transaction;
 mod wal;
 mod workspace;
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+thread_local! {
+    // Fault cut after actual cold Welcome packing, before the immutable files
+    // are compared with the authenticated predecessor digests one last time.
+    pub(in crate::store) static BEFORE_PACKED_GOVERNING_REPLY_RECHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(in crate::store) use accepted_query::{
     CapturedV2TextAcceptedQuery, OriginalV2TextAcceptedQueryObservation,
     PreparedV2TextAcceptedQuery, V2TextAcceptedQueryCaptureClaim, V2TextAcceptedQueryReaderClaim,

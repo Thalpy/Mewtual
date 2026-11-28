@@ -247,7 +247,10 @@ async fn perform(
         .await
         .map_err(|_| FAILED)?;
     }
-    let (prepared, selection) = source.capture_joined(state).await.ok_or(listing::STALE)?;
+    let (prepared, selection) = source
+        .try_capture_joined(state)
+        .await
+        .map_err(joined_capture_refusal)?;
     if let Operation::RememberFounder(raw, host) = operation {
         let gesture = founder_gesture.ok_or(listing::STALE)?;
         let attempt = tauri::async_runtime::spawn_blocking(move || {
@@ -276,7 +279,10 @@ async fn perform(
             .foreground(caller.clone())
             .await
             .ok_or(listing::STALE)?;
-        let (prepared, selection) = source.capture_joined(state).await.ok_or(listing::STALE)?;
+        let (prepared, selection) = source
+            .try_capture_joined(state)
+            .await
+            .map_err(joined_capture_refusal)?;
         let commit = contact_commit(state, source, &caller)?;
         tauri::async_runtime::spawn_blocking(move || {
             let (_local, _commit) = (local, commit);
@@ -320,7 +326,10 @@ async fn perform(
                 .foreground(caller.clone())
                 .await
                 .ok_or(listing::STALE)?;
-            let (prepared, selection) = source.capture_joined(state).await.ok_or(listing::STALE)?;
+            let (prepared, selection) = source
+                .try_capture_joined(state)
+                .await
+                .map_err(joined_capture_refusal)?;
             let commit = contact_commit(state, source, &caller)?;
             tauri::async_runtime::spawn_blocking(move || {
                 let (_local, _commit) = (local, commit);
@@ -394,6 +403,13 @@ fn contact_commit(
         return Err(listing::STALE);
     }
     Ok(commit)
+}
+
+fn joined_capture_refusal(error: connected::JoinedCaptureRefusal) -> &'static str {
+    match error {
+        connected::JoinedCaptureRefusal::TableBusy => BUSY,
+        connected::JoinedCaptureRefusal::Stale => listing::STALE,
+    }
 }
 
 fn refusal(error: catcoms_app::store::V2MemberSaveRefusal) -> &'static str {

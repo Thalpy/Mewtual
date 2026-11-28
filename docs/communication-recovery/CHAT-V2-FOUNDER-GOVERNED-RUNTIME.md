@@ -373,9 +373,14 @@ The replay verifier advances only after checking the complete signed journal
 and records the consumed nonce from that journal. It checks the exact
 predecessor Head and archive before advancing again. Cold recovery follows
 the named files back to the pinned first Add, then replays their signed
-journals forward. It rechecks the original file identities and archive digests
-before retaining the prefix, and matches the selected Header and state to the
-restored SDK. Physical staging and selection need their own writer admission.
+journals forward. It retains the authenticated records and rechecks the original
+file identities and archive digests. The cold SDK verifier starts from the
+original bootstrap and consumes the signed Add and Remove records in order. It
+matches the resulting Header and state and checks the restored MLS epoch,
+authenticator and active roster. The host checks the existing step and wire-size
+bounds during recovery and only packs a complete proof when serving a Welcome.
+The legacy Welcome bytes and the storage limits stay the same. Physical staging
+and selection need their own writer admission.
 
 The Host stages `text.add.head-stage.v2` against that exact archive. The
 selector uses the established Head envelope with a new version. Prior

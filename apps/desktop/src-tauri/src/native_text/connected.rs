@@ -14,12 +14,12 @@ use catcoms_app::store::{
 use catcoms_rt::{RequestCancellation, TransportEvent};
 
 type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
-type JoinedPreparation = (
+pub(super) type JoinedPreparation = (
     NativeTextJoinedSelectionPreparation<OsCryptoRng>,
     NativeTextJoinedRowSelection,
 );
 
-enum JoinedCaptureRefusal {
+pub(super) enum JoinedCaptureRefusal {
     TableBusy,
     Stale,
 }
@@ -168,7 +168,7 @@ impl Source {
         self.try_capture_joined(state).await.ok()
     }
 
-    async fn try_capture_joined(
+    pub(super) async fn try_capture_joined(
         &self,
         state: &AppState,
     ) -> Result<JoinedPreparation, JoinedCaptureRefusal> {
