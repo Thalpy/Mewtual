@@ -60,7 +60,9 @@ pub(super) struct SelectedPending {
 }
 
 impl SelectedPending {
-    fn registration_data(&self) -> Result<Option<NativeTextJoinedRegistrationData>, AppError> {
+    pub(super) fn registration_data(
+        &self,
+    ) -> Result<Option<NativeTextJoinedRegistrationData>, AppError> {
         let selected = self
             .welcome
             .as_ref()
@@ -92,6 +94,12 @@ pub(super) struct WarmSelection<'a> {
     stage: &'a mut Option<CreatedStage>,
 }
 
+pub(super) enum Selection<'a> {
+    Recover,
+    SelectedOnly,
+    Warm(WarmSelection<'a>),
+}
+
 pub(super) fn require_pending_names(
     store: &ServerStore,
     pending: Option<&SelectedPending>,
@@ -118,8 +126,13 @@ pub(super) fn select(
     directory: &GovernanceDirectoryCapture,
     catalog: (&File, &[u8]),
     index_fee: CatalogReadReservation,
-    mut warm: Option<WarmSelection<'_>>,
+    mode: Selection<'_>,
 ) -> Result<SelectedPinIndex, AppError> {
+    let selected_only = matches!(&mode, Selection::SelectedOnly);
+    let mut warm = match mode {
+        Selection::Warm(selection) => Some(selection),
+        _ => None,
+    };
     let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
     let fee = policy
         .current
@@ -136,7 +149,7 @@ pub(super) fn select(
     let Some(original) = read(&pending_path, MAX_FRAME)? else {
         // This profile inserts its first pin only through the exact covered
         // Pending. A selected pin already names its original acceptance.
-        if warm.is_some() || !index.index.is_empty() {
+        if selected_only || warm.is_some() || !index.index.is_empty() {
             return Err(denied());
         }
         require_pending_names(store, None)?;
@@ -164,6 +177,9 @@ pub(super) fn select(
         return Err(denied());
     }
     let selected = index.selected.1.as_slice();
+    if selected_only && selected != after {
+        return Err(denied());
+    }
     let welcome = if selected == after && warm.is_none() {
         absent(&stage_path)?;
         store.require_governance_directory_matches_root_if_mounted(directory)?;
@@ -175,6 +191,13 @@ pub(super) fn select(
         welcome::require_absent(store)?;
         None
     };
+    if selected_only
+        && !welcome
+            .as_ref()
+            .is_some_and(welcome::RecoveredWelcome::has_selected_outcome)
+    {
+        return Err(denied());
+    }
     if selected == before {
         let mut cold_stage;
         let stage = if let Some(owned) = warm.as_mut() {
@@ -1195,7 +1218,7 @@ impl JoinedPendingIo {
             &self.directory,
             (&self.catalog.0, &self.catalog.1),
             index_fee,
-            Some(WarmSelection {
+            Selection::Warm(WarmSelection {
                 original_pending: claim,
                 previous_index,
                 stage: &mut self.stage,

@@ -387,7 +387,17 @@ async fn complete(
     })
     .await?;
     let original = invocation.clone();
+    #[cfg(test)]
+    let before_receiver = *state.native_text.review_layout_fixture.lock().unwrap()
+        == ReviewLayoutFixture::BeforeReceiver;
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(test)]
+        if before_receiver {
+            return prepared
+                .select_registered(&original.account)
+                .map(|selection| (selection, parked))
+                .map_err(|error| observed_join_error("selected", error).to_owned());
+        }
         // The same parked original provisions its receiver before the
         // first row and background workers can observe the joined state.
         prepared

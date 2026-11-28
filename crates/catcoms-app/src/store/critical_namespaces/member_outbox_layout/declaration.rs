@@ -225,6 +225,11 @@ impl ServerStore {
             && self.member_outbox_seed_present()?
             && self.governance_declaration_seed_present()?;
         let mut inventory = self.read_member_outbox_inventory(&fee, beside_governance)?;
+        if self.uses_linked_review_replay()
+            && (inventory.seed.is_some() || inventory.stage.is_some())
+        {
+            return Err(refused());
+        }
         let (_current_file, current_raw) = inventory.current.as_ref().ok_or_else(refused)?;
         let key = Zeroizing::new(self.keys.db_key()?);
         let current = summary(self, &key, current_raw)?;

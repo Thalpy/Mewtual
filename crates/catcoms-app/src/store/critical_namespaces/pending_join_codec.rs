@@ -233,6 +233,7 @@ struct SupportedLayout {
     review_hold: bool,
     review_decisions: bool,
     review_receive: bool,
+    linked_review_receive: bool,
 }
 impl SupportedLayout {
     const PENDING_ONLY: Self = Self {
@@ -248,6 +249,7 @@ impl SupportedLayout {
         review_hold: false,
         review_decisions: false,
         review_receive: false,
+        linked_review_receive: false,
     };
     const ARCHIVE_BOOTSTRAP: Self = Self {
         archive: true,
@@ -476,6 +478,32 @@ pub(super) fn parse_review_receive_family<'a>(
     domain: &[u8; 32],
     executing: bool,
 ) -> Result<Parsed<'a>, AppError> {
+    parse_review_receive(plain, domain, executing, false)
+}
+
+/// The migration reader accepts only an already installed A2 linked successor.
+/// No JOIN payload or newer critical role can be passed to its writable gates.
+pub(super) fn parse_linked_review_receive_family<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+) -> Result<Parsed<'a>, AppError> {
+    let selected = parse_review_receive(plain, domain, false, true)?;
+    if selected.join_version.is_some()
+        || selected.governance.is_none()
+        || selected.member_outbox.is_none()
+        || selected.rejoin_payload.is_none()
+    {
+        return Err(refused());
+    }
+    Ok(selected)
+}
+
+fn parse_review_receive<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+    executing: bool,
+    linked: bool,
+) -> Result<Parsed<'a>, AppError> {
     let selected = parse_known(
         plain,
         domain,
@@ -483,7 +511,8 @@ pub(super) fn parse_review_receive_family<'a>(
             joined_pin: true,
             shared_history: true,
             rejoin: true,
-            review_receive: true,
+            review_receive: !linked,
+            linked_review_receive: linked,
             ..SupportedLayout::GOVERNANCE_LAYOUT
                 .executing(executing)
                 .member_outbox(true)
@@ -910,6 +939,22 @@ fn parse_known<'a>(
                         shared_history_payload.ok_or_else(refused)?,
                     ),
                 )?;
+                review_receive_payload = Some(entry.payload);
+            }
+            super::review_receive_namespace::ID
+                if layout.linked_review_receive
+                    && entry.version == super::rejoin_namespace::LINKED_REVIEW_VERSION =>
+            {
+                super::rejoin_namespace::ReviewPredecessorData::decode(entry.payload)?
+                    .require_descriptor(
+                        envelope.generation,
+                        current_layout.ok_or_else(refused)?,
+                        (
+                            joined_pin_payload.ok_or_else(refused)?,
+                            native_registry_payload.ok_or_else(refused)?,
+                            shared_history_payload.ok_or_else(refused)?,
+                        ),
+                    )?;
                 review_receive_payload = Some(entry.payload);
             }
             _ => return Err(refused()),

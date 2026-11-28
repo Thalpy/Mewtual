@@ -42,6 +42,15 @@ pub(super) const MARKER_NAME: &str = "chat-critical-namespaces.review-receiver.m
 pub(super) const DIRECTORY_NAME: &str = "chat-v2-review-received";
 const MOUNT_FEE: usize = 80 * 1024;
 
+#[cfg(any(test, feature = "native-chat-test-hooks"))]
+pub(super) fn seal_initial_linked_fixture_manifest(
+    key: &[u8; 32],
+    marker: &[u8; 32],
+    rng: &mut impl catcoms_rt::CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    manifest::ManifestKey::new(key, marker).seal_initial(rng)
+}
+
 pub(super) fn require_absent(store: &ServerStore) -> Result<(), AppError> {
     require_no_claim_stage(store)?;
     absent(&fixed(store, false, MARKER_NAME)?)?;

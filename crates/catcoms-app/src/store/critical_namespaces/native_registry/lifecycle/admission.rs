@@ -39,6 +39,7 @@ pub(in crate::store) struct Handler {
     shared_history_layout: Opening,
     warm_review_layout: bool,
     rejoin_startup: bool,
+    linked_review_replay: bool,
 }
 impl Handler {
     pub(in crate::store::critical_namespaces::native_registry) fn payment_tail(
@@ -81,6 +82,7 @@ impl Handler {
             shared_history_layout: Opening::Disabled,
             warm_review_layout: false,
             rejoin_startup: false,
+            linked_review_replay: false,
         })
     }
     pub(in crate::store::critical_namespaces::native_registry) fn with_joined_pin_layout(
@@ -130,6 +132,20 @@ impl Handler {
 
     pub(in crate::store) fn accepts_rejoin_startup(&self) -> bool {
         self.rejoin_startup
+    }
+
+    /// The fixture exercises the recovery profile before the migration writer
+    /// is enabled. It owns no declaration or ordinary repair authority.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn with_linked_review_replay(
+        mut self,
+    ) -> Self {
+        self.linked_review_replay = true;
+        self.with_shared_history_layout(Opening::Required)
+    }
+
+    pub(in crate::store) fn accepts_linked_review_replay(&self) -> bool {
+        self.linked_review_replay
     }
 
     pub(in crate::store) fn shared_history_opening(&self) -> Opening {

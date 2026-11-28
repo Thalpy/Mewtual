@@ -4,8 +4,10 @@
 use super::*;
 use rejoin_namespace::{inspect_installed_catalog_binding, InstalledCatalogBindingData};
 use std::io::{Read, Seek, SeekFrom};
+use std::sync::{Arc, Mutex};
 
-const REVIEW_PREDECESSOR: &str = "chat-critical-namespaces.rejoin-review-parent.bin";
+pub(in crate::store::persistence::governance_layout::joined) const REVIEW_PREDECESSOR: &str =
+    "chat-critical-namespaces.rejoin-review-parent.bin";
 const MAX_CATALOG: usize = critical_namespaces::pending_join_codec::MAX_CATALOG_FRAMED;
 const PREDECESSOR_CHECK_FEE: usize = 16 * 1024;
 
@@ -97,7 +99,10 @@ pub(super) struct InstalledReplayCatalog<'a> {
 /// Move this proof into the actual installed owner after fixed replay. The
 /// pending binding digest stays private to replay and the original Current
 /// remains independently owned by the same native inventory.
-pub(super) struct InstalledCatalogWitness(Option<ReplayPredecessor>);
+#[derive(Clone)]
+pub(in crate::store::persistence::governance_layout::joined) struct InstalledCatalogWitness(
+    Option<Arc<Mutex<ReplayPredecessor>>>,
+);
 
 struct ReplayPredecessor {
     current_id: SessionId,
@@ -158,22 +163,74 @@ impl RetainedPredecessorFile {
 }
 
 impl InstalledCatalogWitness {
-    pub(super) fn require(
+    /// Capture the exact authenticated encrypted predecessor before the
+    /// common openers inspect anything. A replay can only reuse this handle.
+    pub(in crate::store::persistence::governance_layout::joined) fn capture_linked(
+        store: &ServerStore,
+        key: &[u8; 32],
+        current: (&File, &[u8]),
+    ) -> Result<Self, AppError> {
+        let pool = &store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(denied)?
+            .current
+            .archive
+            .pending
+            .pool;
+        let fee = pool.try_reserve(PREDECESSOR_CHECK_FEE)?;
+        let _scratch = pool.try_reserve(4 * MAX_CATALOG + 16 * 1024)?;
+        let path = fixed(store, false, REVIEW_PREDECESSOR)?;
+        let domain = store.chat_vault_domain()?;
+        let InstalledCatalogBindingData::ReviewSuccessor(parent) =
+            inspect_installed_catalog_binding(key, current.1, &domain)?
+        else {
+            return Err(denied());
+        };
+        let file = read(&path, MAX_CATALOG)?.ok_or_else(denied)?;
+        let digest = parent.verify_installed_parent(key, &file.1, current.1, &domain)?;
+        let witness = Self(Some(Arc::new(Mutex::new(ReplayPredecessor {
+            current_id: session_id(current.0).map_err(io)?,
+            current_digest: *blake3::hash(current.1).as_bytes(),
+            original: RetainedPredecessorFile::new(&path, file, digest)?,
+            _physical: store._session.retain_for_physical_work(),
+            _fee: fee,
+        }))));
+        witness.require_current_data(store, session_id(current.0).map_err(io)?, current.1)?;
+        Ok(witness)
+    }
+
+    /// Multiple startup/runtime owners can hold the same paid OS file.
+    /// Serializing its bounded read keeps seek offsets independent.
+    pub(in crate::store::persistence::governance_layout::joined) fn require_current_data(
         &self,
         store: &ServerStore,
-        inventory: &UpgradeInventory,
+        current_id: SessionId,
+        current: &[u8],
     ) -> Result<(), AppError> {
         let path = fixed(store, false, REVIEW_PREDECESSOR)?;
         let Some(parent) = self.0.as_ref() else {
             return absent(&path);
         };
-        inventory.require(store)?;
-        if inventory.catalog_identity() != parent.current_id
-            || blake3::hash(inventory.catalog()).as_bytes() != &parent.current_digest
+        let parent = parent.lock().map_err(|_| denied())?;
+        if current_id != parent.current_id
+            || blake3::hash(current).as_bytes() != &parent.current_digest
         {
             return Err(denied());
         }
-        parent.original.require(&path)?;
+        parent.original.require(&path)
+    }
+
+    pub(super) fn require(
+        &self,
+        store: &ServerStore,
+        inventory: &UpgradeInventory,
+    ) -> Result<(), AppError> {
+        if self.0.is_none() {
+            return absent(&fixed(store, false, REVIEW_PREDECESSOR)?);
+        }
+        inventory.require(store)?;
+        self.require_current_data(store, inventory.catalog_identity(), inventory.catalog())?;
         inventory.require(store)
     }
 
@@ -223,35 +280,21 @@ impl<'a> InstalledReplayCatalog<'a> {
             let frame = read(&fixed(store, false, name)?, bound)?.ok_or_else(denied)?;
             leaves.push((name, frame));
         }
-        let (birth_digest, predecessor) = store.with_selected_rejoin_catalog(
+        let (birth_digest, witness) = store.with_selected_rejoin_catalog(
             original.0,
             original.1,
             inventory,
-            |key, current, domain| {
-                let path = fixed(store, false, REVIEW_PREDECESSOR)?;
-                match inspect_installed_catalog_binding(key, current, domain)? {
-                    InstalledCatalogBindingData::Direct(digest) => {
-                        absent(&path)?;
-                        Ok((digest, None))
-                    }
-                    InstalledCatalogBindingData::ReviewSuccessor(parent) => {
-                        let fee = pool.try_reserve(PREDECESSOR_CHECK_FEE)?;
-                        let _scratch = pool.try_reserve(4 * MAX_CATALOG + 16 * 1024)?;
-                        let file = read(&path, MAX_CATALOG)?.ok_or_else(denied)?;
-                        let digest =
-                            parent.verify_installed_parent(key, &file.1, current, domain)?;
-                        Ok((
-                            digest,
-                            Some(ReplayPredecessor {
-                                current_id: inventory.catalog_identity(),
-                                current_digest: *blake3::hash(current).as_bytes(),
-                                original: RetainedPredecessorFile::new(&path, file, digest)?,
-                                _physical: store._session.retain_for_physical_work(),
-                                _fee: fee,
-                            }),
-                        ))
-                    }
+            |key, current, domain, witnessed| {
+                if let Some(original) = witnessed {
+                    original.require_current_data(store, inventory.catalog_identity(), current)?;
+                    let parent = original.0.as_ref().ok_or_else(denied)?;
+                    let digest = parent.lock().map_err(|_| denied())?.original.digest;
+                    return Ok((digest, original.clone()));
                 }
+                let digest = rejoin_namespace::selected_frame_digest(key, current, domain)?;
+                let direct = InstalledCatalogWitness(None);
+                direct.require_current_data(store, inventory.catalog_identity(), current)?;
+                Ok((digest, direct))
             },
         )?;
         let replay = Self {
@@ -259,7 +302,7 @@ impl<'a> InstalledReplayCatalog<'a> {
             original,
             leaves,
             birth_digest,
-            witness: InstalledCatalogWitness(predecessor),
+            witness,
             _physical: physical,
             _fee: fee,
         };

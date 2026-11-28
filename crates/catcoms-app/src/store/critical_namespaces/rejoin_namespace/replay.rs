@@ -1,12 +1,13 @@
-//! A linked ID12 descriptor understood only during installed A2 replay.
-//! General catalog admission and ordinary ID9 writers retain their grammar.
+//! A linked ID12 descriptor understood only by the explicit linked A2 reader
+//! and installed replay. General admission and ordinary ID9 writers refuse it.
 use super::*;
 
-const LINKED_REVIEW_VERSION: u32 = 2;
+pub(in crate::store::critical_namespaces) const LINKED_REVIEW_VERSION: u32 = 2;
 const LINKED_REVIEW_TAG: &[u8] = b"catcoms/chat-v2/review-receiver-rejoin-parent/v1\0";
+const LINKED_REVIEW_BYTES: usize = 4 + LINKED_REVIEW_TAG.len() + 36 + 8 + 36;
 
 pub(in crate::store) enum InstalledCatalogBindingData {
-    Direct([u8; 32]),
+    Direct,
     ReviewSuccessor(ReviewPredecessorData),
 }
 
@@ -20,6 +21,46 @@ pub(in crate::store) struct ReviewPredecessorData {
 }
 
 impl ReviewPredecessorData {
+    pub(in crate::store::critical_namespaces) fn decode(raw: &[u8]) -> Result<Self, AppError> {
+        if raw.len() != LINKED_REVIEW_BYTES {
+            return Err(refused());
+        }
+        let mut input = Decoder::new(raw);
+        let bad = |_| refused();
+        if input.get_bytes().map_err(bad)? != LINKED_REVIEW_TAG {
+            return Err(refused());
+        }
+        let descriptor = input
+            .get_bytes()
+            .map_err(bad)?
+            .try_into()
+            .map_err(|_| refused())?;
+        let generation = input.get_u64().map_err(bad)?;
+        let framed = input
+            .get_bytes()
+            .map_err(bad)?
+            .try_into()
+            .map_err(|_| refused())?;
+        input.finish().map_err(bad)?;
+        Ok(Self {
+            generation,
+            framed,
+            descriptor,
+        })
+    }
+
+    pub(in crate::store::critical_namespaces) fn require_descriptor(
+        &self,
+        generation: u64,
+        layout: CurrentLayoutData,
+        leaves: (&[u8], &[u8], &[u8]),
+    ) -> Result<(), AppError> {
+        if generation.checked_sub(1) != Some(self.generation) {
+            return Err(refused());
+        }
+        super::super::review_receive_namespace::require_descriptor(&self.descriptor, layout, leaves)
+    }
+
     /// Reopen the exact installed predecessor. The caller retains its actual
     /// file and Current independently throughout the covered replay.
     pub(in crate::store) fn verify_installed_parent(
@@ -75,11 +116,55 @@ pub(in crate::store) fn inspect_installed_catalog_binding(
         Some(_) => Err(refused()),
         None => {
             parse_joined_history(&plain, domain, true)?;
-            Ok(InstalledCatalogBindingData::Direct(
-                *blake3::hash(frame).as_bytes(),
-            ))
+            Ok(InstalledCatalogBindingData::Direct)
         }
     }
+}
+
+/// Build only a fixture image. The production migration writer must cover
+/// and recover the original exact file transaction before selecting this.
+#[cfg(any(test, feature = "native-chat-test-hooks"))]
+pub(in crate::store) fn seal_test_linked_review_catalog(
+    key: &[u8; 32],
+    original: &[u8],
+    domain: &[u8; 32],
+    rng: &mut impl catcoms_rt::CryptoRngCore,
+) -> Result<(Zeroizing<Vec<u8>>, [u8; 32]), AppError> {
+    use super::super::review_receive_namespace as review;
+    let plain = open_framed_catalog(key, original)?;
+    let prior = catalog::parse_rejoin_native_registry_layout(&plain, domain, true)?;
+    if prior.join_version.is_some() {
+        return Err(refused());
+    }
+    let descriptor = review::descriptor(
+        prior.current_layout.ok_or_else(refused)?,
+        prior.joined_pin_payload.ok_or_else(refused)?,
+        prior.native_registry_payload.ok_or_else(refused)?,
+        prior.shared_history_payload.ok_or_else(refused)?,
+    );
+    let mut encoded = Encoder::with_capacity(LINKED_REVIEW_BYTES);
+    let bad = |_| refused();
+    encoded.put_bytes(LINKED_REVIEW_TAG).map_err(bad)?;
+    encoded.put_bytes(&descriptor).map_err(bad)?;
+    encoded.put_u64(prior.generation);
+    encoded
+        .put_bytes(blake3::hash(original).as_bytes())
+        .map_err(bad)?;
+    let descriptor = encoded.finish();
+    let selected = catalog_declaration::insert_entry_data(
+        &plain,
+        domain,
+        review::ID,
+        LINKED_REVIEW_VERSION,
+        &descriptor,
+    )?;
+    catalog::parse_linked_review_receive_family(&selected, domain)?;
+    let frame = Zeroizing::new(crate::store::frame(&catcoms_crypto::seal(
+        key, &selected, rng,
+    )?));
+    ReviewPredecessorData::decode(&descriptor)?
+        .verify_installed_parent(key, original, &frame, domain)?;
+    Ok((frame, review::marker_data(key, &descriptor)?))
 }
 
 fn inspect_link(
@@ -95,30 +180,9 @@ fn inspect_link(
         {
             continue;
         }
-        let mut input = Decoder::new(entry.payload);
-        let bad = |_| refused();
-        if input.get_bytes().map_err(bad)? != LINKED_REVIEW_TAG {
-            return Err(refused());
-        }
-        let descriptor = input
-            .get_bytes()
-            .map_err(bad)?
-            .try_into()
-            .map_err(|_| refused())?;
-        let generation = input.get_u64().map_err(bad)?;
-        let framed = input
-            .get_bytes()
-            .map_err(bad)?
-            .try_into()
-            .map_err(|_| refused())?;
-        input.finish().map_err(bad)?;
         return Ok((
             envelope.generation,
-            Some(ReviewPredecessorData {
-                generation,
-                framed,
-                descriptor,
-            }),
+            Some(ReviewPredecessorData::decode(entry.payload)?),
         ));
     }
     Ok((envelope.generation, None))

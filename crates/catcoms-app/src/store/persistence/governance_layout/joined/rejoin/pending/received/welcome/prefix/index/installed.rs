@@ -27,6 +27,36 @@ pub(in crate::store) struct InstalledRejoin {
 }
 
 impl InstalledRejoin {
+    /// Export encrypted fixture files only after the original A2 graph was
+    /// attached and all pre-migration leaves still match.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(in crate::store) fn linked_review_fixture_files(
+        &self,
+        store: &ServerStore,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        use crate::store::persistence::governance_layout::joined::rejoin::pending::replay_catalog::REVIEW_PREDECESSOR;
+        use crate::store::persistence::governance_layout::joined::review_receive;
+
+        self.require_files(store)?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let domain = store.chat_vault_domain()?;
+        let original = self.inventory.inventory.catalog();
+        let (current, marker) =
+            rejoin_namespace::seal_test_linked_review_catalog(&key, original, &domain, rng)?;
+        let manifest = review_receive::seal_initial_linked_fixture_manifest(&key, &marker, rng)?;
+        self.require_files(store)?;
+        Ok([
+            (REVIEW_PREDECESSOR, original.to_vec()),
+            (review_receive::MARKER_NAME, marker.to_vec()),
+            (
+                "chat-v2-review-received/manifest.current",
+                manifest.to_vec(),
+            ),
+            (critical_namespaces::Slot::Current.name(), current.to_vec()),
+        ])
+    }
+
     fn require_files(&self, store: &ServerStore) -> Result<(), AppError> {
         self.inventory.inventory.require(store)?;
         store.require_recovered_joined_removal(self.original.0, self.original.1)?;

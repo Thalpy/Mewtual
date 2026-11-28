@@ -280,6 +280,9 @@ impl ServerStore {
         // governance seed (a predecessor's governance write during the claim window) is
         // abandoned without touching the stage, which is governance's own.
         if self.member_outbox_policy().is_some() && self.member_outbox_seed_present()? {
+            if self.uses_linked_review_replay() {
+                return Err(refused());
+            }
             drop(self.inspect_and_repair_member_outbox_declaration()?);
         }
         // The large4 transient/repair fee is gone before the old3/2 gates reserve
@@ -320,6 +323,11 @@ impl ServerStore {
             .pool
             .try_reserve(codec::DECLARATION_FEE)?;
         let inventory = self.read_governance_inventory(&fee)?;
+        if self.uses_linked_review_replay()
+            && (inventory.seed.is_some() || inventory.stage.is_some())
+        {
+            return Err(refused());
+        }
         let (_current_file, current_raw) = inventory.current.as_ref().ok_or_else(refused)?;
         let key = Zeroizing::new(self.keys.db_key()?);
         let current = summary(self, &key, current_raw)?;

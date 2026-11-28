@@ -33,6 +33,15 @@ const ENABLED: bool = false;
 const MAX_SECRET: usize = 4096;
 type Task = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReviewLayoutFixture {
+    #[default]
+    Normal,
+    BeforeReceiver,
+    LinkedRejoin,
+}
+
 pub(super) struct Registry {
     pub(super) selected: bool,
     inflight: Arc<Semaphore>,
@@ -63,6 +72,8 @@ pub(super) struct Registry {
     history_capture_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     join_startup_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    review_layout_fixture: StdMutex<ReviewLayoutFixture>,
     #[cfg(test)]
     join_history_receive_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
@@ -191,6 +202,8 @@ impl Default for Registry {
             history_capture_edge: StdMutex::new(None),
             #[cfg(test)]
             join_startup_edge: StdMutex::new(None),
+            #[cfg(test)]
+            review_layout_fixture: StdMutex::new(ReviewLayoutFixture::default()),
             #[cfg(test)]
             join_history_receive_edge: StdMutex::new(None),
             #[cfg(test)]

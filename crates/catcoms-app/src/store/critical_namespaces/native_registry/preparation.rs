@@ -82,6 +82,12 @@ impl NativeRegistryHandler {
         use super::super::{pending_join_codec as grammar, shared_history_namespace::Opening};
         if self
             .lifecycle()
+            .is_some_and(|handler| handler.accepts_linked_review_replay())
+        {
+            return grammar::parse_linked_review_receive_family(plain, domain);
+        }
+        if self
+            .lifecycle()
             .is_some_and(|handler| handler.accepts_rejoin_startup())
         {
             return grammar::parse_native_review_startup(plain, domain, executing)

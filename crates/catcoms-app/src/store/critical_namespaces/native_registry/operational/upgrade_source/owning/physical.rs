@@ -728,14 +728,25 @@ impl Physical {
         })
     }
 
-    pub(super) fn attach_recovered_rejoin<R: CryptoRngCore>(
+    pub(super) fn attach_recovered_rejoin<T: catcoms_rt::MeshTransport, R: CryptoRngCore>(
         &self,
-        inputs: &mut Option<JoinedRuntimeInputs<catcoms_net::MeshService, R>>,
-        output: &mut Option<catcoms_sync::ClosedV2JoinedNode<catcoms_net::MeshService, R>>,
+        inputs: &mut Option<JoinedRuntimeInputs<T, R>>,
+        output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
     ) -> Result<(), AppError> {
         let store = self.current()?.checked_store()?;
         store
             .with_installed_rejoin_mut(|original| original.attach(store, inputs, output))?
+            .ok_or_else(refused)
+    }
+
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(super) fn linked_review_fixture_files(
+        &self,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        let store = self.current()?.checked_store()?;
+        store
+            .with_installed_rejoin(|original| original.linked_review_fixture_files(store, rng))?
             .ok_or_else(refused)
     }
 
@@ -752,6 +763,7 @@ impl Physical {
             original.prepare_tcp(store)
         })? {
             Some(seed) => seed,
+            None if self.handler.accepts_linked_review_replay() => return Err(refused()),
             None => store.recovered_join_transport_seed(data)?,
         };
         if mount.is_cancelled() {

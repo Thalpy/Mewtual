@@ -14,7 +14,7 @@ pub(super) const VERSION: u32 = 1;
 
 /// Successor JOIN or ID9 declarations preserve these original descriptor
 /// bytes. The framed catalog changes on either operation.
-fn descriptor(
+pub(super) fn descriptor(
     layout: CurrentLayoutData,
     joined: &[u8],
     registry: &[u8],
@@ -45,13 +45,15 @@ pub(in crate::store) fn marker_data(
     vault_key: &[u8; 32],
     descriptor: &[u8],
 ) -> Result<[u8; 32], AppError> {
-    if descriptor.len() != 32 {
-        return Err(refused());
-    }
-    let key = Zeroizing::new(blake3::derive_key(
-        "catcoms/private-chat-v2-review-receiver-marker-key/v1",
-        vault_key,
-    ));
+    let key_domain = if descriptor.len() == 32 {
+        "catcoms/private-chat-v2-review-receiver-marker-key/v1"
+    } else {
+        // Only the linked catalog parser can put this whole descriptor in a
+        // selected receiver. Its marker cannot authenticate a v1 journal.
+        super::rejoin_namespace::ReviewPredecessorData::decode(descriptor)?;
+        "catcoms/private-chat-v2-review-receiver-marker-key/v2"
+    };
+    let key = Zeroizing::new(blake3::derive_key(key_domain, vault_key));
     Ok(*blake3::keyed_hash(&key, descriptor).as_bytes())
 }
 

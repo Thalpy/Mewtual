@@ -68,6 +68,7 @@ pub(in crate::store) struct JoinedPinDeclaration {
 pub(in crate::store) struct ColdJoinedSelection {
     current: File,
     bytes: Zeroizing<Vec<u8>>,
+    linked_catalog: Option<rejoin::InstalledCatalogWitness>,
     directory: GovernanceDirectoryCapture,
     original_leaves: Option<(OpenedArchiveObject, VerifiedGovernanceNative)>,
     index: SelectedPinIndex,
@@ -93,6 +94,7 @@ pub(in crate::store) struct SelectedPinIndex {
 struct ColdPendingCatalog {
     current: OpenedArchiveObject,
     directory: GovernanceDirectoryCapture,
+    linked_catalog: Option<rejoin::InstalledCatalogWitness>,
     _fee: CatalogReadReservation,
 }
 
@@ -110,15 +112,23 @@ impl ColdPendingCatalog {
             critical_namespaces::Slot::Stage.name(),
         )?)?;
         let (file, raw) = &self.current;
+        let identity = session_id(file).map_err(io)?;
         if let Some(rejoin) = rejoin_catalog {
-            return rejoin.require_replaced_current(store, session_id(file).map_err(io)?, raw);
+            if self.linked_catalog.is_some() {
+                return Err(denied());
+            }
+            return rejoin.require_replaced_current(store, identity, raw);
         }
         exact_held(
             &fixed(store, false, critical_namespaces::Slot::Current.name())?,
             file,
-            session_id(file).map_err(io)?,
+            identity,
             raw,
-        )
+        )?;
+        if let Some(linked) = &self.linked_catalog {
+            linked.require_current_data(store, identity, raw)?;
+        }
+        Ok(())
     }
 }
 
@@ -186,6 +196,14 @@ impl ColdJoinedSelection {
         absent(&stage_path)?;
         store.require_governance_directory_matches_root_if_mounted(&self.directory)?;
         self.index.require(store)?;
+        if let Some(linked) = &self.linked_catalog {
+            store.require_no_linked_review_declaration_debt()?;
+            linked.require_current_data(
+                store,
+                session_id(&self.current).map_err(io)?,
+                &self.bytes,
+            )?;
+        }
         if let Some(shared) = &self.shared_history {
             shared.require(store)?;
         }
@@ -222,6 +240,22 @@ impl ColdJoinedSelection {
 }
 
 impl ServerStore {
+    fn require_no_linked_review_declaration_debt(&self) -> Result<(), AppError> {
+        self.require_no_prior_governance_declaration_debts()?;
+        review_hold::require_no_scratch(self)?;
+        review_receive::require_no_claim_stage(self)?;
+        absent(&fixed(self, false, shared_history::CLAIM_STAGE_NAME)?)?;
+        rejoin::require_no_rejoin_catalog_stage(self)
+    }
+
+    pub(in crate::store) fn uses_linked_review_replay(&self) -> bool {
+        self.current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|handler| handler.lifecycle())
+            .is_some_and(|handler| handler.accepts_linked_review_replay())
+    }
+
     pub(in crate::store) fn uses_joined_pin_layout(&self) -> bool {
         self.current_layout_policy
             .as_ref()
@@ -243,6 +277,12 @@ impl ServerStore {
     pub(in crate::store) fn select_joined_pin_catalog(
         &self,
     ) -> Result<ColdJoinedSelection, AppError> {
+        if self.uses_linked_review_replay() {
+            // The reader handles an already covered successor. Any unresolved
+            // declaration keeps its fixed names for its own migration opener.
+            self.require_no_linked_review_declaration_debt()?;
+            return self.select_joined_pin_catalog_with(None);
+        }
         let supports_review = self
             .current_layout_policy
             .as_ref()
@@ -323,6 +363,18 @@ impl ServerStore {
         let index_path = fixed(self, false, INDEX_NAME)?;
         let (current, raw) = inventory.current.ok_or_else(denied)?;
         let key = Zeroizing::new(self.keys.db_key()?);
+        let linked_catalog = if self.uses_linked_review_replay() {
+            if warm.is_some() || inventory.seed.is_some() || inventory.stage.is_some() {
+                return Err(denied());
+            }
+            Some(rejoin::InstalledCatalogWitness::capture_linked(
+                self,
+                &key,
+                (&current, &raw),
+            )?)
+        } else {
+            None
+        };
         let directory = inventory.directory;
         let opening = self.shared_history_opening();
         let (shared_history, review_hold, review_decision, review_receive, review_receive_declared) =
@@ -567,7 +619,11 @@ impl ServerStore {
                     &directory,
                     (&current, &raw),
                     index_fee,
-                    None,
+                    if linked_catalog.is_some() {
+                        pending::Selection::SelectedOnly
+                    } else {
+                        pending::Selection::Recover
+                    },
                 )?
             };
             (current, raw, None, index)
@@ -578,6 +634,7 @@ impl ServerStore {
         let value = ColdJoinedSelection {
             current,
             bytes,
+            linked_catalog,
             directory,
             original_leaves,
             index,
@@ -678,6 +735,17 @@ impl ServerStore {
         if let Some(pending) = selected.index.pending.as_mut() {
             pending.finish_core()?;
         }
+        if selected.linked_catalog.is_some()
+            && selected
+                .index
+                .pending
+                .as_ref()
+                .ok_or_else(denied)?
+                .registration_data()?
+                .is_none()
+        {
+            return Err(denied());
+        }
         selected.require(self)?;
         if selected.index.pending.is_some() {
             let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
@@ -690,6 +758,7 @@ impl ServerStore {
             selected.index.cold_catalog = Some(ColdPendingCatalog {
                 current: (selected.current, selected.bytes),
                 directory: selected.directory,
+                linked_catalog: selected.linked_catalog,
                 _fee: fee,
             });
         }

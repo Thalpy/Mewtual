@@ -14,10 +14,15 @@ membership changes. It checks that proof before writing a new membership
 record. A selected removal can still retire the row when a final proof
 check fails. The ordinary reader and writer use the original catalog format.
 
-A genuine linked-vault restart and migration are still pending. They must
-cover missing and replaced predecessor files, an unchanged A2 after a later
-Add, and retirement after a late failure. Existing A2 vaults without the
-receiver descriptor continue to defer provisioning.
+An explicit test opener can restore an already selected linked review
+catalog. It requires the exact retained birth file before joining the
+normal native A2 lifecycle. The new fixture exercises the real rejoin,
+missing and replaced predecessor files, and later removal. The production
+writer and recovery from an interrupted migration are still pending.
+Existing A2 vaults without the receiver descriptor defer provisioning.
+The linked fixture and the direct-format startup control both passed in
+the focused Windows native run. Two additional App tests passed for
+the exact encrypted predecessor binding and retained physical file.
 
 Three focused App tests and two desktop-native tests passed. The native
 tests exercise the existing direct-format A2 startup, later removal, and

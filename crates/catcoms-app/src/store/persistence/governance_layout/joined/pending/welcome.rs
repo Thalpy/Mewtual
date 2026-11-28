@@ -490,6 +490,10 @@ impl ClosedOutcome {
 }
 
 impl RecoveredWelcome {
+    pub(super) fn has_selected_outcome(&self) -> bool {
+        self.outcome.is_some()
+    }
+
     pub(super) fn encode_member_successor(
         &self,
         store: &ServerStore,

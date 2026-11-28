@@ -255,6 +255,28 @@ impl NativeTextJoinedStorage {
         Ok(opened)
     }
 
+    /// Exercise the explicit selected linked replay profile in the native
+    /// fixture. Default startup continues to refuse this catalog variant.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub fn open_for_test_linked_rejoin_review(
+        directory: &std::path::Path,
+        secret: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            pending: None,
+            recovered_tcp: None,
+            index: upgrade_source::owning::Store::open_linked_rejoin_review(
+                directory,
+                secret,
+                rng,
+                current,
+                Self::opening_policy()?,
+            )?,
+        })
+    }
+
     pub fn row_count_data(&self) -> Result<usize, AppError> {
         self.index.native_row_count_data()
     }

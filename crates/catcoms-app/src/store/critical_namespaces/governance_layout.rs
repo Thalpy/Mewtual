@@ -376,6 +376,9 @@ impl PreparedV2GovernanceLayoutStore {
             .map_err(|_| refused())?
             .is_none();
         if missing {
+            if store.uses_linked_review_replay() {
+                return Err(refused());
+            }
             let inventory=crate::store::persistence::native_registry::lifecycle::governed::NativeGovernanceInventory::capture(store,policy.native_pool.as_ref().ok_or_else(refused)?)?;
             inventory.require_original_catalog(store)?;
             let original = Zeroizing::new(inventory.catalog().to_vec());
@@ -589,11 +592,15 @@ impl PreparedV2GovernanceLayoutStore {
         // Namespace5 after 4 (or already present before it): declared only when this opener
         // carries the concrete member handler, serially after governance's own debt drained.
         // Declaring 5 here grants nothing to governance and needs nothing from it.
-        store.retry_member_outbox_layout_declaration(
-            &mut self.member_declaration,
-            &mut self.member_declaration_fee,
-            rng,
-        )?;
+        if store.uses_linked_review_replay() {
+            store.validate_mounted_member_outbox_layout()?;
+        } else {
+            store.retry_member_outbox_layout_declaration(
+                &mut self.member_declaration,
+                &mut self.member_declaration_fee,
+                rng,
+            )?;
+        }
         store.initialize_current_lineage_index()?;
         store.validate_mounted_governance_layout()?;
         self.complete = true;

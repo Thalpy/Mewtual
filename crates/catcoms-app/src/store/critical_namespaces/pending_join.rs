@@ -330,6 +330,9 @@ impl ServerStore {
         read.validate(&policy.pool, READ_FEE)?;
         let current = self.read_pending_join_catalog_slot(Slot::Current, &read)?;
         let stage = self.read_pending_join_catalog_slot(Slot::Stage, &read)?;
+        if self.uses_linked_review_replay() && stage.is_some() {
+            return Err(refused());
+        }
         let (selected, settle) = match (&current, &stage) {
             (Some((_, current)), None) => (current.clone(), Settle::None),
             (Some((_, current)), Some((_, stage))) if current.digest == stage.digest => {

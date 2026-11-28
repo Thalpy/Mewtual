@@ -347,7 +347,7 @@ fn installed_rejoin_catalog_binding_requires_the_exact_encrypted_birth_frame() {
         let exact = *blake3::hash(direct).as_bytes();
         assert!(matches!(
             rejoin::inspect_installed_catalog_binding(&key, direct, &VAULT).unwrap(),
-            rejoin::InstalledCatalogBindingData::Direct(digest) if digest == exact
+            rejoin::InstalledCatalogBindingData::Direct
         ));
         assert_eq!(
             rejoin::selected_frame_digest(&key, direct, &VAULT).unwrap(),
@@ -365,6 +365,29 @@ fn installed_rejoin_catalog_binding_requires_the_exact_encrypted_birth_frame() {
             .unwrap()
     };
     let plain = child(generation, descriptor);
+    let linked = grammar::parse_linked_review_receive_family(&plain, &VAULT).unwrap();
+    let linked_descriptor = linked.review_receive_payload.unwrap();
+    assert!(linked.rejoin_payload.is_some());
+    assert_eq!(linked.count, 0);
+    assert!(linked.join_version.is_none());
+    assert_ne!(
+        review::marker_data(&key, linked_descriptor).unwrap(),
+        review::marker_data(&key, descriptor).unwrap(),
+    );
+    assert!(review::marker_data(&key, &linked_descriptor[1..]).is_err());
+    assert!(grammar::parse_linked_review_receive_family(&born, &VAULT).is_err());
+    assert!(grammar::parse_linked_review_receive_family(&pre_review, &VAULT).is_err());
+    assert!(grammar::parse_review_receive_family(&pre_review, &VAULT, true).is_ok());
+    assert!(grammar::parse_linked_review_receive_family(&plain, &[0xee; 32]).is_err());
+    assert!(grammar::parse_linked_review_receive_family(
+        &child(generation - 1, descriptor),
+        &VAULT
+    )
+    .is_err());
+    assert!(
+        grammar::parse_linked_review_receive_family(&child(generation, &[0x44; 32]), &VAULT)
+            .is_err()
+    );
     let extended = seal(&plain);
     let rejoin::InstalledCatalogBindingData::ReviewSuccessor(parent) =
         rejoin::inspect_installed_catalog_binding(&key, &extended, &VAULT).unwrap()

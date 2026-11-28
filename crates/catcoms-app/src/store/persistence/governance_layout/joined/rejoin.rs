@@ -14,6 +14,12 @@ use catcoms_sync::SelectedRejoinRemoval;
 const REJOIN_STAGE: &str = "chat-critical-namespaces.rejoin.stage";
 
 mod pending;
+pub(super) use pending::InstalledCatalogWitness;
+
+pub(super) fn require_no_rejoin_catalog_stage(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, REJOIN_STAGE)?)
+}
+
 pub(super) fn require_no_rejoin_journals(store: &ServerStore) -> Result<(), AppError> {
     pending::require_unstarted(store)
 }
@@ -267,7 +273,12 @@ impl ServerStore {
             registration,
             removal,
             inventory,
-            rejoin_namespace::selected_frame_digest,
+            |key, frame, domain, linked| {
+                if linked.is_some() {
+                    return Err(denied());
+                }
+                rejoin_namespace::selected_frame_digest(key, frame, domain)
+            },
         )
     }
 
@@ -279,7 +290,12 @@ impl ServerStore {
         registration: NativeTextJoinedRegistrationData,
         removal: SelectedRejoinRemoval,
         inventory: &UpgradeInventory,
-        authenticate: impl FnOnce(&[u8; 32], &[u8], &[u8; 32]) -> Result<T, AppError>,
+        authenticate: impl FnOnce(
+            &[u8; 32],
+            &[u8],
+            &[u8; 32],
+            Option<&InstalledCatalogWitness>,
+        ) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
         inventory.require(self)?;
         self.require_recovered_joined_removal(registration, removal)?;
@@ -301,7 +317,12 @@ impl ServerStore {
                 3 * critical_namespaces::pending_join_codec::MAX_CATALOG_FRAMED + 16 * 1024,
             )?;
             let key = Zeroizing::new(self.keys.db_key()?);
-            let auth = authenticate(&key, recorded, &self.chat_vault_domain()?)?;
+            let auth = authenticate(
+                &key,
+                recorded,
+                &self.chat_vault_domain()?,
+                catalog.linked_catalog.as_ref(),
+            )?;
             let selected = fixed(self, false, critical_namespaces::Slot::Current.name())?;
             let (writable, opened) = open_exact_write(&selected, WriteMode::Existing)?;
             if opened != identity {

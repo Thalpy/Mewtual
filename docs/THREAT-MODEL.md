@@ -94,6 +94,15 @@ review outputs. The unauthenticated outer length classifies torn
 scratch writes. It grants no authority to select a catalog. Complete
 claims with invalid authentication are preserved.
 
+An explicit fixture profile tests opening a previously selected linked
+recipient catalog after A2. It authenticates the one-entry insertion
+and the old encrypted catalog digest, and holds the same OS predecessor
+file through native replay and later row checks. The fixture requires the
+already selected original pin, Welcome outcome and covered A2 files. It
+refuses older catalog and index repair at open. Replaying A1 uses an
+isolated local graph and grants no TCP or fresh rejoin capability. The
+production reader continues to refuse this profile's catalog version.
+
 A joined holder serves removed-member review only to the authenticated
 transport peer from the pinned founder's original invite. It also
 verifies the current Founder Admission and the exact historical

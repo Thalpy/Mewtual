@@ -26,6 +26,7 @@ pub use received::{
     NativeTextRejoinIndexReceipt, NativeTextRejoinOutcomeReceipt, NativeTextRejoinPrefixReceipt,
     NativeTextRejoinReceivedReceipt, NativeTextRejoinWelcomeStatus,
 };
+pub(in crate::store::persistence::governance_layout::joined) use replay_catalog::InstalledCatalogWitness;
 use replay_catalog::{InstalledReplayCatalog, RejoinReadCatalog};
 
 const ATTEMPT: &str = "chat-critical-namespaces.rejoin-attempt.bin";

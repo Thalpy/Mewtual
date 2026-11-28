@@ -214,6 +214,15 @@ When a rejoin Stage or other rejoin evidence already exists, startup
 defers the new receiver. The retired owner can reopen and select its
 original rejoin Stage against the unchanged catalog.
 
+The installed A2 migration fixture can open a fully selected linked
+receiver descriptor. The link binds the exact earlier encrypted Current,
+its generation and the receiver scope. Its marker and manifest derive
+separate keys from that whole descriptor. The fixture keeps the original
+predecessor file through recovery and later native work. It uses the
+covered replacement's existing Welcome, prefix and Index4. Default
+startup continues to use the existing catalog forms. The production
+migration writer and its claim recovery are still pending.
+
 The selector uses the original genesis pin and vault for each group's stable
 identity. It keeps an exact ordinal chain and each case's latest covered
 decision. A gap reports the next required sequence. An exact duplicate

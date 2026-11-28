@@ -37,12 +37,16 @@ pub(super) type Atoms = (
 pub(super) struct NativeRowBudget {
     budget: NativeUiInvocationBudget,
     instance: u64,
+    #[cfg(test)]
+    review_layout_fixture: ReviewLayoutFixture,
 }
 impl NativeRowBudget {
     pub(super) async fn capture(state: &AppState) -> Self {
         Self {
             budget: state.servers.lock().await.native_budget(),
             instance: state.next_server_instance.fetch_add(1, Ordering::Relaxed),
+            #[cfg(test)]
+            review_layout_fixture: *state.native_text.review_layout_fixture.lock().unwrap(),
         }
     }
 }
@@ -121,15 +125,29 @@ impl Bootstrap {
                 }
                 Self::Existing => {
                     let result = (|| {
-                        let current = current_policy().map_err(|_| FAILED)?;
                         const EXISTING: &str = "Could not unlock the existing Chat V2 vault.";
-                        let mut storage = NativeTextJoinedStorage::open_for_native_startup(
-                            directory, secret, &mut rng, current,
-                        )
-                        .map_err(|_| EXISTING)?;
+                        let open = |rng: &mut OsCryptoRng| {
+                            let current = current_policy().map_err(|_| FAILED)?;
+                            #[cfg(test)]
+                            if row.review_layout_fixture == ReviewLayoutFixture::LinkedRejoin {
+                                return NativeTextJoinedStorage::open_for_test_linked_rejoin_review(
+                                    directory, secret, rng, current,
+                                )
+                                .map_err(|_| EXISTING);
+                            }
+                            NativeTextJoinedStorage::open_for_native_startup(
+                                directory, secret, rng, current,
+                            )
+                            .map_err(|_| EXISTING)
+                        };
+                        let mut storage = open(&mut rng)?;
                         // A founder can need two successive declarations.
                         // A joined vault needs at most its recipient journal.
                         for _ in 0..2 {
+                            #[cfg(test)]
+                            if row.review_layout_fixture != ReviewLayoutFixture::Normal {
+                                break;
+                            }
                             let changed = storage
                                 .select_review_storage_before_founder_startup(&mut rng)
                                 .map_err(|_| EXISTING)?
@@ -142,13 +160,7 @@ impl Bootstrap {
                             // The write used the original exclusive vault
                             // mount. Transfer no source when replacing it.
                             drop(storage);
-                            storage = NativeTextJoinedStorage::open_for_native_startup(
-                                directory,
-                                secret,
-                                &mut rng,
-                                current_policy().map_err(|_| FAILED)?,
-                            )
-                            .map_err(|_| EXISTING)?;
+                            storage = open(&mut rng)?;
                         }
                         match storage.row_count_data().map_err(|_| EXISTING)? {
                             0 => {

@@ -10,7 +10,12 @@ use catcoms_wire::{Decoder, Encoder};
 use zeroize::Zeroizing;
 
 mod replay;
+#[cfg(any(test, feature = "native-chat-test-hooks"))]
+pub(in crate::store) use replay::seal_test_linked_review_catalog;
 pub(in crate::store) use replay::{inspect_installed_catalog_binding, InstalledCatalogBindingData};
+pub(in crate::store::critical_namespaces) use replay::{
+    ReviewPredecessorData, LINKED_REVIEW_VERSION,
+};
 
 pub(super) const ID: u32 = 9;
 pub(super) const VERSION: u32 = 1;
