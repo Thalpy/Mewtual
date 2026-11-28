@@ -1,5 +1,21 @@
 # Mewtual; Handover
 
+## Combined focused Chat V2 history and vault recovery
+
+At combined commit 5153b2ac, all 17 focused Windows App tests passed.
+They cover the funded 80-peer responder limit, original sweep approval,
+mutually exclusive storage claims, both indexed JOIN Stage formats,
+and the exact ordinary history relay on real TCP. The range case
+retains the registered Welcome and archive Head, retires a verified
+duplicate Stage, and cold-reopens all 18 matching signed originals.
+The mounted passive case uses an already connected peer with a
+temporary proof. The range and passive modes still have separate
+authority checks.
+
+The same build passes the governing Welcome reproof test with the
+bounded test-thread stack. Broader native partition acceptance,
+cross-profile review migration, and full release gates are still pending.
+
 ## Stream the checked governing prefix during founder restore
 
 Cold founder recovery replays selected signed Add and Remove records in

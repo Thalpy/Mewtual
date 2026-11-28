@@ -13,6 +13,7 @@ use catcoms_rt::{Clock, SystemClock};
 use std::cell::Cell;
 use std::time::Duration;
 
+mod dense_governance;
 mod indexed_relay;
 mod review_projection;
 mod warm_review_authority;
@@ -126,6 +127,11 @@ fn mounted_passive_discovery_grants_only_ordinary_history_on_the_original_tcp() 
 }
 
 #[test]
+fn mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder() {
+    run_mounted_successor(MountedSuccessor::PassiveIndexedRelay);
+}
+
+#[test]
 fn mounted_history_discovers_disconnected_originals_and_covers_their_archive() {
     run_mounted_successor(MountedSuccessor::MissedHistory);
 }
@@ -214,6 +220,7 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountedSuccessor {
     PassiveRelay,
+    PassiveIndexedRelay,
     OfflineDelivery,
     IndexedRelay(IndexedRelayFixture),
     MissedHistory,
@@ -525,6 +532,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action))) => 0xe880,
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges))) => 0xe890,
         (false, Some(MountedSuccessor::PassiveRelay)) => 0xe8a0,
+        (false, Some(MountedSuccessor::PassiveIndexedRelay)) => 0xe8b0,
         (false, Some(MountedSuccessor::Remove)) => 0xe790,
         (false, Some(MountedSuccessor::RemovedReview)) => 0xe830,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
@@ -581,7 +589,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         crate::store::NativeTextInvitePacketData::decode(saved.packet_bytes_data()).unwrap();
     let anchor = &invite.binding().spec_data().anchor;
     let dir = tempfile::tempdir().unwrap();
-    let (vault, budget) = selected_joined(dir.path());
+    let passive_indexed = successor == Some(MountedSuccessor::PassiveIndexedRelay);
+    let (vault, budget) = if passive_indexed {
+        super::super::super::tests::selected_indexed_joined(dir.path(), true)
+    } else {
+        selected_joined(dir.path())
+    };
     let original = vault
         .capture_native_sources::<catcoms_net::MeshService, rand_chacha::ChaCha20Rng>(
             policy().prepare().unwrap(),
@@ -1397,6 +1410,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 MountedSuccessor::OfflineDelivery
                     | MountedSuccessor::IndexedRelay(_)
                     | MountedSuccessor::PassiveRelay
+                    | MountedSuccessor::PassiveIndexedRelay
             )
         ) {
             let create = original.action_id_data();
@@ -2265,13 +2279,32 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         assert_eq!(std::fs::read(&stage).unwrap(), saved_stage);
         std::fs::rename(&registration_parked, &outcome_path).unwrap();
     }
-    let mut cold = crate::store::NativeTextJoinedStorage::open_for_native_startup(
-        dir.path(),
-        SECRET,
-        &mut rng,
-        current_policy(),
-    )
-    .unwrap();
+    use crate::store::NativeTextJoinedStorage;
+    fn open_holder(
+        path: &std::path::Path,
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+        indexed: bool,
+    ) -> NativeTextJoinedStorage {
+        if indexed {
+            NativeTextJoinedStorage::open_for_ranges_native_startup(
+                path,
+                SECRET,
+                rng,
+                current_policy(),
+            )
+        } else {
+            NativeTextJoinedStorage::open_for_native_startup(path, SECRET, rng, current_policy())
+        }
+        .unwrap()
+    }
+    let mut cold = open_holder(dir.path(), &mut rng, passive_indexed);
+    if passive_indexed {
+        use crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat;
+        cold.actual_store_for_test()
+            .unwrap()
+            .require_mounted_indexed_history_format(IndexedArchiveFormat::RangesV2)
+            .unwrap();
+    }
     assert_eq!(cold.row_count_data().unwrap(), 1);
     assert_eq!(std::fs::read(&index).unwrap(), saved_stage);
     assert!(!stage.exists());
@@ -4085,7 +4118,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .unwrap().connect_for_contact_approval(&scheduler, third_selection.capture_contact_consent().unwrap()).await.unwrap()
                 };
                 let proof = connect().await;
-                let proof = if successor == MountedSuccessor::PassiveRelay {
+                let proof = if matches!(
+                    successor,
+                    MountedSuccessor::PassiveRelay | MountedSuccessor::PassiveIndexedRelay
+                ) {
                     // Authorize the actual TCP connection without installing a
                     // manual or persisted history approval on either row.
                     drop(proof);
@@ -4830,13 +4866,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(ui.is_some(), "refusal preserves the same paid caller capture for outside-guard disposal");
             }
             drop((mounted_sources, mounted_vault, third, third_vault));
-            let storage = crate::store::NativeTextJoinedStorage::open_for_native_startup(
-                dir.path(),
-                SECRET,
-                &mut history_rng,
-                current_policy(),
-            )
-            .unwrap();
+            let storage = open_holder(dir.path(), &mut history_rng, passive_indexed);
             assert_eq!(
                 storage.recovered_join_registration_data().unwrap(),
                 Some(registration)
