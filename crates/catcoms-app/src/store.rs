@@ -127,7 +127,7 @@ pub use critical_namespaces::{
 };
 pub use critical_namespaces::{
     NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
-    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 pub use critical_namespaces::{
     NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberSaveJob,

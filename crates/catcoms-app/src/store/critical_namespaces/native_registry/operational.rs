@@ -68,7 +68,7 @@ pub use sources::{
 };
 pub use sources::{
     NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
-    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 mod ui_state;
 mod work_retirement;

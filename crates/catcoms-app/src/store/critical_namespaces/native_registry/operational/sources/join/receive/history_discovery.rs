@@ -205,6 +205,19 @@ impl NativeTextJoinedHistoryPage {
         self.query.is_current(&self.query.row)
     }
 
+    /// Wait for the original contact approval, request scope or connection
+    /// to retire. A new connection to the same peer cannot wake this page.
+    pub async fn retired(&self) {
+        if !self.is_current_cached() {
+            return;
+        }
+        let mut signal = self.query.signal.clone();
+        tokio::select! {
+            _ = signal.cancelled() => {},
+            _ = self.query.connection.revoked() => {},
+        }
+    }
+
     #[cfg(feature = "native-chat-test-hooks")]
     #[doc(hidden)]
     pub fn current_checks_for_test(&self) -> (bool, bool, bool) {

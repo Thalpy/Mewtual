@@ -5,13 +5,16 @@ use catcoms_app::store::{
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
     NativeTextJoinedDependencyExchange, NativeTextJoinedDependencyResponse,
     NativeTextJoinedHistoryPage, NativeTextReviewApprovalStatus, NativeTextReviewHeaderPollStatus,
-    NativeTextReviewHeaderStatus, MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+    NativeTextReviewHeaderStatus, MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES,
+    NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 use catcoms_replication::chat::{owner_bodies::ReviewStreamEntryId, ActionId};
 use catcoms_rt::TransportError;
 use catcoms_sync::V2_MEMBER_CONTACT_BYTES;
 use std::collections::VecDeque;
+use std::future::Future;
 use std::ops::RangeInclusive;
+use std::pin::Pin;
 use std::time::Duration;
 use tokio::task::JoinSet;
 
@@ -34,6 +37,7 @@ const ARCHIVE_ANCESTRY_MS: u64 = 45_000;
 const EXACT_ENTRY_MS: u64 = 15_000;
 const MAX_EXACT_TURNS_BEFORE_DISCOVERY: u8 = 2;
 const MAX_RETAINED_PEER_PAGES: usize = 8;
+const REPLAY_WAITER_BYTES: usize = 1024;
 
 struct ReviewPollSchedule {
     due: u64,
@@ -167,6 +171,17 @@ struct ParkedOriginal {
     work: ParkedWork,
     deadline: u64,
     first_slice_ready: bool,
+    row_wait: Option<ReplayRowWait>,
+}
+
+type ReplayRowWait = Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send>>;
+
+fn box_replay_row_wait<F>(waiting: F) -> ReplayRowWait
+where
+    F: Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send + 'static,
+{
+    const { assert!(size_of::<F>() <= REPLAY_WAITER_BYTES) };
+    Box::pin(waiting)
 }
 
 /// One paid lane either holds the exact wire response pending local
@@ -359,6 +374,18 @@ impl PeerSweep {
     }
 }
 
+type ExactTurn = (PeerSweep, Option<ParkedOriginal>);
+
+fn spawn_exact_turn<F>(tasks: &mut JoinSet<ExactTurn>, turn: F)
+where
+    F: Future<Output = ExactTurn> + Send + 'static,
+{
+    // The row pays for one future and its executor bookkeeping. The sweep
+    // moves into this slot, retaining the same page and receipt payments.
+    const { assert!(size_of::<F>() + 1024 + REPLAY_WAITER_BYTES <= NATIVE_HISTORY_EXACT_TURN_BYTES) };
+    tasks.spawn(turn);
+}
+
 pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
     let server_table::NativeSelection::Joined(row) = &source.selection else {
         return;
@@ -374,31 +401,38 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     // lane has its own paid lower slot and retains the original route.
     let mut inventory = JoinSet::new();
     let mut inventory_peer = None;
+    let mut exact = JoinSet::new();
+    let mut exact_peer = None;
     let mut review_schedule = ReviewPollSchedule::new(SystemClock.monotonic_ms());
     let mut review_contact = None;
     let mut review_frozen = false;
     let mut approvals = ApprovalSweep::default();
-    let mut peer_turn_finished = false;
     loop {
         let first_slice = replay
             .as_mut()
             .is_some_and(|(_, original)| std::mem::take(&mut original.first_slice_ready));
-        let peer_just_finished = std::mem::take(&mut peer_turn_finished);
-        let delay = if first_slice || (peer_just_finished && SystemClock.monotonic_ms() >= peer_due)
-        {
-            // A newly authenticated original can start one bounded replay
-            // slice immediately. A completed slow peer turn already used
-            // its pacing interval. Neither shortcut spins on an idle row.
+        let delay = if first_slice {
             Duration::ZERO
         } else if replay.is_some() {
             REPLAY_TURN
         } else {
             TURN
         };
-        tokio::select! {
+        let completed = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(delay) => {}
+            completed = exact.join_next(), if exact_peer.is_some() => completed,
+            _ = SystemClock.sleep(delay) => None,
+        };
+        if let Some(completed) = completed {
+            exact_peer = None;
+            if let Ok((sweep, parked)) = completed {
+                if let Some(parked) = parked {
+                    replay = Some((sweep, parked));
+                } else {
+                    peers.push_back(sweep);
+                }
+            }
         }
         let state = app.state::<AppState>();
         if let Some(finished) = inventory.try_join_next() {
@@ -486,13 +520,16 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             let updated = with_row_until(
                 &state,
                 source,
-                (Some(local_turn_deadline()), TURN),
+                (Some(local_turn_deadline()), TURN, None),
                 move |original, row, _, scope| {
                     original.maintain_archive_relay_catalogue(&row, channel, &scope)
                 },
             )
             .await;
-            let delay = if matches!(updated, None | Some(Ok(false))) {
+            // Continue a catalogue that made bounded progress. A missed
+            // admission takes the cooldown so maintenance does not keep
+            // rejoining the row queue ahead of exact recovery.
+            let delay = if matches!(updated, Some(Ok(false))) {
                 0
             } else {
                 RETRY_MS
@@ -505,6 +542,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             .chain(founder_outbox.map(|founder| (founder, false)))
         {
             if inventory_peer != Some((peer, archive))
+                && exact_peer != Some((peer, archive))
                 && !peers
                     .iter()
                     .any(|sweep| sweep.peer == peer && sweep.archive == archive)
@@ -513,8 +551,9 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             }
         }
         let now = SystemClock.monotonic_ms();
-        let can_open_page =
-            peers.iter().filter(|sweep| sweep.page.is_some()).count() < MAX_RETAINED_PEER_PAGES;
+        let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
+            + usize::from(exact_peer.is_some())
+            < MAX_RETAINED_PEER_PAGES;
         if inventory.is_empty() && !review_frozen {
             let ordinary_due = peers.iter().any(|sweep| {
                 sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
@@ -542,7 +581,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let ordinary_due = peers.iter().any(|sweep| {
             sweep
                 .due_turn(now, inventory.is_empty(), can_open_page)
-                .is_some()
+                .is_some_and(|turn| turn != HistoryTurn::Exact || exact_peer.is_none())
         });
         if let Some(contact) = review_contact.as_ref().filter(|_| {
             !review_frozen && now >= approvals.due && !(approvals.owe_ordinary && ordinary_due)
@@ -564,9 +603,11 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             continue;
         }
         let Some((index, kind)) = select_due_turn(
-            peers
-                .iter()
-                .map(|sweep| sweep.due_turn(now, inventory.is_empty(), can_open_page)),
+            peers.iter().map(|sweep| {
+                sweep
+                    .due_turn(now, inventory.is_empty(), can_open_page)
+                    .filter(|turn| *turn != HistoryTurn::Exact || exact_peer.is_none())
+            }),
             &mut exact_turns,
         ) else {
             continue;
@@ -586,14 +627,17 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             });
             continue;
         }
-        let mut parked = None;
-        turn_exact(&state, source, &mut sweep, &mut parked).await;
-        if let Some(parked) = parked {
-            replay = Some((sweep, parked));
-        } else {
-            peers.push_back(sweep);
-            peer_turn_finished = true;
-        }
+        exact_peer = Some((sweep.peer, sweep.archive));
+        sweep
+            .exact_deadline
+            .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
+        let app = app.clone();
+        let source = source.clone();
+        spawn_exact_turn(&mut exact, async move {
+            let mut parked = None;
+            turn_exact(&app.state::<AppState>(), &source, &mut sweep, &mut parked).await;
+            (sweep, parked)
+        });
     }
 }
 
@@ -607,7 +651,7 @@ async fn poll_review_header(
     let observed = with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN),
+        (Some(local_turn_deadline()), TURN, None),
         move |original, row, _, scope| {
             original.review_header_contact_scope(&row, check_tip, &scope)
         },
@@ -634,7 +678,7 @@ async fn poll_review_header(
             let card = with_row_until(
                 state,
                 source,
-                (Some(local_turn_deadline()), TURN),
+                (Some(local_turn_deadline()), TURN, None),
                 |original, row, _, scope| original.sign_member_contact(&row, &scope).ok(),
             )
             .await
@@ -650,7 +694,7 @@ async fn poll_review_header(
     let Some(exchange) = with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN),
+        (Some(local_turn_deadline()), TURN, None),
         move |original, row, _, scope| {
             original
                 .prepare_next_review_header(&row, (&card, check_tip), scope, &mut OsCryptoRng)
@@ -668,7 +712,7 @@ async fn poll_review_header(
     let selected = with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN),
+        (Some(local_turn_deadline()), TURN, None),
         move |original, row, _, scope| {
             original.select_review_delivery_header(&row, response, &scope, &mut OsCryptoRng)
         },
@@ -692,7 +736,7 @@ async fn poll_review_approval(
     let prepared = with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN),
+        (Some(local_turn_deadline()), TURN, None),
         move |original, row, _, scope| {
             original.prepare_next_review_approval(
                 &row,
@@ -725,7 +769,7 @@ async fn poll_review_approval(
         let status = with_row_until(
             state,
             source,
-            (Some(local_turn_deadline()), TURN),
+            (Some(local_turn_deadline()), TURN, None),
             move |original, row, _, scope| {
                 original.select_review_delivery_approval(&row, response, &scope, &mut OsCryptoRng)
             },
@@ -760,7 +804,7 @@ async fn reconcile_archive_change(
     with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN),
+        (Some(local_turn_deadline()), TURN, None),
         move |original, row, local, scope| {
             let selected =
                 original.selected_archive_target_data(&row, channel, change.action, &scope);
@@ -889,7 +933,7 @@ async fn scan_inventory(
     let request = with_row_until(
         state,
         source,
-        (Some(local_turn_deadline()), TURN),
+        (Some(local_turn_deadline()), TURN, None),
         move |original, row, _, scope| match page {
             Some(page) => {
                 original.prepare_history_continuation(&row, &page, scope, &mut OsCryptoRng)
@@ -963,7 +1007,7 @@ async fn scan_inventory(
     let page = with_row_until(
         state,
         source,
-        (Some(deadline), Duration::from_millis(REPLAY_MS)),
+        (Some(deadline), Duration::from_millis(REPLAY_MS), None),
         move |original, row, _, scope| original.open_history_response(&row, reply, &scope),
     )
     .await?;
@@ -1025,10 +1069,15 @@ async fn fetch_entry(
     let request = planned.request.clone();
     let channel = source.channel();
     let check_local = planned.expected.is_none();
-    let Some(fetch) = with_row_until(
+    let observed_page = page.clone();
+    let prepared = with_row_until(
         state,
         source,
-        (ancestry_deadline, TURN),
+        (
+            ancestry_deadline,
+            Duration::from_millis(EXACT_ENTRY_MS),
+            Some(TURN),
+        ),
         move |original, row, _, scope| {
             if !page.is_current_cached() {
                 return Err(V2MemberSaveRefusal::Stale);
@@ -1075,9 +1124,13 @@ async fn fetch_entry(
             }
             .map(Fetch::Request)
         },
-    )
-    .await
-    else {
+    );
+    let fetched = tokio::select! {
+        biased;
+        _ = observed_page.retired() => return Some(EntryResult::Deferred),
+        fetched = prepared => fetched,
+    };
+    let Some(fetch) = fetched else {
         #[cfg(test)]
         eprintln!("chat history exact fetch could not use its original row");
         return Some(EntryResult::LocallyBusy);
@@ -1133,6 +1186,7 @@ async fn fetch_entry(
         },
         deadline: ancestry_deadline.map_or(deadline, |earlier| earlier.min(deadline)),
         first_slice_ready: false,
+        row_wait: None,
     });
     #[cfg(test)]
     if let Some(probe) = probe {
@@ -1162,7 +1216,7 @@ async fn resume_entry(
     source: &Arc<Source>,
     parked: &mut Option<ParkedOriginal>,
 ) -> Option<ReplayOutcome> {
-    let original = parked.as_ref()?;
+    let original = parked.as_mut()?;
     let remaining = original.deadline.saturating_sub(SystemClock.monotonic_ms());
     if remaining == 0
         || matches!(&original.work, ParkedWork::Reply { response, .. } if !response.is_current_cached())
@@ -1170,10 +1224,18 @@ async fn resume_entry(
         *parked = None;
         return Some(ReplayOutcome::Deferred(None));
     }
-    // Acquire both before moving the paid continuation. Contention must
-    // preserve it while foreground history or signing uses this row.
+    // Keep the original queue registration with the paid continuation
+    // across pacing turns. Once a permit is acquired, native capture still
+    // uses the remainder of this short turn.
     let admitted = tokio::time::timeout(Duration::from_millis(remaining).min(TURN), async {
-        let permit = source.member_work.foreground(source.negative()).await?;
+        let waiting = original.row_wait.get_or_insert_with(|| {
+            let member_work = source.member_work.clone();
+            let scope = source.negative();
+            box_replay_row_wait(async move { member_work.foreground(scope).await })
+        });
+        let permit = waiting.as_mut().await;
+        original.row_wait = None;
+        let permit = permit?;
         let (original, row) = source.capture_joined(state).await?;
         Some((permit, original, row))
     })
@@ -1188,6 +1250,19 @@ async fn resume_entry(
             #[cfg(test)]
             if matches!(&original.work, ParkedWork::Reply { .. }) {
                 state.native_text.join_history_staging_wait.notify_one();
+                let probe = state
+                    .native_text
+                    .join_history_reply_probe
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|probe| probe.action == original.action);
+                if let Some(probe) = probe {
+                    probe
+                        .waiter_retained
+                        .store(original.row_wait.is_some(), Ordering::SeqCst);
+                    probe.staging_retry.wait_once().await;
+                }
             }
             return None;
         }
@@ -1297,7 +1372,7 @@ fn local_turn_deadline() -> u64 {
 async fn with_row_until<T: Send + 'static>(
     state: &AppState,
     source: &Arc<Source>,
-    (deadline, maximum_wait): (Option<u64>, Duration),
+    (deadline, maximum_wait, capture_limit): (Option<u64>, Duration, Option<Duration>),
     perform: impl FnOnce(
             NativeTextJoinedSelectionPreparation<OsCryptoRng>,
             NativeTextJoinedRowSelection,
@@ -1322,7 +1397,16 @@ async fn with_row_until<T: Send + 'static>(
             {
                 admission_step = "capturing the selected row";
             }
-            match source.try_capture_joined(state).await {
+            // The exact queue may use the original entry deadline, but
+            // native capture must still release its row after a short turn.
+            let capture = source.try_capture_joined(state);
+            let captured = match capture_limit {
+                Some(limit) => tokio::time::timeout(time_remaining(deadline, limit), capture)
+                    .await
+                    .ok()?,
+                None => capture.await,
+            };
+            match captured {
                 Ok((original, row)) => return Some((permit, original, row)),
                 Err(JoinedCaptureRefusal::TableBusy) => {
                     drop(permit);

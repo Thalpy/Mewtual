@@ -47,6 +47,8 @@ use std::{
 pub const MAX_NATIVE_HISTORY_PEERS: usize =
     MAX_APPROVED_MEMBER_PEERS + receive::PASSIVE_DISCOVERY_PEERS;
 pub const NATIVE_HISTORY_SWEEP_METADATA_BYTES: usize = 256;
+/// One admitted exact-history task per joined row, including scheduler metadata.
+pub const NATIVE_HISTORY_EXACT_TURN_BYTES: usize = 16 * 1024;
 pub(super) const ARCHIVE_RELAY_SWEEP_BYTES: usize = receive::ArchiveRelayState::SWEEP_BYTES;
 use tokio::sync::watch;
 
@@ -139,6 +141,7 @@ pub(super) fn invoice<R: CryptoRngCore>() -> usize {
         + MAX_APPROVED_MEMBER_PEERS * 1024 // one approval watch and its waiters per installed contact
         + (receive::PASSIVE_DISCOVERY_PEERS + 1) * 1024 // independently retained ordinary and founder proofs
         + (2 * MAX_NATIVE_HISTORY_PEERS + 1) * NATIVE_HISTORY_SWEEP_METADATA_BYTES // ordinary own/archive lanes, plus the separate founder outbox
+        + NATIVE_HISTORY_EXACT_TURN_BYTES // original exact turn can wait while inventory runs
         + 4096 // original joined Source counter, cuts, and their Arc allocations
         + 6 * std::mem::size_of::<usize>()
 }

@@ -7,9 +7,15 @@ manually approved contact. It fetches each original on the exact dependency
 path and rechecks its signature and dependencies before archiving it.
 The joined responder retains an accepted request when a short server table
 lookup is busy. It releases the row before retrying under the same request
-expiry, connection and row identity. The desktop worker rotates bounded
-turns through approved contacts. Joined message reads use the guarded
-archive first, including when a delayed live notice concerns a recovered
+expiry, connection and row identity. One paid exact fetch per joined row
+keeps its queue place until the original entry or ancestry deadline.
+Inventory can run while that fetch waits. A retired page cancels the
+wait. Once admitted, native row capture and the wire request keep their
+short limits. A paid reply keeps its row queue position across replay
+turns. Catalogue maintenance backs off when it cannot acquire the row
+and continues any partial batch that made progress. The desktop worker
+rotates bounded turns through approved contacts. Joined message reads use
+the guarded archive first, including when a delayed live notice concerns a recovered
 deletion. A missed founder original can enter this path through the
 founder's own outbox after both sides verify current signed contacts on the
 same connected peer lifetime. The original invite supplies the expected

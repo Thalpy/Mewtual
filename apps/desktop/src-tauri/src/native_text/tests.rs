@@ -34,6 +34,8 @@ impl AdmissionBarrier {
 pub(super) struct HistoryReplyProbe {
     pub(super) action: catcoms_replication::chat::ActionId,
     pub(super) edge: Arc<AdmissionBarrier>,
+    pub(super) staging_retry: Arc<AdmissionBarrier>,
+    pub(super) waiter_retained: AtomicBool,
     pub(super) attempts: std::sync::atomic::AtomicUsize,
 }
 
@@ -4935,6 +4937,8 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     let paid_reply = Arc::new(HistoryReplyProbe {
         action,
         edge: AdmissionBarrier::new(),
+        staging_retry: AdmissionBarrier::new(),
+        waiter_retained: AtomicBool::new(false),
         attempts: std::sync::atomic::AtomicUsize::new(0),
     });
     *new_state
@@ -4974,7 +4978,34 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     )
     .await
     .expect("the receiver retained the paid reply across a real local admission timeout");
-    drop(held);
+    timeout(
+        Duration::from_secs(5),
+        paid_reply.staging_retry.arrived.notified(),
+    )
+    .await
+    .expect("the paid reply is paused before retrying local admission");
+    assert!(
+        paid_reply.waiter_retained.load(Ordering::SeqCst),
+        "the original paid reply still owns its FIFO waiter"
+    );
+    {
+        let mut later = Box::pin(newcomer_work.foreground(newcomer_scope.clone()));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(later.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        std::future::poll_fn(|context| {
+            assert!(
+                std::future::Future::poll(later.as_mut(), context).is_pending(),
+                "the original paid waiter keeps its queue place after timing out"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    paid_reply.staging_retry.release.notify_one();
     let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
     let expected = [
         (delete, action),

@@ -32,12 +32,27 @@ Windows job passed linked Stage recovery and reached the bridge, but
 both holders missed their four originals after repeated row-access
 failures. That job used the earlier code without founder catch-up.
 
+At 1d26ddf2, hosted Linux passed the linked Stage. It stopped the bridge
+case before the split because the left holder had not selected the
+founder's Create, and stopped the separate founder case at a missed warm
+Edit. The logs place both failures before exact transport, with repeated
+timeouts while waiting for a row permit.
+
 At 79d68c23, the focused native provider test twice passed the new
 table-contention assertion on the original TCP request. Both runs then
 missed the deepest reply and carried edit and delete before the
 existing automatic-history deadline with live receive parked. The own
 delete was recovered. The provider change does not close that later
 recovery gap.
+
+The exact-history scheduler now keeps one paid fetch queued until its
+original entry or ancestry deadline, while inventory can continue.
+Paid replay retains the same row waiter across pacing turns. The focused
+Windows test verified both the original TCP response through table
+contention and the paid reply keeping its place ahead of a later waiter.
+Its later four-record acceptance still failed on the current code:
+only the own delete was present before the existing deadline. The
+deepest reply and the carried edit and delete were missing.
 
 At combined commit 5153b2ac, all 17 focused Windows App tests passed.
 They cover the funded 80-peer responder limit, original sweep approval,
