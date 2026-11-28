@@ -134,9 +134,8 @@ impl Handler {
         self.rejoin_startup
     }
 
-    /// The fixture exercises the recovery profile before the migration writer
-    /// is enabled. It owns no declaration or ordinary repair authority.
-    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    /// Select only the linked recovery profile. It owns its exact shared
+    /// claim recovery and cannot admit any ordinary repair.
     pub(in crate::store::critical_namespaces::native_registry) fn with_linked_review_replay(
         mut self,
     ) -> Self {

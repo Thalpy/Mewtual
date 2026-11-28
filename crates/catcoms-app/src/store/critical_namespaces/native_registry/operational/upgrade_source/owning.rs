@@ -9,7 +9,6 @@ enum ColdOpening {
     Joined,
     IdleJoined,
     NativeStartup,
-    #[cfg(any(test, feature = "native-chat-test-hooks"))]
     LinkedRejoinReview,
     #[cfg(test)]
     SelectedSharedHistory,
@@ -749,6 +748,16 @@ impl Store {
         self.physical.attach_recovered_rejoin(inputs, output)
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_linked_review_storage(
+        &self,
+        epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.physical
+            .cover_linked_review_storage(epoch, caller, rng)
+    }
+
     #[cfg(any(test, feature = "native-chat-test-hooks"))]
     pub(in crate::store::critical_namespaces::native_registry) fn linked_review_fixture_files(
         &self,
@@ -968,7 +977,6 @@ impl Store {
         )
     }
 
-    #[cfg(any(test, feature = "native-chat-test-hooks"))]
     pub(in crate::store::critical_namespaces::native_registry) fn open_linked_rejoin_review(
         dir: &std::path::Path,
         passphrase: &[u8],
@@ -1030,7 +1038,6 @@ impl Store {
                 handler = handler.with_shared_history_layout(Opening::Required)
             }
             ColdOpening::NativeStartup => handler = handler.with_rejoin_startup(),
-            #[cfg(any(test, feature = "native-chat-test-hooks"))]
             ColdOpening::LinkedRejoinReview => handler = handler.with_linked_review_replay(),
             _ => {}
         }
@@ -1069,7 +1076,6 @@ impl Store {
             (ColdOpening::NativeStartup, 1) | (ColdOpening::Governed | ColdOpening::Joined, _) => {
                 JoinedPinOpening::Any
             }
-            #[cfg(any(test, feature = "native-chat-test-hooks"))]
             (ColdOpening::LinkedRejoinReview, 1) => JoinedPinOpening::Any,
             #[cfg(test)]
             (ColdOpening::SelectedSharedHistory, _) => JoinedPinOpening::Any,

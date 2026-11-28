@@ -14,7 +14,7 @@ use catcoms_sync::SelectedRejoinRemoval;
 const REJOIN_STAGE: &str = "chat-critical-namespaces.rejoin.stage";
 
 mod pending;
-pub(super) use pending::InstalledCatalogWitness;
+pub(super) use pending::{InstalledCatalogWitness, LINKED_A2_ROLES, REVIEW_PREDECESSOR};
 
 pub(super) fn require_no_rejoin_catalog_stage(store: &ServerStore) -> Result<(), AppError> {
     absent(&fixed(store, false, REJOIN_STAGE)?)

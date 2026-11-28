@@ -14,7 +14,8 @@ mod replay;
 pub(in crate::store) use replay::seal_test_linked_review_catalog;
 pub(in crate::store) use replay::{inspect_installed_catalog_binding, InstalledCatalogBindingData};
 pub(in crate::store::critical_namespaces) use replay::{
-    ReviewPredecessorData, LINKED_REVIEW_VERSION,
+    prepare_linked_review_catalog, require_linked_review_pair, ReviewPredecessorData,
+    LINKED_REVIEW_VERSION,
 };
 
 pub(super) const ID: u32 = 9;

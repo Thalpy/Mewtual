@@ -16,6 +16,7 @@ use catcoms_sync::{
 use catcoms_wire::{Decoder, Encoder};
 
 mod received;
+pub(in crate::store::persistence::governance_layout::joined) use received::LINKED_A2_ROLES;
 mod replay_catalog;
 pub(in crate::store) use received::{
     InstalledRejoin, RejoinIndexInputs, RejoinIndexOwner, RejoinIndexRecovery, RejoinPrefixInputs,
@@ -27,6 +28,7 @@ pub use received::{
     NativeTextRejoinReceivedReceipt, NativeTextRejoinWelcomeStatus,
 };
 pub(in crate::store::persistence::governance_layout::joined) use replay_catalog::InstalledCatalogWitness;
+pub(in crate::store::persistence::governance_layout::joined) use replay_catalog::REVIEW_PREDECESSOR;
 use replay_catalog::{InstalledReplayCatalog, RejoinReadCatalog};
 
 const ATTEMPT: &str = "chat-critical-namespaces.rejoin-attempt.bin";

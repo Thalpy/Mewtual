@@ -255,10 +255,10 @@ impl NativeTextJoinedStorage {
         Ok(opened)
     }
 
-    /// Exercise the explicit selected linked replay profile in the native
-    /// fixture. Default startup continues to refuse this catalog variant.
-    #[cfg(any(test, feature = "native-chat-test-hooks"))]
-    pub fn open_for_test_linked_rejoin_review(
+    /// Open the explicit linked replay profile. Finish its exact previously
+    /// authenticated declaration if needed, then require the selected A2
+    /// files. The default startup path still refuses this catalog variant.
+    pub fn open_for_linked_rejoin_review(
         directory: &std::path::Path,
         secret: &[u8],
         rng: &mut impl CryptoRngCore,

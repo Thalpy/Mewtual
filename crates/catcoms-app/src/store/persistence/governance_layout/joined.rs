@@ -278,10 +278,17 @@ impl ServerStore {
         &self,
     ) -> Result<ColdJoinedSelection, AppError> {
         if self.uses_linked_review_replay() {
-            // The reader handles an already covered successor. Any unresolved
-            // declaration keeps its fixed names for its own migration opener.
+            // Cover this exact transaction before any ordinary inventory
+            // gate sees its shared name. The strict reader then captures
+            // the selected Current and predecessor again under this owner.
+            let recovered = review_receive::linked_declaration::recover(self)?;
             self.require_no_linked_review_declaration_debt()?;
-            return self.select_joined_pin_catalog_with(None);
+            let selected = self.select_joined_pin_catalog_with(None)?;
+            if let Some(mut recovered) = recovered {
+                recovered.require(&selected)?;
+                selected.require(self)?;
+            }
+            return Ok(selected);
         }
         let supports_review = self
             .current_layout_policy

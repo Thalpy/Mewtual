@@ -130,7 +130,7 @@ impl Bootstrap {
                             let current = current_policy().map_err(|_| FAILED)?;
                             #[cfg(test)]
                             if row.review_layout_fixture == ReviewLayoutFixture::LinkedRejoin {
-                                return NativeTextJoinedStorage::open_for_test_linked_rejoin_review(
+                                return NativeTextJoinedStorage::open_for_linked_rejoin_review(
                                     directory, secret, rng, current,
                                 )
                                 .map_err(|_| EXISTING);

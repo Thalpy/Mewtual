@@ -11,6 +11,18 @@ pub(in crate::store) use installed::InstalledRejoin;
 const INDEX: &str = "chat-critical-namespaces.rejoin-native-index.bin";
 const INDEX_TAG: &str = "catcoms/chat-v2/rejoin-native-index/v1";
 const INDEX_FRAME: usize = 40 + 2 + 3 * 36 + 4 + MAX_INDEX_FRAME;
+pub(in crate::store::persistence::governance_layout::joined) const LINKED_A2_ROLES: [(
+    &str,
+    usize,
+); 7] = [
+    (ATTEMPT, MAX_ATTEMPT),
+    (PENDING, MAX_PENDING),
+    (RECEIVED, MAX_FRAME),
+    (SDK_ATTEMPT, ATTEMPT_MAX),
+    (OUTCOME, OUTCOME_MAX),
+    (PREFIX, MAX_PREFIX),
+    (INDEX, INDEX_FRAME),
+];
 const INDEX_WORK: usize = 5 * INDEX_FRAME + 4 * MAX_INDEX_FRAME + 128 * 1024;
 
 pub(super) fn require_unstarted(store: &ServerStore) -> Result<(), AppError> {
@@ -138,16 +150,7 @@ impl ServerStore {
         require_current: impl Fn() -> Result<(), AppError>,
     ) -> Result<(NativeTextRejoinIndexReceipt, InstalledCatalogWitness), AppError> {
         require_current()?;
-        const CLOSED_ROLES: [(&str, usize); 7] = [
-            (ATTEMPT, MAX_ATTEMPT),
-            (PENDING, MAX_PENDING),
-            (RECEIVED, MAX_FRAME),
-            (SDK_ATTEMPT, ATTEMPT_MAX),
-            (OUTCOME, OUTCOME_MAX),
-            (PREFIX, MAX_PREFIX),
-            (INDEX, INDEX_FRAME),
-        ];
-        let replay = InstalledReplayCatalog::capture(self, inventory, original, CLOSED_ROLES)?;
+        let replay = InstalledReplayCatalog::capture(self, inventory, original, LINKED_A2_ROLES)?;
         let catalog = RejoinReadCatalog::Installed(&replay);
         require_current()?;
         let path = fixed(self, false, INDEX)?;

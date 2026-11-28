@@ -14,15 +14,22 @@ membership changes. It checks that proof before writing a new membership
 record. A selected removal can still retire the row when a final proof
 check fails. The ordinary reader and writer use the original catalog format.
 
-An explicit test opener can restore an already selected linked review
-catalog. It requires the exact retained birth file before joining the
-normal native A2 lifecycle. The new fixture exercises the real rejoin,
-missing and replaced predecessor files, and later removal. The production
-writer and recovery from an interrupted migration are still pending.
-Existing A2 vaults without the receiver descriptor defer provisioning.
-The linked fixture and the direct-format startup control both passed in
-the focused Windows native run. Two additional App tests passed for
-the exact encrypted predecessor binding and retained physical file.
+The explicit linked startup profile can resume the covered declaration
+before common inventory. The writer consumes the unpublished owner and
+replays terminal A1 and continuing A2 in isolation. Both governing
+transcripts need exact selectors and resolved headers. The shared
+authenticated claim gates older openers before it writes receiver files.
+The same selected Current, predecessor, marker and initial manifest stay
+held through reopening. Normal startup still defers this migration.
+
+The reader checkpoint passed the linked and direct-format Windows native
+restart tests and two focused App file-binding tests. The writer adds
+deterministic cuts through claim, Stage, catalog selection and claim
+retirement. Both focused App tests and two Windows native cases passed.
+The native cases use the actual writer to reopen after completion and to
+recover the same synced Stage from a fresh native Unlock. Both exercise
+ordinary chat and later removal. The intervening Add scenario and actual
+predecessor-binary verification remain open.
 
 Three focused App tests and two desktop-native tests passed. The native
 tests exercise the existing direct-format A2 startup, later removal, and

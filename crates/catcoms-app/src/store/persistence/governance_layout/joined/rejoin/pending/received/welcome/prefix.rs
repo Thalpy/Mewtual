@@ -8,6 +8,7 @@ use catcoms_replication::chat::{
 
 mod index;
 pub use index::NativeTextRejoinIndexReceipt;
+pub(in crate::store::persistence::governance_layout::joined) use index::LINKED_A2_ROLES;
 pub(in crate::store) use index::{
     InstalledRejoin, RejoinIndexInputs, RejoinIndexOwner, RejoinIndexRecovery,
 };

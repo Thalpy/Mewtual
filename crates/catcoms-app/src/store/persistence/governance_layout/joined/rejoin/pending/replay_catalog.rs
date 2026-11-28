@@ -163,6 +163,17 @@ impl RetainedPredecessorFile {
 }
 
 impl InstalledCatalogWitness {
+    pub(in crate::store::persistence::governance_layout::joined) fn require_predecessor_identity(
+        &self,
+        identity: SessionId,
+    ) -> Result<(), AppError> {
+        let parent = self.0.as_ref().ok_or_else(denied)?;
+        if parent.lock().map_err(|_| denied())?.original.id != identity {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     /// Capture the exact authenticated encrypted predecessor before the
     /// common openers inspect anything. A replay can only reuse this handle.
     pub(in crate::store::persistence::governance_layout::joined) fn capture_linked(

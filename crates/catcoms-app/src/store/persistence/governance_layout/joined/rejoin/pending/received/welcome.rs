@@ -6,6 +6,7 @@ use catcoms_rt::RequestCancellation;
 use catcoms_sync::{RecoveredV2JoinedOutcome, SealedV2JoinedOutcome, V2JoinDeliveryData};
 
 mod prefix;
+pub(in crate::store::persistence::governance_layout::joined) use prefix::LINKED_A2_ROLES;
 pub(in crate::store) use prefix::{
     InstalledRejoin, RejoinIndexInputs, RejoinIndexOwner, RejoinIndexRecovery, RejoinPrefixInputs,
     RejoinPrefixOwner,

@@ -27,6 +27,59 @@ pub(in crate::store) struct InstalledRejoin {
 }
 
 impl InstalledRejoin {
+    pub(in crate::store) fn cover_linked_review_storage(
+        &self,
+        store: &ServerStore,
+        selected_epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        use crate::store::persistence::governance_layout::joined::review_receive::linked_declaration;
+
+        if caller.is_cancelled() {
+            return Err(denied());
+        }
+        let cuts = self.linked_review_membership_cuts(store, selected_epoch)?;
+        let original = self.inventory.inventory.catalog();
+        let id = self.inventory.inventory.catalog_identity();
+        linked_declaration::select(
+            store,
+            (original, id),
+            cuts,
+            || {
+                if self.linked_review_membership_cuts(store, selected_epoch)? != cuts
+                    || caller.is_cancelled()
+                {
+                    return Err(denied());
+                }
+                Ok(())
+            },
+            rng,
+        )
+    }
+
+    pub(in crate::store::persistence::governance_layout::joined) fn linked_review_membership_cuts(
+        &self,
+        store: &ServerStore,
+        selected_epoch: u64,
+    ) -> Result<
+        [critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut; 2],
+        AppError,
+    > {
+        use crate::store::persistence::governance_layout::joined::pending::welcome::member_add::LinkedMemberCut;
+
+        self.require_files(store)?;
+        let first = store.linked_a1_cut(self.original.0, self.original.1)?;
+        let continuing = self.additions.linked_review_cut(
+            store,
+            self.replacement.context,
+            self.replacement.selected_data().2,
+            LinkedMemberCut::Continuing(selected_epoch),
+        )?;
+        self.require_files(store)?;
+        Ok([first, continuing])
+    }
+
     /// Export encrypted fixture files only after the original A2 graph was
     /// attached and all pre-migration leaves still match.
     #[cfg(any(test, feature = "native-chat-test-hooks"))]

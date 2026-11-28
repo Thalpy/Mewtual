@@ -739,6 +739,23 @@ impl Physical {
             .ok_or_else(refused)
     }
 
+    pub(super) fn cover_linked_review_storage(
+        &self,
+        epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        cell.require_idle()?;
+        self.handler.require_idle_cached()?;
+        let store = self.current()?.checked_store()?;
+        store
+            .with_installed_rejoin(|original| {
+                original.cover_linked_review_storage(store, epoch, caller, rng)
+            })?
+            .ok_or_else(refused)
+    }
+
     #[cfg(any(test, feature = "native-chat-test-hooks"))]
     pub(super) fn linked_review_fixture_files(
         &self,

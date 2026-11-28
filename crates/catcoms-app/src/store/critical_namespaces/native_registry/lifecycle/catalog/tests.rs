@@ -428,6 +428,105 @@ fn installed_rejoin_catalog_binding_requires_the_exact_encrypted_birth_frame() {
 }
 
 #[test]
+fn linked_a2_review_claim_authenticates_to_the_old_cleaner_and_refuses_its_grammar() {
+    use crate::store::critical_namespaces::{
+        governance_layout::codec,
+        rejoin_namespace as rejoin,
+        review_receive_namespace::bootstrap::linked::{
+            ChainCut, LinkedReviewSeed, ParentFootprint,
+        },
+        shared_history_namespace as history,
+    };
+    use rand_core::SeedableRng;
+
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let born = rejoin::prepare_declaration(&shared, &VAULT).unwrap();
+    let layout = grammar::parse_rejoin_native_registry_layout(&born, &VAULT, true)
+        .unwrap()
+        .current_layout
+        .unwrap();
+    let key = [0xd2; 32];
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x9921);
+    let original = crate::store::frame(&catcoms_crypto::seal(&key, &born, &mut rng).unwrap());
+    let footprint = ParentFootprint {
+        layout,
+        fixed_roles: [0x91; 32],
+        a1: ChainCut {
+            original_pending: [0x92; 32],
+            birth_epoch: 1,
+            selected_epoch: 3,
+            transcript: [0x94; 32],
+        },
+        a2: ChainCut {
+            original_pending: [0x93; 32],
+            birth_epoch: 4,
+            selected_epoch: 6,
+            transcript: [0x95; 32],
+        },
+    };
+    let initial = [0x96; 80];
+    let seed = LinkedReviewSeed::prepare(
+        &key,
+        footprint,
+        &original,
+        |_, _| Ok(Zeroizing::new(initial.to_vec())),
+        &mut rng,
+    )
+    .unwrap();
+    // Simulate the released native governance classifier's two decisions.
+    // An authenticated unsupported kind cannot become disposable first debt.
+    let prior_plain = codec::open_native_seed(&key, &seed).unwrap();
+    assert!(codec::parse_native_seed(&key, &VAULT, &prior_plain).is_err());
+    let opened = LinkedReviewSeed::open(&key, &seed).unwrap();
+    let data = opened.data(&key, &VAULT).unwrap();
+    assert!(data.footprint == footprint);
+    assert_eq!(data.original, original);
+    assert_eq!(data.initial, initial);
+    assert_ne!(data.candidate, original);
+    assert_ne!(data.marker, [0; 32]);
+    assert!(opened.data(&key, &[0xe7; 32]).is_err());
+    assert!(LinkedReviewSeed::open(&[0xd3; 32], &seed).is_err());
+    assert!(LinkedReviewSeed::open(&key, &seed[..seed.len() - 1]).is_err());
+    let mut tampered = seed.to_vec();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(LinkedReviewSeed::open(&key, &tampered).is_err());
+    for invalid in [
+        ParentFootprint {
+            a2: footprint.a1,
+            ..footprint
+        },
+        ParentFootprint {
+            a2: ChainCut {
+                birth_epoch: 2,
+                ..footprint.a2
+            },
+            ..footprint
+        },
+        ParentFootprint {
+            layout: CurrentLayoutData {
+                root: [0xd4; 32],
+                ..layout
+            },
+            ..footprint
+        },
+    ] {
+        assert!(LinkedReviewSeed::prepare(
+            &key,
+            invalid,
+            &original,
+            |_, _| panic!("invalid parent cannot prepare a receiver"),
+            &mut rng,
+        )
+        .is_err());
+    }
+
+    crate::store::persistence::governance_layout::joined::review_receive::check_linked_outputs_at_each_cut_for_test(
+        &key, footprint, &original, &mut rng,
+    );
+}
+
+#[test]
 fn same_vault_rejoin_framed_stage_requires_its_authenticated_selected_parent() {
     use crate::store::critical_namespaces::{rejoin_namespace as rejoin, shared_history_namespace};
     use rand_core::SeedableRng;

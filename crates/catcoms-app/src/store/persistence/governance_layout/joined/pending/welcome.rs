@@ -494,6 +494,26 @@ impl RecoveredWelcome {
         self.outcome.is_some()
     }
 
+    pub(super) fn linked_terminal_cut(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        birth_epoch: u64,
+        removed: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut, AppError>
+    {
+        self.require(store)?;
+        let outcome = self.outcome.as_ref().ok_or_else(denied)?;
+        let result = outcome.member_adds.linked_review_cut(
+            store,
+            context,
+            birth_epoch,
+            member_add::LinkedMemberCut::Terminal(removed),
+        )?;
+        self.require(store)?;
+        Ok(result)
+    }
+
     pub(super) fn encode_member_successor(
         &self,
         store: &ServerStore,

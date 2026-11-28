@@ -94,14 +94,20 @@ review outputs. The unauthenticated outer length classifies torn
 scratch writes. It grants no authority to select a catalog. Complete
 claims with invalid authentication are preserved.
 
-An explicit fixture profile tests opening a previously selected linked
-recipient catalog after A2. It authenticates the one-entry insertion
-and the old encrypted catalog digest, and holds the same OS predecessor
-file through native replay and later row checks. The fixture requires the
-already selected original pin, Welcome outcome and covered A2 files. It
-refuses older catalog and index repair at open. Replaying A1 uses an
-isolated local graph and grants no TCP or fresh rejoin capability. The
-production reader continues to refuse this profile's catalog version.
+An explicit profile can migrate a previously installed A2 to linked
+recipient storage. Admission requires the exact retired A1 and active A2
+graphs replayed in isolation and both selected membership transcripts.
+The new claim uses an authenticated native governance envelope with a
+separate kind and sealed inner payload. A prior native reader can
+authenticate the envelope and refuses its unknown kind. The shared
+claim and containing directory are synced before a receiver output is
+created. Cold repair reproves the authenticated fixed role and
+membership footprints without running the old repair paths. It checks
+the actual selected file names and contents before retiring the claim.
+The linked opener authenticates the one-entry insertion and old
+encrypted digest and holds the predecessor through later native row
+checks. This grants no fresh rejoin or TCP capability to A1. Default
+startup continues to refuse the linked catalog.
 
 A joined holder serves removed-member review only to the authenticated
 transport peer from the pinned founder's original invite. It also

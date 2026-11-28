@@ -2,6 +2,7 @@
 use super::*;
 
 mod welcome;
+pub(in crate::store::persistence::governance_layout::joined) use welcome::LINKED_A2_ROLES;
 pub(in crate::store) use welcome::{
     InstalledRejoin, RejoinIndexInputs, RejoinIndexOwner, RejoinIndexRecovery, RejoinPrefixInputs,
     RejoinPrefixOwner, RejoinWelcomeKeyEntry, RejoinWelcomeOwner, RejoinWelcomeOwners,

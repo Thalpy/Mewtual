@@ -959,9 +959,40 @@ impl NativeTextJoinedStorage {
         mut self,
         negative: &RequestCancellation,
         first_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
-        (mut active_rng, active_clock): (R, Box<dyn catcoms_rt::Clock + Send>),
+        active_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
         rng: &mut impl CryptoRngCore,
     ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        self.replay_linked_review_parent(negative, first_runtime, active_runtime)?;
+        self.index.linked_review_fixture_files(rng)
+    }
+
+    /// Select review storage for a previously installed A2. Consume the
+    /// unpublished original owner and independently replay both MLS graphs.
+    /// The caller must use the explicit linked opener after admission.
+    pub fn cover_linked_review_before_native_startup<R: CryptoRngCore>(
+        mut self,
+        negative: &RequestCancellation,
+        first_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        active_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        let selected = self.replay_linked_review_parent(negative, first_runtime, active_runtime)?;
+        self.index
+            .cover_linked_review_storage(selected, negative, rng)
+    }
+
+    /// Native acceptance hook for the synchronous writer's pre-selection cut.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_linked_review_stage_fault_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        crate::store::persistence::governance_layout::joined::review_receive::with_linked_review_stage_fault_for_test(run)
+    }
+
+    fn replay_linked_review_parent<R: CryptoRngCore>(
+        &mut self,
+        negative: &RequestCancellation,
+        first_runtime: (R, Box<dyn catcoms_rt::Clock + Send>),
+        (mut active_rng, active_clock): (R, Box<dyn catcoms_rt::Clock + Send>),
+    ) -> Result<u64, AppError> {
         if self.pending.is_some()
             || self.recovered_tcp.is_some()
             || self.row_count_data()? != 1
@@ -995,7 +1026,11 @@ impl NativeTextJoinedStorage {
             return Err(refused());
         }
         self.index.require_registered_native_join(active)?;
-        self.index.linked_review_fixture_files(rng)
+        let (_, admission, epoch) = node.selected_join_data()?;
+        if admission != active.selected_data().1 {
+            return Err(refused());
+        }
+        Ok(epoch)
     }
 }
 type StartupUiAtoms = (

@@ -10,15 +10,20 @@ pub(super) struct InitialManifest {
 }
 
 impl InitialManifest {
+    pub(super) fn validate(key: &ManifestKey, exact: &[u8]) -> Result<(), AppError> {
+        if !key.open(exact)?.is_empty() {
+            return Err(denied());
+        }
+        Ok(())
+    }
+
     pub(super) fn open(
         directory: &HeldDirectory,
         key: &ManifestKey,
         exact: &[u8],
         mode: WriteMode,
     ) -> Result<Self, AppError> {
-        if !key.open(exact)?.is_empty() {
-            return Err(denied());
-        }
+        Self::validate(key, exact)?;
         require_names(directory, matches!(mode, WriteMode::Create))?;
         let file = open_exact_write(&directory.child(MANIFEST_NAME), mode)?;
         Ok(Self { file })

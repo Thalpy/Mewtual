@@ -4,6 +4,8 @@ use super::*;
 use catcoms_rt::CryptoRngCore;
 use catcoms_wire::{Decoder, Encoder};
 
+pub(in crate::store) mod linked;
+
 const TAG: &[u8] = b"catcoms/private-chat-v2-review-receiver-declaration/v1\0";
 const SEED_DOMAIN: &str = "catcoms/private-chat-v2-review-receiver-declaration-key/v1";
 const FRAME_TAG: &[u8; 8] = b"CTV2RVR\x01";

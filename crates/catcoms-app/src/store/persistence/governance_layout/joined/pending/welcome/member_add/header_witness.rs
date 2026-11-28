@@ -14,6 +14,11 @@ pub(super) struct HeaderWitness {
 }
 
 impl HeaderWitness {
+    pub(super) fn retained_frame_data(&self) -> Result<&[u8], AppError> {
+        self.require_current()?;
+        Ok(&self.raw)
+    }
+
     pub(super) fn require_current(&self) -> Result<(), AppError> {
         if !self.covered {
             return Err(denied());
@@ -40,13 +45,22 @@ fn record_path(
     epoch: u64,
     conflict: bool,
 ) -> Result<PathBuf, AppError> {
+    record_path_for(store, &context.original_pending, epoch, conflict)
+}
+
+pub(super) fn record_path_for(
+    store: &ServerStore,
+    original_pending: &[u8; 32],
+    epoch: u64,
+    conflict: bool,
+) -> Result<PathBuf, AppError> {
     let kind = if conflict { "conflict" } else { "first" };
     fixed(
         store,
         false,
         &format!(
             "chat-critical-namespaces.joined-member-header.{}.{epoch}.{kind}.bin",
-            hex::encode(context.original_pending),
+            hex::encode(original_pending),
         ),
     )
 }

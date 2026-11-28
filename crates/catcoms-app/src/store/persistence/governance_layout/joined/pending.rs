@@ -14,6 +14,22 @@ use critical_namespaces::joined_pin::pending::{
 
 const PENDING_NAME: &str = "chat-critical-namespaces.joined-pending.bin";
 const INDEX_STAGE: &str = "chat-critical-namespaces.joined-pin.stage";
+pub(super) const LINKED_A1_ROLES: [(&str, usize); 4] = [
+    (INDEX_NAME, MAX_INDEX_FRAME),
+    (PENDING_NAME, MAX_FRAME),
+    (
+        welcome::ENTRY,
+        critical_namespaces::joined_pin::welcome::ENTRY_FRAME,
+    ),
+    (
+        welcome::OUTCOME,
+        critical_namespaces::joined_pin::welcome::OUTCOME_FRAME,
+    ),
+];
+
+pub(super) fn require_no_linked_a1_pin_stage(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, INDEX_STAGE)?)
+}
 const SOURCE_FEE: usize = 12 * MAX_FRAME + 4 * 1024 * 1024;
 const SOURCE_ID_DOMAIN: &str = "catcoms/private-chat-v2-native-pending-source-id/v1";
 mod registration;
@@ -301,6 +317,35 @@ std::thread_local! {
 }
 
 impl ServerStore {
+    pub(super) fn linked_a1_cut(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removed: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<
+        crate::store::critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut,
+        AppError,
+    > {
+        let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+        let selected = slot.as_ref().ok_or_else(denied)?;
+        selected.require(self)?;
+        let original = selected.pending.as_ref().ok_or_else(denied)?;
+        if original.registration_data()? != Some(registration) {
+            return Err(denied());
+        }
+        let cut = original
+            .welcome
+            .as_ref()
+            .ok_or_else(denied)?
+            .linked_terminal_cut(
+                self,
+                registration.context,
+                registration.selected_data().2,
+                removed,
+            )?;
+        selected.require(self)?;
+        Ok(cut)
+    }
+
     pub(in crate::store) fn encode_recovered_member_successor(
         &self,
         expected: NativeTextJoinedRegistrationData,

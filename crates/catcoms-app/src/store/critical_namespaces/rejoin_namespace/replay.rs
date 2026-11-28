@@ -130,6 +130,16 @@ pub(in crate::store) fn seal_test_linked_review_catalog(
     domain: &[u8; 32],
     rng: &mut impl catcoms_rt::CryptoRngCore,
 ) -> Result<(Zeroizing<Vec<u8>>, [u8; 32]), AppError> {
+    let (frame, (_, marker)) = prepare_linked_review_catalog(key, original, domain, rng)?;
+    Ok((frame, marker))
+}
+
+pub(in crate::store::critical_namespaces) fn prepare_linked_review_catalog(
+    key: &[u8; 32],
+    original: &[u8],
+    domain: &[u8; 32],
+    rng: &mut impl catcoms_rt::CryptoRngCore,
+) -> Result<(Zeroizing<Vec<u8>>, (CurrentLayoutData, [u8; 32])), AppError> {
     use super::super::review_receive_namespace as review;
     let plain = open_framed_catalog(key, original)?;
     let prior = catalog::parse_rejoin_native_registry_layout(&plain, domain, true)?;
@@ -158,13 +168,30 @@ pub(in crate::store) fn seal_test_linked_review_catalog(
         LINKED_REVIEW_VERSION,
         &descriptor,
     )?;
-    catalog::parse_linked_review_receive_family(&selected, domain)?;
     let frame = Zeroizing::new(crate::store::frame(&catcoms_crypto::seal(
         key, &selected, rng,
     )?));
-    ReviewPredecessorData::decode(&descriptor)?
-        .verify_installed_parent(key, original, &frame, domain)?;
-    Ok((frame, review::marker_data(key, &descriptor)?))
+    let checked = require_linked_review_pair(key, [original, &frame], domain)?;
+    Ok((frame, checked))
+}
+
+/// Prove a single insertion and its exact encrypted A2 birth catalog before
+/// trusting the selected layout or recovering its initial journal.
+pub(in crate::store::critical_namespaces) fn require_linked_review_pair(
+    key: &[u8; 32],
+    [original, selected]: [&[u8]; 2],
+    domain: &[u8; 32],
+) -> Result<(CurrentLayoutData, [u8; 32]), AppError> {
+    use super::super::review_receive_namespace as review;
+    let plain = open_framed_catalog(key, selected)?;
+    let parsed = catalog::parse_linked_review_receive_family(&plain, domain)?;
+    let raw_link = parsed.review_receive_payload.ok_or_else(refused)?;
+    ReviewPredecessorData::decode(raw_link)?
+        .verify_installed_parent(key, original, selected, domain)?;
+    Ok((
+        parsed.current_layout.ok_or_else(refused)?,
+        review::marker_data(key, raw_link)?,
+    ))
 }
 
 fn inspect_link(
