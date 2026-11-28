@@ -13,6 +13,10 @@ Admission determine whether it can enter the archive. The desktop can
 discover unknown IDs in a holder's bounded archive inventory and fetch each
 offered original on the same approved connection. It will revisit a deferred
 entry when the required ancestors are available.
+The opt-in indexed holder can continue its ordinary inventory while new
+messages arrive. Each continuation verifies the last raw locator and the
+first page's fixed upper locator under the current archive Head. A fresh
+sweep can find records inserted behind the earlier cursor.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
 The disabled Chat V2 path can exchange one founder review header or one

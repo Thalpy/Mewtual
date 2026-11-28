@@ -172,8 +172,9 @@ fn indexed_archive_relay_mounted_empty_and_quiet_root_before_optional_compatibil
         .unwrap();
 }
 
+#[cfg(test)]
 #[test]
-fn indexed_archive_relay_mounted_foreign_scope_new_selection_and_equal_head_replacement_refuse() {
+fn indexed_archive_relay_mounted_append_advances_but_foreign_scope_and_head_replace_refuse() {
     use crate::store::persistence::{
         governance_layout::joined::shared_history::DIRECTORY_NAME,
         v2_shared_history::INDEXED_HEAD_NAME,
@@ -204,11 +205,29 @@ fn indexed_archive_relay_mounted_foreign_scope_new_selection_and_equal_head_repl
     assert!(other_store
         .require_selected_shared_history_relay_page(self::scope(other_store), &first)
         .is_err());
-    save(store, 10, &mut rng);
-    assert!(matches!(
-        store.selected_shared_history_relay_page(scope, Some(&first)),
-        Err(SharedHistoryRelayPageError::Stale)
-    ));
+    let added = save(store, 10, &mut rng);
+    let after = first.relay_entries_data().last().unwrap().action;
+    let rebased = store
+        .selected_shared_history_relay_page(scope, Some(&first))
+        .unwrap();
+    assert!(!rebased.has_more_data());
+    assert!(rebased.relay_entries_data().all(|row| row.action > after));
+    let fresh_retry = store
+        .recertify_selected_shared_history_relay_page(scope, &first)
+        .unwrap();
+    assert_eq!(
+        fresh_retry
+            .relay_entries_data()
+            .map(|row| row.action)
+            .collect::<Vec<_>>(),
+        first
+            .relay_entries_data()
+            .map(|row| row.action)
+            .collect::<Vec<_>>()
+    );
+    assert!(!fresh_retry
+        .relay_entries_data()
+        .any(|row| row.action == added));
     assert!(matches!(
         store.require_selected_shared_history_relay_page(scope, &first),
         Err(SharedHistoryRelayPageError::Stale)

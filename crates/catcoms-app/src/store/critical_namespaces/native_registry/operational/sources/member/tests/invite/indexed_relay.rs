@@ -4,10 +4,12 @@
 use super::*;
 use crate::store::persistence::governance_layout::joined::shared_history::observe_relay_scans_for_test;
 use crate::store::{
-    NativeTextJoinedDependencyProvider, NativeTextJoinedHistoryExchange,
-    NativeTextJoinedHistoryPage, NativeTextJoinedRowSelection,
+    MemberSaveJobReport, MemberSaveNativeAdmission, NativeTextJoinedDependencyProvider,
+    NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedMemberLedger,
+    NativeTextJoinedMemberReceiver, NativeTextJoinedRowSelection,
     NativeTextJoinedSelectionPreparation,
 };
+use catcoms_net::NativeChatMemberGossipEvent;
 use catcoms_rt::PeerId;
 
 type Preparation = NativeTextJoinedSelectionPreparation<rand_chacha::ChaCha20Rng>;
@@ -24,6 +26,7 @@ pub(super) struct Context<'a, Provider, Requester> {
     pub(super) caller: &'a RequestCancellation,
     pub(super) provider_rng: &'a mut rand_chacha::ChaCha20Rng,
     pub(super) requester_rng: &'a mut catcoms_rt::OsCryptoRng,
+    pub(super) live_receive: &'a mut (NativeTextJoinedMemberReceiver, NativeTextJoinedMemberLedger),
 }
 
 fn ids(page: &NativeTextJoinedHistoryPage) -> Vec<ActionId> {
@@ -83,11 +86,103 @@ where
             .unwrap()
             .expect("another exact selected-root page exists")
     }
+
+    /// Run the real send and archive selection with a continuation in hand.
+    async fn append_live_original(&mut self) -> (ActionId, blake3::Hash) {
+        let body = Body::Create {
+            text: "Ordinary live arrival during indexed catch-up".into(),
+            reply_to: None,
+        };
+        let draft = V2MemberSignRequest {
+            token: [0xe5; 32],
+            channel: self.channel,
+            body: &body,
+            parents: &[],
+            dependencies: &[],
+        };
+        let sender = &self.requester;
+        let receiver = &self.provider;
+        let sender_row = self.requester_row;
+        let caller = self.caller;
+        let sender_rng = &mut *self.requester_rng;
+        let receiver_rng = &mut *self.provider_rng;
+        let (ingress, ledger) = &mut *self.live_receive;
+        assert_eq!(
+            sender().prepare_member_save(
+                sender_row,
+                V2MemberSignRequest { ..draft },
+                caller,
+                sender_rng,
+            ),
+            Ok(V2MemberSaveOutcome::Ready),
+        );
+        let mut admission = Some(
+            sender()
+                .finish_member_admission(sender_row.clone(), draft.token, caller)
+                .unwrap(),
+        );
+        let job = NativeTextJoinedMemberFinalPreparation::try_admit_member_save(
+            &mut admission,
+            caller,
+            MemberSaveNativeAdmission::new((), caller.clone()),
+        )
+        .unwrap();
+        assert_eq!(job.run(), MemberSaveJobReport::SavedLocal);
+        let (action, ordinal) = sender()
+            .lookup_saved_member(sender_row, &draft, caller, sender_rng)
+            .unwrap()
+            .unwrap();
+        let digest = blake3::hash(
+            sender()
+                .read_member_dependency(sender_row, self.channel, action, caller, sender_rng)
+                .unwrap()
+                .unwrap()
+                .original_bytes(),
+        );
+        let send = async {
+            let publication = sender()
+                .prepare_member_publication(sender_row, caller.clone(), sender_rng)
+                .unwrap()
+                .expect("the new exact original owes publication");
+            let receipt = publication.submit().await.unwrap().unwrap();
+            assert_eq!(
+                sender()
+                    .checkpoint_member_publication(receipt, caller, sender_rng)
+                    .unwrap(),
+                ordinal + 1,
+            );
+        };
+        let receive = async {
+            while let Some(event) = ingress.next().await {
+                let NativeChatMemberGossipEvent::Frame(frame) = event else {
+                    continue;
+                };
+                let (original, _) = receiver()
+                    .receive_member_frame(ledger, &frame, caller)
+                    .unwrap();
+                if original.action_id_data() == action {
+                    assert_eq!(original.original_digest_for_test(), digest);
+                    assert!(receiver()
+                        .archive_received_member(ledger, &original, caller, receiver_rng)
+                        .unwrap()
+                        .is_some());
+                    return;
+                }
+            }
+            panic!("the indexed holder must receive the live original");
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            tokio::join!(send, receive)
+        })
+        .await
+        .expect("ordinary publication and archive selection on the original TCP connection");
+        (action, digest)
+    }
 }
 
 pub(super) async fn exercise<Provider, Requester>(
     mut context: Context<'_, Provider, Requester>,
-) -> NativeTextJoinedHistoryPage
+) -> (NativeTextJoinedHistoryPage, (ActionId, blake3::Hash))
 where
     Provider: Fn() -> Preparation,
     Requester: Fn() -> Preparation,
@@ -138,9 +233,14 @@ where
             .map(|entry| entry.0)
             .collect::<Vec<_>>()
     );
+    let late = context.append_live_original().await;
+    let mut late_expected = vec![context.expected[16].0];
+    if context.expected[15].0 < late.0 && late.0 < context.expected[16].0 {
+        late_expected.insert(0, late.0);
+    }
     let exchange = context.continuation(&second);
     let third = context.receive_page(&mut service, exchange).await;
-    assert_eq!(ids(&third), vec![context.expected[16].0]);
+    assert_eq!(ids(&third), late_expected);
     assert!((context.requester)()
         .prepare_history_continuation(
             context.requester_row,
@@ -155,15 +255,13 @@ where
         .chain(ids(&second))
         .chain(ids(&third))
         .collect::<Vec<_>>();
-    assert_eq!(
-        union,
-        context
-            .expected
-            .iter()
-            .map(|entry| entry.0)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(scanned.counts(), (3, 17, 8));
+    let mut swept = context.expected[..16]
+        .iter()
+        .map(|entry| entry.0)
+        .collect::<Vec<_>>();
+    swept.extend(late_expected);
+    assert_eq!(union, swept);
+    assert_eq!(scanned.counts(), (3, swept.len(), 8));
 
     // The only retained provider windows are current and previous. A fresh
     // authenticated request using either issued cursor gets the identical
@@ -174,7 +272,7 @@ where
     let retry = context.continuation(&second);
     let current = context.receive_page(&mut service, retry).await;
     assert_eq!(ids(&current), ids(&third));
-    assert_eq!(scanned.counts(), (3, 17, 8));
+    assert_eq!(scanned.counts(), (3, swept.len(), 8));
 
     assert!(
         matches!(
@@ -201,8 +299,15 @@ where
         )
         .unwrap();
     let restarted = context.receive_page(&mut service, start).await;
-    assert_eq!(ids(&restarted), ids(&first));
-    assert_eq!(scanned.counts(), (4, 25, 8));
+    let mut current = context
+        .expected
+        .iter()
+        .map(|entry| entry.0)
+        .collect::<Vec<_>>();
+    current.push(late.0);
+    current.sort_unstable();
+    assert_eq!(ids(&restarted), current[..8]);
+    assert_eq!(scanned.counts(), (4, swept.len() + 8, 8));
     let old = context.continuation(&first);
     let serving = async {
         let request = service
@@ -227,7 +332,7 @@ where
     assert!(refused_reply.is_err());
     assert_eq!(
         scanned.counts(),
-        (4, 25, 8),
+        (4, swept.len() + 8, 8),
         "an unknown token produced no new successful locator page"
     );
 
@@ -294,9 +399,9 @@ where
             .unwrap(),
         Some(context.fetch.0)
     );
-    assert_eq!(scanned.counts(), (4, 25, 8));
+    assert_eq!(scanned.counts(), (4, swept.len() + 8, 8));
     // All service/active wire/staging custody drains here. The returned page
     // is only paid parked DATA and can witness original row/route retirement.
     assert!(restarted.original_connection_live_for_test());
-    restarted
+    (restarted, late)
 }

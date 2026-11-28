@@ -7,7 +7,9 @@ pub(in crate::store::persistence) const INDEXED_ACTION_PAGE_SCAN: usize = 8;
 // The existing point helper permits at most this many native node reads
 // while finding one successor, including any right-boundary descents.
 const READS_PER_SUCCESSOR: usize = 4 * MAX_PATH;
-const PAGE_NODE_READS: usize = INDEXED_ACTION_PAGE_SCAN * READS_PER_SUCCESSOR;
+// A continuation proves up to two anchor paths. A retry proves both
+// anchors and at most eight previously offered rows, with no successor walk.
+const PAGE_NODE_READS: usize = INDEXED_ACTION_PAGE_SCAN * READS_PER_SUCCESSOR + 2 * MAX_PATH;
 // Include growth while appending a fixed leaf to the bounded base path.
 const PAGE_NAMED_PATH_BYTES: usize =
     crate::store::critical_namespaces::current_layout::MAX_OPEN_BASE_PATH + 256;
@@ -61,6 +63,7 @@ struct PageRoot {
     directory: Weak<HeldDirectory>,
     retiring: Weak<Mutex<Option<IndexedRetirement>>>,
     revision: u64,
+    generation: u64,
     native: SessionId,
     digest: [u8; 32],
     root: Option<NodeRefData>,
@@ -69,13 +72,63 @@ struct PageRoot {
     layout: IndexedHistoryLayout,
 }
 
+#[derive(Clone, Copy)]
+struct RelayBounds {
+    /// Exact largest locator at Start. Later inserts can never move the end.
+    upper: SharedArchiveIndexValueData,
+    /// Last raw scanned locator, including a row excluded by the filter.
+    last: SharedArchiveIndexValueData,
+}
+
+#[derive(Clone, Copy)]
+struct SnapshotPosition {
+    after: Option<ActionId>,
+    scanned: u64,
+}
+
+#[derive(Clone, Copy)]
+struct PagePosition {
+    snapshot: Option<SnapshotPosition>,
+    bounds: Option<RelayBounds>,
+}
+
+impl PagePosition {
+    fn snapshot(after: Option<ActionId>, scanned: u64) -> Self {
+        Self {
+            snapshot: Some(SnapshotPosition { after, scanned }),
+            bounds: None,
+        }
+    }
+
+    fn relay(bounds: Option<RelayBounds>) -> Self {
+        Self {
+            snapshot: None,
+            bounds,
+        }
+    }
+}
+
+enum PageQuery<'a> {
+    Snapshot(Option<&'a IndexedActionCursor>),
+    Relay(Option<&'a IndexedActionCursor>),
+    Retry(&'a IndexedActionPage),
+}
+
+impl<'a> PageQuery<'a> {
+    fn prior(&self) -> Option<&'a IndexedActionCursor> {
+        match self {
+            Self::Snapshot(cursor) | Self::Relay(cursor) => *cursor,
+            Self::Retry(page) => Some(&page.cursor),
+        }
+    }
+}
+
 /// No public constructor, Clone, decoder or owning extraction. Borrowing
 /// the next cursor retains the whole paid page. A fresh invocation supplies
 /// another independent work debit before advancing this historical query.
 pub(in crate::store::persistence) struct IndexedActionCursor {
     selected: PageRoot,
-    after: Option<ActionId>,
-    scanned: u64,
+    position: PagePosition,
     filter: IndexedActionPageFilter,
 }
 catcoms_rt::redacted_debug! { IndexedActionCursor; }
@@ -136,6 +189,35 @@ impl IndexedActionPage {
 }
 
 impl PageRoot {
+    fn has_owner(&self, disk: &SharedHistoryDisk, owner: &IndexedHeadOwner) -> bool {
+        self.scope == disk.scope.id()
+            && self.layout == owner.layout
+            && self.gate.ptr_eq(&Arc::downgrade(&disk.gate))
+            && self.head.ptr_eq(&Arc::downgrade(&owner.head))
+            && self.directory.ptr_eq(&Arc::downgrade(&owner.directory))
+            && self.retiring.ptr_eq(&Arc::downgrade(&owner.retiring))
+    }
+
+    fn same_head(&self, selected: &Self) -> bool {
+        self.native == selected.native
+            && self.digest == selected.digest
+            && self.generation == selected.generation
+            && self.root == selected.root
+            && self.count == selected.count
+    }
+
+    fn require_forward_head(&self, selected: &Self) -> PageResult<()> {
+        // A no-op save can advance the gate revision. A different Head at
+        // the same generation (even with equal bytes) cannot advance a cursor.
+        if self.revision > selected.revision
+            || (!self.same_head(selected)
+                && (self.generation >= selected.generation || self.revision == selected.revision))
+        {
+            return Err(IndexedActionPageError::Stale);
+        }
+        Ok(())
+    }
+
     fn require_current(&self, revision: u64) -> PageResult<()> {
         if revision != self.revision {
             return Err(IndexedActionPageError::Stale);
@@ -169,6 +251,64 @@ impl PageRoot {
     }
 }
 
+/// Keep each exact file used by the projected paths until the final clean
+/// Head proof. Every path has its own read cap, including retry point proofs.
+struct PageReads<'a> {
+    disk: &'a SharedHistoryDisk,
+    indexes: index::ActionIndex,
+    root: Option<NodeRefData>,
+    files: Vec<HeldIndexFile>,
+}
+
+impl PageReads<'_> {
+    fn next(&mut self, after: Option<ActionId>) -> Result<SharedArchiveIndexValueData, AppError> {
+        let mut read = 0;
+        self.indexes
+            .next(self.root, after, |id| {
+                Self::read(
+                    self.disk,
+                    &mut self.files,
+                    &mut read,
+                    READS_PER_SUCCESSOR,
+                    id,
+                )
+            })?
+            .ok_or_else(refused)
+    }
+
+    fn point(&mut self, action: ActionId) -> Result<Option<SharedArchiveIndexValueData>, AppError> {
+        let mut read = 0;
+        self.indexes.lookup(self.root, action, |id| {
+            Self::read(self.disk, &mut self.files, &mut read, MAX_PATH, id)
+        })
+    }
+
+    fn require_locator(&mut self, row: SharedArchiveIndexValueData) -> PageResult<()> {
+        if self.point(row.action)? != Some(row) {
+            return Err(IndexedActionPageError::Stale);
+        }
+        Ok(())
+    }
+
+    fn read(
+        disk: &SharedHistoryDisk,
+        files: &mut Vec<HeldIndexFile>,
+        count: &mut usize,
+        limit: usize,
+        id: PrivateChatPageId,
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        if *count >= limit || files.len() >= PAGE_NODE_READS {
+            return Err(refused());
+        }
+        *count += 1;
+        let file =
+            HeldIndexFile::read(disk.directory.child(&index_name(id)), MAX_INDEX_FRAME_BYTES)?;
+        let bytes = file.bytes.clone();
+        files.push(file);
+        Ok(bytes)
+    }
+}
+
 impl SharedHistoryDisk {
     pub(in crate::store::persistence) fn require_indexed_relay_page(
         &self,
@@ -178,14 +318,7 @@ impl SharedHistoryDisk {
     ) -> PageResult<()> {
         self.require_key(key)?;
         let owner = self.indexed.as_ref().ok_or_else(refused)?;
-        let selected = &page.cursor.selected;
-        if selected.scope != self.scope.id()
-            || selected.layout != owner.layout
-            || !selected.gate.ptr_eq(&Arc::downgrade(&self.gate))
-            || !selected.head.ptr_eq(&Arc::downgrade(&owner.head))
-            || !selected.directory.ptr_eq(&Arc::downgrade(&owner.directory))
-            || !selected.retiring.ptr_eq(&Arc::downgrade(&owner.retiring))
-        {
+        if !page.cursor.selected.has_owner(self, owner) {
             return Err(IndexedActionPageError::Stale);
         }
         page.require_current_data(session)
@@ -198,6 +331,49 @@ impl SharedHistoryDisk {
         &self,
         key: &[u8; 32],
         cursor: Option<&IndexedActionCursor>,
+        filter: IndexedActionPageFilter,
+        session: &VaultSessionGuard,
+        work: CatalogReadReservation,
+    ) -> PageResult<IndexedActionPage> {
+        self.indexed_page_query(key, PageQuery::Snapshot(cursor), filter, session, work)
+    }
+
+    /// Continue a finite ordinary relay sweep through authenticated additive
+    /// Head changes. The older cursor proves both anchors against the current
+    /// same-owner root before any successor can be offered.
+    pub(in crate::store::persistence) fn indexed_relay_action_page(
+        &self,
+        key: &[u8; 32],
+        cursor: Option<&IndexedActionCursor>,
+        filter: IndexedActionPageFilter,
+        session: &VaultSessionGuard,
+        work: CatalogReadReservation,
+    ) -> PageResult<IndexedActionPage> {
+        self.indexed_page_query(key, PageQuery::Relay(cursor), filter, session, work)
+    }
+
+    /// Issue a current physical proof for the exact earlier offer. Its rows
+    /// and raw frontier stay fixed even if new actions now sort between them.
+    pub(in crate::store::persistence) fn recertify_indexed_relay_page(
+        &self,
+        key: &[u8; 32],
+        offered: &IndexedActionPage,
+        session: &VaultSessionGuard,
+        work: CatalogReadReservation,
+    ) -> PageResult<IndexedActionPage> {
+        self.indexed_page_query(
+            key,
+            PageQuery::Retry(offered),
+            offered.cursor.filter,
+            session,
+            work,
+        )
+    }
+
+    fn indexed_page_query(
+        &self,
+        key: &[u8; 32],
+        query: PageQuery<'_>,
         filter: IndexedActionPageFilter,
         session: &VaultSessionGuard,
         work: CatalogReadReservation,
@@ -228,21 +404,11 @@ impl SharedHistoryDisk {
         let _lease = session.retain_for_physical_work();
         let revision = self.gate.try_lock().map_err(lock_error)?;
         self.indexed_clean()?;
-        if let Some(cursor) = cursor {
-            if !cursor.selected.gate.ptr_eq(&Arc::downgrade(&self.gate))
-                || !cursor.selected.head.ptr_eq(&Arc::downgrade(&owner.head))
-                || !cursor
-                    .selected
-                    .directory
-                    .ptr_eq(&Arc::downgrade(&owner.directory))
-                || !cursor
-                    .selected
-                    .retiring
-                    .ptr_eq(&Arc::downgrade(&owner.retiring))
-                || cursor.selected.layout != owner.layout
-                || cursor.selected.scope != self.scope.id()
+        if let Some(cursor) = query.prior() {
+            if !cursor.selected.has_owner(self, owner)
                 || cursor.filter != filter
-                || cursor.selected.revision != *revision
+                || (matches!(query, PageQuery::Snapshot(_))
+                    && cursor.selected.revision != *revision)
             {
                 return Err(IndexedActionPageError::Stale);
             }
@@ -258,6 +424,7 @@ impl SharedHistoryDisk {
             directory: Arc::downgrade(&owner.directory),
             retiring: Arc::downgrade(&owner.retiring),
             revision: *revision,
+            generation: head.generation,
             native: head_file.file.1,
             digest: *blake3::hash(&head_file.bytes).as_bytes(),
             root: head.root,
@@ -265,59 +432,18 @@ impl SharedHistoryDisk {
             scope: self.scope.id(),
             layout: owner.layout,
         };
-        let (mut after, mut total) = if let Some(cursor) = cursor {
-            if cursor.selected.native != selected.native
-                || cursor.selected.digest != selected.digest
-                || cursor.selected.root != selected.root
-                || cursor.selected.count != selected.count
-                || cursor.scanned == 0
-                || cursor.scanned >= head.count
-                || cursor.after.is_none()
-            {
-                return Err(IndexedActionPageError::Stale);
-            }
-            (cursor.after, cursor.scanned)
-        } else {
-            (None, 0)
+        let mut reads = PageReads {
+            disk: self,
+            indexes: index::ActionIndex::new(key, owner.layout, self.scope),
+            root: head.root,
+            files: Vec::with_capacity(PAGE_NODE_READS),
         };
-        let count = (head.count - total).min(INDEXED_ACTION_PAGE_SCAN as u64) as usize;
-        let mut rows = Vec::with_capacity(INDEXED_ACTION_PAGE_SCAN);
-        let mut files = Vec::with_capacity(PAGE_NODE_READS);
-        let indexes = index::ActionIndex::new(key, owner.layout, self.scope);
-        for _ in 0..count {
-            let mut reads = 0;
-            let row = indexes
-                .next(head.root, after, |id| {
-                    if reads == READS_PER_SUCCESSOR || files.len() == PAGE_NODE_READS {
-                        return Err(refused());
-                    }
-                    reads += 1;
-                    let file = HeldIndexFile::read(
-                        self.directory.child(&index_name(id)),
-                        MAX_INDEX_FRAME_BYTES,
-                    )?;
-                    let bytes = file.bytes.clone();
-                    files.push(file);
-                    Ok(bytes)
-                })?
-                .ok_or_else(refused)?;
-            if after.is_some_and(|previous| row.action <= previous) {
-                return Err(refused().into());
-            }
-            // Advance by scanned keys, never by the filtered returned list.
-            after = Some(row.action);
-            total = total.checked_add(1).ok_or_else(refused)?;
-            if filter.is_none_or(|id| row.admission == id) {
-                rows.push(row);
-            }
-        }
-        if total == head.count
-            && head.count != 0
-            && after.map(|id| *id.as_bytes()) != head.root.map(|root| root.summary.max)
-        {
-            return Err(refused().into());
-        }
-        for file in &mut files {
+        let (rows, position, scanned, more) = match query {
+            PageQuery::Snapshot(cursor) => snapshot_rows(&mut reads, &selected, cursor, filter)?,
+            PageQuery::Relay(cursor) => relay_rows(&mut reads, &selected, cursor, filter)?,
+            PageQuery::Retry(page) => retry_rows(&mut reads, &selected, page)?,
+        };
+        for file in &mut reads.files {
             file.require()?;
         }
         self.indexed_clean()?;
@@ -327,15 +453,147 @@ impl SharedHistoryDisk {
             rows,
             cursor: IndexedActionCursor {
                 selected,
-                after,
-                scanned: total,
+                position,
                 filter,
             },
-            scanned: count,
-            more: total < head.count,
+            scanned,
+            more,
             _payment: retained,
         })
     }
+}
+
+type PageRows = (Vec<SharedArchiveIndexValueData>, PagePosition, usize, bool);
+
+fn snapshot_rows(
+    reads: &mut PageReads<'_>,
+    selected: &PageRoot,
+    cursor: Option<&IndexedActionCursor>,
+    filter: IndexedActionPageFilter,
+) -> PageResult<PageRows> {
+    let (mut after, mut total) = if let Some(cursor) = cursor {
+        let Some(SnapshotPosition { after, scanned }) = cursor.position.snapshot else {
+            return Err(IndexedActionPageError::Stale);
+        };
+        if !cursor.selected.same_head(selected)
+            || scanned == 0
+            || scanned >= selected.count
+            || after.is_none()
+        {
+            return Err(IndexedActionPageError::Stale);
+        }
+        (after, scanned)
+    } else {
+        (None, 0)
+    };
+    let count = (selected.count - total).min(INDEXED_ACTION_PAGE_SCAN as u64) as usize;
+    let mut rows = Vec::with_capacity(INDEXED_ACTION_PAGE_SCAN);
+    for _ in 0..count {
+        let row = reads.next(after)?;
+        if after.is_some_and(|previous| row.action <= previous) {
+            return Err(refused().into());
+        }
+        after = Some(row.action);
+        total += 1;
+        if filter.is_none_or(|id| row.admission == id) {
+            rows.push(row);
+        }
+    }
+    if total == selected.count
+        && total != 0
+        && after.map(|id| *id.as_bytes()) != selected.root.map(|root| root.summary.max)
+    {
+        return Err(refused().into());
+    }
+    Ok((
+        rows,
+        PagePosition::snapshot(after, total),
+        count,
+        total < selected.count,
+    ))
+}
+
+fn relay_rows(
+    reads: &mut PageReads<'_>,
+    selected: &PageRoot,
+    cursor: Option<&IndexedActionCursor>,
+    filter: IndexedActionPageFilter,
+) -> PageResult<PageRows> {
+    let (upper, mut last) = if let Some(cursor) = cursor {
+        let Some(bounds) = cursor.position.bounds else {
+            return Err(IndexedActionPageError::Stale);
+        };
+        if bounds.last.action >= bounds.upper.action {
+            return Err(IndexedActionPageError::Stale);
+        }
+        cursor.selected.require_forward_head(selected)?;
+        reads.require_locator(bounds.upper)?;
+        reads.require_locator(bounds.last)?;
+        (bounds.upper, Some(bounds.last))
+    } else {
+        let Some(root) = selected.root else {
+            return Ok((Vec::new(), PagePosition::relay(None), 0, false));
+        };
+        let upper = reads
+            .point(ActionId::from_bytes(root.summary.max))?
+            .ok_or_else(refused)?;
+        (upper, None)
+    };
+    let mut rows = Vec::with_capacity(INDEXED_ACTION_PAGE_SCAN);
+    for offset in 0..INDEXED_ACTION_PAGE_SCAN {
+        let row = reads.next(last.map(|row| row.action))?;
+        if last.is_some_and(|previous| row.action <= previous.action) || row.action > upper.action {
+            return Err(refused().into());
+        }
+        if filter.is_none_or(|id| row.admission == id) {
+            rows.push(row);
+        }
+        last = Some(row);
+        if row.action == upper.action {
+            if row != upper {
+                return Err(refused().into());
+            }
+            return Ok((
+                rows,
+                PagePosition::relay(Some(RelayBounds { upper, last: row })),
+                offset + 1,
+                false,
+            ));
+        }
+    }
+    let last = last.ok_or_else(refused)?;
+    Ok((
+        rows,
+        PagePosition::relay(Some(RelayBounds { upper, last })),
+        INDEXED_ACTION_PAGE_SCAN,
+        true,
+    ))
+}
+
+fn retry_rows(
+    reads: &mut PageReads<'_>,
+    selected: &PageRoot,
+    page: &IndexedActionPage,
+) -> PageResult<PageRows> {
+    if page.cursor.position.snapshot.is_some() {
+        return Err(IndexedActionPageError::Stale);
+    }
+    page.cursor.selected.require_forward_head(selected)?;
+    if let Some(bounds) = page.cursor.position.bounds {
+        reads.require_locator(bounds.upper)?;
+        reads.require_locator(bounds.last)?;
+        for &row in &page.rows {
+            reads.require_locator(row)?;
+        }
+    }
+    // An old empty offer is valid as originally observed. Its terminal
+    // response never turns into a different offer after new records arrive.
+    Ok((
+        page.rows.clone(),
+        page.cursor.position,
+        page.scanned,
+        page.more,
+    ))
 }
 
 fn lock_error<T>(error: std::sync::TryLockError<T>) -> IndexedActionPageError {

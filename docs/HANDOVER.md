@@ -16,9 +16,14 @@ body checks. The same case checks old connection retirement and the exact
 Head and selected records after cold reopen. The requester already owns
 the fetched original. First-time import across an indexed route and a
 filtered-empty page after real removal still need separate TCP cases.
-Continuous archive writes can force repeated cursor restarts,
-so the 2,048 cap and default-ID8/off boundaries remain. No wire change or
-larger archive claim follows.
+An ordinary indexed sweep can now continue across appends on the original
+mount. A delayed retained continuation rechecks its exact old offer. A new
+sweep finds inserts behind the frontier or beyond the original cutoff.
+All 15 focused Windows App tests passed in the append run. The real TCP
+fixture sends one more signed original between pages two and three,
+checks both retry windows and cold-reopens the resulting 18 originals.
+The Windows ID8 predecessor gate passed. Its Linux run remains queued.
+The 2,048 cap and default-ID8/off boundaries still apply.
 
 ## Remember the original A1 founder identity
 

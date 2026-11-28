@@ -2,6 +2,188 @@
 use super::*;
 
 #[test]
+fn indexed_archive_relay_advances_during_appends_and_recovers_exact_delayed_offer() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("received");
+    std::fs::create_dir(&path).unwrap();
+    let root = HeldDirectory::open(path.clone()).unwrap();
+    let session = acquire_vault_session(temp.path()).unwrap();
+    let pool = CriticalCatalogReadPool::new(4 * INDEXED_DISK_FEE).unwrap();
+    let work = || pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0x1d1331);
+    initialize(&root, &mut rng);
+    let disk = owner(&path, &pool, SharedHistoryDiskQuota::native()).unwrap();
+    let mut originals = (1..=50).map(create).collect::<Vec<_>>();
+    originals.sort_unstable_by_key(SignedAction::id);
+    let mut append = |indices: &[usize]| {
+        for &index in indices {
+            let (selected, bytes) = bundle(
+                &originals[index],
+                OwnerFactId::from_bytes([21; 32]),
+                &mut rng,
+            );
+            disk.prepare_save(
+                &KEY,
+                selected,
+                &bytes,
+                &mut rng,
+                &session,
+                pool.try_reserve(INDEXED_DISK_FEE).unwrap(),
+            )
+            .unwrap()
+            .commit(&disk, &KEY)
+            .unwrap();
+        }
+    };
+    let ids = |indices: &[usize]| {
+        indices
+            .iter()
+            .map(|&index| originals[index].id())
+            .collect::<Vec<_>>()
+    };
+    let initial = (4..=40).step_by(2).collect::<Vec<_>>();
+    append(&initial);
+    let first = disk
+        .indexed_relay_action_page(&KEY, None, None, &session, work())
+        .unwrap();
+    let page_ids = |page: &IndexedActionPage| {
+        page.rows_data()
+            .iter()
+            .map(|row| row.action)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(page_ids(&first), ids(&initial[..8]));
+    append(&[1, 19, 49]);
+    assert!(matches!(
+        first.require_current_data(&session),
+        Err(IndexedActionPageError::Stale)
+    ));
+    let second = disk
+        .indexed_relay_action_page(&KEY, first.next_cursor(), None, &session, work())
+        .unwrap();
+    assert_eq!(page_ids(&second), ids(&[19, 20, 22, 24, 26, 28, 30, 32]));
+    append(&[5, 33, 45]);
+    let delayed = disk
+        .recertify_indexed_relay_page(&KEY, &first, &session, work())
+        .unwrap();
+    // The late insert inside the old page's interval stays out of its retry.
+    assert_eq!(delayed.rows_data(), first.rows_data());
+    assert_eq!(delayed.has_more_data(), first.has_more_data());
+    delayed.require_current_data(&session).unwrap();
+    let third = disk
+        .indexed_relay_action_page(&KEY, second.next_cursor(), None, &session, work())
+        .unwrap();
+    assert_eq!(page_ids(&third), ids(&[33, 34, 36, 38, 40]));
+    assert!(third.next_cursor().is_none());
+    let mut next = disk
+        .indexed_relay_action_page(&KEY, None, None, &session, work())
+        .unwrap();
+    let mut discovered = Vec::new();
+    loop {
+        discovered.extend(page_ids(&next));
+        assert!(next.scanned_rows_data() <= INDEXED_ACTION_PAGE_SCAN);
+        let Some(cursor) = next.next_cursor() else {
+            break;
+        };
+        next = disk
+            .indexed_relay_action_page(&KEY, Some(cursor), None, &session, work())
+            .unwrap();
+    }
+    let mut all = initial;
+    all.extend([1, 19, 49, 5, 33, 45]);
+    all.sort_unstable();
+    assert_eq!(discovered, ids(&all));
+}
+
+#[test]
+fn indexed_archive_relay_filtered_empty_cursor_survives_append_and_refuses_foreign_head() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("received");
+    std::fs::create_dir(&path).unwrap();
+    let root = HeldDirectory::open(path.clone()).unwrap();
+    let session = acquire_vault_session(temp.path()).unwrap();
+    let pool = CriticalCatalogReadPool::new(4 * INDEXED_DISK_FEE).unwrap();
+    let work = || pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0x1d1332);
+    initialize(&root, &mut rng);
+    let disk = owner(&path, &pool, SharedHistoryDiskQuota::native()).unwrap();
+    let mut actions = (1..=11).map(create).collect::<Vec<_>>();
+    actions.sort_unstable_by_key(SignedAction::id);
+    let included = OwnerFactId::from_bytes([21; 32]);
+    let excluded = OwnerFactId::from_bytes([22; 32]);
+    let mut append = |indices: &[usize]| {
+        for &i in indices {
+            let (selected, bytes) = bundle(
+                &actions[i],
+                if i == 10 { included } else { excluded },
+                &mut rng,
+            );
+            disk.prepare_save(
+                &KEY,
+                selected,
+                &bytes,
+                &mut rng,
+                &session,
+                pool.try_reserve(INDEXED_DISK_FEE).unwrap(),
+            )
+            .unwrap()
+            .commit(&disk, &KEY)
+            .unwrap();
+        }
+    };
+    append(&[0, 1, 2, 3, 4, 5, 6, 7, 10]);
+    let first = disk
+        .indexed_relay_action_page(&KEY, None, Some(included), &session, work())
+        .unwrap();
+    let cursor = first.next_cursor();
+    assert!(cursor.is_some());
+    assert!(first.rows_data().is_empty());
+    assert_eq!(first.scanned_rows_data(), 8);
+    assert!(matches!(
+        disk.indexed_action_page(&KEY, cursor, Some(included), &session, work()),
+        Err(IndexedActionPageError::Stale)
+    ));
+    append(&[8, 9]);
+    let foreign = owner(&path, &pool, SharedHistoryDiskQuota::native()).unwrap();
+    assert!(matches!(
+        foreign.indexed_relay_action_page(&KEY, cursor, Some(included), &session, work()),
+        Err(IndexedActionPageError::Stale)
+    ));
+    assert!(matches!(
+        foreign.recertify_indexed_relay_page(&KEY, &first, &session, work()),
+        Err(IndexedActionPageError::Stale)
+    ));
+    drop(foreign);
+    let head_path = root.child(INDEXED_HEAD_NAME);
+    let head_bytes = std::fs::read(&head_path).unwrap();
+    let original = temp.path().join("original-relay-head");
+    std::fs::rename(&head_path, &original).unwrap();
+    std::fs::write(&head_path, &head_bytes).unwrap();
+    assert!(matches!(
+        disk.indexed_relay_action_page(&KEY, cursor, Some(included), &session, work()),
+        Err(IndexedActionPageError::Unavailable(_))
+    ));
+    assert!(matches!(
+        disk.recertify_indexed_relay_page(&KEY, &first, &session, work()),
+        Err(IndexedActionPageError::Unavailable(_))
+    ));
+    std::fs::remove_file(&head_path).unwrap();
+    std::fs::rename(&original, &head_path).unwrap();
+    let retry = disk
+        .recertify_indexed_relay_page(&KEY, &first, &session, work())
+        .unwrap();
+    assert!(retry.rows_data().is_empty());
+    assert!(retry.next_cursor().is_some());
+    let end = disk
+        .indexed_relay_action_page(&KEY, cursor, Some(included), &session, work())
+        .unwrap();
+    assert_eq!(end.scanned_rows_data(), 3);
+    assert_eq!(end.rows_data().len(), 1);
+    assert_eq!(end.rows_data()[0].action, actions[10].id());
+    assert!(end.next_cursor().is_none());
+}
+
+#[test]
 fn indexed_archive_page_start_empty_eight_and_ninth_keep_exact_order() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("received");

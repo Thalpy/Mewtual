@@ -102,8 +102,13 @@ mounted Store page reader. It scans at most eight raw locator rows per work
 debit and reopens each offered signed original under the current verifier.
 Each approved peer retains only its current and previous paid exact offer,
 bound to the same connection, Admission, governing head, epoch and channel.
-A filtered-empty page can still advance. Unknown/older tokens refuse; a changed
-selected root requires a new sweep rather than silently rebasing its cursor.
+A filtered-empty page can still advance. An ordinary sweep can continue on a
+newer authenticated Head of the same owner if its original upper and last
+raw locator still match exactly. Each work turn scans at most eight raw rows.
+Unknown or expired tokens refuse. A retained retry verifies every offered
+locator and current author delegation before returning the same IDs and token.
+A failed old retry preserves the current forward cursor. A later Start can
+find additions behind the cursor or above the original upper bound.
 The native request/reply format and known-ID exact fetch remain unchanged.
 The normal ID8 catalogue is unchanged. If eligible retired Admissions exist,
 their separately paid removed-review compatibility catalogue still uses the
@@ -116,11 +121,10 @@ during that old compatibility operation.
 
 The Windows checks passed eight focused relay and physical cases and 18
 indexed engine and seed cases. These include real mounted Store pages and
-unit tests for two-offer lifetime and cancellation. A root that changes on
-every continuation can still restart the receiver and starve later IDs.
-Quiet-root completion is required now; churn-tolerant discovery, target and
-Admission indexes and native/real-network acceptance remain necessary before
-raising the archive limit or selecting this backing by default.
+unit tests for two-offer lifetime and cancellation. Focused append and
+delayed-reply cases now exercise the relay cursor over the real archive
+engine. Target and Admission indexes and native multi-peer acceptance remain
+necessary before raising the archive limit or selecting this backing by default.
 
 A three-vault TCP fixture passed on Windows in 185 seconds. It selects ID13
 on the third vault
@@ -140,6 +144,11 @@ The shared scenario retains its deliberate old-writer compatibility edit before
 a later valid Delete completes the durable ancestry; the exact fetched Create
 uses the fully ordinary admitted send/receive/archive path. The fixed scalar
 test probe changes no production result or admission.
+The expanded Windows fixture published a signed 18th action between pages
+two and three over the same TCP connection. It finished the original sweep
+at its fixed cutoff and retried the prior offer without another locator scan.
+It also started a new sweep and verified all 18 selected locators after cold
+reopen. All 15 focused App regressions passed in this append run.
 Genuine removed-author filtered-empty TCP progress still needs a separate
 fourth-current-role case; no synthetic membership or new founder request API
 is used to claim that coverage.
@@ -149,7 +158,9 @@ indexed fixtures. The separate Windows and Linux CI gate checks the pinned
 ID8 binary against a covered claim by itself, a complete catalog Stage, and
 selected ID13. Each refusal must preserve all fixture paths and bytes. The
 same offline probe must open the ID8 control before the new binary recovers
-the three indexed states. The older binary results are pending.
+the three indexed states. The hosted Windows predecessor run passed at
+`c191574b`. The Linux job is pending.
+[Predecessor CI](https://github.com/Thalpy/Mewtual/actions/runs/46138562676).
 
 ## Publication and recovery
 
@@ -171,8 +182,9 @@ may advance independently.
 
 Page relay inventory by globally ordered exact ActionIds. Share the
 selected read root across authorized peers and keep paid bounded cursor
-and offer state per peer. A stale root restarts its cursor. A previous
-offer cannot authorize newly selected entries. A removed-Admission query
+and offer state per peer. A continuation on a newer root must recheck its
+original locator bounds. A previous offer cannot authorize newly selected
+entries. A removed-Admission query
 uses the authorized per-Admission range and exact prior offer. Rejected
 or reopened review bodies remain in the founder's local journal.
 

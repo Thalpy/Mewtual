@@ -296,6 +296,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         .try_lock()
                         .map_err(|_| Refusal::Busy)?
                         .finish_indexed_page(&plan, source.node.member_history_time_ms())?;
+                    let approval = HistoryContactScope::constrain(plan.approval, approval);
                     return Ok((reply, approval, observed, auth, fee));
                 }
                 let prepared = selection

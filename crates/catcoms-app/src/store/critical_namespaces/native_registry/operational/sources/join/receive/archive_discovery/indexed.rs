@@ -89,6 +89,8 @@ pub(super) struct IndexedPlan {
     requested: Option<V2ArchiveHistoryCursor>,
     next: Option<V2ArchiveHistoryCursor>,
     offer: Arc<IndexedOffer>,
+    current_proof: Option<SelectedSharedHistoryRelayPage>,
+    pub(super) approval: RequestCancellation,
 }
 impl IndexedPlan {
     pub(super) fn require_current(
@@ -97,7 +99,10 @@ impl IndexedPlan {
         scope: SharedHistoryScope,
     ) -> Result<(), V2MemberSaveRefusal> {
         store
-            .require_selected_shared_history_relay_page(scope, &self.offer.page)
+            .require_selected_shared_history_relay_page(
+                scope,
+                self.current_proof.as_ref().unwrap_or(&self.offer.page),
+            )
             .map_err(page_error)
     }
 
@@ -176,27 +181,30 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         if !same && request.cursor.is_some() {
             return Err(Refusal::Stale);
         }
-        // A Start can restart a stale root, or a window older than the two
-        // retained offers. A continuation never rebases onto a newer Head.
-        let cached = if same {
-            slot.as_ref()
-                .and_then(|sweep| sweep.offers.get(request.cursor))
+        let archive = self.history_scope(request.scope.channel);
+        // Start has no request cursor. During a sweep its retained offer is
+        // an exact retry. Once the sweep ends, another Start can discover
+        // records skipped behind the frontier or above the original cutoff.
+        let restart = if request.cursor.is_none() && same {
+            let sweep = slot.as_ref().ok_or(Refusal::Stale)?;
+            match sweep.offers.current.as_ref() {
+                Some(offer) if offer.next.is_none() && offer.request.is_none() => {
+                    match self
+                        .store
+                        .require_selected_shared_history_relay_page(archive, &offer.value.page)
+                    {
+                        Ok(()) => false,
+                        Err(SharedHistoryRelayPageError::Stale) => true,
+                        Err(error) => return Err(page_error(error)),
+                    }
+                }
+                Some(offer) if offer.next.is_none() => true,
+                _ => sweep.offers.get(None).is_none(),
+            }
         } else {
-            None
+            !same
         };
-        let cached_exists = cached.is_some();
-        let cached_current = cached.map(|offer| {
-            self.store.require_selected_shared_history_relay_page(
-                self.history_scope(request.scope.channel),
-                &offer.value.page,
-            )
-        });
-        let cached_stale = match cached_current {
-            Some(Err(SharedHistoryRelayPageError::Stale)) => true,
-            Some(Err(error)) => return Err(page_error(error)),
-            _ => false,
-        };
-        if request.cursor.is_none() && (!same || !cached_exists || cached_stale) {
+        if restart {
             let mut seed = Zeroizing::new([0; 32]);
             rng.fill_bytes(seed.as_mut());
             *slot = Some(IndexedSweep {
@@ -210,21 +218,30 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 offers: OfferWindow::default(),
                 due: request.now.saturating_add(CURSOR_IDLE_MS),
             });
-        } else if cached_stale {
-            *slot = None;
-            return Err(Refusal::Stale);
         }
         let sweep = slot.as_mut().ok_or(Refusal::Stale)?;
         if !sweep.same_origin(&request) {
             return Err(Refusal::Stale);
         }
         if let Some(cached) = sweep.offers.get(request.cursor) {
-            let actions =
-                self.indexed_relay_actions(request.scope.channel, &cached.value.page, &authorized)?;
+            let current_proof = match self
+                .store
+                .require_selected_shared_history_relay_page(archive, &cached.value.page)
+            {
+                Ok(()) => None,
+                Err(SharedHistoryRelayPageError::Stale) => Some(
+                    self.store
+                        .recertify_selected_shared_history_relay_page(archive, &cached.value.page)
+                        .map_err(page_error)?,
+                ),
+                Err(error) => return Err(page_error(error)),
+            };
+            let page = current_proof.as_ref().unwrap_or(&cached.value.page);
+            let actions = self.indexed_relay_actions(request.scope.channel, page, &authorized)?;
             // Never silently narrow or enlarge a page after a failed body read,
-            // revocation or delegation change. It remains the exact prior offer.
+            // revocation or delegation change. Also preserve the independent
+            // forward cursor when an old retry fails.
             if actions != cached.value.actions {
-                *slot = None;
                 return Err(Refusal::Stale);
             }
             return Ok(IndexedPlan {
@@ -232,6 +249,8 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 requested: request.cursor,
                 next: cached.next,
                 offer: cached.value.clone(),
+                current_proof,
+                approval: sweep.approval.clone(),
             });
         }
         let previous = match request.cursor {
@@ -277,6 +296,8 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             requested: request.cursor,
             next,
             offer,
+            current_proof: None,
+            approval: sweep.approval.clone(),
         })
         // The relay mutex is released here, before any SDK sealing or native
         // response publication. No RuntimeLoan is retained across an await.

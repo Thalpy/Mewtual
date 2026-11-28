@@ -4661,12 +4661,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(expected.windows(2).all(|pair| pair[0].0 < pair[1].0));
                 let contact = catcoms_sync::V2MemberContactData::decode(&contact).unwrap();
                 let peer = catcoms_rt::PeerId::new(*blake3::hash(contact.address_data().0).as_bytes());
-                let page = Box::pin(indexed_relay::exercise(indexed_relay::Context {
+                let (page, late) = Box::pin(indexed_relay::exercise(indexed_relay::Context {
                     provider: third_row, requester: recovered_row,
                     provider_row: &third_selection, requester_row: &selection,
                     channel, peer, expected: &expected, fetch, caller: &fresh,
                     provider_rng: &mut third_rng, requester_rng: &mut history_rng,
+                    live_receive: live_receive.as_mut().unwrap(),
                 })).await;
+                expected.push(late);
+                expected.sort_unstable_by_key(|entry| entry.0);
                 let head = std::fs::read(third_dir.path().join(
                     crate::store::persistence::governance_layout::joined::shared_history::DIRECTORY_NAME,
                 ).join(crate::store::persistence::v2_shared_history::INDEXED_HEAD_NAME)).unwrap();

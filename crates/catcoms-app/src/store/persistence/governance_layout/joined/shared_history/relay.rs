@@ -27,8 +27,8 @@ impl ServerStore {
     }
 
     /// One independent work debit scans at most eight raw rows. Supplying the
-    /// whole prior paid page preserves its private exact-root cursor. No WAL
-    /// recovery, body retention, or signing occurs on this remote read path.
+    /// whole prior paid page preserves its original upper and last raw
+    /// locators. No WAL recovery or signing occurs on this remote read path.
     pub(in crate::store) fn selected_shared_history_relay_page(
         &self,
         scope: SharedHistoryScope,
@@ -47,7 +47,7 @@ impl ServerStore {
             })?;
             // Nest the typed result so the outer mounted-file final check
             // still runs, including when the inner cursor reports Stale.
-            Ok(disk.indexed_action_page(key, cursor, None, &self._session, work))
+            Ok(disk.indexed_relay_action_page(key, cursor, None, &self._session, work))
         })?;
         #[cfg(all(test, any(windows, target_os = "linux")))]
         if let Ok(page) = &result {
@@ -61,6 +61,21 @@ impl ServerStore {
             });
         }
         result
+    }
+
+    /// Re-open the exact bounded earlier offer against the current same-owner
+    /// Head. Never rescan its interval or change its rows or continuation.
+    pub(in crate::store) fn recertify_selected_shared_history_relay_page(
+        &self,
+        scope: SharedHistoryScope,
+        page: &SelectedSharedHistoryRelayPage,
+    ) -> Result<SelectedSharedHistoryRelayPage, SharedHistoryRelayPageError> {
+        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+            let work = pool.try_reserve_classified(INDEXED_ACTION_PAGE_WORK_FEE, || {
+                AppError::ChatV2ArchiveBusy
+            })?;
+            Ok(disk.recertify_indexed_relay_page(key, page, &self._session, work))
+        })?
     }
 
     /// Final negative on the SAME physical mount and retained Head. It grants
