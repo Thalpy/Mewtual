@@ -3,8 +3,12 @@
 The opt-in ID13 archive draft serves ordinary relay inventory directly from a
 retained selected root, with at most eight raw rows per turn and two exact paid
 offers per approved peer. Local maintenance selects the same mounted disk;
-remote reads never settle its WAL. The original ID8 relay and separately paid,
-still-capped removed-review compatibility catalogue remain unchanged. An
+remote reads never settle its WAL. The original ID8/ID13-v1 removed-review
+compatibility catalogue remains unchanged. The opt-in range profile now has
+a founder-only Admission-range provider draft: at most eight raw rows and
+two exact paid offers, with no compatibility census. Its strict selected-read
+revision can become stale during an unrelated or no-op write; this is a
+bounded checkpoint, not a completion guarantee under sustained writes. An
 ordinary indexed sweep retains its first upper locator and its last scanned
 locator. It can continue on a newer Head of the same owner after verifying both.
 Both ordinary relay modes reserve a sweep slot for each of the 16

@@ -402,7 +402,6 @@ impl SharedHistoryDisk {
         self.require_indexed_page(key, page, session)
     }
 
-    #[cfg(test)]
     pub(in crate::store::persistence) fn require_indexed_range_page(
         &self,
         key: &[u8; 32],

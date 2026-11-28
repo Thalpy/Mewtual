@@ -182,6 +182,11 @@ fn mounted_founder_holds_a_removed_create_from_the_original_survivor_over_tcp() 
 }
 
 #[test]
+fn mounted_removed_admission_ranges_hold_exact_originals_over_tcp() {
+    run_mounted_successor(MountedSuccessor::RemovedReviewRanges);
+}
+
+#[test]
 fn warm_native_founder_holds_and_selects_a_review_decision_across_lock() {
     run_mounted_successor(MountedSuccessor::WarmReviewMutation);
 }
@@ -226,6 +231,7 @@ enum MountedSuccessor {
     MissedHistory,
     Remove,
     RemovedReview,
+    RemovedReviewRanges,
     WarmReview,
     WarmReviewCut,
     WarmReviewMutation,
@@ -535,6 +541,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, Some(MountedSuccessor::PassiveIndexedRelay)) => 0xe8b0,
         (false, Some(MountedSuccessor::Remove)) => 0xe790,
         (false, Some(MountedSuccessor::RemovedReview)) => 0xe830,
+        (false, Some(MountedSuccessor::RemovedReviewRanges)) => 0xe8c0,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
         (false, Some(MountedSuccessor::WarmReviewCut)) => 0xe850,
         (false, Some(MountedSuccessor::WarmReviewMutation)) => 0xe860,
@@ -589,8 +596,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         crate::store::NativeTextInvitePacketData::decode(saved.packet_bytes_data()).unwrap();
     let anchor = &invite.binding().spec_data().anchor;
     let dir = tempfile::tempdir().unwrap();
-    let passive_indexed = successor == Some(MountedSuccessor::PassiveIndexedRelay);
-    let (vault, budget) = if passive_indexed {
+    let range_holder = matches!(
+        successor,
+        Some(MountedSuccessor::PassiveIndexedRelay | MountedSuccessor::RemovedReviewRanges)
+    );
+    let (vault, budget) = if range_holder {
         super::super::super::tests::selected_indexed_joined(dir.path(), true)
     } else {
         selected_joined(dir.path())
@@ -1289,7 +1299,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         founder_archive_digest = Some(original.original_digest_for_test());
         if matches!(
             successor,
-            Some(MountedSuccessor::RemovedReview | MountedSuccessor::WarmReviewMutation)
+            Some(
+                MountedSuccessor::RemovedReview
+                    | MountedSuccessor::RemovedReviewRanges
+                    | MountedSuccessor::WarmReviewMutation
+            )
         ) {
             let parent = original.signing_dependency_for_test();
             review_reply_parent = Some(((*parent.action).clone(), parent.admission));
@@ -2297,8 +2311,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         }
         .unwrap()
     }
-    let mut cold = open_holder(dir.path(), &mut rng, passive_indexed);
-    if passive_indexed {
+    let mut cold = open_holder(dir.path(), &mut rng, range_holder);
+    if range_holder {
         use crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat;
         cold.actual_store_for_test()
             .unwrap()
@@ -2440,6 +2454,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             successor,
             MountedSuccessor::Remove
                 | MountedSuccessor::RemovedReview
+                | MountedSuccessor::RemovedReviewRanges
                 | MountedSuccessor::WarmReviewMutation
         ))
         .then(|| {
@@ -2677,8 +2692,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             successor,
             MountedSuccessor::Remove
                 | MountedSuccessor::RemovedReview
+                | MountedSuccessor::RemovedReviewRanges
                 | MountedSuccessor::WarmReviewMutation
         ) {
+            let mut removed_original_digests = Vec::with_capacity(2);
             let removed = Box::pin(async {
                 use catcoms_replication::chat::owner_header::OwnerBodyId;
                 let contact = recovered_row()
@@ -2748,6 +2765,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     else {
                         panic!("the retiring member saved the original while it was still current");
                     };
+                    let original_digest = blake3::hash(third_row().read_member_dependency(
+                        &third_selection, channel, action, &fresh, &mut third_rng,
+                    ).unwrap().unwrap().original_bytes());
+                    removed_original_digests.push((action, original_digest));
                     tokio::time::timeout(std::time::Duration::from_secs(25), async {
                         let receipt = loop {
                             let prepared = third_row()
@@ -2771,6 +2792,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                                 continue;
                             }
                             assert_eq!(original.action_id_data(), action);
+                            assert_eq!(original.original_digest_for_test(), original_digest);
                             assert_eq!(status, V2OrdinaryReceiveStatus::Retained(ActionState::Valid));
                             assert!(recovered_row().archive_received_member(&ledger, &original, &fresh, &mut history_rng)
                                 .unwrap().is_some());
@@ -3175,7 +3197,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             tokio::task::yield_now().await;
                         }
                     }).await.expect("the reopened founder sees the original survivor's authenticated TCP connection");
+                    let range_probe = (successor == MountedSuccessor::RemovedReviewRanges).then(
+                        crate::store::persistence::governance_layout::joined::shared_history::observe_removed_review_scans_for_test,
+                    );
                     assert!(recovered_row().maintain_archive_relay_catalogue(&selection, channel, &fresh).unwrap());
+                    if let Some(probe) = &range_probe { assert_eq!(probe.counts(), (0, 0, 0, 0)); }
                     let mut provider = recovered_row().attach_dependency_provider(&selection, fresh.clone()).unwrap();
                     let sweep = cold.start_removed_review(channel, third_own, contact, &fresh).unwrap();
                     let mut turn = async |query| {
@@ -3198,6 +3224,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert_eq!(actions.len(), 2);
                     assert!(actions.contains(&action) && actions.contains(&other_action));
                     assert!(next.is_none());
+                    if let Some(probe) = &range_probe { assert_eq!(probe.counts(), (1, 2, 2, 0)); }
                     let query = V2RemovedReviewQuery::Original { offer, action };
                     assert!(matches!(turn(query).await, NativeTextFounderReviewResult::Held(held) if held == action));
                     assert!(sweep.count_result_once(action).unwrap());
@@ -3206,6 +3233,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     let other = V2RemovedReviewQuery::Original { offer, action: other_action };
                     assert!(matches!(turn(other).await, NativeTextFounderReviewResult::Held(held) if held == other_action));
                     assert!(sweep.count_result_once(other_action).unwrap());
+                    if let Some(probe) = &range_probe { assert_eq!(probe.counts(), (1, 2, 2, 0)); }
                     drop(turn);
                     assert!(cold.archived_message_projection(channel, action, &fresh, &mut history_rng).unwrap().is_none());
                     drop((sweep, provider));
@@ -3224,6 +3252,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         assert_eq!(unavailable, 0);
                         let records = records.unwrap();
                         assert_eq!(records.len(), 2);
+                        for record in records.iter() {
+                            let expected = removed_original_digests.iter()
+                                .find(|(action, _)| *action == record.signed.id()).unwrap().1;
+                            assert_eq!(blake3::hash(&record.signed.encode()), expected,
+                                "cold held custody preserves the sender's full signed envelope");
+                        }
                         assert!(records.iter().all(|record| {
                             record.decision == crate::store::NativeTextHeldReviewDecision::Undecided
                         }));
@@ -3248,6 +3282,25 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         (coordinates(record), coordinates(other))
                     }).unwrap();
                     drop(audit);
+                    if successor == MountedSuccessor::RemovedReviewRanges {
+                        // This case ends at the withheld receipt. RangesV2 is
+                        // not composed with the later ID12 approval receiver.
+                        // All real Source/TCP workers still drain before the
+                        // paid owners and their temporary vaults are dropped.
+                        let mut retiring = mounted_sources.prepare_retirement().unwrap();
+                        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                            while retiring.try_retire().unwrap()
+                                == crate::store::NativeTextSourceRetirementStatus::Pending {
+                                tokio::task::yield_now().await;
+                            }
+                        }).await.expect("the indexed holder's original actor drains after review serving");
+                        drop((retiring, selection, mounted_sources, mounted_vault));
+                        tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                            while !cold.try_retire().unwrap() { tokio::task::yield_now().await; }
+                        }).await.expect("the read-only founder audit releases its original runtime");
+                        drop(cold);
+                        return;
+                    }
                     // Replace the exact original ID10 marker after the ID11
                     // read has verified both case statuses. Only the same
                     // guarded hold files may produce the audit's plaintext.
@@ -4866,7 +4919,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(ui.is_some(), "refusal preserves the same paid caller capture for outside-guard disposal");
             }
             drop((mounted_sources, mounted_vault, third, third_vault));
-            let storage = open_holder(dir.path(), &mut history_rng, passive_indexed);
+            let storage = open_holder(dir.path(), &mut history_rng, range_holder);
             assert_eq!(
                 storage.recovered_join_registration_data().unwrap(),
                 Some(registration)

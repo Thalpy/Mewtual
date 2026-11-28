@@ -162,6 +162,19 @@ impl SelectedSharedHistory {
 }
 
 impl ServerStore {
+    /// Constructor-selected mode from the actual held mount. A read error is
+    /// never a reason to guess the older mode or rebuild a compatibility list.
+    /// This observation grants neither serving nor archive-repair authority.
+    pub(in crate::store) fn selected_shared_history_is_ranges(&self) -> Result<bool, AppError> {
+        let slot = self.shared_history_mount.try_lock().map_err(|_| denied())?;
+        let mounted = slot.as_ref().ok_or_else(denied)?;
+        mounted.require(self)?;
+        Ok(mounted
+            .indexed
+            .as_ref()
+            .is_some_and(|index| index.format == IndexedArchiveFormat::RangesV2))
+    }
+
     /// Inspect the actual retained cold selection BEFORE its final proof
     /// moves that same owner into the installed mount. No later file read
     /// is inserted after the native cold-tail fence.

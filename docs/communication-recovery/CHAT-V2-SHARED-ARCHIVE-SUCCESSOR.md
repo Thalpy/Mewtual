@@ -207,8 +207,8 @@ checks, including before the shared v1/v2 catalog rename. No file presence,
 decoded label, native command or default boot selects the new profile.
 Installed A2, ID9, ID10–12, populated ID8 and existing ID13-v1 migration
 remain excluded. The unused Store-only range wrappers are deferred. The
-Admission query variant and its final query-specific negative remain
-test-gated until an actual removed-review provider consumes them. Existing
+Admission query variant and its final query-specific negative are now used
+by the separate founder-only removed-review provider draft. Existing
 production target/point/append dispatch stays paired with the engine.
 
 One Head selects the canonical Action tree, a target directory and an
@@ -295,3 +295,40 @@ or reopened review bodies remain in the founder's local journal.
 The current 2,048-record quota, compatibility projection and removed-review
 catalogues remain release constraints until selected storage, projection and
 live relay are verified together.
+
+### Admission-range provider draft (28 November; new tests pending)
+
+The explicit RangesV2 provider now reads only the authorized removed
+Admission's bucket through the actual mounted Store. It pays one bounded
+work turn for at most eight raw rows and retains only current/previous exact
+offers, their original query/continuation, eligible signed IDs and strict
+selected-read observation. The whole-archive compatibility census is skipped
+for this mode. ID8/ID13-v1 keep the prior capped catalogue and old-offer policy.
+Only the already selected live founder, exact frozen Admission/Remove/epoch,
+original connection and channel can enter this path. Every page/retry and
+fetch independently reopens actual originals and checks removed-Create
+delegation; an unknown/unoffered token cannot trigger a locator scan.
+
+A filtered-empty page has an offer and may carry a continuation. Authenticated
+bucket absence is an empty first page; a missing selected directory/leaf is
+a failure. Range pages never use ordinary relay recertification. Any checked
+read-revision change (including a no-op/uncertain writer) returns Stale; a
+fresh Start is needed. The native founder drains each page's originals before
+advancing, so the two-offer window supports that existing driver. Completion
+under sustained writes remains unproved. Optional range failure/pressure
+does not turn ordinary canonical data into unavailable review evidence.
+
+Two mounted Store tests and three bounded provider-state tests are authored.
+A new disjoint-seed three-vault TCP variant selects v2 on the survivor before
+its first Pending, serves exact removed originals without a census and
+reopens the founder's ID10 audit. It compares full signed-envelope digests and
+drains actual Sources. It ends before ID12 approval delivery, which remains
+outside the fresh range profile. These six tests and full suites have not
+run in the implementation session; the coordinator owns the serial queue.
+Filtered-empty authenticated TCP, all missing-secondary/native cancellation
+cuts and high-traffic completion remain additional acceptance evidence.
+Cached replies reprove the retained Head/read revision and actual bodies, not
+all child-path identities. A changed readable body set conservatively retires
+the sweep and needs a fresh Start. Body scratch-pressure or cancellation
+reported inside the old body visitor still has a generic failure diagnostic;
+final source/root cancellation checks remain independent.

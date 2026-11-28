@@ -21,6 +21,16 @@ first page's fixed upper locator under the current archive Head. A fresh
 sweep can find records inserted behind the earlier cursor. The caller and
 holder keep the original grant for any continuation. An equal current
 grant can authorize a new sweep after the old one is retired.
+The opt-in range holder uses a separate strict Admission snapshot for
+removed-post review. It proves the original founder and selected Remove
+before paging that Admission, reopens and verifies each offered signed
+Create, and serves exact originals only through its provider-issued offer.
+It keeps at most the current and previous offers and does no archive-wide
+census for this mode. An empty filtered page may still advance. Archive read
+revision changes require a fresh review Start; ordinary relay's additive
+continuation rules do not renew a removed-review page. Legacy holders retain
+their bounded catalogue path. No reviewed original becomes ordinary history
+or a moderation decision merely because it was fetched.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
 The disabled Chat V2 path can exchange one founder review header or one

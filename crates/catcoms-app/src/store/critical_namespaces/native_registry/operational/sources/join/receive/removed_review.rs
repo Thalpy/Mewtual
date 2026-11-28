@@ -18,6 +18,7 @@ use zeroize::Zeroizing;
 type Refusal = V2MemberSaveRefusal;
 const PAGE_SIZE: usize = V2_ARCHIVE_HISTORY_PAGE_SIZE;
 const MAX_PAGES: usize = MAX_SHARED_HISTORY_RECORDS.div_ceil(PAGE_SIZE);
+mod indexed;
 
 struct ReviewCatalogue {
     entries: Vec<ArchiveRelayEntry>,
@@ -84,6 +85,16 @@ impl Sweep {
 pub(super) struct ReviewRelayState {
     catalogue: Option<Arc<ReviewCatalogue>>,
     sweep: Option<Sweep>,
+    indexed_scope: Option<RelayScope>,
+    indexed: Option<indexed::IndexedReviewSweep>,
+}
+
+/// Return old paid owners to the caller so their destruction happens after
+/// the relay mutex is released. None owns a Source, SDK or serving permission.
+pub(super) struct RetiredReviewState {
+    _catalogue: Option<Arc<ReviewCatalogue>>,
+    _sweep: Option<Sweep>,
+    _indexed: Option<indexed::IndexedReviewSweep>,
 }
 
 struct ReviewRequest {
@@ -106,9 +117,27 @@ struct PagePlan {
 enum Plan {
     Page(PagePlan),
     Original(ArchiveRelayEntry),
+    IndexedPage(indexed::IndexedReviewPagePlan),
+    IndexedOriginal(indexed::IndexedReviewOriginalPlan),
 }
 
 impl ReviewRelayState {
+    pub(super) fn enable_indexed_ranges(
+        &mut self,
+        scope: RelayScope,
+        now: u64,
+    ) -> RetiredReviewState {
+        self.indexed_scope = Some(scope);
+        let expired = self
+            .indexed
+            .as_ref()
+            .is_some_and(|sweep| sweep.expired(scope, now));
+        RetiredReviewState {
+            _catalogue: self.catalogue.take(),
+            _sweep: self.sweep.take(),
+            _indexed: if expired { self.indexed.take() } else { None },
+        }
+    }
     pub(super) fn replace_catalogue(
         &mut self,
         mut entries: Vec<ArchiveRelayEntry>,
@@ -321,13 +350,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     connection,
                     now: source.node.member_history_time_ms(),
                 };
-                let plan = selection
-                    .original
-                    .archive_relay
-                    .try_lock()
-                    .map_err(|_| Refusal::Busy)?
-                    .review
-                    .prepare(&request, rng)?;
+                let ranges = source
+                    .store
+                    .selected_shared_history_is_ranges()
+                    .map_err(|_| Refusal::Failed)?;
                 let current = || {
                     if waiting.authorized()
                         && request.connection.is_live()
@@ -337,6 +363,17 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     } else {
                         Err(refused())
                     }
+                };
+                let plan = if ranges {
+                    source.prepare_indexed_removed_review(selection, &request, rng, &current)?
+                } else {
+                    selection
+                        .original
+                        .archive_relay
+                        .try_lock()
+                        .map_err(|_| Refusal::Busy)?
+                        .review
+                        .prepare(&request, rng)?
                 };
                 current().map_err(|_| Refusal::Cancelled)?;
                 let archive = source.history_scope(channel);
@@ -410,6 +447,63 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                                 rng,
                             )
                             .map_err(|_| Refusal::Failed)?
+                    }
+                    Plan::IndexedPage(plan) => {
+                        plan.require_current(source.store, archive, target.admission)?;
+                        let page = plan.wire_page()?;
+                        let reply = access
+                            .seal_removed_review_page((peer, founder), &opened, &page, rng)
+                            .map_err(|_| Refusal::Failed)?;
+                        current().map_err(|_| Refusal::Cancelled)?;
+                        plan.require_current(source.store, archive, target.admission)?;
+                        selection
+                            .original
+                            .archive_relay
+                            .try_lock()
+                            .map_err(|_| Refusal::Busy)?
+                            .review
+                            .finish_indexed_page(
+                                &request,
+                                &plan,
+                                source.node.member_history_time_ms(),
+                            )?;
+                        reply
+                    }
+                    Plan::IndexedOriginal(plan) => {
+                        plan.require_current(source.store, archive, target.admission)?;
+                        let retained = source
+                            .store
+                            .read_selected_shared_history_record(archive, plan.action())
+                            .map_err(|_| Refusal::Failed)?
+                            .ok_or(Refusal::Stale)?;
+                        if retained.admission != target.admission {
+                            return Err(Refusal::Stale);
+                        }
+                        verifier
+                            .require_removed_review_create(author, retained.original.action())
+                            .map_err(|_| Refusal::Stale)?;
+                        let reply = access
+                            .seal_removed_review_original(
+                                (peer, founder),
+                                &opened,
+                                retained.original.original_bytes(),
+                                rng,
+                            )
+                            .map_err(|_| Refusal::Failed)?;
+                        current().map_err(|_| Refusal::Cancelled)?;
+                        plan.require_current(source.store, archive, target.admission)?;
+                        selection
+                            .original
+                            .archive_relay
+                            .try_lock()
+                            .map_err(|_| Refusal::Busy)?
+                            .review
+                            .finish_indexed_original(
+                                &request,
+                                &plan,
+                                source.node.member_history_time_ms(),
+                            )?;
+                        reply
                     }
                 };
                 current().map_err(|_| Refusal::Cancelled)?;

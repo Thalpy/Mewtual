@@ -23,9 +23,13 @@ use catcoms_storage::private_chat_page::PrivateChatPageId;
 
 mod indexed;
 mod relay;
+mod removed_review;
 pub(in crate::store) use indexed::INDEXED_MARKER_NAME;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(in crate::store) use relay::observe_relay_scans_for_test;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) use removed_review::observe_removed_review_scans_for_test;
+pub(in crate::store) use removed_review::SelectedRemovedReviewPage;
 
 pub(in crate::store) const MARKER_NAME: &str = "chat-critical-namespaces.shared-history.marker";
 pub(in crate::store) const DIRECTORY_NAME: &str = "chat-v2-received-history";
@@ -345,6 +349,8 @@ impl ServerStore {
         &self,
         scope: SharedHistoryScope,
     ) -> Result<bool, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        removed_review::observe_compatibility_advance_for_test();
         self.with_shared_history(scope, |disk, _, relay, key, scratch| {
             if relay.is_none() {
                 let payment = scratch.reserve_more(RELAY_INDEX_FEE)?;

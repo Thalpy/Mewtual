@@ -1,5 +1,20 @@
 # Threat model; client integrity & enforcement boundaries
 
+The opt-in RangesV2 removed-review provider narrows its selected archive by
+the requested old Admission only after proving the original live founder,
+the exact selected Remove/epoch, channel and original authenticated connection.
+Its paid strict snapshot checks the secondary locator against the canonical
+selected original, then rechecks the frozen delegation and actual signed
+Create. It never reads ID10 held data or ID12 receipts as ordinary history.
+The continuation can reveal the requested Admission's scanned volume,
+including filtered non-Create rows, but does not enumerate unrelated authors.
+Missing/damaged selected range files refuse rather than imply absence. This
+optional path cannot disable independent ordinary canonical reads or relay.
+Each sweep retains only two paid exact offers; older/foreign tokens refuse
+before a new locator scan. Any selected-read revision change can invalidate
+it, so progress under sustained archive writes is not guaranteed. These
+changes remain disabled by default and their new focused tests are pending.
+
 The native Chat V2 founder can inspect the locally selected received
 archive, including the exact original bodies of messages that were edited
 or deleted. Native checks the original founder row, channel, authentication

@@ -1,5 +1,18 @@
 # Mewtual; Interfaces & Hooks Schema
 
+The opt-in RangesV2 removed-review provider uses the existing wire purposes
+and messages. Only the original pinned founder on its current authenticated
+connection can request an exact old Admission/selected Remove. A provider
+offer is mandatory even for an empty page; at most eight raw Admission rows
+are examined per charge. Only exact signed Creates passing the current
+frozen-delegation check are offered. V2 retains the current and previous
+exact offers; older tokens refuse. Lost replies retry the same retained IDs,
+offer and continuation. A changed selected-read revision, including some
+uncertain/no-op writes, refuses the checkpoint and needs a fresh Start.
+The legacy ID8/ID13-v1 catalogue and its older-offer behavior are unchanged.
+This interface grants no ordinary projection or decision authority and is
+under focused validation with Chat V2 still disabled.
+
 Native Chat V2 selected-message reads accept a Create ID and resolve its
 complete current archive snapshot. The body is withheld if the snapshot
 is incomplete, damaged or stale. Temporary resource pressure can be

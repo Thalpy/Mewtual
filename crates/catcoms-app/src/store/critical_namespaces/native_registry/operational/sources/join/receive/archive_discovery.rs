@@ -460,6 +460,11 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .store
             .prepare_shared_history_relay(archive)
             .map_err(|_| Refusal::Failed)?;
+        let ranges = indexed
+            && self
+                .store
+                .selected_shared_history_is_ranges()
+                .map_err(|_| Refusal::Failed)?;
         let verifier = self
             .prefix
             .selected_member_verifier()
@@ -486,6 +491,15 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 relay.catalogue = None;
                 for slot in &mut relay.sweeps {
                     *slot = None;
+                }
+                if ranges {
+                    // Local mount readiness is enough. Remote removed-review
+                    // reads its strict Admission bucket; never build the old
+                    // whole-archive compatibility census for this profile.
+                    let retired = relay.review.enable_indexed_ranges(scope, now);
+                    drop(relay);
+                    drop(retired);
+                    return Ok(true);
                 }
                 if !review_needed
                     || relay

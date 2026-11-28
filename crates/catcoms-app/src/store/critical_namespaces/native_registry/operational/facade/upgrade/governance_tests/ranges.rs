@@ -509,3 +509,196 @@ fn ranges_history_physical_final_linked_scratch_preserves_original_and_claim() {
     drop(upgrade.into_vault().ok().unwrap());
     assert_eq!(open(temp.path()).unwrap().row_count_data().unwrap(), 0);
 }
+
+#[cfg(test)]
+#[test]
+fn removed_admission_ranges_mounted_pages_are_narrow_paid_and_strict_across_revisions() {
+    use crate::store::persistence::v2_shared_history::SharedHistoryRelayPageError;
+    let temp = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe610);
+    let mut upgrade = base(temp.path(), &mut rng);
+    upgrade.retry_with_indexed_ranges(&mut rng).unwrap();
+    drop(upgrade.into_vault().ok().unwrap());
+    let vault = open(temp.path()).unwrap();
+    let store = vault.actual_store_for_test().unwrap();
+    let archive = scope(store);
+    let admission = OwnerFactId::from_bytes([0x7b; 32]);
+    let other = OwnerFactId::from_bytes([0x7c; 32]);
+    let mut expected = Vec::new();
+    for nonce in 1..=17 {
+        let action = signed(
+            nonce,
+            Body::Create {
+                text: format!("selected old Admission {nonce}"),
+                reply_to: None,
+            },
+        );
+        save(store, &action, &mut rng);
+        expected.push(action.id());
+    }
+    // Storage-only DATA: the provider separately checks frozen delegation.
+    // This other manifest must never be revealed by the requested bucket.
+    let foreign = signed(
+        18,
+        Body::Create {
+            text: "other Admission".into(),
+            reply_to: None,
+        },
+    );
+    let key = member_outbox_key(store).unwrap();
+    let record = PreparedSharedHistoryRecord::prepare(
+        &archive,
+        &key,
+        other,
+        &foreign,
+        &foreign.encode(),
+        &mut rng,
+    )
+    .unwrap();
+    store
+        .save_shared_history_record(
+            archive,
+            foreign.id(),
+            record.manifest.id(),
+            &record.encode_bundle().unwrap(),
+            &mut rng,
+        )
+        .unwrap();
+    assert!(store.prepare_shared_history_relay(archive).unwrap());
+    assert!(store.selected_shared_history_is_ranges().unwrap());
+    expected.sort_unstable();
+    let first = store
+        .selected_removed_review_admission_page(archive, admission, None)
+        .unwrap();
+    assert_eq!(first.scanned_rows_data(), 8);
+    let mut other_scope = archive;
+    other_scope.channel += 1;
+    assert!(matches!(
+        store.selected_removed_review_admission_page(other_scope, admission, Some(&first)),
+        Err(SharedHistoryRelayPageError::Stale)
+    ));
+    assert!(matches!(
+        store.selected_removed_review_admission_page(archive, other, Some(&first)),
+        Err(SharedHistoryRelayPageError::Stale)
+    ));
+    let second = store
+        .selected_removed_review_admission_page(archive, admission, Some(&first))
+        .unwrap();
+    let third = store
+        .selected_removed_review_admission_page(archive, admission, Some(&second))
+        .unwrap();
+    assert_eq!(second.scanned_rows_data(), 8);
+    assert_eq!(third.scanned_rows_data(), 1);
+    assert!(!third.has_more_data());
+    let ids = [&first, &second, &third]
+        .into_iter()
+        .flat_map(|page| page.entries_data())
+        .map(|entry| {
+            assert_eq!(entry.admission, admission);
+            entry.action
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(ids, expected);
+    let absent = OwnerFactId::from_bytes([0x7d; 32]);
+    let empty = store
+        .selected_removed_review_admission_page(archive, absent, None)
+        .unwrap();
+    assert_eq!(empty.scanned_rows_data(), 0);
+    assert!(empty.entries_data().next().is_none() && !empty.has_more_data());
+    let appended = signed(
+        19,
+        Body::Create {
+            text: "a later selected Head".into(),
+            reply_to: None,
+        },
+    );
+    save(store, &appended, &mut rng);
+    assert!(matches!(
+        store.require_selected_removed_review_admission_page(archive, admission, &first),
+        Err(SharedHistoryRelayPageError::Stale)
+    ));
+    assert!(matches!(
+        store.selected_removed_review_admission_page(archive, admission, Some(&first)),
+        Err(SharedHistoryRelayPageError::Stale)
+    ));
+    let fresh = store
+        .selected_removed_review_admission_page(archive, admission, None)
+        .unwrap();
+    // Even an already-saved no-op advances the checked gate revision. This
+    // strict checkpoint does not inherit ordinary relay recertification.
+    save(store, &appended, &mut rng);
+    assert!(matches!(
+        store.require_selected_removed_review_admission_page(archive, admission, &fresh),
+        Err(SharedHistoryRelayPageError::Stale)
+    ));
+}
+
+#[cfg(test)]
+#[test]
+fn removed_admission_ranges_work_pressure_refuses_without_disabling_ordinary_pages() {
+    use crate::store::persistence::v2_shared_history::SharedHistoryRelayPageError;
+    let temp = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe611);
+    let mut upgrade = base(temp.path(), &mut rng);
+    upgrade.retry_with_indexed_ranges(&mut rng).unwrap();
+    drop(upgrade.into_vault().ok().unwrap());
+    let vault = open(temp.path()).unwrap();
+    let store = vault.actual_store_for_test().unwrap();
+    let archive = scope(store);
+    let action = signed(
+        1,
+        Body::Create {
+            text: "same ordinary original".into(),
+            reply_to: None,
+        },
+    );
+    save(store, &action, &mut rng);
+    store.prepare_shared_history_relay(archive).unwrap();
+    let ordinary = store
+        .selected_shared_history_relay_page(archive, None)
+        .unwrap();
+    let pool = store
+        .governance_layout_policy
+        .as_ref()
+        .unwrap()
+        .current
+        .archive
+        .pending
+        .pool
+        .clone();
+    let filler = pool
+        .try_reserve(pool.capacity() - pool.charged_for_test())
+        .unwrap();
+    assert!(matches!(
+        store.selected_removed_review_admission_page(
+            archive,
+            OwnerFactId::from_bytes([0x7b; 32]),
+            None
+        ),
+        Err(SharedHistoryRelayPageError::Unavailable(
+            AppError::ChatV2ArchiveBusy
+        ))
+    ));
+    drop(filler);
+    store
+        .require_selected_shared_history_relay_page(archive, &ordinary)
+        .unwrap();
+    assert_eq!(
+        store
+            .read_selected_shared_history_record(archive, action.id())
+            .unwrap()
+            .unwrap()
+            .original
+            .original_bytes(),
+        action.encode()
+    );
+    let page = store
+        .selected_removed_review_admission_page(archive, OwnerFactId::from_bytes([0x7b; 32]), None)
+        .unwrap();
+    assert_eq!(
+        page.entries_data()
+            .map(|entry| entry.action)
+            .collect::<Vec<_>>(),
+        [action.id()]
+    );
+}

@@ -480,7 +480,6 @@ impl SharedHistoryDisk {
 pub(in crate::store) enum IndexedRangeQuery {
     CreateTargets,
     Target(ActionId),
-    #[cfg(test)]
     Admission(OwnerFactId),
 }
 catcoms_rt::redacted_debug! { IndexedRangeQuery; }
@@ -490,7 +489,6 @@ impl IndexedRangeQuery {
         match self {
             Self::CreateTargets => row.action == row.target,
             Self::Target(target) => row.target == target,
-            #[cfg(test)]
             Self::Admission(admission) => row.admission == admission,
         }
     }
@@ -504,7 +502,6 @@ impl SharedHistoryDisk {
         let (role, range) = match query {
             IndexedRangeQuery::CreateTargets => (Role::TargetDirectory, [0; 32]),
             IndexedRangeQuery::Target(id) => (Role::TargetBucket, *id.as_bytes()),
-            #[cfg(test)]
             IndexedRangeQuery::Admission(id) => (Role::AdmissionBucket, *id.as_bytes()),
         };
         Ok(index::ActionIndex::for_range(
@@ -526,7 +523,6 @@ impl SharedHistoryDisk {
         let (role, root, range) = match query {
             IndexedRangeQuery::CreateTargets => return Ok(roots.targets),
             IndexedRangeQuery::Target(id) => (Role::TargetDirectory, roots.targets, *id.as_bytes()),
-            #[cfg(test)]
             IndexedRangeQuery::Admission(id) => {
                 (Role::AdmissionDirectory, roots.admissions, *id.as_bytes())
             }

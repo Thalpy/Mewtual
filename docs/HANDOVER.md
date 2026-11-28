@@ -20560,3 +20560,16 @@ Chat V2. The App joined source, governing transport, registered archive,
 cold authority reconstruction and native admission remain separate work.
 Details and exact acceptance gaps:
 [CHAT-V2-SELECTED-HISTORY-PROOFS.md](communication-recovery/CHAT-V2-SELECTED-HISTORY-PROOFS.md).
+
+## RangesV2 removed-review provider draft (28 November)
+
+The explicit fresh range holder now has a production-connected, paid strict
+Admission-page path for removed-review serving. Original live-founder,
+frozen Admission/Remove/epoch and authenticated connection checks remain;
+two exact offers replace its old full compatibility census. Legacy holders,
+wire formats, default selection and quotas are unchanged. Any selected-read
+revision change can invalidate the checkpoint; sustained-write completion
+is not claimed. Five focused Store/provider cases and one genuine TCP/ID10
+audit variant are authored, pending the coordinator's single Cargo queue.
+No compilation/full-suite/production-readiness claim accompanies this draft.
+See [the archive contract](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md#admission-range-provider-draft-28-november-new-tests-pending).
