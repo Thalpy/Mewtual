@@ -25,7 +25,7 @@ fn mounted_founder_retains_twenty_active_admissions_and_the_exact_late_welcome()
 }
 
 async fn dense_governance_fixture() {
-    use crate::store::critical_namespaces::native_registry::operational::tests::selected_joined;
+    use crate::store::critical_namespaces::native_registry::operational::sources::tests::selected_joined;
     use crate::store::critical_namespaces::native_registry::preparation::tests::{
         current_policy, SECRET,
     };
