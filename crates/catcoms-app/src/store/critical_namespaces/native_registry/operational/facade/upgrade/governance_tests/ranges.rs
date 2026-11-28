@@ -1,0 +1,440 @@
+//! Actual fresh native1→2→3→4/ID8→ID13-v2 physical ownership. Signed action
+//! DATA below exercises storage, not a fabricated native membership grant.
+use super::*;
+use crate::store::critical_namespaces::indexed_shared_history_namespace::{
+    bootstrap::AuthenticatedArchiveSeed, IndexedArchiveFormat,
+};
+use crate::store::persistence::{
+    governance_layout::joined::{
+        indexed_history_declaration::{interrupt_after_indexed_claim_for_test, CLAIM_STAGE_NAME},
+        shared_history::{DIRECTORY_NAME, INDEXED_MARKER_NAME},
+    },
+    v2_member_outbox::member_outbox_key,
+    v2_shared_history::{PreparedSharedHistoryRecord, SharedHistoryScope, INDEXED_HEAD_NAME},
+};
+use catcoms_replication::chat::{
+    owner_facts::OwnerFactId, owner_header::OwnerTenureId, ActionId, ActionSpec, BasisId, Body,
+    GrantId, Realm, SignedAction,
+};
+
+fn base(path: &Path, rng: &mut ChaCha20Rng) -> NativeTextJoinedVaultUpgrade {
+    let mut plan = original(path, rng).prepare_governance().unwrap();
+    plan.retry(rng).unwrap();
+    let mut next = plan.prepare_joined_vault().unwrap();
+    next.retry_with_shared_history(rng).unwrap();
+    next
+}
+fn open(path: &Path) -> Result<NativeTextJoinedStorage, AppError> {
+    NativeTextJoinedStorage::open_for_ranges_native_startup(
+        path,
+        SECRET,
+        &mut NeverRng,
+        current_policy(),
+    )
+}
+fn scope(store: &crate::store::ServerStore) -> SharedHistoryScope {
+    SharedHistoryScope {
+        vault: store.chat_vault_domain().unwrap(),
+        group: [0x74; 16],
+        profile: OwnerFactId::from_bytes([0x75; 32]),
+        tenure: OwnerTenureId::from_bytes([0x76; 32]),
+        creation: [0x77; 32],
+        channel: 19,
+    }
+}
+fn signed(nonce: u8, body: Body) -> SignedAction {
+    let parent = match &body {
+        Body::Create { reply_to, .. } => *reply_to,
+        _ => body.create(),
+    };
+    SignedAction::sign(
+        &catcoms_crypto::DeviceKeypair::from_seed(&[0x78; 32]),
+        ActionSpec {
+            realm: Realm::new(&[0x74; 16], 19).unwrap(),
+            basis: BasisId::from_bytes([0x79; 32]),
+            grant: GrantId::from_bytes([0x7a; 32]),
+            nonce: [nonce; 16],
+            presented_ms: u64::from(nonce),
+            parents: parent.into_iter().collect(),
+            body,
+        },
+    )
+    .unwrap()
+}
+fn save(store: &crate::store::ServerStore, action: &SignedAction, rng: &mut ChaCha20Rng) {
+    let scope = scope(store);
+    let key = member_outbox_key(store).unwrap();
+    let record = PreparedSharedHistoryRecord::prepare(
+        &scope,
+        &key,
+        OwnerFactId::from_bytes([0x7b; 32]),
+        action,
+        &action.encode(),
+        rng,
+    )
+    .unwrap();
+    store
+        .save_shared_history_record(
+            scope,
+            action.id(),
+            record.manifest.id(),
+            &record.encode_bundle().unwrap(),
+            rng,
+        )
+        .unwrap();
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_history_physical_mounted_append_point_target_and_cold_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe580);
+    let mut upgrade = base(temp.path(), &mut rng);
+    upgrade.retry_with_indexed_ranges(&mut rng).unwrap();
+    upgrade.retry_with_indexed_ranges(&mut NeverRng).unwrap();
+    assert!(upgrade.retry_with_indexed_history(&mut NeverRng).is_err());
+    drop(upgrade.into_vault().ok().unwrap());
+    let vault = open(temp.path()).unwrap();
+    assert!(vault.recovered_join_registration_data().unwrap().is_none());
+    let store = vault.actual_store_for_test().unwrap();
+    store
+        .require_mounted_indexed_history_format(IndexedArchiveFormat::RangesV2)
+        .unwrap();
+    let mut originals = Vec::new();
+    for nonce in 1..=9 {
+        let action = signed(
+            nonce,
+            Body::Create {
+                text: format!("ranges mounted {nonce}"),
+                reply_to: None,
+            },
+        );
+        save(store, &action, &mut rng);
+        originals.push(action);
+    }
+    let target = originals[0].id();
+    for (nonce, body) in [
+        (
+            10,
+            Body::Edit {
+                create: target,
+                text: "exact revision".into(),
+            },
+        ),
+        (11, Body::Delete { create: target }),
+    ] {
+        let action = signed(nonce, body);
+        save(store, &action, &mut rng);
+        originals.push(action);
+    }
+    let scope = scope(store);
+    let expected: Vec<ActionId> = originals
+        .iter()
+        .filter(|action| action.id() == target || action.spec().body.create() == Some(target))
+        .map(SignedAction::id)
+        .collect();
+    let mut expected = expected;
+    expected.sort_unstable();
+    assert_eq!(
+        store
+            .shared_history_target_snapshot(scope, target)
+            .unwrap()
+            .actions,
+        expected
+    );
+    for action in &originals {
+        let saved = store
+            .read_selected_shared_history_record(scope, action.id())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.original.original_bytes(), action.encode());
+    }
+    let head = temp.path().join(DIRECTORY_NAME).join(INDEXED_HEAD_NAME);
+    let selected = fs::read(&head).unwrap();
+    drop(vault);
+    // No declaration claim covers this ordinary duplicate. This slice
+    // preserves/refuses it; it does not claim cold JOIN Stage settlement.
+    let current = temp.path().join(Slot::Current.name());
+    let catalog = fs::read(&current).unwrap();
+    let generic_stage = temp.path().join(Slot::Stage.name());
+    fs::write(&generic_stage, &catalog).unwrap();
+    assert!(open(temp.path()).is_err());
+    assert_eq!(fs::read(&generic_stage).unwrap(), catalog);
+    assert_eq!(fs::read(&current).unwrap(), catalog);
+    assert_eq!(fs::read(&head).unwrap(), selected);
+    fs::remove_file(&generic_stage).unwrap();
+    assert!(NativeTextJoinedStorage::open_for_native_startup(
+        temp.path(),
+        SECRET,
+        &mut NeverRng,
+        current_policy()
+    )
+    .is_err());
+    assert!(NativeTextJoinedStorage::open_for_indexed_native_startup(
+        temp.path(),
+        SECRET,
+        &mut NeverRng,
+        current_policy()
+    )
+    .is_err());
+    assert_eq!(fs::read(&head).unwrap(), selected);
+    let cold = open(temp.path()).unwrap();
+    let store = cold.actual_store_for_test().unwrap();
+    assert_eq!(
+        store
+            .shared_history_target_snapshot(scope, target)
+            .unwrap()
+            .actions,
+        expected
+    );
+    for action in &originals {
+        assert_eq!(
+            store
+                .read_selected_shared_history_record(scope, action.id())
+                .unwrap()
+                .unwrap()
+                .original
+                .original_bytes(),
+            action.encode()
+        );
+    }
+    assert_eq!(fs::read(&head).unwrap(), selected);
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_history_physical_claim_and_partial_outputs_recover_exact_without_mode_downgrade() {
+    for stage_cut in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(0xe581 + u64::from(stage_cut));
+        let mut upgrade = base(temp.path(), &mut rng);
+        let pause = temp.path().join("chat-critical-namespaces.rejoin.stage");
+        if stage_cut {
+            let named = pause.clone();
+            governance::set_stage_selection_hook_for_test(Box::new(move || {
+                fs::write(named, b"exact ranges fixture pause").unwrap();
+            }));
+        } else {
+            interrupt_after_indexed_claim_for_test();
+        }
+        assert!(upgrade.retry_with_indexed_ranges(&mut rng).is_err());
+        let current = temp.path().join(Slot::Current.name());
+        let before = fs::read(&current).unwrap();
+        let claim = temp.path().join(governance::GOVERNANCE_SEED);
+        let covered = fs::read(&claim).unwrap();
+        assert!(upgrade.retry_with_indexed_history(&mut NeverRng).is_err());
+        assert_eq!(fs::read(&claim).unwrap(), covered);
+        let stage = temp.path().join(Slot::Stage.name());
+        let marker = temp.path().join(INDEXED_MARKER_NAME);
+        let head = temp.path().join(DIRECTORY_NAME).join(INDEXED_HEAD_NAME);
+        let expected = if stage_cut {
+            let bytes = [
+                fs::read(&stage).unwrap(),
+                fs::read(&marker).unwrap(),
+                fs::read(&head).unwrap(),
+            ];
+            fs::remove_file(&pause).unwrap();
+            for (path, data) in [
+                (&stage, &bytes[0]),
+                (&marker, &bytes[1]),
+                (&head, &bytes[2]),
+            ] {
+                fs::write(path, &data[..data.len() / 2]).unwrap();
+            }
+            Some(bytes)
+        } else {
+            None
+        };
+        drop(upgrade);
+        if !stage_cut {
+            let mut corrupt = covered.clone();
+            let last = corrupt.len() - 1;
+            corrupt[last] ^= 1;
+            fs::write(&claim, &corrupt).unwrap();
+            assert!(open(temp.path()).is_err());
+            assert_eq!(fs::read(&claim).unwrap(), corrupt);
+            assert_eq!(fs::read(&current).unwrap(), before);
+            fs::write(&claim, &covered).unwrap();
+        }
+        for old in [false, true] {
+            let refused = if old {
+                NativeTextJoinedStorage::open_for_indexed_native_startup(
+                    temp.path(),
+                    SECRET,
+                    &mut NeverRng,
+                    current_policy(),
+                )
+            } else {
+                NativeTextJoinedStorage::open_for_native_startup(
+                    temp.path(),
+                    SECRET,
+                    &mut NeverRng,
+                    current_policy(),
+                )
+            };
+            assert!(refused.is_err());
+            assert_eq!(fs::read(&current).unwrap(), before);
+            assert_eq!(fs::read(&claim).unwrap(), covered);
+        }
+        let recovered = open(temp.path()).unwrap();
+        recovered
+            .actual_store_for_test()
+            .unwrap()
+            .require_mounted_indexed_history_format(IndexedArchiveFormat::RangesV2)
+            .unwrap();
+        assert_eq!(recovered.row_count_data().unwrap(), 0);
+        if let Some(expected) = expected {
+            assert_eq!(fs::read(&current).unwrap(), expected[0]);
+            assert_eq!(fs::read(&marker).unwrap(), expected[1]);
+            assert_eq!(fs::read(&head).unwrap(), expected[2]);
+        }
+        assert!(!claim.exists());
+        assert!(!stage.exists());
+        assert!(!temp.path().join(CLAIM_STAGE_NAME).exists());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_history_physical_preclaim_torn_is_not_an_exposed_v2_and_corrupt_or_v1_stays_held() {
+    for variant in 0..3 {
+        let temp = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(0xe584 + variant);
+        let upgrade = base(temp.path(), &mut rng);
+        drop(upgrade.into_vault().ok().unwrap());
+        let vault = NativeTextJoinedStorage::open_for_native_startup(
+            temp.path(),
+            SECRET,
+            &mut NeverRng,
+            current_policy(),
+        )
+        .unwrap();
+        let store = vault.actual_store_for_test().unwrap();
+        let format = if variant == 2 {
+            IndexedArchiveFormat::ActionV1
+        } else {
+            IndexedArchiveFormat::RangesV2
+        };
+        let prepared = store
+            .prepare_empty_indexed_history_declaration_for(format, &mut rng)
+            .unwrap();
+        let mut bytes = prepared.prepared_seed_for_test().to_vec();
+        if variant == 0 {
+            bytes.truncate(8);
+        }
+        if variant == 1 {
+            let last = bytes.len() - 1;
+            bytes[last] ^= 1;
+        }
+        let key = store.keys.db_key().unwrap();
+        if variant == 0 {
+            assert!(!AuthenticatedArchiveSeed::is_incomplete_scratch(
+                &key, &bytes
+            ));
+        }
+        let scratch = temp.path().join(CLAIM_STAGE_NAME);
+        fs::write(&scratch, &bytes).unwrap();
+        let current = temp.path().join(Slot::Current.name());
+        let before = fs::read(&current).unwrap();
+        drop(prepared);
+        drop(vault);
+        assert!(open(temp.path()).is_err());
+        assert_eq!(fs::read(&current).unwrap(), before);
+        if variant == 0 {
+            assert!(!scratch.exists());
+            assert!(NativeTextJoinedStorage::open_for_native_startup(
+                temp.path(),
+                SECRET,
+                &mut NeverRng,
+                current_policy()
+            )
+            .is_ok());
+        } else {
+            assert_eq!(fs::read(&scratch).unwrap(), bytes);
+        }
+        assert!(!temp.path().join(INDEXED_MARKER_NAME).exists());
+        assert!(!temp
+            .path()
+            .join(DIRECTORY_NAME)
+            .join(INDEXED_HEAD_NAME)
+            .exists());
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_history_physical_rejects_bare_id8_and_selected_v1_without_touching_either() {
+    for v1 in [false, true] {
+        let temp = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(0xe588 + u64::from(v1));
+        let mut upgrade = base(temp.path(), &mut rng);
+        if v1 {
+            upgrade.retry_with_indexed_history(&mut rng).unwrap();
+        }
+        drop(upgrade.into_vault().ok().unwrap());
+        let current = temp.path().join(Slot::Current.name());
+        let before = fs::read(&current).unwrap();
+        // A complete duplicate belongs to the OLD grammar's ordinary
+        // cleanup path. Wrong-profile opening must not enter that path.
+        let duplicate = temp.path().join(Slot::Stage.name());
+        fs::write(&duplicate, &before).unwrap();
+        assert!(open(temp.path()).is_err());
+        assert_eq!(fs::read(&current).unwrap(), before);
+        assert_eq!(fs::read(&duplicate).unwrap(), before);
+        fs::remove_file(&duplicate).unwrap();
+        let old = if v1 {
+            NativeTextJoinedStorage::open_for_indexed_native_startup(
+                temp.path(),
+                SECRET,
+                &mut NeverRng,
+                current_policy(),
+            )
+        } else {
+            NativeTextJoinedStorage::open_for_native_startup(
+                temp.path(),
+                SECRET,
+                &mut NeverRng,
+                current_policy(),
+            )
+        };
+        assert_eq!(old.unwrap().row_count_data().unwrap(), 0);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_history_physical_final_same_inode_stage_change_preserves_original_and_claim() {
+    use crate::store::persistence::governance_layout::joined::indexed_history_declaration::set_indexed_final_selection_cut_for_test;
+    let temp = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe58a);
+    let mut upgrade = base(temp.path(), &mut rng);
+    let current = temp.path().join(Slot::Current.name());
+    let before = fs::read(&current).unwrap();
+    let stage = temp.path().join(Slot::Stage.name());
+    let expected = Arc::new(std::sync::Mutex::new(None));
+    let capture = expected.clone();
+    let named = stage.clone();
+    set_indexed_final_selection_cut_for_test(Box::new(move || {
+        let original = fs::File::open(&named).unwrap();
+        let id = catcoms_storage::kept::session_id(&original).unwrap();
+        *capture.lock().unwrap() = Some(fs::read(&named).unwrap());
+        fs::write(&named, b"late same-inode foreign Stage").unwrap();
+        assert!(matches!(
+            catcoms_storage::kept::session_at(&named, id),
+            catcoms_storage::kept::SessionAt::Ours
+        ));
+    }));
+    assert!(upgrade.retry_with_indexed_ranges(&mut rng).is_err());
+    assert_eq!(fs::read(&current).unwrap(), before);
+    assert_eq!(fs::read(&stage).unwrap(), b"late same-inode foreign Stage");
+    let claim = temp.path().join(governance::GOVERNANCE_SEED);
+    let covered = fs::read(&claim).unwrap();
+    let candidate = expected.lock().unwrap().take().unwrap();
+    fs::write(&stage, &candidate).unwrap();
+    upgrade.retry_with_indexed_ranges(&mut NeverRng).unwrap();
+    assert_eq!(fs::read(&current).unwrap(), candidate);
+    assert!(!claim.exists());
+    assert!(!covered.is_empty());
+    drop(upgrade.into_vault().ok().unwrap());
+    assert_eq!(open(temp.path()).unwrap().row_count_data().unwrap(), 0);
+}

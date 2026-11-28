@@ -39,6 +39,17 @@ originals and dependencies before selecting an archive write. Archive relay
 also requires an approved holder and the original author's still-open
 Admission matching the original signature and delegation. Exact relay
 requests read selected records without settling a pending archive write.
+The opt-in indexed relay draft keeps at most two paid offers per approved
+peer and scans eight raw rows per turn. Under a newer authenticated Head of
+the same owner it point-checks the full original cutoff and last raw locator
+before scanning. An already issued continuation also requires exact checks
+of its offered rows and current author delegation. The original and current
+contact approvals and physical mount must still authorize the reply.
+Tokens older than the retained windows or from a replaced connection refuse.
+An approved current member can observe aggregate raw progress through empty
+filtered pages; those pages expose neither filtered ActionIds nor bodies.
+Records inserted behind the frontier or beyond the cutoff are visible in a
+later sweep. The existing quota and disabled/default-ID8 boundary stay in place.
 Relay replies and own-outbox replies use separate domains. The writer
 checks each reachable ancestor against its exact selected local original and
 verified Admission. This keeps a new write from relying on memory-only

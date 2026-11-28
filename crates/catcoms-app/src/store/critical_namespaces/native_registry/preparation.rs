@@ -80,6 +80,31 @@ impl NativeRegistryHandler {
         executing: bool,
     ) -> Result<super::super::pending_join_codec::Parsed<'a>, AppError> {
         use super::super::{pending_join_codec as grammar, shared_history_namespace::Opening};
+        if let Some(format) = self
+            .lifecycle()
+            .and_then(|handler| handler.indexed_history_format())
+        {
+            let parsed = if format
+                == super::super::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1
+            {
+                grammar::parse_indexed_shared_history_base(plain, domain, executing)
+            } else {
+                grammar::parse_indexed_shared_history_format(plain, domain, executing, format)
+            };
+            if let Ok(indexed) = parsed {
+                return Ok(indexed);
+            }
+            if format
+                == super::super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2
+            {
+                // The authenticated fresh declaration may still name its
+                // original ID8 parent. Never fall through to ID9/review
+                // recovery under an explicit range-opening policy.
+                return grammar::parse_shared_history_native_registry_layout(
+                    plain, domain, executing,
+                );
+            }
+        }
         if self
             .lifecycle()
             .is_some_and(|handler| handler.accepts_linked_review_replay())

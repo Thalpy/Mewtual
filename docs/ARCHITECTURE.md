@@ -1,5 +1,15 @@
 # Mewtual; Architecture
 
+The opt-in ID13 archive draft serves ordinary relay inventory directly from a
+retained selected root, with at most eight raw rows per turn and two exact paid
+offers per approved peer. Local maintenance selects the same mounted disk;
+remote reads never settle its WAL. The original ID8 relay and separately paid,
+still-capped removed-review compatibility catalogue remain unchanged. An
+ordinary indexed sweep retains its first upper locator and its last scanned
+locator. It can continue on a newer Head of the same owner after verifying both.
+The indexed default switch and larger quotas remain future work.
+[Storage draft](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
+
 The disabled Chat V2 joined source can discover missed IDs one bounded page
 at a time on an approved member's existing native connection. Discovery uses
 the peer's selected outbox and leaves fetching and admission to the existing

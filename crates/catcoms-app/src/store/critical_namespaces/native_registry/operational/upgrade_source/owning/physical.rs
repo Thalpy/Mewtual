@@ -1029,6 +1029,48 @@ impl Physical {
         declaration.require_promoted(store)
     }
 
+    pub(super) fn advance_indexed_history_layout(
+        &mut self,
+        previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
+        declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
+        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.cell.get_mut().map_err(|_| refused())?.require_idle()?;
+        self.handler.require()?;
+        self.handler.require_idle_cached()?;
+        let handler = match format {
+            crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 => self.handler.clone().with_indexed_history(),
+            crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2 => self.handler.clone().with_indexed_ranges(),
+        };
+        self.current
+            .as_mut()
+            .ok_or_else(refused)?
+            .advance_native_indexed_history(
+                previous,
+                declaration,
+                NativeRegistryHandler::GovernedLifecycle(handler.clone()),
+                rng,
+            )?;
+        self.handler = handler;
+        Ok(())
+    }
+
+    pub(super) fn require_indexed_history_layout(
+        &self,
+        declaration: &crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration,
+    ) -> Result<(), AppError> {
+        self.handler.require()?;
+        self.handler.require_idle_cached()?;
+        if self.handler.indexed_history_format() != Some(declaration.format()) {
+            return Err(refused());
+        }
+        let store = self.current()?.checked_store()?;
+        store.require_mounted_shared_history()?;
+        store.require_mounted_indexed_history_format(declaration.format())?;
+        declaration.require_promoted(store)
+    }
+
     pub(super) fn require_governance_completion(
         &self,
         receiver: &crate::store::critical_namespaces::governance_layout::native::Startup,
@@ -1084,6 +1126,10 @@ impl Physical {
         joined: JoinedPinOpening,
         keep_native_founder: bool,
     ) -> Result<(), AppError> {
+        if self.handler.indexed_history_format() == Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2) {
+            self.current()?.checked_store()?.require_cold_indexed_history_format(
+                crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2)?;
+        }
         let networks = tail.finish(self.current()?.checked_store()?, joined)?;
         if keep_native_founder {
             self.cold_networks = networks;

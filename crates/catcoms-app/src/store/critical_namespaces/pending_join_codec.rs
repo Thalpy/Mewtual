@@ -111,6 +111,8 @@ pub(super) struct Parsed<'a> {
     pub(super) review_hold_payload: Option<&'a [u8]>,
     pub(super) review_decision_payload: Option<&'a [u8]>,
     pub(super) review_receive_payload: Option<&'a [u8]>,
+    pub(super) indexed_history_payload: Option<&'a [u8]>,
+    pub(super) indexed_history_version: Option<u32>,
 }
 
 /// Fixed, inert classification retained after dropping a complete plaintext. Digest equality
@@ -141,6 +143,8 @@ pub(in crate::store) struct Summary {
     pub(super) review_hold_payload_digest: Option<[u8; 32]>,
     pub(super) review_decision_payload_digest: Option<[u8; 32]>,
     pub(super) review_receive_payload_digest: Option<[u8; 32]>,
+    pub(super) indexed_history_payload_digest: Option<[u8; 32]>,
+    pub(super) indexed_history_version: Option<u32>,
 }
 impl Parsed<'_> {
     pub(super) fn summary(&self, framed: [u8; 32]) -> Summary {
@@ -188,6 +192,10 @@ impl Parsed<'_> {
             review_receive_payload_digest: self
                 .review_receive_payload
                 .map(|bytes| *blake3::hash(bytes).as_bytes()),
+            indexed_history_payload_digest: self
+                .indexed_history_payload
+                .map(|bytes| *blake3::hash(bytes).as_bytes()),
+            indexed_history_version: self.indexed_history_version,
         }
     }
 }
@@ -234,6 +242,7 @@ struct SupportedLayout {
     review_decisions: bool,
     review_receive: bool,
     linked_review_receive: bool,
+    indexed_history: Option<super::indexed_shared_history_namespace::IndexedArchiveFormat>,
 }
 impl SupportedLayout {
     const PENDING_ONLY: Self = Self {
@@ -250,6 +259,7 @@ impl SupportedLayout {
         review_decisions: false,
         review_receive: false,
         linked_review_receive: false,
+        indexed_history: None,
     };
     const ARCHIVE_BOOTSTRAP: Self = Self {
         archive: true,
@@ -551,6 +561,57 @@ fn parse_founder_review_family<'a>(
     Ok(parsed)
 }
 
+/// This initial companion declaration runs on an exact fresh shared-history
+/// base. Wider combinations will require their own concrete owner policy.
+pub(super) fn parse_indexed_shared_history_base<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+    executing: bool,
+) -> Result<Parsed<'a>, AppError> {
+    parse_indexed_shared_history_format(
+        plain,
+        domain,
+        executing,
+        super::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1,
+    )
+}
+pub(super) fn parse_indexed_shared_history_format<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+    executing: bool,
+    format: super::indexed_shared_history_namespace::IndexedArchiveFormat,
+) -> Result<Parsed<'a>, AppError> {
+    let parsed = parse_known(
+        plain,
+        domain,
+        SupportedLayout {
+            joined_pin: true,
+            shared_history: true,
+            indexed_history: Some(format),
+            ..SupportedLayout::GOVERNANCE_LAYOUT
+                .executing(executing)
+                .member_outbox(true)
+                .native_registry(Some(3))
+        },
+    )?;
+    if parsed.indexed_history_payload.is_none() {
+        return Err(refused());
+    }
+    // The unexposed fresh family has no JOIN entry until the first
+    // Pending. The closed parser still checks its version whenever present.
+    if format == super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2
+        && (parsed.current_layout.is_none()
+            || parsed.governance.is_none()
+            || parsed.member_outbox.is_none()
+            || parsed.joined_pin_payload.is_none()
+            || parsed.native_registry_version != Some(3)
+            || parsed.shared_history_payload.is_none())
+    {
+        return Err(refused());
+    }
+    Ok(parsed)
+}
+
 /// The closed ID9 grammar. Normal openers remain on their original family;
 /// the retired-vault declaration can authenticate its prepared successor.
 pub(super) fn parse_rejoin_native_registry_layout<'a>(
@@ -740,6 +801,8 @@ fn parse_known<'a>(
             review_hold_payload: None,
             review_decision_payload: None,
             review_receive_payload: None,
+            indexed_history_payload: None,
+            indexed_history_version: None,
         });
     }
     let mut rows = std::array::from_fn(|_| None);
@@ -761,6 +824,8 @@ fn parse_known<'a>(
     let mut review_hold_payload = None;
     let mut review_decision_payload = None;
     let mut review_receive_payload = None;
+    let mut indexed_history_payload = None;
+    let mut indexed_history_version = None;
     for index in 0..envelope.count {
         let entry = envelope.entry(index)?;
         match entry.id {
@@ -957,6 +1022,20 @@ fn parse_known<'a>(
                     )?;
                 review_receive_payload = Some(entry.payload);
             }
+            super::indexed_shared_history_namespace::ID
+                if layout
+                    .indexed_history
+                    .is_some_and(|format| format.version() == entry.version) =>
+            {
+                super::indexed_shared_history_namespace::require_descriptor_for(
+                    layout.indexed_history.ok_or_else(refused)?,
+                    entry.payload,
+                    current_layout.ok_or_else(refused)?,
+                    shared_history_payload.ok_or_else(refused)?,
+                )?;
+                indexed_history_payload = Some(entry.payload);
+                indexed_history_version = Some(entry.version);
+            }
             _ => return Err(refused()),
         }
     }
@@ -983,6 +1062,8 @@ fn parse_known<'a>(
         review_hold_payload,
         review_decision_payload,
         review_receive_payload,
+        indexed_history_payload,
+        indexed_history_version,
     })
 }
 
@@ -1176,6 +1257,8 @@ pub(super) fn successor(current: &Summary, next: &Summary) -> Result<(), AppErro
         || current.review_hold_payload_digest != next.review_hold_payload_digest
         || current.review_decision_payload_digest != next.review_decision_payload_digest
         || current.review_receive_payload_digest != next.review_receive_payload_digest
+        || current.indexed_history_payload_digest != next.indexed_history_payload_digest
+        || current.indexed_history_version != next.indexed_history_version
     {
         return Err(refused());
     }

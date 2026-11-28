@@ -52,6 +52,42 @@ row. The App file-replacement and Net connection-retirement regressions
 passed. The focused renderer tests, Svelte check, production build, and
 900 × 640 browser flow also passed.
 
+## Indexed ordinary relay draft
+
+The isolated ID13 draft now links bounded selected-root pages through the
+existing mounted App/native archive request handler. It retains current and
+previous exact offers per approved connection, with independent work and
+retained payments, instead of an ordinary whole-archive catalogue. Legacy ID8
+and the separate capped removed-review compatibility path remain available.
+Source/connection/member cancellation and exact known-ID fetch are unchanged.
+Primary passed eight focused relay/physical checks and 18 indexed engine/seed
+tests for the first relay increment. The Windows three-vault TCP regression
+passed. The third vault selects ID13 before its first Source and Pending,
+receives 17 signed originals, and serves three pages with exact retry and
+body checks. The same case checks old connection retirement and the exact
+Head and selected records after cold reopen. The requester already owns
+the fetched original. First-time import across an indexed route and a
+filtered-empty page after real removal still need separate TCP cases.
+An ordinary indexed sweep can now continue across appends on the original
+mount. A delayed retained continuation rechecks its exact old offer. A new
+sweep finds inserts behind the frontier or beyond the original cutoff.
+All 15 focused Windows App tests passed in the append run. The real TCP
+fixture sends one more signed original between pages two and three,
+checks both retry windows and cold-reopens the resulting 18 originals.
+The pinned ID8 predecessor gate passed on Windows and Linux.
+The 2,048 cap and default-ID8/off boundaries still apply.
+
+## Fresh range archive profile
+
+The explicit fresh ID13 version 2 profile stores one signed original with
+canonical, target and Admission indexes. Windows passed all 13 focused
+engine, physical issuance, JOIN encoding and TCP checks. The indexed holder
+selected the profile before its first Pending, received 18 originals and
+reopened the same indexed Head after continuing an in-flight sweep.
+Ordinary JOIN Stage recovery, populated-vault migration and predecessor
+tests against ID13-v2 remain open.
+[Range archive details](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
+
 ## Remember the original A1 founder identity
 
 During first registration, the original A1 owner can cover an encrypted

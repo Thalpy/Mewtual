@@ -230,6 +230,39 @@ impl NativeTextJoinedStorage {
         rng: &mut impl CryptoRngCore,
         current: crate::store::V2CurrentLayoutPolicy,
     ) -> Result<Self, AppError> {
+        Self::open_native_storage(directory, secret, rng, current, None)
+    }
+
+    /// Explicitly open the indexed-archive family, including its interrupted
+    /// pre-row declaration. The ordinary desktop startup stays on ID8.
+    pub fn open_for_indexed_native_startup(
+        directory: &std::path::Path,
+        secret: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+    ) -> Result<Self, AppError> {
+        Self::open_native_storage(directory, secret, rng, current, Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1))
+    }
+    /// Reopen only a selected RangesV2 archive or its exact authenticated
+    /// pre-row claim. A bare ID8 (including a retired preclaim scratch) is
+    /// refused before exposure; this does not perform a cold migration.
+    pub fn open_for_ranges_native_startup(
+        directory: &std::path::Path,
+        secret: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+    ) -> Result<Self, AppError> {
+        Self::open_native_storage(directory, secret, rng, current,
+            Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2))
+    }
+
+    fn open_native_storage(
+        directory: &std::path::Path,
+        secret: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+        indexed: Option<crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat>,
+    ) -> Result<Self, AppError> {
         let opened = Self {
             pending: None,
             recovered_tcp: None,
@@ -239,6 +272,7 @@ impl NativeTextJoinedStorage {
                 rng,
                 current,
                 Self::opening_policy()?,
+                indexed,
             )?,
         };
         // Surviving rejoin evidence belongs only to the previously
