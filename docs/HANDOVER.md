@@ -29,6 +29,17 @@ out waiting for the bridge's temporary discovery grant. The linked
 Stage case passed in the same Windows job. The next native validation
 checks cancellation-aware scheduling for the discovery exchange.
 
+The pinned Windows and Linux predecessor checks passed for both the
+linked rejoin and the range archive. Each older binary accepted its
+compatible controls and refused covered newer layouts without changing
+their contents or physical identities. The current binary recovered
+the original protected states.
+
+The focused founder test passed with 20 active Admissions and distinct
+MLS devices. It accepted the actual last Welcome, reopened the same
+founder catalog and roster, and reproduced the exact signed Welcome
+delivery. The group-scale connected convergence test remains open.
+
 ## Stream the checked governing prefix during founder restore
 
 Cold founder recovery replays selected signed Add and Remove records in
