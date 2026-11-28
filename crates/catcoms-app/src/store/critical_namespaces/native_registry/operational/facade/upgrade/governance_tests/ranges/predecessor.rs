@@ -25,6 +25,7 @@ fn require_absent(path: &Path) {
     );
 }
 
+#[cfg(test)]
 fn observe(path: &Path) -> fs::File {
     let mut options = fs::OpenOptions::new();
     options.read(true);
@@ -54,6 +55,7 @@ fn require_covered(path: &Path) {
 
 #[test]
 #[ignore = "writes the isolated RangesV2 corpus for the pinned older executable"]
+#[cfg(test)]
 fn generate() {
     let root = fixture_root();
     fs::create_dir(&root).unwrap();
