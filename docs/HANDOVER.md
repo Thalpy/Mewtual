@@ -29,6 +29,13 @@ Nested recovery received its own Delete and the carried Edit and Delete,
 but missed the deepest reply before the unchanged 45-second test deadline.
 The hosted native bubbles lane now also runs that nested case.
 
+The scheduled `native-scale` lane runs distinct TCP vaults at 20 and 50
+members. Writers stay connected within their separate bubbles while
+submitting replies, edits and deletes. Both surviving archive holders
+reopen with their live receivers parked, link over one TCP bridge and
+check the exact signed union. Each then reopens alone with the same
+originals. This larger lane has no acceptance result yet.
+
 At 9a69779e, the focused five-client Windows native bridge passed. Each
 holder recovered four missing signed originals across the only remaining
 TCP connection with live receive parked. Both verified the nine exact

@@ -1,0 +1,288 @@
+use super::*;
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scheduled native-scale acceptance with 20 independent TCP vaults"]
+async fn native_text_twenty_members_converge_through_one_remaining_bridge() {
+    partitioned_members(20).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "scheduled native-scale acceptance with 50 independent TCP vaults"]
+async fn native_text_fifty_members_converge_through_one_remaining_bridge() {
+    partitioned_members(50).await;
+}
+
+async fn partitioned_members(size: usize) {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let group = "Independent chat bubbles";
+    let mut founder = Desktop::unlock(&root.join("founder"), None).await;
+    let request = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(request.await.unwrap());
+
+    let mut peers = Vec::with_capacity(size - 1);
+    for index in 0..size - 1 {
+        let label = format!("member-{index:02}");
+        let path = root.join(&label);
+        let invite = founder
+            .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+            .await;
+        let mut peer = Desktop::unlock(&path, None).await;
+        peer.row = timeout(LOCAL_SELECTION, peer.join_founder(&invite, group))
+            .await
+            .unwrap_or_else(|_| panic!("{label} failed to select its signed Welcome"));
+        peers.push((label, path, peer));
+        if index > 0 {
+            // Pace each Add against one genuine old row. Its ordinary
+            // governing worker requests one successor per poll interval.
+            peers[0]
+                .2
+                .await_epoch("first admission", (index + 1) as u64)
+                .await;
+        }
+    }
+    let epoch = (size - 1) as u64;
+    let head = peers
+        .last()
+        .unwrap()
+        .2
+        .await_epoch("last member", epoch)
+        .await;
+    let mut identities = HashSet::new();
+    let mut admissions = HashSet::new();
+    for (label, _, peer) in &peers {
+        assert_eq!(peer.await_epoch(label, epoch).await, head);
+        let contact = peer.share().await;
+        assert!(
+            identities.insert(contact.peer),
+            "duplicate transport identity at {label}"
+        );
+        assert!(
+            admissions.insert(contact.admission),
+            "duplicate MLS admission at {label}"
+        );
+    }
+
+    let base = founder
+        .save(
+            "send_message",
+            11,
+            json!({"text":"Before the split","replyTo":null}),
+        )
+        .await;
+    let parent = peers[0]
+        .2
+        .await_original(&peers[0].0, "common parent", base)
+        .await;
+    assert_eq!(parent.1, founder.founder_outbox_original(base).await);
+    assert!(!admissions.contains(&parent.0));
+    for (label, _, peer) in peers.iter().skip(1) {
+        assert_eq!(
+            peer.await_original(label, "common parent", base).await,
+            parent
+        );
+    }
+    founder.close().await;
+
+    let (_, left_path, left) = peers.remove(0);
+    let (_, right_path, right) = peers.remove(0);
+    let right_writers = peers.split_off(peers.len() / 2);
+    let (left_bubble, right_bubble) = tokio::join!(
+        write_replies(&left, peers, base),
+        write_replies(&right, right_writers, base),
+    );
+    for (holder, other) in [(&left, &right_bubble), (&right, &left_bubble)] {
+        for (id, _) in &other.originals {
+            assert_eq!(
+                holder.selected(*id).await.unwrap(),
+                None,
+                "record crossed the partition early"
+            );
+        }
+    }
+    let left_row = left.row.clone();
+    let right_row = right.row.clone();
+    left.close().await;
+    right.close().await;
+
+    let park_left = AdmissionBarrier::new();
+    let park_right = AdmissionBarrier::new();
+    let left = Desktop::reopen(&left_path, Some(&park_left), &left_row).await;
+    let right = Desktop::reopen(&right_path, Some(&park_right), &right_row).await;
+    timeout(LOCAL_SELECTION, async {
+        tokio::join!(park_left.arrived.notified(), park_right.arrived.notified());
+    })
+    .await
+    .expect("both original live receivers must be parked before linking the archives");
+    let left_contact = left.share().await;
+    let right_contact = right.share().await;
+    left.open_bridge_route(&right_contact).await;
+    let offline = [left_bubble.offline, right_bubble.offline];
+    tokio::join!(
+        left.grant("left scale holder", right_contact.peer, offline),
+        right.grant("right scale holder", left_contact.peer, offline),
+    );
+
+    // Both holders have only this TCP bridge and neither can use live
+    // receive. Apply the five-client allowance per bounded inventory page.
+    let span = catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE;
+    let largest = left_bubble
+        .originals
+        .len()
+        .max(right_bubble.originals.len())
+        + 1;
+    let bound = BRIDGE_SELECTION.saturating_mul(largest.div_ceil(span) as u32);
+    assert!(right_bubble
+        .originals
+        .keys()
+        .all(|id| !left_bubble.originals.contains_key(id)));
+    let mut missing_left = right_bubble.originals.clone();
+    let mut missing_right = left_bubble.originals.clone();
+    let recovered = timeout(bound, async {
+        tokio::join!(
+            observe_missing(&left, &mut missing_left),
+            observe_missing(&right, &mut missing_right),
+        );
+    })
+    .await;
+    let bubbles = [&left_bubble, &right_bubble];
+    if recovered.is_ok() {
+        tokio::join!(
+            verify_originals(&left, base, parent, bubbles),
+            verify_originals(&right, base, parent, bubbles),
+        );
+    }
+    park_left.release.notify_one();
+    park_right.release.notify_one();
+    left.close().await;
+    right.close().await;
+    assert!(
+        recovered.is_ok(),
+        "{size} members: missing on left {:?}, missing on right {:?}",
+        missing_left
+            .keys()
+            .map(|id| id_hex(*id))
+            .collect::<Vec<_>>(),
+        missing_right
+            .keys()
+            .map(|id| id_hex(*id))
+            .collect::<Vec<_>>(),
+    );
+
+    for (path, row) in [(&left_path, &left_row), (&right_path, &right_row)] {
+        let solo = Desktop::reopen(path, None, row).await;
+        verify_originals(&solo, base, parent, bubbles).await;
+        solo.close().await;
+    }
+}
+
+async fn verify_originals(
+    holder: &Desktop,
+    base: ActionId,
+    parent: Original,
+    bubbles: [&Partition; 2],
+) {
+    assert_eq!(holder.selected(base).await.unwrap(), Some(parent));
+    for bubble in bubbles {
+        for (id, original) in &bubble.originals {
+            assert_eq!(holder.selected(*id).await.unwrap(), Some(*original));
+        }
+        assert!(holder.visible(bubble.removed).await.is_null());
+    }
+}
+
+struct Partition {
+    originals: BTreeMap<ActionId, Original>,
+    offline: PeerId,
+    removed: ActionId,
+}
+
+async fn write_replies(
+    holder: &Desktop,
+    writers: Vec<(String, PathBuf, Desktop)>,
+    base: ActionId,
+) -> Partition {
+    let contact = holder.share().await;
+    let mut authors = Vec::with_capacity(writers.len());
+    for (_, _, writer) in &writers {
+        authors.push(writer.share().await);
+        writer.connect_once(&contact).await;
+    }
+    let offline = authors[0].peer;
+    let mut replies = Vec::with_capacity(writers.len());
+    // The whole bubble remains connected while each member submits its
+    // reply. Local saves return independently of the publication workers.
+    for (label, _, writer) in &writers {
+        let id = writer
+            .save(
+                "send_message",
+                12,
+                json!({"text":label,"replyTo":id_hex(base)}),
+            )
+            .await;
+        replies.push(id);
+    }
+    let mut originals = BTreeMap::new();
+    let mut removed = None;
+    for (index, (((label, _, writer), author), id)) in
+        writers.iter().zip(authors).zip(replies).enumerate()
+    {
+        let original = holder
+            .await_original(label, "offline bubble reply", id)
+            .await;
+        assert_eq!(original.0, author.admission);
+        assert!(originals.insert(id, original).is_none());
+        if index == 0 {
+            let edit = writer
+                .save(
+                    "edit_message",
+                    13,
+                    json!({"messageId":id_hex(id),
+                "expectedRevision":id_hex(id),"text":"Edited during the partition"}),
+                )
+                .await;
+            let revision = holder.await_original(label, "offline edit", edit).await;
+            assert_eq!(revision.0, author.admission);
+            assert!(originals.insert(edit, revision).is_none());
+            let delete = writer
+                .save(
+                    "delete_message",
+                    14,
+                    json!({"messageId":id_hex(id),
+                "expectedRevision":id_hex(edit)}),
+                )
+                .await;
+            let tombstone = holder.await_original(label, "offline delete", delete).await;
+            assert_eq!(tombstone.0, author.admission);
+            assert!(originals.insert(delete, tombstone).is_none());
+            removed = Some(id);
+        }
+    }
+    for (_, _, writer) in writers {
+        writer.close().await;
+    }
+    Partition {
+        originals,
+        offline,
+        removed: removed.unwrap(),
+    }
+}
+
+async fn observe_missing(holder: &Desktop, missing: &mut BTreeMap<ActionId, Original>) {
+    while !missing.is_empty() {
+        let ids: Vec<_> = missing.keys().copied().collect();
+        for id in ids {
+            if let Ok(Some(original)) = holder.selected(id).await {
+                assert_eq!(missing.remove(&id), Some(original));
+            }
+        }
+        if !missing.is_empty() {
+            SystemClock.sleep(Duration::from_secs(4)).await;
+        }
+    }
+}
