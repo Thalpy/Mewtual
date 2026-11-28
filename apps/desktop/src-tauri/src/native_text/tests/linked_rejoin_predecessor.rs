@@ -254,7 +254,8 @@ async fn recover() {
         sources::close_server_rows(&state, &SystemClock)
             .await
             .unwrap();
-        drop((close, state, window, desktop));
+        drop((close, state, window));
+        drop(desktop);
     }
     println!("linked rejoin predecessor fixtures: 3 recovered");
 }
