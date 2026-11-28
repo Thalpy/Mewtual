@@ -4860,8 +4860,8 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         deepest_reply = saved["message_id"].as_str().unwrap().to_owned();
     }
     // Keep the provider occupied until it has taken ownership of a real
-    // request on the known link. The same request must get its page after
-    // the local permit retires, without depending on a second network send.
+    // request on the known link. After the local permit retires the
+    // provider must also survive a contended table lookup on the same request.
     let member_work = joined_work(&member_state, member_id).await;
     let member_scope = keep_session::current(&member_state, member_generation).unwrap();
     let permit = member_work.foreground(member_scope).await.unwrap();
@@ -4882,7 +4882,20 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         .expect("the original history request reached the occupied provider")
         .unwrap();
     assert!(!response.is_finished());
+    let (table_busy, observed) = oneshot::channel();
+    let table = member_state.servers.lock().await;
+    *member_state
+        .native_text
+        .join_dependency_table_busy
+        .lock()
+        .unwrap() = Some(table_busy);
     drop(permit);
+    timeout(Duration::from_secs(5), observed)
+        .await
+        .expect("the original history request reached the occupied table")
+        .unwrap();
+    assert!(!response.is_finished());
+    drop(table);
     let response = timeout(Duration::from_secs(5), response)
         .await
         .expect("the original provider request resumed after local contention")

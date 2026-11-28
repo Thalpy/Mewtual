@@ -3,9 +3,11 @@
 The disabled Chat V2 joined path can request a bounded page of missed action
 IDs from a current member over an existing approved connection. The
 ordinary history worker accepts a verified temporary discovery grant or a
-manually approved contact. It
-fetches each original on the exact dependency path and rechecks its signature
-and dependencies before archiving it. The desktop worker rotates bounded
+manually approved contact. It fetches each original on the exact dependency
+path and rechecks its signature and dependencies before archiving it.
+The joined responder retains an accepted request when a short server table
+lookup is busy. It releases the row before retrying under the same request
+expiry, connection and row identity. The desktop worker rotates bounded
 turns through approved contacts. Joined message reads use the guarded
 archive first, including when a delayed live notice concerns a recovered
 deletion. A missed founder original can enter this path through the
