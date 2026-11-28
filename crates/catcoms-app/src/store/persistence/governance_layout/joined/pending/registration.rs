@@ -19,6 +19,7 @@ pub(in crate::store) struct JoinedRegistrationDependency {
     directory: GovernanceDirectoryCapture,
     mount: Arc<()>,
     data: NativeTextJoinedRegistrationData,
+    indexed_join: Option<Arc<indexed_join::IndexedJoinStage>>,
     reading: std::sync::Mutex<()>,
     _lease: catcoms_storage::VaultPhysicalWorkLease,
     _fee: CatalogReadReservation,
@@ -51,6 +52,24 @@ impl JoinedRegistrationDependency {
         original: [BorrowedFile<'_>; FILES],
         fee: CatalogReadReservation,
     ) -> Result<Arc<Self>, AppError> {
+        Self::capture_prepaid_with_indexed_join(
+            store,
+            data,
+            expected_directory,
+            original,
+            fee,
+            None,
+        )
+    }
+
+    fn capture_prepaid_with_indexed_join(
+        store: &ServerStore,
+        data: NativeTextJoinedRegistrationData,
+        expected_directory: &GovernanceDirectoryCapture,
+        original: [BorrowedFile<'_>; FILES],
+        fee: CatalogReadReservation,
+        indexed_join: Option<Arc<indexed_join::IndexedJoinStage>>,
+    ) -> Result<Arc<Self>, AppError> {
         let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
         let bytes = registration_fee_bytes(original.map(|(_, raw)| raw.len()))?;
         fee.validate(&policy.current.archive.pending.pool, bytes)?;
@@ -73,6 +92,7 @@ impl JoinedRegistrationDependency {
             directory,
             mount: store.registry_mount(),
             data,
+            indexed_join,
             reading: std::sync::Mutex::new(()),
             _lease: store._session.retain_for_physical_work(),
             _fee: fee,
@@ -95,12 +115,19 @@ impl JoinedRegistrationDependency {
         validate_directory(store, &self.directory)?;
         absent(&fixed(store, false, INDEX_STAGE)?)?;
         absent(&fixed(store, false, governance::GOVERNANCE_SEED)?)?;
-        absent(&fixed(
-            store,
-            false,
-            critical_namespaces::Slot::Stage.name(),
-        )?)?;
-        for ((file, bytes), name) in self.files.iter().zip(names()) {
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)?;
+        } else {
+            absent(&fixed(
+                store,
+                false,
+                critical_namespaces::Slot::Stage.name(),
+            )?)?;
+        }
+        for (position, ((file, bytes), name)) in self.files.iter().zip(names()).enumerate() {
+            if position == 0 && self.indexed_join.is_some() {
+                continue;
+            }
             exact_held(
                 &fixed(store, false, name)?,
                 file,
@@ -111,6 +138,19 @@ impl JoinedRegistrationDependency {
         validate_directory(store, &self.directory)
     }
 
+    /// Only the original native cold observation uses the preselection loan.
+    /// Final publication must see its explicit COMMON transition, not merely
+    /// a transient absence of Stage or another equal Current.
+    pub(in crate::store) fn require_finished_cold(
+        &self,
+        store: &ServerStore,
+    ) -> Result<(), AppError> {
+        if let Some(pair) = &self.indexed_join {
+            pair.require_selected(store)?;
+        }
+        self.require(store)
+    }
+
     fn with_review_catalog(
         &self,
         store: &ServerStore,
@@ -119,6 +159,9 @@ impl JoinedRegistrationDependency {
         fee: CatalogReadReservation,
     ) -> Result<Arc<Self>, AppError> {
         let _reading = self.reading.try_lock().map_err(|_| denied())?;
+        if self.indexed_join.is_some() {
+            return Err(denied());
+        }
         let [previous, index, pending, welcome, outcome] = &self.files;
         require_original_catalog_copy(previous, original)?;
         if !Arc::ptr_eq(&self.mount, &store.registry_mount()) {
@@ -359,17 +402,33 @@ impl ColdJoinedSelection {
             data,
         )?;
         let (entry, outcome) = welcome.registration_files()?;
-        let proof = JoinedRegistrationDependency::capture(
+        let catalog = self
+            .indexed_join
+            .as_ref()
+            .map_or((&self.current, self.bytes.as_slice()), |pair| {
+                pair.original()
+            });
+        let files = [
+            catalog,
+            (&self.index.selected.0, self.index.selected.1.as_slice()),
+            (&pending.original.0, pending.original.1.as_slice()),
+            entry,
+            outcome,
+        ];
+        if let Some(pair) = &self.indexed_join {
+            pair.require_unselected(store)?;
+        }
+        let fee = JoinedRegistrationDependency::reserve_capture(
+            store,
+            registration_fee_bytes(files.map(|(_, b)| b.len()))?,
+        )?;
+        let proof = JoinedRegistrationDependency::capture_prepaid_with_indexed_join(
             store,
             data,
             &self.directory,
-            [
-                (&self.current, &self.bytes),
-                (&self.index.selected.0, &self.index.selected.1),
-                (&pending.original.0, &pending.original.1),
-                entry,
-                outcome,
-            ],
+            files,
+            fee,
+            self.indexed_join.clone(),
         )?;
         self.require(store)?;
         proof.require(store)?;

@@ -298,7 +298,7 @@ impl ServerStore {
         if actual != VaultFormat::CriticalNamespaces {
             return Err(refused());
         }
-        let joined = if self.uses_joined_pin_layout() {
+        let mut joined = if self.uses_joined_pin_layout() {
             Some(self.select_joined_pin_catalog()?)
         } else {
             None
@@ -328,6 +328,14 @@ impl ServerStore {
             // catalog and leaves through the COMMON Current/JOIN opener; its
             // one observation is consumed only by open_native afterward.
             self.inspect_and_repair_native_registry_with_joined(joined.as_ref())?;
+        }
+        if joined
+            .as_ref()
+            .is_some_and(|selected| selected.has_indexed_join_stage())
+        {
+            // The common JOIN settler borrows this SAME typed pair. Keep it
+            // before entering COMMON, not by recapturing files after rename.
+            self.retain_joined_pin_selection(joined.take().ok_or_else(refused)?)?;
         }
         self.open_current_layout_catalog_gate(actual, passphrase, rng)?;
         if let Some(captured) = captured {

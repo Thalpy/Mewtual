@@ -3154,16 +3154,28 @@ mod persistence {
             // settlement path without recursively acquiring that mutex.
             self.require_native_index_idle_cached()?;
             opened.validate_original(self)?;
+            let indexed_pair = self.indexed_join_stage_for_settlement(opened)?;
             for file in opened.current.iter().chain(opened.stage.iter()) {
                 file.sync_all()
                     .map_err(|error| AppError::Io(error.to_string()))?;
             }
             sync_directory(&self.dir).map_err(|error| AppError::Io(error.to_string()))?;
+            if let Some(pair) = &indexed_pair {
+                #[cfg(test)]
+                self.indexed_join_before_change_for_test();
+                // Borrow the continuously held native proof outside the
+                // joined-selection mutex, before any common catalog write.
+                self.require_original_indexed_join_native()?;
+                self.require_indexed_join_before_change(pair, opened)?;
+            }
             match opened.settle {
                 Settle::None => {}
                 Settle::DuplicateStage => {
                     fs::remove_file(self.dir.join(Slot::Stage.name()))
                         .map_err(|error| AppError::Io(error.to_string()))?;
+                    if let Some(pair) = &indexed_pair {
+                        pair.record_selected();
+                    }
                     self.sync_critical_catalog_parent()
                         .map_err(|error| AppError::CommittedButNotDurable(error.to_string()))?;
                 }
@@ -3173,9 +3185,15 @@ mod persistence {
                         self.dir.join(Slot::Current.name()),
                     )
                     .map_err(|error| AppError::Io(error.to_string()))?;
+                    if let Some(pair) = &indexed_pair {
+                        pair.record_selected();
+                    }
                     self.sync_critical_catalog_parent()
                         .map_err(|error| AppError::CommittedButNotDurable(error.to_string()))?;
                 }
+            }
+            if let Some(pair) = &indexed_pair {
+                self.require_indexed_join_after_change(pair)?;
             }
             opened.validate_original(self)
         }

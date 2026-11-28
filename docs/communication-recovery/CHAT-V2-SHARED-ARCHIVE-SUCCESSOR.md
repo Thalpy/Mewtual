@@ -178,10 +178,19 @@ JOIN writers retain the exact companion version as well as its payload.
 
 `open_for_ranges_native_startup` configures that exact family before cold
 inspection. A selected v2 Current is negatively checked before unrelated
-recovery. Without its authenticated declaration claim, every ordinary
-JOIN Stage (including a byte-identical duplicate) is preserved and refused.
-Cold ordinary JOIN Stage settlement needs a separate same-physical history
-handoff and remains a Chat V2 blocker. An authenticated pre-row v2 claim
+recovery. The next cold-open increment retains an authenticated ordinary
+JOIN pair through native inspection and the common authorized settler. Its
+typed loan fixes duplicate versus successor, holds the exact original
+Current and Stage, and advances only after the actual common unlink or
+rename. The same ID8/ID13 marker and selected archive Head remain held
+through final mounting. It loads only settled original pins and a complete
+Welcome; it cannot repair a second Pending/index/SDK operation while that
+ordinary Stage exists. Unknown, partial, mismatched or other-mode stages,
+and conflicting native, rejoin or review work stay preserved and refuse
+before writes. The default and older nonindexed openers are unchanged.
+The new real warm-stage fault and cold selection tests have not yet run;
+registered-A1 coverage still needs the corresponding real TCP fixture.
+An authenticated pre-row v2 claim
 can complete its exact declaration outputs.
 An unknown, corrupt or other-format claim stays held. A proven incomplete
 private preclaim scratch can retire while its exact pristine ID8 parent

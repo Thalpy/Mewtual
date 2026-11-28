@@ -24,6 +24,9 @@ pub(in crate::store) enum JoinedPinOpening {
     NativeWithoutRow,
 }
 pub(in crate::store) mod indexed_history_declaration;
+mod indexed_join;
+#[cfg(test)]
+pub(in crate::store) use indexed_join::set_indexed_join_before_change_for_test;
 mod pending;
 pub(in crate::store) mod rejoin;
 pub(in crate::store) mod review_decision;
@@ -78,6 +81,9 @@ pub(in crate::store) struct ColdJoinedSelection {
     review_decision_declared: bool,
     review_receive: Option<review_receive::SelectedReviewReceiver>,
     review_receive_declared: bool,
+    // Present only for the explicit cold indexed profile and an actual
+    // authenticated ordinary JOIN pair. Common settlement alone advances it.
+    indexed_join: Option<std::sync::Arc<indexed_join::IndexedJoinStage>>,
     _fee: CatalogReadReservation,
 }
 
@@ -180,11 +186,19 @@ impl SelectedPinIndex {
 }
 
 impl ColdJoinedSelection {
+    pub(in crate::store) fn has_indexed_join_stage(&self) -> bool {
+        self.indexed_join.is_some()
+    }
+
     fn require(&self, store: &ServerStore) -> Result<(), AppError> {
         let seed_path = fixed(store, false, governance::GOVERNANCE_SEED)?;
         let stage_path = fixed(store, false, critical_namespaces::Slot::Stage.name())?;
         absent(&seed_path)?;
-        absent(&stage_path)?;
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)?;
+        } else {
+            absent(&stage_path)?;
+        }
         store.require_governance_directory_matches_root_if_mounted(&self.directory)?;
         self.index.require(store)?;
         if let Some(shared) = &self.shared_history {
@@ -211,14 +225,22 @@ impl ColdJoinedSelection {
                 bytes,
             )?;
         }
-        exact_held(
-            &fixed(store, false, critical_namespaces::Slot::Current.name())?,
-            &self.current,
-            session_id(&self.current).map_err(io)?,
-            &self.bytes,
-        )?;
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)?;
+        } else {
+            exact_held(
+                &fixed(store, false, critical_namespaces::Slot::Current.name())?,
+                &self.current,
+                session_id(&self.current).map_err(io)?,
+                &self.bytes,
+            )?;
+        }
         absent(&seed_path)?;
-        absent(&stage_path)
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)
+        } else {
+            absent(&stage_path)
+        }
     }
 }
 
@@ -257,6 +279,17 @@ impl ServerStore {
         } else {
             None
         };
+        // Classify the exact ordinary pair before any optional review or
+        // older namespace repair can run. This never settles it early.
+        let indexed_join = if indexed.is_none()
+            && handler
+                .and_then(|handler| handler.lifecycle())
+                .is_some_and(|handler| handler.accepts_indexed_history())
+        {
+            indexed_join::IndexedJoinStage::capture_if_staged(self)?
+        } else {
+            None
+        };
         let receiver = if indexed.is_some() {
             review_receive::require_no_claim_stage(self)?;
             None
@@ -286,7 +319,7 @@ impl ServerStore {
         } else {
             None
         };
-        let selected = self.select_joined_pin_catalog_with(None)?;
+        let selected = self.select_joined_pin_catalog_with(None, indexed_join)?;
         if let Some(indexed) = indexed {
             indexed.require(self, &selected)?;
         }
@@ -312,12 +345,13 @@ impl ServerStore {
         &self,
         declaration: &JoinedPinDeclaration,
     ) -> Result<ColdJoinedSelection, AppError> {
-        self.select_joined_pin_catalog_with(Some(declaration))
+        self.select_joined_pin_catalog_with(Some(declaration), None)
     }
 
     fn select_joined_pin_catalog_with(
         &self,
         warm: Option<&JoinedPinDeclaration>,
+        indexed_join: Option<std::sync::Arc<indexed_join::IndexedJoinStage>>,
     ) -> Result<ColdJoinedSelection, AppError> {
         let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
         if !self.uses_joined_pin_layout() || policy.native_pool.is_none() {
@@ -340,12 +374,26 @@ impl ServerStore {
         let seed_path = fixed(self, false, governance::GOVERNANCE_SEED)?;
         let marker_path = fixed(self, true, governance::GOVERNANCE_MARKER)?;
         let index_path = fixed(self, false, INDEX_NAME)?;
-        let (current, raw) = inventory.current.ok_or_else(denied)?;
+        let (mut current, mut raw) = inventory.current.ok_or_else(denied)?;
+        if let Some(pair) = &indexed_join {
+            if warm.is_some() || inventory.seed.is_some() {
+                return Err(denied());
+            }
+            pair.require_captured_pair(
+                (&current, &raw),
+                inventory.stage.as_ref().map(|(f, b)| (f, b.as_slice())),
+                &inventory.directory,
+            )?;
+            pair.require(self)?;
+            (current, raw) = pair.clone_chosen()?;
+        }
         let key = Zeroizing::new(self.keys.db_key()?);
         let directory = inventory.directory;
         let opening = self.shared_history_opening();
         let (shared_history, review_hold, review_decision, review_receive, review_receive_declared) =
-            if opening != Opening::Disabled && inventory.seed.is_none() && inventory.stage.is_none()
+            if opening != Opening::Disabled
+                && inventory.seed.is_none()
+                && (inventory.stage.is_none() || indexed_join.is_some())
             {
                 let plain = Zeroizing::new(unseal(&key, &unframe(&raw)?)?);
                 let parsed = self.parse_joined_catalog_descriptors(&plain)?;
@@ -583,7 +631,7 @@ impl ServerStore {
             let original_leaves = cold_native.map(|native| (marker, native));
             (selected, candidate_bytes, original_leaves, index)
         } else {
-            if inventory.stage.is_some() {
+            if inventory.stage.is_some() && indexed_join.is_none() {
                 return Err(denied());
             }
             let plain = Zeroizing::new(unseal(&key, &unframe(&raw)?)?);
@@ -596,6 +644,10 @@ impl ServerStore {
                     return Err(denied());
                 }
                 index
+            } else if let Some(pair) = &indexed_join {
+                pending::select_settled_indexed_stage(
+                    self, &key, layout, &directory, pair, index_fee,
+                )?
             } else {
                 pending::select(
                     self,
@@ -624,6 +676,7 @@ impl ServerStore {
             review_decision: review_decision.and_then(Result::ok),
             review_receive,
             review_receive_declared,
+            indexed_join,
             _fee: fee,
         };
         value.require(self)?;
@@ -702,6 +755,9 @@ impl ServerStore {
             .map_err(|_| denied())?
             .take()
             .ok_or_else(denied)?;
+        if let Some(pair) = &selected.indexed_join {
+            pair.require_selected(self)?;
+        }
         selected.require(self)?;
         match requirement {
             JoinedPinOpening::Any => (),

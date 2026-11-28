@@ -245,6 +245,68 @@ pub(super) fn select(
     Ok(index)
 }
 
+/// The indexed Stage loan cannot finance a second, nested repair. Load only
+/// an independently settled original pin and fully covered Welcome. The
+/// ordinary common JOIN operation below may change scheduling rows, never
+/// these private A1 originals or the immutable archive descriptors.
+pub(super) fn select_settled_indexed_stage(
+    store: &ServerStore,
+    key: &[u8; 32],
+    layout: CurrentLayoutData,
+    directory: &GovernanceDirectoryCapture,
+    pair: &indexed_join::IndexedJoinStage,
+    index_fee: CatalogReadReservation,
+) -> Result<SelectedPinIndex, AppError> {
+    let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
+    let fee = policy
+        .current
+        .archive
+        .pending
+        .pool
+        .try_reserve(SOURCE_FEE)?;
+    pair.require_unselected(store)?;
+    absent(&fixed(store, false, INDEX_STAGE)?)?;
+    let mut index = SelectedPinIndex::open(store, key, layout, None, index_fee)?;
+    let Some(original) = read(&fixed(store, false, PENDING_NAME)?, MAX_FRAME)? else {
+        if !index.index.is_empty() {
+            return Err(denied());
+        }
+        require_pending_names(store, None)?;
+        pair.require_unselected(store)?;
+        return Ok(index);
+    };
+    let pending = RecoveredPinnedPending::open(key, layout, &original.1, joined_welcome_limits()?)?;
+    let (before, after) = pending.index_frames();
+    let (request, context) = pending.pending_data();
+    if index.selected.1.as_slice() != after
+        || context.original_pending
+            != original_pending_id(
+                key,
+                layout,
+                before,
+                request.request_bytes_data(),
+                pending.transport_data()?,
+            )
+    {
+        return Err(denied());
+    }
+    store.require_governance_directory_matches_root_if_mounted(directory)?;
+    pair.require_unselected(store)?;
+    let welcome = welcome::recover(store, key, &original.1, &pending)?.ok_or_else(denied)?;
+    // Entry-only/ambiguous SDK work is retained by its own cold owner. It is
+    // not made settled by an unrelated, otherwise valid catalog successor.
+    welcome.registration_files()?;
+    index.pending = Some(SelectedPending {
+        original,
+        _pending: pending,
+        welcome: Some(welcome),
+        _fee: fee,
+    });
+    index.require(store)?;
+    pair.require_unselected(store)?;
+    Ok(index)
+}
+
 pub(in crate::store) struct JoinedPendingIo {
     prepared: PreparedPinnedPending,
     exact: Zeroizing<Vec<u8>>,
