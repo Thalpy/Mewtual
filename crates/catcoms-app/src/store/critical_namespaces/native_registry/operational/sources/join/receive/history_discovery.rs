@@ -459,8 +459,11 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 if !observation.is_current_cached() {
                     return Err(Refusal::Stale);
                 }
-                let (admission, approval) =
-                    source.require_history_peer(selection, provider, &connection)?;
+                let (admission, approval) = if matches!(&cursor, HistoryCursor::Own(_)) {
+                    source.require_own_history_peer(selection, provider, &connection)?
+                } else {
+                    source.require_history_peer(selection, provider, &connection)?
+                };
                 if previous.is_some_and(|previous| {
                     !previous.is_current(selection)
                         || previous.admission != admission
@@ -626,11 +629,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Err(Refusal::Stale);
         }
         let page = self.with_member_receiver(selection, caller, |source| {
-            if source
-                .require_history_peer(selection, query.peer, &query.connection)?
-                .0
-                != query.admission
-            {
+            let (admission, _) = if matches!(&response.request, HistoryRequest::Own(_)) {
+                source.require_own_history_peer(selection, query.peer, &query.connection)?
+            } else {
+                source.require_history_peer(selection, query.peer, &query.connection)?
+            };
+            if admission != query.admission {
                 return Err(Refusal::Stale);
             }
             let access = source
@@ -727,6 +731,30 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
 }
 
 impl<R: CryptoRngCore> ReceiverSource<'_, R> {
+    fn require_own_history_peer(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        peer: PeerId,
+        connection: &ConnectionLease,
+    ) -> Result<(OwnerBodyId, RequestCancellation), V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let replay = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| Refusal::Unavailable)?
+            .replay_data();
+        let founder = selection
+            .original
+            .passive_history_peers
+            .try_lock()
+            .ok()
+            .and_then(|table| table.approved_founder_outbox(peer, connection, replay));
+        if let Some(founder) = founder {
+            return Ok(founder);
+        }
+        self.require_history_peer(selection, peer, connection)
+    }
+
     fn read_selected_own_history_action(
         &self,
         selection: &NativeTextJoinedRowSelection,

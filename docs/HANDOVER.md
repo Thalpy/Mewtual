@@ -1,5 +1,20 @@
 # Mewtual; Handover
 
+## Recover missed founder originals on the original connection
+
+The disabled native Chat V2 founder can prove its selected Founder
+Admission and authentic TCP peer in the existing signed Discovery
+exchange. It opens ordinary own-outbox inventory only for the exact
+current requester proof on the original continuous peer connection.
+Joined native recovery gives this one outbound sweep and follows the
+existing exact-signed-original path into its archive.
+
+The native focused test parks live receive and compares founder and
+recipient bytes for a Create, Edit and Delete. It also closes both
+desktops, reopens their exact vaults and requests an original written
+while the joined desktop was offline. Focused compilation and execution
+are pending. The shipping switch remains off.
+
 ## Combined focused Chat V2 history and vault recovery
 
 At combined commit 5153b2ac, all 17 focused Windows App tests passed.

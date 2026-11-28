@@ -8,7 +8,11 @@ fetches each original on the exact dependency path and rechecks its signature
 and dependencies before archiving it. The desktop worker rotates bounded
 turns through approved contacts. Joined message reads use the guarded
 archive first, including when a delayed live notice concerns a recovered
-deletion. A joined receiver with a known ActionId can also fetch the signed
+deletion. A missed founder original can enter this path through the
+founder's own outbox after both sides verify current signed contacts on the
+same connected peer lifetime. The original invite supplies the expected
+founder route. Neither recovery nor paging requires the message's live
+gossip to arrive. A joined receiver with a known ActionId can also fetch the signed
 original from a different approved archive holder. The holder's authenticated
 connection carries the reply, and the author's original signature and open
 Admission determine whether it can enter the archive. The desktop can

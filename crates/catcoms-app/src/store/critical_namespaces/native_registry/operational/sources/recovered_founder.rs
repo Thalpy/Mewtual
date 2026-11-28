@@ -38,6 +38,7 @@ impl<R: CryptoRngCore> NativeTextSources<catcoms_net::MeshService, R> {
         let (join_ingress, member_ingress) = founder.runtime_ingress()?;
         let governing_ingress = founder.runtime_governing_ingress()?;
         let dependency_lane = founder.runtime_dependency_lane()?;
+        let member_discovery = founder.runtime_member_discovery().ok();
         let owner = NativeChatSourceOwner::for_trusted_authenticated_mount(
             &vault.observe_ui_mount(),
             metadata.clone(),
@@ -89,6 +90,7 @@ impl<R: CryptoRngCore> NativeTextSources<catcoms_net::MeshService, R> {
                 governing_ingress: Some(governing_ingress),
                 member_ingress: Some(member_ingress),
                 dependency_lane: Some(dependency_lane),
+                member_discovery,
                 source_close,
                 recovered_founder: true,
                 _metadata: metadata,

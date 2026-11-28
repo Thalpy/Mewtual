@@ -27,6 +27,13 @@ Chat V2 history discovery uses the existing connected dependency class with
 its own authenticated page format. The joined-source methods prepare a page
 request, open its exact response, and fetch an offered ID on the same lease.
 Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
+The original founder uses these same pages once the requester proves its
+current Admission and actual Noise peer in the signed Discovery exchange.
+The founder answers using its original native MemberContact key cut. The
+new grant applies to the founder's clean own outbox only. The joined row
+needs the pinned founder peer and Admission and keeps the grant separate
+from its archive, governing and review approvals. After all connections
+to the peer are lost, a new authenticated discovery proof is required.
 The existing `chat-v2-received` notice invalidates that target after recovery.
 The joined `receivedAction` read keeps its schema and uses a guarded archive
 projection before falling back to the live ledger.

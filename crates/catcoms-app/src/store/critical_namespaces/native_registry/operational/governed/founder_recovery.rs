@@ -380,6 +380,17 @@ impl NativeTextColdFounderSource {
         mesh.native_chat_member_dependencies().ok_or_else(refused)
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn runtime_member_discovery(
+        &self,
+    ) -> Result<(catcoms_net::NativeChatDiscovery, ([u8; 38], u16)), AppError> {
+        let actor = self.actor.as_ref().ok_or_else(refused)?;
+        let lane = actor
+            .borrow()?
+            .native_chat_discovery()
+            .ok_or_else(refused)?;
+        Ok((lane, actor.listener_data()?))
+    }
+
     #[cfg(test)]
     pub(in crate::store::critical_namespaces::native_registry) fn connections_for_test(
         &self,

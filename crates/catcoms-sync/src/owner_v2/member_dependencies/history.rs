@@ -2,6 +2,7 @@
 //! approval and current admission on the native connection before serving or
 //! using a page. These IDs carry no authority to render or accept an action.
 use super::*;
+use catcoms_replication::chat::V2GeneralPrefixVerifier;
 
 catcoms_rt::redacted_debug! {
     PreparedV2MemberHistoryRequest;

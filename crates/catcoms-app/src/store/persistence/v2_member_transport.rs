@@ -39,6 +39,7 @@ use catcoms_sync::owner_v2::{
 };
 use std::{collections::BTreeSet, sync::Arc};
 
+pub(in crate::store) mod founder_history;
 mod review;
 pub(in crate::store) use review::{original_review_anchor, prepare_founder_review_delivery_reply};
 
@@ -65,6 +66,7 @@ pub(in crate::store) struct FounderDependencyReply {
     pub(in crate::store) wire: bytes::Bytes,
     pub(in crate::store) observation: V2MemberPublicationObservation,
     pub(in crate::store) requester: Option<catcoms_replication::chat::V2LiveMemberObservation>,
+    pub(in crate::store) approval: Option<Arc<dyn catcoms_rt::RequestAuthority>>,
     pub(in crate::store) fee: CatalogReadReservation,
 }
 
@@ -250,6 +252,7 @@ pub(in crate::store) fn prepare_founder_dependency_reply<R: CryptoRngCore>(
         wire: bytes::Bytes::from(wire),
         observation: provider.into_observation(),
         requester: None,
+        approval: None,
         fee,
     })
 }
@@ -1037,6 +1040,15 @@ pub(in crate::store) enum FounderReceiveOperation<'a> {
         &'a dyn FounderArchiveAdmission,
     ),
     Dependency(&'a NativeChatMemberDependencyIncoming),
+    Discovery(
+        &'a NativeChatMemberDependencyIncoming,
+        &'a founder_history::FounderHistoryProvider,
+        founder_history::MemberContactKeys<'a>,
+    ),
+    OwnHistory(
+        &'a NativeChatMemberDependencyIncoming,
+        &'a founder_history::FounderHistoryProvider,
+    ),
     Read(ActionId),
     ArchivePage(SharedHistoryActionQuery),
     ArchiveMessage(ActionId),

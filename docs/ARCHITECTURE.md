@@ -34,6 +34,12 @@ uses its own probe cadence and shares one signed card and authenticated
 session per row. It binds each grant to the actual Noise peer lifetime and
 the selected governing head. The archive, governing, and moderation
 authorities retain their existing checks.
+The original warm or recovered founder can answer that signed exchange on
+its attached actor. It keeps up to 64 live requester Admissions for its own
+outbox inventory. The joined row retains the verified founder in a separate
+outbound slot and schedules only an own-outbox sweep for it. This slot needs
+the original invite's transport peer and the selected original Founder
+Admission. It adds no authority to inspect either side's archive.
 A separate founder-only read opens exact selected originals from this
 archive without recovering an in-flight archive write. It returns a paid
 page with the original runtime already restored. [Audit interface](INTERFACES.md).

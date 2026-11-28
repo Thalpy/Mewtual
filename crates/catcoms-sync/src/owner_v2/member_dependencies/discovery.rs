@@ -50,7 +50,7 @@ impl DiscoveredV2Member {
         self.observation.is_live_cached()
     }
 
-    pub(super) fn require_recipient(
+    pub(in crate::owner_v2) fn require_recipient(
         &self,
         verifier: &V2GeneralPrefixVerifier,
         local: (OwnerFactId, PeerId),

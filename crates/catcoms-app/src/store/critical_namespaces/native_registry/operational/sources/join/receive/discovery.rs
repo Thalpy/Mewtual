@@ -8,6 +8,7 @@ use catcoms_net::{
     NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatMemberDependencyIncoming,
     NativeChatMemberDependencyRequests,
 };
+use catcoms_replication::chat::owner_profile::AdmissionOrigin;
 use catcoms_rt::TransportError;
 use catcoms_sync::owner_v2::{
     DiscoveredV2Member, OpenedV2MemberDiscovery, PreparedV2MemberDiscovery,
@@ -21,12 +22,14 @@ type DiscoveryRefusal = V2MemberSaveRefusal;
 
 pub(in crate::store) struct PassiveHistoryPeers {
     entries: [Option<PassiveHistoryEntry>; PASSIVE_DISCOVERY_PEERS],
+    founder_outbox: Option<PassiveHistoryEntry>,
 }
 
 impl Default for PassiveHistoryPeers {
     fn default() -> Self {
         Self {
             entries: std::array::from_fn(|_| None),
+            founder_outbox: None,
         }
     }
 }
@@ -485,6 +488,23 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .map_err(|_| DiscoveryRefusal::Stale)?;
         let admission = OwnerBodyId::from_bytes(*remote.admission_data().as_bytes());
         let peer = remote.peer_data();
+        // The joined Core verifier already proves the original invitation
+        // pin. Only the genesis Admission can supply founder eligibility.
+        let profile = verifier.replay_data().profile().spec();
+        let selected = verifier
+            .admission(remote.admission_data())
+            .map_err(|_| DiscoveryRefusal::Stale)?;
+        let spec = selected.admission_data().spec();
+        let founder = self.founder.or(self.founder_hint.get().copied());
+        let matches_founder_peer = founder == Some(peer);
+        let matches_founder_admission = spec.subject == profile.founder
+            && matches!(spec.origin, AdmissionOrigin::Founder { creation } if creation == profile.creation);
+        if matches_founder_peer != matches_founder_admission {
+            // A missing pinned peer hint disables only this automatic
+            // founder route. A card cannot replace the original route, and
+            // its founder Admission cannot become a generic passive peer.
+            return Err(DiscoveryRefusal::Stale);
+        }
         let explicit = selection
             .original
             .governing_peers
@@ -502,18 +522,25 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .passive_history_peers
             .try_lock()
             .map_err(|_| DiscoveryRefusal::Busy)?
-            .install(PassiveHistoryGrant {
-                remote,
-                local,
-                connection,
-                original: session.original.clone(),
-                active: AtomicBool::new(true),
-            })
+            .install(
+                PassiveHistoryGrant {
+                    remote,
+                    local,
+                    connection,
+                    original: session.original.clone(),
+                    active: AtomicBool::new(true),
+                },
+                matches_founder_admission,
+            )
     }
 }
 
 impl PassiveHistoryPeers {
-    fn install(&mut self, authority: PassiveHistoryGrant) -> Result<(), V2MemberSaveRefusal> {
+    fn install(
+        &mut self,
+        authority: PassiveHistoryGrant,
+        founder_outbox: bool,
+    ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         if !authority.authorized() {
             return Err(Refusal::Stale);
@@ -521,7 +548,7 @@ impl PassiveHistoryPeers {
         self.prune();
         let peer = authority.remote.peer_data();
         let admission = authority.remote.admission_data();
-        for original in self.entries.iter().flatten() {
+        for original in self.entries.iter().chain([&self.founder_outbox]).flatten() {
             let old = &original.authority;
             if old.remote.peer_data() == peer || old.remote.admission_data() == admission {
                 // An exact repeat leaves the original grant and all existing
@@ -536,11 +563,14 @@ impl PassiveHistoryPeers {
                 };
             }
         }
-        let slot = self
-            .entries
-            .iter_mut()
-            .find(|slot| slot.is_none())
-            .ok_or(Refusal::Busy)?;
+        let slot = if founder_outbox {
+            self.founder_outbox
+                .is_none()
+                .then_some(&mut self.founder_outbox)
+        } else {
+            self.entries.iter_mut().find(|slot| slot.is_none())
+        }
+        .ok_or(Refusal::Busy)?;
         let lifetime = authority.original.life.clone();
         let authority = Arc::new(authority);
         let signal = RequestCancellation::new(lifetime, None).with_authority(authority.clone());
@@ -554,18 +584,26 @@ impl PassiveHistoryPeers {
         connection: &ConnectionLease,
         replay: &ReplayMath,
     ) -> Option<(OwnerBodyId, RequestCancellation)> {
-        self.entries.iter().flatten().find_map(|entry| {
-            let proof = &entry.authority;
-            if proof.remote.peer_data() != peer
-                || !proof.connection.is_same(connection)
-                || entry.signal.is_cancelled()
-            {
-                return None;
-            }
-            let admission = OwnerBodyId::from_bytes(*proof.remote.admission_data().as_bytes());
-            replay.slot(admission)?;
-            Some((admission, entry.signal.clone()))
-        })
+        self.entries
+            .iter()
+            .flatten()
+            .find_map(|entry| entry.approves(peer, connection, replay))
+    }
+
+    pub(in crate::store) fn approved_founder_outbox(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+        replay: &ReplayMath,
+    ) -> Option<(OwnerBodyId, RequestCancellation)> {
+        self.founder_outbox
+            .as_ref()?
+            .approves(peer, connection, replay)
+    }
+
+    pub(in crate::store) fn founder_outbox_peer(&self) -> Option<PeerId> {
+        let grant = self.founder_outbox.as_ref()?;
+        (!grant.signal.is_cancelled()).then(|| grant.authority.remote.peer_data())
     }
 
     pub(in crate::store) fn live_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
@@ -575,7 +613,7 @@ impl PassiveHistoryPeers {
     }
 
     pub(in crate::store) fn prune(&mut self) {
-        for slot in &mut self.entries {
+        for slot in self.entries.iter_mut().chain([&mut self.founder_outbox]) {
             if slot
                 .as_ref()
                 .is_some_and(|entry| entry.signal.is_cancelled())
@@ -586,7 +624,7 @@ impl PassiveHistoryPeers {
     }
 
     pub(in crate::store) fn retire_conflicts(&mut self, peer: PeerId, admission: OwnerBodyId) {
-        for slot in &mut self.entries {
+        for slot in self.entries.iter_mut().chain([&mut self.founder_outbox]) {
             if slot.as_ref().is_some_and(|entry| {
                 let remote = &entry.authority.remote;
                 (remote.peer_data() == peer)
@@ -595,5 +633,25 @@ impl PassiveHistoryPeers {
                 *slot = None;
             }
         }
+    }
+}
+
+impl PassiveHistoryEntry {
+    fn approves(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+        replay: &ReplayMath,
+    ) -> Option<(OwnerBodyId, RequestCancellation)> {
+        let proof = &self.authority;
+        if proof.remote.peer_data() != peer
+            || !proof.connection.is_same(connection)
+            || self.signal.is_cancelled()
+        {
+            return None;
+        }
+        let admission = OwnerBodyId::from_bytes(*proof.remote.admission_data().as_bytes());
+        replay.slot(admission)?;
+        Some((admission, self.signal.clone()))
     }
 }

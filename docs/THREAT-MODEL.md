@@ -50,6 +50,18 @@ temporary passive proof on the original attached native actor. The native
 Source binds the contact Admission and original authenticated peer lifetime
 into admission and revocation. The service reads one
 paid window and excludes other channels, Admissions and Held originals.
+The founder's responder keeps a separate bounded proof for each enrolled
+requester. A signed Discovery card proves its current Admission and exact
+connected Noise identity against the founder's selected verifier. The
+grant lasts only for the original provider, verified governing selection,
+and continuous authenticated peer lifetime. Concurrent sockets to the same
+peer share that lifetime. Transport loss or a new UI or governing session
+retires it. A cursor carries no authorization. The joined requester
+retains its original grant and peer lifetime through paging and exact
+reads. A cold joined row without its original saved founder hint will
+still recover history from other verified members. A remote inventory
+cannot initialize or settle an outbox. Local publication or authoring
+must open the selected outbox first.
 Replies authenticate only that request and offer no proof of global absence,
 authorization to write, or remote custody. The receiver verifies signed
 originals and dependencies before selecting an archive write. Archive relay

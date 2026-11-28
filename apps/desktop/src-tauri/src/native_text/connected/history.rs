@@ -364,7 +364,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         return;
     };
     let mut scope = source.negative();
-    let mut peers: VecDeque<PeerSweep> = VecDeque::with_capacity(2 * MAX_NATIVE_HISTORY_PEERS);
+    let mut peers: VecDeque<PeerSweep> = VecDeque::with_capacity(2 * MAX_NATIVE_HISTORY_PEERS + 1);
     let mut pending_cursor = 0;
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
     let mut catalogue_due = 0;
@@ -467,8 +467,10 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let Some(candidates) = row.history_peer_candidates() else {
             continue;
         };
+        let founder_outbox = row.founder_own_history_peer();
         peers.retain(|sweep| {
-            let approved = candidates.contains(&sweep.peer);
+            let approved = candidates.contains(&sweep.peer)
+                || (!sweep.archive && founder_outbox == Some(sweep.peer));
             #[cfg(test)]
             if !approved && sweep.page.is_some() {
                 eprintln!("chat history worker dropped a page when its peer approval disappeared");
@@ -497,15 +499,17 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             };
             catalogue_due = SystemClock.monotonic_ms().saturating_add(delay);
         }
-        for peer in candidates {
-            for archive in [false, true] {
-                if inventory_peer != Some((peer, archive))
-                    && !peers
-                        .iter()
-                        .any(|sweep| sweep.peer == peer && sweep.archive == archive)
-                {
-                    peers.push_back(PeerSweep::new(peer, archive));
-                }
+        for (peer, archive) in candidates
+            .into_iter()
+            .flat_map(|peer| [(peer, false), (peer, true)])
+            .chain(founder_outbox.map(|founder| (founder, false)))
+        {
+            if inventory_peer != Some((peer, archive))
+                && !peers
+                    .iter()
+                    .any(|sweep| sweep.peer == peer && sweep.archive == archive)
+            {
+                peers.push_back(PeerSweep::new(peer, archive));
             }
         }
         let now = SystemClock.monotonic_ms();

@@ -1,6 +1,7 @@
 //! Four real joined peers form two offline bubbles, then exchange their
 //! selected history through a single authenticated TCP connection.
 use super::*;
+use catcoms_app::store::V2MemberSaveRefusal;
 use catcoms_replication::chat::{owner_facts::OwnerFactId, ActionId};
 use catcoms_rt::PeerId;
 use serde_json::{json, Value};
@@ -293,6 +294,100 @@ impl Desktop {
         .await["item"]
             .clone()
     }
+
+    async fn founder_outbox_original(&self, action: ActionId) -> [u8; 32] {
+        let state = self.app.state::<AppState>();
+        let source = {
+            let generation = state.ui_session_generation.load(Ordering::SeqCst);
+            let table = state.servers.lock().await;
+            let row = table.native(&self.row["server"].as_u64().unwrap()).unwrap();
+            connected::Source::for_row(
+                generation,
+                &state.native_text.ui_state.original_target().unwrap(),
+                row,
+                keep_session::current(&state, generation).unwrap(),
+                &mut Some(state.native_text.ui_budget.prepare().unwrap()),
+            )
+            .unwrap()
+        };
+        let (permit, prepared) = receiving::capture_founder_frame(&state, &source)
+            .await
+            .expect("original founder outbox capture");
+        let caller = source.negative();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            let page = prepared
+                .finish()
+                .unwrap()
+                .prepare_member_history(0, None, 8, &caller)
+                .unwrap();
+            let item = page
+                .items()
+                .find(|item| item.action().id() == action)
+                .expect("original in the founder's exact selected outbox");
+            *blake3::hash(item.original_bytes()).as_bytes()
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn join_founder(&self, invite: &Value, group: &str) -> Value {
+        timeout(
+            LOCAL_SELECTION,
+            command_value_after_busy(
+                &self.window,
+                &self.queue,
+                "join_server",
+                JOIN_BUSY,
+                json!({"inviteHex":invite,"approvedHost":"127.0.0.1","displayName":"Member",
+                       "serverName":group,"isDm":false,"allowSwitchboards":false}),
+            ),
+        )
+        .await
+        .expect("the original signed invitation route uses real TCP")
+    }
+
+    async fn require_founder_outbox_only(&self, founder: PeerId) {
+        timeout(LOCAL_SELECTION, async {
+            loop {
+                let (own, ordinary, saved) = self
+                    .inspect_joined(|prepared, row, _, scope| {
+                        (
+                            row.founder_own_history_peer(),
+                            row.history_peer_candidates(),
+                            prepared
+                                .read_member_contact_approvals(&row, &scope)
+                                .map(|approvals| approvals.len()),
+                        )
+                    })
+                    .await;
+                if let (Some(founder_outbox), Ok(saved)) = (own, saved) {
+                    assert_eq!(founder_outbox, founder);
+                    assert!(ordinary.unwrap().is_empty(), "no generic history approval");
+                    assert_eq!(saved, 0, "no saved history approval");
+                    let archive = self
+                        .inspect_joined(move |prepared, row, channel, scope| {
+                            prepared.prepare_archive_history_exchange(
+                                &row,
+                                channel,
+                                founder,
+                                scope,
+                                &mut OsCryptoRng,
+                            )
+                        })
+                        .await;
+                    assert!(
+                        matches!(archive, Err(V2MemberSaveRefusal::Stale)),
+                        "the founder grant cannot open archive inventory",
+                    );
+                    return;
+                }
+                SystemClock.sleep(Duration::from_millis(150)).await;
+            }
+        })
+        .await
+        .expect("the current pinned founder proves the connected own-outbox route");
+    }
 }
 
 struct Contact {
@@ -389,6 +484,112 @@ async fn require_union(
         assert!(holder.visible(bubble.removed).await.is_null());
         assert_eq!(holder.visible(bubble.survivor).await["text"], bubble.label);
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_parked() {
+    let temp = tempfile::tempdir().unwrap();
+    let founder_path = temp.path().join("founder");
+    let joined_path = temp.path().join("member");
+    let group = "Founder outbox";
+    let mut founder = Desktop::unlock(&founder_path, None).await;
+    let request = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(request.await.unwrap());
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let bytes = hex::decode(invite.as_str().unwrap()).unwrap();
+    let packet = catcoms_app::store::NativeTextInvitePacketData::decode(&bytes).unwrap();
+    let founder_peer = packet.connected_peer_data();
+    let founder_admission = OwnerFactId::from_bytes(packet.binding().spec_data().anchor.admission);
+    let park = AdmissionBarrier::new();
+    let mut joined = Desktop::unlock(&joined_path, Some(&park)).await;
+    joined.row = joined.join_founder(&invite, group).await;
+    timeout(LOCAL_SELECTION, park.arrived.notified())
+        .await
+        .unwrap();
+
+    let create = founder
+        .save(
+            "send_message",
+            71,
+            json!({"text":"Warm founder original","replyTo":null}),
+        )
+        .await;
+    assert_eq!(
+        joined.await_original(create, LOCAL_SELECTION).await,
+        (
+            founder_admission,
+            founder.founder_outbox_original(create).await
+        ),
+    );
+    joined.require_founder_outbox_only(founder_peer).await;
+    let edit = founder
+        .save(
+            "edit_message",
+            72,
+            json!({"messageId":id_hex(create), "expectedRevision":id_hex(create), "text":"Edited"}),
+        )
+        .await;
+    assert_eq!(
+        joined.await_original(edit, LOCAL_SELECTION).await,
+        (
+            founder_admission,
+            founder.founder_outbox_original(edit).await
+        ),
+    );
+    assert_eq!(joined.visible(create).await["text"], "Edited");
+    let delete = founder
+        .save(
+            "delete_message",
+            73,
+            json!({"messageId":id_hex(create), "expectedRevision":id_hex(edit)}),
+        )
+        .await;
+    assert_eq!(
+        joined.await_original(delete, LOCAL_SELECTION).await,
+        (
+            founder_admission,
+            founder.founder_outbox_original(delete).await
+        ),
+    );
+    assert!(joined.visible(create).await.is_null());
+
+    let joined_row = joined.row.clone();
+    let founder_row = founder.row.clone();
+    // Close the authenticated route before saving one more original. Nothing
+    // on the joined peer knew its ActionId before the cold inventory round.
+    joined.close().await;
+    let cold_original = founder
+        .save(
+            "send_message",
+            74,
+            json!({"text":"Saved with member offline","replyTo":null}),
+        )
+        .await;
+    let exact = founder.founder_outbox_original(cold_original).await;
+    founder.close().await;
+    let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    let park_cold = AdmissionBarrier::new();
+    let joined = Desktop::reopen(&joined_path, Some(&park_cold), &joined_row).await;
+    timeout(LOCAL_SELECTION, park_cold.arrived.notified())
+        .await
+        .unwrap();
+    assert_eq!(joined.selected(cold_original).await.unwrap(), None);
+    assert_eq!(joined.join_founder(&invite, group).await, joined_row);
+    joined.require_founder_outbox_only(founder_peer).await;
+    assert_eq!(
+        joined.await_original(cold_original, LOCAL_SELECTION).await,
+        (founder_admission, exact),
+    );
+    assert_eq!(
+        joined.visible(cold_original).await["text"],
+        "Saved with member offline"
+    );
+    assert!(joined.visible(create).await.is_null());
+    joined.close().await;
+    founder.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
