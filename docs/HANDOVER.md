@@ -43,8 +43,11 @@ deterministic cuts through claim, Stage, catalog selection and claim
 retirement. Both focused App tests and two Windows native cases passed.
 The native cases use the actual writer to reopen after completion and to
 recover the same synced Stage from a fresh native Unlock. Both exercise
-ordinary chat and later removal. The intervening Add scenario and actual
-predecessor-binary verification remain open.
+ordinary chat and later removal. A further Windows native case queues a
+membership read during table contention, receives Busy, then retries on
+the same row. It also covers a genuine intervening Add, cold restore of
+all three registered members, two-way chat and removal. Hosted
+predecessor-binary verification remains pending.
 
 Three focused App tests and two desktop-native tests passed. The native
 tests exercise the existing direct-format A2 startup, later removal, and

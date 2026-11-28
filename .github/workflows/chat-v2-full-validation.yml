@@ -262,6 +262,7 @@ jobs:
                   ('native-rejoin-startup', 'native_text::tests::native_text_rejoin_activates_the_replacement_row_on_startup', 1),
                   ('native-linked-review-rejoin', 'native_text::tests::native_text_linked_review_rejoin_restores_the_exact_replacement', 1),
                   ('native-linked-review-resume', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
+                  ('native-linked-review-later-add', 'native_text::tests::native_text_linked_review_rejoin_preserves_an_intervening_replacement_add', 1),
                   ('native-unconfirmed-delete', 'native_text::tests::native_text_unconfirmed_delete_invalidates_the_visible_founder_message', 1),
                   ('native-recovered-add', 'native_text::tests::native_text_recovered_founder_admits_a_fresh_join_after_selected_remove', 1),
                   ('native-complete-staged-add', 'native_text::tests::native_text_cold_founder_finishes_a_complete_staged_add', 1),
