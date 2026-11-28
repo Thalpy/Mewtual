@@ -50,7 +50,8 @@ fn staged(path: &Path, format: IndexedArchiveFormat, seed: u64) -> Vec<u8> {
         IndexedArchiveFormat::ActionV1 => joined.retry_with_indexed_history(&mut rng).unwrap(),
         IndexedArchiveFormat::RangesV2 => joined.retry_with_indexed_ranges(&mut rng).unwrap(),
     }
-    let vault = joined.into_vault().ok().unwrap();
+    drop(joined.into_vault().ok().unwrap());
+    let vault = open(path, format).unwrap();
     let destination = vault.actual_store_for_test().unwrap();
     destination
         .configure_owner_evidence_budget(budget())
