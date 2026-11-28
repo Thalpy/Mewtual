@@ -1,6 +1,5 @@
 //! Owned real-file fixtures for the old ID13 ActionV1 executable.
 use super::*;
-use crate::store::persistence::governance_layout::joined::indexed_history_declaration::set_indexed_final_selection_cut_for_test;
 use catcoms_storage::kept::session_id;
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -85,10 +84,10 @@ fn generate() {
                 let has_stage = name == "declaration-stage";
                 let pause = path.join("chat-critical-namespaces.rejoin.stage");
                 if has_stage {
-                    // A complete synced Stage is still owned by its claim.
-                    // The real final gate refuses the temporary competing cut.
+                    // Inject the competing name after the synced Stage is
+                    // present and before this writer's writability recheck.
                     let pause = pause.clone();
-                    set_indexed_final_selection_cut_for_test(Box::new(move || {
+                    governance::set_stage_selection_hook_for_test(Box::new(move || {
                         fs::write(pause, b"pause only at the exact declaration Stage").unwrap();
                     }));
                 } else {
