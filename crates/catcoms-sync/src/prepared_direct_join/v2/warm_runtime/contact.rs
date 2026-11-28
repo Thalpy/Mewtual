@@ -151,6 +151,67 @@ impl<'a> V2MemberContactData<'a> {
     }
 }
 
+impl V2MemberContactData<'_> {
+    /// Shared encoding and key entry for the original founder and joined
+    /// source. Each caller proves the native cut belongs to its own source.
+    pub(crate) fn sign_for_selected_native(
+        device: &catcoms_mls::MlsDevice,
+        verifier: &V2GeneralPrefixVerifier,
+        admission: OwnerBodyId,
+        expected_signer: [u8; 32],
+        (local, peer, port): (catcoms_rt::PeerId, &[u8; PEER_BYTES], u16),
+        (source, cut, ends): (
+            &NativeChatSourceObservation,
+            &mut NativeChatPreparedKeyCut,
+            &mut NativeChatKeyEnds,
+        ),
+    ) -> Result<[u8; V2_MEMBER_CONTACT_BYTES], SyncError> {
+        let replay = verifier.replay_data();
+        if port == 0
+            || !valid_peer_encoding(peer)
+            || blake3::hash(peer).as_bytes() != local.as_bytes()
+            || replay
+                .slot(admission)
+                .is_none_or(|slot| slot.image.subject != expected_signer)
+        {
+            return Err(SyncError::JoinRejected);
+        }
+        let observed = verifier
+            .observe_live_member(OwnerFactId::from_bytes(*admission.as_bytes()))
+            .map_err(|_| SyncError::JoinRejected)?;
+        let mut raw = [0; V2_MEMBER_CONTACT_BYTES];
+        let (preimage, signature) = raw.split_at_mut(PREIMAGE_BYTES);
+        let mut out = &mut preimage[..];
+        for field in [
+            DOMAIN,
+            replay.profile().id().as_bytes(),
+            replay.header().id().as_bytes(),
+            admission.as_bytes(),
+            &replay.mls_epoch_data().to_be_bytes(),
+            peer,
+            &port.to_be_bytes(),
+        ] {
+            let (copy, tail) = out.split_at_mut(field.len());
+            copy.copy_from_slice(field);
+            out = tail;
+        }
+        if !observed.is_live_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        cut.enter(source, NativeChatKeyPurpose::MemberContact, ends)
+            .map_err(|_| SyncError::JoinRejected)?;
+        signature.copy_from_slice(
+            &device
+                .sign_retained_ed25519_bounded(&expected_signer, preimage, PREIMAGE_BYTES)
+                .map_err(|_| SyncError::JoinRejected)?,
+        );
+        if !observed.is_live_cached() || cut.is_cancelled() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(raw)
+    }
+}
+
 fn valid_peer_encoding(peer: &[u8; PEER_BYTES]) -> bool {
     // The mounted TCP identity is the canonical inline libp2p Ed25519 peer.
     peer.starts_with(INLINE_ED25519) && peer[INLINE_ED25519.len()..] != [0; 32]
@@ -190,57 +251,30 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         ),
     ) -> Result<[u8; V2_MEMBER_CONTACT_BYTES], SyncError> {
         let (peer, port) = listener;
-        if port == 0
-            || !valid_peer_encoding(peer)
-            || blake3::hash(peer).as_bytes() != self.local_peer_data().as_bytes()
-            || !self
-                .native_origin
-                .as_ref()
-                .is_some_and(|bound| bound.same_original(source))
+        if !self
+            .native_origin
+            .as_ref()
+            .is_some_and(|bound| bound.same_original(source))
         {
             return Err(SyncError::JoinRejected);
         }
         let original = self.observe_member_publication(prefix)?;
-        let replay = self.member_prefix(prefix)?.replay_data();
         let signer = self
             .member_signer_data()
             .map_err(|_| SyncError::JoinRejected)?;
         let own = OwnerBodyId::from_bytes(*self.admission_id.as_bytes());
-        if replay
-            .slot(own)
-            .is_none_or(|slot| slot.image.subject != signer)
-        {
-            return Err(SyncError::JoinRejected);
-        }
-        let mut raw = [0; V2_MEMBER_CONTACT_BYTES];
-        let (preimage, signature) = raw.split_at_mut(PREIMAGE_BYTES);
-        let mut out = &mut preimage[..];
-        for field in [
-            DOMAIN,
-            replay.profile().id().as_bytes(),
-            self.head.as_bytes(),
-            own.as_bytes(),
-            &self.epoch.to_be_bytes(),
-            peer,
-            &port.to_be_bytes(),
-        ] {
-            let (copy, tail) = out.split_at_mut(field.len());
-            copy.copy_from_slice(field);
-            out = tail;
-        }
         if !original.is_current_cached() {
             return Err(SyncError::JoinRejected);
         }
-        cut.enter(source, NativeChatKeyPurpose::MemberContact, ends)
-            .map_err(|_| SyncError::JoinRejected)?;
-        signature.copy_from_slice(
-            &self
-                .node
-                .device
-                .sign_retained_ed25519_bounded(&signer, preimage, PREIMAGE_BYTES)
-                .map_err(|_| SyncError::JoinRejected)?,
-        );
-        if !original.is_current_cached() || cut.is_cancelled() {
+        let raw = V2MemberContactData::sign_for_selected_native(
+            &self.node.device,
+            self.member_prefix(prefix)?,
+            own,
+            signer,
+            (self.local_peer_data(), peer, port),
+            (source, cut, ends),
+        )?;
+        if !original.is_current_cached() {
             return Err(SyncError::JoinRejected);
         }
         Ok(raw)

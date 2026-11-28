@@ -2,8 +2,11 @@
 //! exact selected MLS exporter protects the signed contact proof. The proof
 //! separately binds the Admission to the peer on that connection.
 use super::*;
-use crate::V2MemberContactData;
-use catcoms_replication::chat::{V2GeneralPrefixVerifier, V2LiveMemberObservation};
+use crate::{V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
+use catcoms_replication::chat::{
+    owner_header::OwnerBodyId, V2GeneralPrefixVerifier, V2LiveMemberObservation,
+};
+use catcoms_rt::{NativeChatKeyEnds, NativeChatPreparedKeyCut, NativeChatSourceObservation};
 
 const REQUEST: &[u8] = b"md-v1\0";
 const REPLY: &[u8] = b"md-reply-v1\0";
@@ -31,6 +34,7 @@ pub struct DiscoveredV2Member {
     admission: OwnerFactId,
     observation: V2LiveMemberObservation,
     peer: PeerId,
+    local: (OwnerFactId, PeerId),
 }
 
 impl DiscoveredV2Member {
@@ -44,6 +48,17 @@ impl DiscoveredV2Member {
 
     pub fn is_live_cached(&self) -> bool {
         self.observation.is_live_cached()
+    }
+
+    pub(super) fn require_recipient(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        local: (OwnerFactId, PeerId),
+    ) -> Result<(), SyncError> {
+        if self.local != local || !self.observation.is_current_in(verifier) {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(())
     }
 }
 
@@ -138,7 +153,12 @@ impl DiscoveryEndpoint<'_> {
         Ok(contact.connected_proof())
     }
 
-    fn open_proof(&self, peer: PeerId, proof: &[u8]) -> Result<DiscoveredV2Member, SyncError> {
+    fn open_proof(
+        &self,
+        peer: PeerId,
+        local_peer: PeerId,
+        proof: &[u8],
+    ) -> Result<DiscoveredV2Member, SyncError> {
         let proof: &Proof = proof.try_into().map_err(|_| SyncError::Malformed)?;
         let observation = V2MemberContactData::require_connected_proof(self.verifier, peer, proof)?;
         let admission =
@@ -150,6 +170,7 @@ impl DiscoveryEndpoint<'_> {
             admission,
             observation,
             peer,
+            local: (self.local, local_peer),
         })
     }
 
@@ -170,7 +191,7 @@ impl DiscoveryEndpoint<'_> {
     pub(crate) fn open_request(&self, wire: &[u8]) -> Result<OpenedV2MemberDiscovery, SyncError> {
         let key = self.route_key(REQUEST_KEY)?;
         let proof = open_frame(&key, parse_frame(wire, REQUEST, REQUEST_BYTES)?)?;
-        let requester = self.open_proof(self.route.requester, &proof)?;
+        let requester = self.open_proof(self.route.requester, self.route.provider, &proof)?;
         Ok(OpenedV2MemberDiscovery {
             binding: self.binding(wire)?,
             requester,
@@ -198,6 +219,106 @@ impl DiscoveryEndpoint<'_> {
     ) -> Result<DiscoveredV2Member, SyncError> {
         let key = self.reply_key(&request.binding)?;
         let proof = open_frame(&key, parse_frame(wire, REPLY, REPLY_BYTES)?)?;
-        self.open_proof(self.route.provider, &proof)
+        self.open_proof(self.route.provider, self.route.requester, &proof)
+    }
+}
+
+impl V2FounderMemberDependencyAccess<'_> {
+    // The retained founder access and the exact host verifier have to
+    // select the same original Admission, group and governing position.
+    pub(super) fn discovery_founder(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+    ) -> Result<OwnerFactId, SyncError> {
+        let member = self.member.admission_data();
+        let id = member.admission_id();
+        if !self.observation.is_current_cached()
+            || self.scope
+                != V2MemberEnvelopeScopeData::for_selected_prefix(verifier, self.scope.channel)?
+            || !self.member.same_original(
+                &verifier
+                    .admission(id)
+                    .map_err(|_| SyncError::JoinRejected)?,
+            )
+            || member.spec().subject != verifier.replay_data().profile().spec().founder
+        {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(id)
+    }
+
+    fn discovery_endpoint<'a>(
+        &'a self,
+        verifier: &'a V2GeneralPrefixVerifier,
+        requester: PeerId,
+    ) -> Result<DiscoveryEndpoint<'a>, SyncError> {
+        Ok(DiscoveryEndpoint {
+            group: self.group,
+            device: self.device,
+            verifier,
+            route: self.route_data(requester),
+            local: self.discovery_founder(verifier)?,
+        })
+    }
+
+    /// Prove the remote's current signed device card against the actual
+    /// requester on the original attached TCP actor.
+    pub fn open_member_discovery_request(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        requester: PeerId,
+        wire: &[u8],
+    ) -> Result<OpenedV2MemberDiscovery, SyncError> {
+        self.discovery_endpoint(verifier, requester)?
+            .open_request(wire)
+    }
+
+    /// Sign only the canonical selected founder card using the original
+    /// native source's separately admitted MemberContact key cut.
+    pub fn sign_member_contact_native(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        (peer, port): (&[u8; 38], u16),
+        keys: (
+            &NativeChatSourceObservation,
+            &mut NativeChatPreparedKeyCut,
+            &mut NativeChatKeyEnds,
+        ),
+    ) -> Result<[u8; V2_MEMBER_CONTACT_BYTES], SyncError> {
+        if !self.native.is_some_and(|bound| bound.same_original(keys.0)) {
+            return Err(SyncError::JoinRejected);
+        }
+        let founder = self.discovery_founder(verifier)?;
+        let card = V2MemberContactData::sign_for_selected_native(
+            self.device,
+            verifier,
+            OwnerBodyId::from_bytes(*founder.as_bytes()),
+            self.member.admission_data().spec().subject,
+            (self.local, peer, port),
+            keys,
+        )?;
+        if !self.observation.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(card)
+    }
+
+    /// Return the existing signed Discovery response. No positive request
+    /// authority survives unless App retains the exact connection and proof.
+    pub fn seal_member_discovery_reply(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        request: &OpenedV2MemberDiscovery,
+        card: &V2MemberContactData<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Vec<u8>, SyncError> {
+        let requester = request.requester_data();
+        let endpoint = self.discovery_endpoint(verifier, requester.peer_data())?;
+        requester.require_recipient(verifier, (endpoint.local, self.local))?;
+        let reply = endpoint.seal_reply(request, card, rng)?;
+        if !self.observation.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(reply)
     }
 }

@@ -94,6 +94,7 @@ pub struct V2FounderMemberDependencyAccess<'a> {
     pub(super) member: &'a V2AuthenticatedAdmission,
     pub(super) local: PeerId,
     pub(super) observation: V2MemberPublicationObservation,
+    pub(super) native: Option<&'a catcoms_rt::NativeChatSourceObservation>,
 }
 
 impl V2FounderMemberDependencyAccess<'_> {

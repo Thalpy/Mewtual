@@ -3,7 +3,11 @@
 //! passive policy, real transport leases, and response admission.
 use super::*;
 use crate::{
-    owner_v2::{DiscoveryEndpoint, OpenedV2MemberDiscovery, V2MemberDependencyRoute},
+    owner_v2::{
+        DiscoveryEndpoint, OpenedV2MemberDiscovery, V2JoinedMemberHistoryAccess,
+        V2MemberDependencyRoute, V2MemberEnvelopeScopeData, V2MemberHistoryCursor,
+        V2MemberHistoryEntry, V2MemberHistoryPage,
+    },
     V2MemberContactData, V2_MEMBER_CONTACT_BYTES,
 };
 use catcoms_replication::chat::{owner_facts::OwnerFactId, V2GeneralPrefixVerifier};
@@ -51,6 +55,12 @@ fn passive_discovery_requires_both_current_signed_peers_and_the_exact_reply() {
         genesis.header,
         genesis.state,
     );
+    let mut identical = governance(
+        genesis.profile,
+        genesis.admission,
+        genesis.header,
+        genesis.state,
+    );
     let founder = genesis.admission.admission_id();
     let stale = signed_contact(
         &selected.verifier,
@@ -77,6 +87,23 @@ fn passive_discovery_requires_both_current_signed_peers_and_the_exact_reply() {
         .as_ref()
         .unwrap()
         .admission_id();
+    let pending = node.pending.as_ref().unwrap();
+    let header = pending.header.as_ref().unwrap();
+    let mut candidate = Some(
+        identical
+            .verifier
+            .derive_successor(
+                header,
+                ReplayBody::Admission(pending.body.as_ref().unwrap()),
+                pending.unsigned.as_ref().unwrap().image_data(),
+            )
+            .unwrap(),
+    );
+    let selection = V2HostSelectionExpectation::from_trusted_host(header.id(), header.spec().state);
+    let _retired_identical = identical
+        .verifier
+        .advance_host_selected(&selection, &mut candidate)
+        .unwrap();
     let _retired = install_for_test(&mut node, &mut selected.verifier);
     let joined = ServerGroup::join(&join._peer, &welcome).unwrap();
     let a = &node.node.seed.body;
@@ -144,7 +171,110 @@ fn passive_discovery_requires_both_current_signed_peers_and_the_exact_reply() {
         ..impersonator
     };
     assert!(wrong_group.open_request(request.wire_data()).is_err());
+    node.member = Some(selected.verifier.admission(founder).unwrap());
+    node.native_origin = Some(native.source.observe());
+    founder_own_inventory_requires_its_discovered_requester(
+        &node,
+        (&selected.verifier, &identical.verifier),
+        &native,
+        (&joined, &join._peer, member),
+        &mut rng,
+    );
     selected.live.0.store(false, SeqCst);
     assert!(!opened.requester_data().is_live_cached());
     assert!(!checked.is_live_cached());
+}
+
+fn founder_own_inventory_requires_its_discovered_requester(
+    node: &Node,
+    (verifier, identical): (&V2GeneralPrefixVerifier, &V2GeneralPrefixVerifier),
+    native: &Native,
+    (joined, device, member): (&ServerGroup, &MlsDevice, OwnerFactId),
+    rng: &mut ChaCha20Rng,
+) {
+    let (requester, card) = signed_contact(verifier, member, device, 0x62);
+    let mut public_peer = [0x61; 38];
+    public_peer[..6].copy_from_slice(&[0, 36, 8, 1, 18, 32]);
+    let provider = PeerId::new(*blake3::hash(&public_peer).as_bytes());
+    let route = V2MemberDependencyRoute {
+        requester,
+        provider,
+    };
+    let send = DiscoveryEndpoint {
+        group: joined,
+        device,
+        verifier,
+        route,
+        local: member,
+    };
+    let card = V2MemberContactData::decode(&card).unwrap();
+    let probe = send.prepare(&card, rng).unwrap();
+    let source = native.source.observe();
+    let mut ends = NativeChatKeyEnds::new();
+    let mut wrong = native.cut(NativeChatKeyPurpose::MemberAction);
+    let mut cut = native.cut(NativeChatKeyPurpose::MemberContact);
+    let mut access = node.select_member_dependency_access(verifier, 17).unwrap();
+    // This fixture has a MemNetwork test peer. App's TCP test substitutes the
+    // canonical linked actor instead of setting a fixture address here.
+    access.local = provider;
+    let checked = access
+        .open_member_discovery_request(verifier, requester, probe.wire_data())
+        .unwrap();
+    assert!(access
+        .open_member_discovery_request(verifier, provider, probe.wire_data())
+        .is_err());
+    assert!(access
+        .sign_member_contact_native(
+            verifier,
+            (&public_peer, 7012),
+            (&source, &mut wrong, &mut ends)
+        )
+        .is_err());
+    let founder_card = access
+        .sign_member_contact_native(
+            verifier,
+            (&public_peer, 7012),
+            (&source, &mut cut, &mut ends),
+        )
+        .unwrap();
+    let founder_card = V2MemberContactData::decode(&founder_card).unwrap();
+    let answer = access
+        .seal_member_discovery_reply(verifier, &checked, &founder_card, rng)
+        .unwrap();
+    let reflected = send.open_reply(&probe, &answer).unwrap();
+    let history = V2JoinedMemberHistoryAccess {
+        group: joined,
+        device,
+        scope: V2MemberEnvelopeScopeData::for_selected_prefix(verifier, 17).unwrap(),
+        local: requester,
+    };
+    let cursor = V2MemberHistoryCursor::first();
+    let request = history.prepare_request(provider, cursor, rng).unwrap();
+    assert!(access
+        .open_member_history_request(verifier, &reflected, request.wire_data())
+        .is_err());
+    let requester = checked.into_requester();
+    assert_eq!(
+        verifier.replay_data().header().id(),
+        identical.replay_data().header().id()
+    );
+    assert!(requester
+        .require_recipient(identical, (founder_card_admission(&founder_card), provider))
+        .is_err());
+    let selected = access
+        .open_member_history_request(verifier, &requester, request.wire_data())
+        .unwrap();
+    let action = catcoms_replication::chat::ActionId::from_bytes([61; 32]);
+    let page =
+        V2MemberHistoryPage::new(cursor, 1, vec![V2MemberHistoryEntry { ordinal: 0, action }])
+            .unwrap();
+    let reply = access
+        .seal_member_history_reply(verifier, &requester, &selected, &page, rng)
+        .unwrap();
+    let opened = history.open_reply(provider, &request, &reply).unwrap();
+    assert_eq!(opened.entries()[0].action, action);
+}
+
+fn founder_card_admission(card: &V2MemberContactData<'_>) -> OwnerFactId {
+    OwnerFactId::from_bytes(*card.admission_data().as_bytes())
 }
