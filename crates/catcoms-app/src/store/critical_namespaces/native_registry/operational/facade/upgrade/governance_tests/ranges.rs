@@ -17,6 +17,8 @@ use catcoms_replication::chat::{
     GrantId, Realm, SignedAction,
 };
 
+mod predecessor;
+
 fn base(path: &Path, rng: &mut ChaCha20Rng) -> NativeTextJoinedVaultUpgrade {
     let mut plan = original(path, rng).prepare_governance().unwrap();
     plan.retry(rng).unwrap();

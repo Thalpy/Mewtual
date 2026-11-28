@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-membership, native-review, native-bubbles, indexed-archive-predecessor, archive-ranges]
+        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-membership, native-review, native-bubbles, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -62,6 +62,31 @@ jobs:
           name: indexed-archive-predecessor-${{ matrix.os }}
           path: logs/chat-v2-indexed-archive-predecessor
 
+  ranges-archive-predecessor:
+    name: RangesV2 archive predecessor (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'ranges-archive-predecessor'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check fixture inventory and count assertions
+        run: python .github/scripts/check-chat-v2-ranges-archive-predecessor.py --self-test
+      - name: Check ActionV1 refusal and RangesV2 recovery at each durable cut
+        run: python .github/scripts/check-chat-v2-ranges-archive-predecessor.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ranges-archive-predecessor-${{ matrix.os }}
+          path: logs/chat-v2-ranges-archive-predecessor
+
   archive-ranges:
     name: Chat V2 archive range and relay tests (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch' && inputs.scope == 'archive-ranges'
@@ -92,15 +117,18 @@ jobs:
               'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
               '--test-threads=1', 'indexed_ranges_v2_', 'ranges_history_physical_',
               'indexed_archive_pair_encoder_',
+              'indexed_join_stage_',
               'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
               'mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog',
+              'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
+              'removed_admission_ranges_',
           ]
           code, summaries, timed_out, _ = guard['run_logged'](
               'range-and-relay', command, directory, limit=75 * 60,
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, 14)
+          guard['validate'](''.join(summaries), code, 26)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -201,7 +229,7 @@ jobs:
 
   native:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
-    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'archive-ranges')
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:

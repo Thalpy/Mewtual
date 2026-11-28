@@ -247,8 +247,15 @@ change. The serializer preserves the exact companion version and payload.
 A three-vault TCP test selected the range profile on the third vault
 before its first Pending. It continued inventory during a signed append,
 verified exact retries and reopened the same Head with all 18 originals.
-Long-target replay, removed-review paging, predecessor checks for version 2
-and higher-quota acceptance remain required before default selection.
+The manual `ranges-archive-predecessor` CI lane pins the actual ActionV1
+source at `4f1294c37bfb9164ca43726d040c316b1dbb3a56`. It opens genuine
+ID8 and ActionV1 controls. Both predecessor openers must refuse the
+RangesV2 claim, synced declaration Stage, selected archive, and ordinary
+JOIN Stage without changing any fixture names, bytes, or file identities.
+The current reader must then recover each original fixture, including the
+same selected Stage files and the exact saved original. Hosted results for
+this lane, long-target replay, removed-review paging, and higher-quota
+acceptance remain required before default selection.
 
 Ordinary exact lookup, selection and audit must use the same verified
 custody after the migration. Preserve the strict read and the narrower
