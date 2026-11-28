@@ -9,11 +9,14 @@ current requester proof on the original continuous peer connection.
 Joined native recovery gives this one outbound sweep and follows the
 existing exact-signed-original path into its archive.
 
-The native focused test parks live receive and compares founder and
-recipient bytes for a Create, Edit and Delete. It also closes both
-desktops, reopens their exact vaults and requests an original written
-while the joined desktop was offline. Focused compilation and execution
-are pending. The shipping switch remains off.
+The focused Windows native test passed at 00120627. It parks live
+receive, compares exact signed Create, Edit and Delete originals,
+and checks that the ordinary view hides the deleted message. It
+closes both desktop instances, reopens their original vaults, and
+recovers a signed original saved while the joined desktop was offline.
+The test reconnects using the original signed invite. It does not
+exercise automatic redial or the five-client partition. The shipping
+switch remains off.
 
 ## Combined focused Chat V2 history and vault recovery
 
