@@ -16,6 +16,19 @@ The same build passes the governing Welcome reproof test with the
 bounded test-thread stack. Broader native partition acceptance,
 cross-profile review migration, and full release gates are still pending.
 
+The range holder's removed-post path passed five focused Store and
+provider tests. A real TCP follow-up also passed after reopening the
+founder and holder. It checks the exact signed original in the founder's
+cold audit and the absence of an ordinary history entry for it. The
+passive-to-range TCP test also passed on that App build.
+
+The first five-node native run stopped during its governing catch-up.
+After queuing governing work behind the row's other activity, the
+Windows hosted rerun reached the offline chat bubbles and then timed
+out waiting for the bridge's temporary discovery grant. The linked
+Stage case passed in the same Windows job. The next native validation
+checks cancellation-aware scheduling for the discovery exchange.
+
 ## Stream the checked governing prefix during founder restore
 
 Cold founder recovery replays selected signed Add and Remove records in

@@ -215,8 +215,10 @@ impl Desktop {
         drop(proof);
     }
 
-    async fn grant(&self, expected: PeerId, offline: [PeerId; 2]) {
-        timeout(LOCAL_SELECTION, async {
+    async fn grant(&self, holder: &str, expected: PeerId, offline: [PeerId; 2]) {
+        let mut last_candidates = None;
+        let mut last_saved_count = None;
+        let result = timeout(LOCAL_SELECTION, async {
             loop {
                 let (grants, saved) = self
                     .inspect_joined(|prepared, row, _, scope| {
@@ -226,6 +228,8 @@ impl Desktop {
                         )
                     })
                     .await;
+                last_candidates = grants.clone();
+                last_saved_count = saved.as_ref().ok().map(|approvals| approvals.len());
                 if let (Some(grants), Ok(saved)) = (grants, saved) {
                     assert!(saved.is_empty(), "the history edge must stay temporary");
                     if grants == [expected] && offline.iter().all(|peer| !grants.contains(peer)) {
@@ -235,8 +239,12 @@ impl Desktop {
                 SystemClock.sleep(Duration::from_millis(150)).await;
             }
         })
-        .await
-        .expect("the sole authenticated TCP bridge earns a temporary history grant");
+        .await;
+        assert!(
+            result.is_ok(),
+            "{holder} failed to earn a temporary grant for {expected:?}. Candidates: \
+             {last_candidates:?}. Saved grants: {last_saved_count:?}",
+        );
     }
 
     async fn selected(
@@ -499,8 +507,8 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     holder_left.open_bridge_route(&right_contact).await;
     let offline = [left_writer.peer, right_writer.peer];
     tokio::join!(
-        holder_left.grant(right_contact.peer, offline),
-        holder_right.grant(left_contact.peer, offline),
+        holder_left.grant("holder-left", right_contact.peer, offline),
+        holder_right.grant("holder-right", left_contact.peer, offline),
     );
     let bridge = async |holder: &Desktop, remote: &Bubble| {
         for (id, original) in remote.originals {

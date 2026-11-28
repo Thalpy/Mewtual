@@ -23,8 +23,10 @@ pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &A
             _ = stop.cancelled() => return,
             _ = SystemClock.sleep(TURN) => {},
         }
-        let Some(local) = source.member_work().try_background() else {
-            continue;
+        // An installed row gets a turn even when another periodic worker
+        // repeatedly owns the local permit at the start of the cadence.
+        let Some(local) = source.member_work().foreground(stop.clone()).await else {
+            return;
         };
         let Some((prepared, row)) = source.capture_joined(&state).await else {
             continue;
@@ -67,14 +69,27 @@ async fn serve(
         if incoming.current_data().is_none() {
             continue;
         }
-        let Some(local) = source.member_work().try_background() else {
-            continue;
+        // One authenticated probe can wait behind local work. Keep the
+        // original network waiter in both waits before entering App.
+        let waiting = incoming.cancellation_authority();
+        let caller = source.negative();
+        let local = tokio::select! {
+            biased;
+            _ = waiting.revoked() => continue,
+            local = source.member_work().foreground(caller.clone()) => local,
         };
-        let Some((prepared, row)) = source.capture_joined(state).await else {
+        let Some(local) = local else {
+            return;
+        };
+        let prepared = tokio::select! {
+            biased;
+            _ = waiting.revoked() => continue,
+            prepared = source.capture_joined(state) => prepared,
+        };
+        let Some((prepared, row)) = prepared else {
             continue;
         };
         let session = session.clone();
-        let caller = source.negative();
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             prepared.serve_discovery_probe(&row, &session, incoming, caller, &mut OsCryptoRng)
@@ -85,13 +100,14 @@ async fn serve(
 
 async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoinedDiscovery>) {
     let mut cursor = ProbeCursor::default();
+    let scope = source.negative();
     loop {
         SystemClock.sleep(TURN).await;
         let Some(peer) = cursor.pick(|after| session.next_connected_after(after)) else {
             continue;
         };
-        let Some(local) = source.member_work().try_background() else {
-            continue;
+        let Some(local) = source.member_work().foreground(scope.clone()).await else {
+            return;
         };
         let Some((prepared, row)) = source.capture_joined(state).await else {
             continue;
@@ -107,8 +123,8 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             continue;
         };
 
-        let Some(local) = source.member_work().try_background() else {
-            continue;
+        let Some(local) = source.member_work().foreground(scope.clone()).await else {
+            return;
         };
         let Some((prepared, row)) = source.capture_joined(state).await else {
             continue;
@@ -139,8 +155,10 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         let Ok(reply) = reply else {
             continue;
         };
-        let Some(local) = source.member_work().try_background() else {
-            continue;
+        // Keep this one paid reply while local work drains. App rechecks
+        // its original lease, selected row and cancellation after the wait.
+        let Some(local) = source.member_work().foreground(scope.clone()).await else {
+            return;
         };
         let Some((prepared, row)) = source.capture_joined(state).await else {
             continue;
