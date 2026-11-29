@@ -253,7 +253,6 @@ impl PreparedGovernedAddFence {
         installed: TextHeadIdData,
         request: &V2MemberAddRequestData,
     ) -> Result<Vec<u8>, AppError> {
-        self.require_selected_head2(guard, selected, installed)?;
         let latest = self
             .header
             .as_ref()
@@ -269,8 +268,13 @@ impl PreparedGovernedAddFence {
             {
                 return Err(refused());
             }
+            // The latest reply is already retained and paid. The full
+            // selected-file proof below still gates release of that copy.
             latest.frame.clone()
         } else {
+            // Reading an older retained transition needs the selected
+            // original before opening its files and again before release.
+            self.require_selected_head2(guard, selected, installed)?;
             self.held
                 .later
                 .as_ref()

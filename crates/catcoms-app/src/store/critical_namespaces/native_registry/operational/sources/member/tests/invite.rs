@@ -7146,10 +7146,16 @@ async fn native_governed_add_fixture(case: JoinCase) {
         let peer = invite.connected_peer_data();
         let warm_frame = tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let mut selected = None;
-            for (wire, valid) in [
-                (bytes::Bytes::from(forged), false),
-                (governing_wire.clone(), true),
+            for (wire, valid, replace_head) in [
+                (bytes::Bytes::from(forged), false, false),
+                (governing_wire.clone(), false, true),
+                (governing_wire.clone(), true, false),
             ] {
+                let parked = head.with_extension("original-governing-head");
+                if replace_head {
+                    std::fs::rename(&head, &parked).unwrap();
+                    std::fs::copy(&parked, &head).unwrap();
+                }
                 let send = client.request_connected(peer, JOIN_PROTOCOL, wire);
                 let serve = async {
                     let Some(TransportEvent::Request {
@@ -7169,6 +7175,10 @@ async fn native_governed_add_fixture(case: JoinCase) {
                     )
                 };
                 let (reply, served) = tokio::join!(send, serve);
+                if replace_head {
+                    std::fs::remove_file(&head).unwrap();
+                    std::fs::rename(&parked, &head).unwrap();
+                }
                 if valid {
                     served.unwrap();
                     selected = Some(reply.unwrap());
