@@ -104,6 +104,8 @@ pub(super) struct Registry {
     join_governing_table_busy: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
     publication_turn_probe: StdMutex<Option<Arc<tests::PublicationTurnProbe>>>,
+    #[cfg(test)]
+    join_publication_idle_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     pub(super) ui_state: ui_state::Controller,
     retirement: retirement::Coalescer,
     pub(super) preludes: Arc<retirement::Prelude>,
@@ -246,6 +248,8 @@ impl Default for Registry {
             join_governing_table_busy: StdMutex::new(None),
             #[cfg(test)]
             publication_turn_probe: StdMutex::new(None),
+            #[cfg(test)]
+            join_publication_idle_edge: StdMutex::new(None),
             ui_state,
             retirement,
             preludes,

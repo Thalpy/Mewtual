@@ -50,6 +50,7 @@ pub(super) struct HistoryReplyProbe {
 pub(super) struct PublicationTurnProbe {
     pub(super) before: Arc<AdmissionBarrier>,
     pub(super) queued: Notify,
+    pub(super) woke_from_idle: AtomicBool,
 }
 
 fn existing_backend(invoke: tauri::ipc::Invoke<MockRuntime>) -> bool {
@@ -163,6 +164,7 @@ fn found_request(window: &tauri::WebviewWindow<MockRuntime>, id: u8, name: &str)
     rx
 }
 
+#[track_caller]
 fn found_value(reply: tauri::ipc::InvokeResponse) -> serde_json::Value {
     match reply {
         tauri::ipc::InvokeResponse::Ok(body) => body.deserialize().unwrap(),
@@ -5712,6 +5714,12 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     refused(join("0.0.0.0", "Member").await.unwrap());
     assert!(joiner_queue.lock().unwrap().is_empty());
     let joiner_state = joiner.state::<AppState>();
+    let idle = (!block_delete_archive).then(AdmissionBarrier::new);
+    *joiner_state
+        .native_text
+        .join_publication_idle_edge
+        .lock()
+        .unwrap() = idle.clone();
     let occupied = {
         let store = joiner_state.store.lock().await;
         let vault = store.as_ref().unwrap().as_text_v2().unwrap();
@@ -5971,10 +5979,16 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         (listener, changes)
     });
     let member_text = "Joined message on the founder's installed receiver";
+    if let Some(idle) = &idle {
+        timeout(Duration::from_secs(10), idle.arrived.notified())
+            .await
+            .expect("the joined publication worker checked its empty durable outbox");
+    }
     let publication = (!block_delete_archive).then(|| {
         let probe = Arc::new(PublicationTurnProbe {
             before: AdmissionBarrier::new(),
             queued: Notify::new(),
+            woke_from_idle: AtomicBool::new(false),
         });
         *state.native_text.publication_turn_probe.lock().unwrap() = Some(probe.clone());
         probe
@@ -5984,6 +5998,9 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let send = found_value(send.await.unwrap());
     let member_action = send["message_id"].as_str().unwrap();
     assert_eq!(send["ordinal"], "0");
+    if let Some(idle) = idle {
+        idle.release.notify_one();
+    }
     if let Some(publication) = publication {
         timeout(
             Duration::from_secs(6),
@@ -5991,6 +6008,7 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         )
         .await
         .expect("the original joined publication worker reached its preparation turn");
+        assert!(publication.woke_from_idle.load(Ordering::SeqCst));
         let local = joined_work(&state, id).await;
         let scope = keep_session::current(&state, generation).unwrap();
         let holder = timeout(Duration::from_secs(3), local.foreground(scope))

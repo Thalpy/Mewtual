@@ -763,9 +763,13 @@ fn read_archived_target(
                     .map(Option::flatten)
             }),
     }
-    .map_err(|failure| match failure {
-        V2MemberSaveRefusal::Busy => BUSY.to_owned(),
-        _ => "Saved received messages could not be read. Try again.".to_owned(),
+    .map_err(|failure| {
+        #[cfg(test)]
+        eprintln!("native archive lookup refused (founder {founder}): {failure:?}");
+        match failure {
+            V2MemberSaveRefusal::Busy => BUSY.to_owned(),
+            _ => "Saved received messages could not be read. Try again.".to_owned(),
+        }
     })?;
     // A selected change can retire its exact slot while other changes
     // still block this target. Never retire unresolved debt by association.

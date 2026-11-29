@@ -54,6 +54,27 @@ and verified that the short retry selected the exact epoch without
 another network request. A stale reply retires. The network poll
 interval stays at five seconds.
 
+The next Linux scale run still stopped in membership setup. The oldest
+members held epoch 10 of 11 in the 20-member case and epoch 8 of 9 in the
+50-member case. Request capture took about a millisecond or less. Median
+founder row waits were 1.1 and 0.9 seconds, while median checked replies
+took 1.0 and 0.9 seconds. Median receiver row waits were 2.2 and 1.1 seconds
+before the actual apply. Neither test reached the partition.
+Windows stopped one epoch short as well, at 7 of 8 and 8 of 9.
+
+After the joined row confirms an empty publication outbox, its periodic
+fallback now checks again after 15 seconds. A confirmed save or governing
+change wakes it as before. The first scan, a founder scan, and a failed
+publication still use the five-second interval. An uncertain save with no
+wake can take longer to reach the fallback.
+
+The focused Windows native save and publication test passed with the new
+cadence. A stronger run parked the worker after a checked empty outbox and
+proved that the real save notification, FIFO admission and publication
+completed. That run failed later on an archive read after reconnect. A
+repeat stopped on a native retryable invitation response. Those broader
+failure paths still need diagnosis.
+
 The newest warm Add reply uses its already retained bytes and a full
 selected Head proof before release. The focused App TCP test refused a
 wrong proof and an equal-byte replacement Head, then succeeded on the
@@ -105,6 +126,16 @@ while opening a reply, then opened the same reply and fetched the exact
 signed original without reissuing the inventory request. A joined provider
 also keeps its original incoming request when source capture reports
 temporary metadata contention.
+
+The next Linux run passed the five-client bridge, warm and cold founder
+history, and linked Stage recovery. Its nested test still missed the
+deepest reply. A focused Windows run with the paid inventory retry also
+selected the member's Delete and the relayed Edit and Delete, but did not
+reach the deepest reply by the deadline.
+In the hosted Windows run, the five-client bridge left two originals
+missing on one side and four on the other. Nested history selected only
+the member's Delete there. Warm and cold founder history and linked Stage
+recovery passed on both platforms.
 
 The scheduled `native-scale` lane runs distinct TCP vaults at 20 and 50
 members. Writers stay connected within their separate bubbles while

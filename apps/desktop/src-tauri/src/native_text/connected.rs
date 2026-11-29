@@ -482,6 +482,7 @@ async fn start_dependencies<R: tauri::Runtime>(
 
 const OUTBOX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
 const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const OUTBOX_IDLE_SCAN: std::time::Duration = std::time::Duration::from_secs(15);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 const GOVERNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
@@ -720,15 +721,15 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
 async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
     let local = &source.member_work;
     let mut scope = source.scope.clone();
-    let mut ready = false;
+    let mut turn = PublicationTurn::Retry;
     loop {
-        if !ready {
-            tokio::select! {
+        let woke = if let Some(interval) = turn.retry_interval() {
+            let notified = tokio::select! {
                 biased;
                 _ = scope.cancelled() => return,
-                _ = local.publication_wake.notified() => {},
-                _ = SystemClock.sleep(OUTBOX_RETRY - OUTBOX_COOLDOWN) => {},
-            }
+                _ = local.publication_wake.notified() => true,
+                _ = SystemClock.sleep(interval - OUTBOX_COOLDOWN) => false,
+            };
             // Give the renderer a chance to enqueue the history read it
             // commonly follows a newly saved receipt with.
             tokio::select! {
@@ -736,17 +737,66 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
                 _ = scope.cancelled() => return,
                 _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
             }
-        }
+            notified
+        } else {
+            false
+        };
+        #[cfg(not(test))]
+        let _ = woke;
         let state = app.state::<AppState>();
-        ready = tokio::select! {
+        #[cfg(test)]
+        let woke_from_idle = woke && turn == PublicationTurn::JoinedIdle;
+        turn = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            advanced = publish_debt(&state, source, local) => advanced,
+            advanced = publish_debt(
+                &state,
+                source,
+                local,
+                #[cfg(test)]
+                woke_from_idle,
+            ) => advanced,
         };
+        #[cfg(test)]
+        if turn == PublicationTurn::JoinedIdle {
+            let edge = state
+                .native_text
+                .join_publication_idle_edge
+                .lock()
+                .unwrap()
+                .take();
+            if let Some(edge) = edge {
+                tokio::select! {
+                    biased;
+                    _ = scope.cancelled() => return,
+                    _ = edge.wait_once() => {},
+                }
+            }
+        }
         tokio::select! {
             biased;
             _ = scope.cancelled() => return,
             _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationTurn {
+    Checkpointed,
+    JoinedIdle,
+    Retry,
+}
+
+impl PublicationTurn {
+    fn retry_interval(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Checkpointed => None,
+            // The joined worker proved there was no debt. A confirmed save
+            // or governing change still wakes it. Keep a periodic scan for
+            // an uncertain save or a notification lost at the command edge.
+            Self::JoinedIdle => Some(OUTBOX_IDLE_SCAN),
+            Self::Retry => Some(OUTBOX_RETRY),
         }
     }
 }
@@ -785,7 +835,8 @@ async fn publish_debt(
     state: &AppState,
     source: &Arc<Source>,
     local: &server_table::NativeMemberWork,
-) -> bool {
+    #[cfg(test)] woke_from_idle: bool,
+) -> PublicationTurn {
     // A ready outbox turn must be able to queue behind local work. A
     // background discovery pass can otherwise consume the try-lock edge
     // and postpone a committed message until the next periodic retry.
@@ -801,6 +852,7 @@ async fn publish_debt(
             .unwrap()
             .take();
         if let Some(probe) = probe {
+            probe.woke_from_idle.store(woke_from_idle, Ordering::SeqCst);
             probe.before.wait_once().await;
             let mut permit = std::pin::pin!(permit);
             std::future::poll_fn(|context| {
@@ -816,10 +868,10 @@ async fn publish_debt(
         }
     };
     let Some(preparation_guard) = permit.await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let Some(original) = capture_publication(state, source).await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let work = source.clone();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
@@ -834,8 +886,12 @@ async fn publish_debt(
         }
     })
     .await;
-    let Ok(Ok(Some(prepared))) = prepared else {
-        return false;
+    let prepared = match prepared {
+        Ok(Ok(Some(prepared))) => prepared,
+        Ok(Ok(None)) if matches!(&source.selection, server_table::NativeSelection::Joined(_)) => {
+            return PublicationTurn::JoinedIdle;
+        }
+        _ => return PublicationTurn::Retry,
     };
     let submitted = match prepared {
         Publication::Founder(prepared) => prepared
@@ -848,18 +904,18 @@ async fn publish_debt(
             .map(|receipt| receipt.map(PublicationReceipt::Joined)),
     };
     let Ok(Some(receipt)) = submitted else {
-        return false;
+        return PublicationTurn::Retry;
     };
     // A confirmed send already owns an exact receipt. Wait for the user
     // operation to release local work so this receipt can be checkpointed.
     let Some(checkpoint_guard) = local.foreground(source.scope.clone()).await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let Some(original) = capture_publication(state, source).await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let work = source.clone();
-    matches!(
+    if matches!(
         tauri::async_runtime::spawn_blocking(move || {
             let _local = checkpoint_guard;
             match (original, receipt) {
@@ -874,7 +930,11 @@ async fn publish_debt(
         })
         .await,
         Ok(Ok(_))
-    )
+    ) {
+        PublicationTurn::Checkpointed
+    } else {
+        PublicationTurn::Retry
+    }
 }
 
 async fn capture_admitted_joined_request(
