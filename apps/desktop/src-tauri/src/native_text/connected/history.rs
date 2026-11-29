@@ -171,7 +171,6 @@ struct ParkedOriginal {
     action: ActionId,
     work: ParkedWork,
     deadline: u64,
-    first_slice_ready: bool,
     row_wait: Option<ReplayRowWait>,
 }
 
@@ -373,9 +372,34 @@ impl PeerSweep {
             _ => self.finish_original(false),
         }
     }
+
+    fn observe_replay(&mut self, outcome: ReplayOutcome) -> Option<ActionId> {
+        match outcome {
+            ReplayOutcome::Missing(action, proof) => {
+                #[cfg(test)]
+                eprintln!("chat history worker found a missing exact ancestor");
+                self.missing_original(action, proof);
+                None
+            }
+            ReplayOutcome::Selected(target) => {
+                #[cfg(test)]
+                eprintln!("chat history worker selected an exact original");
+                self.finish_original(true);
+                Some(target)
+            }
+            ReplayOutcome::Empty => {
+                self.holder_archive_empty();
+                None
+            }
+            ReplayOutcome::Deferred(notice) => {
+                self.finish_original(false);
+                notice
+            }
+        }
+    }
 }
 
-type ExactTurn = (PeerSweep, Option<ParkedOriginal>);
+type ExactTurn = (PeerSweep, Option<ParkedOriginal>, Option<ActionId>);
 
 fn spawn_exact_turn<F>(tasks: &mut JoinSet<ExactTurn>, turn: F)
 where
@@ -409,33 +433,29 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut review_frozen = false;
     let mut approvals = ApprovalSweep::default();
     loop {
-        let first_slice = replay
-            .as_mut()
-            .is_some_and(|(_, original)| std::mem::take(&mut original.first_slice_ready));
-        let delay = if first_slice {
-            Duration::ZERO
-        } else if replay.is_some() {
-            REPLAY_TURN
-        } else {
-            TURN
-        };
+        let delay = if replay.is_some() { REPLAY_TURN } else { TURN };
         let completed = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
             completed = exact.join_next(), if exact_peer.is_some() => completed,
             _ = SystemClock.sleep(delay) => None,
         };
+        let state = app.state::<AppState>();
         if let Some(completed) = completed {
             exact_peer = None;
-            if let Ok((sweep, parked)) = completed {
+            if let Ok((sweep, parked, notice)) = completed {
                 if let Some(parked) = parked {
                     replay = Some((sweep, parked));
-                } else {
-                    peers.push_back(sweep);
+                    // The exact task already used its first bounded slice.
+                    // Resume paid work after the normal local retry tick.
+                    continue;
+                }
+                peers.push_back(sweep);
+                if let Some(target) = notice {
+                    source.notify_received(app, &state, Some(target)).await;
                 }
             }
         }
-        let state = app.state::<AppState>();
         if let Some(finished) = inventory.try_join_next() {
             if inventory_peer.take().is_none() {
                 // Even a failed or slow review turn leaves ordinary
@@ -461,28 +481,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         if let Some((mut sweep, parked)) = replay.take() {
             let mut parked = Some(parked);
             if let Some(outcome) = resume_entry(&state, source, &mut parked).await {
-                let notice = match outcome {
-                    ReplayOutcome::Missing(action, proof) => {
-                        #[cfg(test)]
-                        eprintln!("chat history worker found a missing exact ancestor");
-                        sweep.missing_original(action, proof);
-                        None
-                    }
-                    ReplayOutcome::Selected(target) => {
-                        #[cfg(test)]
-                        eprintln!("chat history worker selected an exact original");
-                        sweep.finish_original(true);
-                        Some(target)
-                    }
-                    ReplayOutcome::Empty => {
-                        sweep.holder_archive_empty();
-                        None
-                    }
-                    ReplayOutcome::Deferred(notice) => {
-                        sweep.finish_original(false);
-                        notice
-                    }
-                };
+                let notice = sweep.observe_replay(outcome);
                 peers.push_back(sweep);
                 if let Some(target) = notice {
                     #[cfg(test)]
@@ -645,8 +644,9 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let source = source.clone();
         spawn_exact_turn(&mut exact, async move {
             let mut parked = None;
-            turn_exact(&app.state::<AppState>(), &source, &mut sweep, &mut parked).await;
-            (sweep, parked)
+            let notice =
+                turn_exact(&app.state::<AppState>(), &source, &mut sweep, &mut parked).await;
+            (sweep, parked, notice)
         });
     }
 }
@@ -836,14 +836,12 @@ async fn turn_exact(
     source: &Arc<Source>,
     sweep: &mut PeerSweep,
     parked: &mut Option<ParkedOriginal>,
-) {
-    let Some(page) = sweep.page.clone() else {
-        return;
-    };
+) -> Option<ActionId> {
+    let page = sweep.page.clone()?;
     let Some(action) = page.action_at(sweep.next_entry) else {
         // The verified page may retire between the scheduler and this
         // check. Leave its cursor for the next inventory turn to close.
-        return;
+        return None;
     };
     let now = SystemClock.monotonic_ms();
     let mut deadline = *sweep
@@ -851,12 +849,12 @@ async fn turn_exact(
         .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
     if now >= deadline {
         sweep.finish_original(false);
-        return;
+        return None;
     }
     let planned = if let Some(ancestry) = &mut sweep.ancestry {
         if ancestry.requests == MAX_ARCHIVE_ANCESTRY_REQUESTS || now >= ancestry.deadline {
             sweep.finish_original(false);
-            return;
+            return None;
         }
         ancestry.requests += 1;
         deadline = deadline.min(ancestry.deadline);
@@ -902,7 +900,6 @@ async fn turn_exact(
                 sweep.finish_original(true);
             }
         }
-        Some(EntryResult::Empty) => sweep.holder_archive_empty(),
         Some(EntryResult::Deferred) => sweep.finish_original(false),
         Some(EntryResult::TryAgain) if !sweep.exact_retry => {
             sweep.exact_retry = true;
@@ -919,8 +916,15 @@ async fn turn_exact(
             }
             sweep.due = now.saturating_add(TURN.as_millis() as u64);
         }
-        None => {}
+        // Start bounded local replay on the same exact task. If it yields,
+        // the main loop retains the original reply or staged proof.
+        None => {
+            return resume_entry(state, source, parked)
+                .await
+                .and_then(|outcome| sweep.observe_replay(outcome));
+        }
     }
+    None
 }
 
 pub(in crate::native_text) async fn receive_history_inventory(
@@ -1130,7 +1134,6 @@ enum Fetch {
 #[cfg_attr(test, derive(Debug))]
 enum EntryResult {
     Covered(std::num::NonZeroUsize),
-    Empty,
     Deferred,
     TryAgain,
     LocallyBusy,
@@ -1301,23 +1304,13 @@ async fn fetch_entry(
             expected: planned.expected,
         },
         deadline: ancestry_deadline.map_or(deadline, |earlier| earlier.min(deadline)),
-        first_slice_ready: false,
         row_wait: None,
     });
     #[cfg(test)]
     if let Some(probe) = probe {
         probe.edge.wait_once().await;
     }
-    // Preserve the usual fast path. If local admission is busy this leaves
-    // the paid reply parked instead of asking the peer for the same bytes.
-    match resume_entry(state, source, parked).await {
-        Some(ReplayOutcome::Empty) => Some(EntryResult::Empty),
-        Some(ReplayOutcome::Deferred(_)) => Some(EntryResult::Deferred),
-        Some(ReplayOutcome::Missing(..) | ReplayOutcome::Selected(..)) => {
-            unreachable!("opening a reply cannot select an archive record")
-        }
-        None => None,
-    }
+    None
 }
 
 enum ReplayOutcome {
@@ -1325,6 +1318,41 @@ enum ReplayOutcome {
     Selected(ActionId),
     Empty,
     Deferred(Option<ActionId>),
+}
+
+fn stage_parked_reply(
+    work: &mut ParkedOriginal,
+    original: NativeTextJoinedSelectionPreparation<OsCryptoRng>,
+    row: &NativeTextJoinedRowSelection,
+    scope: RequestCancellation,
+) -> Option<ReplayOutcome> {
+    if SystemClock.monotonic_ms() >= work.deadline {
+        return Some(ReplayOutcome::Deferred(None));
+    }
+    let ParkedWork::Reply { response, expected } = &work.work else {
+        unreachable!("staging requires the retained wire response");
+    };
+    let replay = match original.prepare_parked_discovered_archive(row, response, scope) {
+        Ok(Some(replay)) => replay,
+        Ok(None) => return Some(ReplayOutcome::Empty),
+        Err(V2MemberSaveRefusal::Busy) => return None,
+        Err(failure) => {
+            #[cfg(test)]
+            eprintln!("chat history worker could not stage exact original: {failure:?}");
+            let _ = failure;
+            return Some(ReplayOutcome::Deferred(None));
+        }
+    };
+    if expected
+        .as_ref()
+        .is_some_and(|proof| !proof.matches_child(&replay))
+    {
+        return Some(ReplayOutcome::Deferred(None));
+    }
+    // The wire buffer retires now. The stage retains the exact route
+    // negative and invocation it needs through archive selection.
+    work.work = ParkedWork::Replay(Box::new(replay));
+    None
 }
 
 async fn resume_entry(
@@ -1370,7 +1398,7 @@ async fn resume_entry(
         Ok((permit, prepared, row))
     })
     .await;
-    let (permit, original, row) = match admitted {
+    let (mut permit, mut original, row) = match admitted {
         Ok(Ok(value)) => value,
         Ok(Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy)) => {
             // Temporary refusal before App sees the reply cannot consume it.
@@ -1426,6 +1454,57 @@ async fn resume_entry(
         }
     };
     let mut work = parked.take()?;
+    if matches!(&work.work, ParkedWork::Reply { .. }) {
+        let scope = source.negative();
+        #[cfg(test)]
+        let stage_probe = state
+            .native_text
+            .join_history_reply_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|probe| probe.action == work.action)
+            .and_then(|probe| probe.staged.clone());
+        // Staging consumes its own App preparation. Keep the native row
+        // across that blocking work, including if the async observer leaves.
+        let staged = tauri::async_runtime::spawn_blocking(move || {
+            let outcome = stage_parked_reply(&mut work, original, &row, scope);
+            #[cfg(test)]
+            if let Some(probe) = stage_probe.filter(|_| matches!(&work.work, ParkedWork::Replay(_)))
+            {
+                probe.wait_once();
+            }
+            (work, permit, outcome)
+        })
+        .await;
+        let Ok((staged_work, original_permit, outcome)) = staged else {
+            return Some(ReplayOutcome::Deferred(None));
+        };
+        if outcome.is_some() {
+            return outcome;
+        }
+        work = staged_work;
+        permit = original_permit;
+        if matches!(&work.work, ParkedWork::Reply { .. }) {
+            *parked = Some(work);
+            return None;
+        }
+        // A fresh short capture proves the same installed row under its
+        // existing permit. An unrelated worker need not enter between the
+        // completed stage and its one bounded ancestry or selection cut.
+        let remaining = time_remaining(Some(work.deadline), TURN);
+        if remaining.is_zero() || source.scope.is_cancelled() {
+            return Some(ReplayOutcome::Deferred(None));
+        }
+        match tokio::time::timeout(remaining, source.try_capture_joined(state)).await {
+            Ok(Ok((next, _))) if !next.is_capture_busy_cached() => original = next,
+            Ok(Err(JoinedCaptureRefusal::Stale)) => return Some(ReplayOutcome::Deferred(None)),
+            _ => {
+                *parked = Some(work);
+                return None;
+            }
+        }
+    }
     let source = source.clone();
     let processing = tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
@@ -1439,33 +1518,6 @@ async fn resume_entry(
         }
         let scope = source.negative();
         let local = source.member_work();
-        if let ParkedWork::Reply { response, expected } = &work.work {
-            let replay =
-                match original.prepare_parked_discovered_archive(&row, response, scope.clone()) {
-                    Ok(Some(replay)) => replay,
-                    Ok(None) => return (work, Some(ReplayOutcome::Empty)),
-                    Err(V2MemberSaveRefusal::Busy) => return (work, None),
-                    Err(failure) => {
-                        #[cfg(test)]
-                        eprintln!(
-                            "chat history worker could not stage exact original: {failure:?}"
-                        );
-                        let _ = failure;
-                        return (work, Some(ReplayOutcome::Deferred(None)));
-                    }
-                };
-            if expected
-                .as_ref()
-                .is_some_and(|proof| !proof.matches_child(&replay))
-            {
-                return (work, Some(ReplayOutcome::Deferred(None)));
-            }
-            // The wire buffer retires now. The stage owns a negative of that
-            // exact route and the invocation needed until archive selection.
-            work.work = ParkedWork::Replay(Box::new(replay));
-            work.first_slice_ready = true;
-            return (work, None);
-        }
         let ParkedWork::Replay(replay) = &mut work.work else {
             unreachable!("the exact response was staged");
         };

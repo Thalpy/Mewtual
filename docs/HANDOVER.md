@@ -275,6 +275,17 @@ The focused Windows native test paired two real joined peers at epoch
 successor at epoch 3 on the surviving connection. The existing
 delayed-governing-reply test passed in the same run.
 
+The later membership and review runs on both platforms missed at least
+the deepest offline reply by the nested-history cutoff. The signed
+ancestor fetches were still making progress. The history worker now
+keeps its original row permit through staging and one bounded ancestry
+or selection slice, using a fresh App capture within the original
+deadline. A busy or incomplete slice yields the same paid replay.
+The focused Windows run passed the nested-history case and the TCP
+regression in which the next queued reader saw the recovered Create
+already selected. The exact governing pair and founder/member reopen
+tests also passed in that run.
+
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of
 its ancestors. Its last target attempt retired at the acceptance

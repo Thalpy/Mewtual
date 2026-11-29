@@ -15,7 +15,10 @@ short limits. The single inventory task also keeps its row queue position
 until its bounded admission period ends or a continuation page retires.
 On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
-across replay turns. Catalogue maintenance backs off when it cannot acquire the row
+across replay turns. Once the response is staged, the original row permit
+covers one fresh App capture and one bounded ancestry or selection slice.
+A busy or incomplete slice yields the same paid stage and its original
+deadline for the next turn. Catalogue maintenance backs off when it cannot acquire the row
 and continues any partial batch that made progress. The desktop worker
 rotates bounded turns through approved contacts. It reserves an archive
 change only after the durable dependency and exact record checks, just

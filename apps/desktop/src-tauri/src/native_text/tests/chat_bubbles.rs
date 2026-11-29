@@ -26,6 +26,78 @@ struct Desktop {
     row: Value,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Original history row custody";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let action = founder
+        .save(
+            "send_message",
+            2,
+            json!({"text":"Sent before the member joined","replyTo":null}),
+        )
+        .await;
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let live = AdmissionBarrier::new();
+    let mut member = Desktop::unlock(&root.path().join("member"), Some(&live)).await;
+    let (staged, release_stage) = BlockingIoBarrier::new();
+    let probe = Arc::new(HistoryReplyProbe {
+        action,
+        edge: AdmissionBarrier::new(),
+        staging_retry: AdmissionBarrier::new(),
+        capture_busy: AdmissionBarrier::new(),
+        staged: Some(staged.clone()),
+        waiter_retained: AtomicBool::new(false),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+    });
+    for barrier in [&probe.edge, &probe.staging_retry, &probe.capture_busy] {
+        barrier.release.notify_one();
+    }
+    *member
+        .app
+        .state::<AppState>()
+        .native_text
+        .join_history_reply_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+    member.row = member.join_founder(&invite, group).await;
+    timeout(LOCAL_SELECTION, live.arrived.notified())
+        .await
+        .unwrap();
+    timeout(LOCAL_SELECTION, staged.arrived.notified())
+        .await
+        .expect("the missed signed Create was staged over the real founder connection");
+
+    let state = member.app.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let id = member.row["server"].as_u64().unwrap();
+    let work = joined_work(&state, id).await;
+    let scope = keep_session::current(&state, generation).unwrap();
+    let mut following = Box::pin(work.foreground(scope));
+    pending_once(following.as_mut()).await;
+    drop(release_stage);
+    let following = timeout(LOCAL_SELECTION, following).await.unwrap().unwrap();
+    let (prepared, row, channel, scope) = capture_joined_worker(&state, id, generation).await;
+    let covered = tauri::async_runtime::spawn_blocking(move || {
+        let _following = following;
+        prepared.selected_archive_target_data(&row, channel, action, &scope)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(covered, Some(action));
+    assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
+    drop(state);
+    member.close().await;
+    founder.close().await;
+}
+
 impl Desktop {
     async fn unlock(path: &Path, pause: Option<&Arc<AdmissionBarrier>>) -> Self {
         let (app, window, queue) = app(path.to_owned(), None, true);

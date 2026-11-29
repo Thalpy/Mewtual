@@ -48,6 +48,7 @@ pub(super) struct HistoryReplyProbe {
     pub(super) edge: Arc<AdmissionBarrier>,
     pub(super) staging_retry: Arc<AdmissionBarrier>,
     pub(super) capture_busy: Arc<AdmissionBarrier>,
+    pub(super) staged: Option<Arc<BlockingIoBarrier>>,
     pub(super) waiter_retained: AtomicBool,
     pub(super) attempts: std::sync::atomic::AtomicUsize,
 }
@@ -5586,6 +5587,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         edge: AdmissionBarrier::new(),
         staging_retry: AdmissionBarrier::new(),
         capture_busy: AdmissionBarrier::new(),
+        staged: None,
         waiter_retained: AtomicBool::new(false),
         attempts: std::sync::atomic::AtomicUsize::new(0),
     });

@@ -414,6 +414,7 @@ jobs:
           elif scope == 'native-bubbles':
               cases = [
                   ('native-five-node-bubbles', 'native_text::tests::chat_bubbles::native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge', 1),
+                  ('native-paid-history-row', 'native_text::tests::chat_bubbles::native_text_paid_history_stage_selects_before_the_next_row_waiter', 1),
                   ('native-linked-stage-profile', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
                   ('native-founder-outbox', 'native_text::tests::chat_bubbles::native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_parked', 1),
                   ('native-nested-history', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
