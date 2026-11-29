@@ -2161,13 +2161,13 @@ pub(in crate::store::critical_namespaces::native_registry) struct JoinedConnecti
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
 thread_local! {
-    static BEFORE_GOVERNING_INVENTORY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static BEFORE_JOINED_INVENTORY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
 }
 
 impl MetadataWork {
     #[cfg(all(test, any(windows, target_os = "linux")))]
-    pub(in crate::store::critical_namespaces::native_registry) fn after_governing_registry_read_for_test<
+    pub(in crate::store::critical_namespaces::native_registry) fn after_joined_inventory_read_for_test<
         T,
     >(
         hook: Box<dyn FnOnce()>,
@@ -2176,17 +2176,17 @@ impl MetadataWork {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
-                BEFORE_GOVERNING_INVENTORY_RECHECK.replace(None);
+                BEFORE_JOINED_INVENTORY_RECHECK.replace(None);
             }
         }
-        assert!(BEFORE_GOVERNING_INVENTORY_RECHECK
+        assert!(BEFORE_JOINED_INVENTORY_RECHECK
             .replace(Some(hook))
             .is_none());
         let _reset = Reset;
         let output = run();
         (
             output,
-            BEFORE_GOVERNING_INVENTORY_RECHECK.with(|slot| slot.borrow().is_none()),
+            BEFORE_JOINED_INVENTORY_RECHECK.with(|slot| slot.borrow().is_none()),
         )
     }
 
@@ -2207,12 +2207,10 @@ impl MetadataWork {
         self.with_original_joined_member(original, warm, row, false, run)
     }
 
-    /// Read one governing request from a continuously held, paid A1
+    /// Read from a continuously held, paid A1 registry
     /// inventory. The exact row is authenticated once. Its files and A1
-    /// registration are still rechecked before the request can escape.
-    pub(in crate::store::critical_namespaces::native_registry) fn with_registered_governing_read<
-        T,
-    >(
+    /// registration are still rechecked before the result can escape.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_registered_joined_read<T>(
         &self,
         original: crate::store::NativeTextJoinedRegistrationData,
         warm: Option<
@@ -2254,7 +2252,7 @@ impl MetadataWork {
                 .is_none()
         {
             return self
-                .with_a1_governing_inventory(store, original, warm, row, || run(layout, store));
+                .with_a1_joined_inventory(store, original, warm, row, || run(layout, store));
         }
         let require_original = || {
             if self
@@ -2273,7 +2271,7 @@ impl MetadataWork {
         Ok(result)
     }
 
-    fn with_a1_governing_inventory<T>(
+    fn with_a1_joined_inventory<T>(
         &self,
         store: &ServerStore,
         data: crate::store::NativeTextJoinedRegistrationData,
@@ -2308,7 +2306,7 @@ impl MetadataWork {
             .map_err(|_| Refusal::Unavailable)?;
         require_registered_a1_layout(store, data, warm).map_err(|_| Refusal::Unavailable)?;
         #[cfg(all(test, any(windows, target_os = "linux")))]
-        BEFORE_GOVERNING_INVENTORY_RECHECK.with(|slot| {
+        BEFORE_JOINED_INVENTORY_RECHECK.with(|slot| {
             let hook = slot.borrow_mut().take();
             if let Some(hook) = hook {
                 hook();

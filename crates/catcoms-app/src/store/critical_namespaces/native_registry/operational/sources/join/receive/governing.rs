@@ -302,7 +302,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         use V2MemberSaveRefusal as Refusal;
         let lane = self.dependency_lane()?;
         let (exchange, approval, proof, observed, authentication, fee) = self
-            .with_governing_receiver(selection, &caller, |source| {
+            .with_held_registry_receiver(selection, &caller, |source| {
                 let replay = source
                     .prefix
                     .selected_member_verifier()

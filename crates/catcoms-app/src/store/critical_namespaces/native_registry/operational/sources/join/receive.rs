@@ -1081,7 +1081,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
     ) -> Result<(OwnerHeaderId, u64), V2MemberSaveRefusal> {
-        self.with_governing_receiver(selection, caller, |source| {
+        self.with_held_registry_receiver(selection, caller, |source| {
             source
                 .node
                 .member_add_request_data(source.prefix)
@@ -1109,7 +1109,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self.try_member_receiver_with_registry(selection, caller, false, read)
     }
 
-    fn with_governing_receiver<T>(
+    fn with_held_registry_receiver<T>(
         &self,
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
@@ -1123,7 +1123,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         &self,
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
-        governing_read: bool,
+        hold_registry_for_read: bool,
         read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
     ) -> Result<T, MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
@@ -1193,8 +1193,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 };
             let registration = runtime.registration.as_deref();
             let row = selection.original.row;
-            if governing_read {
-                metadata.with_registered_governing_read(data, registration, row, use_receiver)?
+            if hold_registry_for_read {
+                metadata.with_registered_joined_read(data, registration, row, use_receiver)?
             } else {
                 metadata.with_registered_joined_member(data, registration, row, use_receiver)?
             }

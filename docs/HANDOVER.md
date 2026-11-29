@@ -342,6 +342,15 @@ selection of each exact signed action and target against the same
 45-second cutoff. It verifies the durable records separately with live
 gossip still parked. The Windows timing-observer regression and nested
 restart case both passed with this split.
+
+Exact history offers for an original A1 row now reuse its paid registry
+inventory across local coverage and request preparation. The final
+check still proves the same named files. Direct requests, explicit
+relays and installed A2 use their existing checks. The focused Windows
+App history and governing TCP tests both passed. The history fixture
+refuses equal-byte Current replacement at the final proof for both an
+exact request and an already covered result.
+
 The three focused Windows tests at `08fe652d` passed, covering the
 scheduler, custody through first selection, and nested history.
 The hosted review lane at `08fe652d` passed all twelve cases on Linux.
@@ -391,6 +400,11 @@ on Linux, in about four minutes. The holder in one partition still
 missed a member's offline reply before the cross-bridge phase. The
 Windows comparison exhausted its job command allowance during the
 optimized build. These runs provide no scale acceptance.
+The default `e847c667` 20-member runs both admitted all 19 joiners and
+selected the common parent. Linux missed an offline Edit inside one
+partition. Windows reached the corresponding Delete but its final
+archive read was Busy at the cutoff. Neither run reached the bridge
+phase.
 
 All five isolated Windows native tests passed at `e41af69e`. They
 covered the review scheduler, complete later Add staging, recovery of

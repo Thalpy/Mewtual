@@ -2875,7 +2875,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 })
             };
             let (attempt, reached) =
-                MetadataWork::after_governing_registry_read_for_test(substitute, || {
+                MetadataWork::after_joined_inventory_read_for_test(substitute, || {
                     recovered_row().prepare_governing_exchange(&selection, fresh.clone())
                 });
             assert!(
@@ -5011,6 +5011,29 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .open_history_response(&third_selection, reply.unwrap(), &fresh)
                     .unwrap();
                 assert_eq!(available_ui_captures(), before_page, "a parked page retains no native invocation");
+                let refuse_late_history_replacement = |rng: &mut rand_chacha::ChaCha20Rng| {
+                    use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                    let current = third_dir.path().join("chat-critical-namespaces.bin");
+                    let parked = third_dir.path().join("original-history-inventory-for-test");
+                    let bytes = std::fs::read(&current).unwrap();
+                    let (file, held) = (current.clone(), parked.clone());
+                    let (result, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                        Box::new(move || {
+                            std::fs::rename(&file, held).unwrap();
+                            std::fs::write(file, bytes).unwrap();
+                        }),
+                        || third_row().prepare_uncovered_discovered_prefix(
+                            &third_selection, &page, 0, fresh.clone(), rng,
+                        ),
+                    );
+                    assert!(reached, "the checked history read reached its final original-file proof");
+                    std::fs::remove_file(&current).unwrap();
+                    std::fs::rename(&parked, &current).unwrap();
+                    assert!(matches!(result, Err(V2MemberSaveRefusal::Unavailable)));
+                };
+                // Refuse both a real request and an already-covered answer
+                // if the original inventory changes just before handoff.
+                refuse_late_history_replacement(&mut third_rng);
                 let mut discovered = Vec::new();
                 let mut last_stage = None;
                 let mut prepared_next = None;
@@ -5088,6 +5111,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     );
                     discovered.push((entry.action, entry.ordinal));
                     if discovered.len() == 2 {
+                        refuse_late_history_replacement(&mut third_rng);
                         let (covered, request) = third_row().prepare_uncovered_discovered_prefix(
                             &third_selection, &page, 0, fresh.clone(), &mut third_rng,
                         ).unwrap();

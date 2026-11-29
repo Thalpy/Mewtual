@@ -428,7 +428,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<NativeTextJoinedDependencyExchange>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
-        let prepared = self.with_member_receiver(selection, &caller, |source| {
+        let prepare = |source: ReceiverSource<'_, R>| {
             if covers(&source)? {
                 return Ok(None);
             }
@@ -485,7 +485,18 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 auth,
                 fee,
             )))
-        })?;
+        };
+        // A page offer only reads the registered row. Hold its paid A1
+        // inventory through the coverage check and request preparation,
+        // then recheck those same named files before returning either.
+        let prepared = if matches!(
+            &provenance,
+            DependencyProvenance::ApprovedAuthor(_) | DependencyProvenance::ArchivePage { .. },
+        ) {
+            self.with_held_registry_receiver(selection, &caller, prepare)
+        } else {
+            self.with_member_receiver(selection, &caller, prepare)
+        }?;
         let Some((exchange, route, observation, request, approval, observed, auth, fee)) = prepared
         else {
             return Ok(None);
