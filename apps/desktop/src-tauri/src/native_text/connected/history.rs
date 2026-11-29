@@ -72,8 +72,8 @@ impl ReviewPollSchedule {
     }
 }
 
-fn may_start_review(frozen: bool, exact_active: bool, replay_pending: bool) -> bool {
-    !frozen && !exact_active && !replay_pending
+fn may_start_history_maintenance(exact_active: bool, replay_pending: bool) -> bool {
+    !exact_active && !replay_pending
 }
 
 struct ReviewContact {
@@ -528,7 +528,11 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         if now < peer_due {
             continue;
         }
-        if !candidates.is_empty() && catalogue_due <= now {
+        // A due catalogue or review check keeps its place while an
+        // exact exchange or its paid local replay needs this row.
+        let maintenance_available =
+            may_start_history_maintenance(exact_peer.is_some(), replay.is_some());
+        if maintenance_available && !candidates.is_empty() && catalogue_due <= now {
             let channel = source.channel();
             let updated = with_row_until(
                 &state,
@@ -570,8 +574,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         // Keep the row available to the active exact exchange and any
         // paid reply it leaves for replay. Already running work keeps its
         // custody. A due review can start before we launch the next exact.
-        let review_available =
-            may_start_review(review_frozen, exact_peer.is_some(), replay.is_some());
+        let review_available = maintenance_available && !review_frozen;
         if inventory.is_empty() && review_available {
             let ordinary_due = peers.iter().any(|sweep| {
                 sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
@@ -1726,18 +1729,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn due_review_waits_for_the_active_exact_turn_and_its_paid_replay() {
+    fn due_maintenance_waits_for_the_active_exact_turn_and_its_paid_replay() {
         let mut schedule = ReviewPollSchedule::new(1);
-        // Neither quiet review query can spend the due turn or the tip
-        // recheck while ordinary exact work still owns its original turn.
+        let catalogue_due = 1;
+        let now = 35_000;
+        // Catalogue and review stay due when an exact exchange owns
+        // the next turn, including when it has yielded a paid replay.
         for (active, replay) in [(true, false), (false, true)] {
-            assert!(!may_start_review(false, active, replay));
+            let available = may_start_history_maintenance(active, replay);
+            assert!(!(available && catalogue_due <= now));
+            assert_eq!(available.then(|| schedule.start(now, true)).flatten(), None);
             assert_eq!(schedule.due, 1);
             assert!(!schedule.owe_ordinary);
         }
-        assert!(!may_start_review(true, false, false));
-        assert!(may_start_review(false, false, false));
-        assert_eq!(schedule.start(35_000, true), Some(true));
+        let available = may_start_history_maintenance(false, false);
+        assert!(available && catalogue_due <= now);
+        assert_eq!(
+            available.then(|| schedule.start(now, true)).flatten(),
+            Some(true)
+        );
         assert!(schedule.owe_ordinary);
     }
 

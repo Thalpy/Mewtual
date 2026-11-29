@@ -59,9 +59,9 @@ checked local row for the slice. The first missing offer still uses a
 single exact fetch. An active ancestry traversal keeps its original
 single-record path, and a retired page supplies no cursor progress.
 An active exact fetch or its retained local replay defers new review
-polls. The next idle turn considers due review before starting another
-exact fetch. Ordinary inventory and work already in progress keep
-their own turns.
+polls and local archive catalogue maintenance. The next idle turn
+considers due maintenance before starting another exact fetch.
+Ordinary inventory and work already in progress keep their own turns.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
 Before requesting history under a newer governing epoch, a joined

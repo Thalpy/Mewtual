@@ -329,6 +329,11 @@ New automatic review polls now yield while an exact history fetch or
 a retained local replay is active. This avoids queuing extra checks
 of the same local row during recovery. The next idle turn still
 considers review before starting another exact fetch.
+Local archive catalogue maintenance now uses that same opportunity.
+The Linux review lane at `e41af69e` passed the held-post audit checks.
+Its nested-history case selected the carried Edit near the deadline,
+but the deepest reply and carried Delete were pending. The reported
+page retirement followed the fixture's cleanup after the cutoff.
 
 At `3d336edc`, Linux passed the five-client signed history union and
 solo reopen. The nested case fetched the deepest reply just before
