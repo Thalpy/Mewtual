@@ -1574,6 +1574,16 @@ async fn resume_entry(
         }
     }
     let source = source.clone();
+    #[cfg(test)]
+    let selection_readback = state
+        .native_text
+        .join_history_reply_probe
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|probe| probe.selection.as_ref())
+        .filter(|observer| observer.is_for(source.member_work()))
+        .cloned();
     let processing = tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         if SystemClock.monotonic_ms() >= work.deadline {
@@ -1639,6 +1649,10 @@ async fn resume_entry(
         let result = match &selected {
             Ok(Some(_)) => {
                 local.settle_archive_change(action, target);
+                #[cfg(test)]
+                if let Some(observer) = &selection_readback {
+                    observer.record(action, target, checked_at);
+                }
                 Some(ReplayOutcome::Selected(target))
             }
             // A busy source keeps the paid replay. A refused debt slot must

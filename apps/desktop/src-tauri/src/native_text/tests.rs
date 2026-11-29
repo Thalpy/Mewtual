@@ -1,6 +1,7 @@
 //! Actual Tauri ACL/router, real selected3 vault and AppState finalization.
 //! Scheduling barriers never replace a secret, owner or native generation.
 use super::*;
+use catcoms_replication::chat::ActionId;
 use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
@@ -51,6 +52,56 @@ pub(super) struct HistoryReplyProbe {
     pub(super) staged: Option<Arc<BlockingIoBarrier>>,
     pub(super) waiter_retained: AtomicBool,
     pub(super) attempts: std::sync::atomic::AtomicUsize,
+    pub(super) selection: Option<Arc<HistorySelectionReadback>>,
+}
+
+pub(super) struct HistorySelectionReadback {
+    original: std::sync::Weak<server_table::NativeMemberWork>,
+    expected: [(ActionId, ActionId); 4],
+    selected_at: tokio::sync::watch::Sender<[Option<u64>; 4]>,
+}
+
+impl HistorySelectionReadback {
+    pub(super) fn is_for(&self, row: &Arc<server_table::NativeMemberWork>) -> bool {
+        std::ptr::eq(self.original.as_ptr(), Arc::as_ptr(row))
+    }
+
+    pub(super) fn record(&self, action: ActionId, target: ActionId, now: u64) {
+        let Some(index) = self
+            .expected
+            .iter()
+            .position(|entry| *entry == (action, target))
+        else {
+            return;
+        };
+        self.selected_at.send_if_modified(|times| {
+            if times[index].is_some() {
+                return false;
+            }
+            times[index] = Some(now);
+            true
+        });
+    }
+}
+
+#[test]
+fn history_readback_keeps_the_first_exact_completion() {
+    let target = ActionId::from_bytes([1; 32]);
+    let actions = [2_u8, 3, 4, 5].map(|id| ActionId::from_bytes([id; 32]));
+    let expected = actions.map(|action| (action, target));
+    let (selected_at, observed) = tokio::sync::watch::channel([None; 4]);
+    let readback = HistorySelectionReadback {
+        original: std::sync::Weak::new(),
+        expected,
+        selected_at,
+    };
+    readback.record(actions[0], actions[1], 10);
+    readback.record(target, target, 11);
+    assert_eq!(*observed.borrow(), [None; 4]);
+    readback.record(actions[0], target, 12);
+    readback.record(actions[0], target, 19);
+    readback.record(actions[2], target, 22);
+    assert_eq!(*observed.borrow(), [Some(12), None, Some(22), None]);
 }
 
 pub(super) struct DiscoveryTurnProbe {
@@ -5672,29 +5723,25 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         .open_history_response(&selection, response, &scope)
         .unwrap();
     assert_eq!(page.data().unwrap().entries().len(), 7);
-    drop((page, member_work));
+    drop(page);
 
-    let (archive_notice, mut notices) = tokio::sync::mpsc::channel(8);
-    let expected_context = new_row["context"].clone();
-    let expected_target = parent.to_owned();
-    let expected_deepest = deepest_reply.clone();
-    let expected_offline = offline_message.clone();
-    let notice_listener = newcomer.listen_any("chat-v2-received", move |event| {
-        let change: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
-        if change["context"] == expected_context {
-            let affected = &change["action"];
-            let index = if *affected == expected_target {
-                0
-            } else if *affected == expected_deepest {
-                1
-            } else if *affected == expected_offline {
-                2
-            } else {
-                return;
-            };
-            let _ = archive_notice.try_send(index);
-        }
+    let newcomer_work = joined_work(&new_state, id).await;
+    let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
+    let expected = [
+        (delete, action),
+        (reply, reply),
+        (offline_edit_id, offline_id),
+        (offline_delete, offline_id),
+    ];
+    let (readback, mut selected_at) = tokio::sync::watch::channel([None; 4]);
+    let observer = Arc::new(HistorySelectionReadback {
+        original: Arc::downgrade(&newcomer_work),
+        expected,
+        selected_at: readback,
     });
+    assert!(observer.is_for(&newcomer_work));
+    assert!(!observer.is_for(&member_work));
+    drop(member_work);
     // Let the ordinary joined workers start, but keep incoming gossip parked.
     // Only the automatic history worker can cover these targets in the archive.
     let parked_live = AdmissionBarrier::new();
@@ -5706,6 +5753,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         staged: None,
         waiter_retained: AtomicBool::new(false),
         attempts: std::sync::atomic::AtomicUsize::new(0),
+        selection: Some(observer),
     });
     *new_state
         .native_text
@@ -5725,16 +5773,8 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     timeout(Duration::from_secs(10), parked_live.arrived.notified())
         .await
         .unwrap();
-    let newcomer_work = joined_work(&new_state, id).await;
     let newcomer_scope = keep_session::current(&new_state, generation).unwrap();
     let recovery_deadline = SystemClock.monotonic_ms().saturating_add(45_000);
-    let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
-    let expected = [
-        (delete, action),
-        (reply, reply),
-        (offline_edit_id, offline_id),
-        (offline_delete, offline_id),
-    ];
     eprintln!(
         "automatic history requires originals {:?} by {recovery_deadline} ms",
         expected.map(|(action, _)| action),
@@ -5796,52 +5836,23 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     );
     drop(metadata);
     paid_reply.capture_busy.release.notify_one();
-    let mut progress = [false; 4];
-    let recovery = timeout(
+    // Measure the durable selector's completion. A second disk proof must
+    // not queue ahead of recovery or be included in the selection deadline.
+    let _ = timeout(
         Duration::from_millis(recovery_deadline.saturating_sub(SystemClock.monotonic_ms())),
         async {
-            // Inspect only the affected target after an invalidation. An infrequent
-            // fallback covers coalesced notices without queuing reads ahead of writes.
-            loop {
-                let affected = tokio::select! {
-                    notice = notices.recv() => {
-                        Some(notice.expect("the archive invalidation listener must stay installed"))
-                    }
-                    _ = SystemClock.sleep(Duration::from_secs(4)) => None,
-                };
-                for (index, ((signed, target), covered)) in
-                    expected.iter().zip(&mut progress).enumerate()
-                {
-                    if *covered || affected.is_some_and(|value| value != index.min(2)) {
-                        continue;
-                    }
-                    let permit = newcomer_work
-                        .foreground(newcomer_scope.clone())
-                        .await
-                        .expect("the selected receiver must remain live");
-                    let (prepared, selection, channel, scope) =
-                        capture_joined_worker(&new_state, id, generation).await;
-                    let (signed, target) = (*signed, *target);
-                    *covered = tauri::async_runtime::spawn_blocking(move || {
-                        let _permit = permit;
-                        prepared
-                            .selected_archive_target_data(&selection, channel, signed, &scope)
-                            .is_ok_and(|selected| selected == Some(target))
-                    })
-                    .await
-                    .unwrap();
-                }
-                if progress.iter().all(|covered| *covered) {
-                    break;
-                }
-            }
+            let _ = selected_at
+                .wait_for(|times| times.iter().all(Option::is_some))
+                .await
+                .expect("the original selection observer must stay attached");
         },
     )
     .await;
-    if recovery.is_err() {
+    let times = *selected_at.borrow();
+    let progress = times.map(|time| time.is_some_and(|at| at < recovery_deadline));
+    if !progress.iter().all(|covered| *covered) {
         eprintln!(
-            "automatic history deadline at {} ms, signed record presence {progress:?}",
-            SystemClock.monotonic_ms()
+            "automatic history deadline at {recovery_deadline} ms, signed selections {times:?}"
         );
         parked_live.release.notify_one();
         for state in [&member_state, &new_state] {
@@ -5857,6 +5868,29 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
             progress[0], progress[1], progress[2], progress[3],
         );
     }
+    timeout(Duration::from_secs(10), async {
+        let permit = newcomer_work
+            .foreground(newcomer_scope.clone())
+            .await
+            .expect("the selected receiver must remain live");
+        let (prepared, selection, channel, scope) =
+            capture_joined_worker(&new_state, id, generation).await;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            for (signed, target) in expected {
+                assert_eq!(
+                    prepared
+                        .selected_archive_target_data(&selection, channel, signed, &scope)
+                        .unwrap(),
+                    Some(target)
+                );
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the four original signed records must still be readable before gossip");
     assert_eq!(
         paid_reply.attempts.load(Ordering::SeqCst),
         original_attempts,
@@ -5867,7 +5901,6 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         .join_history_reply_probe
         .lock()
         .unwrap() = None;
-    newcomer.unlisten(notice_listener);
     let reply_view = command_value_after_busy(
         &new_window,
         &new_queue,

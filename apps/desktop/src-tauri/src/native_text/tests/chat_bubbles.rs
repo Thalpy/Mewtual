@@ -55,6 +55,7 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
         staged: Some(staged.clone()),
         waiter_retained: AtomicBool::new(false),
         attempts: std::sync::atomic::AtomicUsize::new(0),
+        selection: None,
     });
     for barrier in [&probe.edge, &probe.staging_retry, &probe.capture_busy] {
         barrier.release.notify_one();
