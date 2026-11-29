@@ -394,6 +394,7 @@ impl NativeTextRejoinExchange {
             self.signal.clone(),
             self.mount.clone(),
             self.payment.clone(),
+            JoinReceiveMode::Once,
         )
         .await?;
         self.recovered

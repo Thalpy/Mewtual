@@ -236,6 +236,18 @@ archive and post-rename proofs are still required.
 The focused Windows App run passed the signed history write-admission
 case and the next governing Add on the original row. The Net queue
 classification and two-peer TCP custody cases passed in the same run.
+At `e27089b0`, the focused Windows native run also passed governing
+contention, first-Add Stage-only refusal, and exact Welcome replay after
+reauthentication. The 20- and 50-member runs are still open.
+
+A first native Join now retries the held request once when the transport
+reports a terminal Timeout for its original peer. Both attempts share one
+twenty-second connected receive window. The transport actor checks that
+window before sending any queued request. A timely Welcome keeps the
+original UI and vault authority for installation. NoResponse still ends
+the exchange. The exact-byte, cutoff and refusal tests passed locally.
+The warm lost-Head-reply regression passed with an 8 MiB test stack
+after the default Windows test stack overflowed in that fixture.
 
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of
@@ -261,8 +273,10 @@ near the acceptance cutoff.
 The next Windows focused run passed the original nested-history cutoff
 after moving reservation of the exact archive change to write admission.
 The trace observed a pre-write Unavailable and no new reconciliation
-entry for it. Admitted uncertain writes still reconcile. Hosted repeat
-validation and the scale matrix remain open.
+entry for it. Admitted uncertain writes still reconcile. The focused
+history lane passed on Linux and Windows at `9985e19b`, including the
+five-client bridge, solo reopen, and nested recovery. The scale matrix
+remains open.
 
 After a successful founder outbox scan finds no publication work, the
 worker now waits on a notification plus the existing 15-second fallback.

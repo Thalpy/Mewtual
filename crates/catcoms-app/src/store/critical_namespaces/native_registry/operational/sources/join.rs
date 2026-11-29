@@ -7,7 +7,7 @@ catcoms_rt::redacted_debug! {
 use super::super::super::lifecycle::joined::LocalNames;
 use super::super::governed::{
     connect_approved_host, receive_connected_join, ApprovedContact, ConnectedJoinDelivery,
-    JoinFramePayment, NativeTextJoinedStorage,
+    JoinFramePayment, JoinReceiveMode, NativeTextJoinedStorage,
 };
 use super::super::join_tcp;
 use super::super::native_ui::UiEffectNegative;
@@ -424,6 +424,19 @@ impl NativeTextJoinedExchange {
     /// Use only the original invited transport identity. The actual network
     /// actor checks the same UI, mount and connection at request admission.
     pub async fn receive(self) -> Result<NativeTextJoinedDelivery, AppError> {
+        self.receive_inner(JoinReceiveMode::Once).await
+    }
+
+    /// Allow one repeat of the identical request after a terminal TCP timeout.
+    /// The original UI, mount, request and connection lease remain in custody.
+    pub async fn receive_with_timeout_retry(self) -> Result<NativeTextJoinedDelivery, AppError> {
+        self.receive_inner(JoinReceiveMode::RetryTimeout).await
+    }
+
+    async fn receive_inner(
+        self,
+        mode: JoinReceiveMode,
+    ) -> Result<NativeTextJoinedDelivery, AppError> {
         let delivery = receive_connected_join(
             &self.request,
             self.target,
@@ -431,6 +444,7 @@ impl NativeTextJoinedExchange {
             self.signal.clone(),
             self.mount.clone(),
             self.payment.clone(),
+            mode,
         )
         .await?;
         Ok(NativeTextJoinedDelivery {

@@ -10,6 +10,12 @@ registry already contains a native founder birth. It checks the original
 vault and UI generation at reply. This refusal precedes the saved Join
 request and any connection attempt. Both roles still use a single-scope
 archive and moderation layout.
+The first native Join can submit the same covered request once more after
+the connected transport reports a terminal timeout for the original peer.
+Both submissions share one twenty-second receive window, one original
+connection lease and the same UI and vault authority. Closing any of those
+ends the receive. The window starts after connection approval. Direct Join
+and same-device Rejoin continue to have one transport submission.
 
 The opt-in RangesV2 removed-review provider uses the existing wire purposes
 and messages. Only the original pinned founder on its current authenticated

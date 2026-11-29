@@ -11,9 +11,9 @@ use crate::store::persistence::governance_layout::joined::{
 };
 use catcoms_replication::chat::join_bindings::{GenesisAnchorBindingData, SignedInviteBindingData};
 use catcoms_rt::{
-    ConnectionLease, CryptoRngCore, MeshTransport, ProtocolId, RequestAuthority,
-    RequestCancellation, CHAT_V2_JOIN_KIND, CHAT_V2_JOIN_REQUEST_MAX_BYTES,
-    CHAT_V2_JOIN_RESPONSE_MAX_BYTES,
+    Clock, ConnectionLease, CryptoRngCore, MeshTransport, ProtocolId, RequestAuthority,
+    RequestCancellation, SystemClock, TransportError, CHAT_V2_JOIN_KIND,
+    CHAT_V2_JOIN_REQUEST_MAX_BYTES, CHAT_V2_JOIN_RESPONSE_MAX_BYTES,
 };
 use catcoms_sync::{
     PreparedV2JoinRequest, V2JoinRequestPacketData, V2PendingJoinContextData,
@@ -48,6 +48,34 @@ struct JoinConnectionAuthority {
     connection: ConnectionLease,
     mount: RequestCancellation,
     caller: RequestCancellation,
+}
+
+/// The transport actor may poll its command queue before the caller
+/// next polls the receive window. It must apply the same cutoff itself.
+#[derive(Debug)]
+struct JoinWireAuthority<C> {
+    original: Arc<dyn RequestAuthority>,
+    clock: C,
+    deadline: u64,
+}
+
+#[async_trait::async_trait]
+impl<C: Clock> RequestAuthority for JoinWireAuthority<C> {
+    fn authorized(&self) -> bool {
+        self.clock.monotonic_ms() < self.deadline && self.original.authorized()
+    }
+
+    async fn revoked(&self) {
+        if !self.authorized() {
+            return;
+        }
+        let remaining = self.deadline.saturating_sub(self.clock.monotonic_ms());
+        tokio::select! {
+            biased;
+            _ = self.original.revoked() => {},
+            _ = self.clock.sleep(std::time::Duration::from_millis(remaining)) => {},
+        }
+    }
 }
 
 pub(super) struct JoinFramePayment {
@@ -572,6 +600,7 @@ impl NativeTextJoinedStorage {
             negative,
             mount,
             Arc::new(JoinFramePayment { _fee: fee }),
+            JoinReceiveMode::Once,
         )
         .await
     }
@@ -632,6 +661,12 @@ pub(super) fn connected_join_invoice(request_bytes: usize) -> usize {
     4 * (request_bytes + 1 + CHAT_V2_JOIN_RESPONSE_MAX_BYTES) + 4096
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum JoinReceiveMode {
+    Once,
+    RetryTimeout,
+}
+
 pub(super) async fn receive_connected_join(
     request: &[u8],
     target: catcoms_rt::PeerId,
@@ -639,6 +674,7 @@ pub(super) async fn receive_connected_join(
     negative: RequestCancellation,
     mount: RequestCancellation,
     fee: Arc<JoinFramePayment>,
+    mode: JoinReceiveMode,
 ) -> Result<ConnectedJoinDelivery, AppError> {
     let connection = transport.connection_lease(target).ok_or_else(refused)?;
     let authority = Arc::new(JoinConnectionAuthority {
@@ -655,36 +691,238 @@ pub(super) async fn receive_connected_join(
     let mut wire = Vec::with_capacity(1 + request.len());
     wire.push(CHAT_V2_JOIN_KIND);
     wire.extend_from_slice(request);
-    let delivery = transport
-        .request_connected_cancellable(
-            target,
-            JOIN_PROTOCOL,
-            bytes::Bytes::from(wire),
-            negative.clone(),
-        )
-        .await
-        .map_err(|_error| {
-            #[cfg(feature = "native-chat-test-hooks")]
-            {
-                use catcoms_rt::TransportError;
-                let phase = match _error {
-                    TransportError::Timeout(_) => "timeout",
-                    TransportError::NoResponse => "no response",
-                    TransportError::Busy => "busy",
-                    TransportError::Closed => "closed",
-                    TransportError::Cancelled => "cancelled",
-                    TransportError::Unreachable(_) => "unreachable",
-                    _ => "other",
-                };
-                eprintln!("native Join transport stopped: {phase}");
+    let budget = catcoms_rt::REQUEST_TIMEOUT * 2;
+    let deadline = (mode == JoinReceiveMode::RetryTimeout).then(|| {
+        SystemClock
+            .monotonic_ms()
+            .saturating_add(budget.as_millis() as u64)
+    });
+    // Carry the deadline into actor admission. The returned Welcome keeps
+    // the original connection and command after a timely receive.
+    let wire_scope = match deadline {
+        Some(deadline) => negative.clone().with_authority(Arc::new(JoinWireAuthority {
+            original: authority.clone(),
+            clock: SystemClock,
+            deadline,
+        })),
+        None => negative.clone(),
+    };
+    let receive = request_join_wire(
+        mode,
+        target,
+        bytes::Bytes::from(wire),
+        || !wire_scope.is_cancelled(),
+        |wire| {
+            transport.request_connected_cancellable(target, JOIN_PROTOCOL, wire, wire_scope.clone())
+        },
+    );
+    let received = match deadline {
+        None => receive.await,
+        Some(end) => {
+            // One connected window includes queue admission and both lower
+            // attempts. Its own expiry never starts another submission.
+            let mut cancellation = negative.clone();
+            let remaining =
+                std::time::Duration::from_millis(end.saturating_sub(SystemClock.monotonic_ms()));
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(refused()),
+                _ = SystemClock.sleep(remaining) => {
+                    #[cfg(feature = "native-chat-test-hooks")]
+                    eprintln!("native Join connected receive window expired");
+                    return Err(refused());
+                }
+                received = receive => received,
             }
-            refused()
-        })?;
-    if !authority.authorized() || delivery.len() > CHAT_V2_JOIN_RESPONSE_MAX_BYTES {
+        }
+    };
+    let delivery = received.map_err(|_error| {
+        #[cfg(feature = "native-chat-test-hooks")]
+        {
+            let phase = match _error {
+                TransportError::Timeout(_) => "timeout",
+                TransportError::NoResponse => "no response",
+                TransportError::Busy => "busy",
+                TransportError::Closed => "closed",
+                TransportError::Cancelled => "cancelled",
+                TransportError::Unreachable(_) => "unreachable",
+                _ => "other",
+            };
+            eprintln!("native Join transport stopped: {phase}");
+        }
+        refused()
+    })?;
+    if !authority.authorized()
+        || deadline.is_some_and(|end| SystemClock.monotonic_ms() >= end)
+        || delivery.len() > CHAT_V2_JOIN_RESPONSE_MAX_BYTES
+    {
         return Err(refused());
     }
     Ok(ConnectedJoinDelivery {
         bytes: delivery,
         scope: negative,
     })
+}
+
+async fn request_join_wire<F>(
+    mode: JoinReceiveMode,
+    target: catcoms_rt::PeerId,
+    wire: bytes::Bytes,
+    is_current: impl Fn() -> bool,
+    submit: impl Fn(bytes::Bytes) -> F,
+) -> Result<bytes::Bytes, TransportError>
+where
+    F: std::future::Future<Output = Result<bytes::Bytes, TransportError>>,
+{
+    let first = submit(wire.clone()).await;
+    // In the native MeshService, Timeout comes from retirement of the lower
+    // pending request. Cancellation or an outer deadline supplies no such proof.
+    if mode == JoinReceiveMode::RetryTimeout
+        && matches!(&first, Err(TransportError::Timeout(peer)) if *peer == target)
+        && is_current()
+    {
+        #[cfg(feature = "native-chat-test-hooks")]
+        eprintln!("native Join resubmitting the original connected request after timeout");
+        submit(wire).await
+    } else {
+        first
+    }
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+    use std::{cell::Cell, future::ready};
+
+    #[derive(Debug)]
+    struct Current;
+
+    #[async_trait::async_trait]
+    impl RequestAuthority for Current {
+        fn authorized(&self) -> bool {
+            true
+        }
+
+        async fn revoked(&self) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn first_join_actor_deadline_stops_wire_without_retiring_a_timely_delivery() {
+        let clock = catcoms_rt::ManualClock::new(10);
+        let original = Arc::new(Current);
+        let (_owner, signal) = tokio::sync::watch::channel(false);
+        let delivery_scope =
+            RequestCancellation::new(signal, None).with_authority(original.clone());
+        let mut wire_scope = delivery_scope
+            .clone()
+            .with_authority(Arc::new(JoinWireAuthority {
+                original,
+                clock: clock.clone(),
+                deadline: 25,
+            }));
+        clock.advance_ms(14);
+        assert!(!wire_scope.is_cancelled());
+        let actor_scope = wire_scope.clone();
+        let retired = wire_scope.cancelled();
+        tokio::pin!(retired);
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(retired.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        clock.advance_ms(1);
+        assert!(
+            actor_scope.is_cancelled(),
+            "a delayed actor cannot enqueue after the original deadline"
+        );
+        retired.await;
+        assert!(
+            !delivery_scope.is_cancelled(),
+            "a timely Welcome can still be installed"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_join_retries_the_same_wire_once_after_the_target_times_out() {
+        let target = catcoms_rt::PeerId::from_u64(1);
+        let wire = bytes::Bytes::from_static(b"original covered request");
+        for second_times_out in [false, true] {
+            let submissions = Cell::new(0);
+            let result = request_join_wire(
+                JoinReceiveMode::RetryTimeout,
+                target,
+                wire.clone(),
+                || true,
+                |sent| {
+                    assert_eq!(sent.as_ptr(), wire.as_ptr());
+                    assert_eq!(sent, wire);
+                    let attempt = submissions.get() + 1;
+                    submissions.set(attempt);
+                    ready(if attempt == 1 || second_times_out {
+                        Err(TransportError::Timeout(target))
+                    } else {
+                        Ok(bytes::Bytes::from_static(b"original welcome"))
+                    })
+                },
+            )
+            .await;
+            assert_eq!(submissions.get(), 2);
+            if second_times_out {
+                assert!(matches!(result, Err(TransportError::Timeout(peer)) if peer == target));
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    bytes::Bytes::from_static(b"original welcome")
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn first_join_does_not_retry_without_the_original_current_timeout() {
+        let target = catcoms_rt::PeerId::from_u64(1);
+        let other = catcoms_rt::PeerId::from_u64(2);
+        for (mode, failure, original_is_current) in [
+            (JoinReceiveMode::Once, TransportError::Timeout(target), true),
+            (
+                JoinReceiveMode::RetryTimeout,
+                TransportError::NoResponse,
+                true,
+            ),
+            (
+                JoinReceiveMode::RetryTimeout,
+                TransportError::Timeout(other),
+                true,
+            ),
+            (
+                JoinReceiveMode::RetryTimeout,
+                TransportError::Timeout(target),
+                false,
+            ),
+            (
+                JoinReceiveMode::RetryTimeout,
+                TransportError::Cancelled,
+                true,
+            ),
+        ] {
+            let failure = Cell::new(Some(failure));
+            let current = Cell::new(true);
+            let result = request_join_wire(
+                mode,
+                target,
+                bytes::Bytes::from_static(b"original covered request"),
+                || current.get(),
+                |_| {
+                    // The original lease or receive window can retire as the
+                    // lower request produces its terminal result.
+                    current.set(original_is_current);
+                    ready(Err(failure.take().expect("only the original submission")))
+                },
+            )
+            .await;
+            assert!(result.is_err());
+        }
+    }
 }
