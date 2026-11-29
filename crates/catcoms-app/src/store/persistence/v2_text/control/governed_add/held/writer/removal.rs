@@ -20,6 +20,7 @@ type BeforeRemoveSelection = Box<dyn FnOnce(&Path)>;
 #[cfg(all(test, any(windows, target_os = "linux")))]
 std::thread_local! {
     static BEFORE_REMOVE_SELECTION: std::cell::Cell<Option<BeforeRemoveSelection>> = const { std::cell::Cell::new(None) };
+    static EXHAUST_REMOVE_OUTPUT_POOL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 pub(in crate::store::persistence::v2_text::control::governed_add) const REMOVE_INTENT_MAX: usize =
@@ -108,7 +109,14 @@ pub(in crate::store::persistence::v2_text::control::governed_add) fn read_remova
 struct CertifiedOutcome {
     identity: [u8; 32],
     data: PreparedSmallControl,
+    outputs: Option<RemoveOutputPayment>,
     _fee: CatalogReadReservation,
+}
+
+struct RemoveOutputPayment {
+    archive_bytes: usize,
+    archive: CatalogReadReservation,
+    copy: CatalogReadReservation,
 }
 
 struct PendingSelection {
@@ -206,6 +214,15 @@ impl PreparedGovernedRemoveFence {
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store) fn before_selection_for_test(hook: BeforeRemoveSelection) {
         assert!(BEFORE_REMOVE_SELECTION.replace(Some(hook)).is_none());
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store) fn with_exhausted_output_pool_for_test<T>(
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        assert!(!EXHAUST_REMOVE_OUTPUT_POOL.replace(true));
+        let outcome = run();
+        (outcome, !EXHAUST_REMOVE_OUTPUT_POOL.replace(false))
     }
 
     pub(in crate::store) fn require_warm_review_parent_anchor(
@@ -392,6 +409,30 @@ impl RemoveRecords {
         ];
         let size = outcome_size(&fields)?;
         let fee = reserve(store, 5 * (size + 1))?;
+        let archive_bytes = removal::archive_size_before_signing(outcome, body.len())?;
+        let archive_work = outcome_size(&[
+            outcome.result.secret_snapshot_data(),
+            outcome.result.commit_data(),
+            outcome.unsigned.image_data(),
+        ])?;
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        let _pressure = if EXHAUST_REMOVE_OUTPUT_POOL.replace(false) {
+            let pool = output_pool(store)?;
+            Some(pool.try_reserve(pool.capacity() - pool.charged_for_test())?)
+        } else {
+            None
+        };
+        // Sign only when the original output work and its recovery copy
+        // are already paid. A hot pool can stop this same SDK outcome
+        // before the one-time Header Attempt is written.
+        let outputs = RemoveOutputPayment {
+            archive_bytes,
+            archive: reserve(store, 6 * (archive_work + 1))?,
+            copy: reserve(
+                store,
+                copy_payment_size(archive_bytes + selected_head::FRAME_LEN),
+            )?,
+        };
         let key = Zeroizing::new(store.keys.db_key()?);
         let raw = seal_record(&key, 2, blake3::hash(parent).as_bytes(), &fields, rng)?;
         let attempt = seal_record(
@@ -404,6 +445,7 @@ impl RemoveRecords {
         self.outcome = Some(CertifiedOutcome {
             identity,
             data: PreparedSmallControl::new(raw),
+            outputs: Some(outputs),
             _fee: fee,
         });
         self.attempt = Some(PreparedSmallControl::new(attempt));
@@ -437,9 +479,8 @@ impl RemoveRecords {
         rng: &mut dyn CryptoRngCore,
     ) -> Result<(), AppError> {
         self.attempt.as_ref().ok_or_else(refused)?.covered_frame()?;
-        if self.outcome.as_ref().ok_or_else(refused)?.identity
-            != outcome_identity(outcome, self.admission)?
-        {
+        let certified = self.outcome.as_mut().ok_or_else(refused)?;
+        if certified.identity != outcome_identity(outcome, self.admission)? {
             return Err(refused());
         }
         let (epoch, authenticator) = outcome.result.selected_epoch_data();
@@ -454,12 +495,11 @@ impl RemoveRecords {
                 .then_some(())
                 .ok_or_else(refused);
         }
-        let size = outcome_size(&[
-            outcome.result.secret_snapshot_data(),
-            outcome.result.commit_data(),
-            outcome.unsigned.image_data(),
-        ])?;
-        let fee = reserve(store, 6 * (size + 1))?;
+        let outputs = certified.outputs.as_ref().ok_or_else(refused)?;
+        let quoted_pair = outputs.archive_bytes + selected_head::FRAME_LEN;
+        outputs
+            .copy
+            .validate(output_pool(store)?, copy_payment_size(quoted_pair))?;
         let key = Zeroizing::new(store.keys.db_key()?);
         let prepared = removal::seal_data(&key, original, self.verifier, header, outcome, rng)?;
         let target = self.paths[4].parent().ok_or_else(refused)?;
@@ -468,7 +508,12 @@ impl RemoveRecords {
         let copy_path =
             governed_add_successor_child(target, REMOVE_OUTPUT_PAIR, parent.as_bytes())?;
         let copy_len = prepared.head.len() + prepared.archive.len();
-        let copy_fee = reserve(store, 3 * (copy_len + 1) + MAX_TEXT_PATH)?;
+        if prepared.head.len() != selected_head::FRAME_LEN
+            || prepared.archive.len() != outputs.archive_bytes
+        {
+            return Err(refused());
+        }
+        let outputs = certified.outputs.take().ok_or_else(refused)?;
         let mut copy = Zeroizing::new(Vec::with_capacity(copy_len));
         copy.extend_from_slice(&prepared.head);
         copy.extend_from_slice(&prepared.archive);
@@ -480,10 +525,10 @@ impl RemoveRecords {
             copy: Some(RemoveRecoveryCopy {
                 path: copy_path,
                 record: PreparedSmallControl::new(copy),
-                _fee: copy_fee,
+                _fee: outputs.copy,
             }),
             entered: false,
-            _fee: fee,
+            _fee: outputs.archive,
         });
         Ok(())
     }
@@ -667,16 +712,26 @@ impl PreparedGovernedRemoveFence {
     }
 }
 
-fn reserve(store: &ServerStore, bytes: usize) -> Result<CatalogReadReservation, AppError> {
-    let pool = &store
+fn output_pool(
+    store: &ServerStore,
+) -> Result<&crate::store::critical_namespaces::read_pool::CriticalCatalogReadPool, AppError> {
+    Ok(&store
         .archive_bootstrap_policy
         .as_ref()
         .ok_or_else(refused)?
         .pending
-        .pool;
+        .pool)
+}
+
+fn reserve(store: &ServerStore, bytes: usize) -> Result<CatalogReadReservation, AppError> {
+    let pool = output_pool(store)?;
     let fee = pool.try_reserve_classified(bytes, || AppError::ChatV2ArchiveBusy)?;
     fee.validate(pool, bytes)?;
     Ok(fee)
+}
+
+fn copy_payment_size(frame_len: usize) -> usize {
+    3 * (frame_len + 1) + MAX_TEXT_PATH
 }
 
 fn outcome_size(fields: &[&[u8]]) -> Result<usize, AppError> {

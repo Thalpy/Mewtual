@@ -3121,9 +3121,43 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(capture()
                     .remove_governed_admission(old_founder, &fresh)
                     .is_err());
+                let mut pressured_entry = None;
                 if successor == MountedSuccessor::Remove {
                     use crate::store::persistence::v2_text::PreparedGovernedRemoveFence;
                     use catcoms_storage::kept::session_id;
+
+                    let head = only_named(founder_dir.path(), "text.add.response.v2")
+                        .with_file_name("head.bin");
+                    let head_bytes = std::fs::read(&head).unwrap();
+                    let head_file = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+                    let (result, reached) =
+                        PreparedGovernedRemoveFence::with_exhausted_output_pool_for_test(|| {
+                            capture().remove_governed_admission(target, &fresh)
+                        });
+                    assert!(reached, "the real SDK outcome reached its output quote");
+                    assert_eq!(result, Err(V2MemberSaveRefusal::Busy));
+                    assert_eq!(std::fs::read(&head).unwrap(), head_bytes);
+                    assert_eq!(session_id(&std::fs::File::open(&head).unwrap()).unwrap(), head_file);
+                    let entry = std::fs::read_dir(head.parent().unwrap())
+                        .unwrap()
+                        .map(|item| item.unwrap().path())
+                        .find(|path| {
+                            path.file_name()
+                                .and_then(|name| name.to_str())
+                                .is_some_and(|name| name.starts_with("text.remove.sdk-entry.v1.next."))
+                        })
+                        .expect("the one original SDK Entry was already covered");
+                    let suffix = entry.file_name().unwrap().to_str().unwrap()
+                        .strip_prefix("text.remove.sdk-entry.v1.next.").unwrap();
+                    for role in ["header-attempt", "output-pair", "head-stage"] {
+                        assert!(!entry.with_file_name(format!("text.remove.{role}.v1.next.{suffix}"))
+                            .try_exists().unwrap());
+                    }
+                    pressured_entry = Some((
+                        std::fs::read(&entry).unwrap(),
+                        session_id(&std::fs::File::open(&entry).unwrap()).unwrap(),
+                        entry,
+                    ));
 
                     let replaced = std::rc::Rc::new(std::cell::RefCell::new(None));
                     let observed = replaced.clone();
@@ -3162,6 +3196,13 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(interrupted.is_cancelled());
                 let (removed_head, removed_epoch) =
                     capture().remove_governed_admission(target, &fresh).unwrap();
+                if let Some((original, identity, entry)) = pressured_entry {
+                    assert_eq!(std::fs::read(&entry).unwrap(), original);
+                    assert_eq!(
+                        catcoms_storage::kept::session_id(&std::fs::File::open(&entry).unwrap()).unwrap(),
+                        identity
+                    );
+                }
                 assert_ne!(removed_head, third_head);
                 assert_eq!(removed_epoch, 3);
                 let roster = capture().governed_roster(&fresh).unwrap();
