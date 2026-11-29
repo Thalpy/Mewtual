@@ -324,6 +324,12 @@ default same-vault rejoin cases. The first-Add recovery run at `88a2ab50`
 and connected Join run at `4ae1bc86` passed on Linux and Windows. The
 hosted scale reruns are separate from these results.
 
+At `3d336edc`, the focused governing lane passed on Linux and Windows.
+New automatic review polls now yield while an exact history fetch or
+a retained local replay is active. This avoids queuing extra checks
+of the same local row during recovery. The next idle turn still
+considers review before starting another exact fetch.
+
 Later Add recovery can rebuild the standard successor archive from the
 covered signed Response and its ten preceding original records. The
 parent-specific recovery copy covers the exact sealed output pair, so

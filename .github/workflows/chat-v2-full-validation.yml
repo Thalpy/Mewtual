@@ -437,6 +437,7 @@ jobs:
                   assert len(cases) == 1, scope
           elif scope == 'native-review':
               cases = held_review + native_row_roles + [
+                  ('native-review-exact-scheduling', 'native_text::connected::history::tests::due_review_waits_for_the_active_exact_turn_and_its_paid_replay', 1),
                   ('native-join-history-startup', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                   ('native-dependency-after-add', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
                   ('native-snapshot-ack', 'native_text::tests::native_snapshot_foreign_origin_loss_can_be_acknowledged_without_writing_either_vault', 1),

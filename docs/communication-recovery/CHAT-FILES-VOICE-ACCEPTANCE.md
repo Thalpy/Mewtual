@@ -23,6 +23,17 @@ the founder's idle outbox scheduling change.
   an unentered Remove Intent at `7dcd5e8c`. The Join used one TCP request.
   Remove startup retained the original selected Head and roster after
   the obstruction was removed. The normal removal then succeeded.
+- At `88a2ab50`, Linux and Windows passed first-Add recovery from the
+  original signed Response and exact recovery copies.
+  [Cold Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46292112180).
+- At `4ae1bc86`, Linux and Windows passed the focused connected Join
+  lane with the original bounded retry.
+  [Connected Join CI](https://github.com/Thalpy/Mewtual/actions/runs/46293075498).
+- At `3d336edc`, both platforms passed the governing lane, including the
+  test that a surviving requester gets its own original reply. Seven
+  focused Windows cases passed locally, including nested history with
+  gossip parked and the exact Stage replacement refusal on rejoin.
+  [Governing CI](https://github.com/Thalpy/Mewtual/actions/runs/46293974916).
 
 The 20- and 50-member scale gates, possible SDK Entry without a complete
 staged outcome, populated archive migration, rollout compatibility and

@@ -72,6 +72,10 @@ impl ReviewPollSchedule {
     }
 }
 
+fn may_start_review(frozen: bool, exact_active: bool, replay_pending: bool) -> bool {
+    !frozen && !exact_active && !replay_pending
+}
+
 struct ReviewContact {
     membership: ([u8; 32], u64),
     card: [u8; V2_MEMBER_CONTACT_BYTES],
@@ -563,7 +567,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
             + usize::from(exact_peer.is_some())
             < MAX_RETAINED_PEER_PAGES;
-        if inventory.is_empty() && !review_frozen {
+        // Keep the row available to the active exact exchange and any
+        // paid reply it leaves for replay. Already running work keeps its
+        // custody. A due review can start before we launch the next exact.
+        let review_available =
+            may_start_review(review_frozen, exact_peer.is_some(), replay.is_some());
+        if inventory.is_empty() && review_available {
             let ordinary_due = peers.iter().any(|sweep| {
                 sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
             });
@@ -593,7 +602,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 .is_some_and(|turn| turn != HistoryTurn::Exact || exact_peer.is_none())
         });
         if let Some(contact) = review_contact.as_ref().filter(|_| {
-            !review_frozen && now >= approvals.due && !(approvals.owe_ordinary && ordinary_due)
+            review_available && now >= approvals.due && !(approvals.owe_ordinary && ordinary_due)
         }) {
             approvals.owe_ordinary = true;
             let result = poll_review_approval(&state, source, contact.card, &mut approvals).await;
@@ -1715,6 +1724,22 @@ async fn with_row_until<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn due_review_waits_for_the_active_exact_turn_and_its_paid_replay() {
+        let mut schedule = ReviewPollSchedule::new(1);
+        // Neither quiet review query can spend the due turn or the tip
+        // recheck while ordinary exact work still owns its original turn.
+        for (active, replay) in [(true, false), (false, true)] {
+            assert!(!may_start_review(false, active, replay));
+            assert_eq!(schedule.due, 1);
+            assert!(!schedule.owe_ordinary);
+        }
+        assert!(!may_start_review(true, false, false));
+        assert!(may_start_review(false, false, false));
+        assert_eq!(schedule.start(35_000, true), Some(true));
+        assert!(schedule.owe_ordinary);
+    }
 
     #[test]
     fn slow_review_turns_leave_a_turn_for_due_ordinary_discovery() {
