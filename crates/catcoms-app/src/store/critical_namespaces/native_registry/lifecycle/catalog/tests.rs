@@ -343,31 +343,77 @@ fn ranges_rejoin_declaration_binds_and_preserves_the_indexed_archive() {
     let successor_frame =
         rejoin::prepare_framed_ranges_declaration(&key, &frame, &VAULT, &mut rng).unwrap();
     rejoin::verify_framed_ranges_declaration(&key, &frame, &successor_frame, &VAULT).unwrap();
-    assert!(rejoin::verify_framed_ranges_declaration(&key, &resealed, &successor_frame, &VAULT)
-        .is_err());
-    assert!(rejoin::verify_framed_ranges_declaration(&key, &bare_range, &successor_frame, &VAULT)
-        .is_err());
+    assert!(
+        rejoin::verify_framed_ranges_declaration(&key, &resealed, &successor_frame, &VAULT)
+            .is_err()
+    );
+    assert!(
+        rejoin::verify_framed_ranges_declaration(&key, &bare_range, &successor_frame, &VAULT)
+            .is_err()
+    );
     assert!(rejoin::verify_framed_declaration(&key, &frame, &successor_frame, &VAULT).is_err());
-    let successor = catcoms_crypto::unseal(&key, &crate::store::unframe(&successor_frame).unwrap())
-        .unwrap();
+    let birth = rejoin::selected_ranges_frame_digest(&key, &successor_frame, &VAULT).unwrap();
+    assert_eq!(birth, *blake3::hash(&successor_frame).as_bytes());
+    assert!(rejoin::selected_frame_digest(&key, &successor_frame, &VAULT).is_err());
+    assert!(rejoin::selected_ranges_frame_digest(&key, &frame, &VAULT).is_err());
+    assert!(rejoin::selected_ranges_frame_digest(&key, &successor_frame, &[0; 32]).is_err());
+
+    let ordinary = rejoin::prepare_framed_declaration(
+        &key,
+        &crate::store::frame(&catcoms_crypto::seal(&key, &shared, &mut rng).unwrap()),
+        &VAULT,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(rejoin::selected_ranges_frame_digest(&key, &ordinary, &VAULT).is_err());
+    let successor =
+        catcoms_crypto::unseal(&key, &crate::store::unframe(&successor_frame).unwrap()).unwrap();
     let next = grammar::parse_ranges_rejoin_family(&successor, &VAULT).unwrap();
-    assert_eq!(next.indexed_history_payload, prior_data.indexed_history_payload);
-    assert_eq!(next.indexed_history_version, prior_data.indexed_history_version);
-    assert_eq!(next.review_receive_payload, prior_data.review_receive_payload);
+    assert_eq!(
+        next.indexed_history_payload,
+        prior_data.indexed_history_payload
+    );
+    assert_eq!(
+        next.indexed_history_version,
+        prior_data.indexed_history_version
+    );
+    assert_eq!(
+        next.review_receive_payload,
+        prior_data.review_receive_payload
+    );
     assert!(grammar::parse_ranges_review_family(&successor, &VAULT, true).is_err());
     assert!(grammar::parse_rejoin_native_registry_layout(&successor, &VAULT, true).is_err());
-    assert!(rejoin::prepare_framed_ranges_declaration(&key, &successor_frame, &VAULT, &mut rng)
-        .is_err());
+    assert!(
+        rejoin::prepare_framed_ranges_declaration(&key, &successor_frame, &VAULT, &mut rng)
+            .is_err()
+    );
 
     let mut wrong_index = next.rejoin_payload.unwrap().to_vec();
     // Change the ID13 digest, leaving the final encrypted-parent digest intact.
     let last_indexed_byte = wrong_index.len() - 37;
     wrong_index[last_indexed_byte] ^= 1;
-    let altered = catalog_declaration::insert_entry_data(&prior, &VAULT, rejoin::ID, rejoin::RANGES_VERSION, &wrong_index).unwrap();
+    let altered = catalog_declaration::insert_entry_data(
+        &prior,
+        &VAULT,
+        rejoin::ID,
+        rejoin::RANGES_VERSION,
+        &wrong_index,
+    )
+    .unwrap();
     assert!(grammar::parse_ranges_rejoin_family(&altered, &VAULT).is_err());
+    let altered = crate::store::frame(&catcoms_crypto::seal(&key, &altered, &mut rng).unwrap());
+    assert!(rejoin::selected_ranges_frame_digest(&key, &altered, &VAULT).is_err());
+    let repeated = crate::store::frame(&catcoms_crypto::seal(&key, &successor, &mut rng).unwrap());
+    assert_ne!(
+        rejoin::selected_ranges_frame_digest(&key, &repeated, &VAULT).unwrap(),
+        birth
+    );
     let action_index = indexed::prepare_declaration(&shared, &VAULT).unwrap();
-    let action_frame = crate::store::frame(&catcoms_crypto::seal(&key, &action_index, &mut rng).unwrap());
-    assert!(rejoin::prepare_framed_ranges_declaration(&key, &action_frame, &VAULT, &mut rng).is_err());
+    let action_frame =
+        crate::store::frame(&catcoms_crypto::seal(&key, &action_index, &mut rng).unwrap());
+    assert!(
+        rejoin::prepare_framed_ranges_declaration(&key, &action_frame, &VAULT, &mut rng).is_err()
+    );
 }
 
 #[test]

@@ -22,7 +22,6 @@ pub(super) const ID: u32 = 9;
 pub(super) const VERSION: u32 = 1;
 const TAG: &[u8] = b"catcoms/private-chat-v2-same-vault-rejoin/v1\0";
 pub(super) const RANGES_VERSION: u32 = 2;
-#[cfg(test)]
 const RANGES_TAG: &[u8] = b"catcoms/private-chat-v2-same-vault-range-rejoin/v2\0";
 
 fn fields(
@@ -106,7 +105,6 @@ fn require_descriptor(
     decoder.finish().map_err(invalid)
 }
 
-#[cfg(test)]
 fn expected_ranges(prior: &catalog::Parsed<'_>) -> Result<[[u8; 32]; 7], AppError> {
     let [vault, root, current, pin, registry, history] = expected(prior)?;
     let indexed = prior.indexed_history_payload.ok_or_else(refused)?;
@@ -121,14 +119,12 @@ fn expected_ranges(prior: &catalog::Parsed<'_>) -> Result<[[u8; 32]; 7], AppErro
     ])
 }
 
-#[cfg(test)]
 pub(super) fn verify_selected_ranges_descriptor(
     parsed: &catalog::Parsed<'_>,
 ) -> Result<(), AppError> {
     ranges_parent_frame(parsed).map(|_| ())
 }
 
-#[cfg(test)]
 fn ranges_parent_frame(parsed: &catalog::Parsed<'_>) -> Result<[u8; 32], AppError> {
     let raw = parsed.rejoin_payload.ok_or_else(refused)?;
     // The last field binds the exact encrypted A1 Current frame. A selected
@@ -337,6 +333,19 @@ pub(in crate::store) fn selected_frame_digest(
 ) -> Result<[u8; 32], AppError> {
     let plain = open_framed_catalog(key, frame)?;
     parse_joined_history(&plain, domain, true)?;
+    Ok(*blake3::hash(frame).as_bytes())
+}
+
+/// Authenticate a selected ranges successor and bind its A2 journal to
+/// the encrypted birth frame. Callers must separately prove the registered
+/// retired row and the held selected catalog. Ordinary ID9 is refused here.
+pub(in crate::store) fn selected_ranges_frame_digest(
+    key: &[u8; 32],
+    frame: &[u8],
+    domain: &[u8; 32],
+) -> Result<[u8; 32], AppError> {
+    let plain = open_framed_catalog(key, frame)?;
+    catalog::parse_ranges_rejoin_family(&plain, domain)?;
     Ok(*blake3::hash(frame).as_bytes())
 }
 

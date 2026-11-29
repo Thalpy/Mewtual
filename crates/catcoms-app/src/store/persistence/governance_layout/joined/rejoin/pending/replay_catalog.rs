@@ -302,7 +302,7 @@ impl<'a> InstalledReplayCatalog<'a> {
                     let digest = parent.lock().map_err(|_| denied())?.original.digest;
                     return Ok((digest, original.clone()));
                 }
-                let digest = rejoin_namespace::selected_frame_digest(key, current, domain)?;
+                let digest = store.selected_rejoin_birth_digest(key, current, domain)?;
                 let direct = InstalledCatalogWitness(None);
                 direct.require_current_data(store, inventory.catalog_identity(), current)?;
                 Ok((digest, direct))

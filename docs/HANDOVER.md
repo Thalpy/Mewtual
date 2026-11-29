@@ -168,6 +168,13 @@ partial files and equal-byte replacements in place when it refuses. The
 native opener still needs to prove the original registered removal and
 carry these same files through promotion and selected A2 recovery.
 
+The rejoin coverage and installed replay readers can now authenticate a
+selected Range A2 birth frame under the explicit range profile. The two
+focused Windows codec tests passed. Resealing the same valid catalog
+changes its binding, and the ordinary and range readers refuse each
+other's dialect. Linked replay still uses its held original predecessor.
+There is no native Range A2 startup route or catalog writer yet.
+
 The existing registered rejoin writer now rechecks the held A1 catalog,
 Stage, removal and competing debt after rename admission. A refused proof
 leaves Current untouched and does not record a possible handoff. The native

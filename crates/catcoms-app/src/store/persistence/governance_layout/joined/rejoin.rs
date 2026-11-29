@@ -283,9 +283,24 @@ impl ServerStore {
                 if linked.is_some() {
                     return Err(denied());
                 }
-                rejoin_namespace::selected_frame_digest(key, frame, domain)
+                self.selected_rejoin_birth_digest(key, frame, domain)
             },
         )
+    }
+
+    // The store profile selects the dialect. A failed check cannot
+    // reinterpret a range successor as an ordinary or linked ID9.
+    fn selected_rejoin_birth_digest(
+        &self,
+        key: &[u8; 32],
+        frame: &[u8],
+        domain: &[u8; 32],
+    ) -> Result<[u8; 32], AppError> {
+        if self.uses_ranges_review() {
+            rejoin_namespace::selected_ranges_frame_digest(key, frame, domain)
+        } else {
+            rejoin_namespace::selected_frame_digest(key, frame, domain)
+        }
     }
 
     // The selected Current File stays held on both sides of an installed

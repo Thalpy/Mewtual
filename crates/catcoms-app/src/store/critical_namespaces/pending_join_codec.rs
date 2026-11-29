@@ -627,7 +627,6 @@ pub(super) fn parse_ranges_review_family<'a>(
 
 /// The declaration grammar for the same-vault range successor. Native A1
 /// opening continues to require its own closed profile.
-#[cfg(test)]
 pub(super) fn parse_ranges_rejoin_family<'a>(
     plain: &'a [u8],
     domain: &[u8; 32],
