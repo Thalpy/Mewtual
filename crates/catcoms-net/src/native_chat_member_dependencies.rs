@@ -94,6 +94,16 @@ impl NativeChatMemberDependencies {
         Some(NativeChatMemberInventoryExchange(exchange))
     }
 
+    /// A nonwaiting connection negative. A contended, poisoned or retired
+    /// table cannot establish absence and this method issues no route.
+    pub fn knows_peer_disconnected(&self, peer: PeerId) -> bool {
+        self.connections.upgrade().is_some_and(|connections| {
+            connections
+                .try_lock()
+                .is_ok_and(|peers| peers.get(&peer).is_none_or(|lease| !lease.is_live()))
+        })
+    }
+
     /// A paid governing request can use its original connection even while
     /// an exact history read still owns the dependency sender slot.
     pub fn capture_governing(&self, peer: PeerId) -> Option<NativeChatGoverningExchange> {
@@ -365,14 +375,15 @@ impl NativeChatGoverningExchange {
         proof: &[u8],
         caller: RequestCancellation,
     ) -> Result<Bytes, TransportError> {
-        self.0.request_bounded(
-            proof,
-            caller,
-            CHAT_V2_GOVERNING_KIND,
-            CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
-            CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
-        )
-        .await
+        self.0
+            .request_bounded(
+                proof,
+                caller,
+                CHAT_V2_GOVERNING_KIND,
+                CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
+                CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
+            )
+            .await
     }
 }
 
@@ -678,6 +689,30 @@ mod tests {
         .expect("bounded authenticated TCP discovery, exact delivery, and reconnect");
     }
 
+    #[tokio::test]
+    async fn native_governing_connection_negative_distinguishes_contention_and_reconnect() {
+        let (mesh, _, _) = NativeTcpPreparation::new((), Arc::new(()))
+            .build(keypair_from_seed([118; 32]).unwrap(), &[], &[])
+            .unwrap();
+        let lane = mesh.native_chat_member_dependencies().unwrap();
+        let table = lane.connections.upgrade().unwrap();
+        let peer = PeerId::from_u64(17);
+        assert!(lane.knows_peer_disconnected(peer));
+        {
+            let mut entries = table.lock().unwrap();
+            assert!(!lane.knows_peer_disconnected(peer));
+            entries.insert(peer, ConnectionLease::default());
+        }
+        assert!(!lane.knows_peer_disconnected(peer));
+        table.lock().unwrap().remove(&peer).unwrap().revoke();
+        assert!(lane.knows_peer_disconnected(peer));
+        table
+            .lock()
+            .unwrap()
+            .insert(peer, ConnectionLease::default());
+        assert!(!lane.knows_peer_disconnected(peer));
+    }
+
     #[test]
     fn native_discovery_rotation_reaches_fifty_candidates_across_earlier_refusals() {
         let mut peers = (1..=50)
@@ -798,7 +833,9 @@ mod tests {
                 let signal = scope.clone();
                 let first =
                     tokio::spawn(async move { governing.request(b"next epoch", signal).await });
-                let Some(TransportEvent::Request { data, responder, .. }) = governing_a.next().await
+                let Some(TransportEvent::Request {
+                    data, responder, ..
+                }) = governing_a.next().await
                 else {
                     panic!("governing proof did not reach its native ingress");
                 };

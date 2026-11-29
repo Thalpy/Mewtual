@@ -31,6 +31,14 @@ impl AdmissionBarrier {
     }
 }
 
+pub(super) struct GoverningApplyProbe {
+    pub(super) received: Arc<AdmissionBarrier>,
+    pub(super) local_busy: Arc<AdmissionBarrier>,
+    pub(super) fast_selected:
+        StdMutex<Option<(catcoms_replication::chat::owner_header::OwnerHeaderId, u64)>>,
+    pub(super) fast_applied: Notify,
+}
+
 pub(super) struct HistoryReplyProbe {
     pub(super) action: catcoms_replication::chat::ActionId,
     pub(super) edge: Arc<AdmissionBarrier>,

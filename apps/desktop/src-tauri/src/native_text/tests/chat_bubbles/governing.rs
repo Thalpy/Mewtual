@@ -21,6 +21,12 @@ async fn exchange(
         .await
 }
 
+async fn no_governing_route(desktop: &Desktop) -> bool {
+    desktop
+        .inspect_joined(|prepared, row, _, scope| prepared.can_defer_governing_poll(&row, &scope))
+        .await
+}
+
 async fn request_at_selected_head(desktop: &Desktop) -> zeroize::Zeroizing<Vec<u8>> {
     desktop
         .inspect_joined(|prepared, row, _, scope| {
@@ -112,11 +118,40 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     ));
     drop(occupied);
     bridge.share().await;
+    assert!(
+        !no_governing_route(&bridge).await,
+        "original founder is connected"
+    );
     bridge_startup.release.notify_one();
     join_task.await.unwrap();
+    let apply = Arc::new(GoverningApplyProbe {
+        received: AdmissionBarrier::new(),
+        local_busy: AdmissionBarrier::new(),
+        fast_selected: StdMutex::new(None),
+        fast_applied: tokio::sync::Notify::new(),
+    });
+    *bridge_state
+        .native_text
+        .join_governing_apply_probe
+        .lock()
+        .unwrap() = Some(apply.clone());
     let lagging_path = root.join("offline");
     let lagging = join_desktop(&founder, &lagging_path, group).await;
+    timeout(LOCAL_SELECTION, apply.received.arrived.notified())
+        .await
+        .expect("bridge received the original Add reply");
+    let held = bridge_state.servers.lock().await;
+    apply.received.release.notify_one();
+    timeout(LOCAL_SELECTION, apply.local_busy.arrived.notified())
+        .await
+        .expect("paid reply hit the held local server table");
+    drop(held);
+    apply.local_busy.release.notify_one();
+    timeout(LOCAL_SELECTION, apply.fast_applied.notified())
+        .await
+        .expect("the short local retry itself applies the original paid reply");
     let common = bridge.await_epoch("bridge before disconnection", 2).await;
+    assert_eq!(*apply.fast_selected.lock().unwrap(), Some((common, 2)));
     assert_eq!(
         lagging
             .await_epoch("recipient before disconnection", 2)
@@ -172,7 +207,15 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     timeout(LOCAL_SELECTION, startup.arrived.notified())
         .await
         .expect("park the recipient's autonomous membership requests");
+    assert!(
+        no_governing_route(&recipient).await,
+        "founder is offline without an approved helper"
+    );
     recipient.connect_once(&bridge_contact).await;
+    assert!(
+        !no_governing_route(&recipient).await,
+        "the original bridge is now approved"
+    );
 
     // Wait for the surviving provider's real post-Add attachment. A probe
     // does not apply the returned data or advance the recipient's prefix.

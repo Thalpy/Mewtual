@@ -119,9 +119,7 @@ impl NativeTextJoinedGoverningExchange {
             .encode()
             .map_err(|_| TransportError::NoResponse)?;
         *proof.last_mut().ok_or(TransportError::NoResponse)? ^= 1;
-        self.exchange
-            .request(&proof, self.signal.clone())
-            .await
+        self.exchange.request(&proof, self.signal.clone()).await
     }
 
     pub async fn receive(self) -> Result<NativeTextJoinedGoverningResponse, TransportError> {
@@ -130,10 +128,7 @@ impl NativeTextJoinedGoverningExchange {
             .proof
             .encode()
             .map_err(|_| TransportError::NoResponse)?;
-        let frame = self
-            .exchange
-            .request(&bytes, self.signal.clone())
-            .await?;
+        let frame = self.exchange.request(&bytes, self.signal.clone()).await?;
         if self.signal.is_cancelled() || !original.is_current_cached() {
             return Err(TransportError::Cancelled);
         }
@@ -237,6 +232,47 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 }),
             )
             .map_err(|_| Refusal::Cancelled)
+    }
+
+    /// Skip one autonomous poll when the exact mounted row has no approved
+    /// governing helper and no original founder connection. Passive history
+    /// grants are independent. Unknown state takes the usual checked path.
+    pub fn can_defer_governing_poll(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+    ) -> bool {
+        let live =
+            || self.original.require_current(caller).is_ok() && selection.is_current_cached();
+        if !live() {
+            return false;
+        }
+        let Some(mounted) = self.mounted.upgrade() else {
+            return false;
+        };
+        let founder = {
+            let Ok(slot) = mounted.try_lock() else {
+                return false;
+            };
+            let Some(runtime) = slot
+                .as_ref()
+                .filter(|runtime| runtime.matches_selection(selection))
+            else {
+                return false;
+            };
+            runtime.founder_contact.get().copied()
+        };
+        let no_approved_helper = selection
+            .original
+            .governing_peers
+            .try_lock()
+            .is_ok_and(|peers| peers.iter().all(Option::is_none));
+        no_approved_helper
+            && founder.is_none_or(|peer| {
+                self.dependency_lane()
+                    .is_ok_and(|lane| lane.knows_peer_disconnected(peer))
+            })
+            && live()
     }
 
     pub fn prepare_governing_exchange(

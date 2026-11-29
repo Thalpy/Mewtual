@@ -483,6 +483,7 @@ async fn start_dependencies<R: tauri::Runtime>(
 const OUTBOX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
 const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 const GOVERNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[cfg(test)]
@@ -557,14 +558,28 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     }
     let mut scope = source.negative();
     let mut waiting = None;
+    let mut retry_paid = false;
+    #[cfg(test)]
+    let mut probe: Option<Arc<super::tests::GoverningApplyProbe>> = None;
     loop {
+        let fast = std::mem::take(&mut retry_paid);
+        let delay = if fast {
+            GOVERNING_LOCAL_RETRY
+        } else {
+            GOVERNING_RETRY
+        };
         tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(GOVERNING_RETRY) => {}
+            _ = SystemClock.sleep(delay) => {}
         }
         let state = app.state::<AppState>();
         if waiting.is_none() {
+            // A short retry is for a held response only. Never spend an
+            // extra wire attempt or skip the ordinary poll interval.
+            if fast {
+                continue;
+            }
             #[cfg(test)]
             let started = SystemClock.monotonic_ms();
             // Governing progress must survive another worker's periodic
@@ -581,6 +596,12 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 continue;
             };
             let caller = source.negative();
+            if prepared.can_defer_governing_poll(&row, &caller) {
+                drop(local);
+                #[cfg(test)]
+                governing_trace(source, "prepare", started, "no governing route");
+                continue;
+            }
             let prepared = tauri::async_runtime::spawn_blocking(move || {
                 let _local = local;
                 prepared.prepare_governing_exchange(&row, caller)
@@ -592,6 +613,8 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 continue;
             };
             #[cfg(test)]
+            governing_trace(source, "prepare", started, "exchange");
+            #[cfg(test)]
             let sent = SystemClock.monotonic_ms();
             let received = tokio::time::timeout(GOVERNING_TIMEOUT, exchange.receive()).await;
             let Ok(Ok(response)) = received else {
@@ -602,6 +625,18 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             #[cfg(test)]
             governing_trace(source, "receive", sent, "paid reply");
             waiting = Some(response);
+            #[cfg(test)]
+            {
+                probe = state
+                    .native_text
+                    .join_governing_apply_probe
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(probe) = &probe {
+                    probe.received.wait_once().await;
+                }
+            }
         }
         // Hold the paid reply while waiting; applying it rechecks the
         // original request, selected parent and connection after the wait.
@@ -610,14 +645,39 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let Some(local) = source.member_work.foreground(scope.clone()).await else {
             return;
         };
-        let Some((prepared, row)) = source.capture_joined(&state).await else {
-            #[cfg(test)]
-            {
+        #[cfg(test)]
+        governing_trace(source, "apply permit", started, "admitted");
+        #[cfg(test)]
+        let capture_start = SystemClock.monotonic_ms();
+        let capture = source.try_capture_joined(&state).await;
+        #[cfg(test)]
+        let table_busy = matches!(&capture, Err(JoinedCaptureRefusal::TableBusy));
+        let (prepared, row) = match capture {
+            Ok((prepared, row)) if !prepared.is_capture_busy_cached() => (prepared, row),
+            Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
                 drop(local);
-                governing_trace(source, "apply capture", started, "unavailable");
+                retry_paid = !fast;
+                #[cfg(test)]
+                {
+                    governing_trace(source, "apply capture", capture_start, "busy");
+                    if let Some(probe) = probe.as_ref().filter(|_| table_busy) {
+                        probe.local_busy.wait_once().await;
+                    }
+                }
+                continue;
             }
-            continue;
+            Err(JoinedCaptureRefusal::Stale) => {
+                drop(local);
+                waiting = None;
+                #[cfg(test)]
+                governing_trace(source, "apply capture", capture_start, "stale");
+                continue;
+            }
         };
+        #[cfg(test)]
+        governing_trace(source, "apply capture", capture_start, "ready");
+        #[cfg(test)]
+        let apply_start = SystemClock.monotonic_ms();
         let Some(response) = waiting.take() else {
             continue;
         };
@@ -634,9 +694,14 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         })
         .await;
         #[cfg(test)]
-        governing_trace(source, "apply", started, &result);
+        governing_trace(source, "apply", apply_start, &result);
         match result {
-            Ok((Ok((_, removed)), _)) => {
+            Ok((Ok((_selected, removed)), _)) => {
+                #[cfg(test)]
+                if let Some(probe) = probe.as_ref().filter(|_| fast) {
+                    *probe.fast_selected.lock().unwrap() = Some(_selected);
+                    probe.fast_applied.notify_one();
+                }
                 source.notify_membership(app, &state, removed).await;
                 if removed {
                     return;
@@ -645,6 +710,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             }
             Ok((Err(catcoms_app::store::V2MemberSaveRefusal::Busy), response)) => {
                 waiting = Some(response);
+                retry_paid = !fast;
             }
             _ => {}
         }
@@ -1030,6 +1096,10 @@ async fn serve_governing<R: tauri::Runtime>(
             governing_trace(source, "founder row wait", started, "row retired");
             continue;
         };
+        #[cfg(test)]
+        governing_trace(source, "founder permit", started, "admitted");
+        #[cfg(test)]
+        let capture_start = SystemClock.monotonic_ms();
         let state = app.state::<AppState>();
         let prepared = tokio::select! {
             biased;
@@ -1051,6 +1121,10 @@ async fn serve_governing<R: tauri::Runtime>(
             }
             continue;
         };
+        #[cfg(test)]
+        governing_trace(source, "founder capture", capture_start, "ready");
+        #[cfg(test)]
+        let reply_start = SystemClock.monotonic_ms();
         let scope = source.negative();
         let _served = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
@@ -1058,6 +1132,6 @@ async fn serve_governing<R: tauri::Runtime>(
         })
         .await;
         #[cfg(test)]
-        governing_trace(source, "founder reply admission", started, _served);
+        governing_trace(source, "founder reply admission", reply_start, _served);
     }
 }

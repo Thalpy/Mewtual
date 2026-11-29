@@ -29,7 +29,12 @@ malformed or wrong bearer, a transition in progress or an unavailable cache
 uses the existing checked responder. The shortcut supplies no reply or
 authorization. The focused Windows TCP test passed with the valid, wrong
 and previous-tip controls, exact successor delivery and solo recovery.
-The effect on the 20- and 50-member runs is pending.
+The next hosted scale run skipped 168 up-to-date polls in the Linux
+20-member case and 265 in the 50-member case. The oldest recipient stayed
+at epochs 8 and 10, respectively, then received a paid successor near
+failure cleanup without recording an apply. Both Windows runs also
+stopped in membership setup. No deadline was raised. The native trace
+now reports the local permit, source capture and checked work separately.
 
 Native member commands now distinguish temporary UI credit, registry,
 server-table and physical metadata contention from lock or row replacement.
@@ -40,6 +45,26 @@ the live contact command's UI credits and holding its metadata slot. The
 same unlocked row then shared its contact, served the exact TCP successor
 and recovered it after a solo reopen. The earlier hosted Windows run
 had stopped at the contact command's false session-change message.
+
+An already paid governing reply gets one short local retry on a Busy
+capture or apply. The worker releases the permit before retrying and
+keeps the original connection, reply and parent checks. The focused
+Windows TCP test held the recipient's table after the reply arrived
+and verified that the short retry selected the exact epoch without
+another network request. A stale reply retires. The network poll
+interval stays at five seconds.
+
+The newest warm Add reply uses its already retained bytes and a full
+selected Head proof before release. The focused App TCP test refused a
+wrong proof and an equal-byte replacement Head, then succeeded on the
+restored original. Older archived replies still reprove physical custody
+before opening their files and before sending.
+
+An autonomous poll can defer its disk turn if the checked original
+row has no approved governing helper and cannot reach its founder.
+An inconclusive lookup goes through the full receiver. The focused Net
+test passed for a disconnected route, a held connection table and a
+later live connection. Native validation of that deferral is pending.
 
 ## Recover missed founder originals on the original connection
 
@@ -92,6 +117,13 @@ later paid response. Neither case tested history convergence yet.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.
+The run at 56ba2001 passed warm/cold founder recovery and linked rejoin
+on both platforms. The five-client bridge passed on Windows. On Linux
+only one side recovered all four of its missing originals. Nested recovery
+still missed two originals on Linux and three on Windows. Both focused
+ledger tests independently passed with 20 and 50 authors, including
+reordered delivery and concurrent original, reply, edit and delete
+records. Those ledger tests do not exercise native membership or TCP.
 
 ## Native vaults with two Chat V2 founder rows
 
