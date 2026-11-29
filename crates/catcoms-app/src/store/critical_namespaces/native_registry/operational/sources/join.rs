@@ -424,23 +424,28 @@ impl NativeTextJoinedExchange {
     /// Use only the original invited transport identity. The actual network
     /// actor checks the same UI, mount and connection at request admission.
     pub async fn receive(self) -> Result<NativeTextJoinedDelivery, AppError> {
-        self.receive_inner(JoinReceiveMode::Once).await
+        self.receive_inner(false).await
     }
 
-    /// Allow one repeat of the identical request after a terminal TCP timeout.
+    /// Allow one repeat after the original connected transport window.
     /// The original UI, mount, request and connection lease remain in custody.
-    pub async fn receive_with_timeout_retry(self) -> Result<NativeTextJoinedDelivery, AppError> {
-        self.receive_inner(JoinReceiveMode::RetryTimeout).await
+    pub async fn receive_with_connected_retry(self) -> Result<NativeTextJoinedDelivery, AppError> {
+        self.receive_inner(true).await
     }
 
     async fn receive_inner(
         self,
-        mode: JoinReceiveMode,
+        retry_original: bool,
     ) -> Result<NativeTextJoinedDelivery, AppError> {
+        let transport = self.tcp.borrow()?;
+        let mode = if retry_original {
+            JoinReceiveMode::RetryOriginal(transport)
+        } else {
+            JoinReceiveMode::Once(transport)
+        };
         let delivery = receive_connected_join(
             &self.request,
             self.target,
-            self.tcp.borrow()?,
             self.signal.clone(),
             self.mount.clone(),
             self.payment.clone(),

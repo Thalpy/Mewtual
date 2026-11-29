@@ -326,8 +326,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
                 let mut parent = PreparedV2TextParentCapture::prepare(store, owner.source())?;
                 let resources = parent.resources().clone();
                 store.with_v2_text_current(&owner, |admission| {
-                    let guard = store.lock_v2_text_current_group(admission, &resources)?;
-                    guard.require_governed_native_invite_parent()?;
+                    let guard = store.lock_v2_text_governed_invite_group(admission, &resources)?;
                     parent.capture(&guard)?.genesis_member_anchor_data(&guard)?;
                     require_live()
                 })?;
@@ -346,8 +345,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let resources = p.parent.resources().clone();
         let selected = p.parent.selected_data().ok_or_else(refused)?;
         store.with_v2_text_current(&owner, |admission| {
-            let guard = store.lock_v2_text_current_group(admission, &resources)?;
-            guard.require_governed_native_invite_parent()?;
+            let guard = store.lock_v2_text_governed_invite_group(admission, &resources)?;
             p.fence.require_parent_current(&guard, selected)?;
             require_live()?;
             read.capture(&guard)
@@ -361,8 +359,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let p = self.governed_add.as_mut().ok_or_else(refused)?;
         let selected = p.parent.selected_data().ok_or_else(refused)?;
         store.with_v2_text_current(&owner, |admission| {
-            let guard = store.lock_v2_text_current_group(admission, &resources)?;
-            guard.require_governed_native_invite_parent()?;
+            let guard = store.lock_v2_text_governed_invite_group(admission, &resources)?;
             read.require_current(&guard)?;
             require_live()?;
             p.fence.cover(&guard, selected)?;

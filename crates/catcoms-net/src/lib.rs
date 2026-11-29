@@ -1400,6 +1400,7 @@ enum Command {
         data: Bytes,
         cancellation: Option<RequestCancellation>,
         reply: oneshot::Sender<Result<Bytes, TransportError>>,
+        native_join_timing: Option<oneshot::Sender<Duration>>,
     },
     /// Send a request whose reply nobody is waiting for (see [`catcoms_rt::MeshTransport::notify`]).
     /// No `pending_req` entry is registered, so the outcome is logged here and goes nowhere else.
@@ -3685,6 +3686,27 @@ struct PendingRequest {
     /// One opaque number and a length turn that into a reading.
     kind: Option<u8>,
     bytes: usize,
+    native_join_timing: Option<PendingNativeJoinTiming>,
+}
+
+struct PendingNativeJoinTiming {
+    admitted_ms: u64,
+    no_response: oneshot::Sender<Duration>,
+}
+
+impl PendingNativeJoinTiming {
+    fn admitted(no_response: oneshot::Sender<Duration>, clock: &impl Clock) -> Self {
+        Self {
+            admitted_ms: clock.monotonic_ms(),
+            no_response,
+        }
+    }
+
+    fn complete_no_response(self, terminal_ms: u64) {
+        let _ = self.no_response.send(Duration::from_millis(
+            terminal_ms.saturating_sub(self.admitted_ms),
+        ));
+    }
 }
 
 struct Actor {
@@ -4504,6 +4526,7 @@ impl Actor {
                                     _keepalive: keepalive,
                                     kind: data.first().copied(),
                                     bytes: data.len(),
+                                    native_join_timing: None,
                                 },
                             );
                         }
@@ -4519,6 +4542,7 @@ impl Actor {
                 data,
                 cancellation,
                 reply,
+                native_join_timing,
             } => {
                 if reply.is_closed()
                     || cancellation
@@ -4541,6 +4565,9 @@ impl Actor {
                 match live {
                     Some(libp2p_peer) => {
                         tracing::debug!(peer = %libp2p_peer, bytes = data.len(), "send connected-only request");
+                        let native_join_timing = native_join_timing.map(|terminal| {
+                            PendingNativeJoinTiming::admitted(terminal, &SystemClock)
+                        });
                         let id = self
                             .swarm
                             .behaviour_mut()
@@ -4553,6 +4580,7 @@ impl Actor {
                                 _keepalive: keepalive,
                                 kind: data.first().copied(),
                                 bytes: data.len(),
+                                native_join_timing,
                             },
                         );
                     }
@@ -4625,6 +4653,7 @@ impl Actor {
                         _keepalive: cancellation.keepalive(),
                         kind: data.first().copied(),
                         bytes: data.len(),
+                        native_join_timing: None,
                     },
                 );
                 let _ = reply.send(Ok(()));
@@ -5659,6 +5688,10 @@ impl Actor {
                 // request failed is as load-bearing as why, and a bare peer+reason line cannot
                 // separate a bulk transfer from a control round on the same connection.
                 let pending = self.pending_req.remove(&request_id);
+                let terminal_ms = pending
+                    .as_ref()
+                    .filter(|entry| entry.native_join_timing.is_some())
+                    .map(|_| SystemClock.monotonic_ms());
                 tracing::warn!(
                     peer = %peer,
                     error = %error,
@@ -5666,8 +5699,10 @@ impl Actor {
                     request_bytes = ?pending.as_ref().map(|entry| entry.bytes),
                     "outbound request failed"
                 );
-                if let Some(reply) = pending.and_then(|pending| pending.reply) {
-                    let _ = reply.send(Err(match error {
+                if let Some((reply, timing)) = pending
+                    .and_then(|entry| entry.reply.map(|reply| (reply, entry.native_join_timing)))
+                {
+                    let error = match error {
                         request_response::OutboundFailure::Timeout => {
                             TransportError::Timeout(to_peer(&peer))
                         }
@@ -5679,7 +5714,13 @@ impl Actor {
                         // "no response" is the honest description, and unlike `Closed` it does not
                         // claim this node's own transport went down.
                         _ => TransportError::NoResponse,
-                    }));
+                    };
+                    if let (TransportError::NoResponse, Some((timing, terminal_ms))) =
+                        (&error, timing.zip(terminal_ms))
+                    {
+                        timing.complete_no_response(terminal_ms);
+                    }
+                    let _ = reply.send(Err(error));
                 }
             }
             // DCUtR hole-punch result. On success the relayed link has been upgraded
@@ -6128,6 +6169,60 @@ impl std::fmt::Debug for Command {
 }
 
 impl MeshService {
+    /// Send a native Join on the exact connected-only lane. If the actor
+    /// reports NoResponse, also report the time between its admission and
+    /// observing that terminal event. Local command-queue time is excluded.
+    pub async fn request_native_chat_join_connected(
+        &self,
+        peer: PeerId,
+        data: Bytes,
+        cancellation: RequestCancellation,
+    ) -> (Result<Bytes, TransportError>, Option<Duration>) {
+        if data.first() != Some(&CHAT_V2_JOIN_KIND)
+            || data.len() > catcoms_rt::CHAT_V2_JOIN_REQUEST_MAX_BYTES
+        {
+            return (Err(TransportError::NoResponse), None);
+        }
+        let (timing, mut observation) = oneshot::channel();
+        let result = self
+            .request_connected_wait(peer, data, cancellation, Some(timing))
+            .await;
+        let elapsed = if matches!(&result, Err(TransportError::NoResponse)) {
+            observation.try_recv().ok()
+        } else {
+            None
+        };
+        (result, elapsed)
+    }
+
+    async fn request_connected_wait(
+        &self,
+        peer: PeerId,
+        data: Bytes,
+        mut cancellation: RequestCancellation,
+        native_join_timing: Option<oneshot::Sender<Duration>>,
+    ) -> Result<Bytes, TransportError> {
+        if cancellation.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::RequestConnected {
+                peer,
+                data,
+                cancellation: Some(cancellation.clone()),
+                reply,
+                native_join_timing,
+            })
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => Err(TransportError::Cancelled),
+            result = rx => result.map_err(|_| TransportError::Closed)?,
+        }
+    }
+
     /// Spawn the actor for an already-built (listening/dialing) swarm.
     pub fn spawn(swarm: Swarm<MeshBehaviour>) -> Self {
         Self::spawn_protecting(swarm, Vec::new(), false)
@@ -6935,6 +7030,7 @@ impl MeshHandle {
                 data,
                 cancellation: None,
                 reply,
+                native_join_timing: None,
             })
             .await
             .map_err(|_| TransportError::Closed)?;
@@ -7091,6 +7187,7 @@ impl MeshTransport for MeshService {
                 data,
                 cancellation: None,
                 reply,
+                native_join_timing: None,
             })
             .await
             .map_err(|_| TransportError::Closed)?;
@@ -7102,26 +7199,10 @@ impl MeshTransport for MeshService {
         peer: PeerId,
         _proto: ProtocolId,
         data: Bytes,
-        mut cancellation: RequestCancellation,
+        cancellation: RequestCancellation,
     ) -> Result<Bytes, TransportError> {
-        if cancellation.is_cancelled() {
-            return Err(TransportError::Cancelled);
-        }
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Command::RequestConnected {
-                peer,
-                data,
-                cancellation: Some(cancellation.clone()),
-                reply,
-            })
+        self.request_connected_wait(peer, data, cancellation, None)
             .await
-            .map_err(|_| TransportError::Closed)?;
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Err(TransportError::Cancelled),
-            result = rx => result.map_err(|_| TransportError::Closed)?,
-        }
     }
 
     /// Queue the send and return; the only wait is for room in the actor's command channel.
@@ -9649,6 +9730,7 @@ mod tests {
                         RequestCancellation::new(cancelled, None)
                             .with_authority(Arc::new(RequestTestAuthority(native_signal))),
                     ),
+                    native_join_timing: None,
                 })
                 .await
                 .unwrap();

@@ -456,6 +456,7 @@ impl NativeChatMemberDependencyExchange {
                 data: Bytes::from(wire),
                 cancellation: Some(cancel.clone()),
                 reply,
+                native_join_timing: None,
             })
             .map_err(|error| match error {
                 mpsc::error::TrySendError::Closed(_) => TransportError::Closed,

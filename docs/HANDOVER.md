@@ -256,12 +256,20 @@ respectively. Windows 20 stopped while minting an invitation. Windows 50
 applied epoch 12 just before the cutoff but did not return the required
 physical readback. The signed apply alone cannot satisfy that check.
 
-A first native Join now retries the held request once when the transport
-reports a terminal Timeout for its original peer. Both attempts share one
-twenty-second connected receive window. The transport actor checks that
-window before sending any queued request. A timely Welcome keeps the
-original UI and vault authority for installation. NoResponse still ends
-the exchange. The exact-byte, cutoff and refusal tests passed locally.
+A first native Join can repeat the held request once when the transport
+reports a terminal Timeout for its original peer. A terminal NoResponse
+also qualifies if at least one full transport window elapsed from actor
+admission. A prompt NoResponse or a result without that observation ends
+the exchange. Time spent waiting for command admission is excluded.
+Both attempts share one twenty-second connected receive window. The
+transport actor checks that window before sending any queued request.
+A timely Welcome keeps its original UI and vault authority for
+installation.
+Focused Windows App and Net checks passed the actor cutoff, exact-byte
+repeat, prompt and missing observations, real TCP omission, and
+late file replacement refusal. The founder also validates the
+governed-invite family and original namespace together during
+reservation. Each later parent, intake, and write check is retained.
 Two focused Windows native cases also passed, covering exact Welcome
 recovery after authenticated unlock and the original physical file loan
 during same-vault rejoin.
@@ -285,6 +293,13 @@ The focused Windows native test paired two real joined peers at epoch
 2, retired the first connection, and selected the original signed
 successor at epoch 3 on the surviving connection. The existing
 delayed-governing-reply test passed in the same run.
+
+The governing scenarios passed on Linux and Windows at `e6680ff2`.
+The 20-member Windows scale case selected 18 of its 19 joining members.
+The 50-member Windows and Linux runs selected 20 and 21 joining members,
+respectively. Those runs each stopped on a late NoResponse. The logs
+recorded 49, 62 and 67 governing proof turns that handed off both
+original replies, respectively. Scale acceptance remains open.
 
 The later membership and review runs on both platforms missed at least
 the deepest offline reply by the nested-history cutoff. The signed

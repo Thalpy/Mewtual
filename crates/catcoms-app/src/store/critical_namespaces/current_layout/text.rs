@@ -375,6 +375,18 @@ impl ServerStore {
         Ok(guard)
     }
 
+    /// Acquire the exact Current group and prove the governed invite
+    /// family together with its full namespace in the held guard.
+    pub(in crate::store) fn lock_v2_text_governed_invite_group<'guard, 'writer>(
+        &'guard self,
+        admission: &'guard V2TextCurrentAdmission<'writer>,
+        resources: &'guard V2TextReadResources,
+    ) -> Result<V2TextCurrentGroupGuard<'guard, 'writer>, AppError> {
+        let guard = self.acquire_v2_text_current_group(admission, resources)?;
+        guard.require_governed_native_invite_parent()?;
+        Ok(guard)
+    }
+
     // Acquires the same AD-borrowed canonical and Root guards. Only the
     // fixed selected-Head proof readers can defer physical validation to
     // their complete final proof. Never export this unchecked guard.

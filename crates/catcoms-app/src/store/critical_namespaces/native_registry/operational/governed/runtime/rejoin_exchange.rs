@@ -390,11 +390,10 @@ impl NativeTextRejoinExchange {
         let delivery = receive_connected_join(
             self.recovered.request_bytes_data(),
             self.target,
-            self.tcp.borrow()?,
             self.signal.clone(),
             self.mount.clone(),
             self.payment.clone(),
-            JoinReceiveMode::Once,
+            JoinReceiveMode::Once(self.tcp.borrow()?),
         )
         .await?;
         self.recovered

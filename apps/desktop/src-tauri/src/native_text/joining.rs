@@ -372,7 +372,7 @@ async fn complete(
             .map_err(|_| join_phase_failed("connecting to the approved host"))?;
         #[cfg(test)]
         let receive_started = SystemClock.monotonic_ms();
-        let mut delivery = Some(exchange.receive_with_timeout_retry().await.map_err(|_| {
+        let mut delivery = Some(exchange.receive_with_connected_retry().await.map_err(|_| {
             #[cfg(test)]
             eprintln!(
                 "native Join Welcome receive ended after {} ms",

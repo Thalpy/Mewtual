@@ -343,6 +343,21 @@ mod tests {
     }
 
     #[test]
+    fn native_join_no_response_age_starts_at_actor_admission() {
+        use catcoms_rt::{Clock, ManualClock, REQUEST_TIMEOUT};
+
+        let clock = ManualClock::new(1);
+        let (terminal, mut observed) = tokio::sync::oneshot::channel();
+        // The original command can already be waiting when the actor is
+        // busy. That delay alone must not turn a prompt omission into a retry.
+        clock.advance_ms(REQUEST_TIMEOUT.as_millis() as u64);
+        let admitted = crate::PendingNativeJoinTiming::admitted(terminal, &clock);
+        clock.advance_ms(1);
+        admitted.complete_no_response(clock.monotonic_ms());
+        assert_eq!(observed.try_recv().unwrap(), Duration::from_millis(1));
+    }
+
+    #[test]
     fn governing_ingress_distinguishes_queue_pressure_from_retirement() {
         let slot = Arc::new(Slot::governing());
         assert!(matches!(
@@ -441,6 +456,29 @@ mod tests {
             assert_eq!(data.as_ref(), &[kind, marker]);
             responder
         };
+        let (_live, scope) = watch::channel(false);
+        let (failure, ()) = bounded(async {
+            tokio::join!(
+                a.request_native_chat_join_connected(
+                    peer,
+                    Bytes::from_static(&[CHAT_V2_JOIN_KIND, 8]),
+                    RequestCancellation::new(scope, None),
+                ),
+                async { drop(take(&mut join, a.local_peer(), CHAT_V2_JOIN_KIND, 8).await) }
+            )
+        })
+        .await;
+        assert!(matches!(failure.0, Err(TransportError::NoResponse)));
+        assert!(failure
+            .1
+            .is_some_and(|elapsed| elapsed < catcoms_rt::REQUEST_TIMEOUT));
+
+        bounded(async {
+            while server.test_delivery_budget.peer_counts(a.local_peer()) != [0, 0] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
         bounded(retain_lower(true)).await;
         let reply_a = request(&a, CHAT_V2_GOVERNING_KIND, 1);
         let first = take(&mut governing, a.local_peer(), CHAT_V2_GOVERNING_KIND, 1).await;

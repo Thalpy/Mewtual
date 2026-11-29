@@ -596,11 +596,10 @@ impl NativeTextJoinedStorage {
         receive_connected_join(
             request,
             invite.connected_peer_data(),
-            transport,
             negative,
             mount,
             Arc::new(JoinFramePayment { _fee: fee }),
-            JoinReceiveMode::Once,
+            JoinReceiveMode::Once(transport),
         )
         .await
     }
@@ -661,21 +660,25 @@ pub(super) fn connected_join_invoice(request_bytes: usize) -> usize {
     4 * (request_bytes + 1 + CHAT_V2_JOIN_RESPONSE_MAX_BYTES) + 4096
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum JoinReceiveMode {
-    Once,
-    RetryTimeout,
+#[derive(Clone, Copy)]
+pub(super) enum JoinReceiveMode<'a> {
+    Once(&'a dyn MeshTransport),
+    RetryOriginal(&'a catcoms_net::MeshService),
 }
 
 pub(super) async fn receive_connected_join(
     request: &[u8],
     target: catcoms_rt::PeerId,
-    transport: &impl MeshTransport,
     negative: RequestCancellation,
     mount: RequestCancellation,
     fee: Arc<JoinFramePayment>,
-    mode: JoinReceiveMode,
+    mode: JoinReceiveMode<'_>,
 ) -> Result<ConnectedJoinDelivery, AppError> {
+    let transport: &dyn MeshTransport = match mode {
+        JoinReceiveMode::Once(transport) => transport,
+        JoinReceiveMode::RetryOriginal(transport) => transport,
+    };
+    let retry_original = matches!(mode, JoinReceiveMode::RetryOriginal(_));
     let connection = transport.connection_lease(target).ok_or_else(refused)?;
     let authority = Arc::new(JoinConnectionAuthority {
         connection,
@@ -692,7 +695,7 @@ pub(super) async fn receive_connected_join(
     wire.push(CHAT_V2_JOIN_KIND);
     wire.extend_from_slice(request);
     let budget = catcoms_rt::REQUEST_TIMEOUT * 2;
-    let deadline = (mode == JoinReceiveMode::RetryTimeout).then(|| {
+    let deadline = retry_original.then(|| {
         SystemClock
             .monotonic_ms()
             .saturating_add(budget.as_millis() as u64)
@@ -708,12 +711,27 @@ pub(super) async fn receive_connected_join(
         None => negative.clone(),
     };
     let receive = request_join_wire(
-        mode,
+        retry_original,
         target,
         bytes::Bytes::from(wire),
         || !wire_scope.is_cancelled(),
         |wire| {
-            transport.request_connected_cancellable(target, JOIN_PROTOCOL, wire, wire_scope.clone())
+            let scope = wire_scope.clone();
+            async move {
+                match mode {
+                    JoinReceiveMode::RetryOriginal(transport) => {
+                        transport
+                            .request_native_chat_join_connected(target, wire, scope)
+                            .await
+                    }
+                    JoinReceiveMode::Once(transport) => (
+                        transport
+                            .request_connected_cancellable(target, JOIN_PROTOCOL, wire, scope)
+                            .await,
+                        None,
+                    ),
+                }
+            }
         },
     );
     let received = match deadline {
@@ -765,25 +783,41 @@ pub(super) async fn receive_connected_join(
 }
 
 async fn request_join_wire<F>(
-    mode: JoinReceiveMode,
+    retry_original: bool,
     target: catcoms_rt::PeerId,
     wire: bytes::Bytes,
     is_current: impl Fn() -> bool,
     submit: impl Fn(bytes::Bytes) -> F,
 ) -> Result<bytes::Bytes, TransportError>
 where
-    F: std::future::Future<Output = Result<bytes::Bytes, TransportError>>,
+    F: std::future::Future<
+        Output = (
+            Result<bytes::Bytes, TransportError>,
+            Option<std::time::Duration>,
+        ),
+    >,
 {
-    let first = submit(wire.clone()).await;
-    // In the native MeshService, Timeout comes from retirement of the lower
-    // pending request. Cancellation or an outer deadline supplies no such proof.
-    if mode == JoinReceiveMode::RetryTimeout
-        && matches!(&first, Err(TransportError::Timeout(peer)) if *peer == target)
-        && is_current()
-    {
+    let (first, admitted_elapsed) = submit(wire.clone()).await;
+    #[cfg(feature = "native-chat-test-hooks")]
+    if retry_original && matches!(&first, Err(TransportError::NoResponse)) {
+        eprintln!("native Join first omitted reply after actor admission: {admitted_elapsed:?}");
+    }
+    // Net has retired the exact pending request before returning either
+    // outcome. An omitted reply is eligible only after a full original
+    // transport window measured from actor admission.
+    let should_repeat = match &first {
+        Err(TransportError::Timeout(peer)) => *peer == target,
+        Err(TransportError::NoResponse) => {
+            admitted_elapsed.is_some_and(|elapsed| elapsed >= catcoms_rt::REQUEST_TIMEOUT)
+        }
+        _ => false,
+    };
+    if retry_original && should_repeat && is_current() {
         #[cfg(feature = "native-chat-test-hooks")]
-        eprintln!("native Join resubmitting the original connected request after timeout");
-        submit(wire).await
+        eprintln!(
+            "native Join resubmitting the original connected request after its transport window"
+        );
+        submit(wire).await.0
     } else {
         first
     }
@@ -851,7 +885,7 @@ mod receive_tests {
         for second_times_out in [false, true] {
             let submissions = Cell::new(0);
             let result = request_join_wire(
-                JoinReceiveMode::RetryTimeout,
+                true,
                 target,
                 wire.clone(),
                 || true,
@@ -860,11 +894,14 @@ mod receive_tests {
                     assert_eq!(sent, wire);
                     let attempt = submissions.get() + 1;
                     submissions.set(attempt);
-                    ready(if attempt == 1 || second_times_out {
-                        Err(TransportError::Timeout(target))
-                    } else {
-                        Ok(bytes::Bytes::from_static(b"original welcome"))
-                    })
+                    ready((
+                        if attempt == 1 || second_times_out {
+                            Err(TransportError::Timeout(target))
+                        } else {
+                            Ok(bytes::Bytes::from_static(b"original welcome"))
+                        },
+                        None,
+                    ))
                 },
             )
             .await;
@@ -881,36 +918,32 @@ mod receive_tests {
     }
 
     #[tokio::test]
-    async fn first_join_does_not_retry_without_the_original_current_timeout() {
+    async fn first_join_does_not_repeat_without_a_current_original_and_late_failure() {
         let target = catcoms_rt::PeerId::from_u64(1);
         let other = catcoms_rt::PeerId::from_u64(2);
-        for (mode, failure, original_is_current) in [
-            (JoinReceiveMode::Once, TransportError::Timeout(target), true),
+        for (retry_original, failure, admitted, original_is_current) in [
+            (false, TransportError::Timeout(target), None, true),
+            (true, TransportError::NoResponse, None, true),
             (
-                JoinReceiveMode::RetryTimeout,
+                true,
                 TransportError::NoResponse,
+                Some(std::time::Duration::from_millis(1)),
                 true,
             ),
             (
-                JoinReceiveMode::RetryTimeout,
-                TransportError::Timeout(other),
                 true,
-            ),
-            (
-                JoinReceiveMode::RetryTimeout,
-                TransportError::Timeout(target),
+                TransportError::NoResponse,
+                Some(catcoms_rt::REQUEST_TIMEOUT),
                 false,
             ),
-            (
-                JoinReceiveMode::RetryTimeout,
-                TransportError::Cancelled,
-                true,
-            ),
+            (true, TransportError::Timeout(other), None, true),
+            (true, TransportError::Timeout(target), None, false),
+            (true, TransportError::Cancelled, None, true),
         ] {
             let failure = Cell::new(Some(failure));
             let current = Cell::new(true);
             let result = request_join_wire(
-                mode,
+                retry_original,
                 target,
                 bytes::Bytes::from_static(b"original covered request"),
                 || current.get(),
@@ -918,11 +951,39 @@ mod receive_tests {
                     // The original lease or receive window can retire as the
                     // lower request produces its terminal result.
                     current.set(original_is_current);
-                    ready(Err(failure.take().expect("only the original submission")))
+                    ready((
+                        Err(failure.take().expect("only the original submission")),
+                        admitted,
+                    ))
                 },
             )
             .await;
             assert!(result.is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn first_join_repeats_one_late_admitted_no_response_with_the_original_bytes() {
+        let target = catcoms_rt::PeerId::from_u64(1);
+        let calls = Cell::new(0);
+        let wire = bytes::Bytes::from_static(b"original covered request");
+        let result = request_join_wire(
+            true,
+            target,
+            wire.clone(),
+            || true,
+            |sent| {
+                assert_eq!(sent.as_ptr(), wire.as_ptr());
+                assert_eq!(sent, wire);
+                calls.set(calls.get() + 1);
+                ready((
+                    Err(TransportError::NoResponse),
+                    Some(catcoms_rt::REQUEST_TIMEOUT),
+                ))
+            },
+        )
+        .await;
+        assert!(matches!(result, Err(TransportError::NoResponse)));
+        assert_eq!(calls.get(), 2);
     }
 }
