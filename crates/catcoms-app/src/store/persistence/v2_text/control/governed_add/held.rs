@@ -31,6 +31,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub(super) const STAGE: &str = "text.wal.stage.v1";
+pub(super) const ADD_OUTPUT_PAIR: &str = "text.add.output-pair.v1";
 const FILE_COMPARE_BYTES: usize = 8192;
 pub(super) const ADD_STAGES: [&str; 12] = [
     STAGE,
@@ -82,6 +83,11 @@ pub(super) fn require_successor_stages_absent(
             selected.as_bytes(),
         )?)?;
     }
+    require_absent(&governed_add_successor_child(
+        target,
+        ADD_OUTPUT_PAIR,
+        selected.as_bytes(),
+    )?)?;
     Ok(())
 }
 

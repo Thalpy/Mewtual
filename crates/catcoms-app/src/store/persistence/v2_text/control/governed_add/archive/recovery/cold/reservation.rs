@@ -7,10 +7,12 @@ use super::{
 use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
 use crate::store::persistence::v2_text::control::governed_add::{
     held::{
-        add_stage_path, open_remove_intent, ADD_STAGES, REMOVE_INTENT_MAX, REMOVE_STAGES, STAGE,
+        add_stage_path, open_remove_intent, ADD_OUTPUT_PAIR, ADD_STAGES, REMOVE_INTENT_MAX,
+        REMOVE_STAGES, STAGE,
     },
     request, GovernedAddFenceData, FENCE_VERSION, FRAME_BYTES, REMOVE_WAL_VERSION, WAL_TAG,
 };
+use crate::store::persistence::v2_text::io::governed_add_successor_child;
 
 impl HeldColdFounderGenesis {
     /// A complete private reservation has no governing effect while the
@@ -253,13 +255,14 @@ pub(super) fn require_no_sdk_entry(
             return Err(refused());
         }
         for name in REMOVE_STAGES {
-            let path = crate::store::persistence::v2_text::io::governed_add_successor_child(
-                target,
-                name,
-                parent.as_bytes(),
-            )?;
+            let path = governed_add_successor_child(target, name, parent.as_bytes())?;
             absent(&path)?;
         }
+        absent(&governed_add_successor_child(
+            target,
+            ADD_OUTPUT_PAIR,
+            parent.as_bytes(),
+        )?)?;
         Ok(())
     } else {
         require_successor_stages_absent(target, head)

@@ -1,7 +1,8 @@
 //! Completion-only recovery for an already stored membership step. A restarted
 //! owner never adopts a partial stage, enters a key, or resumes MLS work.
 use super::super::super::held::{
-    add_stage_path, read_removal_record, select_named_head, ADD_STAGES, REMOVE_STAGES, STAGE,
+    add_stage_path, read_removal_record, select_named_head, ADD_OUTPUT_PAIR, ADD_STAGES,
+    REMOVE_STAGES, STAGE,
 };
 use super::super::super::removal::{self, RemovalRecord};
 use super::*;
@@ -10,6 +11,7 @@ use selected_head::GovernedHeadKind;
 use std::fs::OpenOptions;
 
 mod first_response;
+mod later_response;
 pub(super) use first_response::FIRST_OUTPUT_PAIR;
 use first_response::{FirstOutputRole, ObservedLaterMembership};
 
@@ -19,12 +21,19 @@ struct CompleteStagedMembership {
     child: (PathBuf, OpenedTextControl),
     archive: (PathBuf, OpenedTextControl),
     stages: Vec<(PathBuf, OpenedTextControl)>,
-    scratch: Option<(PathBuf, OpenedTextControl)>,
+    scratch: Option<OutputCopy>,
     predecessors: CompleteStagedPredecessors,
     selected: selected_head::GovernedHeadData,
     parent_id: TextHeadIdData,
     _lease: VaultPhysicalWorkLease,
     _fee: CatalogReadReservation,
+}
+
+struct OutputCopy {
+    path: PathBuf,
+    file: OpenedTextControl,
+    // The first Add's main reservation already pays for this buffer.
+    _additional_fee: Option<CatalogReadReservation>,
 }
 
 #[expect(
@@ -96,10 +105,10 @@ impl HeldColdFounderAdd {
         let repair = match observed {
             FirstOutputRole::First(original) => Some(*original),
             FirstOutputRole::Later(original) => {
-                CompleteStagedMembership::capture(store, source, pin, caller, Some(original))?
+                CompleteStagedMembership::capture(store, source, pin, caller, Some(original), rng)?
             }
             FirstOutputRole::Absent => {
-                CompleteStagedMembership::capture(store, source, pin, caller, None)?
+                CompleteStagedMembership::capture(store, source, pin, caller, None, rng)?
             }
         };
         let Some(mut repair) = repair else {
@@ -130,6 +139,7 @@ impl CompleteStagedMembership {
         pin: [u8; 32],
         caller: &catcoms_rt::RequestCancellation,
         observed_later: Option<Box<ObservedLaterMembership>>,
+        rng: &mut dyn CryptoRngCore,
     ) -> Result<Option<Self>, AppError> {
         if caller.is_cancelled() {
             return Err(refused());
@@ -203,13 +213,48 @@ impl CompleteStagedMembership {
         let parent_id = TextHeadIdData::of_data(&parent.frame);
         let add = add_stage_path(target, selected_head::NAME, Some(parent_id))?;
         let remove = removal_stage(target, parent_id)?;
+        let copy = later_output_path(target, parent_id)?;
+        let response =
+            add_stage_path(target, super::super::super::response::NAME, Some(parent_id))?;
+        let initial_head = TextHeadIdData::of_data(promotion.head_frame);
+        let initial_archive = ArchiveHeadId::from_bytes(
+            *TextControlKindData::Archive
+                .id_data(promotion.archive_frame)
+                .as_bytes(),
+        );
+        let context = promotion.context.id_data()?;
+        let (has_add, has_remove, has_copy) =
+            (!is_absent(&add), !is_absent(&remove), !is_absent(&copy));
+        if has_remove && (has_add || has_copy) {
+            return Err(refused());
+        }
+        if !has_remove && (has_copy || (!has_add && !is_absent(&response))) {
+            return later_response::complete(
+                store,
+                source,
+                &key,
+                &trusted,
+                caller,
+                rng,
+                later_response::Original {
+                    origin,
+                    parent,
+                    parent_id,
+                    initial: (context, initial_head, initial_archive),
+                    names: (add, copy),
+                    fee,
+                    lease,
+                },
+            )
+            .map(Some);
+        }
         // Absence only means that this recovery role has nothing to finish.
         // The separate ordinary cold reader still authenticates the Head.
-        let (stage_path, kind) = match (is_absent(&add), is_absent(&remove)) {
-            (false, true) => (add, GovernedHeadKind::Add),
-            (true, false) => (remove, GovernedHeadKind::Remove),
-            (true, true) => return Ok(None),
-            (false, false) => return Err(refused()),
+        let (stage_path, kind) = match (has_add, has_remove) {
+            (true, false) => (add, GovernedHeadKind::Add),
+            (false, true) => (remove, GovernedHeadKind::Remove),
+            (false, false) => return Ok(None),
+            (true, true) => return Err(refused()),
         };
         let child = read_control(&stage_path, selected_head::FRAME_LEN)?;
         let selected = selected_head::GovernedHeadData::open_governed_data(&key, &child.frame)?;
@@ -221,7 +266,7 @@ impl CompleteStagedMembership {
                 selected.archive,
                 kind,
             )?
-            || selected.transition.context != promotion.context.id_data()?
+            || selected.transition.context != context
         {
             return Err(refused());
         }
@@ -250,19 +295,16 @@ impl CompleteStagedMembership {
             }
             GovernedHeadKind::FirstAdd => return Err(refused()),
         };
-        let initial_head = TextHeadIdData::of_data(promotion.head_frame);
-        let initial_archive = ArchiveHeadId::from_bytes(
-            *TextControlKindData::Archive
-                .id_data(promotion.archive_frame)
-                .as_bytes(),
-        );
-        let chain = RecoveredArchiveChain::capture(
+        let chain = verify_later_output_pair(
+            store,
+            source,
             &key,
-            target,
-            &child.frame,
-            &archive.frame,
-            (selected.transition.context, initial_head, initial_archive),
             &trusted,
+            (
+                (&child.frame, &archive.frame),
+                (context, initial_head, initial_archive),
+            ),
+            selected,
             || {
                 if caller.is_cancelled() {
                     return Err(refused());
@@ -271,23 +313,6 @@ impl CompleteStagedMembership {
                 require_exact_held(&head_path, &mut parent)
             },
         )?;
-        // Independently prove that the closed SDK restores to the same signed
-        // Header, epoch, state and authenticator as the replayed Core prefix.
-        // This uses retained snapshots only, outside the physical writer.
-        let sdk = PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
-            source.data(),
-            V2InstalledFounderAddData {
-                epoch: selected.transition.epoch,
-                authenticator: selected.transition.authenticator,
-                header: selected.transition.header,
-                state: selected.transition.state,
-            },
-            chain.journal.selected_admission(),
-            chain.public_steps().map(|step| step.proof_data()),
-            chain.journal.snapshot_data()?,
-            restore_admission(store)?,
-        )?;
-        drop(sdk);
         Ok(Some(Self {
             origin,
             parent,
@@ -425,15 +450,13 @@ impl CompleteStagedMembership {
                     require_recovery_copy(&mut self.scratch)?;
                     require_staged_records(&mut self.stages, &mut self.archive)?;
                 }
-                if self.selected.kind == GovernedHeadKind::Remove {
+                if let CompleteStagedPredecessors::Later(chain) = &mut self.predecessors {
                     scope.require_current(parent)?;
                     self.origin.require_named_files(source)?;
-                    let CompleteStagedPredecessors::Later(chain) = &mut self.predecessors else {
-                        return Err(refused());
-                    };
                     chain.require_predecessor_contents(target)?;
                     require_parent_competitors_absent(target, self.parent_id, self.selected.kind)?;
                     require_successor_stages_absent(target, TextHeadIdData::of_data(&child.frame))?;
+                    require_recovery_copy(&mut self.scratch)?;
                     require_staged_records(&mut self.stages, &mut self.archive)?;
                 }
                 require_exact_held(stage, child)?;
@@ -485,13 +508,50 @@ impl CompleteStagedMembership {
     }
 }
 
-fn require_recovery_copy(
-    scratch: &mut Option<(PathBuf, OpenedTextControl)>,
-) -> Result<(), AppError> {
-    if let Some((path, record)) = scratch.as_mut() {
-        require_exact_held(path, record)?;
+fn require_recovery_copy(scratch: &mut Option<OutputCopy>) -> Result<(), AppError> {
+    if let Some(copy) = scratch.as_mut() {
+        require_exact_held(&copy.path, &mut copy.file)?;
     }
     Ok(())
+}
+
+type ReplayAnchor = (TextContextIdData, TextHeadIdData, ArchiveHeadId);
+
+fn verify_later_output_pair(
+    store: &ServerStore,
+    source: &RetainedBootstrapSourceData,
+    key: &[u8; 32],
+    trusted: &GenesisPublicData<'_>,
+    ((head, archive), initial): ((&[u8], &[u8]), ReplayAnchor),
+    selected: selected_head::GovernedHeadData,
+    require_parent: impl FnMut() -> Result<(), AppError>,
+) -> Result<RecoveredArchiveChain, AppError> {
+    let chain = RecoveredArchiveChain::capture(
+        key,
+        source.original_target_data().0,
+        head,
+        archive,
+        initial,
+        trusted,
+        require_parent,
+    )?;
+    // Restore a closed SDK from the retained snapshot and compare its
+    // governing position with Core's independently verified signed chain.
+    let sdk = PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+        source.data(),
+        V2InstalledFounderAddData {
+            epoch: selected.transition.epoch,
+            authenticator: selected.transition.authenticator,
+            header: selected.transition.header,
+            state: selected.transition.state,
+        },
+        chain.journal.selected_admission(),
+        chain.public_steps().map(|step| step.proof_data()),
+        chain.journal.snapshot_data()?,
+        restore_admission(store)?,
+    )?;
+    drop(sdk);
+    Ok(chain)
 }
 
 fn verify_first_output_pair(
@@ -525,6 +585,10 @@ fn removal_stage(target: &Path, parent: TextHeadIdData) -> Result<PathBuf, AppEr
     governed_add_successor_child(target, REMOVE_STAGES[3], parent.as_bytes())
 }
 
+fn later_output_path(target: &Path, parent: TextHeadIdData) -> Result<PathBuf, AppError> {
+    governed_add_successor_child(target, ADD_OUTPUT_PAIR, parent.as_bytes())
+}
+
 fn require_parent_competitors_absent(
     target: &Path,
     parent: TextHeadIdData,
@@ -543,6 +607,9 @@ fn require_parent_competitors_absent(
             name,
             parent.as_bytes(),
         )?)?;
+    }
+    if kind == GovernedHeadKind::Remove {
+        absent(&later_output_path(target, parent)?)?;
     }
     Ok(())
 }

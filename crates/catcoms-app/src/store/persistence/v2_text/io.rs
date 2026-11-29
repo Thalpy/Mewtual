@@ -69,6 +69,7 @@ fn require_fixed_leaf(leaf: &'static str) -> Result<(), AppError> {
             | "text.add.response.v2"
             | "text.add.head-stage.v2"
             | "text.add.first-output-pair.v1"
+            | "text.add.output-pair.v1"
             | "text.remove.sdk-entry.v1"
             | "text.remove.outcome.v1"
             | "text.remove.header-attempt.v1"

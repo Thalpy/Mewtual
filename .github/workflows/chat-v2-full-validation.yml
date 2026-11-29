@@ -367,6 +367,8 @@ jobs:
                   ('native-unconfirmed-delete', 'native_text::tests::native_text_unconfirmed_delete_invalidates_the_visible_founder_message', 1),
                   ('native-recovered-add', 'native_text::tests::native_text_recovered_founder_admits_a_fresh_join_after_selected_remove', 1),
                   ('native-complete-staged-add', 'native_text::tests::native_text_cold_founder_finishes_a_complete_staged_add', 1),
+                  ('native-later-add-response', 'native_text::tests::native_text_cold_founder_recovers_later_add_from_signed_response', 1),
+                  ('native-later-add-outputs', 'native_text::tests::native_text_cold_founder_completes_exact_later_add_output_prefixes', 1),
                   ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
                   ('native-frame-capture', 'native_text::tests::native_text_founder_frame_capture_survives_transient_row_contention', 1),
                   ('native-invite-context', 'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock', 1),

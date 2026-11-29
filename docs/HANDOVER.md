@@ -317,6 +317,21 @@ replaced during admission is refused before selection, even if its
 bytes are unchanged. The focused native registry test covers that cut
 while retaining the original staged file.
 
+At `3d336edc`, all seven focused Windows native tests passed, including
+the omission schedule, both governing queue and survivor tests, signed
+nested history with live gossip parked, exact Welcome retry and both
+default same-vault rejoin cases. The first-Add recovery run at `88a2ab50`
+and connected Join run at `4ae1bc86` passed on Linux and Windows. The
+hosted scale reruns are separate from these results.
+
+Later Add recovery can rebuild the standard successor archive from the
+covered signed Response and its ten preceding original records. The
+parent-specific recovery copy covers the exact sealed output pair, so
+a repeat completes the same bytes. The final rename for any later
+membership step rechecks the held predecessor files, journal and
+opposite operation. A Remove whose signed Header never reached its
+archive still cannot be completed from the loose records.
+
 The later membership and review runs on both platforms missed at least
 the deepest offline reply by the nested-history cutoff. The signed
 ancestor fetches were still making progress. The history worker now

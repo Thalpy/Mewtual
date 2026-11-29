@@ -101,7 +101,7 @@ pub(super) fn complete_first_response(
         promotion.archive_frame,
         promotion.directory_frame,
     )?;
-    let mut stages = read_first_records(target)?;
+    let mut stages = read_add_records(target, None)?;
     let frames = original_frames(promotion.head_frame, promotion.archive_frame, &stages)?;
     let archive_len = frames.frame_bytes()?;
     let pair_len = selected_head::FRAME_LEN + archive_len;
@@ -295,7 +295,11 @@ pub(super) fn complete_first_response(
         child: (stage_path, stage.ok_or_else(refused)?),
         archive: (archive_path, archive.ok_or_else(refused)?),
         stages,
-        scratch: Some((scratch_path, scratch.ok_or_else(refused)?)),
+        scratch: Some(OutputCopy {
+            path: scratch_path,
+            file: scratch.ok_or_else(refused)?,
+            _additional_fee: None,
+        }),
         predecessors: CompleteStagedPredecessors::First(pages),
         selected,
         parent_id,
@@ -318,26 +322,35 @@ fn require_recorded_journal(
     Ok(())
 }
 
-fn require_prefix(path: &Path, original: &mut Option<OpenedTextControl>) -> Result<(), AppError> {
+pub(super) fn require_prefix(
+    path: &Path,
+    original: &mut Option<OpenedTextControl>,
+) -> Result<(), AppError> {
     match original {
         Some(prefix) => require_exact_held(path, prefix),
         None => absent(path),
     }
 }
 
-fn observe_prefix(path: &Path, maximum: usize) -> Result<Option<OpenedTextControl>, AppError> {
+pub(super) fn observe_prefix(
+    path: &Path,
+    maximum: usize,
+) -> Result<Option<OpenedTextControl>, AppError> {
     if is_absent(path) {
         return Ok(None);
     }
     read_paid_control_prefix(path, maximum).map(Some)
 }
 
-fn read_first_records(target: &Path) -> Result<Vec<(PathBuf, OpenedTextControl)>, AppError> {
+pub(super) fn read_add_records(
+    target: &Path,
+    parent: Option<TextHeadIdData>,
+) -> Result<Vec<(PathBuf, OpenedTextControl)>, AppError> {
     ADD_STAGES[..JOURNAL_RECORDS]
         .iter()
         .zip(&BODY_CAPS[2..])
         .map(|(name, &(minimum, maximum))| {
-            let path = add_stage_path(target, name, None)?;
+            let path = add_stage_path(target, name, parent)?;
             let opened = read_paid_control_prefix(&path, maximum)?;
             if opened.frame.len() < minimum {
                 return Err(refused());
@@ -347,7 +360,7 @@ fn read_first_records(target: &Path) -> Result<Vec<(PathBuf, OpenedTextControl)>
         .collect()
 }
 
-fn original_frames<'a>(
+pub(super) fn original_frames<'a>(
     parent_head: &'a [u8],
     parent_archive: &'a [u8],
     records: &'a [(PathBuf, OpenedTextControl)],
@@ -380,6 +393,23 @@ fn seal_first_outputs(
     (context, before_archive, generation): (TextContextIdData, ArchiveHeadId, u64),
     rng: &mut dyn CryptoRngCore,
 ) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), AppError> {
+    let labels = original_archive_labels(key, frames, context, before_archive)?;
+    let archive = seal_data(key, labels, frames, rng)?;
+    let head = selected_head::GovernedHeadData::after_first_archive(
+        labels,
+        id_data(&archive),
+        generation,
+    )?
+    .seal_data(key, rng)?;
+    Ok((head, archive))
+}
+
+pub(super) fn original_archive_labels(
+    key: &[u8; 32],
+    frames: &GovernedArchiveFrames<'_>,
+    context: TextContextIdData,
+    before_archive: ArchiveHeadId,
+) -> Result<GovernedArchiveLabels, AppError> {
     let outcome = outcome::open_outcome_data(key, frames.entry, frames.outcome)?;
     let (epoch, authenticator) = outcome::archive_transition_data(frames.entry, &outcome)?;
     let signature = header_signing::AddSigningParent::from_outcome(frames.outcome)?.open_raw(
@@ -394,7 +424,7 @@ fn seal_first_outputs(
         &signature,
         outcome::governing_bodies(frames.entry, &outcome)?,
     )?;
-    let labels = GovernedArchiveLabels {
+    Ok(GovernedArchiveLabels {
         context,
         before_head: TextHeadIdData::of_data(frames.parent_head),
         before_archive,
@@ -402,13 +432,5 @@ fn seal_first_outputs(
         state: header.spec().state,
         epoch,
         authenticator,
-    };
-    let archive = seal_data(key, labels, frames, rng)?;
-    let head = selected_head::GovernedHeadData::after_first_archive(
-        labels,
-        id_data(&archive),
-        generation,
-    )?
-    .seal_data(key, rng)?;
-    Ok((head, archive))
+    })
 }

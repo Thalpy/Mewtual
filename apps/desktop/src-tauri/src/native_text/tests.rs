@@ -1832,6 +1832,16 @@ async fn native_text_cold_founder_finishes_a_complete_staged_add() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_recovers_later_add_from_signed_response() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::ResponseOnlyAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_exact_later_add_output_prefixes() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::PartialOutputsAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_cold_founder_recovers_an_unentered_later_add_reservation() {
     native_text_membership_removal_reopen(MembershipAfterRemove::ReservedAdd).await;
 }
@@ -2079,6 +2089,8 @@ enum MembershipAfterRemove {
     Retired,
     NewMember,
     StagedAdd,
+    ResponseOnlyAdd,
+    PartialOutputsAdd,
     ReservedAdd,
     RejoinExchange,
     RejoinReceived,
@@ -3224,13 +3236,17 @@ async fn check_ordinary_unlock_refuses_linked_stage(
 }
 
 async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) {
-    let join_after_restart = matches!(
+    let repair_staged_add = matches!(
         scenario,
-        MembershipAfterRemove::NewMember
-            | MembershipAfterRemove::StagedAdd
-            | MembershipAfterRemove::ReservedAdd
+        MembershipAfterRemove::StagedAdd
+            | MembershipAfterRemove::ResponseOnlyAdd
+            | MembershipAfterRemove::PartialOutputsAdd
     );
-    let repair_staged_add = scenario == MembershipAfterRemove::StagedAdd;
+    let join_after_restart = repair_staged_add
+        || matches!(
+            scenario,
+            MembershipAfterRemove::NewMember | MembershipAfterRemove::ReservedAdd
+        );
     use catcoms_app::store::NativeTextInvitePacketData;
     use tauri::Listener;
 
@@ -4865,6 +4881,18 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
     assert_eq!(std::fs::read(decision_head).unwrap(), decision_empty);
     assert_eq!(std::fs::read(review_catalog).unwrap(), selected_catalog);
     if join_after_restart {
+        fn archive_paths(dir: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+                })
+                .collect()
+        }
+
         fn group_directory(dir: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
             assert!(depth < 12, "isolated fixture tree");
             if dir.join("text.add.response.v2").is_file() && dir.join("head.bin").is_file() {
@@ -4884,7 +4912,13 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             let directory = group_directory(&founder_path, 0).expect("governed founder directory");
             let head = directory.join("head.bin");
             let parent_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
-            Some((directory, std::fs::read(&head).unwrap(), parent_id))
+            let archives = archive_paths(&directory);
+            Some((
+                directory,
+                std::fs::read(&head).unwrap(),
+                parent_id,
+                archives,
+            ))
         } else {
             None
         };
@@ -4978,7 +5012,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             );
             assert!(!fence.exists() && !request.exists() && !entry.exists());
             (recovered, main, queue)
-        } else if let Some((directory, parent, parent_id)) = before {
+        } else if let Some((directory, parent, parent_id, prior_archives)) = before {
             use catcoms_storage::kept::session_id;
             let state = reopened.state::<AppState>();
             let probe = Arc::new(FirstJoinRefusalProbe {
@@ -5028,6 +5062,12 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 directory.join(name.replacen("text.add.response.v2", "text.add.head-stage.v2", 1));
             let child = std::fs::read(&stage).unwrap();
             let staged_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+            let archives = archive_paths(&directory);
+            let created: Vec<_> = archives.difference(&prior_archives).collect();
+            assert_eq!(created.len(), 1, "the exact later Add archive");
+            let archive = created[0];
+            let archived = std::fs::read(archive).unwrap();
+            let archive_id = session_id(&std::fs::File::open(archive).unwrap()).unwrap();
             assert_ne!(child, parent);
             assert_eq!(std::fs::read(&head).unwrap(), parent);
             assert_eq!(
@@ -5057,16 +5097,70 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 staged_id
             );
             assert!(!response.exists());
-            std::fs::rename(parked, response).unwrap();
+            std::fs::rename(parked, &response).unwrap();
+            let original_response = std::fs::read(&response).unwrap();
+            let copy =
+                directory.join(name.replacen("text.add.response.v2", "text.add.output-pair.v1", 1));
+            let mut copy_identity = None;
+            if scenario == MembershipAfterRemove::ResponseOnlyAdd {
+                // Keep the eleven exact journal files and reproduce the
+                // cut after Response but before either canonical output.
+                std::fs::remove_file(&stage).unwrap();
+                std::fs::remove_file(archive).unwrap();
+                assert!(!copy.exists());
+            } else if scenario == MembershipAfterRemove::PartialOutputsAdd {
+                // The copy had already been covered. Both named outputs
+                // must be finished from its exact prefixes after reopen.
+                let mut pair = child.clone();
+                pair.extend_from_slice(&archived);
+                std::fs::write(&copy, &pair).unwrap();
+                std::fs::write(&stage, &child[..child.len() / 2]).unwrap();
+                let mut bad_prefix = archived[..archived.len() / 2].to_vec();
+                bad_prefix[0] ^= 1;
+                std::fs::write(archive, &bad_prefix).unwrap();
+                {
+                    let (blocked, main, queue) = app(founder_path.clone(), None, true);
+                    let reply = invoke(&main, "1", SECRET);
+                    run(&queue).await;
+                    refused(reply.await.unwrap());
+                    let state = blocked.state::<AppState>();
+                    assert!(state.store.lock().await.is_none());
+                    assert!(state.servers.lock().await.is_empty());
+                }
+                wait_for_first_add_vault_release(&founder_path).await;
+                assert_eq!(std::fs::read(&head).unwrap(), parent);
+                assert_eq!(std::fs::read(&stage).unwrap(), &child[..child.len() / 2]);
+                assert_eq!(std::fs::read(archive).unwrap(), bad_prefix);
+                assert_eq!(std::fs::read(&copy).unwrap(), pair);
+                std::fs::write(archive, &archived[..archived.len() / 2]).unwrap();
+                copy_identity = Some(session_id(&std::fs::File::open(&copy).unwrap()).unwrap());
+            }
 
             let (recovered, main, queue) = app(founder_path.clone(), None, true);
             unlock_current(&recovered, &main, &queue).await;
             assert!(!stage.exists());
-            assert_eq!(std::fs::read(&head).unwrap(), child);
-            assert_eq!(
-                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
-                staged_id
-            );
+            assert_eq!(std::fs::read(&response).unwrap(), original_response);
+            if scenario == MembershipAfterRemove::ResponseOnlyAdd {
+                assert!(copy.is_file());
+                assert_ne!(std::fs::read(&head).unwrap(), parent);
+            } else {
+                assert_eq!(std::fs::read(&head).unwrap(), child);
+                assert_eq!(std::fs::read(archive).unwrap(), archived);
+                assert_eq!(
+                    session_id(&std::fs::File::open(archive).unwrap()).unwrap(),
+                    archive_id
+                );
+                if let Some(original) = copy_identity {
+                    assert_eq!(
+                        session_id(&std::fs::File::open(&copy).unwrap()).unwrap(),
+                        original
+                    );
+                }
+                assert_eq!(
+                    session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                    staged_id
+                );
+            }
             (recovered, main, queue)
         } else {
             (reopened, main, queue)

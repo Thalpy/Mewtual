@@ -349,7 +349,11 @@ fn require_no_add(target: &Path, parent: TextHeadIdData) -> Result<(), AppError>
             parent.as_bytes(),
         )?)?;
     }
-    Ok(())
+    require_absent(&governed_add_successor_child(
+        target,
+        ADD_OUTPUT_PAIR,
+        parent.as_bytes(),
+    )?)
 }
 
 fn require_inventory(

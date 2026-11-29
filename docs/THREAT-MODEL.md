@@ -310,6 +310,15 @@ receipt and cannot start transport, prefix selection or publication.
 
 Cold founder startup can complete a fully staged first Add, later Add or Remove after vault
 authentication and replay under the original pin. It retains and rechecks
+the new and previous named files throughout selection. After a later Add's
+signed Response is covered, the same startup can reconstruct its outputs
+from the eleven matched journal roles. It binds a sealed recovery copy to
+the exact encrypted parent and verifies the signed Core chain and a closed
+MLS snapshot before any output write. A complete conflicting copy or an
+unexplained Stage is held for recovery. An admitted Remove without a
+durable signed archive still requires recovery.
+
+For fully staged membership, startup checks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching
 Core prefix before selecting the exact staged Head. Recovery draws no new

@@ -926,6 +926,13 @@ impl PreparedColdGovernedAdd {
         through: Stage,
     ) -> Result<(), AppError> {
         let target = scope.directory_data().0;
+        if let Some(parent) = self.stage_parent {
+            require_absent(&governed_add_successor_child(
+                target,
+                ADD_OUTPUT_PAIR,
+                parent.as_bytes(),
+            )?)?;
+        }
         for name in REMOVE_STAGES {
             require_absent(&governed_add_successor_child(
                 target,

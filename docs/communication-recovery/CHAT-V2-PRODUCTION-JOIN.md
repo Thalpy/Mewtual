@@ -360,6 +360,17 @@ conflicting journal is preserved and refuses startup. Existing members use
 the separately authorized delivery and durable installation of the successor
 Commit.
 
+Cold startup can also recover a later Add from its complete, signed
+Response and the exact eleven original journal files. It verifies the
+signed governing chain and independently restores the same closed MLS
+snapshot. A recovery copy named by the encrypted parent Head ID covers the
+exact sealed successor Head and existing-format archive before either
+canonical output is written. It can finish an exact prefix of either file
+from that copy. Each output is synced, with Stage covered before the
+archive and both covered before replacing Head. The final selection checks
+the original parent, journal, archive, Stage and competing-operation
+negatives again. The original signed Welcome remains the join result.
+
 The closed founder SDK can be reopened from a later Add snapshot using the
 complete governing prefix and the original bootstrap genesis. It checks the
 selected Header and Admission, the resulting state commitment and epoch, the
