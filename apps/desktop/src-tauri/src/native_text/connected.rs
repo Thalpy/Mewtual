@@ -947,18 +947,23 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         })
         .await;
         #[cfg(test)]
-        governing_trace(source, "apply", apply_start, &result);
+        {
+            // Wake the exact row's fixture as soon as durable apply returns.
+            // The normal renderer event can still wait on UI and Store guards.
+            if let Ok((Ok((selected, _)), _)) = &result {
+                source
+                    .member_work
+                    .last_governing_selection
+                    .send_replace(Some(server_table::GoverningSelection {
+                        generation: source.generation,
+                        position: *selected,
+                        selected_at: SystemClock.monotonic_ms(),
+                    }));
+            }
+            governing_trace(source, "apply", apply_start, &result);
+        }
         match result {
             Ok((Ok((_selected, removed)), _)) => {
-                #[cfg(test)]
-                {
-                    *source.member_work.last_governing_selection.lock().unwrap() =
-                        Some(server_table::GoverningSelection {
-                            generation: source.generation,
-                            position: _selected,
-                            selected_at: SystemClock.monotonic_ms(),
-                        });
-                }
                 source.notify_membership(app, &state, removed).await;
                 if !removed && !source.publication_idle.load(Ordering::SeqCst) {
                     source.member_work.publication_wake.notify_one();
@@ -1394,10 +1399,58 @@ async fn serve<R: tauri::Runtime>(
         if !responder.is_current() {
             continue;
         }
-        let Some(local) = source.member_work.foreground(source.scope.clone()).await else {
-            return;
+        #[cfg(test)]
+        let probe = state
+            .native_text
+            .founder_join_capture_probe
+            .lock()
+            .unwrap()
+            .take();
+        let captured = loop {
+            let local = tokio::select! {
+                biased;
+                _ = responder.cancelled() => break None,
+                local = source.member_work.foreground(source.negative()) => local,
+            };
+            let Some(local) = local else {
+                return;
+            };
+            #[cfg(test)]
+            if let Some(probe) = &probe {
+                tokio::select! {
+                    biased;
+                    _ = responder.cancelled() => break None,
+                    _ = probe.before.wait_once() => {}
+                }
+            }
+            let prepared = tokio::select! {
+                biased;
+                _ = responder.cancelled() => break None,
+                prepared = source.try_capture_founder(&state) => prepared,
+            };
+            match prepared {
+                Ok(prepared) if responder.is_current() => break Some((local, prepared)),
+                Err(AttachFounder::Contended) => {
+                    // This attempt never entered App. Retain the actual
+                    // responder and its original lifetime, but release the
+                    // row before waiting so another operation can progress.
+                    drop(local);
+                    #[cfg(test)]
+                    if let Some(probe) = &probe {
+                        probe.busy.notify_one();
+                    }
+                    let mut scope = source.negative();
+                    tokio::select! {
+                        biased;
+                        _ = responder.cancelled() => break None,
+                        _ = scope.cancelled() => return,
+                        _ = SystemClock.sleep(std::time::Duration::from_millis(100)) => {}
+                    }
+                }
+                _ => break None,
+            }
         };
-        let Some(prepared) = source.capture(&state).await else {
+        let Some((local, prepared)) = captured else {
             continue;
         };
         let scope = source.scope.clone();

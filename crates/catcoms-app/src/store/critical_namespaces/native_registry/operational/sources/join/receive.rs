@@ -1018,6 +1018,24 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         })
     }
 
+    /// Recheck the actual governing selection in the native acceptance
+    /// fixture using the same paid physical proof as a governing exchange.
+    /// The worker's wake or cached result is never the read's authority.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn checked_governing_position_for_test(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+    ) -> Result<(OwnerHeaderId, u64), V2MemberSaveRefusal> {
+        self.with_governing_receiver(selection, caller, |source| {
+            source
+                .node
+                .member_add_request_data(source.prefix)
+                .map(|request| request.parent_data())
+                .map_err(|_| V2MemberSaveRefusal::Unavailable)
+        })
+    }
+
     fn with_member_receiver<T>(
         &self,
         selection: &NativeTextJoinedRowSelection,

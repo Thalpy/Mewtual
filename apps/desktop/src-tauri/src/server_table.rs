@@ -99,7 +99,7 @@ pub(super) struct NativeMemberWork {
     pub(super) publication_wake: tokio::sync::Notify,
     pub(super) worker_generation: AtomicU64,
     #[cfg(test)]
-    pub(super) last_governing_selection: StdMutex<Option<GoverningSelection>>,
+    pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
@@ -134,7 +134,7 @@ impl NativeMemberWork {
             publication_wake: tokio::sync::Notify::new(),
             worker_generation: AtomicU64::new(0),
             #[cfg(test)]
-            last_governing_selection: StdMutex::new(None),
+            last_governing_selection: tokio::sync::watch::Sender::new(None),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),

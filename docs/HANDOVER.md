@@ -136,6 +136,17 @@ With that obstruction removed, startup kept the original selected Head
 file. The original invite and saved request then joined successfully.
 The focused Windows run also passed both first-Add recovery controls.
 
+An admitted founder Join now keeps its original TCP responder through a
+transient local capture refusal. It releases the row before retrying,
+stops with the original request or native session, and enters the App
+handler once. The focused Windows native test held the actual server
+table and required the signed Welcome from one TCP request.
+The scale fixture now wakes from the worker's successful apply on the
+exact row, then independently reads the signed Head and epoch from the
+mounted selection. The original deadline still applies. The Windows
+delayed-governing-reply test passed with that readback path. The larger
+scenarios still need to pass their membership and history phases.
+
 ## Selected reply history after same-device rejoin
 
 A solo A2 reopen can render a previously selected A1 reply even when its

@@ -646,6 +646,11 @@ and all later or competing stages. It removes the Request before the
 Fence and covers each removal. The joiner can retry the same original
 packet while the invite is valid. A possible SDK Entry without a
 complete staged child and early Remove recovery remain open.
+The founder keeps an already admitted TCP Join request when native row
+capture is briefly busy. It releases the local permit before retrying
+under the same request lifetime and native session. The App receives
+the original request once capture succeeds.
+
 Add and Remove check the same membership epoch bound as cold replay before
 covering a successor intent. Both writers can select epoch 64.
 

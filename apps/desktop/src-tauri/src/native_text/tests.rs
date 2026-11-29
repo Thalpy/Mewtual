@@ -78,6 +78,11 @@ pub(super) struct FounderStartupProbe {
     pub(super) join_ready: Notify,
 }
 
+pub(super) struct FounderJoinCaptureProbe {
+    pub(super) before: Arc<AdmissionBarrier>,
+    pub(super) busy: Notify,
+}
+
 pub(super) struct FounderGoverningReplyProbe {
     pub(super) peer: catcoms_rt::PeerId,
     pub(super) hold: Arc<AdmissionBarrier>,
@@ -6043,9 +6048,15 @@ async fn native_text_cold_founder_recovers_an_unentered_first_add_reservation() 
     }
 }
 
+#[tokio::test]
+async fn native_text_founder_keeps_original_join_during_table_contention() {
+    first_add_welcome_retry(FirstWelcomeCase::CaptureBusy).await;
+}
+
 #[derive(Clone, Copy)]
 enum FirstWelcomeCase {
     Lock,
+    CaptureBusy,
     Staged,
     ColdTransfer,
     Reserved { request_unlinked: bool },
@@ -6203,10 +6214,40 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
     .unwrap()
     .unwrap();
     let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
-    let original = send().await.unwrap();
+    let original = if matches!(case, FirstWelcomeCase::CaptureBusy) {
+        let probe = Arc::new(FounderJoinCaptureProbe {
+            before: AdmissionBarrier::new(),
+            busy: Notify::new(),
+        });
+        *state.native_text.founder_join_capture_probe.lock().unwrap() = Some(probe.clone());
+        let release_table = async {
+            timeout(Duration::from_secs(4), probe.before.arrived.notified())
+                .await
+                .expect("the original TCP request reached native capture");
+            let table = state.servers.lock().await;
+            probe.before.release.notify_one();
+            timeout(Duration::from_secs(4), probe.busy.notified())
+                .await
+                .expect("native capture observed the held table");
+            drop(table);
+        };
+        let (reply, ()) = tokio::join!(send(), release_table);
+        reply.expect("the same request receives its Welcome after native contention")
+    } else {
+        send().await.unwrap()
+    };
     request
         .validate_first_join_delivery_data(&original)
         .unwrap();
+
+    if matches!(case, FirstWelcomeCase::CaptureBusy) {
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(close);
+        return;
+    }
 
     if let Some((directory, parent)) = parent {
         let close = register_vault_close(&state).await.unwrap();

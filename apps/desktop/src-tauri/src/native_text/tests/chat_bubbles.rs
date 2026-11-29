@@ -123,17 +123,6 @@ impl Desktop {
         use connected::JoinedCaptureRefusal;
         use V2MemberSaveRefusal as Refusal;
         let mut last = None;
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let changed = wake.clone();
-        let server = self.row["server"].clone();
-        let context = self.row["context"].clone();
-        let listener = self.app.listen_any("chat-v2-membership", move |event| {
-            if serde_json::from_str::<Value>(event.payload())
-                .is_ok_and(|change| change["server"] == server && change["context"] == context)
-            {
-                changed.notify_one();
-            }
-        });
         let deadline = SystemClock
             .monotonic_ms()
             .saturating_add(LOCAL_SELECTION.as_millis() as u64);
@@ -148,15 +137,17 @@ impl Desktop {
         .await
         .expect("the exact installed row is captured within the readback deadline");
         let original = source.member_work();
-        let last_native = || {
-            original
-                .last_governing_selection
-                .lock()
-                .ok()
-                .and_then(|value| value.filter(|observation| observation.generation == generation))
-        };
+        let mut selection_wake = original.last_governing_selection.subscribe();
+        let last_native =
+            |wake: &tokio::sync::watch::Receiver<Option<server_table::GoverningSelection>>| {
+                wake.borrow()
+                    .filter(|observation| observation.generation == generation)
+            };
         let selected = timeout(remaining(), async {
             loop {
+                // Only clear wakes that precede this inspection. An apply
+                // during the proof wakes another checked read immediately.
+                selection_wake.borrow_and_update();
                 let scope = source.negative();
                 let permit = source
                     .member_work()
@@ -167,9 +158,7 @@ impl Desktop {
                     Ok((prepared, row)) if !prepared.is_capture_busy_cached() => {
                         tauri::async_runtime::spawn_blocking(move || {
                             let _permit = permit;
-                            prepared
-                                .member_add_request_data(&row, &scope)
-                                .map(|request| request.parent_data())
+                            prepared.checked_governing_position_for_test(&row, &scope)
                         })
                         .await
                         .unwrap()
@@ -189,12 +178,12 @@ impl Desktop {
                         return head;
                     }
                 }
-                let native = last_native();
+                let native = last_native(&selection_wake);
                 let retry_own_cut = matches!(observed, Err(Refusal::Busy))
                     && native.is_some_and(|observation| observation.position.1 >= epoch);
                 last = Some(observed);
                 // Each inspection needs the real row permit and disk proof.
-                // Observe the worker's notice first. Under scale load the
+                // Observe the original worker's apply wake first. Under scale load the
                 // disk proof can take longer than a two-second fallback and
                 // queue ahead of the very Add the fixture is waiting for.
                 let fallback = if retry_own_cut {
@@ -206,13 +195,12 @@ impl Desktop {
                         .clamp(150, 8_000)
                 };
                 tokio::select! {
-                    _ = wake.notified() => {}
+                    _ = selection_wake.changed() => {}
                     _ = SystemClock.sleep(Duration::from_millis(fallback)) => {}
                 }
             }
         })
         .await;
-        self.app.unlisten(listener);
         if let Ok(head) = selected {
             return head;
         }
@@ -228,8 +216,8 @@ impl Desktop {
         .await;
         let id = self.row["server"].as_u64().unwrap();
         let worker = original.worker_generation.load(Ordering::SeqCst);
-        let native =
-            last_native().map(|observation| (observation.position, observation.selected_at));
+        let native = last_native(&selection_wake)
+            .map(|observation| (observation.position, observation.selected_at));
         panic!(
             "{peer_label} could not prove epoch {epoch} for row {id} by {deadline} ms, last checked {last:?}, \
              worker last selected {native:?}, original governing route {route:?}, worker generation {worker}, local row {:p}",
