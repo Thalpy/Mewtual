@@ -299,15 +299,20 @@ key operation can finish its own Pending or Outcome under its actual
 retained entry permit after revocation. The old caller receives no
 receipt and cannot start transport, prefix selection or publication.
 
-Cold founder startup can complete a fully staged later Add only after vault
+Cold founder startup can complete a fully staged first or later Add only after vault
 authentication and replay under the original pin. It retains and rechecks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching
 Core prefix before selecting the exact staged Head. Recovery draws no new
 keys and issues no Welcome or live Source before durable selection. Missing,
-replaced or conflicting journal files refuse startup and are preserved.
-Early torn journal recovery and the first Add remain outside this recovery
-path.
+replaced or conflicting journal files refuse staged selection and are preserved.
+For the first Add the exact generation-1 Head and initial pages must
+agree with the sealed promotion seed, and the final pre-rename check
+requires the original unsuffixed Stage and journal files. An already
+selected first Add continues to authenticate its self-contained journal
+from the archive. The covering flush adds no new source of authority.
+Early torn journal recovery and new first-Add execution on cold start
+remain outside this path.
 
 A saved rejoin request commits to the exact prior Remove Header, its target
 Admission and the removal epoch. Its new prejoin provider contains only

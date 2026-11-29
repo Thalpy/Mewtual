@@ -1,4 +1,4 @@
-//! Completion-only recovery for an already stored later Add. A restarted
+//! Completion-only recovery for an already stored Add. A restarted
 //! owner never adopts a partial stage, enters a key, or resumes MLS work.
 use super::super::super::held::{add_stage_path, select_named_head, ADD_STAGES, REMOVE_STAGES};
 use super::*;
@@ -11,15 +11,24 @@ struct CompleteStagedAdd {
     child: (PathBuf, OpenedTextControl),
     archive: (PathBuf, OpenedTextControl),
     stages: Vec<(PathBuf, OpenedTextControl)>,
-    chain: RecoveredArchiveChain,
+    predecessors: CompleteStagedPredecessors,
     selected: selected_head::GovernedHeadData,
     parent_id: TextHeadIdData,
     _lease: VaultPhysicalWorkLease,
     _fee: CatalogReadReservation,
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "The completion reservation includes the full inline predecessor proof."
+)]
+enum CompleteStagedPredecessors {
+    First(ColdFounderGenesisPages),
+    Later(RecoveredArchiveChain),
+}
+
 impl HeldColdFounderAdd {
-    /// An authenticated later Add already named by Head can be the result
+    /// An authenticated Add already named by Head can be the result
     /// of an interrupted rename. Cover those same named objects before
     /// startup exposes the recovered row. No stage is recreated.
     pub(in crate::store) fn cover_selected_add_startup(
@@ -28,9 +37,15 @@ impl HeldColdFounderAdd {
         source: &RetainedBootstrapSourceData,
         caller: &catcoms_rt::RequestCancellation,
     ) -> Result<(), AppError> {
-        if self.files.selected.kind != selected_head::GovernedHeadKind::Add {
-            return Ok(());
-        }
+        // The warm first Add uses the base journal names. Later Adds share
+        // the exact encrypted predecessor digest as their name suffix.
+        let stage_parent = match self.files.selected.kind {
+            selected_head::GovernedHeadKind::FirstAdd => None,
+            selected_head::GovernedHeadKind::Add => {
+                Some(self.files.selected.transition.before_head)
+            }
+            selected_head::GovernedHeadKind::Remove => return Ok(()),
+        };
         self.files.origin.original.require_same_original(source)?;
         self.core.as_ref().ok_or_else(refused)?;
         let parent = (
@@ -52,11 +67,7 @@ impl HeldColdFounderAdd {
             files.origin.require_named_files(source)?;
             files.require_named_parent(source)?;
             require_successor_stages_absent(target, parent.1)?;
-            let previous_stage = add_stage_path(
-                target,
-                selected_head::NAME,
-                Some(files.selected.transition.before_head),
-            )?;
+            let previous_stage = add_stage_path(target, selected_head::NAME, stage_parent)?;
             absent(&previous_stage)?;
             scope.require_live_cached(parent)
         };
@@ -100,10 +111,12 @@ impl CompleteStagedAdd {
             .ok_or_else(refused)?
             .pending
             .pool;
+        // Charge the archive, its plaintext and the exact original journals
+        // alongside replay. First Add also holds the initial selected pages.
         const FEE: usize = RecoveredArchiveChain::invoice_bytes()
             + 5 * (MAX_BYTES + 1)
-            + 18 * MAX_TEXT_PATH
-            + 4 * SEED_FRAME_LIMIT
+            + 22 * MAX_TEXT_PATH
+            + 8 * SEED_FRAME_LIMIT
             + 4 * std::mem::size_of::<CompleteStagedAdd>();
         let fee = pool.try_reserve(FEE)?;
         fee.validate(pool, FEE)?;
@@ -115,10 +128,27 @@ impl CompleteStagedAdd {
             header: genesis.header_data(),
             image: genesis.image_data(),
         };
+        let target = source.original_target_data().0;
+        let first_stage = add_stage_path(target, selected_head::NAME, None)?;
+        // A present base journal must pass the first-Add proof. It cannot
+        // fall through to a different successor if it is partial or invalid.
+        if !matches!(fs::symlink_metadata(&first_stage),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+        {
+            let child = read_control(&first_stage, selected_head::FRAME_LEN)?;
+            return Self::capture_first(
+                store,
+                source,
+                pin,
+                &trusted,
+                (first_stage, child),
+                (fee, lease),
+            )
+            .map(Some);
+        }
         let opened = OpenedColdFounderOrigin::capture(store, source, pin, &trusted)?;
         let (mut origin, key, plain) = (opened.retained, opened.key, opened.plain);
         let promotion = parse_data(&plain)?;
-        let target = source.original_target_data().0;
         let head_path = fixed_child(target, "head.bin")?;
         let mut parent = read_control(&head_path, selected_head::FRAME_LEN)?;
         let parent_id = TextHeadIdData::of_data(&parent.frame);
@@ -154,32 +184,7 @@ impl CompleteStagedAdd {
         if frames.parent_head != parent.frame.as_slice() {
             return Err(refused());
         }
-        let raw = [
-            frames.fence,
-            frames.request,
-            frames.entry,
-            frames.outcome,
-            frames.header_attempt,
-            frames.raw_header,
-            frames.governing,
-            frames.welcome_intent,
-            frames.welcome_attempt,
-            frames.raw_welcome,
-            frames.response,
-        ];
-        let mut stages = Vec::with_capacity(raw.len());
-        for (name, bytes) in ADD_STAGES[..raw.len()].iter().zip(raw) {
-            let path = add_stage_path(target, name, Some(parent_id))?;
-            let record = read_control_into(
-                &path,
-                bytes.len(),
-                &mut Some(Zeroizing::new(Vec::with_capacity(bytes.len() + 1))),
-            )?;
-            if record.frame.as_slice() != bytes {
-                return Err(refused());
-            }
-            stages.push((path, record));
-        }
+        let stages = capture_add_records(target, Some(parent_id), &frames)?;
         drop(clear);
         let initial_head = TextHeadIdData::of_data(promotion.head_frame);
         let initial_archive = ArchiveHeadId::from_bytes(
@@ -225,12 +230,96 @@ impl CompleteStagedAdd {
             child: (stage_path, child),
             archive: (archive_path, archive),
             stages,
-            chain,
+            predecessors: CompleteStagedPredecessors::Later(chain),
             selected,
             parent_id,
             _lease: lease,
             _fee: fee,
         }))
+    }
+
+    fn capture_first(
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        pin: [u8; 32],
+        trusted: &GenesisPublicData<'_>,
+        mut child: (PathBuf, OpenedTextControl),
+        (fee, lease): (CatalogReadReservation, VaultPhysicalWorkLease),
+    ) -> Result<Self, AppError> {
+        let opened = OpenedColdFounderOrigin::capture_with_first_stage(
+            store,
+            source,
+            pin,
+            trusted,
+            Some(&mut child.1),
+        )?;
+        let (origin, key, plain) = (opened.retained, opened.key, opened.plain);
+        let promotion = parse_data(&plain)?;
+        let target = source.original_target_data().0;
+        let head_path = fixed_child(target, "head.bin")?;
+        let parent = read_control(&head_path, promotion.head_frame.len())?;
+        if parent.frame.as_slice() != promotion.head_frame {
+            return Err(refused());
+        }
+        let parent_id = TextHeadIdData::of_data(&parent.frame);
+        let manifest = source.data().view_data().context.spec_data().manifest;
+        let initial = validate_initial_outputs(&key, &promotion, trusted, manifest)?;
+        let pages = ColdFounderGenesisPages::capture(
+            target,
+            initial,
+            promotion.archive_frame,
+            promotion.directory_frame,
+        )?;
+        let selected = selected_head::GovernedHeadData::open_data(&key, &child.1.frame)?;
+        let archive_path = archive_child(target, selected.archive.as_bytes())?;
+        let archive = read_control_into(
+            &archive_path,
+            MAX_BYTES,
+            &mut Some(Zeroizing::new(Vec::with_capacity(MAX_BYTES + 1))),
+        )?;
+        let recovered = authenticate_selected(
+            &key,
+            &child.1.frame,
+            &archive.frame,
+            promotion.context.id_data()?,
+            trusted,
+        )?;
+        let clear = open_data(&key, selected.archive, &archive.frame)?;
+        let (_, frames) = decode_data(&clear)?;
+        if frames.parent_head != promotion.head_frame
+            || frames.parent_archive != promotion.archive_frame
+        {
+            return Err(refused());
+        }
+        let stages = capture_add_records(target, None, &frames)?;
+        drop(clear);
+        let transition = selected.transition;
+        let sdk = PreparedV2FounderRecoveredAdd::restore_from_bootstrap(
+            source.data(),
+            V2InstalledFounderAddData {
+                epoch: transition.epoch,
+                authenticator: transition.authenticator,
+                header: transition.header,
+                state: transition.state,
+            },
+            &recovered.header,
+            recovered.image_data()?,
+            recovered.snapshot_data()?,
+            restore_admission(store)?,
+        )?;
+        drop(sdk);
+        Ok(Self {
+            origin,
+            parent,
+            child,
+            archive: (archive_path, archive),
+            stages,
+            predecessors: CompleteStagedPredecessors::First(pages),
+            selected,
+            parent_id,
+            _lease: lease,
+            _fee: fee,
+        })
     }
 
     fn cover_selection(
@@ -272,6 +361,17 @@ impl CompleteStagedAdd {
             &mut self.parent,
             &mut entered,
             || {
+                if let CompleteStagedPredecessors::First(pages) = &mut self.predecessors {
+                    // The last checked edge still owns the same original
+                    // Stage, parent pages, archive and every journal file.
+                    scope.require_current(parent)?;
+                    self.origin
+                        .require_named_files_with_first_stage(source, Some(child))?;
+                    pages.require_named()?;
+                    require_successor_stages_absent(target, self.parent_id)?;
+                    require_successor_stages_absent(target, TextHeadIdData::of_data(&child.frame))?;
+                    require_staged_records(&mut self.stages, &mut self.archive)?;
+                }
                 require_exact_held(stage, child)?;
                 scope.require_live_cached(parent)
             },
@@ -289,22 +389,32 @@ impl CompleteStagedAdd {
     ) -> Result<(), AppError> {
         let parent = (self.selected.transition.context, self.parent_id);
         scope.require_current(parent)?;
-        self.origin.require_named_files(source)?;
+        let first_stage = match self.predecessors {
+            CompleteStagedPredecessors::First(_) if !selected => Some(&mut self.child.1),
+            _ => None,
+        };
+        self.origin
+            .require_named_files_with_first_stage(source, first_stage)?;
         let target = scope.directory_data().0;
-        self.chain.require_predecessor_contents(target)?;
+        match &mut self.predecessors {
+            CompleteStagedPredecessors::First(pages) => {
+                pages.require_named()?;
+                require_successor_stages_absent(target, self.parent_id)?;
+            }
+            CompleteStagedPredecessors::Later(chain) => {
+                chain.require_predecessor_contents(target)?;
+                for name in REMOVE_STAGES {
+                    absent(&governed_add_successor_child(
+                        target,
+                        name,
+                        self.parent_id.as_bytes(),
+                    )?)?;
+                }
+            }
+        }
         let next = TextHeadIdData::of_data(&self.child.1.frame);
         require_successor_stages_absent(target, next)?;
-        for name in REMOVE_STAGES {
-            absent(&governed_add_successor_child(
-                target,
-                name,
-                self.parent_id.as_bytes(),
-            )?)?;
-        }
-        for (path, record) in &mut self.stages {
-            require_exact_held(path, record)?;
-        }
-        require_exact_held(&self.archive.0, &mut self.archive.1)?;
+        require_staged_records(&mut self.stages, &mut self.archive)?;
         if selected {
             absent(&self.child.0)?;
             require_exact_held(head, &mut self.child.1)?;
@@ -314,6 +424,50 @@ impl CompleteStagedAdd {
         }
         scope.require_live_cached(parent)
     }
+}
+
+fn require_staged_records(
+    stages: &mut [(PathBuf, OpenedTextControl)],
+    archive: &mut (PathBuf, OpenedTextControl),
+) -> Result<(), AppError> {
+    for (path, record) in stages.iter_mut().chain(std::iter::once(archive)) {
+        require_exact_held(path, record)?;
+    }
+    Ok(())
+}
+
+fn capture_add_records(
+    target: &Path,
+    parent: Option<TextHeadIdData>,
+    frames: &GovernedArchiveFrames<'_>,
+) -> Result<Vec<(PathBuf, OpenedTextControl)>, AppError> {
+    let raw = [
+        frames.fence,
+        frames.request,
+        frames.entry,
+        frames.outcome,
+        frames.header_attempt,
+        frames.raw_header,
+        frames.governing,
+        frames.welcome_intent,
+        frames.welcome_attempt,
+        frames.raw_welcome,
+        frames.response,
+    ];
+    let mut stages = Vec::with_capacity(raw.len());
+    for (name, bytes) in ADD_STAGES[..raw.len()].iter().zip(raw) {
+        let path = add_stage_path(target, name, parent)?;
+        let record = read_control_into(
+            &path,
+            bytes.len(),
+            &mut Some(Zeroizing::new(Vec::with_capacity(bytes.len() + 1))),
+        )?;
+        if record.frame.as_slice() != bytes {
+            return Err(refused());
+        }
+        stages.push((path, record));
+    }
+    Ok(stages)
 }
 
 fn absent(path: &Path) -> Result<(), AppError> {

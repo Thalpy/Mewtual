@@ -388,6 +388,10 @@ jobs:
                   'native-founder-welcome-retry',
                   'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock',
                   1,
+              ), (
+                  'native-founder-first-add-repair',
+                  'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add',
+                  1,
               )] + membership
           elif scope == 'native-bubbles':
               cases = [

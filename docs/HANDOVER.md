@@ -17,7 +17,26 @@ empty history. Retrying the same token after restoring the original
 files saved one new message at epoch zero. A second reopen recovered
 its exact receipt. The focused Windows run also passed post-Remove
 founder recovery and the native admitted-write versus lock ordering.
-Cold first-invite issuance, first Add, and publication remain open.
+The same focused founder restart checks passed on Linux and Windows CI
+at `d11677eb`.
+
+Cold startup can also finish the original Head rename after a complete
+warm first Add. It checks the held genesis Head and pages, original pin
+and sealed source, each named Add record, the archive and the original
+unsuffixed Head stage. The archive replays through the signed first Add,
+and the closed MLS restore must agree with the replay before any flush
+or rename. When Head already selects the first Add, startup can cover
+the named Head and its self-contained original archive. Cold first-invite
+issuance, fresh first Add execution and publication from epoch zero
+remain open.
+
+The Windows native fixture recreates the pre-rename cut from a real
+warm TCP Add. It checks that missing original response bytes prevent
+startup without moving the Stage, then restores the file and verifies
+the same child file becomes Head, the two-member roster is available,
+and the same TCP request returns the exact stored Welcome. The focused
+later-Add recovery and the existing native lock and Welcome retry also
+passed.
 
 ## Chat V2 discovery and empty outbox scheduling
 
@@ -35,6 +54,11 @@ still wake the worker, and the 15-second scan covers missed notifications
 and uncertain saves. The Windows native governing bridge passed with
 the original TCP Add and its idle wake check. The existing native test
 also passed with a confirmed save waking that idle worker.
+
+At `37c8708a`, both operating systems missed the five-client bridge and
+nested-history deadlines. The five-client bridge had passed on both at
+`ba3c9619`. The 20- and 50-member runs still stopped before partition
+during governing catch-up, in attempts to advance to epoch 7 or 8.
 
 The Windows native join regression passed at ba3c9619. It recovered the
 original joined row, returned the same saved receipt after reopen and

@@ -5601,6 +5601,15 @@ async fn native_text_expired_preview_reproves_the_original_pending_after_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_connected_join_retries_original_welcome_after_authenticated_unlock() {
+    first_add_welcome_retry(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_finishes_a_complete_first_add() {
+    first_add_welcome_retry(true).await;
+}
+
+async fn first_add_welcome_retry(repair_stage: bool) {
     use catcoms_rt::{MeshTransport, ProtocolId, TransportError, CHAT_V2_JOIN_KIND};
     use catcoms_sync::{DirectJoinLimits, PreparedV2JoinRequest};
 
@@ -5614,8 +5623,8 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (app, main, queue) = app(path.clone(), None, true);
-    unlock_current(&app, &main, &queue).await;
+    let (founder_app, main, queue) = app(path.clone(), None, true);
+    unlock_current(&founder_app, &main, &queue).await;
     assert!(path
         .join("chat-critical-namespaces.joined-pin.index")
         .is_file());
@@ -5623,7 +5632,12 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
     run(&queue).await;
     let found = found_value(found.await.unwrap());
     let id = found["server"].as_u64().unwrap();
-    let state = app.state::<AppState>();
+    let state = founder_app.state::<AppState>();
+    let parent = repair_stage.then(|| {
+        let directory = first_add_fixture_directory(&path, 0).unwrap();
+        let head = std::fs::read(directory.join("head.bin")).unwrap();
+        (directory, head)
+    });
     let mint = || {
         invite_command(
             &main,
@@ -5709,15 +5723,9 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
     let peer = std::str::from_utf8(read_field(&mut route)).unwrap();
     read_field(&mut route);
     let port = u16::from_be_bytes(route[2..4].try_into().unwrap());
+    let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}");
     let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
-    client
-        .dial(
-            format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}")
-                .parse()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    client.dial(address.parse().unwrap()).await.unwrap();
     let peer = invite.connected_peer_data();
     tokio::time::timeout(
         Duration::from_secs(10),
@@ -5732,6 +5740,50 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
         .validate_first_join_delivery_data(&original)
         .unwrap();
 
+    if let Some((directory, parent)) = parent {
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(client);
+        drop((close, state));
+        drop((main, founder_app));
+        let (reopened, main, queue) = reopen_staged_first_add(&path, &directory, &parent).await;
+        let roster = command_value_after_busy(
+            &main,
+            &queue,
+            "get_native_chat_members",
+            membership::BUSY,
+            serde_json::json!({ "server": id, "expectedContext": found["context"] }),
+        )
+        .await;
+        assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+        let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+        client.dial(address.parse().unwrap()).await.unwrap();
+        timeout(
+            Duration::from_secs(10),
+            client.wait_for_peer_connected(peer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let replay = client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire);
+        assert_eq!(
+            timeout(Duration::from_secs(15), replay)
+                .await
+                .unwrap()
+                .unwrap(),
+            original
+        );
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(close);
+        return;
+    }
+
     let stale_preview = preview_request(&main, hex);
     let locked = snapshot_request(&main, None);
     run(&queue).await;
@@ -5745,7 +5797,7 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
         SystemClock.sleep(Duration::from_millis(100)).await;
         drop(occupied);
     };
-    tokio::join!(unlock_current(&app, &main, &queue), release);
+    tokio::join!(unlock_current(&founder_app, &main, &queue), release);
     assert_eq!(send().await.unwrap(), original);
 
     let close = register_vault_close(&state).await.unwrap();
@@ -5753,6 +5805,90 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
         .await
         .unwrap();
     drop(close);
+}
+
+fn first_add_fixture_directory(path: &std::path::Path, depth: u8) -> Option<std::path::PathBuf> {
+    assert!(depth < 12, "bounded isolated fixture tree");
+    if path.join("text.seed").is_file() && path.join("head.bin").is_file() {
+        return Some(path.to_owned());
+    }
+    std::fs::read_dir(path).unwrap().find_map(|entry| {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            first_add_fixture_directory(&entry.path(), depth + 1)
+        } else {
+            None
+        }
+    })
+}
+
+async fn reopen_staged_first_add(
+    path: &std::path::Path,
+    directory: &std::path::Path,
+    parent: &[u8],
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
+    use catcoms_storage::kept::session_id;
+    let head = directory.join("head.bin");
+    let stage = directory.join("text.add.head-stage.v2");
+    let response = directory.join("text.add.response.v2");
+    let child = std::fs::read(&head).unwrap();
+    assert_ne!(child, parent);
+    assert!(!stage.exists());
+    // Recreate the cut before Head selection using the actual paid journal
+    // and child from the first TCP Add. Move the same child file back to Stage.
+    std::fs::rename(&head, &stage).unwrap();
+    std::fs::write(&head, parent).unwrap();
+    let original_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+    let parked = response.with_extension("held-response");
+    std::fs::rename(&response, &parked).unwrap();
+    wait_for_first_add_vault_release(path).await;
+    {
+        let (blocked, main, queue) = app(path.to_owned(), None, true);
+        let reply = invoke(&main, "1", SECRET);
+        run(&queue).await;
+        refused(reply.await.unwrap());
+        let state = blocked.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    assert_eq!(std::fs::read(&stage).unwrap(), child);
+    assert_eq!(
+        session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+        original_id
+    );
+    assert!(!response.exists());
+    std::fs::rename(parked, &response).unwrap();
+    wait_for_first_add_vault_release(path).await;
+    let (reopened, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read(&head).unwrap(), child);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        original_id
+    );
+    (reopened, main, queue)
+}
+
+async fn wait_for_first_add_vault_release(path: &std::path::Path) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match catcoms_storage::vault::acquire_vault_session(path) {
+                Ok(vault) => return drop(vault),
+                Err(catcoms_storage::StorageError::VaultBusy) => {
+                    SystemClock.sleep(Duration::from_millis(20)).await;
+                }
+                Err(other) => panic!("the original vault session refused: {other}"),
+            }
+        }
+    })
+    .await
+    .expect("the preceding instance released the original vault");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

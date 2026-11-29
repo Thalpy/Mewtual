@@ -231,12 +231,16 @@ pub(in crate::store) struct HeldColdFounderGenesis {
 struct ColdFounderGenesisFiles {
     origin: ColdFounderOrigin,
     head: OpenedTextControl,
+    pages: ColdFounderGenesisPages,
+    header: OwnerHeaderId,
+}
+
+struct ColdFounderGenesisPages {
     pages_path: PathBuf,
     pages: File,
     pages_id: SessionId,
     archive: (PathBuf, OpenedTextControl),
     directory_page: (PathBuf, OpenedTextControl),
-    header: OwnerHeaderId,
 }
 
 impl HeldColdFounderGenesis {
@@ -274,32 +278,18 @@ impl HeldColdFounderGenesis {
         }
         let manifest = source.data().view_data().context.spec_data().manifest;
         let initial = validate_initial_outputs(&opened.key, &seed, &public, manifest)?;
-        let TextRootData::Present(directory_ref) = initial.directory else {
-            return Err(refused());
-        };
-        let pages_path = fixed_child(target, "text.pages")?;
-        let pages = open_archive_directory(&pages_path)?;
-        let pages_id = session_id(&pages).map_err(|error| AppError::Io(error.to_string()))?;
-        require_directory_name(&pages_path, &pages, pages_id)?;
-        let archive_path = archive_child(&pages_path, initial.archive.as_bytes())?;
-        let archive = read_control(&archive_path, seed.archive_frame.len())?;
-        let directory_path = page_child(&pages_path, directory_ref.page.as_bytes())?;
-        let directory_page = read_control(&directory_path, seed.directory_frame.len())?;
-        if archive.frame.as_slice() != seed.archive_frame
-            || directory_page.frame.as_slice() != seed.directory_frame
-        {
-            return Err(refused());
-        }
+        let pages = ColdFounderGenesisPages::capture(
+            target,
+            initial,
+            seed.archive_frame,
+            seed.directory_frame,
+        )?;
         let mut result = Self {
             core: None,
             files: ColdFounderGenesisFiles {
                 origin: opened.retained,
                 head,
-                pages_path,
                 pages,
-                pages_id,
-                archive: (archive_path, archive),
-                directory_page: (directory_path, directory_page),
                 header: public.header.id(),
             },
             _lease: lease,
@@ -308,7 +298,49 @@ impl HeldColdFounderGenesis {
         result.require_current(store, source)?;
         Ok(result)
     }
+}
 
+impl ColdFounderGenesisPages {
+    fn capture(
+        target: &Path,
+        initial: TextHeadData,
+        archive_frame: &[u8],
+        directory_frame: &[u8],
+    ) -> Result<Self, AppError> {
+        let TextRootData::Present(directory_ref) = initial.directory else {
+            return Err(refused());
+        };
+        let pages_path = fixed_child(target, "text.pages")?;
+        let pages = open_archive_directory(&pages_path)?;
+        let pages_id = session_id(&pages).map_err(|error| AppError::Io(error.to_string()))?;
+        require_directory_name(&pages_path, &pages, pages_id)?;
+        let archive_path = archive_child(&pages_path, initial.archive.as_bytes())?;
+        let archive = read_control(&archive_path, archive_frame.len())?;
+        let directory_path = page_child(&pages_path, directory_ref.page.as_bytes())?;
+        let directory_page = read_control(&directory_path, directory_frame.len())?;
+        if archive.frame.as_slice() != archive_frame
+            || directory_page.frame.as_slice() != directory_frame
+        {
+            return Err(refused());
+        }
+        Ok(Self {
+            pages_path,
+            pages,
+            pages_id,
+            archive: (archive_path, archive),
+            directory_page: (directory_path, directory_page),
+        })
+    }
+
+    fn require_named(&mut self) -> Result<(), AppError> {
+        require_directory_name(&self.pages_path, &self.pages, self.pages_id)?;
+        require_exact_held(&self.archive.0, &mut self.archive.1)?;
+        require_exact_held(&self.directory_page.0, &mut self.directory_page.1)?;
+        require_directory_name(&self.pages_path, &self.pages, self.pages_id)
+    }
+}
+
+impl HeldColdFounderGenesis {
     pub(in crate::store) fn require_current(
         &mut self,
         store: &ServerStore,
@@ -384,11 +416,8 @@ impl ColdFounderGenesisFiles {
         let (target, target_file, target_id) = source.original_target_data();
         require_add_not_entered(target)?;
         require_successor_stages_absent(target, TextHeadIdData::of_data(&self.head.frame))?;
-        require_directory_name(&self.pages_path, &self.pages, self.pages_id)?;
         require_exact_held(&fixed_child(target, "head.bin")?, &mut self.head)?;
-        require_exact_held(&self.archive.0, &mut self.archive.1)?;
-        require_exact_held(&self.directory_page.0, &mut self.directory_page.1)?;
-        require_directory_name(&self.pages_path, &self.pages, self.pages_id)?;
+        self.pages.require_named()?;
         require_directory_name(target, target_file, target_id)?;
         require_directory_name(
             &self.origin.group,
@@ -434,11 +463,23 @@ impl OpenedColdFounderOrigin {
         pin_id: [u8; 32],
         public: &GenesisPublicData<'_>,
     ) -> Result<Self, AppError> {
+        Self::capture_with_first_stage(store, source, pin_id, public, None)
+    }
+
+    /// Only completion passes the original unsuffixed first Stage. Every
+    /// other stage, including the earlier promotion stages, stays forbidden.
+    fn capture_with_first_stage(
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        pin_id: [u8; 32],
+        public: &GenesisPublicData<'_>,
+        mut first_stage: Option<&mut OpenedTextControl>,
+    ) -> Result<Self, AppError> {
         store.validate_mounted_current_layout()?;
         source.validate_original(store)?;
         let expected = source.saved_expectation_data(store)?;
         let (target, _, _) = source.original_target_data();
-        require_stages_absent(target)?;
+        require_original_stages(target, first_stage.as_deref_mut())?;
         let group = original_group_path(
             store,
             expected.layout_data(),
@@ -492,6 +533,7 @@ impl OpenedColdFounderOrigin {
             expected.context.spec_data().scope_nonce,
             &pin.frame,
         )?;
+        require_original_stages(target, first_stage)?;
         Ok(Self {
             retained: ColdFounderOrigin {
                 group,
@@ -1374,12 +1416,20 @@ impl ColdFounderOrigin {
         &mut self,
         source: &RetainedBootstrapSourceData,
     ) -> Result<(), AppError> {
+        self.require_named_files_with_first_stage(source, None)
+    }
+
+    fn require_named_files_with_first_stage(
+        &mut self,
+        source: &RetainedBootstrapSourceData,
+        first_stage: Option<&mut OpenedTextControl>,
+    ) -> Result<(), AppError> {
         let (target, directory, id) = source.original_target_data();
         require_directory_name(target, directory, id)?;
         require_directory_name(&self.group, &self.directory, self.directory_id)?;
         require_exact_held(&self.group.join("pin.bin"), &mut self.pin)?;
         require_exact_held(&fixed_child(target, "text.seed")?, &mut self.seed)?;
-        require_stages_absent(target)?;
+        require_original_stages(target, first_stage)?;
         require_directory_name(target, directory, id)?;
         require_directory_name(&self.group, &self.directory, self.directory_id)?;
         Ok(())
@@ -1387,8 +1437,22 @@ impl ColdFounderOrigin {
 }
 
 fn require_stages_absent(target: &Path) -> Result<(), AppError> {
+    require_original_stages(target, None)
+}
+
+fn require_original_stages(
+    target: &Path,
+    mut first_stage: Option<&mut OpenedTextControl>,
+) -> Result<(), AppError> {
     for name in ABSENT {
-        if !matches!(fs::symlink_metadata(fixed_child(target, name)?),
+        let path = fixed_child(target, name)?;
+        if name == selected_head::NAME {
+            if let Some(stage) = first_stage.take() {
+                require_exact_held(&path, stage)?;
+                continue;
+            }
+        }
+        if !matches!(fs::symlink_metadata(path),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound)
         {
             return Err(refused());
