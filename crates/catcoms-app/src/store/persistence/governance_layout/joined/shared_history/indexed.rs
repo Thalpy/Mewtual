@@ -47,6 +47,18 @@ impl IndexedArchiveMount {
 }
 
 impl SelectedSharedHistory {
+    #[cfg(test)]
+    pub(in crate::store::persistence::governance_layout::joined) fn require_clean_ranges(
+        &self,
+        store: &ServerStore,
+    ) -> Result<(), AppError> {
+        if self.pending.is_some() {
+            return Err(denied());
+        }
+        self.require(store)?;
+        self.indexed.as_ref().ok_or_else(denied)?.head.require_clean_ranges()
+    }
+
     /// Fresh combined declaration input, never a general archive snapshot.
     /// Its caller retains this owner and rechecks the same proof at every cut.
     pub(in crate::store::persistence::governance_layout::joined) fn empty_ranges_parent(

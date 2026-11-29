@@ -238,6 +238,7 @@ struct SupportedLayout {
     native_registry: Option<u32>,
     shared_history: bool,
     rejoin: bool,
+    ranges_rejoin: bool,
     review_hold: bool,
     review_decisions: bool,
     review_receive: bool,
@@ -255,6 +256,7 @@ impl SupportedLayout {
         native_registry: None,
         shared_history: false,
         rejoin: false,
+        ranges_rejoin: false,
         review_hold: false,
         review_decisions: false,
         review_receive: false,
@@ -620,6 +622,27 @@ pub(super) fn parse_ranges_review_family<'a>(
     domain: &[u8; 32],
     executing: bool,
 ) -> Result<Parsed<'a>, AppError> {
+    parse_ranges_recipient_family(plain, domain, executing, false)
+}
+
+/// The declaration grammar for the same-vault range successor. Native A1
+/// opening continues to require its own closed profile.
+#[cfg(test)]
+pub(super) fn parse_ranges_rejoin_family<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+) -> Result<Parsed<'a>, AppError> {
+    let parsed = parse_ranges_recipient_family(plain, domain, true, true)?;
+    super::rejoin_namespace::verify_selected_ranges_descriptor(&parsed)?;
+    Ok(parsed)
+}
+
+fn parse_ranges_recipient_family<'a>(
+    plain: &'a [u8],
+    domain: &[u8; 32],
+    executing: bool,
+    ranges_rejoin: bool,
+) -> Result<Parsed<'a>, AppError> {
     let parsed = parse_known(
         plain,
         domain,
@@ -630,6 +653,7 @@ pub(super) fn parse_ranges_review_family<'a>(
                 super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2,
             ),
             review_receive: true,
+            ranges_rejoin,
             ..SupportedLayout::GOVERNANCE_LAYOUT
                 .executing(executing)
                 .member_outbox(true)
@@ -643,6 +667,7 @@ pub(super) fn parse_ranges_review_family<'a>(
         || parsed.shared_history_payload.is_none()
         || parsed.indexed_history_payload.is_none()
         || parsed.native_registry_version != Some(3)
+        || parsed.rejoin_payload.is_some() != ranges_rejoin
     {
         return Err(refused());
     }
@@ -999,6 +1024,14 @@ fn parse_known<'a>(
                         shared_history_payload.ok_or_else(refused)?,
                     ),
                 )?;
+                rejoin_payload = Some(entry.payload);
+            }
+            super::rejoin_namespace::ID
+                if layout.ranges_rejoin
+                    && entry.version == super::rejoin_namespace::RANGES_VERSION =>
+            {
+                // ID13 follows ID9. The range-specific parser authenticates
+                // the descriptor against those exact indexed bytes after the loop.
                 rejoin_payload = Some(entry.payload);
             }
             super::review_hold_namespace::ID

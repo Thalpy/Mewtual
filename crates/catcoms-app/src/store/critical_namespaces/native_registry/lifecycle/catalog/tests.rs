@@ -319,6 +319,58 @@ fn same_vault_rejoin_catalog_adds_only_its_critical_capability() {
 }
 
 #[test]
+fn ranges_rejoin_declaration_binds_and_preserves_the_indexed_archive() {
+    use crate::store::critical_namespaces::{
+        indexed_shared_history_namespace as indexed, rejoin_namespace as rejoin,
+        review_receive_namespace as review, shared_history_namespace as history,
+    };
+    use rand_core::SeedableRng;
+
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let range =
+        indexed::prepare_declaration_for(indexed::IndexedArchiveFormat::RangesV2, &shared, &VAULT)
+            .unwrap();
+    let prior = review::prepare_ranges_declaration(&range, &VAULT).unwrap();
+    let prior_data = grammar::parse_ranges_review_family(&prior, &VAULT, true).unwrap();
+    let key = [0x92; 32];
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x922);
+    let mut seal =
+        |plain: &[u8]| crate::store::frame(&catcoms_crypto::seal(&key, plain, &mut rng).unwrap());
+    let frame = seal(&prior);
+    let resealed = seal(&prior);
+    let bare_range = seal(&range);
+    let successor_frame =
+        rejoin::prepare_framed_ranges_declaration(&key, &frame, &VAULT, &mut rng).unwrap();
+    rejoin::verify_framed_ranges_declaration(&key, &frame, &successor_frame, &VAULT).unwrap();
+    assert!(rejoin::verify_framed_ranges_declaration(&key, &resealed, &successor_frame, &VAULT)
+        .is_err());
+    assert!(rejoin::verify_framed_ranges_declaration(&key, &bare_range, &successor_frame, &VAULT)
+        .is_err());
+    assert!(rejoin::verify_framed_declaration(&key, &frame, &successor_frame, &VAULT).is_err());
+    let successor = catcoms_crypto::unseal(&key, &crate::store::unframe(&successor_frame).unwrap())
+        .unwrap();
+    let next = grammar::parse_ranges_rejoin_family(&successor, &VAULT).unwrap();
+    assert_eq!(next.indexed_history_payload, prior_data.indexed_history_payload);
+    assert_eq!(next.indexed_history_version, prior_data.indexed_history_version);
+    assert_eq!(next.review_receive_payload, prior_data.review_receive_payload);
+    assert!(grammar::parse_ranges_review_family(&successor, &VAULT, true).is_err());
+    assert!(grammar::parse_rejoin_native_registry_layout(&successor, &VAULT, true).is_err());
+    assert!(rejoin::prepare_framed_ranges_declaration(&key, &successor_frame, &VAULT, &mut rng)
+        .is_err());
+
+    let mut wrong_index = next.rejoin_payload.unwrap().to_vec();
+    // Change the ID13 digest, leaving the final encrypted-parent digest intact.
+    let last_indexed_byte = wrong_index.len() - 37;
+    wrong_index[last_indexed_byte] ^= 1;
+    let altered = catalog_declaration::insert_entry_data(&prior, &VAULT, rejoin::ID, rejoin::RANGES_VERSION, &wrong_index).unwrap();
+    assert!(grammar::parse_ranges_rejoin_family(&altered, &VAULT).is_err());
+    let action_index = indexed::prepare_declaration(&shared, &VAULT).unwrap();
+    let action_frame = crate::store::frame(&catcoms_crypto::seal(&key, &action_index, &mut rng).unwrap());
+    assert!(rejoin::prepare_framed_ranges_declaration(&key, &action_frame, &VAULT, &mut rng).is_err());
+}
+
+#[test]
 fn installed_rejoin_catalog_binding_requires_the_exact_encrypted_birth_frame() {
     use crate::store::critical_namespaces::{
         rejoin_namespace as rejoin, review_receive_namespace as review,

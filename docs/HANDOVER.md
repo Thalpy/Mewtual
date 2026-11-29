@@ -148,6 +148,14 @@ append. The focused Windows test passed. This test-only reader has no
 native entry point or migration writer. Building and selecting a separate,
 fully verified RangesV2 archive remains open.
 
+The range rejoin declaration and physical Stage checks passed locally on
+Windows. The test grammar binds the exact encrypted A1 catalog and preserves
+its ID13 archive descriptor and ordinary review role. The held proof
+rechecks the Stage, archive Head and competing declaration debt. It leaves
+partial files and equal-byte replacements in place when it refuses. The
+native opener still needs to prove the original registered removal and
+carry these same files through promotion and selected A2 recovery.
+
 All five focused App tests passed on the combined Windows build at
 8a1beb54. They cover these two first-admission cases, passive discovery
 on the original TCP connection, exact passive range relay, and recovery

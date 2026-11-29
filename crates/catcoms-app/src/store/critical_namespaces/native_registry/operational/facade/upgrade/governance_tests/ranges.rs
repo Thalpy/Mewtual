@@ -217,6 +217,69 @@ fn ranges_review_cold_recovers_only_a_covered_indexed_claim() {
     assert_ne!(std::fs::read(&current).unwrap(), old_catalog);
 }
 
+#[test]
+fn ranges_rejoin_stage_holds_its_current_stage_and_archive_head() {
+    use crate::store::critical_namespaces::{rejoin_namespace, Slot};
+
+    let temp = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe584);
+    let mut upgrade = base(temp.path(), &mut rng);
+    upgrade.retry_with_ranges_review_archive(&mut rng).unwrap();
+    drop(upgrade.into_vault().ok().unwrap());
+    let vault = open_review(temp.path()).unwrap();
+    let store = vault.actual_store_for_test().unwrap();
+    assert!(store.capture_range_rejoin_stage().unwrap().is_none());
+
+    let current = temp.path().join(Slot::Current.name());
+    let original = std::fs::read(&current).unwrap();
+    let stage = temp.path().join("chat-critical-namespaces.rejoin.stage");
+    let key = zeroize::Zeroizing::new(store.keys.db_key().unwrap());
+    let successor = rejoin_namespace::prepare_framed_ranges_declaration(
+        &key,
+        &original,
+        &store.chat_vault_domain().unwrap(),
+        &mut rng,
+    ).unwrap();
+
+    std::fs::write(&stage, &successor[..successor.len() - 1]).unwrap();
+    assert!(store.capture_range_rejoin_stage().is_err());
+    assert_eq!(std::fs::read(&stage).unwrap(), &successor[..successor.len() - 1]);
+    assert_eq!(std::fs::read(&current).unwrap(), original);
+    std::fs::write(&stage, &successor).unwrap();
+    let proof = store.capture_range_rejoin_stage().unwrap().unwrap();
+    proof.require(store).unwrap();
+
+    let archive_stage = temp.path().join(DIRECTORY_NAME).join("archive-indexed.stage");
+    std::fs::write(&archive_stage, b"an unfinished archive write").unwrap();
+    assert!(proof.require(store).is_err());
+    assert!(store.capture_range_rejoin_stage().is_err());
+    assert_eq!(std::fs::read(&archive_stage).unwrap(), b"an unfinished archive write");
+    std::fs::remove_file(archive_stage).unwrap();
+
+    let linked_predecessor = temp.path().join("chat-critical-namespaces.rejoin-review-parent.bin");
+    std::fs::write(&linked_predecessor, b"competing review evidence").unwrap();
+    assert!(proof.require(store).is_err());
+    assert_eq!(std::fs::read(&linked_predecessor).unwrap(), b"competing review evidence");
+    std::fs::remove_file(linked_predecessor).unwrap();
+
+    let parked_stage = temp.path().join("parked-rejoin-stage");
+    std::fs::rename(&stage, &parked_stage).unwrap();
+    std::fs::write(&stage, &successor).unwrap();
+    assert!(proof.require(store).is_err());
+    std::fs::remove_file(&stage).unwrap();
+    std::fs::rename(&parked_stage, &stage).unwrap();
+    proof.require(store).unwrap();
+
+    let head = temp.path().join(DIRECTORY_NAME).join(INDEXED_HEAD_NAME);
+    let original_head = std::fs::read(&head).unwrap();
+    let parked_head = head.with_file_name("parked-range-head");
+    std::fs::rename(&head, &parked_head).unwrap();
+    std::fs::write(&head, &original_head).unwrap();
+    assert!(proof.require(store).is_err());
+    assert_eq!(std::fs::read(&current).unwrap(), original);
+    assert_eq!(std::fs::read(&stage).unwrap(), successor.as_slice());
+}
+
 #[cfg(test)]
 #[test]
 fn ranges_history_physical_mounted_append_point_target_and_cold_reopen() {

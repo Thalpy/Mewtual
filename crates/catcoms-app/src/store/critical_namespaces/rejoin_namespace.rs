@@ -12,16 +12,18 @@ use zeroize::Zeroizing;
 mod replay;
 #[cfg(any(test, feature = "native-chat-test-hooks"))]
 pub(in crate::store) use replay::seal_test_linked_review_catalog;
-pub(in crate::store) use replay::{inspect_installed_catalog_binding, InstalledCatalogBindingData};
+pub(in crate::store) use replay::{InstalledCatalogBindingData, inspect_installed_catalog_binding};
 pub(in crate::store::critical_namespaces) use replay::{
-    prepare_linked_review_catalog, require_linked_review_pair, ReviewPredecessorData,
-    LINKED_REVIEW_VERSION,
+    LINKED_REVIEW_VERSION, ReviewPredecessorData, prepare_linked_review_catalog,
+    require_linked_review_pair,
 };
 
 pub(super) const ID: u32 = 9;
 pub(super) const VERSION: u32 = 1;
 const TAG: &[u8] = b"catcoms/private-chat-v2-same-vault-rejoin/v1\0";
-const BYTES: usize = 4 + TAG.len() + 2 + 6 * 36;
+pub(super) const RANGES_VERSION: u32 = 2;
+#[cfg(test)]
+const RANGES_TAG: &[u8] = b"catcoms/private-chat-v2-same-vault-range-rejoin/v2\0";
 
 fn fields(
     layout: CurrentLayoutData,
@@ -50,12 +52,20 @@ fn expected(prior: &catalog::Parsed<'_>) -> Result<[[u8; 32]; 6], AppError> {
 }
 
 fn encode(fields: [[u8; 32]; 6]) -> Result<Zeroizing<Vec<u8>>, AppError> {
-    let mut encoder = Encoder::with_capacity(BYTES);
+    encode_descriptor(TAG, VERSION, &fields)
+}
+
+fn encode_descriptor(
+    tag: &[u8],
+    version: u32,
+    fields: &[[u8; 32]],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let mut encoder = Encoder::with_capacity(4 + tag.len() + 2 + fields.len() * 36);
     let invalid = |_| refused();
-    encoder.put_bytes(TAG).map_err(invalid)?;
-    encoder.put_u16(VERSION as u16);
+    encoder.put_bytes(tag).map_err(invalid)?;
+    encoder.put_u16(version as u16);
     for field in fields {
-        encoder.put_bytes(&field).map_err(invalid)?;
+        encoder.put_bytes(field).map_err(invalid)?;
     }
     Ok(Zeroizing::new(encoder.finish()))
 }
@@ -69,13 +79,22 @@ pub(super) fn verify_selected_descriptor(
 }
 
 fn require_exact(raw: &[u8], fields: [[u8; 32]; 6]) -> Result<(), AppError> {
-    if raw.len() != BYTES {
+    require_descriptor(raw, TAG, VERSION, &fields)
+}
+
+fn require_descriptor(
+    raw: &[u8],
+    tag: &[u8],
+    version: u32,
+    fields: &[[u8; 32]],
+) -> Result<(), AppError> {
+    if raw.len() != 4 + tag.len() + 2 + fields.len() * 36 {
         return Err(refused());
     }
     let mut decoder = Decoder::new(raw);
     let invalid = |_| refused();
-    if decoder.get_bytes().map_err(invalid)? != TAG
-        || decoder.get_u16().map_err(invalid)? != VERSION as u16
+    if decoder.get_bytes().map_err(invalid)? != tag
+        || decoder.get_u16().map_err(invalid)? != version as u16
     {
         return Err(refused());
     }
@@ -85,6 +104,121 @@ fn require_exact(raw: &[u8], fields: [[u8; 32]; 6]) -> Result<(), AppError> {
         }
     }
     decoder.finish().map_err(invalid)
+}
+
+#[cfg(test)]
+fn expected_ranges(prior: &catalog::Parsed<'_>) -> Result<[[u8; 32]; 7], AppError> {
+    let [vault, root, current, pin, registry, history] = expected(prior)?;
+    let indexed = prior.indexed_history_payload.ok_or_else(refused)?;
+    Ok([
+        vault,
+        root,
+        current,
+        pin,
+        registry,
+        history,
+        blake3::derive_key("catcoms/rejoin-namespace/indexed-ranges/v2", indexed),
+    ])
+}
+
+#[cfg(test)]
+pub(super) fn verify_selected_ranges_descriptor(
+    parsed: &catalog::Parsed<'_>,
+) -> Result<(), AppError> {
+    ranges_parent_frame(parsed).map(|_| ())
+}
+
+#[cfg(test)]
+fn ranges_parent_frame(parsed: &catalog::Parsed<'_>) -> Result<[u8; 32], AppError> {
+    let raw = parsed.rejoin_payload.ok_or_else(refused)?;
+    // The last field binds the exact encrypted A1 Current frame. A selected
+    // A2 catalog no longer carries that frame at Current, so only the
+    // authorized Stage verifier can compare it to the original.
+    let expected = expected_ranges(parsed)?;
+    let prefix_len = 4 + RANGES_TAG.len() + 2 + expected.len() * 36;
+    let (descriptor, parent) = raw.split_at_checked(prefix_len).ok_or_else(refused)?;
+    require_descriptor(descriptor, RANGES_TAG, RANGES_VERSION, &expected)?;
+    let mut decoder = Decoder::new(parent);
+    let invalid = |_| refused();
+    let digest = decoder.get_bytes().map_err(invalid)?;
+    decoder.finish().map_err(invalid)?;
+    digest.try_into().map_err(|_| refused())
+}
+
+/// Prepare the range successor's data only. The caller must still own and
+/// reprove the physical predecessor, its A1 removal, and the archive Head.
+#[cfg(test)]
+fn prepare_ranges_declaration(
+    original: &[u8],
+    domain: &[u8; 32],
+    parent_frame: [u8; 32],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let prior = catalog::parse_ranges_review_family(original, domain, true)?;
+    let [vault, root, current, pin, registry, history, indexed] = expected_ranges(&prior)?;
+    let descriptor = encode_descriptor(
+        RANGES_TAG,
+        RANGES_VERSION,
+        &[
+            vault,
+            root,
+            current,
+            pin,
+            registry,
+            history,
+            indexed,
+            parent_frame,
+        ],
+    )?;
+    let next =
+        catalog_declaration::insert_entry_data(original, domain, ID, RANGES_VERSION, &descriptor)?;
+    verify_ranges_declaration(original, &next, domain, parent_frame)?;
+    Ok(next)
+}
+
+#[cfg(test)]
+fn verify_ranges_declaration(
+    original: &[u8],
+    candidate: &[u8],
+    domain: &[u8; 32],
+    parent_frame: [u8; 32],
+) -> Result<(), AppError> {
+    catalog::parse_ranges_review_family(original, domain, true)?;
+    catalog_declaration::validate_insert_pair_data(
+        original,
+        candidate,
+        domain,
+        ID,
+        RANGES_VERSION,
+    )?;
+    let selected = catalog::parse_ranges_rejoin_family(candidate, domain)?;
+    if ranges_parent_frame(&selected)? != parent_frame {
+        return Err(refused());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(in crate::store) fn prepare_framed_ranges_declaration(
+    key: &[u8; 32],
+    original: &[u8],
+    domain: &[u8; 32],
+    rng: &mut dyn catcoms_rt::CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let plain = open_framed_catalog(key, original)?;
+    let next = prepare_ranges_declaration(&plain, domain, *blake3::hash(original).as_bytes())?;
+    seal_framed_catalog(key, &next, rng)
+}
+
+#[cfg(test)]
+pub(in crate::store) fn verify_framed_ranges_declaration(
+    key: &[u8; 32],
+    original: &[u8],
+    candidate: &[u8],
+    domain: &[u8; 32],
+) -> Result<(), AppError> {
+    let old = open_framed_catalog(key, original)?;
+    let new = open_framed_catalog(key, candidate)?;
+    verify_ranges_declaration(&old, &new, domain, *blake3::hash(original).as_bytes())
 }
 
 /// Insert only the new critical capability into the exact fully supported
@@ -146,8 +280,16 @@ pub(in crate::store) fn prepare_framed_declaration(
 ) -> Result<Zeroizing<Vec<u8>>, AppError> {
     let plain = open_framed_catalog(key, original)?;
     let next = prepare_declaration(&plain, domain)?;
+    seal_framed_catalog(key, &next, rng)
+}
+
+fn seal_framed_catalog(
+    key: &[u8; 32],
+    catalog: &[u8],
+    rng: &mut dyn catcoms_rt::CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
     Ok(Zeroizing::new(crate::store::frame(&catcoms_crypto::seal(
-        key, &next, rng,
+        key, catalog, rng,
     )?)))
 }
 

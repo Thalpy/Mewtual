@@ -164,6 +164,18 @@ impl IndexedHeadOwner {
         self.directory.require()?;
         self.head.try_lock().map_err(|_| refused())?.require()
     }
+    #[cfg(test)]
+    pub(in crate::store::persistence) fn require_clean_ranges(&self) -> Result<(), AppError> {
+        let _gate = self.gate.try_lock().map_err(|_| refused())?;
+        if self.format != IndexedHistoryFormat::RangesV2
+            || self.retiring.try_lock().map_err(|_| refused())?.is_some()
+            || observe(&self.directory.child(WAL))? != Presence::Absent
+            || observe(&self.directory.child(STAGE))? != Presence::Absent
+        {
+            return Err(refused());
+        }
+        self.require()
+    }
     pub(in crate::store::persistence) fn capture(
         directory: &HeldDirectory,
         key: &[u8; 32],

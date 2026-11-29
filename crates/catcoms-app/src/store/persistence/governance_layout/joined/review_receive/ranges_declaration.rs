@@ -542,6 +542,16 @@ fn finish(
 pub(in crate::store::persistence::governance_layout::joined) fn require_no_other_debt(
     store: &ServerStore,
 ) -> Result<(), AppError> {
+    require_no_competing_declarations(store)?;
+    if store.has_rejoin_evidence()? {
+        return Err(denied());
+    }
+    Ok(())
+}
+
+pub(in crate::store::persistence::governance_layout::joined) fn require_no_competing_declarations(
+    store: &ServerStore,
+) -> Result<(), AppError> {
     review_hold::require_absent(store)?;
     review_hold::require_no_scratch(store)?;
     review_decision::require_absent(store)?;
@@ -551,9 +561,6 @@ pub(in crate::store::persistence::governance_layout::joined) fn require_no_other
         indexed_history_declaration::CLAIM_STAGE_NAME,
     ] {
         absent(&fixed(store, false, name)?)?;
-    }
-    if store.has_rejoin_evidence()? {
-        return Err(denied());
     }
     Ok(())
 }
