@@ -264,7 +264,7 @@ pub(in crate::store::critical_namespaces::native_registry) fn require_no_selecte
             .birth()
             .is_some_and(|birth| birth.kind == super::data::BirthKind::NativeFounder)
     }) {
-        return Err(refused());
+        return Err(AppError::ChatV2FounderAlreadyExists);
     }
     Ok(())
 }

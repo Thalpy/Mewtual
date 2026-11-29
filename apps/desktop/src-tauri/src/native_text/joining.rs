@@ -12,6 +12,8 @@ use tauri::ipc::InvokeResponseBody;
 
 const INPUT: &str = "Enter a valid Chat V2 invite and an approved host IP address.";
 pub(super) const BUSY: &str = "Chat is busy. Retry the same invitation.";
+pub(super) const FOUNDER_EXISTS: &str =
+    "This vault already has a Chat V2 server you created. Use a different vault to join this server.";
 const FAILED: &str = "Joining did not finish. Retry the same Chat V2 invitation.";
 const REOPEN: &str = "Reopen the vault to finish setting up approved chat history.";
 const CREDITS: usize = 8;
@@ -110,6 +112,31 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                             let _ = attempt.connect(&state.endpoint_dials).await;
                         }));
                     }
+                }
+            }
+            Err(error) if error == FOUNDER_EXISTS => {
+                // This refusal reports a fact about the authenticated vault.
+                // Keep its original generation live through IPC publication.
+                let Ok(_commit) =
+                    require_ui_session_generation(&state, invocation.generation).await
+                else {
+                    resolver.reject(listing::STALE);
+                    return;
+                };
+                let store = state.store.lock().await;
+                let original = store
+                    .as_ref()
+                    .and_then(MountedVault::as_text_v2)
+                    .is_some_and(|vault| invocation.target.is_for_original_vault(vault));
+                if original
+                    && !ui_session_closed(&state)
+                    && state.ui_session_generation.load(Ordering::SeqCst) == invocation.generation
+                    && !invocation.account.is_cancelled()
+                    && !state.native_text.sources.is_closing_cached()
+                {
+                    resolver.reject(error);
+                } else {
+                    resolver.reject(listing::STALE);
                 }
             }
             Err(error) => resolver.reject(error),
@@ -318,7 +345,10 @@ async fn complete(
                     &original.account,
                     &mut OsCryptoRng,
                 )
-                .map_err(|_| join_phase_failed("saving the original request"))
+                .map_err(|error| match error {
+                    AppError::ChatV2FounderAlreadyExists => FOUNDER_EXISTS,
+                    _ => join_phase_failed("saving the original request"),
+                })
         })
         .await
         .map_err(|_| join_phase_failed("running the request save"))??;

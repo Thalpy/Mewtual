@@ -396,7 +396,7 @@ async fn native_listing_actual_resolver_unwind_and_lost_results_drop_outside_gua
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_contexts() {
+async fn native_listing_empty_unlock_and_each_native_role_resumes_with_exact_context() {
     let root = tempfile::tempdir().unwrap();
     let (app, main, queue) = app(root.path().join("vault"), None, true);
     let locked = resume_request(&main);
@@ -409,82 +409,100 @@ async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_context
     let first = found_request(&main, 1, "First");
     run(&queue).await;
     let first = found_value(first.await.unwrap());
-    let joined = join_other_founder(root.path().join("other"), &main, &queue).await;
-    let resumed = resume_request(&main);
-    run(&queue).await;
-    let resumed = found_value(resumed.await.unwrap());
-    assert_eq!(resumed["backend"], "text-v2");
-    assert_eq!(resumed["servers"].as_array().unwrap().len(), 2);
-    for (created, display_name) in [(&first, "Founder"), (&joined, "Member")] {
-        let row = resumed["servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["server"] == created["server"])
-            .unwrap();
-        assert_eq!(row["context"], created["context"]);
-        assert_eq!(row["channel"], created["channel"]);
-        assert_eq!(row["display_name"], display_name);
-    }
-    let state = app.state::<AppState>();
-    lock_session_outcome_inner(&state, None).await;
-    assert_eq!(
-        found_value(resume_request(&main).await.unwrap()),
-        serde_json::Value::Null
-    );
-    let generation = state
-        .ui_session_generation
-        .load(Ordering::SeqCst)
-        .to_string();
-    let reauthenticated = invoke(&main, &generation, SECRET);
-    run(&queue).await;
-    assert_eq!(found_value(reauthenticated.await.unwrap()), resumed);
-    let _close = register_vault_close(&state).await.unwrap();
-    sources::close_server_rows(&state, &SystemClock)
-        .await
-        .unwrap();
-}
-
-// The native layout supports one founder per vault. Use a real Join from
-// another vault so the two-row fixture still tests independent selections.
-async fn join_other_founder(
-    path: PathBuf,
-    window: &tauri::WebviewWindow<MockRuntime>,
-    queue: &Queue,
-) -> serde_json::Value {
-    let (founder, founder_window, founder_queue) = app(path, None, true);
-    unlock_current(&founder, &founder_window, &founder_queue).await;
-    let created = found_request(&founder_window, 1, "Other server");
-    run(&founder_queue).await;
-    let created = found_value(created.await.unwrap());
-    let invite = invite_command(
-        &founder_window,
-        "mint_invite_fresh",
-        serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
-    );
-    run(&founder_queue).await;
-    let code = found_value(invite.await.unwrap());
+    let (member, member_window, member_queue) = self::app(root.path().join("member"), None, true);
+    unlock_current(&member, &member_window, &member_queue).await;
+    let join_args = native_join_fixture_args(&main, &queue, &first).await;
     let joined = timeout(
         Duration::from_secs(45),
         command_value_after_busy(
-            window,
-            queue,
+            &member_window,
+            &member_queue,
             "join_server",
             JOIN_BUSY,
-            serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
-                "serverName":"Other server","isDm":false,"allowSwitchboards":false}),
+            join_args,
         ),
     )
     .await
-    .expect("the additional native row joins through the real founder connection");
-    assert_eq!(joined["channel"], created["channel"]);
-    assert_eq!(joined["display_name"], "Member");
-    let state = founder.state::<AppState>();
-    let _close = register_vault_close(&state).await.unwrap();
-    sources::close_server_rows(&state, &SystemClock)
-        .await
-        .unwrap();
-    joined
+    .expect("the member row joins through the original founder connection");
+    assert_eq!(joined["channel"], first["channel"]);
+    assert_ne!(joined["context"], first["context"]);
+    let mut wrong_context = joined.clone();
+    wrong_context["context"] = first["context"].clone();
+    let result = command_after_busy(
+        &member_window,
+        &member_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&wrong_context, 9, "Member message"),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = result else {
+        panic!("the founder context authorized the guest's send");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("The chat session changed. Retry with the same message.")
+    );
+    assert!(member_queue.lock().unwrap().is_empty());
+    let saved = command_value_after_busy(
+        &member_window,
+        &member_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&joined, 9, "Member message"),
+    )
+    .await;
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "0");
+    for (app, window, queue, created, display_name) in [
+        (&app, &main, &queue, &first, "Founder"),
+        (&member, &member_window, &member_queue, &joined, "Member"),
+    ] {
+        let resumed = resume_request(window);
+        run(queue).await;
+        let resumed = found_value(resumed.await.unwrap());
+        assert_eq!(resumed["backend"], "text-v2");
+        let [row] = resumed["servers"].as_array().unwrap().as_slice() else {
+            panic!("expected the one supported native row for this vault");
+        };
+        assert_eq!(row["server"], created["server"]);
+        assert_eq!(row["context"], created["context"]);
+        assert_eq!(row["channel"], created["channel"]);
+        assert_eq!(row["display_name"], display_name);
+        let state = app.state::<AppState>();
+        lock_session_outcome_inner(&state, None).await;
+        assert_eq!(
+            found_value(resume_request(window).await.unwrap()),
+            serde_json::Value::Null
+        );
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let reauthenticated = invoke(window, &generation, SECRET);
+        run(queue).await;
+        assert_eq!(found_value(reauthenticated.await.unwrap()), resumed);
+        let _close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+    }
+}
+
+async fn native_join_fixture_args(
+    founder: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    created: &serde_json::Value,
+) -> serde_json::Value {
+    let invite = invite_command(
+        founder,
+        "mint_invite_fresh",
+        serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
+    );
+    run(queue).await;
+    let code = found_value(invite.await.unwrap());
+    serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
+        "serverName":"Other server","isDm":false,"allowSwitchboards":false})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1355,7 +1373,7 @@ async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_d
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_text_found_router_installs_two_original_rows_retries_and_releases_real_files() {
+async fn native_text_found_router_preserves_original_row_when_another_group_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
     let (app, main, queue) = app(path.clone(), None, true);
@@ -1400,11 +1418,34 @@ async fn native_text_found_router_installs_two_original_rows_retries_and_release
     retry_task.await.unwrap();
     assert_eq!(found_value(retry.await.unwrap()), first);
     *state.native_text.found_setup_busy.lock().unwrap() = None;
-    let second = join_other_founder(root.path().join("other"), &main, &queue).await;
-    assert_ne!(second["server"], first["server"]);
-    assert_eq!(state.servers.lock().await.native_iter().count(), 2);
-    // Both rows must really sign/save using the production funded two-context
-    // mount. Installing two UI rows alone establishes no such capacity.
+    let index = path.join("chat-owner-v2/native-registry.bin");
+    let index_bytes = std::fs::read(&index).unwrap();
+    let network = path.join(format!("servers/{id}.native-net-v1"));
+    let network_bytes = std::fs::read(&network).unwrap();
+    let (other, other_window, other_queue) = self::app(root.path().join("other"), None, true);
+    unlock_current(&other, &other_window, &other_queue).await;
+    let remote = found_request(&other_window, 1, "Other server");
+    run(&other_queue).await;
+    let remote = found_value(remote.await.unwrap());
+    let invite = native_join_fixture_args(&other_window, &other_queue, &remote).await;
+    let result = command_after_busy(&main, &queue, "join_server", JOIN_BUSY, invite).await;
+    let tauri::ipc::InvokeResponse::Err(error) = result else {
+        panic!("a Join landed alongside the original founder");
+    };
+    assert_eq!(error.0.as_str(), Some(joining::FOUNDER_EXISTS));
+    assert_eq!(std::fs::read(&index).unwrap(), index_bytes);
+    assert_eq!(std::fs::read(&network).unwrap(), network_bytes);
+    assert!(!path
+        .join("chat-critical-namespaces.joined-pending.bin")
+        .exists());
+    assert!(!path.join("chat-owner-v2/native-registry.stage").exists());
+    {
+        let state = other.state::<AppState>();
+        let _close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+    }
     let occupied = hold_vault_metadata(&state).await;
     let post = native_send_request(&main, &first, 9, "First native message");
     let post_task = tokio::spawn(run(&queue));
@@ -1425,29 +1466,16 @@ async fn native_text_found_router_installs_two_original_rows_retries_and_release
     let changed = native_send_request(&main, &first, 9, "Changed text");
     run(&queue).await;
     refused(changed.await.unwrap());
-    let other = command_value_after_busy(
-        &main,
-        &queue,
-        "send_message",
-        sending::BUSY,
-        serde_json::json!({"server":second["server"],"channel":second["channel"],
-            "expectedContext":second["context"],"retryToken":hex::encode([9;32]),
-            "text":"Other native context"}),
-    )
-    .await;
-    assert_eq!(other["disposition"], "saved-local");
-    assert_eq!(other["ordinal"], "0");
-    assert_ne!(other["message_id"], post["message_id"]);
     let exhausted = found_request(&main, 2, "Second founder");
     run(&queue).await;
     let tauri::ipc::InvokeResponse::Err(error) = exhausted.await.unwrap() else {
-        panic!("a second founder was created alongside the joined row");
+        panic!("a second founder was created alongside the original founder");
     };
     assert_eq!(
         error.0.as_str(),
         Some("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.")
     );
-    assert_eq!(state.servers.lock().await.len(), 2);
+    assert_eq!(state.servers.lock().await.len(), 1);
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
         .await

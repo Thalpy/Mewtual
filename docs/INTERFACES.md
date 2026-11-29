@@ -5,6 +5,11 @@ registry has allocated its founder slot to another request. The slot
 can hold an existing founder or a setup in progress. The original
 request keeps its retry path. The check runs before writing a new
 Pending row or network file.
+Native Chat V2 Join reports an existing founder when the authenticated
+registry already contains a native founder birth. It checks the original
+vault and UI generation at reply. This refusal precedes the saved Join
+request and any connection attempt. Both roles still use a single-scope
+archive and moderation layout.
 
 The opt-in RangesV2 removed-review provider uses the existing wire purposes
 and messages. Only the original pinned founder on its current authenticated

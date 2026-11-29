@@ -2513,9 +2513,11 @@ impl MetadataWork {
             if pending.is_none() {
                 let handler = &self.physical.handler;
                 let inventory = UpgradeInventory::capture(store, handler.debit(), handler.pool())?;
-                super::super::super::super::lifecycle::preparation::require_no_selected_native_founder(
+                let available = super::super::super::super::lifecycle::preparation::require_no_selected_native_founder(
                     store, &inventory,
-                )?;
+                );
+                require_current()?;
+                available?;
             }
             store.cover_accepted_first_join(pending, accepted, require_current, rng)
         })

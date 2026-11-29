@@ -204,12 +204,17 @@ The follow-up scale fixture reads the exact signed position under the
 worker's original row permit after a successful apply. It accepts that
 proof only for the same row and UI generation, within the original cutoff.
 The pre-bridge and final reads retry a typed Busy within their existing
-local selection window. The native membership fixtures use one founder
-and one joined row in a vault. At `ffe4c99d`, membership CI on both Linux
-and Windows failed both fixtures because each tried to found two servers
-in one vault. The single-founder profile still refuses the second Found.
-That Windows run also missed the deepest offline reply in the nested
-history test after selecting the other expected changes.
+local selection window. At `ffe4c99d`, membership CI on both Linux and
+Windows failed two older fixtures that tried to found two servers in one
+vault. The mixed founder and joined case also refuses at request save
+under the current single-scope layout. The native Join now reports the
+existing founder after checking the authenticated selection and original
+UI generation. The fixtures check the exact founder and joined contexts
+in separate vaults, and verify that the refused second group leaves the
+original files intact. Both focused Windows native regressions passed.
+Supporting multiple Chat V2 servers in the same
+vault remains open. That Windows CI run also missed the deepest offline
+reply in the nested history test after selecting the other expected changes.
 
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of
