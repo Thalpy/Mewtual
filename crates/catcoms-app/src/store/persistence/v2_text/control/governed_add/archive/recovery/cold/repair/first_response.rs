@@ -10,6 +10,11 @@ pub(in super::super) const FIRST_OUTPUT_PAIR: &str = "text.add.first-output-pair
 const JOURNAL_RECORDS: usize = ADD_STAGES.len() - 1;
 const PAIR_CAP: usize = selected_head::FRAME_LEN + MAX_BYTES;
 
+struct ResponseCompletion {
+    original: Option<OpenedTextControl>,
+    frame: Zeroizing<Vec<u8>>,
+}
+
 pub(super) enum FirstOutputRole {
     Absent,
     First(Box<CompleteStagedMembership>),
@@ -32,10 +37,13 @@ pub(super) fn complete_first_response(
 ) -> Result<FirstOutputRole, AppError> {
     let target = source.original_target_data().0;
     let response = add_stage_path(target, ADD_STAGES[JOURNAL_RECORDS - 1], None)?;
+    let raw_welcome = add_stage_path(target, ADD_STAGES[JOURNAL_RECORDS - 2], None)?;
     let stage_path = add_stage_path(target, selected_head::NAME, None)?;
     let scratch_path = fixed_child(target, FIRST_OUTPUT_PAIR)?;
     let has_scratch = !is_absent(&scratch_path);
-    if !has_scratch && (is_absent(&response) || !is_absent(&stage_path)) {
+    if !has_scratch
+        && (!is_absent(&stage_path) || (is_absent(&response) && is_absent(&raw_welcome)))
+    {
         return Ok(FirstOutputRole::Absent);
     }
     if caller.is_cancelled() {
@@ -44,6 +52,8 @@ pub(super) fn complete_first_response(
     const FEE: usize = 7 * (PAIR_CAP + 1)
         + 8 * SEED_FRAME_LIMIT
         + 24 * MAX_TEXT_PATH
+        + 2 * (response::MAX_BYTES + 1)
+        + 2 * catcoms_sync::MAX_V2_GOVERNING_JOIN_DELIVERY_BYTES
         + REPLAY_MATH_PRIVATE_INVOICE;
     let pool = &store
         .archive_bootstrap_policy
@@ -101,8 +111,38 @@ pub(super) fn complete_first_response(
         promotion.archive_frame,
         promotion.directory_frame,
     )?;
-    let mut stages = read_add_records(target, None)?;
-    let frames = original_frames(promotion.head_frame, promotion.archive_frame, &stages)?;
+    let (mut stages, mut scratch, mut completion) = if stage.is_none() {
+        // With no canonical Stage, the response may be one write behind
+        // the covered signature or the already synced recovery copy.
+        let scratch = observe_prefix(&scratch_path, PAIR_CAP)?;
+        let mut held_response = observe_prefix(&response, response::MAX_BYTES)?;
+        let mut stages = read_add_prefix(target, None, JOURNAL_RECORDS - 1)?;
+        let prefix = original_frames_with_response(
+            promotion.head_frame,
+            promotion.archive_frame,
+            &stages,
+            &[],
+        )?;
+        let completion =
+            prepare_missing_response(&key, &prefix, &mut held_response, scratch.as_ref(), rng)?;
+        if completion.is_none() {
+            stages.push((response.clone(), held_response.ok_or_else(refused)?));
+        }
+        (stages, scratch, completion)
+    } else {
+        // A canonical Stage must already have its complete named Response.
+        (read_add_records(target, None)?, None, None)
+    };
+    let frames = if let Some(reconstructed) = &completion {
+        original_frames_with_response(
+            promotion.head_frame,
+            promotion.archive_frame,
+            &stages,
+            &reconstructed.frame,
+        )?
+    } else {
+        original_frames(promotion.head_frame, promotion.archive_frame, &stages)?
+    };
     let archive_len = frames.frame_bytes()?;
     let pair_len = selected_head::FRAME_LEN + archive_len;
     let mut canonical_archive = None;
@@ -146,7 +186,9 @@ pub(super) fn complete_first_response(
         // scratch path must use this exact witness through completion.
         canonical_archive = Some((path, archive));
     }
-    let mut scratch = observe_prefix(&scratch_path, PAIR_CAP)?;
+    if stage.is_some() {
+        scratch = observe_prefix(&scratch_path, PAIR_CAP)?;
+    }
     let stored_complete = scratch
         .as_ref()
         .is_some_and(|raw| raw.frame.len() == pair_len);
@@ -218,13 +260,17 @@ pub(super) fn complete_first_response(
         |stage: &mut Option<OpenedTextControl>,
          scratch: &mut Option<OpenedTextControl>,
          archive: &mut Option<OpenedTextControl>,
-         stages: &mut [(PathBuf, OpenedTextControl)]| {
+         stages: &mut [(PathBuf, OpenedTextControl)],
+         completion: &mut Option<ResponseCompletion>| {
             scope.require_current(parent_scope)?;
             for (path, record) in stages {
                 require_exact_held(path, record)?;
             }
             require_prefix(&scratch_path, scratch)?;
             require_prefix(&archive_path, archive)?;
+            if let Some(held) = completion {
+                require_prefix(&response, &mut held.original)?;
+            }
             pages.require_named()?;
             origin.require_named_files_with_first_stage(source, stage.as_mut())?;
             require_exact_held(&head_path, &mut parent)?;
@@ -232,14 +278,26 @@ pub(super) fn complete_first_response(
             require_successor_stages_absent(target, child_id)?;
             scope.require_live_cached(parent_scope)
         };
-    require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+    require_inputs(
+        &mut stage,
+        &mut scratch,
+        &mut archive,
+        &mut stages,
+        &mut completion,
+    )?;
     // An authenticated Response may have survived before its final
     // directory flush. Cover the existing journal before writing outputs.
     for (name, opened) in &mut stages {
         sync_existing(name, opened)?;
     }
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+    require_inputs(
+        &mut stage,
+        &mut scratch,
+        &mut archive,
+        &mut stages,
+        &mut completion,
+    )?;
     if !stored_complete {
         if let Some(torn) = scratch.as_ref() {
             // With the original Head still selected and Stage absent, no
@@ -258,7 +316,13 @@ pub(super) fn complete_first_response(
                     old_archive = Some(archive_child(target, known_head.archive.as_bytes())?);
                 }
             }
-            require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+            require_inputs(
+                &mut stage,
+                &mut scratch,
+                &mut archive,
+                &mut stages,
+                &mut completion,
+            )?;
             if let Some(archive) = old_archive {
                 absent(&archive)?;
             }
@@ -269,7 +333,13 @@ pub(super) fn complete_first_response(
                 scratch.take().ok_or_else(refused)?,
             )?;
         }
-        require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+        require_inputs(
+            &mut stage,
+            &mut scratch,
+            &mut archive,
+            &mut stages,
+            &mut completion,
+        )?;
         let mut bytes = Zeroizing::new(Vec::with_capacity(pair_len));
         bytes.extend_from_slice(&head_frame);
         bytes.extend_from_slice(&archive_frame);
@@ -278,17 +348,49 @@ pub(super) fn complete_first_response(
         sync_existing(&scratch_path, scratch.as_mut().ok_or_else(refused)?)?;
     }
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+    require_inputs(
+        &mut stage,
+        &mut scratch,
+        &mut archive,
+        &mut stages,
+        &mut completion,
+    )?;
+    if let Some(held) = completion.take() {
+        // The independently verified pair is now durable. A restart can
+        // recover the same sealed Response even if this write stops early.
+        let covered = cover_recovery_control(&response, held.frame, held.original)?;
+        crate::store::persistence::sync_directory(target).map_err(io)?;
+        stages.push((response.clone(), covered));
+        require_inputs(
+            &mut stage,
+            &mut scratch,
+            &mut archive,
+            &mut stages,
+            &mut completion,
+        )?;
+    }
     stage = Some(cover_recovery_control(&stage_path, head_frame, stage)?);
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+    require_inputs(
+        &mut stage,
+        &mut scratch,
+        &mut archive,
+        &mut stages,
+        &mut completion,
+    )?;
     archive = Some(cover_recovery_control(
         &archive_path,
         archive_frame,
         archive,
     )?);
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut scratch, &mut archive, &mut stages)?;
+    require_inputs(
+        &mut stage,
+        &mut scratch,
+        &mut archive,
+        &mut stages,
+        &mut completion,
+    )?;
     Ok(FirstOutputRole::First(Box::new(CompleteStagedMembership {
         origin,
         parent,
@@ -306,6 +408,71 @@ pub(super) fn complete_first_response(
         _lease: lease,
         _fee: fee,
     })))
+}
+
+fn prepare_missing_response(
+    key: &[u8; 32],
+    prefix: &GovernedArchiveFrames<'_>,
+    response: &mut Option<OpenedTextControl>,
+    copy: Option<&OpenedTextControl>,
+    rng: &mut dyn CryptoRngCore,
+) -> Result<Option<ResponseCompletion>, AppError> {
+    let stored = copy.and_then(|copy| response_from_copy(key, prefix, &copy.frame).ok());
+    let frame = match stored {
+        Some(frame) => frame,
+        // A canonical Response can independently prove the ordinary
+        // recovery path even when an older scratch was interrupted.
+        None if response.is_some() => return Ok(None),
+        None => {
+            // An unauthenticated copy cannot supply any original bytes.
+            // The normal pair checks will preserve it unless its length
+            // and original canonical absence prove a torn prewrite.
+            let outcome = outcome::open_outcome_data(key, prefix.entry, prefix.outcome)?;
+            let spec = welcome_intent::open_data(key, prefix.governing, prefix.welcome_intent)?;
+            let preimage = spec.signing_bytes_data().map_err(|_| refused())?;
+            let signature =
+                header_signing::AddSigningParent::from_welcome_intent(prefix.welcome_intent)?
+                    .open_raw(key, prefix.welcome_attempt, prefix.raw_welcome)?;
+            let wire = response::OriginalResponse {
+                preimage: &preimage,
+                signature: &signature,
+                payloads: outcome::welcome_bodies(prefix.entry, &outcome)?,
+            }
+            .reconstruct_packet()?;
+            response::seal_data(key, prefix.raw_welcome, &wire, rng)?
+        }
+    };
+    if let Some(original) = response.as_ref() {
+        if original.frame == frame {
+            return Ok(None);
+        }
+        if !frame.starts_with(&original.frame) {
+            return Err(refused());
+        }
+    }
+    Ok(Some(ResponseCompletion {
+        original: response.take(),
+        frame,
+    }))
+}
+
+fn response_from_copy(
+    key: &[u8; 32],
+    prefix: &GovernedArchiveFrames<'_>,
+    copy: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    let (head, archive) = copy
+        .split_at_checked(selected_head::FRAME_LEN)
+        .ok_or_else(refused)?;
+    let head = selected_head::GovernedHeadData::open_data(key, head)?;
+    let clear = open_data(key, head.archive, archive)?;
+    let (_, recorded) = decode_data(&clear)?;
+    let original = prefix.ordered();
+    let actual = recorded.ordered();
+    if actual[..actual.len() - 1] != original[..original.len() - 1] {
+        return Err(refused());
+    }
+    Ok(Zeroizing::new(recorded.response.to_vec()))
 }
 
 fn require_recorded_journal(
@@ -346,7 +513,15 @@ pub(super) fn read_add_records(
     target: &Path,
     parent: Option<TextHeadIdData>,
 ) -> Result<Vec<(PathBuf, OpenedTextControl)>, AppError> {
-    ADD_STAGES[..JOURNAL_RECORDS]
+    read_add_prefix(target, parent, JOURNAL_RECORDS)
+}
+
+fn read_add_prefix(
+    target: &Path,
+    parent: Option<TextHeadIdData>,
+    count: usize,
+) -> Result<Vec<(PathBuf, OpenedTextControl)>, AppError> {
+    ADD_STAGES[..count]
         .iter()
         .zip(&BODY_CAPS[2..])
         .map(|(name, &(minimum, maximum))| {
@@ -365,7 +540,17 @@ pub(super) fn original_frames<'a>(
     parent_archive: &'a [u8],
     records: &'a [(PathBuf, OpenedTextControl)],
 ) -> Result<GovernedArchiveFrames<'a>, AppError> {
-    let [fence, request, entry, outcome, header_attempt, raw_header, governing, welcome_intent, welcome_attempt, raw_welcome, response] =
+    let (response, records) = records.split_last().ok_or_else(refused)?;
+    original_frames_with_response(parent_head, parent_archive, records, &response.1.frame)
+}
+
+fn original_frames_with_response<'a>(
+    parent_head: &'a [u8],
+    parent_archive: &'a [u8],
+    records: &'a [(PathBuf, OpenedTextControl)],
+    response: &'a [u8],
+) -> Result<GovernedArchiveFrames<'a>, AppError> {
+    let [fence, request, entry, outcome, header_attempt, raw_header, governing, welcome_intent, welcome_attempt, raw_welcome] =
         records
     else {
         return Err(refused());
@@ -383,7 +568,7 @@ pub(super) fn original_frames<'a>(
         welcome_intent: &welcome_intent.1.frame,
         welcome_attempt: &welcome_attempt.1.frame,
         raw_welcome: &raw_welcome.1.frame,
-        response: &response.1.frame,
+        response,
     })
 }
 

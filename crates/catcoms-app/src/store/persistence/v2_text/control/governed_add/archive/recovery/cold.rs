@@ -57,6 +57,26 @@ const ABSENT: [&str; 4] = [
 ];
 const SEED_FRAME_LIMIT: usize = 32768 + 40;
 
+fn encode_first_join_delivery(
+    first: &RecoveredGovernedAdd,
+    genesis: &GenesisPublicData<'_>,
+) -> Result<Vec<u8>, AppError> {
+    let proof = V2FirstAddProofData::encode(
+        genesis.profile,
+        V2AdmissionStepData {
+            admission: genesis.admission,
+            header: genesis.header,
+            image: genesis.image,
+        },
+        V2AdmissionStepData {
+            admission: &first.admission,
+            header: &first.header,
+            image: first.image_data()?,
+        },
+    )?;
+    Ok(V2FirstJoinDeliveryData::encode(&first.response, &proof)?)
+}
+
 pub(in crate::store) struct HeldColdFounderAdd {
     core: Option<ColdFounderCore>,
     files: ColdFounderFiles,
@@ -1265,23 +1285,16 @@ impl HeldColdFounderAdd {
                 );
             }
         };
-        let proof = V2FirstAddProofData::encode(
-            genesis.profile_data(),
-            V2AdmissionStepData {
+        encode_first_join_delivery(
+            first,
+            &GenesisPublicData {
+                profile: genesis.profile_data(),
                 admission: genesis.admission_data(),
                 header: genesis.header_data(),
                 image: genesis.image_data(),
             },
-            V2AdmissionStepData {
-                admission: &first.admission,
-                header: &first.header,
-                image: first.image_data()?,
-            },
-        )?;
-        Ok(Some(V2FirstJoinDeliveryData::encode(
-            &first.response,
-            &proof,
-        )?))
+        )
+        .map(Some)
     }
 
     pub(in crate::store) fn encode_member_add(

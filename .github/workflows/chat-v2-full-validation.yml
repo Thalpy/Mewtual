@@ -405,6 +405,8 @@ jobs:
               cases = [
                   ('native-founder-first-add-repair', 'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add', 1),
                   ('native-founder-first-add-response-only', 'native_text::tests::native_text_cold_founder_finishes_first_add_from_the_signed_response', 1),
+                  ('native-founder-first-add-raw-welcome', 'native_text::tests::native_text_cold_founder_rebuilds_first_response_from_the_original_signature', 1),
+                  ('native-founder-first-add-response-prefix', 'native_text::tests::native_text_cold_founder_completes_first_response_from_the_exact_pair', 1),
                   ('native-founder-first-add-torn-copy', 'native_text::tests::native_text_cold_founder_restarts_after_torn_first_output_copy', 1),
                   ('native-founder-first-add-prefixes', 'native_text::tests::native_text_cold_founder_completes_exact_first_output_prefixes', 1),
                   ('native-founder-first-add-stage-only', 'native_text::tests::native_text_cold_founder_preserves_first_add_stage_without_its_archive', 1),

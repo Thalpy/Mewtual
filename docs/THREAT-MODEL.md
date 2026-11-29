@@ -322,6 +322,16 @@ MLS snapshot before any output write. A complete conflicting copy or an
 unexplained Stage is held for recovery. An admitted Remove without a
 durable signed archive still requires recovery.
 
+First-Add startup can reconstruct a missing Response when its original
+Welcome signature and preceding journal are covered and no canonical
+Stage exists. It validates the full first-Join envelope and closed MLS
+state before writing. If a synced recovery copy contains the original
+sealed Response, an existing partial Response must match those bytes
+and keep its physical identity. The copy is synced before Response,
+Stage and Archive. Resealing an absent Response uses only storage
+randomness. The original signing and SDK operations are never retried
+by this path.
+
 For fully staged membership, startup checks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching

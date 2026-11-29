@@ -563,6 +563,9 @@ fn verify_first_output_pair(
     selected: selected_head::GovernedHeadData,
 ) -> Result<(), AppError> {
     let recovered = authenticate_selected(key, head, archive, context, trusted)?;
+    // A recovered original must fit the existing connected delivery.
+    // Reject before writing its Response, Stage or canonical Archive.
+    drop(encode_first_join_delivery(&recovered, trusted)?);
     let transition = selected.transition;
     let sdk = PreparedV2FounderRecoveredAdd::restore_from_bootstrap(
         source.data(),

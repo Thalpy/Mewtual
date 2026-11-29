@@ -1004,10 +1004,14 @@ required the supported EMPTY v6 catalog. The selected member fixture binds its a
 once using `bind_direct_transport`, then borrows that same owner for `finish_direct` retries.
 
 Authenticated native founder startup can finish a first Add from its
-complete signed response journal. A bounded private recovery file holds
+complete signed response journal, or reconstruct the exact response
+packet from the preceding signed Welcome record when Stage is absent.
+A bounded private recovery file holds
 the concatenated sealed first-Add selector and archive. Their existing
 authentication binds both frames to the original promoted seed and
-journal. This file is synced before either canonical output it covers.
+journal, including the exact sealed Response. Startup syncs this copy
+before completing a missing Response or a matching partial Response.
+It then covers the canonical selector and archive.
 The member's original connected request and signed Welcome format stay
 the same. The selected child continues to use the normal cold reader.
 

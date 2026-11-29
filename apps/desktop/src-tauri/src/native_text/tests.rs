@@ -6324,6 +6324,18 @@ async fn native_text_cold_founder_finishes_first_add_from_the_signed_response() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_rebuilds_first_response_from_the_original_signature() {
+    for torn_copy in [false, true] {
+        first_add_welcome_retry(FirstWelcomeCase::RawWelcome { torn_copy }).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_first_response_from_the_exact_pair() {
+    first_add_welcome_retry(FirstWelcomeCase::PartialResponse).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_cold_founder_restarts_after_torn_first_output_copy() {
     first_add_welcome_retry(FirstWelcomeCase::TornOutputCopy).await;
 }
@@ -6368,6 +6380,8 @@ enum FirstWelcomeCase {
     Staged,
     StageOnly,
     ResponseOnly,
+    RawWelcome { torn_copy: bool },
+    PartialResponse,
     TornOutputCopy,
     PartialOutputs,
     ColdTransfer,
@@ -6402,6 +6416,8 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         case,
         FirstWelcomeCase::Staged
             | FirstWelcomeCase::ResponseOnly
+            | FirstWelcomeCase::RawWelcome { .. }
+            | FirstWelcomeCase::PartialResponse
             | FirstWelcomeCase::TornOutputCopy
             | FirstWelcomeCase::PartialOutputs
     )
@@ -7008,7 +7024,9 @@ async fn reopen_first_add_outputs(
     let stage = directory.join("text.add.head-stage.v2");
     let scratch = directory.join("text.add.first-output-pair.v1");
     let response = directory.join("text.add.response.v2");
+    let raw_welcome = directory.join("text.add.raw-welcome.v2");
     let original_response = std::fs::read(&response).unwrap();
+    let original_signature = std::fs::read(&raw_welcome).unwrap();
     let child = std::fs::read(&head).unwrap();
     assert_ne!(child, parent);
     let archives = std::fs::read_dir(directory)
@@ -7026,17 +7044,53 @@ async fn reopen_first_add_outputs(
     };
     let archive_bytes = std::fs::read(archive).unwrap();
     let hold_id = |name: &std::path::Path| session_id(&std::fs::File::open(name).unwrap()).unwrap();
+    let signature_id = hold_id(&raw_welcome);
     let mut pair = child.clone();
     pair.extend_from_slice(&archive_bytes);
+    let mut response_id = None;
     // Recreate earlier file cuts from the real first TCP Add. The original
     // journal and signed delivery stay unchanged in every case.
     std::fs::write(&head, parent).unwrap();
     let earlier_ids = match case {
-        FirstWelcomeCase::ResponseOnly | FirstWelcomeCase::TornOutputCopy => {
+        FirstWelcomeCase::ResponseOnly
+        | FirstWelcomeCase::TornOutputCopy
+        | FirstWelcomeCase::RawWelcome { .. }
+        | FirstWelcomeCase::PartialResponse => {
             std::fs::remove_file(archive).unwrap();
             assert!(!stage.exists());
             if matches!(case, FirstWelcomeCase::TornOutputCopy) {
                 std::fs::write(&scratch, &pair[..child.len() / 2]).unwrap();
+            }
+            if let FirstWelcomeCase::RawWelcome { torn_copy } = case {
+                std::fs::remove_file(&response).unwrap();
+                assert!(!scratch.exists());
+                if torn_copy {
+                    std::fs::write(&scratch, &pair[..child.len() / 2]).unwrap();
+                }
+            }
+            if matches!(case, FirstWelcomeCase::PartialResponse) {
+                std::fs::write(&scratch, &pair).unwrap();
+                let prefix = &original_response[..original_response.len() / 2];
+                let mut conflicting = prefix.to_vec();
+                conflicting[0] ^= 1;
+                std::fs::write(&response, &conflicting).unwrap();
+                response_id = Some(hold_id(&response));
+                {
+                    let (blocked, main, queue) = app(path.to_owned(), None, true);
+                    let reply = invoke(&main, "1", SECRET);
+                    run(&queue).await;
+                    refused(reply.await.unwrap());
+                    let state = blocked.state::<AppState>();
+                    assert!(state.store.lock().await.is_none());
+                    assert!(state.servers.lock().await.is_empty());
+                }
+                wait_for_first_add_vault_release(path).await;
+                assert_eq!(std::fs::read(&head).unwrap(), parent);
+                assert_eq!(std::fs::read(&response).unwrap(), conflicting);
+                assert_eq!(Some(hold_id(&response)), response_id);
+                assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+                assert!(!stage.exists() && !archive.exists());
+                std::fs::write(&response, prefix).unwrap();
             }
             None
         }
@@ -7073,8 +7127,23 @@ async fn reopen_first_add_outputs(
     let selected = std::fs::read(&head).unwrap();
     assert_ne!(selected, parent);
     assert!(!stage.exists());
-    assert_eq!(std::fs::read(&response).unwrap(), original_response);
+    let covered = std::fs::read(&response).unwrap();
+    if matches!(case, FirstWelcomeCase::RawWelcome { .. }) {
+        // Recovery may use a fresh storage nonce. The caller below still
+        // compares the original and recovered TCP delivery byte for byte.
+        assert_eq!(covered.len(), original_response.len());
+    } else {
+        assert_eq!(covered, original_response);
+    }
+    assert_eq!(hold_id(&raw_welcome), signature_id);
+    assert_eq!(std::fs::read(&raw_welcome).unwrap(), original_signature);
     assert!(std::fs::read(&scratch).unwrap().starts_with(&selected));
+    if let Some(response_id) = response_id {
+        assert_eq!(hold_id(&response), response_id);
+        assert_eq!(selected, child);
+        assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+        assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+    }
     if let Some(ids) = earlier_ids {
         assert_eq!(selected, child);
         assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);

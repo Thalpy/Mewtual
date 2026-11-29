@@ -426,6 +426,18 @@ a repeat completes the same bytes. The final rename for any later
 membership step rechecks the held predecessor files, journal and
 opposite operation. A Remove whose signed Header never reached its
 archive still cannot be completed from the loose records.
+For the first Add, startup also reconstructs a missing Response from
+the exact retained Welcome signature and output when no original Stage
+is named. It verifies the full signed delivery and closed MLS snapshot,
+syncs the sealed output pair, then covers the canonical Response before
+Stage and Archive. A matching torn Response can only be extended from
+the authenticated copy. Conflicting bytes are preserved.
+All six focused Windows first-Add cases passed across the batch and
+the isolated retry. The partial-Response case reached the recovered
+files in the batch but timed out waiting for the TCP replay. It then
+passed on its own, including byte-for-byte comparison of the replayed
+signed delivery. The RawWelcome cases recreated both the missing and
+torn recovery-copy cuts from an actual connected Join.
 Both new later-Add recovery cases passed on Linux and Windows at
 `05f03df8`. The full focused membership lane passed all 32 Windows
 cases. Linux passed 31 cases and missed the deepest nested-history reply.
