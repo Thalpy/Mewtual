@@ -376,6 +376,21 @@ member-16's signed Welcome within 39 seconds. The mock caller was still
 awaiting connected worker startup when its 45-second operation expired.
 Those runs did not reach the partition or bridge.
 
+The scale fixture now times the actual Join IPC reply and separately
+checks the tracked startup workers for failure. The Join bound and
+the later signed-history assertions are unchanged. The startup history
+fixture retries the same pinned range on Busy and compares the complete
+response.
+
+The A1 ancestry advance now holds its original authenticated inventory
+across the scratch replay slice. The archive writer keeps its separate
+authority and durable-ancestry checks. In the Windows App TCP fixture, an
+equal-byte registry replacement at the final advance check blocked
+writer admission and produced no missing-parent request. Restoring the
+original file let the same staged signed reply finish without refetching.
+The focused Remove unit test also passed after replacing the copy during
+its final live check. The replacement and the parked original survived.
+
 Exact history offers for an original A1 row now reuse its paid registry
 inventory across local coverage and request preparation. The final
 check still proves the same named files. Direct requests, explicit

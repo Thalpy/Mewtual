@@ -4,6 +4,36 @@ use rand_core::SeedableRng;
 use std::fs;
 
 #[test]
+fn remove_recovery_copy_never_retires_a_late_equal_replacement() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join(REMOVE_OUTPUT_PAIR);
+    let parked = directory.path().join("original-copy.test");
+    let frame = b"original sealed outputs";
+    fs::write(&path, frame).unwrap();
+    let copy = read_control(&path, frame.len()).unwrap();
+    let original_id = copy.id;
+    retire_remove_copy(directory.path(), &path, copy, || {
+        fs::rename(&path, &parked).unwrap();
+        fs::write(&path, frame).unwrap();
+        Ok(())
+    });
+    let replacement = read_control(&path, frame.len()).unwrap();
+    assert_ne!(replacement.id, original_id);
+    assert_eq!(replacement.frame.as_slice(), frame);
+    assert_eq!(read_control(&parked, frame.len()).unwrap().id, original_id);
+    drop(replacement);
+
+    fs::remove_file(&path).unwrap();
+    fs::rename(&parked, &path).unwrap();
+    let copy = read_control(&path, frame.len()).unwrap();
+    retire_remove_copy(directory.path(), &path, copy, || Err(refused()));
+    assert_eq!(read_control(&path, frame.len()).unwrap().id, original_id);
+    let copy = read_control(&path, frame.len()).unwrap();
+    retire_remove_copy(directory.path(), &path, copy, || Ok(()));
+    assert!(!path.try_exists().unwrap());
+}
+
+#[test]
 fn recovered_first_output_refuses_late_equal_prefix_replacement() {
     use crate::store::persistence::v2_text::io::read_paid_control_prefix;
 

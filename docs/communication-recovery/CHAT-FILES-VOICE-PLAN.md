@@ -1,8 +1,9 @@
 # Chat file sharing and voice reliability plan
 
-Updated 26 November 2026 against `main` at `95763d15`, which includes
-the invitation and joined-member stack from PR #143. Chat V2 remains **disabled
-pending acceptance**. The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
+The main baseline is `95763d15` from 26 November 2026, which includes the
+invitation and joined-member stack from PR #143. The latest branch evidence
+below is from 29 November. Chat V2 remains **disabled pending acceptance**.
+The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
 the earlier integration backlog. See
 [the source-pinned evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md).
 
@@ -16,26 +17,32 @@ documents apply to their named source, not automatically to current `main`.
 
 The branch `feat/chat-v2-combined-text-validation` adds cold founder
 authoring, invite and Join retry, and fresh Remove from a reopened founder.
-Authenticated startup can finish a complete staged Add or Remove. It can
-also retire an exact Add reservation or Remove Intent before SDK Entry.
-It preserves possible entries that lack a complete staged outcome.
+Authenticated startup can finish a complete staged Add or Remove, rebuild
+a Join response after its original Welcome signature is covered, and
+complete Remove outputs from the original covered pair. It can retire an
+exact Add reservation or Remove Intent before SDK Entry. It preserves
+possible entries that lack a covered signed outcome.
 The default joined archive can recover signed history through another
 member. A solo same-device rejoin can display a selected reply whose
 parent is still in its retired membership's outbox. The founder's Chat
 history view includes original messages, revisions, deletions and held
 posts under its existing authorization checks.
 
-The focused hosted governing and bubble lanes passed on Linux and Windows
-at `b18a808a`. The 20- and 50-member native runs then stopped in
-membership setup, before either partition could exchange history. The
-offline rejoin regression passed on Linux and Windows at `9176c457`.
-First-Add recovery passed on both platforms at `1287fd41`. The focused
-Windows cases passed unentered later-Add recovery at `4c4c9220`, single
-request Join recovery under native contention at `89085c2d`, and
-unentered Remove recovery at `7dcd5e8c`. Acceptance still needs the
-scale matrix, recovery after ambiguous SDK Entry, populated archive
-migration, compatibility checks and physical two-device coverage. See [Handover](../HANDOVER.md) for each verified
-revision and the remaining limits.
+The five-client bridge and offline rejoin have passed on Linux and Windows.
+Optimized Linux passed the 50-member native scenario at `70694064`,
+including the signed history union through the remaining TCP bridge and
+solo reopen. Its Windows counterpart stopped in prebuild. The newer
+default-profile 20-member jobs stopped before partition when the test
+waited past the already published Join reply for connected worker startup.
+Focused Windows Remove recovery passed all six cases at `e849578e`.
+See [the evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md) and
+[Handover](../HANDOVER.md) for the pinned runs and the remaining failures.
+
+The default ActionV1 archive still needs the remaining scale, compatibility
+and whole-suite validation. The independent two-device run needs a second
+desktop. An ambiguous SDK entry before a covered signed outcome still
+holds the original journal for recovery. The opt-in RangesV2 archive
+and populated archive migration remain open for broader rollout.
 
 ### Status on main after PR #143
 

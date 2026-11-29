@@ -503,6 +503,10 @@ impl CompleteStagedMembership {
         if self.selected.kind == GovernedHeadKind::Remove {
             if let Some(copy) = self.scratch.take() {
                 retire_remove_copy(target, &copy.path, copy.file, || {
+                    let (_, directory, id) = scope.directory_data();
+                    crate::store::persistence::v2_genesis_activation::require_directory_name(
+                        target, directory, id,
+                    )?;
                     scope.require_live_cached(parent)
                 });
             }

@@ -35,9 +35,36 @@ the founder's idle outbox scheduling change.
   gossip parked and the exact Stage replacement refusal on rejoin.
   [Governing CI](https://github.com/Thalpy/Mewtual/actions/runs/46293974916).
 
-The 20- and 50-member scale gates, possible SDK Entry without a complete
-staged outcome, populated archive migration, rollout compatibility and
-physical two-device acceptance remain open. The native text switch is off.
+- At `70694064`, Linux and Windows passed the focused governing and later
+  Add lanes, including stable signed discovery and recovery from the
+  original later Welcome signature.
+  [Governing CI](https://github.com/Thalpy/Mewtual/actions/runs/46310630070)
+  · [Later Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46310628608).
+- The optimized Linux 50-member scenario at `70694064` passed in
+  422.91 seconds. It exchanged the exact signed union through the
+  remaining TCP bridge and verified it after solo reopen. The Windows
+  job reached its 70-minute prebuild guard before the test ran.
+  [50-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46310628603).
+- Both default-profile 20-member jobs at `890a173b` published the member-16
+  Join reply within 39 seconds. Both test callers exceeded their
+  45-second bound while still awaiting connected worker startup. These
+  jobs ended before partition. The Linux native review passed. The Windows
+  review missed the deepest of four signed originals at the cutoff and
+  stopped on Busy in the separate pinned-range history read.
+  [20-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46314295810)
+  · [Native review CI](https://github.com/Thalpy/Mewtual/actions/runs/46314296229).
+- All six focused Windows Remove cases passed at `e849578e`, covering
+  unentered intent, the legacy Stage-only refusal, the covered pair alone,
+  the exact Stage and Archive prefixes, and independent completion from
+  intact canonical files beside a damaged copy. The positive recovery
+  cases checked the exact signed archive and repeated cold reopen.
+  [Hosted Remove lane](https://github.com/Thalpy/Mewtual/actions/runs/46319362555).
+
+The native text switch is off. The remaining cross-platform scale evidence,
+whole-suite gates, rollback compatibility and independent two-device
+testing are open. Ambiguous SDK entry without a covered signed outcome
+still holds the original journal for recovery. Populated opt-in archive
+migration remains broader rollout work.
 
 
 ## Automatic received history on the desktop (26 November 2026)
