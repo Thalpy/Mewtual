@@ -11,7 +11,7 @@ use std::net::IpAddr;
 use tauri::ipc::InvokeResponseBody;
 
 const INPUT: &str = "Enter a valid Chat V2 invite and an approved host IP address.";
-const BUSY: &str = "Chat is busy. Retry the same invitation.";
+pub(super) const BUSY: &str = "Chat is busy. Retry the same invitation.";
 const FAILED: &str = "Joining did not finish. Retry the same Chat V2 invitation.";
 const REOPEN: &str = "Reopen the vault to finish setting up approved chat history.";
 const CREDITS: usize = 8;

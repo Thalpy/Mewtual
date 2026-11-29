@@ -155,12 +155,13 @@ impl Desktop {
                 }
                 last = Some(observed);
                 // Each inspection needs the real row permit and disk proof.
-                // Observe the worker's notice with a slower fallback so the
-                // test does not queue a proof ahead of every next Add.
+                // Observe the worker's notice first. Under scale load the
+                // disk proof can take longer than a two-second fallback and
+                // queue ahead of the very Add the fixture is waiting for.
                 let fallback = deadline
                     .saturating_sub(SystemClock.monotonic_ms())
                     .saturating_sub(2_000)
-                    .clamp(150, 2_000);
+                    .clamp(150, 8_000);
                 tokio::select! {
                     _ = wake.notified() => {}
                     _ = SystemClock.sleep(Duration::from_millis(fallback)) => {}

@@ -377,6 +377,10 @@ jobs:
               cases.insert(0, ('native-join-dispatch', 'native_text_connected_join_', 5))
           elif scope == 'native-founder-restart':
               cases = [(
+                  'native-founder-single-slot',
+                  'native_text::tests::native_text_found_refuses_second_birth_without_stranding_the_first_on_disk',
+                  1,
+              ), (
                   'native-founder-restart',
                   'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row',
                   1,

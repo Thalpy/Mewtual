@@ -1268,12 +1268,23 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         let metadata = self.original.work.as_ref().ok_or(Refusal::Unavailable)?;
         let recovered = runtime.recovered;
         if let Some(receipt) = recovered.filter(|_| runtime.member.is_none()) {
-            let saved = metadata
-                .lookup_saved_joined_member(receipt, None, selection.original.row, &request, rng)
-                .map_err(|_| Refusal::Failed)?;
+            let saved = metadata.lookup_saved_joined_member(
+                receipt,
+                None,
+                selection.original.row,
+                &request,
+                rng,
+            );
             self.original
                 .require_current(negative)
                 .map_err(|_| Refusal::Cancelled)?;
+            if !selection.is_current_cached() {
+                return Err(Refusal::Stale);
+            }
+            let saved = saved.map_err(|error| match error {
+                AppError::ChatV2MemberRequestConflict => Refusal::Conflict,
+                _ => Refusal::Failed,
+            })?;
             if let Some((action, ordinal)) = saved {
                 return Ok(V2MemberSaveOutcome::Saved { action, ordinal });
             }
@@ -1582,9 +1593,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             selection.original.row,
             request,
             rng,
-        )?;
+        );
         require_current()?;
-        Ok(result)
+        result
     }
 
     /// Borrow the same paid association only after proving the exact joined

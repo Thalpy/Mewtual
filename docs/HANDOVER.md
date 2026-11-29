@@ -1,5 +1,37 @@
 # Mewtual; Handover
 
+## Chat V2 scale and bridge checkpoint
+
+At 3d029390 the 20- and 50-member native scenarios stopped during
+membership catch-up on Linux and Windows, before the split and signed
+history union. The Linux 20-member client eventually selected
+the expected Add after a 6.3-second wait on its local row. The other
+cases showed repeated unanswered requests during the observation window.
+Both native workspace checks passed. The scale fixture now observes the
+worker's membership notice before falling back to a less frequent disk
+check. The exact epoch proof and acceptance deadline remain the same.
+
+The same revision passed the Linux five-client bridge and passed the
+founder outbox and linked-stage cases on Linux and Windows. On Windows
+one side of the five-client bridge missed four signed originals. The
+nested recovery missed records on both platforms. Test traces now mark
+the acceptance cutoff before fixture shutdown, so that a retired page
+can be distinguished from a replay deadline.
+
+The focused Windows App test verified refusal of a new founder while the
+original was Pending, with the exact registry and network bytes intact.
+The native cold-reopen regression is checking the same boundary with an
+active founder. Only one native founder remains supported by this profile.
+
+A Windows cold-join test exposed a separate error classification problem.
+The joined outbox found a different saved request for the same token, but
+the read translated it to a generic failure. The cold path now carries
+that exact conflict through the original row and session checks. Ordinary
+lookup failures keep their existing refusal. The native regression requires
+the same saved receipt on an exact retry and a conflict on changed text.
+The focused Windows App cold-join fixture passed both checks. Native and
+cross-platform reruns follow on this checkpoint.
+
 ## Retaining a paid history request while the reader is busy
 
 A joined provider keeps the original incoming request when its pending or
@@ -237,10 +269,14 @@ records. Those ledger tests do not exercise native membership or TCP.
 
 The focused Linux membership run at 541bade7 failed both two-server
 fixtures during the second Found. The selected moderation catalog
-requires a proof owned by the first creation. The second request stops
-before publishing a row. The test had not reached cold recovery. App
-recovery retains the founder network proof for one row, and the native
-startup switch also accepts only one.
+requires a proof owned by the first creation. The second request could
+save a registry row and network reservation before failing to install it
+in the server list. That made the first founder unavailable on reopen.
+The selected index now refuses a new native founder before any birth
+write if the first native founder is Pending or already active. Exact
+retries keep their existing receipt. Existing two-founder vaults need
+separate recovery. App recovery retains the founder network proof for
+one row, and the native startup switch also accepts only one.
 
 The hold area partitions records by scope. The moderation decision
 journal and the mounted shared archive still select one scope. The

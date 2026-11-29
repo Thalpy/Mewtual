@@ -1666,7 +1666,10 @@ impl SourceWork {
                 Error::Unavailable
             }
         })?;
-        run(&work.physical).map_err(|_| Error::Storage)
+        run(&work.physical).map_err(|error| match error {
+            AppError::ChatV2FounderAlreadyExists => Error::FounderAlreadyExists,
+            _ => Error::Storage,
+        })
     }
     /// The concrete source factory reserves its runtime invoice BEFORE asking
     /// for this additional original pin. There is no public Clone/getter and
@@ -2312,7 +2315,7 @@ impl MetadataWork {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<(catcoms_replication::chat::ActionId, u64)>, AppError> {
         use crate::store::persistence::v2_member_outbox::{
-            member_outbox_key, MemberRequestData, MemberRequestToken,
+            member_outbox_key, MemberOutboxRefusal, MemberRequestData, MemberRequestToken,
         };
         self.with_joined_store(|store| {
             let require_original = || {
@@ -2324,21 +2327,27 @@ impl MetadataWork {
             require_original()?;
             let mount = store.member_outbox_mount()?;
             let key = member_outbox_key(store)?;
-            let receipt = mount
-                .lookup_existing(
-                    store,
-                    data.member_outbox_context_data()?,
-                    &key,
-                    &MemberRequestData {
-                        token: MemberRequestToken::from_bytes(request.token),
-                        channel: request.channel,
-                        parents: request.parents,
-                        body: request.body,
-                    },
-                    rng,
-                )
-                .map_err(|_| refused())?;
+            let receipt = mount.lookup_existing(
+                store,
+                data.member_outbox_context_data()?,
+                &key,
+                &MemberRequestData {
+                    token: MemberRequestToken::from_bytes(request.token),
+                    channel: request.channel,
+                    parents: request.parents,
+                    body: request.body,
+                },
+                rng,
+            );
             require_original()?;
+            // A cold outbox can prove the same token conflict as the live
+            // lane. Other lookup errors cannot establish that proof.
+            let receipt = receipt.map_err(|error| match error.refusal() {
+                Some(MemberOutboxRefusal::TokenConflict(_)) => {
+                    AppError::ChatV2MemberRequestConflict
+                }
+                _ => refused(),
+            })?;
             Ok(receipt.map(|receipt| (receipt.action, receipt.ordinal)))
         })
     }

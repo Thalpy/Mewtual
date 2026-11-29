@@ -172,6 +172,14 @@ pub enum AppError {
     /// journaled result, after this transient read refusal.
     #[error("Chat V2 registry is busy")]
     ChatV2RegistryBusy,
+    /// This layout has already reserved its only native founder row.
+    /// The new creation was refused before a journal or network write.
+    #[error("This vault already has a Chat V2 server you created.")]
+    ChatV2FounderAlreadyExists,
+    /// The original joined outbox confirmed that this token selected
+    /// a different request. An uncertain or unreadable lookup never returns it.
+    #[error("This Chat V2 message token already belongs to a different request.")]
+    ChatV2MemberRequestConflict,
     /// The caller can retry a received action when its bounded pending
     /// archive change finally has room. No live mutation was admitted.
     #[error("Chat V2 archive is busy")]

@@ -5497,6 +5497,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         saved
     );
     if let Some((action, ordinal)) = saved {
+        let changed_body = super::body("Changed payload on the saved token");
+        let changed = V2MemberSignRequest {
+            body: &changed_body,
+            ..request()
+        };
+        assert!(matches!(
+            recovered_row().prepare_member_save(&selection, changed, &fresh, &mut history_rng),
+            Err(V2MemberSaveRefusal::Conflict)
+        ));
         assert_eq!(
             recovered_row()
                 .prepare_member_save(&selection, request(), &fresh, &mut history_rng)

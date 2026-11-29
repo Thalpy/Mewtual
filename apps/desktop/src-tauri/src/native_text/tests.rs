@@ -1130,6 +1130,70 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (app, main, queue) = self::app(path.clone(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let first = found_request(&main, 1, "Original founder");
+    run(&queue).await;
+    let first = found_value(first.await.unwrap());
+    let id = first["server"].as_u64().unwrap();
+    let index = path.join("chat-owner-v2/native-registry.bin");
+    let index_bytes = std::fs::read(&index).unwrap();
+    let original_network = path.join(format!("servers/{id}.native-net-v1"));
+    let network_bytes = std::fs::read(&original_network).unwrap();
+    let second_network = path.join(format!("servers/{}.native-net-v1", id + 1));
+
+    let second = found_request(&main, 2, "Second founder");
+    run(&queue).await;
+    let tauri::ipc::InvokeResponse::Err(error) = second.await.unwrap() else {
+        panic!("a second founder was created in the single-founder profile");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.")
+    );
+    assert_eq!(std::fs::read(&index).unwrap(), index_bytes);
+    assert_eq!(std::fs::read(&original_network).unwrap(), network_bytes);
+    assert!(!path.join("chat-owner-v2/native-registry.stage").exists());
+    assert!(!second_network.exists());
+
+    let retry = found_request(&main, 1, "Original founder");
+    run(&queue).await;
+    assert_eq!(found_value(retry.await.unwrap()), first);
+    let state = app.state::<AppState>();
+    assert_eq!(state.servers.lock().await.native_iter().count(), 1);
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((main, app));
+
+    let (reopened, main, queue) = self::app(path, None, true);
+    let generation = reopened
+        .state::<AppState>()
+        .ui_session_generation
+        .load(Ordering::SeqCst)
+        .to_string();
+    let unlocked = invoke(&main, &generation, SECRET);
+    run(&queue).await;
+    let restored = found_value(unlocked.await.unwrap());
+    let restored = restored["servers"].as_array().unwrap();
+    assert_eq!(restored.len(), 1);
+    for key in ["server", "context", "channel", "is_dm"] {
+        assert_eq!(restored[0][key], first[key]);
+    }
+    let send = native_send_request(&main, &restored[0], 3, "Still writable after reopen");
+    run(&queue).await;
+    assert_eq!(
+        found_value(send.await.unwrap())["disposition"],
+        "saved-local"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_found_router_installs_two_original_rows_retries_and_releases_real_files() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -5047,6 +5111,10 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     )
     .await;
     if recovery.is_err() {
+        eprintln!(
+            "automatic history deadline at {} ms, signed record presence {progress:?}",
+            SystemClock.monotonic_ms()
+        );
         parked_live.release.notify_one();
         for state in [&member_state, &new_state] {
             let _ = timeout(Duration::from_secs(15), async {
@@ -5681,16 +5749,14 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let preview = found_value(preview.await.unwrap());
     assert_eq!(preview["approved_host_required"], true);
     assert_eq!(preview["direct_routes"], 0);
-    let join = |host, display| {
-        invite_command(
-            &joiner_window,
-            "join_server",
-            serde_json::json!({
-                "inviteHex": code, "approvedHost": host, "displayName": display,
-                "serverName": "My joined group", "isDm": false, "allowSwitchboards": false,
-            }),
-        )
+    let join_payload = |host: &str, display: &str| {
+        serde_json::json!({
+            "inviteHex": code, "approvedHost": host, "displayName": display,
+            "serverName": "My joined group", "isDm": false, "allowSwitchboards": false,
+        })
     };
+    let join =
+        |host, display| invite_command(&joiner_window, "join_server", join_payload(host, display));
     refused(join("localhost", "Member").await.unwrap());
     refused(join("0.0.0.0", "Member").await.unwrap());
     assert!(joiner_queue.lock().unwrap().is_empty());
@@ -6248,9 +6314,15 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let locked = snapshot_request(&founder_window, None);
     run(&founder_queue).await;
     assert!(snapshot_result(locked.await.unwrap())["continuity_error"].is_null());
-    let retry = join("127.0.0.1", "Member");
-    run(&joiner_queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), original);
+    let retry = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "join_server",
+        joining::BUSY,
+        join_payload("127.0.0.1", "Member"),
+    )
+    .await;
+    assert_eq!(found_value(retry), original);
     let changed = join("127.0.0.1", "Changed member");
     run(&joiner_queue).await;
     refused(changed.await.unwrap());
@@ -6351,9 +6423,28 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let page = native_history_request(&window, &restored[0], "0", Some("2"), 8);
     run(&queue).await;
     assert_eq!(found_value(page.await.unwrap()), history);
-    let changed = native_send_request(&window, &restored[0], 9, "Changed joined message");
-    run(&queue).await;
-    refused(changed.await.unwrap());
+    let changed = command_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        serde_json::json!({
+            "server": restored[0]["server"],
+            "channel": restored[0]["channel"],
+            "expectedContext": restored[0]["context"],
+            "retryToken": hex::encode([9; 32]),
+            "text": "Changed joined message",
+            "replyTo": null,
+        }),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = changed else {
+        panic!("changed payload reused a saved message token");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("This retry belongs to a different message request.")
+    );
 
     let founder_state = founder.state::<AppState>();
     let close = register_vault_close(&founder_state).await.unwrap();

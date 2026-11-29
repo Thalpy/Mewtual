@@ -1160,7 +1160,11 @@ async fn fetch_entry(
     );
     let fetched = tokio::select! {
         biased;
-        _ = observed_page.retired() => return Some(EntryResult::Deferred),
+        _ = observed_page.retired() => {
+            #[cfg(test)]
+            eprintln!("chat history page retired before preparing {action:?}");
+            return Some(EntryResult::Deferred);
+        },
         fetched = prepared => fetched,
     };
     let Some(fetch) = fetched else {
@@ -1185,6 +1189,8 @@ async fn fetch_entry(
     };
     let request_time = time_remaining(ancestry_deadline, REQUEST);
     if request_time.is_zero() {
+        #[cfg(test)]
+        eprintln!("chat history ancestry deadline before requesting {action:?}");
         return Some(EntryResult::Deferred);
     }
     let requested = tokio::time::timeout(request_time, exchange.receive()).await;
@@ -1254,6 +1260,11 @@ async fn resume_entry(
     if remaining == 0
         || matches!(&original.work, ParkedWork::Reply { response, .. } if !response.is_current_cached())
     {
+        #[cfg(test)]
+        eprintln!(
+            "chat history paused original {:?} retired with {remaining} ms remaining",
+            original.action
+        );
         *parked = None;
         return Some(ReplayOutcome::Deferred(None));
     }
@@ -1276,6 +1287,11 @@ async fn resume_entry(
     let (permit, original, row) = match admitted {
         Ok(value) => value?,
         Err(_) if remaining <= TURN.as_millis() as u64 => {
+            #[cfg(test)]
+            eprintln!(
+                "chat history replay deadline during row admission for {:?}",
+                original.action
+            );
             *parked = None;
             return Some(ReplayOutcome::Deferred(None));
         }
@@ -1305,6 +1321,11 @@ async fn resume_entry(
     let processing = tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         if SystemClock.monotonic_ms() >= work.deadline {
+            #[cfg(test)]
+            eprintln!(
+                "chat history replay deadline before blocking work for {:?}",
+                work.action
+            );
             return (work, Some(ReplayOutcome::Deferred(None)));
         }
         let scope = source.negative();
@@ -1350,10 +1371,17 @@ async fn resume_entry(
                     .map(|proof| ReplayOutcome::Missing(action, proof));
                 return (work, Some(missing.unwrap_or(ReplayOutcome::Deferred(None))));
             }
-            Err(_) => return (work, Some(ReplayOutcome::Deferred(None))),
+            Err(refusal) => {
+                #[cfg(test)]
+                eprintln!("chat history replay refused {action:?}: {refusal:?}");
+                let _ = refusal;
+                return (work, Some(ReplayOutcome::Deferred(None)));
+            }
             Ok(true) => {}
         }
         if SystemClock.monotonic_ms() >= work.deadline {
+            #[cfg(test)]
+            eprintln!("chat history replay deadline before selection for {action:?}");
             return (work, Some(ReplayOutcome::Deferred(None)));
         }
         // Reserve before any write. Even a Stale result can mean the disk

@@ -1,5 +1,11 @@
 # Mewtual; Interfaces & Hooks Schema
 
+Native Chat V2 Found reports the one-server limit when the selected
+registry has allocated its founder slot to another request. The slot
+can hold an existing founder or a setup in progress. The original
+request keeps its retry path. The check runs before writing a new
+Pending row or network file.
+
 The opt-in RangesV2 removed-review provider uses the existing wire purposes
 and messages. Only the original pinned founder on its current authenticated
 connection can request an exact old Admission/selected Remove. A provider

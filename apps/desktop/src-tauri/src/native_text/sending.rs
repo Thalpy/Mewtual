@@ -506,6 +506,10 @@ async fn prepare(
 }
 fn refusal(reason: V2MemberSaveRefusal) -> String {
     match reason {
+        V2MemberSaveRefusal::Busy => BUSY.into(),
+        V2MemberSaveRefusal::Conflict => {
+            "This retry belongs to a different message request.".into()
+        }
         V2MemberSaveRefusal::Retained { token } => {
             format!("Finish the earlier message first ({}).", hex::encode(token))
         }

@@ -308,6 +308,8 @@ pub enum NativeTextCreationRefusal {
     Busy,
     Conflict,
     ExistingRequiresRestore,
+    /// The selected index already holds this layout's one founder slot.
+    FounderAlreadyExists,
     Storage,
     DeviceOutcomeUnknown,
     NetworkOutcomeUnknown,

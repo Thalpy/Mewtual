@@ -360,6 +360,9 @@ async fn run_setup_step<T: Send + 'static>(
             Err(NativeTextCreationRefusal::ReviewCatalogReopen) => {
                 return Err("Reopen the vault to finish setting up held posts.".to_owned());
             }
+            Err(NativeTextCreationRefusal::FounderAlreadyExists) => {
+                return Err("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.".to_owned());
+            }
             Err(error) => {
                 #[cfg(test)]
                 eprintln!("Native founder {_name} failed: {error:?}");
