@@ -220,21 +220,66 @@ impl Desktop {
     }
 
     async fn open_bridge_route(&self, destination: &Contact) {
-        let raw = hex::decode(destination.code.as_str().unwrap()).unwrap();
-        let (attempt, consent) = self
-            .inspect_joined(move |prepared, row, _, scope| {
-                let consent = row.capture_contact_consent().unwrap();
-                let attempt = prepared
-                    .prepare_member_contact(&row, &raw, std::net::Ipv4Addr::LOCALHOST.into(), scope)
-                    .unwrap();
-                (attempt, consent)
-            })
-            .await;
+        use connected::JoinedCaptureRefusal;
+        let raw = Arc::new(hex::decode(destination.code.as_str().unwrap()).unwrap());
         let state = self.app.state::<AppState>();
-        let proof = timeout(
-            LOCAL_SELECTION,
-            attempt.connect_for_contact_approval(&state.endpoint_dials, consent),
-        )
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let target = state.native_text.ui_state.original_target().unwrap();
+        let account = keep_session::current(&state, generation).unwrap();
+        let mut payment = Some(state.native_text.ui_budget.prepare().unwrap());
+        let source = {
+            let table = state.servers.lock().await;
+            let id = self.row["server"].as_u64().unwrap();
+            let row = table.native(&id).unwrap();
+            connected::Source::for_installed(generation, &target, row, account, &mut payment)
+                .unwrap()
+        };
+        let proof = timeout(LOCAL_SELECTION, async {
+            loop {
+                let scope = source.negative();
+                let permit = source
+                    .member_work()
+                    .foreground(scope.clone())
+                    .await
+                    .unwrap();
+                let prepared = match source.try_capture_joined(&state).await {
+                    Ok((prepared, row)) if !prepared.is_capture_busy_cached() => {
+                        let raw = raw.clone();
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _permit = permit;
+                            let consent = row.capture_contact_consent().unwrap();
+                            let attempt = prepared.prepare_member_contact(
+                                &row,
+                                &raw,
+                                std::net::Ipv4Addr::LOCALHOST.into(),
+                                scope,
+                            )?;
+                            Ok((attempt, consent))
+                        })
+                        .await
+                        .unwrap()
+                    }
+                    Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                        drop(permit);
+                        Err(V2MemberSaveRefusal::Busy)
+                    }
+                    Err(JoinedCaptureRefusal::Stale) => Err(V2MemberSaveRefusal::Stale),
+                };
+                match prepared {
+                    Ok((attempt, consent)) => {
+                        return attempt
+                            .connect_for_contact_approval(&state.endpoint_dials, consent)
+                            .await;
+                    }
+                    Err(V2MemberSaveRefusal::Busy) => {
+                        SystemClock.sleep(Duration::from_millis(25)).await
+                    }
+                    Err(error) => {
+                        panic!("the original bridge contact preparation refused: {error:?}")
+                    }
+                }
+            }
+        })
         .await
         .expect("the original holder connects to the other signed TCP peer")
         .unwrap();
