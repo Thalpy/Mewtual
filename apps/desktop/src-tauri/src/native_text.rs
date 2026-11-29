@@ -95,6 +95,12 @@ pub(super) struct Registry {
     #[cfg(test)]
     join_dependency_table_busy: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
+    join_governing_start: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    join_governing_pending: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    join_governing_table_busy: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
     publication_turn_probe: StdMutex<Option<Arc<tests::PublicationTurnProbe>>>,
     pub(super) ui_state: ui_state::Controller,
     retirement: retirement::Coalescer,
@@ -228,6 +234,12 @@ impl Default for Registry {
             join_dependency_pending: StdMutex::new(None),
             #[cfg(test)]
             join_dependency_table_busy: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_start: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_pending: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_table_busy: StdMutex::new(None),
             #[cfg(test)]
             publication_turn_probe: StdMutex::new(None),
             ui_state,

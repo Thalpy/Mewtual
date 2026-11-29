@@ -511,22 +511,16 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
             continue;
         };
         while let Some(request) = provider.next().await {
-            // This one request already owns its responder. Keep its place
-            // in the local queue until its original caller or row retires.
             let waiting = request.cancellation_authority();
-            let Some(permit) = source
-                .member_work
-                .foreground_for_request(scope.clone(), waiting.as_ref())
-                .await
+            let Some((permit, (prepared, row))) = capture_admitted_joined_request(
+                &state,
+                source,
+                waiting.as_ref(),
+                #[cfg(test)]
+                false,
+            )
+            .await
             else {
-                continue;
-            };
-            let captured = tokio::select! {
-                biased;
-                _ = waiting.revoked() => continue,
-                captured = source.capture_joined(&state) => captured,
-            };
-            let Some((prepared, row)) = captured else {
                 continue;
             };
             let caller = scope.clone();
@@ -540,6 +534,19 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
 }
 
 async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Source) {
+    #[cfg(test)]
+    {
+        let edge = app
+            .state::<AppState>()
+            .native_text
+            .join_governing_start
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(edge) = edge {
+            edge.wait_once().await;
+        }
+    }
     let mut scope = source.negative();
     let mut waiting = None;
     loop {
@@ -796,6 +803,71 @@ async fn publish_debt(
     )
 }
 
+async fn capture_admitted_joined_request(
+    state: &AppState,
+    source: &Source,
+    waiting: &dyn catcoms_rt::RequestAuthority,
+    #[cfg(test)] probe_dependency: bool,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, JoinedPreparation)> {
+    let mut scope = source.negative();
+    // One original responder owns the wait. A contended table releases the
+    // row and retries under the same lower request and row authority.
+    loop {
+        let permit = source
+            .member_work
+            .foreground_for_request(scope.clone(), waiting);
+        #[cfg(test)]
+        let permit = async {
+            let mut permit = std::pin::pin!(permit);
+            std::future::poll_fn(|context| {
+                let result = std::future::Future::poll(permit.as_mut(), context);
+                if result.is_pending() {
+                    let probe = if probe_dependency {
+                        &state.native_text.join_dependency_pending
+                    } else {
+                        &state.native_text.join_governing_pending
+                    };
+                    if let Some(entered) = probe.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                }
+                result
+            })
+            .await
+        };
+        let local = permit.await?;
+        let prepared = tokio::select! {
+            biased;
+            _ = waiting.revoked() => return None,
+            prepared = source.try_capture_joined(state) => prepared,
+        };
+        match prepared {
+            Ok(prepared) => return Some((local, prepared)),
+            Err(JoinedCaptureRefusal::Stale) => return None,
+            Err(JoinedCaptureRefusal::TableBusy) => {
+                drop(local);
+                #[cfg(test)]
+                {
+                    let probe = if probe_dependency {
+                        &state.native_text.join_dependency_table_busy
+                    } else {
+                        &state.native_text.join_governing_table_busy
+                    };
+                    if let Some(entered) = probe.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = waiting.revoked() => return None,
+                    _ = scope.cancelled() => return None,
+                    _ = SystemClock.sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        }
+    }
+}
+
 async fn serve_dependencies<R: tauri::Runtime>(
     app: tauri::AppHandle<R>,
     source: Arc<Source>,
@@ -805,70 +877,15 @@ async fn serve_dependencies<R: tauri::Runtime>(
     loop {
         while let Some(request) = provider.next().await {
             let waiting = request.cancellation_authority();
-            let mut scope = source.negative();
-            // Keep the original paid request while local work or a table
-            // reader briefly prevents capture. Each retry rejoins the row
-            // queue with no permit held and the same lower cancellation.
-            let admitted = loop {
-                let permit = source.member_work.foreground(scope.clone());
+            let Some((local, (original, row))) = capture_admitted_joined_request(
+                &state,
+                &source,
+                waiting.as_ref(),
                 #[cfg(test)]
-                let permit = async {
-                    let mut permit = std::pin::pin!(permit);
-                    std::future::poll_fn(|context| {
-                        let result = std::future::Future::poll(permit.as_mut(), context);
-                        if result.is_pending() {
-                            if let Some(entered) = state
-                                .native_text
-                                .join_dependency_pending
-                                .lock()
-                                .unwrap()
-                                .take()
-                            {
-                                let _ = entered.send(());
-                            }
-                        }
-                        result
-                    })
-                    .await
-                };
-                let local = tokio::select! {
-                    biased;
-                    _ = waiting.revoked() => break None,
-                    local = permit => local,
-                };
-                let Some(local) = local else {
-                    break None;
-                };
-                let prepared = tokio::select! {
-                    biased;
-                    _ = waiting.revoked() => break None,
-                    prepared = source.try_capture_joined(&state) => prepared,
-                };
-                match prepared {
-                    Ok((original, row)) => break Some((local, original, row)),
-                    Err(JoinedCaptureRefusal::Stale) => break None,
-                    Err(JoinedCaptureRefusal::TableBusy) => {
-                        drop(local);
-                        #[cfg(test)]
-                        if let Some(entered) = state
-                            .native_text
-                            .join_dependency_table_busy
-                            .lock()
-                            .unwrap()
-                            .take()
-                        {
-                            let _ = entered.send(());
-                        }
-                        tokio::select! {
-                            biased;
-                            _ = waiting.revoked() => break None,
-                            _ = scope.cancelled() => break None,
-                            _ = SystemClock.sleep(Duration::from_millis(25)) => {}
-                        }
-                    }
-                }
-            };
-            let Some((local, original, row)) = admitted else {
+                true,
+            )
+            .await
+            else {
                 continue;
             };
             let source = source.clone();

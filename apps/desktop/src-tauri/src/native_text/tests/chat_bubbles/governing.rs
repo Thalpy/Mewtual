@@ -1,0 +1,179 @@
+//! Real TCP recovery of a missed membership change from a surviving member.
+use super::*;
+use catcoms_app::store::NativeTextJoinedGoverningExchange;
+
+async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let mut desktop = Desktop::unlock(path, None).await;
+    desktop.row = desktop.join_founder(&invite, group).await;
+    desktop
+}
+
+async fn exchange(
+    desktop: &Desktop,
+) -> Result<NativeTextJoinedGoverningExchange, V2MemberSaveRefusal> {
+    desktop
+        .inspect_joined(|prepared, selection, _, scope| {
+            prepared.prepare_governing_exchange(&selection, scope)
+        })
+        .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_joined_governing_bridge_keeps_the_original_request_through_contention() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let group = "Membership recovery without the founder";
+    let mut founder = Desktop::unlock(&root.join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+
+    let bridge = join_desktop(&founder, &root.join("bridge"), group).await;
+    let lagging_path = root.join("offline");
+    let lagging = join_desktop(&founder, &lagging_path, group).await;
+    let common = bridge.await_epoch("bridge before disconnection", 2).await;
+    assert_eq!(
+        lagging
+            .await_epoch("recipient before disconnection", 2)
+            .await,
+        common
+    );
+    // The original bridge Admission was already in the recipient's prefix.
+    let bridge_contact = bridge.share().await;
+    let prior = lagging.row.clone();
+    lagging.close().await;
+
+    let later = join_desktop(&founder, &root.join("later"), group).await;
+    let next = bridge.await_epoch("bridge after the later Add", 3).await;
+    assert_eq!(later.await_epoch("later admission", 3).await, next);
+    founder.close().await;
+    later.close().await;
+
+    let (app, window, queue) = app(lagging_path.clone(), None, true);
+    let startup = AdmissionBarrier::new();
+    *app.state::<AppState>()
+        .native_text
+        .join_governing_start
+        .lock()
+        .unwrap() = Some(startup.clone());
+    // Unlock itself starts recovered workers. Arm the fixture before that
+    // command can expose the original recipient.
+    unlock_current(&app, &window, &queue).await;
+    let mut recipient = Desktop {
+        app,
+        window,
+        queue,
+        row: Value::Null,
+    };
+    let resume = resume_request(&recipient.window);
+    run(&recipient.queue).await;
+    let resumed = found_value(resume.await.unwrap());
+    let [row] = resumed["servers"].as_array().unwrap().as_slice() else {
+        panic!("the original offline recipient must have one cold row");
+    };
+    for field in ["server", "channel", "context"] {
+        assert_eq!(row[field], prior[field]);
+    }
+    recipient.row = row.clone();
+    timeout(LOCAL_SELECTION, startup.arrived.notified())
+        .await
+        .expect("park the recipient's autonomous membership requests");
+    recipient.connect_once(&bridge_contact).await;
+
+    // Wait for the surviving provider's real post-Add attachment. A probe
+    // does not apply the returned data or advance the recipient's prefix.
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            if let Ok(input) = exchange(&recipient).await {
+                if matches!(
+                    timeout(Duration::from_secs(3), input.receive()).await,
+                    Ok(Ok(_))
+                ) {
+                    break;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the surviving member serves from the common signed prefix");
+    assert_eq!(
+        recipient.await_epoch("original offline recipient", 2).await,
+        common
+    );
+
+    let input = timeout(LOCAL_SELECTION, async {
+        loop {
+            match exchange(&recipient).await {
+                Ok(input) => break input,
+                Err(V2MemberSaveRefusal::Busy | V2MemberSaveRefusal::Unavailable) => {
+                    SystemClock.sleep(Duration::from_millis(25)).await;
+                }
+                Err(failure) => {
+                    panic!("successor preparation failed before submission {failure:?}")
+                }
+            }
+        }
+    })
+    .await
+    .expect("prepare one original governing exchange before occupying the provider");
+    let bridge_state = bridge.app.state::<AppState>();
+    let id = bridge.row["server"].as_u64().unwrap();
+    let generation = bridge_state.ui_session_generation.load(Ordering::SeqCst);
+    let work = joined_work(&bridge_state, id).await;
+    let held = work
+        .foreground(keep_session::current(&bridge_state, generation).unwrap())
+        .await
+        .unwrap();
+    let (pending, waiting) = oneshot::channel();
+    let (busy, contended) = oneshot::channel();
+    *bridge_state
+        .native_text
+        .join_governing_pending
+        .lock()
+        .unwrap() = Some(pending);
+    *bridge_state
+        .native_text
+        .join_governing_table_busy
+        .lock()
+        .unwrap() = Some(busy);
+    let reply = tokio::spawn(input.receive());
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!reply.is_finished());
+    let table = bridge_state.servers.lock().await;
+    drop(held);
+    timeout(Duration::from_secs(5), contended)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!reply.is_finished());
+    drop(table);
+    let paid = timeout(Duration::from_secs(5), reply)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let selected = recipient
+        .inspect_joined(move |prepared, row, _, scope| {
+            prepared.apply_governing_response(&row, &paid, &scope, &mut OsCryptoRng)
+        })
+        .await
+        .unwrap();
+    assert_eq!(selected, (next, 3));
+    startup.release.notify_one();
+    recipient.close().await;
+    bridge.close().await;
+
+    let alone = Desktop::reopen(&lagging_path, None, &prior).await;
+    assert_eq!(
+        alone.await_epoch("recipient after solo reopen", 3).await,
+        next
+    );
+    alone.close().await;
+}

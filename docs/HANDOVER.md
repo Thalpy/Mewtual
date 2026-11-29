@@ -15,8 +15,12 @@ governing request was refused while the first was in flight. The 20- and
 The joined governing provider also keeps one already admitted request in
 the original row queue while local disk work holds the permit. Caller or
 row retirement cancels the wait. The focused Windows native test proved
-FIFO order and cancellation precedence. The surviving-peer TCP case and
-server-table contention remain open acceptance cases.
+FIFO order and cancellation precedence. The native TCP survivor test
+then passed locally on Windows. With the founder and the new member
+offline, the survivor kept the same request through a held row permit
+and a busy server table. The caller selected the exact signed Add and
+retained it after a graceful solo reopen. The focused hosted
+`native-governing` lane checks these two cases.
 
 ## Recover missed founder originals on the original connection
 
@@ -60,9 +64,31 @@ now wakes on its own selected membership notice, then verifies the signed
 head through the same native row. This reduces repeated inspection of the
 oldest member's vault. The governing trace reports preparation, receipt,
 apply and founder admission separately under the original deadlines.
+The diagnostic Linux rerun stopped during membership setup again. The
+oldest 20-member recipient remained at epoch 7. The oldest 50-member
+recipient selected epoch 10 during failure cleanup, after the cutoff.
+Only the original founder route is available during this setup. The
+trace shows immediate no-response results, full wire timeouts and a
+later paid response. Neither case tested history convergence yet.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.
+
+## Native vaults with two Chat V2 founder rows
+
+The focused Linux membership run at 541bade7 failed both two-server
+fixtures during the second Found. The selected moderation catalog
+requires a proof owned by the first creation. The second request stops
+before publishing a row. The test had not reached cold recovery. App
+recovery retains the founder network proof for one row, and the native
+startup switch also accepts only one.
+
+The hold area partitions records by scope. The moderation decision
+journal and the mounted shared archive still select one scope. The
+original founder pin prevents reuse across groups. Completing ordinary
+multi-server recovery needs both exact founder sources, and enabling
+moderation and shared history for both groups needs independent journal
+and archive storage under their verified scopes.
 
 At 9a69779e, the focused five-client Windows native bridge passed. Each
 holder recovered four missing signed originals across the only remaining

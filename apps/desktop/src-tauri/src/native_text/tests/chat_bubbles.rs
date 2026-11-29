@@ -11,6 +11,7 @@ const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 const LOCAL_SELECTION: Duration = Duration::from_secs(45);
 const BRIDGE_SELECTION: Duration = Duration::from_secs(90);
 
+mod governing;
 mod scale;
 type Original = (OwnerFactId, [u8; 32]);
 
