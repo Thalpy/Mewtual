@@ -330,6 +330,13 @@ a retained local replay is active. This avoids queuing extra checks
 of the same local row during recovery. The next idle turn still
 considers review before starting another exact fetch.
 Local archive catalogue maintenance now uses that same opportunity.
+Paid archive replay keeps its FIFO waiter through queue timeouts. After
+the grant, it gets a fresh short capture turn within the same absolute
+deadline. The three Windows scheduler regressions passed, covering a
+late grant, absolute expiry, and permit release on a short capture
+timeout. In the nested-history run, the final carried Delete selected
+180 ms before the cutoff. The test's subsequent on-disk read missed
+the cutoff, so the fixture still reported a failure.
 The three focused Windows tests at `08fe652d` passed, covering the
 scheduler, custody through first selection, and nested history.
 The hosted review lane at `08fe652d` passed all twelve cases on Linux.
