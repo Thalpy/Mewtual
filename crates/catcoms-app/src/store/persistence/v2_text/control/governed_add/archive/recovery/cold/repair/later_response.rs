@@ -5,16 +5,6 @@ use super::first_response::{observe_prefix, original_archive_labels, require_pre
 use super::*;
 use crate::store::persistence::v2_text::control::governed_add::held::cover_recovery_control;
 
-pub(super) struct Original {
-    pub(super) origin: ColdFounderOrigin,
-    pub(super) parent: OpenedTextControl,
-    pub(super) parent_id: TextHeadIdData,
-    pub(super) initial: ReplayAnchor,
-    pub(super) names: (PathBuf, PathBuf),
-    pub(super) fee: CatalogReadReservation,
-    pub(super) lease: VaultPhysicalWorkLease,
-}
-
 pub(super) fn complete(
     store: &ServerStore,
     source: &RetainedBootstrapSourceData,
@@ -22,7 +12,7 @@ pub(super) fn complete(
     trusted: &GenesisPublicData<'_>,
     caller: &catcoms_rt::RequestCancellation,
     rng: &mut dyn CryptoRngCore,
-    mut original: Original,
+    mut original: OriginalLaterSelection,
 ) -> Result<CompleteStagedMembership, AppError> {
     const PAIR_CAP: usize = selected_head::FRAME_LEN + MAX_LATER_BYTES;
     const EXTRA: usize = 4 * (PAIR_CAP + 1)
@@ -235,11 +225,7 @@ pub(super) fn complete(
                 absent(&path)?;
             }
             scope.require_live_cached(parent_scope)?;
-            super::super::reservation::retire_named_control(
-                target,
-                copy_path,
-                copy.take().ok_or_else(refused)?,
-            )?;
+            retire_named_control(target, copy_path, copy.take().ok_or_else(refused)?)?;
             require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(pair_len));

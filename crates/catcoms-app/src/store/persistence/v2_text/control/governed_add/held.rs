@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 
 pub(super) const STAGE: &str = "text.wal.stage.v1";
 pub(super) const ADD_OUTPUT_PAIR: &str = "text.add.output-pair.v1";
+pub(super) const REMOVE_OUTPUT_PAIR: &str = "text.remove.output-pair.v1";
 const FILE_COMPARE_BYTES: usize = 8192;
 pub(super) const ADD_STAGES: [&str; 12] = [
     STAGE,
@@ -83,11 +84,13 @@ pub(super) fn require_successor_stages_absent(
             selected.as_bytes(),
         )?)?;
     }
-    require_absent(&governed_add_successor_child(
-        target,
-        ADD_OUTPUT_PAIR,
-        selected.as_bytes(),
-    )?)?;
+    for name in [ADD_OUTPUT_PAIR, REMOVE_OUTPUT_PAIR] {
+        require_absent(&governed_add_successor_child(
+            target,
+            name,
+            selected.as_bytes(),
+        )?)?;
+    }
     Ok(())
 }
 
@@ -455,6 +458,11 @@ impl HeldGovernedAddFence {
             {
                 return Err(refused());
             }
+            require_absent(&governed_add_successor_child(
+                target,
+                REMOVE_OUTPUT_PAIR,
+                head.as_bytes(),
+            )?)?;
             return later.require_writer_parent_current(guard);
         }
         if self.parent
@@ -486,6 +494,38 @@ pub(super) fn require_exact_held(
         return Err(refused());
     }
     require_named(path, original)
+}
+
+pub(super) fn retire_named_control(
+    directory: &Path,
+    path: &Path,
+    held: OpenedTextControl,
+) -> Result<(), AppError> {
+    use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
+
+    if remove_listed(path)? != Removal::Removed {
+        return Err(refused());
+    }
+    // Windows can keep an unlinked name pending until our handle drops.
+    drop(held);
+    crate::store::persistence::sync_directory(directory).map_err(io)?;
+    require_absent(path)
+}
+
+/// Optional cleanup after canonical Remove selection is durable. Preserve
+/// an unrecognized replacement even if its name matches the recovery copy.
+pub(super) fn retire_remove_copy(
+    directory: &Path,
+    path: &Path,
+    mut held: OpenedTextControl,
+    require_live: impl FnOnce() -> Result<(), AppError>,
+) {
+    if require_exact_held(path, &mut held).is_ok()
+        && require_live().is_ok()
+        && require_named(path, &held).is_ok()
+    {
+        let _ = retire_named_control(directory, path, held);
+    }
 }
 
 /// Cover a fixed output from its authenticated recovery copy. Adoption

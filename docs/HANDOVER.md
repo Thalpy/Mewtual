@@ -102,6 +102,23 @@ offline in this test.
 The focused founder restart workflow passed on Linux and Windows at
 `63fab613`.
 
+Both Remove writers now cover an exact parent-specific copy of the
+sealed Stage and Archive before writing their canonical names. Startup
+checks that copy against the original four journal files, signed Remove
+and matching MLS state. It can fill an absent file or extend the exact
+prefix of a held file in place. It then selects the original Stage and
+can retire a verified copy after the canonical files and directory
+commit are durable. A complete canonical pair remains sufficient when
+the private copy is damaged. A cut before either signed copy exists
+still preserves the original journal for recovery.
+
+All six focused Windows Remove cases passed. They covered an unentered
+reservation, the legacy Stage-only refusal, pair-only startup, extension
+of the exact Stage and Archive prefixes, and complete canonical outputs
+beside a damaged copy. Wrong prefixes and missing or competing journal
+files were preserved. The positive cases checked the original sealed
+archive, the selected Head and a second cold reopen.
+
 The Windows native fixture recreates the pre-rename cut from a real
 warm TCP Add. It checks that missing original response bytes prevent
 startup without moving the Stage, then restores the file and verifies
@@ -342,6 +359,22 @@ selection of each exact signed action and target against the same
 45-second cutoff. It verifies the durable records separately with live
 gossip still parked. The Windows timing-observer regression and nested
 restart case both passed with this split.
+
+Hosted `890a173b` native review passed on Linux. Windows recovered three
+of the four required originals before the cutoff. The deepest reply
+reached archive write admission and then returned Cancelled after the
+cutoff. The same Windows run reached its final pinned-range history
+read after a cold Join and got Busy. Both results are from the same
+focused run, `46314296229`.
+
+The Linux `70694064` optimized 50-member run `46310628603` passed the
+signed union, remaining TCP bridge and solo-reopen scenario in 422.91 s.
+The Windows job reached its 70-minute prebuild guard before executing
+the scenario. Both default-profile 20-member jobs at `890a173b`, run
+`46314295810`, stopped during enrollment. Both selected and published
+member-16's signed Welcome within 39 seconds. The mock caller was still
+awaiting connected worker startup when its 45-second operation expired.
+Those runs did not reach the partition or bridge.
 
 Exact history offers for an original A1 row now reuse its paid registry
 inventory across local coverage and request preparation. The final

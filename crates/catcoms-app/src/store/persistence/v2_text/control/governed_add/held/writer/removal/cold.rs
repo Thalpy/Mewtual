@@ -25,11 +25,17 @@ enum Cut {
 thread_local! {
     static REFUSE_SELECTED_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static REFUSE_RESERVED_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static REFUSE_REMOVE_COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static REFUSE_REMOVE_STAGE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static REFUSE_COMPLETE_REMOVE_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl PreparedColdGovernedRemove {
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub(in crate::store) fn with_copy_refusal_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        Self::with_removal_refusal_for_test(&REFUSE_REMOVE_COPY, run)
+    }
+
     #[cfg(feature = "native-chat-test-hooks")]
     pub(in crate::store) fn with_selected_refusal_for_test<T>(
         run: impl FnOnce() -> T,
@@ -307,8 +313,7 @@ impl PreparedColdGovernedRemove {
                                 .as_mut()
                                 .ok_or_else(refused)?
                                 .require_covered(&self.records.paths[3])?;
-                            selected.archive.require_covered(&selected.path)?;
-                            selected.head.require_covered(stage)?;
+                            selected.require_staged_outputs(stage)?;
                             authorize()?;
                             scope.require_live_cached(self.parent)
                         },
@@ -334,6 +339,13 @@ impl PreparedColdGovernedRemove {
                 }
                 install.finish_host_selected(verifier, candidate)?;
                 self.selected = Some(head);
+                if let Some(selected) = self.records.selection.as_mut() {
+                    selected.retire_copy(target, &head_path, || {
+                        require_archive()?;
+                        authorize()?;
+                        scope.require_live_cached(self.parent)
+                    });
+                }
                 Ok(head)
             },
         )
@@ -380,6 +392,20 @@ fn require_inventory(
             }
             Some(record) if record.entered_create && !(selected && index == 4) => {}
             _ => require_absent(path)?,
+        }
+    }
+    if !selected {
+        let path = governed_add_successor_child(target, REMOVE_OUTPUT_PAIR, parent.as_bytes())?;
+        match records
+            .selection
+            .as_mut()
+            .and_then(|selection| selection.copy.as_mut())
+        {
+            Some(copy) if copy.record.covered => copy.record.require_covered(&path)?,
+            Some(copy) if copy.record.entered_create && copy.record.original.is_some() => {
+                require_named(&path, copy.record.original.as_ref().ok_or_else(refused)?)?;
+            }
+            _ => require_absent(&path)?,
         }
     }
     Ok(())

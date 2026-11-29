@@ -319,8 +319,8 @@ signed Response is covered, the same startup can reconstruct its outputs
 from the eleven matched journal roles. It binds a sealed recovery copy to
 the exact encrypted parent and verifies the signed Core chain and a closed
 MLS snapshot before any output write. A complete conflicting copy or an
-unexplained Stage is held for recovery. An admitted Remove without a
-durable signed archive still requires recovery.
+unexplained Stage is held for recovery. An admitted Remove needs either
+its complete canonical outputs or its authenticated sealed output pair.
 
 First-Add startup can reconstruct a missing Response when its original
 Welcome signature and preceding journal are covered and no canonical
@@ -343,6 +343,15 @@ live native authorization in the final selector callback. Replacing
 its held Stage before this proof cannot select a new file even if the
 replacement contains equal bytes.
 
+Both live Remove writers cover a parent-specific sealed copy of the
+Stage and Archive before writing either canonical file. Startup can
+finish these exact outputs from this copy only after checking the original
+Remove journal, signed governing replay and closed MLS state. A partial
+canonical file keeps its identity and must match a prefix of the verified
+bytes. Complete canonical files can prove themselves independently of the
+copy. Cleanup of a held copy is optional after both canonical files and
+their selection are durable. A damaged or substituted copy is preserved.
+
 For fully staged membership, startup checks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching
@@ -357,12 +366,12 @@ from the archive. Staged Remove also requires the original intent, SDK
 entry, outcome and Header attempt, with their exact ciphertext links.
 The intent must bind the removed Admission to the original Head. The
 closed MLS state must agree with the signed replay. A competing Add
-blocks the rename. Add and Remove cover the unselected Head stage
-first and then the exact archive it names. Both recheck the held stage
-after the archive flush. An Add needs its original covered response
-before either file. Startup requires both files and preserves the
-incomplete stage if its archive is absent or damaged. The covering
-flush adds no new source of authority.
+blocks the rename. After covering the prerequisite response or recovery
+copy, the writers cover the unselected Head stage and then the exact
+archive it names. Both recheck the held stage after the archive flush.
+Without independently verified recovery material, startup preserves an
+incomplete Stage whose archive is absent or damaged. The covering flush
+adds no new source of authority.
 
 Authenticated startup can also finish the first Add after the original
 signed Welcome and its complete journal have been written. It checks

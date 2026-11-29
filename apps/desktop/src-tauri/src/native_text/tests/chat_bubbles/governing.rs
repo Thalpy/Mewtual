@@ -648,15 +648,39 @@ async fn native_text_cold_founder_recovers_an_unentered_remove_reservation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
-    interrupted_remove_selection(true).await;
+    interrupted_remove_selection(RemoveRecoveryCut::Complete).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_preserves_remove_stage_without_its_archive() {
-    interrupted_remove_selection(false).await;
+    interrupted_remove_selection(RemoveRecoveryCut::LegacyStageOnly).await;
 }
 
-async fn interrupted_remove_selection(archive_covered: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_finishes_remove_from_its_original_pair() {
+    interrupted_remove_selection(RemoveRecoveryCut::PairOnly).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_completes_remove_stage_from_its_original_pair() {
+    interrupted_remove_selection(RemoveRecoveryCut::StageAndPair).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_completes_remove_archive_prefix_from_its_original_pair() {
+    interrupted_remove_selection(RemoveRecoveryCut::PartialArchive).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoveRecoveryCut {
+    PairOnly,
+    StageAndPair,
+    LegacyStageOnly,
+    PartialArchive,
+    Complete,
+}
+
+async fn interrupted_remove_selection(cut: RemoveRecoveryCut) {
     use catcoms_app::store::NativeTextColdFounderSource;
     use catcoms_replication::chat::owner_header::OwnerBodyId;
     use catcoms_storage::kept::session_id;
@@ -670,7 +694,17 @@ async fn interrupted_remove_selection(archive_covered: bool) {
     let original_row = founder.row.clone();
     let member = join_desktop(&founder, &root.path().join("member"), group).await;
     member.close().await;
-    let founder = if archive_covered {
+    let archive_covered = matches!(
+        cut,
+        RemoveRecoveryCut::Complete | RemoveRecoveryCut::PartialArchive
+    );
+    let stage_covered = cut != RemoveRecoveryCut::PairOnly;
+    let founder = if matches!(
+        cut,
+        RemoveRecoveryCut::Complete
+            | RemoveRecoveryCut::PairOnly
+            | RemoveRecoveryCut::PartialArchive
+    ) {
         founder
     } else {
         // Exercise the recovered writer at the earlier cut, and the warm
@@ -701,12 +735,13 @@ async fn interrupted_remove_selection(archive_covered: bool) {
     let archives = || {
         std::fs::read_dir(&directory)
             .unwrap()
-            .map(|entry| entry.unwrap().file_name())
-            .filter(|name| {
-                name.to_str()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|name| name.to_str())
                     .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
             })
-            .count()
+            .collect::<Vec<_>>()
     };
     let prior_archives = archives();
     {
@@ -722,22 +757,30 @@ async fn interrupted_remove_selection(archive_covered: bool) {
         let prepared = source.capture(&state).await.unwrap();
         let (result, reached) = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            NativeTextColdFounderSource::with_staged_removal_refusal_for_test(
-                archive_covered,
-                || prepared.remove_governed_admission(target, &caller),
-            )
+            let run = || prepared.remove_governed_admission(target, &caller);
+            if stage_covered {
+                NativeTextColdFounderSource::with_staged_removal_refusal_for_test(
+                    archive_covered,
+                    run,
+                )
+            } else {
+                NativeTextColdFounderSource::with_removal_copy_refusal_for_test(run)
+            }
         })
         .await
         .unwrap();
         assert!(
             reached,
-            "the original Remove reached its Stage cut: {result:?}"
+            "the original Remove reached the requested cut: {result:?}"
         );
         assert!(result.is_err());
     }
     founder.close().await;
     wait_for_first_add_vault_release(&path).await;
-    assert_eq!(archives(), prior_archives + usize::from(archive_covered));
+    assert_eq!(
+        archives().len(),
+        prior_archives.len() + usize::from(archive_covered)
+    );
     assert_eq!(std::fs::read(&head).unwrap(), parent);
     assert_eq!(
         session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
@@ -755,11 +798,32 @@ async fn interrupted_remove_selection(archive_covered: bool) {
         .unwrap();
     let attempt = directory.join(format!("text.remove.header-attempt.v1.next.{suffix}"));
     let stage = directory.join(format!("text.remove.head-stage.v1.next.{suffix}"));
+    let copy = directory.join(format!("text.remove.output-pair.v1.next.{suffix}"));
+    let sealed = std::fs::read(&copy).unwrap();
+    let (selected, original_archive) = sealed.split_at(parent.len());
+    assert!(!original_archive.is_empty());
+    let copy_identity = session_id(&std::fs::File::open(&copy).unwrap()).unwrap();
     let parked = attempt.with_extension("held-attempt");
     let competitor = directory.join(format!("text.add.request.v2.next.{suffix}"));
-    let selected = std::fs::read(&stage).unwrap();
     assert_ne!(selected, parent);
-    let stage_identity = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+    let stage_identity = if stage_covered {
+        assert_eq!(std::fs::read(&stage).unwrap(), selected);
+        Some(session_id(&std::fs::File::open(&stage).unwrap()).unwrap())
+    } else {
+        assert!(!stage.exists());
+        None
+    };
+    let expect_stage_at_cut = || {
+        if stage_covered {
+            assert_eq!(std::fs::read(&stage).unwrap(), selected);
+            assert_eq!(
+                Some(session_id(&std::fs::File::open(&stage).unwrap()).unwrap()),
+                stage_identity
+            );
+        } else {
+            assert!(!stage.exists());
+        }
+    };
     let refuse = || async {
         let (app, window, queue) = app(path.clone(), None, true);
         let unlock = invoke(&window, "1", SECRET);
@@ -773,19 +837,18 @@ async fn interrupted_remove_selection(archive_covered: bool) {
             parent_identity
         );
     };
-    if !archive_covered {
+    if cut == RemoveRecoveryCut::LegacyStageOnly {
         let intent = directory.join(format!("text.wal.stage.v1.next.{suffix}"));
         let original_intent = std::fs::read(&intent).unwrap();
+        let held_copy = copy.with_extension("parked-modern-recovery-copy");
+        std::fs::rename(&copy, &held_copy).unwrap();
         refuse().await;
         wait_for_first_add_vault_release(&path).await;
-        assert_eq!(archives(), prior_archives);
+        assert_eq!(archives().len(), prior_archives.len());
         assert_eq!(std::fs::read(&intent).unwrap(), original_intent);
         assert_eq!(std::fs::read(&head).unwrap(), parent);
-        assert_eq!(std::fs::read(&stage).unwrap(), selected);
-        assert_eq!(
-            session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
-            stage_identity
-        );
+        expect_stage_at_cut();
+        std::fs::rename(held_copy, &copy).unwrap();
         return;
     }
 
@@ -794,7 +857,7 @@ async fn interrupted_remove_selection(archive_covered: bool) {
     wait_for_first_add_vault_release(&path).await;
     assert!(!attempt.exists());
     assert_eq!(std::fs::read(&head).unwrap(), parent);
-    assert_eq!(std::fs::read(&stage).unwrap(), selected);
+    expect_stage_at_cut();
     std::fs::rename(&parked, &attempt).unwrap();
 
     std::fs::write(&competitor, b"conflicting Add journal").unwrap();
@@ -805,17 +868,87 @@ async fn interrupted_remove_selection(archive_covered: bool) {
         b"conflicting Add journal"
     );
     assert_eq!(std::fs::read(&head).unwrap(), parent);
-    assert_eq!(std::fs::read(&stage).unwrap(), selected);
+    expect_stage_at_cut();
     std::fs::remove_file(&competitor).unwrap();
+
+    let mut interrupted_archive = None;
+    if cut == RemoveRecoveryCut::PairOnly {
+        let torn = &sealed[..sealed.len() - 1];
+        std::fs::write(&copy, torn).unwrap();
+        refuse().await;
+        wait_for_first_add_vault_release(&path).await;
+        assert_eq!(std::fs::read(&copy).unwrap(), torn);
+        assert!(!stage.exists());
+        assert_eq!(archives().len(), prior_archives.len());
+        std::fs::write(&copy, &sealed).unwrap();
+    } else if cut == RemoveRecoveryCut::StageAndPair {
+        let prefix = &selected[..selected.len() / 2];
+        let mut wrong = prefix.to_vec();
+        wrong[0] ^= 1;
+        std::fs::write(&stage, &wrong).unwrap();
+        refuse().await;
+        wait_for_first_add_vault_release(&path).await;
+        assert_eq!(std::fs::read(&stage).unwrap(), wrong);
+        assert_eq!(std::fs::read(&copy).unwrap(), sealed);
+        assert_eq!(archives().len(), prior_archives.len());
+        std::fs::write(&stage, prefix).unwrap();
+    } else if cut == RemoveRecoveryCut::PartialArchive {
+        let archive = archives()
+            .into_iter()
+            .find(|path| !prior_archives.contains(path))
+            .unwrap();
+        let identity = session_id(&std::fs::File::open(&archive).unwrap()).unwrap();
+        assert_eq!(std::fs::read(&archive).unwrap(), original_archive);
+        let prefix = &original_archive[..original_archive.len() / 2];
+        let mut wrong = prefix.to_vec();
+        wrong[0] ^= 1;
+        std::fs::write(&archive, &wrong).unwrap();
+        refuse().await;
+        wait_for_first_add_vault_release(&path).await;
+        assert_eq!(std::fs::read(&archive).unwrap(), wrong);
+        assert_eq!(
+            session_id(&std::fs::File::open(&archive).unwrap()).unwrap(),
+            identity
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), sealed);
+        expect_stage_at_cut();
+        std::fs::write(&archive, prefix).unwrap();
+        interrupted_archive = Some((archive, identity));
+    } else if cut == RemoveRecoveryCut::Complete {
+        std::fs::write(&copy, b"unreadable private copy").unwrap();
+    }
 
     let mut recovered = Desktop::unlock(&path, None).await;
     recovered.row = original_row.clone();
     assert!(!stage.exists());
     assert_eq!(std::fs::read(&head).unwrap(), selected);
-    assert_eq!(
-        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
-        stage_identity
-    );
+    assert_eq!(archives().len(), prior_archives.len() + 1);
+    assert!(archives()
+        .iter()
+        .any(|archive| std::fs::read(archive).unwrap() == original_archive));
+    if let Some((archive, identity)) = interrupted_archive {
+        assert_eq!(std::fs::read(&archive).unwrap(), original_archive);
+        assert_eq!(
+            session_id(&std::fs::File::open(&archive).unwrap()).unwrap(),
+            identity
+        );
+    }
+    let installed_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+    if let Some(id) = stage_identity {
+        assert_eq!(installed_id, id);
+    }
+    if cut == RemoveRecoveryCut::Complete {
+        assert_eq!(std::fs::read(&copy).unwrap(), b"unreadable private copy");
+        assert_eq!(
+            session_id(&std::fs::File::open(&copy).unwrap()).unwrap(),
+            copy_identity
+        );
+    } else {
+        assert!(
+            !copy.try_exists().unwrap(),
+            "the trusted copy is retired after selection"
+        );
+    }
     let roster = recovered
         .member_command("get_native_chat_members", membership::BUSY, json!({}))
         .await;
@@ -829,7 +962,7 @@ async fn interrupted_remove_selection(archive_covered: bool) {
     recovered.row = original_row;
     assert_eq!(
         session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
-        stage_identity
+        installed_id
     );
     let roster = recovered
         .member_command("get_native_chat_members", membership::BUSY, json!({}))

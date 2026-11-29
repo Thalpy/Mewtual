@@ -17,11 +17,12 @@ const ID_DOMAIN: &str = "catcoms/private-chat-text-governed-remove-archive-id/v1
 const VERSION: u16 = 1;
 const MAX_SNAPSHOT: usize = TextCurrentAddLimits::governed_text_v2().max_snapshot_bytes;
 const FIXED_BYTES: usize = 4 + TAG.len() + 2 + 7 * 4 + selected_head::FRAME_LEN + 2 * 32 + 40;
-const MAX_REMOVE_ARCHIVE: usize = FIXED_BYTES
-    + MAX_HEADER_ROW_BYTES
-    + MAX_REMOVAL_BODY_BYTES
-    + MAX_TEXT_RECEIVED_ADD_COMMIT_BYTES
-    + MAX_SNAPSHOT;
+pub(in crate::store::persistence::v2_text::control::governed_add) const MAX_REMOVE_ARCHIVE: usize =
+    FIXED_BYTES
+        + MAX_HEADER_ROW_BYTES
+        + MAX_REMOVAL_BODY_BYTES
+        + MAX_TEXT_RECEIVED_ADD_COMMIT_BYTES
+        + MAX_SNAPSHOT;
 const _: () = assert!(MAX_REMOVE_ARCHIVE <= MAX_BYTES);
 
 pub(super) struct RemovalRecord<'a> {

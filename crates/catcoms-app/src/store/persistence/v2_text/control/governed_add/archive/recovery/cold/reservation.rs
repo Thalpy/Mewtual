@@ -4,11 +4,10 @@ use super::{
     repair::{absent, require_consumed_stage_absent, FIRST_OUTPUT_PAIR},
     *,
 };
-use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
 use crate::store::persistence::v2_text::control::governed_add::{
     held::{
-        add_stage_path, open_remove_intent, ADD_OUTPUT_PAIR, ADD_STAGES, REMOVE_INTENT_MAX,
-        REMOVE_STAGES, STAGE,
+        add_stage_path, open_remove_intent, retire_named_control, ADD_OUTPUT_PAIR, ADD_STAGES,
+        REMOVE_INTENT_MAX, REMOVE_OUTPUT_PAIR, REMOVE_STAGES, STAGE,
     },
     request, GovernedAddFenceData, FENCE_VERSION, FRAME_BYTES, REMOVE_WAL_VERSION, WAL_TAG,
 };
@@ -258,11 +257,13 @@ pub(super) fn require_no_sdk_entry(
             let path = governed_add_successor_child(target, name, parent.as_bytes())?;
             absent(&path)?;
         }
-        absent(&governed_add_successor_child(
-            target,
-            ADD_OUTPUT_PAIR,
-            parent.as_bytes(),
-        )?)?;
+        for name in [ADD_OUTPUT_PAIR, REMOVE_OUTPUT_PAIR] {
+            absent(&governed_add_successor_child(
+                target,
+                name,
+                parent.as_bytes(),
+            )?)?;
+        }
         Ok(())
     } else {
         require_successor_stages_absent(target, head)
@@ -316,20 +317,6 @@ fn retire_add_names(
     retire_named_control(target, &fence_path, fence)?;
     require_parent()?;
     require_unentered()
-}
-
-pub(super) fn retire_named_control(
-    directory: &Path,
-    path: &Path,
-    held: OpenedTextControl,
-) -> Result<(), AppError> {
-    if remove_listed(path)? != Removal::Removed {
-        return Err(refused());
-    }
-    // Windows can keep an unlinked name pending until our handle drops.
-    drop(held);
-    crate::store::persistence::sync_directory(directory).map_err(io)?;
-    absent(path)
 }
 
 fn io(error: std::io::Error) -> AppError {

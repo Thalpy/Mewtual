@@ -116,7 +116,14 @@ struct PendingSelection {
     path: PathBuf,
     archive: PreparedSmallControl,
     head: PreparedSmallControl,
+    copy: Option<RemoveRecoveryCopy>,
     entered: bool,
+    _fee: CatalogReadReservation,
+}
+
+struct RemoveRecoveryCopy {
+    path: PathBuf,
+    record: PreparedSmallControl,
     _fee: CatalogReadReservation,
 }
 
@@ -126,9 +133,15 @@ impl PendingSelection {
         stage: &Path,
         mut cover: impl FnMut(&mut PreparedSmallControl, &Path, usize) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        // The still-unselected Head locates the exact content-addressed
-        // archive. Cover the locator first so cold recovery can find the
-        // signed result as soon as its archive reaches disk.
+        // Both sealed outputs must survive before the canonical Stage
+        // can name an Archive that has yet to reach disk.
+        const COPY_CAP: usize = selected_head::FRAME_LEN + removal::MAX_REMOVE_ARCHIVE;
+        let copy = self.copy.as_mut().ok_or_else(refused)?;
+        cover(&mut copy.record, &copy.path, COPY_CAP)?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        if cold::REFUSE_REMOVE_COPY.replace(false) {
+            return Err(refused());
+        }
         cover(&mut self.head, stage, selected_head::FRAME_LEN)?;
         #[cfg(feature = "native-chat-test-hooks")]
         if cold::REFUSE_REMOVE_STAGE_ONLY.replace(false) {
@@ -139,9 +152,36 @@ impl PendingSelection {
         if cold::REFUSE_COMPLETE_REMOVE_STAGE.replace(false) {
             return Err(refused());
         }
-        // The intervening archive flush may be slow. Check the exact held
-        // Stage again before the writer can hand it to the final rename.
+        // The intervening archive flush may be slow. The final selector
+        // rechecks these same files again under its original custody.
+        self.require_staged_outputs(stage)
+    }
+
+    fn require_staged_outputs(&mut self, stage: &Path) -> Result<(), AppError> {
+        let copy = self.copy.as_mut().ok_or_else(refused)?;
+        copy.record.require_covered(&copy.path)?;
+        self.archive.require_covered(&self.path)?;
         self.head.require_covered(stage)
+    }
+
+    fn retire_copy(
+        &mut self,
+        target: &Path,
+        head: &Path,
+        require_live: impl FnOnce() -> Result<(), AppError>,
+    ) {
+        let Some(copy) = self.copy.take() else {
+            return;
+        };
+        // Once both canonical files are durable, a refused cleanup leaves
+        // the disk copy inert and still releases the retained buffer.
+        if self.archive.require_covered(&self.path).is_ok()
+            && self.head.require_covered(head).is_ok()
+        {
+            if let Some(original) = copy.record.original {
+                retire_remove_copy(target, &copy.path, original, require_live);
+            }
+        }
     }
 }
 
@@ -424,11 +464,24 @@ impl RemoveRecords {
         let prepared = removal::seal_data(&key, original, self.verifier, header, outcome, rng)?;
         let target = self.paths[4].parent().ok_or_else(refused)?;
         let path = archive_child(target, removal::archive_id(&prepared.archive).as_bytes())?;
+        let parent = TextHeadIdData::of_data(original);
+        let copy_path =
+            governed_add_successor_child(target, REMOVE_OUTPUT_PAIR, parent.as_bytes())?;
+        let copy_len = prepared.head.len() + prepared.archive.len();
+        let copy_fee = reserve(store, 3 * (copy_len + 1) + MAX_TEXT_PATH)?;
+        let mut copy = Zeroizing::new(Vec::with_capacity(copy_len));
+        copy.extend_from_slice(&prepared.head);
+        copy.extend_from_slice(&prepared.archive);
         self.selection = Some(PendingSelection {
             expected,
             path,
             archive: PreparedSmallControl::new(prepared.archive),
             head: PreparedSmallControl::new(prepared.head),
+            copy: Some(RemoveRecoveryCopy {
+                path: copy_path,
+                record: PreparedSmallControl::new(copy),
+                _fee: copy_fee,
+            }),
             entered: false,
             _fee: fee,
         });
@@ -552,12 +605,13 @@ impl PreparedGovernedRemoveFence {
         )?;
         if current.frame.as_slice() == self.prior.writer_parent_data().4 {
             self.prior.require_writer_parent_current(guard)?;
+            let parent = self.prior.writer_parent_data().1;
+            cold::require_no_add(target, parent)?;
             selection.cover_staged(stage, |record, path, cap| record.cover(path, cap, guard))?;
             #[cfg(all(test, any(windows, target_os = "linux")))]
             if let Some(run) = BEFORE_REMOVE_SELECTION.take() {
                 run(stage);
             }
-            let parent = self.prior.writer_parent_data().1;
             let mut entered = selection.entered;
             let selected = select_named_head(
                 (target, directory, id),
@@ -581,8 +635,7 @@ impl PreparedGovernedRemoveFence {
                         .require_covered(&paths[3])?;
                     // A name that now holds equal bytes cannot stand in for
                     // the Stage or Archive this writer actually covered.
-                    selection.archive.require_covered(&selection.path)?;
-                    selection.head.require_covered(stage)?;
+                    selection.require_staged_outputs(stage)?;
                     guard.validate_source_only()?;
                     authorize()
                 },
@@ -603,6 +656,13 @@ impl PreparedGovernedRemoveFence {
             target, directory, id,
         )?;
         guard.validate_source_only()?;
+        selection.retire_copy(target, &head_path, || {
+            crate::store::persistence::v2_genesis_activation::require_directory_name(
+                target, directory, id,
+            )?;
+            guard.validate_source_only()?;
+            authorize()
+        });
         Ok(TextHeadIdData::of_data(selection.head.covered_frame()?))
     }
 }

@@ -74,6 +74,7 @@ fn require_fixed_leaf(leaf: &'static str) -> Result<(), AppError> {
             | "text.remove.outcome.v1"
             | "text.remove.header-attempt.v1"
             | "text.remove.head-stage.v1"
+            | "text.remove.output-pair.v1"
             | "text.pages"
     ) {
         Ok(())

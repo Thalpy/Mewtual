@@ -940,6 +940,11 @@ impl PreparedColdGovernedAdd {
                 self.parent.1.as_bytes(),
             )?)?;
         }
+        require_absent(&governed_add_successor_child(
+            target,
+            REMOVE_OUTPUT_PAIR,
+            self.parent.1.as_bytes(),
+        )?)?;
         for (index, name) in ADD_STAGES.iter().enumerate() {
             let record = self.controls[index].as_mut();
             let path = add_stage_path(target, name, self.stage_parent)?;

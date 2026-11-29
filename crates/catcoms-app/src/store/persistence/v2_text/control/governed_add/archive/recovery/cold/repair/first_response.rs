@@ -273,11 +273,7 @@ pub(super) fn complete_first_response(
                 absent(&archive)?;
             }
             scope.require_live_cached(parent_scope)?;
-            super::super::reservation::retire_named_control(
-                target,
-                &scratch_path,
-                scratch.take().ok_or_else(refused)?,
-            )?;
+            retire_named_control(target, &scratch_path, scratch.take().ok_or_else(refused)?)?;
         }
         require_inputs(&mut stage, &mut scratch, &mut archive, &mut journal)?;
         let mut bytes = Zeroizing::new(Vec::with_capacity(pair_len));

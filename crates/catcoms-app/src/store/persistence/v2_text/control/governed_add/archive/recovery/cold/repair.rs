@@ -1,8 +1,8 @@
 //! Completion-only recovery for an already stored membership step. A restarted
 //! owner never adopts a partial stage, enters a key, or resumes MLS work.
 use super::super::super::held::{
-    add_stage_path, read_removal_record, select_named_head, ADD_OUTPUT_PAIR, ADD_STAGES,
-    REMOVE_STAGES, STAGE,
+    add_stage_path, read_removal_record, retire_named_control, retire_remove_copy,
+    select_named_head, ADD_OUTPUT_PAIR, ADD_STAGES, REMOVE_OUTPUT_PAIR, REMOVE_STAGES, STAGE,
 };
 use super::super::super::removal::{self, RemovalRecord};
 use super::*;
@@ -13,6 +13,7 @@ use std::fs::OpenOptions;
 mod add_journal;
 mod first_response;
 mod later_response;
+mod remove_copy;
 pub(super) use first_response::FIRST_OUTPUT_PAIR;
 use first_response::{FirstOutputRole, ObservedLaterMembership};
 
@@ -35,6 +36,16 @@ struct OutputCopy {
     file: OpenedTextControl,
     // The first Add's main reservation already pays for this buffer.
     _additional_fee: Option<CatalogReadReservation>,
+}
+
+struct OriginalLaterSelection {
+    origin: ColdFounderOrigin,
+    parent: OpenedTextControl,
+    parent_id: TextHeadIdData,
+    initial: ReplayAnchor,
+    names: (PathBuf, PathBuf),
+    fee: CatalogReadReservation,
+    lease: VaultPhysicalWorkLease,
 }
 
 #[expect(
@@ -215,6 +226,8 @@ impl CompleteStagedMembership {
         let add = add_stage_path(target, selected_head::NAME, Some(parent_id))?;
         let remove = removal_stage(target, parent_id)?;
         let copy = later_output_path(target, parent_id)?;
+        let remove_copy =
+            governed_add_successor_child(target, REMOVE_OUTPUT_PAIR, parent_id.as_bytes())?;
         let initial_head = TextHeadIdData::of_data(promotion.head_frame);
         let initial_archive = ArchiveHeadId::from_bytes(
             *TextControlKindData::Archive
@@ -224,8 +237,28 @@ impl CompleteStagedMembership {
         let context = promotion.context.id_data()?;
         let (has_add, has_remove, has_copy) =
             (!is_absent(&add), !is_absent(&remove), !is_absent(&copy));
-        if has_remove && (has_add || has_copy) {
+        let has_remove_copy = !is_absent(&remove_copy);
+        if (has_remove || has_remove_copy) && (has_add || has_copy) {
             return Err(refused());
+        }
+        if has_remove_copy {
+            return remove_copy::complete(
+                store,
+                source,
+                &key,
+                &trusted,
+                caller,
+                OriginalLaterSelection {
+                    origin,
+                    parent,
+                    parent_id,
+                    initial: (context, initial_head, initial_archive),
+                    names: (remove, remove_copy),
+                    fee,
+                    lease,
+                },
+            )
+            .map(Some);
         }
         if !has_remove
             && (has_copy
@@ -238,7 +271,7 @@ impl CompleteStagedMembership {
                 &trusted,
                 caller,
                 rng,
-                later_response::Original {
+                OriginalLaterSelection {
                     origin,
                     parent,
                     parent_id,
@@ -466,7 +499,15 @@ impl CompleteStagedMembership {
             },
         )?;
         crate::store::persistence::sync_directory(target).map_err(io)?;
-        self.require_original(source, &scope, &head, true)
+        self.require_original(source, &scope, &head, true)?;
+        if self.selected.kind == GovernedHeadKind::Remove {
+            if let Some(copy) = self.scratch.take() {
+                retire_remove_copy(target, &copy.path, copy.file, || {
+                    scope.require_live_cached(parent)
+                });
+            }
+        }
+        Ok(())
     }
 
     fn require_original(
@@ -497,7 +538,9 @@ impl CompleteStagedMembership {
         }
         let next = TextHeadIdData::of_data(&self.child.1.frame);
         require_successor_stages_absent(target, next)?;
-        require_recovery_copy(&mut self.scratch)?;
+        if !selected || self.selected.kind != GovernedHeadKind::Remove {
+            require_recovery_copy(&mut self.scratch)?;
+        }
         require_staged_records(&mut self.stages, &mut self.archive)?;
         if selected {
             absent(&self.child.0)?;
@@ -613,9 +656,16 @@ fn require_parent_competitors_absent(
             parent.as_bytes(),
         )?)?;
     }
-    if kind == GovernedHeadKind::Remove {
-        absent(&later_output_path(target, parent)?)?;
-    }
+    let other_copy = match kind {
+        GovernedHeadKind::Add => REMOVE_OUTPUT_PAIR,
+        GovernedHeadKind::Remove => ADD_OUTPUT_PAIR,
+        GovernedHeadKind::FirstAdd => return Err(refused()),
+    };
+    absent(&governed_add_successor_child(
+        target,
+        other_copy,
+        parent.as_bytes(),
+    )?)?;
     Ok(())
 }
 

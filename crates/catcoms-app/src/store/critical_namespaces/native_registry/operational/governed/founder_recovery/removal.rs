@@ -34,6 +34,13 @@ impl NativeTextColdFounderSource {
         PreparedColdGovernedRemove::with_reserved_refusal_for_test(run)
     }
 
+    /// Stop after covering the original output pair, before either
+    /// canonical output has been written.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_removal_copy_refusal_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        PreparedColdGovernedRemove::with_copy_refusal_for_test(run)
+    }
+
     /// Stop after covering the Remove Head Stage, with or without its
     /// exact signed archive, before the first final Head rename attempt.
     #[cfg(feature = "native-chat-test-hooks")]

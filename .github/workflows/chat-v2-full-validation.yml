@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests. The opt1 scale lanes compare runtime throughput.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -312,7 +312,7 @@ jobs:
           guard['validate'](''.join(summaries), code, 4)
           PY
       - name: Check focused native chat dispatch and restart
-        if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-founder-restart' || inputs.scope == 'native-first-add' || inputs.scope == 'native-later-add' || inputs.scope == 'native-membership' || inputs.scope == 'native-rejoin' || inputs.scope == 'native-governing' || inputs.scope == 'native-review' || inputs.scope == 'native-bubbles' || startsWith(inputs.scope, 'native-scale')
+        if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-founder-restart' || inputs.scope == 'native-first-add' || inputs.scope == 'native-later-add' || inputs.scope == 'native-remove-recovery' || inputs.scope == 'native-membership' || inputs.scope == 'native-rejoin' || inputs.scope == 'native-governing' || inputs.scope == 'native-review' || inputs.scope == 'native-bubbles' || startsWith(inputs.scope, 'native-scale')
         shell: bash
         env:
           RUST_BACKTRACE: '1'
@@ -337,6 +337,14 @@ jobs:
               ('native-later-add-response-prefix', 'native_text::tests::native_text_cold_founder_completes_later_response_from_the_exact_pair', 1),
               ('native-later-add-outputs', 'native_text::tests::native_text_cold_founder_completes_exact_later_add_output_prefixes', 1),
               ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
+          ]
+          remove_recovery = [
+              ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),
+              ('native-founder-remove-stage-only', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_preserves_remove_stage_without_its_archive', 1),
+              ('native-founder-remove-pair-only', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_remove_from_its_original_pair', 1),
+              ('native-founder-remove-stage-pair', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_completes_remove_stage_from_its_original_pair', 1),
+              ('native-founder-remove-archive-prefix', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_completes_remove_archive_prefix_from_its_original_pair', 1),
+              ('native-founder-remove-reservation', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_recovers_an_unentered_remove_reservation', 1),
           ]
           held_review = [
               ('native-held-audit-parser', 'native_text::history::tests::held_posts_accept_only_their_own_small_page_and_cursor', 1),
@@ -396,6 +404,8 @@ jobs:
               ]
           elif scope == 'native-later-add':
               cases = later_add_recovery
+          elif scope == 'native-remove-recovery':
+              cases = remove_recovery
           elif scope == 'native-rejoin':
               cases = [
                   ('native-rejoin-startup', 'native_text::tests::native_text_rejoin_activates_the_replacement_row_on_startup', 1),
@@ -436,9 +446,7 @@ jobs:
                       ('native-founder-join-app-busy', 'native_text::tests::native_text_founder_keeps_original_join_during_app_preparation_contention', 1),
                       ('native-founder-first-invite-replay', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join', 1),
                       ('native-founder-first-invite-mint', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join', 1),
-                      ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),
-                      ('native-founder-remove-stage-only', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_preserves_remove_stage_without_its_archive', 1),
-                      ('native-founder-remove-reservation', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_recovers_an_unentered_remove_reservation', 1),
+                  ] + remove_recovery + [
                       ('native-founder-live-remove', 'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission', 1),
                       ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
                   ] + membership
@@ -472,9 +480,9 @@ jobs:
               command = ['cargo', 'test', '--locked', '--manifest-path',
                          'apps/desktop/src-tauri/Cargo.toml', '--lib', pattern,
                          '--', '--test-threads=1']
-              if scale_scope or scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
+              if scale_scope or scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-remove-recovery', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
                   command.append('--exact')
-              if scale_scope or scope in ('native-first-add', 'native-later-add', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
+              if scale_scope or scope in ('native-first-add', 'native-later-add', 'native-remove-recovery', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
                   command.append('--nocapture')
               if scale_scope:
                   command.append('--ignored')

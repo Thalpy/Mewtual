@@ -1088,6 +1088,12 @@ the same `server` and `expectedContext`. A current founder command is
 required on every retry. The selected roster returns `pendingRemoval`
 as null. A completed retry returns JSON null.
 
+Cold startup can complete a Remove from the original signed Archive and
+Head Stage in a covered private recovery copy. It checks both outputs
+against the retained journal and membership before restoring the founder
+row. This needs no new Remove command or signature. Conflicting output
+bytes or a missing journal record keep the incomplete selection held.
+
 `owner_bodies::ReviewDecisionBody` binds one complete target, stable case ID, intent nonce, decision
 and exact previous body ID in at most665bytes. It checks data transitions and actual action/header
 signatures, not selected-current case state or owner/root provenance. A later selected Approve can
