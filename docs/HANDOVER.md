@@ -344,11 +344,27 @@ and genuine successor requests keep the existing bounded path.
 Three focused Windows Net tests passed. They covered exact listener
 replacement, both paid pending positions and real TCP omission with
 the new check.
+The corrected desktop attachment at `a7b4f5f0` passed all three nearby
+Windows native tests for delayed governing replies, independent paired
+replies and exact Welcome retry.
 
 All five isolated Windows native tests passed at `e41af69e`. They
 covered the review scheduler, complete later Add staging, recovery of
 the signed Response, refusal and exact completion of partial outputs,
 and nested history with live gossip parked.
+All twelve focused Windows CI review cases passed at that revision.
+
+When a warm founder admits a fresh Join request, it keeps the paid
+invitation files from the early signed-invite check through the Add
+reservation. The writer compares the exact parent and checks the
+original invite files around the existing Fence write. An exact
+already-installed Join goes directly to the guarded saved Welcome
+reader. A pending selector still completes its original install.
+Four focused Windows App tests passed. They verified exact Welcome
+replay, recovery after a lost selector reply and refusal of an equal-byte
+invite replacement immediately after preflight. The replacement left
+the Fence and Request absent. Restoring the original file allowed the
+same prepared reservation to proceed.
 
 Later Add recovery can rebuild the standard successor archive from the
 covered signed Response and its ten preceding original records. The

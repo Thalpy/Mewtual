@@ -350,6 +350,10 @@ covered journals before enabling later cold Adds.
 The warm native writer covers a later Add under stage names bound to the exact
 selected predecessor. It writes the newer archive and selector after checking
 the original predecessor's physical files and the signed invitation journal.
+The original invitation read stays paid from fresh request preflight
+through the Add reservation. The same held files and exact parent must
+still agree at the write. An installed exact retry reads the stored
+Welcome through its selected-file proof.
 The writer releases the complete signed Welcome after the new selector is
 covered and the original Core and SDK are installed. Cold startup can finish
 a fully stored later Add with a staged Head. The authenticated original

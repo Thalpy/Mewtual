@@ -7533,6 +7533,29 @@ async fn native_governed_add_fixture(case: JoinCase) {
         .unwrap()
         .invite_routing_plan_data(driver.binding_data().unwrap())
         .unwrap();
+    if case == JoinCase::Staged {
+        let (old_name, parked_name, same_bytes) = (raw.clone(), parked.clone(), original.clone());
+        assert!(driver
+            .host_for_governed_add_test()
+            .reserve_governed_add_after_preflight_for_test(
+                runtime.work.current_for_governed_add_test(),
+                &packet,
+                &route,
+                (&job.inner.keys, &negative),
+                runtime.rng.as_mut().unwrap(),
+                Box::new(move || {
+                    std::fs::rename(&old_name, parked_name).unwrap();
+                    std::fs::write(old_name, same_bytes).unwrap();
+                }),
+            )
+            .is_err());
+        assert!(find_named(directory.path(), "text.wal.stage.v1").is_empty());
+        assert!(find_named(directory.path(), "text.add.request.v2").is_empty());
+        assert_eq!(std::fs::read(&raw).unwrap(), original);
+        assert_eq!(std::fs::read(&parked).unwrap(), original);
+        std::fs::remove_file(&raw).unwrap();
+        std::fs::rename(&parked, &raw).unwrap();
+    }
     driver
         .host_for_governed_add_test()
         .cover_governed_add_fence_for_test(

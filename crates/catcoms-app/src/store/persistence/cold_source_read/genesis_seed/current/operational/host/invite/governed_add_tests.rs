@@ -3,6 +3,21 @@ use super::super::super::owner::V2TextOwnerRef;
 use super::*;
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
+    pub(in crate::store) fn reserve_governed_add_after_preflight_for_test(
+        &mut self,
+        layout: &V2CurrentLayoutStore,
+        packet: &catcoms_sync::V2JoinRequestPacketData<'_>,
+        routing_plan: &[u8],
+        (keys, negative): (&NativeFounderKeys, &RequestCancellation),
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+        hook: Box<dyn FnOnce()>,
+    ) -> Result<(), AppError> {
+        AFTER_JOIN_INVITE_PREFLIGHT.with(|slot| assert!(slot.replace(Some(hook)).is_none()));
+        let result = self.reserve_governed_add(layout, packet, routing_plan, keys, rng, negative);
+        assert!(AFTER_JOIN_INVITE_PREFLIGHT.with(|slot| slot.borrow().is_none()));
+        result
+    }
+
     pub(in crate::store) fn install_governed_add_for_test(
         &mut self,
         layout: &V2CurrentLayoutStore,

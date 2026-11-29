@@ -261,6 +261,16 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         if self.governed_removal.is_some() {
             return Err(refused());
         }
+        // An exact installed retry has no pending selector or SDK work.
+        // Its response reader checks the same original selected Head,
+        // archive and native authority before releasing the stored bytes.
+        if self
+            .governed_add
+            .as_ref()
+            .is_some_and(|pending| pending.installed.is_some() && pending.matches_request(packet))
+        {
+            return self.saved_governed_response(layout, packet, keys, negative);
+        }
         let continuing_selection = self.governed_add.as_mut().is_some_and(|pending| {
             pending.matches_request(packet) && pending.fence.head_selection_entered()
         });

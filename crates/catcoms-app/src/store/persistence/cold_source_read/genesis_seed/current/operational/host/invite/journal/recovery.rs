@@ -51,6 +51,10 @@ impl<'a> From<V2GenesisSeedData<'a>> for InviteGenesis<'a> {
 }
 
 impl<'a> InviteRecoveryRead<'a> {
+    pub(in super::super) fn parent_data(&self) -> Option<TextHeadIdData> {
+        self.parent
+    }
+
     pub(in super::super) fn prepare(
         store: &'a ServerStore,
         parent: Option<TextHeadIdData>,
