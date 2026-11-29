@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Select a focused lane or request the complete workspace tests.
+        description: Select a focused lane or request the complete workspace tests. The opt1 scale lanes compare runtime throughput.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -348,6 +348,14 @@ jobs:
           ] + membership
           scope = os.environ['CHAT_V2_NATIVE_SCOPE']
           scale_scope = scope.startswith('native-scale')
+          test_env = None
+          if scope in ('native-scale-20-opt1', 'native-scale-50-opt1'):
+              # Compare the same deadlines and assertions with optimized
+              # test code. This optional lane leaves default runs alone.
+              test_env = dict(os.environ, CARGO_PROFILE_TEST_OPT_LEVEL='1',
+                              CARGO_PROFILE_TEST_DEBUG_ASSERTIONS='true',
+                              CARGO_PROFILE_TEST_OVERFLOW_CHECKS='true')
+              print(f'{scope}: opt-level=1 with debug assertions and overflow checks', flush=True)
           if scope == 'native-membership':
               cases = membership + held_review + native_row_roles + [
                   ('native-archive-debt', 'server_table::tests::joined_archive_debt_stays_targeted_and_recovers_exactly', 1),
@@ -432,7 +440,7 @@ jobs:
                   ('native-50-member-bubbles', 'native_text::tests::chat_bubbles::scale::native_text_fifty_members_converge_through_one_remaining_bridge', 1),
               ]
               if scope != 'native-scale':
-                  size = scope.removeprefix('native-scale-')
+                  size = scope.removeprefix('native-scale-').removesuffix('-opt1')
                   cases = [case for case in cases if case[0] == f'native-{size}-member-bubbles']
                   assert len(cases) == 1, scope
           elif scope == 'native-review':
@@ -455,7 +463,7 @@ jobs:
               if scale_scope:
                   command.append('--ignored')
               code, summaries, timed_out, _ = guard['run_logged'](
-                  name, command, directory, limit=45 * 60,
+                  name, command, directory, env=test_env, limit=45 * 60,
               )
               if timed_out:
                   failures.append(f'{name} exceeded its deadline')
