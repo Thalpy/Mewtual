@@ -220,6 +220,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let mut retired = self.owner.take_retired_governed_removal()?;
         let previous = prior.removal.replace(pending.fence);
         prior.installed = Some((head, fingerprint));
+        prior.tip_fetch_verifier = self.owner.governed_fetch_verifier(store, verifier).ok();
         let frozen = retired.take_frozen_data().ok_or_else(refused)?;
         member.retired_history.push(frozen);
         if let Some(mut close) = retired.take_close_completion() {

@@ -22,6 +22,15 @@ and a busy server table. The caller selected the exact signed Add and
 retained it after a graceful solo reopen. The focused hosted
 `native-governing` lane checks these two cases.
 
+An idle warm founder can omit a governing poll at its installed tip before
+taking the row queue. The request must match the installed header and epoch
+and the verifier derived from that epoch's MLS proof. An older request, a
+malformed or wrong bearer, a transition in progress or an unavailable cache
+uses the existing checked responder. The shortcut supplies no reply or
+authorization. The focused Windows TCP test passed with the valid, wrong
+and previous-tip controls, exact successor delivery and solo recovery.
+The effect on the 20- and 50-member runs is pending.
+
 ## Recover missed founder originals on the original connection
 
 The disabled native Chat V2 founder can prove its selected Founder

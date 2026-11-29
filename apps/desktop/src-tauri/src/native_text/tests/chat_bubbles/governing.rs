@@ -21,6 +21,37 @@ async fn exchange(
         .await
 }
 
+async fn request_at_selected_head(desktop: &Desktop) -> zeroize::Zeroizing<Vec<u8>> {
+    desktop
+        .inspect_joined(|prepared, row, _, scope| {
+            let request = prepared.member_add_request_data(&row, &scope).unwrap();
+            let mut wire = zeroize::Zeroizing::new(vec![catcoms_rt::CHAT_V2_GOVERNING_KIND]);
+            wire.extend_from_slice(&request.encode().unwrap());
+            wire
+        })
+        .await
+}
+
+async fn founder_is_at_request_head(founder: &Desktop, wire: &[u8]) -> bool {
+    let state = founder.app.state::<AppState>();
+    let id = founder.row["server"].as_u64().unwrap();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let row = joined_work(&state, id).await;
+    let _permit = row
+        .foreground(keep_session::current(&state, generation).unwrap())
+        .await
+        .unwrap();
+    let table = state.servers.lock().await;
+    table
+        .native(&id)
+        .unwrap()
+        .data()
+        .selection
+        .founder()
+        .unwrap()
+        .is_at_cached_governing_tip(catcoms_rt::ProtocolId("/catcoms/rr/1"), wire)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_joined_governing_bridge_keeps_the_original_request_through_contention() {
     let temp = tempfile::tempdir().unwrap();
@@ -41,6 +72,12 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
             .await,
         common
     );
+    let previous_poll = request_at_selected_head(&lagging).await;
+    assert!(founder_is_at_request_head(&founder, &previous_poll).await);
+    assert!(!founder_is_at_request_head(&founder, &previous_poll[..previous_poll.len() - 1]).await);
+    let mut wrong_proof = previous_poll.clone();
+    *wrong_proof.last_mut().unwrap() ^= 1;
+    assert!(!founder_is_at_request_head(&founder, &wrong_proof).await);
     // The original bridge Admission was already in the recipient's prefix.
     let bridge_contact = bridge.share().await;
     let prior = lagging.row.clone();
@@ -49,6 +86,9 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     let later = join_desktop(&founder, &root.join("later"), group).await;
     let next = bridge.await_epoch("bridge after the later Add", 3).await;
     assert_eq!(later.await_epoch("later admission", 3).await, next);
+    assert!(!founder_is_at_request_head(&founder, &previous_poll).await);
+    let current_poll = request_at_selected_head(&later).await;
+    assert!(founder_is_at_request_head(&founder, &current_poll).await);
     founder.close().await;
     later.close().await;
 

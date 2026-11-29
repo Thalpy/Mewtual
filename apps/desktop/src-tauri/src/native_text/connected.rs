@@ -998,6 +998,13 @@ async fn serve_governing<R: tauri::Runtime>(
         if !responder.is_current() {
             continue;
         }
+        if source.selection.founder().is_some_and(|original| {
+            !source.scope.is_cancelled() && original.is_at_cached_governing_tip(proto, &data)
+        }) {
+            #[cfg(test)]
+            governing_trace(source, "founder tip", started, "no successor");
+            continue;
+        }
         // Keep one already admitted request behind local work. A lost
         // requester or retired row still revokes it before any disk read.
         let waiting = responder.cancellation_authority();

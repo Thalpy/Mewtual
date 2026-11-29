@@ -24,6 +24,9 @@ pub(super) struct PendingGovernedAdd {
     pub(super) sdk: Option<TextCurrentAddAdmission>,
     core: Option<catcoms_replication::chat::V2GeneralCandidate>,
     pub(super) installed: Option<(TextHeadIdData, V2InstalledFounderAddData)>,
+    // Only available for an installed MLS epoch. Used exclusively to omit a
+    // poll that already has this tip, never to authorize a network reply.
+    pub(super) tip_fetch_verifier: Option<[u8; 32]>,
     request: Vec<u8>,
     fee: CatalogReadReservation,
 }
@@ -124,6 +127,7 @@ impl PendingGovernedAdd {
             sdk: Some(sdk),
             core: None,
             installed: None,
+            tip_fetch_verifier: None,
             request: frame.to_vec(),
             fee,
         })
@@ -155,6 +159,31 @@ impl PendingGovernedAdd {
 }
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
+    /// Skip disk work only for a poll with the exact current membership proof.
+    /// This cached observation supplies no physical or reply proof.
+    pub(in crate::store) fn is_at_cached_governing_tip(
+        &self,
+        request: &V2MemberAddRequestData,
+    ) -> bool {
+        let Some(add) = &self.governed_add else {
+            return false;
+        };
+        let Some(verifier) = self
+            .member
+            .as_ref()
+            .and_then(|member| member.selected_invite_verifier().ok())
+        else {
+            return false;
+        };
+        let replay = verifier.replay_data();
+        self.governed_removal.is_none()
+            && request.parent_data() == (replay.header().id(), replay.mls_epoch_data())
+            && add.require_selected_replay(replay).is_ok()
+            && add
+                .tip_fetch_verifier
+                .is_some_and(|expected| request.matches_verifier_data(expected))
+    }
+
     pub(in crate::store) fn encode_selected_member_add(
         &mut self,
         layout: &V2CurrentLayoutStore,
@@ -337,6 +366,9 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         });
         if p.installed.is_some() {
             drop(self.owner.take_retired_governed_install()?);
+            // Derive outside the Current writer. A failed observation leaves
+            // the normal checked responder available for every request.
+            p.tip_fetch_verifier = self.owner.governed_fetch_verifier(store, verifier).ok();
         }
         result
     }
