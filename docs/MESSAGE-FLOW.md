@@ -53,6 +53,11 @@ single exact fetch. An active ancestry traversal keeps its original
 single-record path, and a retired page supplies no cursor progress.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
+After same-device rejoin, A2 can render a selected A1 reply while offline
+if its parent is only in the original device's outbox. The archive verifies
+the same selected A1 removal and the parent's covered, signed original
+before replay. A1 outbox ancestry supplies no independent message entry.
+
 The disabled Chat V2 path can exchange one founder review header or one
 covered approval over the current authenticated connection. Header reads
 use a group-wide exporter and proceed across the founder's open channels.

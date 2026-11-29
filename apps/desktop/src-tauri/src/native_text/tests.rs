@@ -1947,6 +1947,7 @@ enum MembershipAfterRemove {
     RejoinPrefix,
     RejoinIndex,
     RejoinActive,
+    RejoinPopulated,
     RejoinLinked,
     RejoinLinkedStage,
     RejoinLinkedAfterAdd,
@@ -1962,8 +1963,242 @@ impl MembershipAfterRemove {
     }
 
     fn activates_replacement(self) -> bool {
-        self == Self::RejoinActive || self.linked_review()
+        matches!(self, Self::RejoinActive | Self::RejoinPopulated) || self.linked_review()
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_direct_rejoin_replays_a_selected_reply_offline() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinPopulated).await;
+}
+
+struct RejoinArchiveProof {
+    parent: serde_json::Value,
+    reply: serde_json::Value,
+    signed_reply: (
+        catcoms_replication::chat::owner_facts::OwnerFactId,
+        [u8; 32],
+    ),
+}
+
+async fn rejoin_archive_original(
+    member: &tauri::App<MockRuntime>,
+    row: &serde_json::Value,
+    action: &serde_json::Value,
+) -> Result<
+    Option<(
+        catcoms_replication::chat::owner_facts::OwnerFactId,
+        [u8; 32],
+    )>,
+    catcoms_app::store::V2MemberSaveRefusal,
+> {
+    use catcoms_replication::chat::ActionId;
+    let action =
+        ActionId::from_bytes(membership::decode_exact_hex(action.as_str().unwrap()).unwrap());
+    let state = member.state::<AppState>();
+    let id = row["server"].as_u64().unwrap();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let work = joined_work(&state, id).await;
+    let account = keep_session::current(&state, generation).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let permit = work.foreground(account.clone()).await.unwrap();
+            let (prepared, selection, channel, caller) =
+                capture_joined_worker(&state, id, generation).await;
+            if prepared.is_capture_busy_cached() {
+                drop(permit);
+            } else {
+                let observed = tauri::async_runtime::spawn_blocking(move || {
+                    let _permit = permit;
+                    prepared
+                        .selected_archive_original_for_test(&selection, channel, action, &caller)
+                })
+                .await
+                .unwrap();
+                if !matches!(observed, Err(catcoms_app::store::V2MemberSaveRefusal::Busy)) {
+                    return observed;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original row can inspect its selected archive")
+}
+
+async fn prepare_rejoin_archive_proof(
+    (founder, founder_queue, founder_row): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    (member, window, queue, row): (
+        &tauri::App<MockRuntime>,
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+) -> RejoinArchiveProof {
+    use serde_json::json;
+    const PARENT: &str = "A1 original retained only in its local outbox";
+    const REPLY: &str = "Founder reply selected by the original member";
+    let saved = command_value_after_busy(
+        window,
+        queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(row, 71, PARENT),
+    )
+    .await;
+    let parent = saved["message_id"].clone();
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let reply = command_value_after_busy(
+                founder,
+                founder_queue,
+                "get_message_page",
+                history::BUSY,
+                removal_history_args(founder_row, json!({"archivedAction": parent})),
+            )
+            .await;
+            if reply["item"]["text"] == PARENT {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the founder covers A1's exact original before replying");
+    let mut args = native_send_args(founder_row, 72, REPLY);
+    args["replyTo"] = parent.clone();
+    let sent =
+        command_value_after_busy(founder, founder_queue, "send_message", sending::BUSY, args).await;
+    let reply = sent["message_id"].clone();
+    let signed_reply = timeout(Duration::from_secs(45), async {
+        loop {
+            if let Ok(Some(original)) = rejoin_archive_original(member, row, &reply).await {
+                return original;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the original member covers the founder reply while A1 is live");
+    assert_eq!(
+        rejoin_archive_original(member, row, &parent).await,
+        Ok(None)
+    );
+    let prior = command_value_after_busy(
+        window,
+        queue,
+        "get_message_page",
+        history::BUSY,
+        removal_history_args(row, json!({"archivedAction": reply})),
+    )
+    .await;
+    assert_eq!(prior["item"]["text"], REPLY);
+    RejoinArchiveProof {
+        parent,
+        reply,
+        signed_reply,
+    }
+}
+
+async fn verify_rejoined_archive_offline(
+    path: &Path,
+    a1_port: u16,
+    a2: u64,
+    proof: &RejoinArchiveProof,
+) {
+    use serde_json::json;
+    // The completed rejoin has no reachable peer in this fixture. The old
+    // port is intentionally unavailable to the installed replacement.
+    let _occupied_a1 = std::net::TcpListener::bind(("0.0.0.0", a1_port)).unwrap();
+    let (member, window, queue) = app(path.to_owned(), None, true);
+    let publication = Arc::new(PublicationTurnProbe {
+        before: AdmissionBarrier::new(),
+        queued: Notify::new(),
+        woke_from_idle: AtomicBool::new(false),
+    });
+    *member
+        .state::<AppState>()
+        .native_text
+        .publication_turn_probe
+        .lock()
+        .unwrap() = Some(publication.clone());
+    unlock_current(&member, &window, &queue).await;
+    timeout(
+        Duration::from_secs(15),
+        publication.before.arrived.notified(),
+    )
+    .await
+    .expect("the offline display cannot depend on an outbox publication turn");
+    let resumed = resume_request(&window);
+    run(&queue).await;
+    let rows = found_value(resumed.await.unwrap());
+    let [row] = rows["servers"].as_array().unwrap().as_slice() else {
+        panic!("exactly one replacement row is selected");
+    };
+    assert_eq!(row["server"].as_u64(), Some(a2));
+    assert_eq!(
+        rejoin_archive_original(&member, row, &proof.reply).await,
+        Ok(Some(proof.signed_reply))
+    );
+    let request = removal_history_args(row, json!({"archivedAction": proof.reply}));
+    let selected = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(
+        selected["item"]["text"],
+        "Founder reply selected by the original member"
+    );
+    assert_eq!(selected["item"]["action"], proof.reply);
+    let hidden = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        removal_history_args(row, json!({"archivedAction": proof.parent})),
+    )
+    .await;
+    assert!(
+        hidden["item"].is_null(),
+        "the historical parent adds ancestry without selecting a visible record"
+    );
+
+    let index = path.join("chat-critical-namespaces.rejoin-native-index.bin");
+    let parked = index.with_extension("original-for-local-replay-test");
+    let bytes = std::fs::read(&index).unwrap();
+    std::fs::rename(&index, &parked).unwrap();
+    std::fs::write(&index, bytes).unwrap();
+    refused(
+        command_after_busy(
+            &window,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            request.clone(),
+        )
+        .await,
+    );
+    std::fs::remove_file(&index).unwrap();
+    std::fs::rename(&parked, &index).unwrap();
+    assert_eq!(
+        command_value_after_busy(&window, &queue, "get_message_page", history::BUSY, request).await,
+        selected
+    );
+    publication.before.release.notify_one();
+    let state = member.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
 }
 
 async fn check_routed_rejoin(
@@ -2928,6 +3163,17 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         .find(|member| member["founder"] == false)
         .expect("the selected roster names the joined admission");
 
+    let rejoin_archive = if scenario == MembershipAfterRemove::RejoinPopulated {
+        Some(
+            prepare_rejoin_archive_proof(
+                (&main, &founder_queue, &found),
+                (&member, &window, &member_queue, &joined),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let retained_history = if scenario == MembershipAfterRemove::Retired {
         Some(
             archive_originals_before_removal(
@@ -3829,8 +4075,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 | MembershipAfterRemove::RejoinWelcome
                 | MembershipAfterRemove::RejoinPrefix
                 | MembershipAfterRemove::RejoinIndex
-                | MembershipAfterRemove::RejoinActive
-        ) || linked_review
+        ) || scenario.activates_replacement()
         {
             let admit = |owner: &catcoms_app::store::NativeTextRemovedJoinedVault, generation| {
                 let mut prepared = owner
@@ -3918,8 +4163,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                     MembershipAfterRemove::RejoinWelcome
                         | MembershipAfterRemove::RejoinPrefix
                         | MembershipAfterRemove::RejoinIndex
-                        | MembershipAfterRemove::RejoinActive
-                ) || linked_review
+                ) || scenario.activates_replacement()
                 {
                     let result = if scenario.activates_replacement() {
                         let (revoke, signal) = tokio::sync::watch::channel(false);
@@ -3980,10 +4224,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                     member_path.join("chat-critical-namespaces.rejoin-initial-prefix.bin");
                 let covered_prefix = if matches!(
                     scenario,
-                    MembershipAfterRemove::RejoinPrefix
-                        | MembershipAfterRemove::RejoinIndex
-                        | MembershipAfterRemove::RejoinActive,
-                ) || linked_review
+                    MembershipAfterRemove::RejoinPrefix | MembershipAfterRemove::RejoinIndex,
+                ) || scenario.activates_replacement()
                 {
                     let result = reopened
                         .cover_rejoin_prefix(&local_ui, invitation, &caller, &mut OsCryptoRng)
@@ -4014,10 +4256,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                 };
                 let index_path =
                     member_path.join("chat-critical-namespaces.rejoin-native-index.bin");
-                let covered_index = if matches!(
-                    scenario,
-                    MembershipAfterRemove::RejoinIndex | MembershipAfterRemove::RejoinActive
-                ) || linked_review
+                let covered_index = if scenario == MembershipAfterRemove::RejoinIndex
+                    || scenario.activates_replacement()
                 {
                     let installed = reopened
                         .cover_rejoin_index(&local_ui, invitation, &caller, &mut OsCryptoRng)
@@ -4100,6 +4340,22 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                     assert_eq!(std::fs::read(&index_path).unwrap(), raw);
                     drop((ui, capture, cold));
                     wait_for_original_vault().await;
+                    if let Some(proof) = &rejoin_archive {
+                        let state = founder.state::<AppState>();
+                        let close = register_vault_close(&state).await.unwrap();
+                        sources::close_server_rows(&state, &SystemClock)
+                            .await
+                            .unwrap();
+                        drop((close, state));
+                        verify_rejoined_archive_offline(
+                            &member_path,
+                            old_port.get(),
+                            expected.row.id,
+                            proof,
+                        )
+                        .await;
+                        return;
+                    }
                     if scenario.activates_replacement() {
                         // Put back the real pre-ID9 catalog and park the three
                         // original Remove files. A2's surviving Index must

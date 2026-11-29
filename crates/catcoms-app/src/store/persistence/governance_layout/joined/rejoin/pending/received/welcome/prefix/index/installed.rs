@@ -175,7 +175,16 @@ impl InstalledRejoin {
     ) -> Result<RecoveredMemberPrefix, AppError> {
         self.row(store, original)?;
         self.additions.require_current()?;
-        Ok(RecoveredMemberPrefix::capture(&self.prefix.core))
+        let prior = self.original.0;
+        let removal = self.original.1;
+        if prior.selected_data().1 != removal.1
+            || prior.signer != original.signer
+            || prior.member_outbox_context_data()?.id()
+                != original.member_outbox_context_data()?.id()
+        {
+            return Err(denied());
+        }
+        Ok(RecoveredMemberPrefix::capture(&self.prefix.core).with_rejoin_predecessor(removal))
     }
 
     pub(in crate::store) fn encode_successor(

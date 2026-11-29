@@ -212,6 +212,7 @@ struct ReceiverSource<'a, R: CryptoRngCore> {
     store: &'a ServerStore,
     warm: Option<&'a JoinedPendingIo>,
     registration: NativeTextJoinedRegistrationData,
+    rejoin_predecessor: Option<catcoms_sync::SelectedRejoinRemoval>,
     founder: Option<PeerId>,
     founder_hint: &'a OnceLock<PeerId>,
 }
@@ -1111,6 +1112,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         store,
                         warm: pending.io.as_ref().filter(|_| runtime.recovered.is_none()),
                         registration: data,
+                        rejoin_predecessor: recovered
+                            .as_ref()
+                            .and_then(|prefix| prefix.rejoin_predecessor()),
                         founder: runtime.founder_contact.get().copied(),
                         founder_hint: &runtime.founder_contact,
                     })
@@ -1245,8 +1249,64 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             create,
             self.prefix.retired_history_data(),
             credit,
-            |action| self.read_dependency(channel, action, rng),
+            |action| self.read_display_dependency(channel, action, rng),
         )
+    }
+
+    /// Only the dependency walk for a target already selected on disk may
+    /// borrow the original retired device's local outbox. The signed action
+    /// is replayed as ancestry without authority to publish or display it.
+    fn read_display_dependency(
+        &self,
+        channel: u128,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<MemberSavedOriginal>, V2MemberSaveRefusal> {
+        use crate::store::persistence::v2_member_outbox::MemberOutboxRefusal;
+        use V2MemberSaveRefusal as Refusal;
+        let Some(predecessor) = self.rejoin_predecessor else {
+            return self.read_dependency(channel, action, rng);
+        };
+        // Install the read-only in-memory parent on this checked mount if
+        // needed. A cold reader cannot depend on a publication turn.
+        let mount = self
+            .store
+            .member_outbox_mount()
+            .map_err(|_| Refusal::Unavailable)?;
+        let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
+        let context = self
+            .registration
+            .member_outbox_context_data()
+            .map_err(|_| Refusal::Failed)?;
+        let saved = mount
+            .read_clean_history_action(self.store, context, &key, action)
+            .map_err(|error| match error.refusal() {
+                Some(
+                    MemberOutboxRefusal::Busy
+                    | MemberOutboxRefusal::Payment
+                    | MemberOutboxRefusal::NeedsRecovery,
+                ) => Refusal::Busy,
+                Some(MemberOutboxRefusal::Stale) => Refusal::Stale,
+                _ => Refusal::Failed,
+            })?;
+        if saved.as_ref().is_some_and(|saved| {
+            let admission = saved.receipt().admission;
+            saved.action().spec().realm.channel() != channel
+                || (admission != self.registration.selected_data().1
+                    && !(admission == predecessor.1
+                        && self
+                            .prefix
+                            .retired_history_data()
+                            .iter()
+                            .any(|cut| cut.matches_removal_data(predecessor))))
+        }) || !self
+            .node
+            .observe_member_publication(self.prefix)
+            .is_ok_and(|original| original.is_current_cached())
+        {
+            return Err(Refusal::Stale);
+        }
+        Ok(saved)
     }
 
     fn history_scope(&self, channel: u128) -> SharedHistoryScope {

@@ -100,6 +100,24 @@ router queued no request. Its log omitted the immediate response. The
 fixture now checks that response, retries only Busy with the same token,
 and still requires the same send receipt and publication wake.
 
+## Selected reply history after same-device rejoin
+
+A solo A2 reopen can render a previously selected A1 reply even when its
+parent exists only in that device's original signed outbox. The archive
+replays the parent as ancestry for the selected reply. It checks the
+installed same-device predecessor, stable outbox context and exact Core
+Remove. The parent gains no independent archive entry or new publication
+authority. The original outbox Head and action records must be covered.
+An unselected journal remains untouched for the normal outbox writer.
+
+The focused Windows native test used a real TCP Join, a populated A1 archive
+and same-device rejoin. With the founder offline and publication parked, A2
+recovered the reply's exact signed digest and rendered text. Substituting
+an equal-byte A2 index refused the read until the original file returned.
+The focused App test also checked read-only refusal of an unselected
+journal and normal recovery by its writer. Opt-in Ranges A2 migration is
+still separate acceptance work.
+
 ## Chat V2 discovery and empty outbox scheduling
 
 A paid joined-history reply or staged replay keeps its original deadline

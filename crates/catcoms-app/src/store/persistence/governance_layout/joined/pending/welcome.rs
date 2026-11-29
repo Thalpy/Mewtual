@@ -298,17 +298,37 @@ struct ClosedOutcome {
 
 /// Paid capture of the exact independently replayed cold prefix. It retains
 /// no physical graph, transport, or native key owner.
-pub(in crate::store) struct RecoveredMemberPrefix(Arc<JoinedCore>);
+pub(in crate::store) struct RecoveredMemberPrefix {
+    core: Arc<JoinedCore>,
+    prior_removal: Option<catcoms_sync::SelectedRejoinRemoval>,
+}
 
 impl RecoveredMemberPrefix {
     pub(in crate::store::persistence::governance_layout::joined) fn capture(
         core: &Arc<JoinedCore>,
     ) -> Self {
-        Self(Arc::clone(core))
+        Self {
+            core: Arc::clone(core),
+            prior_removal: None,
+        }
+    }
+
+    pub(in crate::store::persistence::governance_layout::joined) fn with_rejoin_predecessor(
+        mut self,
+        original: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Self {
+        self.prior_removal = Some(original);
+        self
+    }
+
+    pub(in crate::store) fn rejoin_predecessor(
+        &self,
+    ) -> Option<catcoms_sync::SelectedRejoinRemoval> {
+        self.prior_removal
     }
 
     pub(in crate::store) fn member_parts(&self) -> (&PreparedV2JoinedPrefix, &ProjectionGroupView) {
-        (&self.0.core, &self.0._view)
+        (&self.core.core, &self.core._view)
     }
 }
 
@@ -715,7 +735,7 @@ impl RecoveredWelcome {
             .as_ref()
             .filter(|outcome| outcome.selection.initial.is_some())
             .ok_or_else(denied)?;
-        Ok(RecoveredMemberPrefix(outcome.selection.clone()))
+        Ok(RecoveredMemberPrefix::capture(&outcome.selection))
     }
 
     #[cfg(all(test, any(windows, target_os = "linux")))]

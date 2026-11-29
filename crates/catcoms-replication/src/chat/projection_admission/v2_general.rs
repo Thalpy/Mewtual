@@ -327,6 +327,15 @@ impl V2FrozenAdmission {
         self.admission.admission_data().admission_id()
     }
 
+    /// Compare the actual closed Core cut with authenticated host removal
+    /// coordinates. A match does not make the old Admission live.
+    pub fn matches_removal_data(
+        &self,
+        (header, admission, epoch): (OwnerHeaderId, crate::chat::owner_facts::OwnerFactId, u64),
+    ) -> bool {
+        self.removal == (header, epoch) && self.admission_id_data() == admission
+    }
+
     /// Conservative custody charge for the cut and the full retired Admission
     /// allocation. The active verifier is free to refill its slots after removal.
     pub const fn retained_layout_bytes() -> usize {

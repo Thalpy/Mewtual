@@ -871,7 +871,14 @@ and whole-component rollback model. Context/role-authenticated records, exact
 request lookup, bounded WAL recovery and retained originals do not establish
 membership authority. Unknown/foreign/corrupt state is preserved; IO failure never
 means absence. After same-context removal/rejoin, A1 receipts remain historical
-while A2 cannot adopt A1 publication debt. Submission checkpoints do not attest peer
+while A2 cannot adopt A1 publication debt. A same-device A2 replay of an
+already selected archive item may authenticate
+an A1 outbox original solely as that item's ancestor. The installed
+predecessor, stable context and retired Core Remove must agree. The lookup
+holds the original directory and covered Head, refuses pending recovery,
+and rechecks the active native row before replay returns. It changes no
+outbox state and grants no live publication or admission authority.
+Submission checkpoints do not attest peer
 receipt. Append reserves bounded checkpoint quota before admission and never evicts;
 external ENOSPC, lowered policy or finite trie exhaustion can still stop progress.
 Production source/UI admission and sender-state persistence remain required.
