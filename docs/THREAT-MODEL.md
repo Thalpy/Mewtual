@@ -1,5 +1,15 @@
 # Threat model; client integrity & enforcement boundaries
 
+A cold native founder can prepare an ordinary save at epoch zero only
+through the original sealed bootstrap graph, exact promoted genesis files,
+the live founder Admission, and the native MemberAction key cut for this
+row. Startup also proves the Add journal is empty before selecting
+epoch zero. The blocking save rechecks the held files and Add fence under
+its existing native commit custody before starting its outbox write.
+A refusal leaves the same presealed request available for retry. Cold
+first-invite issuance and first-Add execution have separate authorization
+and persistence gates.
+
 The opt-in RangesV2 removed-review provider narrows its selected archive by
 the requested old Admission only after proving the original live founder,
 the exact selected Remove/epoch, channel and original authenticated connection.

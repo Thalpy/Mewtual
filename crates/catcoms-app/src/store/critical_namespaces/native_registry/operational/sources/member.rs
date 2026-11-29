@@ -419,7 +419,11 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
                 request,
                 inner.keys.member_entry(),
                 negative,
-                (clock, draws),
+                (
+                    clock,
+                    draws,
+                    Some(body.founder_policy.genesis_seed_budget()),
+                ),
                 rng,
             )
         } else {

@@ -222,6 +222,13 @@ impl ColdGovernedWriteScope<'_> {
 /// The original selected promoted genesis before any governing Add admission.
 /// This proof cannot restore a successor or authorize a new SDK operation.
 pub(in crate::store) struct HeldColdFounderGenesis {
+    core: Option<ColdFounderCore>,
+    files: ColdFounderGenesisFiles,
+    _lease: VaultPhysicalWorkLease,
+    _fee: CatalogReadReservation,
+}
+
+struct ColdFounderGenesisFiles {
     origin: ColdFounderOrigin,
     head: OpenedTextControl,
     pages_path: PathBuf,
@@ -230,8 +237,6 @@ pub(in crate::store) struct HeldColdFounderGenesis {
     archive: (PathBuf, OpenedTextControl),
     directory_page: (PathBuf, OpenedTextControl),
     header: OwnerHeaderId,
-    _lease: VaultPhysicalWorkLease,
-    _fee: CatalogReadReservation,
 }
 
 impl HeldColdFounderGenesis {
@@ -286,14 +291,17 @@ impl HeldColdFounderGenesis {
             return Err(refused());
         }
         let mut result = Self {
-            origin: opened.retained,
-            head,
-            pages_path,
-            pages,
-            pages_id,
-            archive: (archive_path, archive),
-            directory_page: (directory_path, directory_page),
-            header: public.header.id(),
+            core: None,
+            files: ColdFounderGenesisFiles {
+                origin: opened.retained,
+                head,
+                pages_path,
+                pages,
+                pages_id,
+                archive: (archive_path, archive),
+                directory_page: (directory_path, directory_page),
+                header: public.header.id(),
+            },
             _lease: lease,
             _fee: fee,
         };
@@ -306,7 +314,73 @@ impl HeldColdFounderGenesis {
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
     ) -> Result<OwnerHeaderId, AppError> {
+        self.files.require_current(store, source)
+    }
+
+    /// The native save job already owns the original runtime and commit
+    /// custody. Reprove the held named files immediately before its write
+    /// without entering a new archive or metadata writer.
+    pub(in crate::store) fn require_before_member_write(
+        &mut self,
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+    ) -> Result<(), AppError> {
+        self.files.origin.original.require_same_original(source)?;
+        source.require_original_negative(store)?;
+        self.files.origin.require_named_files(source)?;
+        self.files.require_named_genesis(source)?;
+        source.require_original_negative(store)
+    }
+
+    /// Reuse the same paid genesis basis for each operation. A prepared Add,
+    /// replaced Head, or stale bootstrap still refuses the original proof.
+    pub(in crate::store) fn with_checked_member_parts<T>(
+        &mut self,
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        perform: impl FnOnce(
+            &V2GeneralPrefixVerifier,
+            &ProjectionGroupView,
+            &[V2FrozenAdmission],
+            &mut dyn FnMut() -> Result<(), AppError>,
+        ) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let header = self.files.require_current(store, source)?;
+        if self.core.is_none() {
+            let core = ColdFounderCore::from_genesis(store, source, 0)?;
+            if core.verifier.replay_data().header().id() != header {
+                return Err(refused());
+            }
+            self.files.require_current(store, source)?;
+            self.core = Some(core);
+        }
+        let core = self.core.as_ref().ok_or_else(refused)?;
+        let mut require = || self.files.require_current(store, source).map(|_| ());
+        perform(
+            &core.verifier,
+            &core._view,
+            &core.retired_history,
+            &mut require,
+        )
+    }
+}
+
+impl ColdFounderGenesisFiles {
+    fn require_current(
+        &mut self,
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+    ) -> Result<OwnerHeaderId, AppError> {
         self.origin.require_current(store, source)?;
+        let header = self.require_named_genesis(source)?;
+        source.require_original_negative(store)?;
+        Ok(header)
+    }
+
+    fn require_named_genesis(
+        &mut self,
+        source: &RetainedBootstrapSourceData,
+    ) -> Result<OwnerHeaderId, AppError> {
         let (target, target_file, target_id) = source.original_target_data();
         require_add_not_entered(target)?;
         require_successor_stages_absent(target, TextHeadIdData::of_data(&self.head.frame))?;
@@ -323,7 +397,6 @@ impl HeldColdFounderGenesis {
         )?;
         require_stages_absent(target)?;
         require_add_not_entered(target)?;
-        source.require_original_negative(store)?;
         Ok(self.header)
     }
 }
@@ -441,6 +514,73 @@ struct ColdFounderCore {
     _view: ProjectionGroupView,
     _group: ProjectionGroup,
     _fee: CatalogReadReservation,
+}
+
+impl ColdFounderCore {
+    /// Build the ordinary Core verifier from the original bootstrap facts.
+    /// The owning caller must hold and reprove the selected physical files
+    /// before this verifier can be used with a native signing cut.
+    fn from_genesis(
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        maximum_retired: usize,
+    ) -> Result<Self, AppError> {
+        const BASE: usize = 3 * REPLAY_MATH_PRIVATE_INVOICE
+            + V2GeneralPrefixVerifier::metadata_layout_bytes()
+            + ProjectionGroup::initial_metadata_layout_bytes()
+            + 4 * std::mem::size_of::<ColdFounderCore>();
+        const RETAINED: usize = V2FrozenAdmission::retained_layout_bytes();
+        let bytes = maximum_retired
+            .checked_mul(RETAINED)
+            .and_then(|retired| BASE.checked_add(retired))
+            .ok_or_else(refused)?;
+        let pool = &store
+            .archive_bootstrap_policy
+            .as_ref()
+            .ok_or_else(refused)?
+            .pending
+            .pool;
+        let fee = pool.try_reserve_classified(bytes, || AppError::ChatV2ArchiveBusy)?;
+        let original = source.data().genesis_public_data();
+        let profile = original.profile_data();
+        let genesis = original.header_data();
+        let context = original.context_data().spec_data();
+        let mut group = ProjectionGroup::new(context.group).map_err(|_| refused())?;
+        let mut view = group.begin_view();
+        if !view.try_ready() {
+            return Err(refused());
+        }
+        let origin = V2ProjectionOrigin::new(Arc::new(
+            store.chat_mount.capture_cached_physical_negative(),
+        ));
+        let anchor = FounderGenesisAnchorData {
+            group: context.group.to_vec(),
+            founder: context.signer,
+            profile: profile.id(),
+            admission: original.admission_data().admission_id(),
+            tenure: profile.tenure(),
+            header: genesis.id(),
+            state: genesis.spec().state,
+        };
+        let expectation = V2GeneralExpectation::from_trusted_host(anchor).map_err(|_| refused())?;
+        let verifier = V2GeneralPrefixVerifier::from_genesis(
+            expectation,
+            profile,
+            original.admission_data(),
+            genesis,
+            original.image_data(),
+            &view,
+            origin,
+        )
+        .map_err(|_| refused())?;
+        Ok(Self {
+            retired_history: Vec::with_capacity(maximum_retired),
+            verifier,
+            _view: view,
+            _group: group,
+            _fee: fee,
+        })
+    }
 }
 
 /// Scoped journal labels from the selected cold files. The constructor is
@@ -1095,57 +1235,16 @@ impl HeldColdFounderAdd {
         let founder = original.admission_data().admission_id();
         let joined = self.recovered.selected_admission();
         if self.core.is_none() {
-            const BYTES: usize = 3 * REPLAY_MATH_PRIVATE_INVOICE
-                + V2GeneralPrefixVerifier::metadata_layout_bytes()
-                + ProjectionGroup::initial_metadata_layout_bytes()
-                + 4 * std::mem::size_of::<ColdFounderCore>()
-                + catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS
-                    * V2FrozenAdmission::retained_layout_bytes();
-            let pool = &store
-                .archive_bootstrap_policy
-                .as_ref()
-                .ok_or_else(refused)?
-                .pending
-                .pool;
-            let fee = pool.try_reserve(BYTES)?;
-            let profile = original.profile_data();
-            let genesis = original.header_data();
-            let context = original.context_data().spec_data();
-            let mut group = ProjectionGroup::new(context.group).map_err(|_| refused())?;
-            let mut view = group.begin_view();
-            if !view.try_ready() {
-                return Err(refused());
-            }
-            let origin = V2ProjectionOrigin::new(Arc::new(
-                store.chat_mount.capture_cached_physical_negative(),
-            ));
-            let anchor = FounderGenesisAnchorData {
-                group: context.group.to_vec(),
-                founder: context.signer,
-                profile: profile.id(),
-                admission: founder,
-                tenure: profile.tenure(),
-                header: genesis.id(),
-                state: genesis.spec().state,
-            };
-            let expectation =
-                V2GeneralExpectation::from_trusted_host(anchor).map_err(|_| refused())?;
-            let mut verifier = V2GeneralPrefixVerifier::from_genesis(
-                expectation,
-                profile,
-                original.admission_data(),
-                genesis,
-                original.image_data(),
-                &view,
-                origin,
-            )
-            .map_err(|_| refused())?;
+            let mut core = ColdFounderCore::from_genesis(
+                store,
+                source,
+                catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS,
+            )?;
             self.require_current(store, source)?;
-            let mut retired_history = Vec::with_capacity(catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS);
             match &self.recovered {
                 ColdRecoveredArchive::First(first) => select_archived_step(
-                    &mut verifier,
-                    &mut retired_history,
+                    &mut core.verifier,
+                    &mut core.retired_history,
                     &first.header,
                     ReplayBody::Admission(&first.admission),
                     first.image_data()?,
@@ -1153,8 +1252,8 @@ impl HeldColdFounderAdd {
                 ColdRecoveredArchive::Later(chain) => {
                     for step in chain.public_steps() {
                         select_archived_step(
-                            &mut verifier,
-                            &mut retired_history,
+                            &mut core.verifier,
+                            &mut core.retired_history,
                             &step.header,
                             step.body_data(),
                             &step.image,
@@ -1163,13 +1262,7 @@ impl HeldColdFounderAdd {
                 }
             }
             self.require_current(store, source)?;
-            self.core = Some(ColdFounderCore {
-                retired_history,
-                verifier,
-                _view: view,
-                _group: group,
-                _fee: fee,
-            });
+            self.core = Some(core);
         }
         let core = self.core.as_ref().ok_or_else(refused)?;
         let replay = core.verifier.replay_data();

@@ -724,6 +724,11 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         })
         .await
         .map_err(|_| STALE)?;
+        if report == MemberSaveJobReport::RefusedBeforeWrite {
+            return Err(
+                "Chat changed before the message was saved. Retry with the same message.".into(),
+            );
+        }
         if report == MemberSaveJobReport::Uncertain {
             return Ok(Reply {
                 body: serde_json::json!({"backend":"text-v2","disposition":"uncertain","retry_token":hex::encode(token)}).to_string(),

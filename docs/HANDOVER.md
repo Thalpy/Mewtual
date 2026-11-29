@@ -1,5 +1,24 @@
 # Mewtual; Handover
 
+## Cold founder ordinary saves before the first Add
+
+The reopened founder selects epoch zero from the original held promoted
+genesis. It restores the paid closed SDK, matches the verified founder
+Admission and exact device, and binds the current native MemberAction
+cut. The existing two-phase outbox saves and returns its normal receipt.
+The final job rechecks the same held names and Add fence before the
+write, while it still owns the original runtime and native guard.
+A physical refusal restores the same prepared request. Healthy restore
+pool pressure reports Busy.
+
+The Windows native regression passed. It placed an Add fence after
+native admission and verified the refusal preserved both the fence and
+empty history. Retrying the same token after restoring the original
+files saved one new message at epoch zero. A second reopen recovered
+its exact receipt. The focused Windows run also passed post-Remove
+founder recovery and the native admitted-write versus lock ordering.
+Cold first-invite issuance, first Add, and publication remain open.
+
 ## Chat V2 discovery and empty outbox scheduling
 
 The native discovery worker uses one row admission to refresh its signed
@@ -14,8 +33,8 @@ the wake from an Add. Only the already paid scan sets this hint on the
 original worker. The scan counts Held items as debt. Confirmed saves
 still wake the worker, and the 15-second scan covers missed notifications
 and uncertain saves. The Windows native governing bridge passed with
-the original TCP Add and its idle wake check. The native save check is
-running on this checkpoint.
+the original TCP Add and its idle wake check. The existing native test
+also passed with a confirmed save waking that idle worker.
 
 The Windows native join regression passed at ba3c9619. It recovered the
 original joined row, returned the same saved receipt after reopen and

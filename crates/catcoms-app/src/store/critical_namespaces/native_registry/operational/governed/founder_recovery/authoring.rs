@@ -9,6 +9,7 @@ use catcoms_rt::{
     Clock, NativeChatKeyEnds, NativeChatKeyPurpose, NativeChatPreparedKeyCut,
     NativeChatSourceObservation,
 };
+use catcoms_sync::owner_v2::V2RecoveredFounderMember;
 
 #[cfg(test)]
 use catcoms_rt::{NativeChatSourceOwner, NativeChatUiCommand};
@@ -42,7 +43,7 @@ impl NativeTextColdFounderSource {
             request,
             (&owner.observe(), &mut cut, &mut ends),
             caller,
-            runtime,
+            (runtime.0, runtime.1, None),
             outbox_rng,
         )
     }
@@ -58,7 +59,7 @@ impl NativeTextColdFounderSource {
             &mut NativeChatKeyEnds,
         ),
         caller: &RequestCancellation,
-        runtime: (&dyn Clock, &mut R),
+        runtime: (&dyn Clock, &mut R, Option<crate::store::GenesisSeedBudget>),
         outbox_rng: &mut impl CryptoRngCore,
     ) -> Result<V2MemberSaveOutcome, Refusal> {
         if self.index.is_some() {
@@ -77,26 +78,58 @@ impl NativeTextColdFounderSource {
                 return Ok(V2MemberSaveOutcome::Saved { action, ordinal });
             }
         }
-        self.restore_first_add(caller).map_err(|_| Refusal::Stale)?;
+        // Startup has positively selected one of these two original roles.
+        // An unreadable or in-progress Add can never fall back to genesis.
+        let genesis = self.genesis.is_some();
+        if genesis {
+            if let Some(budget) = runtime.2 {
+                self.restore_promoted_genesis_sdk(budget, caller)
+                    .map_err(|error| match error {
+                        AppError::ChatV2ArchiveBusy => Refusal::Busy,
+                        _ => Refusal::Stale,
+                    })?;
+            } else if self.genesis_sdk.is_none() {
+                return Err(Refusal::Unavailable);
+            }
+        } else {
+            self.restore_first_add(caller).map_err(|_| Refusal::Stale)?;
+        }
         let context = self.outbox_context().map_err(|_| Refusal::Stale)?;
-        let governed = self.governed.as_deref_mut().ok_or(Refusal::Unavailable)?;
-        let sdk = self.sdk.as_mut().ok_or(Refusal::Unavailable)?;
+        let genesis_files = &mut self.genesis;
+        let genesis_sdk = &mut self.genesis_sdk;
+        let governed = &mut self.governed;
+        let governed_sdk = &mut self.sdk;
         let member = &mut self.member;
-        let guarded = self
-            .work
-            .with_recovered_founder_layout(&self.selection, &self.source, |layout, store| {
-                governed.with_checked_member_parts(
-                    store,
-                    &self.source,
-                    |verifier, view, retired, require_files| {
-                        sdk.bind_native_member_source(verifier, native, cut)
-                            .map_err(|_| refused())?;
+        let guarded =
+            self.work
+                .with_recovered_founder_layout(&self.selection, &self.source, |layout, store| {
+                    let prepare = |verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
+                               view: &catcoms_replication::chat::ProjectionGroupView,
+                               retired: &[catcoms_replication::chat::V2FrozenAdmission],
+                               require_files: &mut dyn FnMut() -> Result<(), AppError>| {
+                        let sdk = if genesis {
+                            V2RecoveredFounderMember::Genesis(
+                                genesis_sdk
+                                    .as_deref_mut()
+                                    .ok_or_else(refused)?
+                                    .bind_member(verifier, native, cut)?,
+                            )
+                        } else {
+                            let sdk = governed_sdk.as_mut().ok_or_else(refused)?;
+                            sdk.bind_native_member_source(verifier, native, cut)
+                                .map_err(|_| refused())?;
+                            V2RecoveredFounderMember::Governed(sdk)
+                        };
                         if member.is_none() {
-                            let (_, selected) = sdk.prepare_member_topic(
-                                verifier,
-                                request.channel,
-                                store.chat_mount.observer(),
-                            )?;
+                            let scope = store.chat_mount.observer();
+                            let selected = match sdk {
+                                V2RecoveredFounderMember::Genesis(sdk) => sdk
+                                    .observe_member_save(verifier, scope)
+                                    .map_err(|_| refused())?,
+                                V2RecoveredFounderMember::Governed(sdk) => {
+                                    sdk.prepare_member_topic(verifier, request.channel, scope)?.1
+                                }
+                            };
                             *member = Some(Box::new(RecoveredMemberLane::new(
                                 store,
                                 context.id(),
@@ -126,14 +159,28 @@ impl NativeTextColdFounderSource {
                         Ok(lane.prepare_member_save(
                             layout, request, source, context, caller, outbox_rng,
                         ))
-                    },
-                )
-            })
-            .map_err(|_| Refusal::Unavailable)?;
+                };
+                    if genesis {
+                        genesis_files
+                            .as_deref_mut()
+                            .ok_or_else(refused)?
+                            .with_checked_member_parts(store, &self.source, prepare)
+                    } else {
+                        governed
+                            .as_deref_mut()
+                            .ok_or_else(refused)?
+                            .with_checked_member_parts(store, &self.source, prepare)
+                    }
+                })
+                .map_err(|error| match error {
+                    AppError::ChatV2ArchiveBusy => Refusal::Busy,
+                    _ => Refusal::Unavailable,
+                })?;
         if caller.is_cancelled() || cut.is_cancelled() {
             return Err(Refusal::Cancelled);
         }
-        self.restore_first_add(caller).map_err(|_| Refusal::Stale)?;
+        self.require_recovered_checkpoint(caller)
+            .map_err(|_| Refusal::Stale)?;
         guarded
     }
 
@@ -145,7 +192,7 @@ impl NativeTextColdFounderSource {
         command: &NativeChatUiCommand,
         caller: RequestCancellation,
     ) -> Result<FounderSavePreparation, Refusal> {
-        self.restore_first_add(&caller)
+        self.require_recovered_checkpoint(&caller)
             .map_err(|_| Refusal::Stale)?;
         let lane = self.member.as_ref().ok_or(Refusal::Stale)?;
         let cut = owner
@@ -165,7 +212,8 @@ impl NativeTextColdFounderSource {
         cut: &NativeChatPreparedKeyCut,
         caller: &RequestCancellation,
     ) -> Result<(), Refusal> {
-        self.restore_first_add(caller).map_err(|_| Refusal::Stale)?;
+        self.require_recovered_checkpoint(caller)
+            .map_err(|_| Refusal::Stale)?;
         self.member
             .as_ref()
             .ok_or(Refusal::Stale)?
@@ -198,13 +246,33 @@ impl NativeTextColdFounderSource {
         cut: &NativeChatPreparedKeyCut,
         native: MemberSaveNativeAdmission,
     ) -> Result<MemberSaveJob, (MemberSaveNativeAdmission, Refusal)> {
+        let sdk = if self.genesis.is_some() {
+            self.genesis_sdk
+                .as_deref()
+                .and_then(|sdk| sdk.member_bound())
+                .map(V2RecoveredFounderMember::Genesis)
+        } else {
+            self.sdk.as_ref().map(V2RecoveredFounderMember::Governed)
+        };
         let (Some(lane), Some(sdk), Ok(layout)) = (
             self.member.as_ref(),
-            self.sdk.as_ref(),
+            sdk,
             self.work.cached_founder_save_layout(),
         ) else {
             return Err((native, Refusal::Unavailable));
         };
         lane.admit_member_save::<R>(layout, token, sdk, cut, native)
+    }
+
+    /// Check only the genesis role's physical files under the already won
+    /// native write custody. The caller keeps the original runtime loan.
+    pub(in crate::store::critical_namespaces::native_registry) fn require_before_genesis_save_write(
+        &mut self,
+    ) -> Result<(), AppError> {
+        if let Some(genesis) = self.genesis.as_deref_mut() {
+            let store = self.work.cached_founder_save_layout()?.cached_store()?;
+            genesis.require_before_member_write(store, &self.source)?;
+        }
+        Ok(())
     }
 }

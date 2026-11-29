@@ -74,6 +74,10 @@ impl FreshV2TextFounderPolicy {
         policy.validate()?;
         Ok(policy)
     }
+
+    pub(in crate::store) fn genesis_seed_budget(&self) -> GenesisSeedBudget {
+        self.seed
+    }
     fn validate(&self) -> Result<(), AppError> {
         if !self.seed.supports_founder_limits(self.founder.limits) {
             return Err(refused());

@@ -1171,7 +1171,7 @@ async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_d
     drop((close, state));
     drop((main, app));
 
-    let (reopened, main, queue) = self::app(path, None, true);
+    let (reopened, main, queue) = self::app(path.clone(), None, true);
     let generation = reopened
         .state::<AppState>()
         .ui_session_generation
@@ -1185,12 +1185,64 @@ async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_d
     for key in ["server", "context", "channel", "is_dm"] {
         assert_eq!(restored[0][key], first[key]);
     }
-    let send = native_send_request(&main, &restored[0], 3, "Still writable after reopen");
-    run(&queue).await;
+    let targets: Vec<_> = std::fs::read_dir(path.join("chat-owner-v2"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|target| target.join("text.seed").is_file())
+        .collect();
+    let [target] = targets.as_slice() else {
+        panic!("expected the original promoted founder target");
+    };
+    let fence = target.join("text.wal.stage.v1");
+    let state = reopened.state::<AppState>();
+    let (edge, release) = BlockingIoBarrier::new();
+    *state.native_text.send_io_edge.lock().unwrap() = Some(edge.clone());
+    let text = "Still writable after reopen";
+    let blocked = native_send_request(&main, &restored[0], 3, text);
+    let blocked_work = tokio::spawn(run(&queue));
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .expect("the cold genesis write won native admission");
+    assert!(state.ui_session_commit.try_lock().is_err());
+    std::fs::File::create_new(&fence).unwrap();
+    drop(release);
+    blocked_work.await.unwrap();
+    let tauri::ipc::InvokeResponse::Err(error) = blocked.await.unwrap() else {
+        panic!("an entered Add must refuse even an already admitted genesis save");
+    };
     assert_eq!(
-        found_value(send.await.unwrap())["disposition"],
-        "saved-local"
+        error.0.as_str(),
+        Some("Chat changed before the message was saved. Retry with the same message.")
     );
+    assert!(fence.is_file(), "the refusal preserved the entered Add");
+    std::fs::remove_file(&fence).unwrap();
+    *state.native_text.send_io_edge.lock().unwrap() = None;
+    let history = native_history_request(&main, &restored[0], "0", None, 8);
+    run(&queue).await;
+    assert!(found_value(history.await.unwrap())["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let send = native_send_request(&main, &restored[0], 3, text);
+    run(&queue).await;
+    let receipt = found_value(send.await.unwrap());
+    assert_eq!(receipt["disposition"], "saved-local");
+    assert_eq!(receipt["ordinal"], "0");
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((main, reopened));
+
+    // A new process-visible mount can recover this exact receipt before its
+    // genesis signer is restored. A retry must not draw or sign another row.
+    let (reopened, main, queue) = self::app(path, None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    let retry = native_send_request(&main, &restored[0], 3, text);
+    run(&queue).await;
+    assert_eq!(found_value(retry.await.unwrap()), receipt);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

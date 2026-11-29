@@ -68,7 +68,7 @@ use crate::AppError;
 use catcoms_replication::chat::{ActionId, ActionSpec, Body};
 use catcoms_rt::{CryptoRngCore, MeshTransport, NativeChatPreparedKeyCut, RequestCancellation};
 use catcoms_storage::VaultPhysicalWorkLease;
-use catcoms_sync::owner_v2::PreparedV2FounderRecoveredAdd;
+use catcoms_sync::owner_v2::V2RecoveredFounderMember;
 use catcoms_sync::ClosedV2JoinedNode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -183,6 +183,9 @@ pub enum V2MemberSaveRefusal {
 pub enum MemberSaveJobReport {
     /// Durably selected (SavedLocal), cached in the Store's cell before anything was released.
     SavedLocal,
+    /// The admitted job's original physical proof changed before its write.
+    /// It restored the exact presealed request for retry.
+    RefusedBeforeWrite,
     /// Stopped before the outcome was known. The exact original is kept in the Store's cell.
     Uncertain,
 }
@@ -350,7 +353,7 @@ enum MemberSaveFinal<'a, 'key, T: MeshTransport, R: CryptoRngCore> {
     },
     Recovered {
         lane: &'a RecoveredMemberLane,
-        sdk: &'a PreparedV2FounderRecoveredAdd,
+        sdk: V2RecoveredFounderMember<'a>,
         cut: &'a NativeChatPreparedKeyCut,
     },
 }
@@ -456,7 +459,7 @@ impl RecoveredMemberLane {
         &self,
         layout: &V2CurrentLayoutStore,
         token: [u8; 32],
-        sdk: &PreparedV2FounderRecoveredAdd,
+        sdk: V2RecoveredFounderMember<'_>,
         cut: &NativeChatPreparedKeyCut,
         native: MemberSaveNativeAdmission,
     ) -> Result<MemberSaveJob, (MemberSaveNativeAdmission, V2MemberSaveRefusal)> {
@@ -972,7 +975,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSaveFinal<'_, '_, T, R> {
                 facts.admission,
             ),
             Self::Joined { lane, node, .. } => lane.admit_save_source(facts, node),
-            Self::Recovered { lane, sdk, cut } => lane.admit_save_source(facts, sdk, cut),
+            Self::Recovered { lane, sdk, cut } => lane.admit_save_source(facts, *sdk, cut),
         };
         let Ok(source) = source else {
             return Err((native, V2MemberSaveRefusal::Stale));

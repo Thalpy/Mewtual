@@ -3,7 +3,7 @@ use super::*;
 use crate::store::persistence::v2_member_outbox::MemberAppendAdmissionFacts;
 use catcoms_replication::chat::ProjectionGroupView;
 use catcoms_rt::{Clock, NativeChatKeyPurpose};
-use catcoms_sync::owner_v2::{PreparedV2FounderRecoveredAdd, V2MemberPublicationObservation};
+use catcoms_sync::owner_v2::{V2MemberPublicationObservation, V2RecoveredFounderMember};
 
 pub(in crate::store) struct RecoveredMemberLane {
     pub(in super::super) requests: MemberRequests,
@@ -15,7 +15,7 @@ pub(in crate::store) struct RecoveredMemberLane {
 }
 
 pub(in crate::store) struct RecoveredMemberSource<'a, R> {
-    pub(in crate::store) sdk: &'a PreparedV2FounderRecoveredAdd,
+    pub(in crate::store) sdk: V2RecoveredFounderMember<'a>,
     pub(in crate::store) verifier: &'a V2GeneralPrefixVerifier,
     pub(in crate::store) retired: &'a [V2FrozenAdmission],
     pub(in crate::store) view: &'a ProjectionGroupView,
@@ -81,7 +81,7 @@ impl RecoveredMemberLane {
     pub(in super::super) fn admit_save_source(
         &self,
         facts: MemberAppendAdmissionFacts,
-        sdk: &PreparedV2FounderRecoveredAdd,
+        sdk: V2RecoveredFounderMember<'_>,
         cut: &NativeChatPreparedKeyCut,
     ) -> Result<V2MemberSaveSourceEnd, AppError> {
         self.require_cut(cut)?;
