@@ -902,8 +902,11 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         }
         let archive_relay = OpenedV2MemberDependencyRequest::recognizes_archive_relay(wire);
         let waiting = request.cancellation_authority();
+        // Archive relay only reads a selected record. Hold its checked
+        // A1 registry through reply preparation and reprove those same
+        // files before consuming the original responder.
         let (reply, approval, observed, auth, fee) =
-            self.try_member_receiver(selection, &caller, |source| {
+            self.try_member_receiver_with_registry(selection, &caller, archive_relay, |source| {
                 if !waiting.authorized() {
                     return Err(Refusal::Cancelled);
                 }

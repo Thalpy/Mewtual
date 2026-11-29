@@ -4672,6 +4672,38 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 let (edit, edit_digest) = founder_archive_edit.unwrap();
                 let discovered = (0..8).filter_map(|index| page.action_at(index))
                     .find(|offered| *offered == edit).expect("the holder advertised the offline author's edit");
+                if matches!(successor, MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action)) {
+                    use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                    let relay = third_row().prepare_discovered_original(
+                        &third_selection, &page, discovered, fresh.clone(), &mut third_rng,
+                    ).unwrap();
+                    let current = dir.path().join("chat-critical-namespaces.bin");
+                    let parked = dir.path().join("original-relay-inventory-for-test");
+                    let bytes = std::fs::read(&current).unwrap();
+                    let (file, held) = (current.clone(), parked.clone());
+                    let refuse_replaced_holder = async {
+                        let mut incoming = Some(provider.next().await.unwrap());
+                        let (result, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                            Box::new(move || {
+                                std::fs::rename(&file, held).unwrap();
+                                std::fs::write(file, bytes).unwrap();
+                            }),
+                            || recovered_row().serve_retained_dependency_request(
+                                &selection, channel, &mut incoming, fresh.clone(), &mut history_rng,
+                            ),
+                        );
+                        assert!(reached, "the real relay reached its final provider inventory proof");
+                        assert_eq!(result, Err(V2MemberSaveRefusal::Unavailable));
+                        assert!(incoming.is_none());
+                        std::fs::remove_file(&current).unwrap();
+                        std::fs::rename(&parked, &current).unwrap();
+                    };
+                    let (response, ()) = tokio::time::timeout(
+                        catcoms_rt::REQUEST_TIMEOUT + Duration::from_secs(2),
+                        async { tokio::join!(relay.receive(), refuse_replaced_holder) },
+                    ).await.unwrap();
+                    assert!(response.is_err(), "no reply from the replaced holder may escape");
+                }
                 let relay = third_row().prepare_discovered_original(
                     &third_selection, &page, discovered, fresh.clone(), &mut third_rng,
                 ).unwrap();
