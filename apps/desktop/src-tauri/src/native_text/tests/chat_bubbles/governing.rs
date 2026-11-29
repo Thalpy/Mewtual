@@ -75,7 +75,13 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     let bridge_state = bridge.app.state::<AppState>();
     let bridge_startup = AdmissionBarrier::new();
     let governing_start = AdmissionBarrier::new();
+    let publication_idle = AdmissionBarrier::new();
     *bridge_state.native_text.join_startup_edge.lock().unwrap() = Some(bridge_startup.clone());
+    *bridge_state
+        .native_text
+        .join_publication_idle_edge
+        .lock()
+        .unwrap() = Some(publication_idle.clone());
     *bridge_state
         .native_text
         .join_governing_start
@@ -130,6 +136,9 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     );
     bridge_startup.release.notify_one();
     join_task.await.unwrap();
+    timeout(LOCAL_SELECTION, publication_idle.arrived.notified())
+        .await
+        .expect("the original joined outbox checked empty before the next Add");
     let apply = Arc::new(GoverningApplyProbe {
         preparation_busy: AdmissionBarrier::new(),
         short_capture: AtomicBool::new(false),
@@ -185,6 +194,12 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     timeout(LOCAL_SELECTION, apply.fast_applied.notified())
         .await
         .expect("the short local retry itself applies the original paid reply");
+    // The idle barrier keeps the worker from consuming a redundant wake.
+    // Completion above observes the actual applied Add and its wake decision.
+    let mut wake = Box::pin(local.publication_wake.notified());
+    pending_once(wake.as_mut()).await;
+    drop(wake);
+    publication_idle.release.notify_one();
     let common = bridge.await_epoch("bridge before disconnection", 2).await;
     assert_eq!(*apply.fast_selected.lock().unwrap(), Some((common, 2)));
     assert_eq!(

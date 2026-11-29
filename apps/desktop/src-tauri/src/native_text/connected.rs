@@ -12,6 +12,7 @@ use catcoms_app::store::{
     NativeTextMemberPreparation, NativeUiInvocationMetadata, V2MemberSaveRefusal,
 };
 use catcoms_rt::{RequestCancellation, TransportEvent};
+use std::sync::atomic::AtomicBool;
 
 type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
 pub(super) type JoinedPreparation = (
@@ -33,6 +34,9 @@ pub(super) struct Source {
     channel: u128,
     scope: RequestCancellation,
     member_work: Arc<server_table::NativeMemberWork>,
+    // Scheduling hint for this original worker pair. Only a checked empty
+    // outbox sets it. Saved messages bypass this hint at the native resolver.
+    publication_idle: AtomicBool,
     _payment: NativeUiInvocationMetadata,
 }
 
@@ -161,6 +165,7 @@ impl Source {
             channel: data.channel,
             scope,
             member_work: data.member_work.clone(),
+            publication_idle: AtomicBool::new(false),
             _payment: payment.take()?,
         })
     }
@@ -752,16 +757,18 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         governing_trace(source, "apply", apply_start, &result);
         match result {
             Ok((Ok((_selected, removed)), _)) => {
+                source.notify_membership(app, &state, removed).await;
+                if !removed && !source.publication_idle.load(Ordering::SeqCst) {
+                    source.member_work.publication_wake.notify_one();
+                }
                 #[cfg(test)]
                 if let Some(probe) = probe.as_ref().filter(|_| fast) {
                     *probe.fast_selected.lock().unwrap() = Some(_selected);
                     probe.fast_applied.notify_one();
                 }
-                source.notify_membership(app, &state, removed).await;
                 if removed {
                     return;
                 }
-                source.member_work.publication_wake.notify_one();
             }
             Ok((Err(catcoms_app::store::V2MemberSaveRefusal::Busy), response)) => {
                 waiting = Some(response);
@@ -800,6 +807,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
         let state = app.state::<AppState>();
         #[cfg(test)]
         let woke_from_idle = woke && turn == PublicationTurn::JoinedIdle;
+        source.publication_idle.store(false, Ordering::SeqCst);
         turn = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
@@ -811,6 +819,9 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
                 woke_from_idle,
             ) => advanced,
         };
+        source
+            .publication_idle
+            .store(turn == PublicationTurn::JoinedIdle, Ordering::SeqCst);
         #[cfg(test)]
         if turn == PublicationTurn::JoinedIdle {
             let edge = state
@@ -846,9 +857,10 @@ impl PublicationTurn {
     fn retry_interval(self) -> Option<std::time::Duration> {
         match self {
             Self::Checkpointed => None,
-            // The joined worker proved there was no debt. A confirmed save
-            // or governing change still wakes it. Keep a periodic scan for
-            // an uncertain save or a notification lost at the command edge.
+            // The joined worker proved there was no debt, including Held
+            // items. An Add cannot create an outbox entry. A confirmed save
+            // still wakes it, and the timer covers uncertain commits or a
+            // notification lost at the command edge.
             Self::JoinedIdle => Some(OUTBOX_IDLE_SCAN),
             Self::Retry => Some(OUTBOX_RETRY),
         }

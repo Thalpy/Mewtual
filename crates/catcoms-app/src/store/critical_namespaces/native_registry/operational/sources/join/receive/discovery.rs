@@ -274,6 +274,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         session: &NativeTextJoinedDiscovery,
         caller: &RequestCancellation,
     ) -> Result<(), DiscoveryRefusal> {
+        self.refresh_discovery_card_checked(selection, session, caller)
+    }
+
+    fn refresh_discovery_card_checked(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        session: &NativeTextJoinedDiscovery,
+        caller: &RequestCancellation,
+    ) -> Result<(), DiscoveryRefusal> {
         session.require_row(selection)?;
         let _refresh = session
             .refresh
@@ -302,6 +311,29 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             signed,
         });
         Ok(())
+    }
+
+    /// Refresh and prepare the original peer request using one native row
+    /// admission. The local signing cut and its guards retire before route
+    /// capture. No wire work occurs until the returned exchange is driven.
+    /// If the local card could not be refreshed, the same peer can be tried
+    /// during a later turn. Probe refusals retain their normal meaning.
+    pub fn prepare_refreshed_discovery_probe(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        session: &NativeTextJoinedDiscovery,
+        peer: PeerId,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<NativeTextJoinedDiscoveryExchange>, DiscoveryRefusal> {
+        if self
+            .refresh_discovery_card_checked(selection, session, &caller)
+            .is_err()
+        {
+            return Ok(None);
+        }
+        self.prepare_discovery_probe(selection, session, peer, caller, rng)
+            .map(Some)
     }
 
     pub fn prepare_discovery_probe(

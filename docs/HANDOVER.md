@@ -1,5 +1,33 @@
 # Mewtual; Handover
 
+## Chat V2 discovery and empty outbox scheduling
+
+The native discovery worker uses one row admission to refresh its signed
+card and prepare an exact probe. The signing cut retires before route
+capture. The probe still checks the current head, session and connection.
+Both Windows App TCP fixtures passed with an empty requester cache. They
+refused a discovery session from another row and recovered the exact
+signed original from the eligible holder.
+
+A joined worker that has checked its outbox and found no debt can skip
+the wake from an Add. Only the already paid scan sets this hint on the
+original worker. The scan counts Held items as debt. Confirmed saves
+still wake the worker, and the 15-second scan covers missed notifications
+and uncertain saves. The Windows native governing bridge passed with
+the original TCP Add and its idle wake check. The native save check is
+running on this checkpoint.
+
+The Windows native join regression passed at ba3c9619. It recovered the
+original joined row, returned the same saved receipt after reopen and
+refused changed text using the same token. The second-founder regression
+confirmed that the registry and network file were unchanged and the
+original founder reopened. Its final new send failed with Stale. The
+cold authoring path requires a selected Add even when startup verified
+the original promoted genesis. This remaining case needs a closed
+epoch-zero member authority at both prepare and final admission.
+The epoch-zero read proof alone has no signing authority. Cold first
+invite and publication still need their own owning paths.
+
 ## Chat V2 scale and bridge checkpoint
 
 At 3d029390 the 20- and 50-member native scenarios stopped during

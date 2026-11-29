@@ -116,33 +116,22 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         let Some((prepared, row)) = source.capture_joined(state).await else {
             continue;
         };
-        let caller = source.negative();
-        let original = session.clone();
-        let Ok(Ok(())) = tauri::async_runtime::spawn_blocking(move || {
-            let _local = local;
-            prepared.refresh_discovery_card(&row, &original, &caller)
-        })
-        .await
-        else {
-            continue;
-        };
-
-        let Some(local) = source.member_work().foreground(scope.clone()).await else {
-            return;
-        };
-        let Some((prepared, row)) = source.capture_joined(state).await else {
-            continue;
-        };
         let original = session.clone();
         let caller = source.negative();
         let prepared = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            prepared.prepare_discovery_probe(&row, &original, peer, caller, &mut OsCryptoRng)
+            prepared.prepare_refreshed_discovery_probe(
+                &row,
+                &original,
+                peer,
+                caller,
+                &mut OsCryptoRng,
+            )
         })
         .await;
         let probe = match prepared {
-            Ok(Ok(probe)) => probe,
-            Ok(Err(V2MemberSaveRefusal::Busy)) => continue,
+            Ok(Ok(Some(probe))) => probe,
+            Ok(Ok(None) | Err(V2MemberSaveRefusal::Busy)) => continue,
             Ok(Err(_)) => {
                 cursor.complete();
                 continue;
