@@ -1,8 +1,7 @@
 //! Recover a later Add after its original signed Response reached disk.
 //! Each recovery copy belongs to the digest of the exact selected parent.
-use super::first_response::{
-    observe_prefix, original_archive_labels, original_frames, read_add_records, require_prefix,
-};
+use super::add_journal::AddJournal;
+use super::first_response::{observe_prefix, original_archive_labels, require_prefix};
 use super::*;
 use crate::store::persistence::v2_text::control::governed_add::held::cover_recovery_control;
 
@@ -26,7 +25,10 @@ pub(super) fn complete(
     mut original: Original,
 ) -> Result<CompleteStagedMembership, AppError> {
     const PAIR_CAP: usize = selected_head::FRAME_LEN + MAX_LATER_BYTES;
-    const EXTRA: usize = 4 * (PAIR_CAP + 1) + 4 * MAX_TEXT_PATH;
+    const EXTRA: usize = 4 * (PAIR_CAP + 1)
+        + 4 * MAX_TEXT_PATH
+        + 2 * (response::MAX_BYTES + 1)
+        + 2 * catcoms_sync::MAX_V2_GOVERNING_JOIN_DELIVERY_BYTES;
     let pool = &store
         .archive_bootstrap_policy
         .as_ref()
@@ -45,12 +47,25 @@ pub(super) fn complete(
         return Err(refused());
     }
     require_parent_competitors_absent(target, parent_id, GovernedHeadKind::Add)?;
-    let mut stages = read_add_records(target, Some(parent_id))?;
-    let frames = original_frames(&original.parent.frame, &[], &stages)?;
+    let mut stage = observe_prefix(stage_path, selected_head::FRAME_LEN)?;
+    let mut copy = if stage.is_none() {
+        observe_prefix(copy_path, PAIR_CAP)?
+    } else {
+        None
+    };
+    let original_parent = [original.parent.frame.as_slice(), &[]];
+    let mut journal = AddJournal::capture(
+        key,
+        target,
+        (original_parent, Some(parent_id)),
+        stage.as_ref(),
+        copy.as_ref(),
+        rng,
+    )?;
+    let frames = journal.frames(original_parent)?;
     let archive_len = later_frame_bytes(&frames)?;
     let pair_len = selected_head::FRAME_LEN + archive_len;
     let labels = original_archive_labels(key, &frames, context, parent.archive)?;
-    let mut stage = observe_prefix(stage_path, selected_head::FRAME_LEN)?;
     let known_archive = if let Some(full_stage) = stage
         .as_ref()
         .filter(|held| held.frame.len() == selected_head::FRAME_LEN)
@@ -88,7 +103,7 @@ pub(super) fn complete(
                 parent: original.parent,
                 child: (original.names.0, stage.ok_or_else(refused)?),
                 archive: (path, archive.ok_or_else(refused)?),
-                stages,
+                stages: journal.records,
                 scratch: None,
                 predecessors: CompleteStagedPredecessors::Later(chain),
                 selected,
@@ -101,7 +116,9 @@ pub(super) fn complete(
     } else {
         None
     };
-    let mut copy = observe_prefix(copy_path, PAIR_CAP)?;
+    if stage.is_some() {
+        copy = observe_prefix(copy_path, PAIR_CAP)?;
+    }
     let stored_complete = copy
         .as_ref()
         .is_some_and(|held| held.frame.len() == pair_len);
@@ -173,6 +190,11 @@ pub(super) fn complete(
             )
         },
     )?;
+    // The resumed Response must fit the same reachable connected delivery
+    // as a warm Add, including the full verified predecessor prefix.
+    if journal.is_finishing_response() {
+        drop(chain.encode_latest_add_delivery(trusted)?);
+    }
     let root = store.archive_bootstrap_root.lock().map_err(|_| refused())?;
     let parent_scope = (context, parent_id);
     let scope = ColdGovernedWriteScope {
@@ -182,39 +204,33 @@ pub(super) fn complete(
         native: caller,
         parent: parent_scope,
     };
-    let mut require_inputs =
-        |stage: &mut Option<OpenedTextControl>,
-         copy: &mut Option<OpenedTextControl>,
-         archive: &mut Option<OpenedTextControl>,
-         stages: &mut [(PathBuf, OpenedTextControl)]| {
-            scope.require_current(parent_scope)?;
-            original.origin.require_named_files(source)?;
-            chain.require_predecessor_contents(target)?;
-            for (path, record) in stages {
-                require_exact_held(path, record)?;
-            }
-            require_parent_competitors_absent(target, parent_id, GovernedHeadKind::Add)?;
-            require_successor_stages_absent(target, child_id)?;
-            require_prefix(stage_path, stage)?;
-            require_prefix(copy_path, copy)?;
-            require_prefix(&archive_path, archive)?;
-            // Check the selected parent after reading the potentially long
-            // predecessor chain and before any change to the output files.
-            require_exact_held(&current, &mut original.parent)?;
-            scope.require_live_cached(parent_scope)
-        };
-    require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+    let mut require_inputs = |stage: &mut Option<OpenedTextControl>,
+                              copy: &mut Option<OpenedTextControl>,
+                              archive: &mut Option<OpenedTextControl>,
+                              journal: &mut AddJournal| {
+        scope.require_current(parent_scope)?;
+        original.origin.require_named_files(source)?;
+        chain.require_predecessor_contents(target)?;
+        journal.require()?;
+        require_parent_competitors_absent(target, parent_id, GovernedHeadKind::Add)?;
+        require_successor_stages_absent(target, child_id)?;
+        require_prefix(stage_path, stage)?;
+        require_prefix(copy_path, copy)?;
+        require_prefix(&archive_path, archive)?;
+        // Check the selected parent after reading the potentially long
+        // predecessor chain and before any change to the output files.
+        require_exact_held(&current, &mut original.parent)?;
+        scope.require_live_cached(parent_scope)
+    };
+    require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
     // The Response may have survived before its directory was flushed.
-    for (path, record) in &mut stages {
-        sync_existing(path, record)?;
-    }
-    crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+    journal.sync_covered(target)?;
+    require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
     if stored_complete {
         sync_existing(copy_path, copy.as_mut().ok_or_else(refused)?)?;
     } else {
         if copy.is_some() {
-            require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+            require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
             if let Some(path) = retired_archive {
                 absent(&path)?;
             }
@@ -224,7 +240,7 @@ pub(super) fn complete(
                 copy_path,
                 copy.take().ok_or_else(refused)?,
             )?;
-            require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+            require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
         }
         let mut bytes = Zeroizing::new(Vec::with_capacity(pair_len));
         bytes.extend_from_slice(&head);
@@ -232,17 +248,21 @@ pub(super) fn complete(
         copy = Some(cover_recovery_control(copy_path, bytes, None)?);
     }
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+    require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
+    if journal.is_finishing_response() {
+        journal.finish_response(target)?;
+        require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
+    }
     stage = Some(cover_recovery_control(stage_path, head, stage)?);
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+    require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
     archive = Some(cover_recovery_control(
         &archive_path,
         sealed_archive,
         archive,
     )?);
     crate::store::persistence::sync_directory(target).map_err(io)?;
-    require_inputs(&mut stage, &mut copy, &mut archive, &mut stages)?;
+    require_inputs(&mut stage, &mut copy, &mut archive, &mut journal)?;
     Ok(CompleteStagedMembership {
         origin: original.origin,
         parent: original.parent,
@@ -253,7 +273,7 @@ pub(super) fn complete(
             file: copy.ok_or_else(refused)?,
             _additional_fee: Some(fee),
         }),
-        stages,
+        stages: journal.records,
         predecessors: CompleteStagedPredecessors::Later(chain),
         selected,
         parent_id,

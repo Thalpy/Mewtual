@@ -202,6 +202,22 @@ impl RecoveredArchiveChain {
         Ok(V2GoverningJoinPrefixData::encode(&proof, &steps)?)
     }
 
+    pub(super) fn encode_latest_add_delivery(
+        &self,
+        trusted: &GenesisPublicData<'_>,
+    ) -> Result<Vec<u8>, AppError> {
+        let RecoveredMembershipJournal::Add(journal) = &self.journal else {
+            return Err(refused());
+        };
+        let first = self.first.first_proof(trusted)?;
+        let steps: Vec<_> = self.successors.iter().map(PublicStep::proof_data).collect();
+        let proof = V2GoverningJoinPrefixData::encode(&first, &steps)?;
+        Ok(V2GoverningJoinDeliveryData::encode(
+            &journal.response,
+            &proof,
+        )?)
+    }
+
     pub(super) fn classify_join_delivery(
         &self,
         key: &[u8; 32],
@@ -213,25 +229,22 @@ impl RecoveredArchiveChain {
         if !(1..=MAX_V2_JOIN_REQUEST_PACKET_BYTES).contains(&request.len()) {
             return Err(refused());
         }
-        if let RecoveredMembershipJournal::Add(journal) = &self.journal {
-            if journal.request.as_slice() == request {
-                let first = self.first.first_proof(trusted)?;
-                let steps: Vec<_> = self.successors.iter().map(PublicStep::proof_data).collect();
-                let proof = V2GoverningJoinPrefixData::encode(&first, &steps)?;
-                let delivery = V2GoverningJoinDeliveryData::encode(&journal.response, &proof)?;
-                #[cfg(all(test, any(windows, target_os = "linux")))]
-                crate::store::persistence::v2_text::BEFORE_PACKED_GOVERNING_REPLY_RECHECK.with(
-                    |slot| {
-                        if let Some(hook) = slot.take() {
-                            hook();
-                        }
-                    },
-                );
-                // Lazy encoding takes additional work. Reprove the contents
-                // of the original inodes after building the exact reply.
-                require_exact_predecessors(directory, &self.predecessors)?;
-                return Ok(Some(delivery));
-            }
+        if matches!(&self.journal, RecoveredMembershipJournal::Add(journal)
+            if journal.request.as_slice() == request)
+        {
+            let delivery = self.encode_latest_add_delivery(trusted)?;
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            crate::store::persistence::v2_text::BEFORE_PACKED_GOVERNING_REPLY_RECHECK.with(
+                |slot| {
+                    if let Some(hook) = slot.take() {
+                        hook();
+                    }
+                },
+            );
+            // Lazy encoding takes additional work. Reprove the contents
+            // of the original inodes after building the exact reply.
+            require_exact_predecessors(directory, &self.predecessors)?;
+            return Ok(Some(delivery));
         }
         let requested = blake3::hash(request);
         let Some(index) = self

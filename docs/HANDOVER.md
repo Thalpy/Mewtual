@@ -438,6 +438,14 @@ files in the batch but timed out waiting for the TCP replay. It then
 passed on its own, including byte-for-byte comparison of the replayed
 signed delivery. The RawWelcome cases recreated both the missing and
 torn recovery-copy cuts from an actual connected Join.
+The later-Add writer now uses the same original-journal recovery.
+When restarting with the exact later parent, it checks the complete
+governing delivery and closed MLS state before covering the pair and
+Response. A competing Remove or a canonical Stage without its complete
+Response still stops selection. Both new focused Windows cases passed
+individually after a prior Remove. They preserve the original Pending
+and signed Welcome through the TCP Join, refuse a damaged Raw or
+conflicting Response prefix, and reopen the selected admission.
 Both new later-Add recovery cases passed on Linux and Windows at
 `05f03df8`. The full focused membership lane passed all 32 Windows
 cases. Linux passed 31 cases and missed the deepest nested-history reply.

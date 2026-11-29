@@ -1889,6 +1889,16 @@ async fn native_text_cold_founder_recovers_later_add_from_signed_response() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_rebuilds_later_response_from_the_original_signature() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RawWelcomeAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_later_response_from_the_exact_pair() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::PartialResponseAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_cold_founder_completes_exact_later_add_output_prefixes() {
     native_text_membership_removal_reopen(MembershipAfterRemove::PartialOutputsAdd).await;
 }
@@ -2142,6 +2152,8 @@ enum MembershipAfterRemove {
     NewMember,
     StagedAdd,
     ResponseOnlyAdd,
+    RawWelcomeAdd,
+    PartialResponseAdd,
     PartialOutputsAdd,
     ReservedAdd,
     RejoinExchange,
@@ -3292,6 +3304,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         scenario,
         MembershipAfterRemove::StagedAdd
             | MembershipAfterRemove::ResponseOnlyAdd
+            | MembershipAfterRemove::RawWelcomeAdd
+            | MembershipAfterRemove::PartialResponseAdd
             | MembershipAfterRemove::PartialOutputsAdd
     );
     let join_after_restart = repair_staged_add
@@ -5153,13 +5167,53 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             let original_response = std::fs::read(&response).unwrap();
             let copy =
                 directory.join(name.replacen("text.add.response.v2", "text.add.output-pair.v1", 1));
+            let raw =
+                directory.join(name.replacen("text.add.response.v2", "text.add.raw-welcome.v2", 1));
+            let original_raw = std::fs::read(&raw).unwrap();
+            let raw_identity = session_id(&std::fs::File::open(&raw).unwrap()).unwrap();
             let mut copy_identity = None;
-            if scenario == MembershipAfterRemove::ResponseOnlyAdd {
-                // Keep the eleven exact journal files and reproduce the
-                // cut after Response but before either canonical output.
+            let mut response_identity = None;
+            if matches!(
+                scenario,
+                MembershipAfterRemove::ResponseOnlyAdd
+                    | MembershipAfterRemove::RawWelcomeAdd
+                    | MembershipAfterRemove::PartialResponseAdd
+            ) {
+                // Recreate a cut before either canonical output.
                 std::fs::remove_file(&stage).unwrap();
                 std::fs::remove_file(archive).unwrap();
                 assert!(!copy.exists());
+                if scenario == MembershipAfterRemove::RawWelcomeAdd {
+                    std::fs::remove_file(&response).unwrap();
+                    let mut damaged = original_raw.clone();
+                    let last = damaged.last_mut().unwrap();
+                    *last ^= 1;
+                    std::fs::write(&raw, &damaged).unwrap();
+                    assert_cold_founder_startup_refused(&founder_path).await;
+                    assert_eq!(std::fs::read(&head).unwrap(), parent);
+                    assert_eq!(std::fs::read(&raw).unwrap(), damaged);
+                    assert!(!copy.exists() && !stage.exists() && !response.exists());
+                    std::fs::write(&raw, &original_raw).unwrap();
+                } else if scenario == MembershipAfterRemove::PartialResponseAdd {
+                    let mut pair = child.clone();
+                    pair.extend_from_slice(&archived);
+                    std::fs::write(&copy, &pair).unwrap();
+                    let prefix = &original_response[..original_response.len() / 2];
+                    let mut conflicting = prefix.to_vec();
+                    conflicting[0] ^= 1;
+                    std::fs::write(&response, &conflicting).unwrap();
+                    let hold_response =
+                        session_id(&std::fs::File::open(&response).unwrap()).unwrap();
+                    let hold_copy = session_id(&std::fs::File::open(&copy).unwrap()).unwrap();
+                    assert_cold_founder_startup_refused(&founder_path).await;
+                    assert_eq!(std::fs::read(&head).unwrap(), parent);
+                    assert_eq!(std::fs::read(&response).unwrap(), conflicting);
+                    assert_eq!(std::fs::read(&copy).unwrap(), pair);
+                    assert!(!stage.exists() && !archive.exists());
+                    std::fs::write(&response, prefix).unwrap();
+                    response_identity = Some(hold_response);
+                    copy_identity = Some(hold_copy);
+                }
             } else if scenario == MembershipAfterRemove::PartialOutputsAdd {
                 // The copy had already been covered. Both named outputs
                 // must be finished from its exact prefixes after reopen.
@@ -5191,27 +5245,47 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             let (recovered, main, queue) = app(founder_path.clone(), None, true);
             unlock_current(&recovered, &main, &queue).await;
             assert!(!stage.exists());
-            assert_eq!(std::fs::read(&response).unwrap(), original_response);
-            if scenario == MembershipAfterRemove::ResponseOnlyAdd {
+            let covered = std::fs::read(&response).unwrap();
+            if scenario == MembershipAfterRemove::RawWelcomeAdd {
+                assert_eq!(covered.len(), original_response.len());
+            } else {
+                assert_eq!(covered, original_response);
+            }
+            assert_eq!(std::fs::read(&raw).unwrap(), original_raw);
+            assert_eq!(
+                session_id(&std::fs::File::open(&raw).unwrap()).unwrap(),
+                raw_identity
+            );
+            if matches!(
+                scenario,
+                MembershipAfterRemove::ResponseOnlyAdd | MembershipAfterRemove::RawWelcomeAdd
+            ) {
                 assert!(copy.is_file());
                 assert_ne!(std::fs::read(&head).unwrap(), parent);
             } else {
                 assert_eq!(std::fs::read(&head).unwrap(), child);
                 assert_eq!(std::fs::read(archive).unwrap(), archived);
-                assert_eq!(
-                    session_id(&std::fs::File::open(archive).unwrap()).unwrap(),
-                    archive_id
-                );
                 if let Some(original) = copy_identity {
                     assert_eq!(
                         session_id(&std::fs::File::open(&copy).unwrap()).unwrap(),
                         original
                     );
                 }
-                assert_eq!(
-                    session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
-                    staged_id
-                );
+                if let Some(original) = response_identity {
+                    assert_eq!(
+                        session_id(&std::fs::File::open(&response).unwrap()).unwrap(),
+                        original
+                    );
+                } else {
+                    assert_eq!(
+                        session_id(&std::fs::File::open(archive).unwrap()).unwrap(),
+                        archive_id
+                    );
+                    assert_eq!(
+                        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                        staged_id
+                    );
+                }
             }
             (recovered, main, queue)
         } else {
@@ -7190,6 +7264,19 @@ async fn wait_for_first_add_vault_release(path: &std::path::Path) {
     })
     .await
     .expect("the preceding instance released the original vault");
+}
+
+async fn assert_cold_founder_startup_refused(path: &std::path::Path) {
+    {
+        let (app, main, queue) = app(path.to_owned(), None, true);
+        let reply = invoke(&main, "1", SECRET);
+        run(&queue).await;
+        refused(reply.await.unwrap());
+        let state = app.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    wait_for_first_add_vault_release(path).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

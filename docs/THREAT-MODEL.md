@@ -332,6 +332,12 @@ Stage and Archive. Resealing an absent Response uses only storage
 randomness. The original signing and SDK operations are never retried
 by this path.
 
+The same completion rule applies to a later Add with the exact selected
+parent. Startup verifies the whole predecessor chain and complete
+governing delivery. Add and Remove retain their mutually exclusive
+named journals. A missing Response beside a canonical Stage is still
+held for recovery.
+
 For fully staged membership, startup checks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching

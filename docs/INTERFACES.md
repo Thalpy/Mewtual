@@ -1014,6 +1014,9 @@ before completing a missing Response or a matching partial Response.
 It then covers the canonical selector and archive.
 The member's original connected request and signed Welcome format stay
 the same. The selected child continues to use the normal cold reader.
+Later Add uses the same recovery ordering, with all files addressed
+under the digest of its original parent and the full bounded governing
+delivery checked before recovery writes.
 
 ## Retained direct client source (5 November; authored, unexecuted)
 

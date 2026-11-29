@@ -10,6 +10,7 @@ use crate::store::persistence::v2_text::io::governed_add_successor_child;
 use selected_head::GovernedHeadKind;
 use std::fs::OpenOptions;
 
+mod add_journal;
 mod first_response;
 mod later_response;
 pub(super) use first_response::FIRST_OUTPUT_PAIR;
@@ -214,8 +215,6 @@ impl CompleteStagedMembership {
         let add = add_stage_path(target, selected_head::NAME, Some(parent_id))?;
         let remove = removal_stage(target, parent_id)?;
         let copy = later_output_path(target, parent_id)?;
-        let response =
-            add_stage_path(target, super::super::super::response::NAME, Some(parent_id))?;
         let initial_head = TextHeadIdData::of_data(promotion.head_frame);
         let initial_archive = ArchiveHeadId::from_bytes(
             *TextControlKindData::Archive
@@ -228,7 +227,10 @@ impl CompleteStagedMembership {
         if has_remove && (has_add || has_copy) {
             return Err(refused());
         }
-        if !has_remove && (has_copy || (!has_add && !is_absent(&response))) {
+        if !has_remove
+            && (has_copy
+                || (!has_add && add_journal::has_response_evidence(target, Some(parent_id))?))
+        {
             return later_response::complete(
                 store,
                 source,
