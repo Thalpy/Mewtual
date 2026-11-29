@@ -4546,7 +4546,7 @@
     }
   }
   type NativeRosterMember = Member & { admission: string; founder: boolean };
-  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean };
+  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null };
   type NativeRosterSnapshot = NativeRoster & { server: number; mount: number; failure: string; loading: boolean };
   let nativeRoster = $state<NativeRosterSnapshot | null>(null);
   let nativeRosterRequest = 0;
@@ -4578,17 +4578,20 @@
       }
     }
   }
-  async function removeNativeMember(member: NativeRosterMember) {
+  async function removeNativeMember(admission: string) {
     const server = activeServerId;
     const generation = viewGeneration;
-    if (server === null || cur?.backend !== "text-v2" || member.founder || removingNativeAdmission) return;
+    if (server === null || cur?.backend !== "text-v2" || removingNativeAdmission) return;
     confirmNativeRemoval = "";
-    removingNativeAdmission = member.admission;
+    removingNativeAdmission = admission;
     try {
-      await invoke("remove_native_chat_member", { server, expectedContext: cur.context, expectedAdmission: member.admission });
+      await invoke("remove_native_chat_member", { server, expectedContext: cur.context, expectedAdmission: admission });
       if (membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") await refreshNativeMembers(server, generation);
     } catch (cause) {
-      if (unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") error = String(cause);
+      if (unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
+        error = String(cause);
+        if (membersOpen) await refreshNativeMembers(server, generation);
+      }
     } finally {
       removingNativeAdmission = "";
     }
@@ -30869,11 +30872,14 @@
       {#if !dmHome && cur?.backend === "text-v2" && !cur.isDm && membersOpen && !nativeSelectedRemoved}
         {@const snapshot = nativeRoster?.server === activeServerId && nativeRoster.mount === chatLedgerMount ? nativeRoster : null}
         <aside id="native-member-list" class="members-col" aria-label="Members">
-          <h3><span>Members{snapshot && !snapshot.loading && !snapshot.failure ? ` (${snapshot.members.length})` : ""}</span></h3>
+          <h3><span>Members{snapshot && !snapshot.loading && !snapshot.failure && !snapshot.pendingRemoval ? ` (${snapshot.members.length})` : ""}</span></h3>
           {#if !snapshot || snapshot.loading}
             <p class="muted small" role="status">Loading members…</p>
           {:else if snapshot.failure}
             <p class="muted small" role="status">{snapshot.failure}</p>
+          {:else if snapshot.pendingRemoval}
+            {@const admission = snapshot.pendingRemoval}
+            <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(admission)}>Finish member removal</button>
           {:else}
             <ul>
               {#each snapshot.members as member (member.admission)}
@@ -30881,7 +30887,7 @@
                   <span title={member.identity}>{member.fingerprint}{member.you ? " (you)" : ""}{member.founder ? " · Founder" : ""}</span>
                   {#if snapshot.canRemove && !member.founder}
                     {#if confirmNativeRemoval === member.admission}
-                      <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member)}>Confirm removal</button>
+                      <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member.admission)}>Confirm removal</button>
                       <button type="button" class="ghost small" onclick={() => (confirmNativeRemoval = "")}>Cancel</button>
                     {:else}
                       <button type="button" class="ghost small" disabled={!!removingNativeAdmission} onclick={() => (confirmNativeRemoval = member.admission)}>Remove</button>

@@ -19,6 +19,7 @@ mod history;
 mod invite;
 mod publication;
 mod receiving;
+mod removal;
 mod replies;
 pub(in crate::store) mod review;
 mod review_decision;
@@ -79,6 +80,7 @@ pub struct NativeTextColdFounderSource {
     sdk: Option<PreparedV2FounderRecoveredAdd>,
     // The cold writer pays for the Sync pending scaffold until it drains.
     add: Option<Box<crate::store::persistence::v2_text::PreparedColdGovernedAdd>>,
+    removal: Option<Box<removal::PendingRecoveredRemoval>>,
     governed: Option<Box<HeldColdFounderAdd>>,
     genesis_sdk: Option<Box<crate::store::persistence::RetainedPromotedGenesisSdk>>,
     genesis: Option<Box<HeldColdFounderGenesis>>,
@@ -121,6 +123,7 @@ impl NativeTextJoinedStorage {
                     member: None,
                     invite: Default::default(),
                     add: None,
+                    removal: None,
                     actor: None,
                     tcp: None,
                     sdk: None,
@@ -434,10 +437,21 @@ impl NativeTextColdFounderSource {
         drop(self.governing_ingress.take());
         drop(self.received.take());
         drop(self.actor.take());
-        match self.tcp.as_ref() {
+        let tcp_drained = match self.tcp.as_ref() {
             Some(original) => original.try_retire(),
             None => Ok(true),
+        }?;
+        // Stop the TCP jobs before probing the admission publication gate.
+        // A former reader must drain on the same Core before Source retires.
+        if !tcp_drained {
+            return Ok(false);
         }
+        self.retain_selected_removal_for_close()
+            .map_err(|_| crate::store::NativeTextSourceRetirementRefusal::Unknown)?;
+        Ok(self
+            .governed
+            .as_deref_mut()
+            .is_none_or(HeldColdFounderAdd::drain_removed_admission))
     }
 
     /// Check the exact selected first Add, restore its closed MLS graph and
@@ -448,6 +462,11 @@ impl NativeTextColdFounderSource {
     ) -> Result<(OwnerHeaderId, u64), AppError> {
         if negative.is_cancelled() {
             return Err(refused());
+        }
+        if self.removal.is_some() {
+            // Only its original command may cross the owned Remove writer
+            // while disk selection and live Core/SDK are being reconciled.
+            return Err(AppError::ChatV2RegistryBusy);
         }
         if self.genesis.is_some() {
             // A live first Join can have selected Head while its original

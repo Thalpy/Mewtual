@@ -59,7 +59,8 @@ pub(in crate::store) use control::governed_add::held::{
     HeldGovernedAddFence,
 };
 pub(in crate::store) use control::governed_add::held::{
-    PreparedColdGovernedAdd, PreparedGovernedAddFence, PreparedGovernedRemoveFence,
+    PreparedColdGovernedAdd, PreparedColdGovernedRemove, PreparedGovernedAddFence,
+    PreparedGovernedRemoveFence,
 };
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(in crate::store) use control::governed_add::HeldGovernedArchiveRead;

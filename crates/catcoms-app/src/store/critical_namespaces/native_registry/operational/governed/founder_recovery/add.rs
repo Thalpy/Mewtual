@@ -33,6 +33,9 @@ impl NativeTextColdFounderSource {
         if caller.is_cancelled() || self.index.is_some() {
             return Err(refused());
         }
+        if self.removal.is_some() {
+            return Err(AppError::ChatV2RegistryBusy);
+        }
         if self.genesis.is_some() {
             self.discard_unentered_first_add();
             let result =

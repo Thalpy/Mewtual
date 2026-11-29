@@ -44,8 +44,27 @@ saved before and after the Add, and a second cold reopen. The transfer test
 interrupted once before the fence and once after selecting Head. The same
 request then returned a verified Welcome and an exact replay with the
 same selected Head. A reopened founder can serve a selected Remove and
-handle its successor Add. Executing a fresh Remove from that reopened
-founder is still open.
+handle its successor Add.
+
+The reopened governed founder now accepts the normal native Remove
+command. It holds the exact target and advances one SDK and Core pair
+through the existing durable format. If Head is selected and the command
+is interrupted, it retries that same stored child. The Members panel
+shows **Finish member removal** while this retained transaction needs
+another authenticated command. A completed Remove at the current tip
+can acknowledge the same Admission after another restart. An early torn
+record that lacks a complete retained outcome still needs recovery.
+
+The focused Windows native test separated saved-address reconnect from
+Remove delivery. It reopened the founder while the other member stayed
+running and required a real connection before issuing Remove. It exercised
+refusal for the founder and an unrelated Admission. It interrupted the
+original Remove after Head was durable, checked the exact pending target,
+then retried through native IPC. The original member received the Remove
+and could no longer send. The same Head file and signed edit and deletion
+audit survived a second reopen. The test injects refusal at the Head cut.
+It does not exercise UI lock at that cut. The focused Edge fixture passed
+the pending removal control and the immediate audit close and unmount.
 
 Cold startup can also finish selecting a fully staged warm Remove. It
 authenticates and keeps the original intent, SDK entry, outcome and Header
@@ -59,6 +78,8 @@ missing and when an Add record competed, then selected that file by
 identity. Reopening the selected Remove recovered the same roster even
 with the loose Header attempt parked. The removed member was already
 offline in this test.
+The focused founder restart workflow passed on Linux and Windows at
+`63fab613`.
 
 The Windows native fixture recreates the pre-rename cut from a real
 warm TCP Add. It checks that missing original response bytes prevent

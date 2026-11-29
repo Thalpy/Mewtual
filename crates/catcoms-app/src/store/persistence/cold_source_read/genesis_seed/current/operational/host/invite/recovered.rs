@@ -37,6 +37,11 @@ impl RecoveredJoinInviteCheck<'_> {
 }
 
 impl RecoveredFounderInvite {
+    pub(in crate::store) fn has_unfinished_cut(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.signing.finished_covering_raw_cached())
+    }
     pub(in crate::store) fn capture_join_invite<'a>(
         parent: ColdInviteParent<'a>,
         source: &RetainedBootstrapSourceData,

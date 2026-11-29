@@ -15,7 +15,7 @@ use catcoms_replication::chat::{
     owner_header::{OwnerBodyId, MAX_HEADER_SEMANTIC_BYTES},
     owner_state::transition::{ReplayBody, UnsignedRemovalStepData},
     V2AdmissionCloseCompletion, V2FrozenAdmission, V2GeneralCandidate, V2GeneralPrefixVerifier,
-    V2GeneralRetiredData, V2HostSelectionExpectation,
+    V2GeneralRetiredData, V2HostSelectionExpectation, V2LiveMemberObservation,
 };
 
 pub(super) struct PendingRemoval {
@@ -38,19 +38,40 @@ pub struct V2FounderRemoveOutcomeData<'a> {
 }
 
 pub struct V2FounderRemoveSigning<'a> {
-    seed: &'a UnboundV2GenesisSeed,
-    negative: V2FounderGovernanceNegative<'a>,
+    device: &'a MlsDevice,
+    signer: [u8; 32],
+    negative: RemovalLiveParent<'a>,
     pending: &'a mut PendingRemoval,
 }
 
 pub struct PreparedV2FounderRemoveInstall<'a> {
     mls: PreparedTextCurrentRemoveInstallation<'a>,
-    negative: V2FounderGovernanceNegative<'a>,
+    negative: RemovalLiveParent<'a>,
     parent: V2InstalledFounderAddData,
     after: V2InstalledFounderAddData,
-    installed: &'a mut Option<V2InstalledFounderAddData>,
+    installed: RemoveDestination<'a>,
     member: &'a V2AuthenticatedAdmission,
     retired: &'a mut Option<(V2GeneralRetiredData, RetiredTextCurrentRemove)>,
+}
+
+pub(super) enum RemovalLiveParent<'a> {
+    Warm(V2FounderGovernanceNegative<'a>),
+    Recovered(V2LiveMemberObservation),
+}
+
+impl RemovalLiveParent<'_> {
+    fn require_live(&self) -> Result<(), SyncError> {
+        match self {
+            Self::Warm(parent) => parent.require_live_data(),
+            Self::Recovered(parent) if parent.is_live_cached() => Ok(()),
+            Self::Recovered(_) => Err(unavailable()),
+        }
+    }
+}
+
+pub(super) enum RemoveDestination<'a> {
+    Warm(&'a mut Option<V2InstalledFounderAddData>),
+    Recovered(&'a mut V2InstalledFounderAddData),
 }
 
 #[must_use = "retire the displaced Remove custody after leaving the host writers"]
@@ -82,25 +103,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
         if let Some(pending) = &self.removal {
             return pending.require_original(parent, admission, &original);
         }
-        let replay = verifier.replay_data();
-        let selected = replay.slot(admission).ok_or_else(unavailable)?;
-        let subject = selected.image.subject;
-        if subject == replay.profile().spec().founder {
-            return Err(unavailable());
-        }
-        self.removal = Some(Box::new(PendingRemoval {
-            parent,
-            admission,
-            subject,
-            original,
-            sdk_entry: NativeStageAdmission::new(),
-            header_entry: NativeStageAdmission::new(),
-            cell: None,
-            unsigned: None,
-            raw: None,
-            header: None,
-            retired: None,
-        }));
+        self.removal = Some(PendingRemoval::new(verifier, parent, admission, original)?);
         Ok(())
     }
 
@@ -119,46 +122,13 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
         let parent = self.installed.ok_or_else(unavailable)?;
         let pending = self.removal.as_deref_mut().ok_or_else(unavailable)?;
         pending.require_original(parent, admission, original)?;
-        if pending.unsigned.is_some() {
-            return Ok(());
-        }
         let seed = &self.node.seed.body;
-        if pending.cell.is_none() {
-            if payment.is_none() {
-                return Err(unavailable());
-            }
-            let purpose = NativeChatKeyPurpose::RemoveSdk;
-            cut.require_never_entered_data(original, purpose)
-                .map_err(|_| unavailable())?;
-            pending
-                .sdk_entry
-                .retry_local_refusal(cut, original, purpose)?;
-            pending.sdk_entry.enter(cut, original, purpose, ends)?;
-            let candidate = PreparedTextCurrentRemove::prepare(
-                &seed.device,
-                &seed.group,
-                pending.subject,
-                payment.take().expect("checked removal payment"),
-            )
-            .map_err(|_| unavailable())?;
-            pending.cell = Some(candidate);
-        }
-        let cell = pending.cell.as_mut().ok_or_else(unavailable)?;
-        cell.execute_private(&seed.device, &seed.group)
-            .map_err(|_| unavailable())?;
-        let result = cell.completed_data().ok_or_else(unavailable)?;
-        let digest = *blake3::hash(result.commit_data()).as_bytes();
-        let unsigned = verifier
-            .replay_data()
-            .prepare_removal_data(admission, digest)
-            .map_err(|_| unavailable())?;
-        if unsigned.body_data().spec().subject != *result.target_data()
-            || unsigned.body_data().spec().after_epoch != result.selected_epoch_data().0
-        {
-            return Err(unavailable());
-        }
-        pending.unsigned = Some(unsigned);
-        Ok(())
+        pending.execute(
+            verifier,
+            (&seed.device, &seed.group),
+            (original, cut, ends),
+            payment,
+        )
     }
 
     pub fn removal_outcome_data(&self) -> Result<V2FounderRemoveOutcomeData<'_>, SyncError> {
@@ -185,11 +155,11 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
         let pending = self.removal.as_deref_mut().ok_or_else(unavailable)?;
         Ok((
             seed.source_fields(),
-            V2FounderRemoveSigning {
-                seed,
-                negative,
-                pending,
-            },
+            pending.signing(
+                &seed.body.device,
+                seed.body.context.spec_data().signer,
+                RemovalLiveParent::Warm(negative),
+            ),
         ))
     }
 
@@ -198,21 +168,10 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
     }
 
     pub fn materialize_signed_removal_data(&mut self) -> Result<&SignedOwnerHeader, SyncError> {
-        let pending = self.removal.as_deref_mut().ok_or_else(unavailable)?;
-        if pending.header.is_none() {
-            let unsigned = pending.unsigned.as_ref().ok_or_else(unavailable)?;
-            let raw = pending.raw.ok_or_else(unavailable)?;
-            pending.header = Some(
-                SignedOwnerHeader::sign_using(unsigned.header_spec_data().clone(), |bytes| {
-                    if bytes != unsigned.signing_bytes_data() {
-                        return Err(catcoms_replication::chat::ChatError::Dependency);
-                    }
-                    Ok(raw)
-                })
-                .map_err(|_| unavailable())?,
-            );
-        }
-        pending.header.as_ref().ok_or_else(unavailable)
+        self.removal
+            .as_deref_mut()
+            .ok_or_else(unavailable)?
+            .materialize_header()
     }
 
     pub fn derive_removal_selection_data(
@@ -220,15 +179,10 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
         verifier: &mut V2GeneralPrefixVerifier,
     ) -> Result<V2GeneralCandidate, SyncError> {
         self.observe_member(verifier, 0)?;
-        let pending = self.removal.as_deref().ok_or_else(unavailable)?;
-        let plan = pending.outcome()?;
-        verifier
-            .derive_successor(
-                pending.header.as_ref().ok_or_else(unavailable)?,
-                ReplayBody::Removal(plan.unsigned.body_data()),
-                plan.unsigned.image_data(),
-            )
-            .map_err(|_| unavailable())
+        self.removal
+            .as_deref()
+            .ok_or_else(unavailable)?
+            .derive_selection(verifier)
     }
 
     pub fn prepare_removal_install_data(
@@ -246,14 +200,6 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
         if Some(pending.parent) != self.installed || pending.retired.is_some() {
             return Err(unavailable());
         }
-        let header = pending.header.as_ref().ok_or_else(unavailable)?;
-        let (epoch, authenticator) = pending.outcome()?.result.selected_epoch_data();
-        let after = V2InstalledFounderAddData {
-            epoch,
-            authenticator,
-            header: header.id(),
-            state: header.spec().state,
-        };
         let SeedBody {
             source,
             context,
@@ -279,41 +225,56 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
                 fresh: self.node._parts.body.fresh.as_ref(),
             },
         };
-        negative.require_live_data()?;
-        let mls = PreparedTextCurrentRemove::prepare_install_into(&mut pending.cell, device, group)
-            .map_err(|_| unavailable())?;
         Ok((
             fields,
-            PreparedV2FounderRemoveInstall {
-                mls,
-                negative,
-                parent: pending.parent,
-                after,
-                installed: &mut self.installed,
-                member: self.member.as_ref().ok_or_else(unavailable)?,
-                retired: &mut pending.retired,
-            },
+            pending.prepare_install(
+                (device, group),
+                RemovalLiveParent::Warm(negative),
+                RemoveDestination::Warm(&mut self.installed),
+                self.member.as_ref().ok_or_else(unavailable)?,
+            )?,
         ))
     }
 
     pub fn take_retired_removal_data(
         &mut self,
     ) -> Result<RetiredV2FounderRemoveInstall, SyncError> {
-        if self
-            .removal
-            .as_ref()
-            .is_none_or(|pending| pending.retired.is_none())
-        {
-            return Err(unavailable());
-        }
-        Ok(RetiredV2FounderRemoveInstall {
-            original: self.removal.take().expect("installed original Remove"),
-        })
+        PendingRemoval::take_retired(&mut self.removal)
     }
 }
 
 impl PendingRemoval {
-    fn require_original(
+    pub(super) fn new(
+        verifier: &V2GeneralPrefixVerifier,
+        parent: V2InstalledFounderAddData,
+        admission: OwnerBodyId,
+        original: NativeChatSourceObservation,
+    ) -> Result<Box<Self>, SyncError> {
+        let replay = verifier.replay_data();
+        let subject = replay
+            .slot(admission)
+            .ok_or_else(unavailable)?
+            .image
+            .subject;
+        if subject == replay.profile().spec().founder {
+            return Err(unavailable());
+        }
+        Ok(Box::new(Self {
+            parent,
+            admission,
+            subject,
+            original,
+            sdk_entry: NativeStageAdmission::new(),
+            header_entry: NativeStageAdmission::new(),
+            cell: None,
+            unsigned: None,
+            raw: None,
+            header: None,
+            retired: None,
+        }))
+    }
+
+    pub(super) fn require_original(
         &self,
         parent: V2InstalledFounderAddData,
         admission: OwnerBodyId,
@@ -328,7 +289,62 @@ impl PendingRemoval {
         Ok(())
     }
 
-    fn outcome(&self) -> Result<V2FounderRemoveOutcomeData<'_>, SyncError> {
+    pub(super) fn has_no_key_attempt(&self) -> bool {
+        self.sdk_entry.may_enter() && self.header_entry.may_enter() && self.cell.is_none()
+    }
+
+    pub(super) fn execute(
+        &mut self,
+        verifier: &V2GeneralPrefixVerifier,
+        (device, group): (&MlsDevice, &ServerGroup),
+        (original, cut, ends): (
+            &NativeChatSourceObservation,
+            &mut NativeChatPreparedKeyCut,
+            &mut NativeChatKeyEnds,
+        ),
+        payment: &mut Option<TextCurrentAddAdmission>,
+    ) -> Result<(), SyncError> {
+        if self.unsigned.is_some() {
+            return Ok(());
+        }
+        if self.cell.is_none() {
+            if payment.is_none() {
+                return Err(unavailable());
+            }
+            let purpose = NativeChatKeyPurpose::RemoveSdk;
+            cut.require_never_entered_data(original, purpose)
+                .map_err(|_| unavailable())?;
+            self.sdk_entry.retry_local_refusal(cut, original, purpose)?;
+            self.sdk_entry.enter(cut, original, purpose, ends)?;
+            self.cell = Some(
+                PreparedTextCurrentRemove::prepare(
+                    device,
+                    group,
+                    self.subject,
+                    payment.take().expect("checked removal payment"),
+                )
+                .map_err(|_| unavailable())?,
+            );
+        }
+        let cell = self.cell.as_mut().ok_or_else(unavailable)?;
+        cell.execute_private(device, group)
+            .map_err(|_| unavailable())?;
+        let result = cell.completed_data().ok_or_else(unavailable)?;
+        let digest = *blake3::hash(result.commit_data()).as_bytes();
+        let unsigned = verifier
+            .replay_data()
+            .prepare_removal_data(self.admission, digest)
+            .map_err(|_| unavailable())?;
+        if unsigned.body_data().spec().subject != *result.target_data()
+            || unsigned.body_data().spec().after_epoch != result.selected_epoch_data().0
+        {
+            return Err(unavailable());
+        }
+        self.unsigned = Some(unsigned);
+        Ok(())
+    }
+
+    pub(super) fn outcome(&self) -> Result<V2FounderRemoveOutcomeData<'_>, SyncError> {
         Ok(V2FounderRemoveOutcomeData {
             result: self
                 .cell
@@ -336,6 +352,101 @@ impl PendingRemoval {
                 .and_then(PreparedTextCurrentRemove::completed_data)
                 .ok_or_else(unavailable)?,
             unsigned: self.unsigned.as_ref().ok_or_else(unavailable)?,
+        })
+    }
+
+    pub(super) fn signing<'a>(
+        &'a mut self,
+        device: &'a MlsDevice,
+        signer: [u8; 32],
+        negative: RemovalLiveParent<'a>,
+    ) -> V2FounderRemoveSigning<'a> {
+        V2FounderRemoveSigning {
+            device,
+            signer,
+            negative,
+            pending: self,
+        }
+    }
+
+    pub(super) fn materialize_header(&mut self) -> Result<&SignedOwnerHeader, SyncError> {
+        if self.header.is_none() {
+            let unsigned = self.unsigned.as_ref().ok_or_else(unavailable)?;
+            let raw = self.raw.ok_or_else(unavailable)?;
+            self.header = Some(
+                SignedOwnerHeader::sign_using(unsigned.header_spec_data().clone(), |bytes| {
+                    if bytes != unsigned.signing_bytes_data() {
+                        return Err(catcoms_replication::chat::ChatError::Dependency);
+                    }
+                    Ok(raw)
+                })
+                .map_err(|_| unavailable())?,
+            );
+        }
+        self.header.as_ref().ok_or_else(unavailable)
+    }
+
+    pub(super) fn signed_header(&self) -> Option<&SignedOwnerHeader> {
+        self.header.as_ref()
+    }
+
+    pub(super) fn derive_selection(
+        &self,
+        verifier: &mut V2GeneralPrefixVerifier,
+    ) -> Result<V2GeneralCandidate, SyncError> {
+        let plan = self.outcome()?;
+        verifier
+            .derive_successor(
+                self.header.as_ref().ok_or_else(unavailable)?,
+                ReplayBody::Removal(plan.unsigned.body_data()),
+                plan.unsigned.image_data(),
+            )
+            .map_err(|_| unavailable())
+    }
+
+    pub(super) fn prepare_install<'a>(
+        &'a mut self,
+        (device, group): (&'a mut MlsDevice, &'a mut ServerGroup),
+        negative: RemovalLiveParent<'a>,
+        installed: RemoveDestination<'a>,
+        member: &'a V2AuthenticatedAdmission,
+    ) -> Result<PreparedV2FounderRemoveInstall<'a>, SyncError> {
+        negative.require_live()?;
+        if self.retired.is_some() {
+            return Err(unavailable());
+        }
+        let header = self.header.as_ref().ok_or_else(unavailable)?;
+        let (epoch, authenticator) = self.outcome()?.result.selected_epoch_data();
+        let after = V2InstalledFounderAddData {
+            epoch,
+            authenticator,
+            header: header.id(),
+            state: header.spec().state,
+        };
+        let mls = PreparedTextCurrentRemove::prepare_install_into(&mut self.cell, device, group)
+            .map_err(|_| unavailable())?;
+        Ok(PreparedV2FounderRemoveInstall {
+            mls,
+            negative,
+            parent: self.parent,
+            after,
+            installed,
+            member,
+            retired: &mut self.retired,
+        })
+    }
+
+    pub(super) fn take_retired(
+        slot: &mut Option<Box<Self>>,
+    ) -> Result<RetiredV2FounderRemoveInstall, SyncError> {
+        if slot
+            .as_ref()
+            .is_none_or(|pending| pending.retired.is_none())
+        {
+            return Err(unavailable());
+        }
+        Ok(RetiredV2FounderRemoveInstall {
+            original: slot.take().expect("installed original Remove"),
         })
     }
 }
@@ -347,7 +458,7 @@ impl V2FounderRemoveSigning<'_> {
         cut: &mut NativeChatPreparedKeyCut,
         ends: &mut NativeChatKeyEnds,
     ) -> Result<(), SyncError> {
-        self.negative.require_live_data()?;
+        self.negative.require_live()?;
         let pending = &mut *self.pending;
         if !pending.original.same_original(original) {
             return Err(unavailable());
@@ -356,8 +467,8 @@ impl V2FounderRemoveSigning<'_> {
             return Ok(());
         }
         let unsigned = pending.unsigned.as_ref().ok_or_else(unavailable)?;
-        let signer = self.seed.body.context.spec_data().signer;
-        let device = &self.seed.body.device;
+        let signer = self.signer;
+        let device = self.device;
         if !device.retained_ed25519_key_matches(&signer) {
             return Err(unavailable());
         }
@@ -391,7 +502,7 @@ impl PreparedV2FounderRemoveInstall<'_> {
         verifier: &V2GeneralPrefixVerifier,
         candidate: &V2GeneralCandidate,
     ) -> Result<(), SyncError> {
-        self.negative.require_live_data()?;
+        self.negative.require_live()?;
         let replay = verifier.replay_data();
         let founder = self.member.admission_data().admission_id();
         let selected_founder = verifier.admission(founder).map_err(|_| unavailable())?;
@@ -419,7 +530,10 @@ impl PreparedV2FounderRemoveInstall<'_> {
             .advance_host_selected(&self.selection(), candidate)
             .map_err(|_| unavailable())?;
         *self.retired = Some((core, self.mls.install()));
-        *self.installed = Some(self.after);
+        match self.installed {
+            RemoveDestination::Warm(installed) => *installed = Some(self.after),
+            RemoveDestination::Recovered(installed) => *installed = self.after,
+        }
         Ok(())
     }
 

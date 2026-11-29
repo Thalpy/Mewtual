@@ -336,6 +336,7 @@ impl PreparedV2FounderRecoveredGenesis {
         } = *self.seed.body;
         Ok(PreparedV2FounderRecoveredAdd {
             pending: None,
+            removal: None,
             device,
             group,
             expected,

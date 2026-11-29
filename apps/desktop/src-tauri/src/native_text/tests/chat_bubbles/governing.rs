@@ -12,6 +12,189 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_reopened_founder_removes_the_exact_live_admission() {
+    use catcoms_app::store::NativeTextColdFounderSource;
+    use catcoms_replication::chat::owner_header::OwnerBodyId;
+    use catcoms_storage::kept::session_id;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("founder");
+    let group = "Remove after founder restart";
+    let mut warm = Desktop::unlock(&path, None).await;
+    let found = found_request(&warm.window, 1, group);
+    run(&warm.queue).await;
+    warm.row = found_value(found.await.unwrap());
+    let original = warm.row.clone();
+    let invite = warm
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let mut member = Desktop::unlock(&root.path().join("member"), None).await;
+    member.row = member.join_founder(&invite, group).await;
+    assert!(member
+        .member_command(
+            "remember_native_chat_founder_route",
+            membership::BUSY,
+            json!({"inviteHex": invite, "approvedHost": "127.0.0.1"})
+        )
+        .await
+        .is_null());
+    let history = archive_originals_before_removal(
+        (&warm.window, &warm.queue, &warm.row),
+        (&member.window, &member.queue, &member.row),
+    )
+    .await;
+    let head = first_add_fixture_directory(&path, 0)
+        .unwrap()
+        .join("head.bin");
+    let preceding_head = std::fs::read(&head).unwrap();
+    warm.close().await;
+    wait_for_first_add_vault_release(&path).await;
+
+    let founder = Desktop::reopen(&path, None, &original).await;
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            let route = member
+                .inspect_joined(|prepared, row, _, scope| {
+                    prepared.prepare_governing_exchange(&row, scope).map(drop)
+                })
+                .await;
+            if route.is_ok() {
+                break;
+            }
+            SystemClock.sleep(Duration::from_secs(2)).await;
+        }
+    })
+    .await
+    .expect(
+        "the still-live member reconnects to the original reopened founder over its saved route",
+    );
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(roster["canRemove"], true);
+    let member_data = |is_founder| {
+        roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["founder"] == is_founder)
+            .unwrap()["admission"]
+            .clone()
+    };
+    for invalid in [member_data(true), json!("f1".repeat(32))] {
+        refused(command_after_busy(&founder.window, &founder.queue, "remove_native_chat_member", membership::BUSY,
+            json!({"server": original["server"], "expectedContext": original["context"], "expectedAdmission": invalid})).await);
+    }
+    assert_eq!(std::fs::read(&head).unwrap(), preceding_head);
+
+    let (notice, eviction) = oneshot::channel();
+    member.app.once_any("chat-v2-membership", move |event| {
+        let _ = notice.send(serde_json::from_str::<Value>(event.payload()).unwrap());
+    });
+    let admission = member_data(false);
+    let target =
+        OwnerBodyId::from_bytes(membership::decode_exact_hex(admission.as_str().unwrap()).unwrap());
+    let interrupted = timeout(LOCAL_SELECTION, async {
+        let state = founder.app.state::<AppState>();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let target = state.native_text.ui_state.original_target().unwrap();
+        let account = keep_session::current(&state, generation).unwrap();
+        let mut payment = Some(state.native_text.ui_budget.prepare().unwrap());
+        let table = state.servers.lock().await;
+        let row = table.native(&original["server"].as_u64().unwrap()).unwrap();
+        let source =
+            connected::Source::for_row(generation, &target, row, account, &mut payment).unwrap();
+        drop(table);
+        let caller = source.negative();
+        let local = source
+            .member_work()
+            .foreground(caller.clone())
+            .await
+            .unwrap();
+        let prepared = source.capture(&state).await.unwrap();
+        (local, prepared, caller)
+    })
+    .await
+    .unwrap();
+    let (local, prepared, caller) = interrupted;
+    let (refusal, reached) = tauri::async_runtime::spawn_blocking(move || {
+        let _local = local;
+        NativeTextColdFounderSource::with_selected_removal_refusal_for_test(|| {
+            prepared.remove_governed_admission(target, &caller)
+        })
+    })
+    .await
+    .unwrap();
+    assert!(
+        reached,
+        "the original Remove selected Head before losing its reply: {refusal:?}"
+    );
+    assert!(refusal.is_err());
+    let selected_head = std::fs::read(&head).unwrap();
+    let selected_identity = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+    assert_ne!(selected_head, preceding_head);
+
+    let pending = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(pending["pendingRemoval"], admission);
+    assert_eq!(pending["canRemove"], false);
+    assert_eq!(pending["members"], json!([]));
+    let remove = json!({"expectedAdmission": pending["pendingRemoval"]});
+    assert!(founder
+        .member_command(
+            "remove_native_chat_member",
+            membership::BUSY,
+            remove.clone()
+        )
+        .await
+        .is_null());
+    assert_eq!(std::fs::read(&head).unwrap(), selected_head);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        selected_identity
+    );
+    let eviction = timeout(LOCAL_SELECTION, eviction)
+        .await
+        .expect("the live original member receives the exact Remove")
+        .unwrap();
+    assert_eq!(
+        eviction,
+        json!({"server": member.row["server"], "context": member.row["context"], "removed": true})
+    );
+    let post = native_send_request(
+        &member.window,
+        &member.row,
+        45,
+        "Removed admission cannot send",
+    );
+    run(&member.queue).await;
+    refused(post.await.unwrap());
+    check_retained_removal_history(&founder.window, &founder.queue, &founder.row, &history).await;
+    founder.close().await;
+    wait_for_first_add_vault_release(&path).await;
+
+    let founder = Desktop::reopen(&path, None, &original).await;
+    assert!(founder
+        .member_command("remove_native_chat_member", membership::BUSY, remove)
+        .await
+        .is_null());
+    assert_eq!(std::fs::read(&head).unwrap(), selected_head);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        selected_identity
+    );
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert!(roster["pendingRemoval"].is_null());
+    assert_eq!(roster["members"].as_array().unwrap().len(), 1);
+    check_retained_removal_history(&founder.window, &founder.queue, &founder.row, &history).await;
+    member.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     use catcoms_storage::kept::session_id;
     let root = tempfile::tempdir().unwrap();

@@ -18,6 +18,7 @@ pub(in super::super) struct InviteSigningJournal {
     raw: JournalFile,
     attempt_covered: bool,
     raw_covered: bool,
+    raw_verified: bool,
     unexpected_raw: bool,
 }
 
@@ -96,6 +97,9 @@ fn seal_stage(
 }
 
 impl InviteSigningJournal {
+    pub(in super::super) fn finished_covering_raw_cached(&self) -> bool {
+        self.raw_verified
+    }
     pub(in super::super) fn prepare_attempt(
         &mut self,
         intent: &InviteIntentJournal,
@@ -214,6 +218,7 @@ impl InviteSigningJournal {
         &mut self,
         intent: &mut InviteIntentJournal,
     ) -> Result<(), AppError> {
+        self.raw_verified = false;
         if !self.attempt_covered || self.unexpected_raw {
             return Err(refused());
         }
@@ -228,6 +233,7 @@ impl InviteSigningJournal {
         }
         self.attempt.require_exact(pages, &intent.names.attempt)?;
         intent.require_original()?;
+        self.raw_verified = true;
         Ok(())
     }
 }

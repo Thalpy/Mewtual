@@ -129,6 +129,23 @@ impl NativeTextColdFounderSource {
         caller: &RequestCancellation,
     ) -> Result<crate::store::NativeTextRoster, AppError> {
         use crate::store::NativeTextRoster;
+        if let Some(pending) = &self.removal {
+            if caller.is_cancelled() {
+                return Err(refused());
+            }
+            let roster =
+                self.work
+                    .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                        NativeTextRoster::for_pending_removal(
+                            store,
+                            pending.writer.pending_admission(&self.source)?,
+                        )
+                    })?;
+            if caller.is_cancelled() {
+                return Err(refused());
+            }
+            return Ok(roster);
+        }
         let (_, epoch) = self.require_recovered_checkpoint(caller)?;
         let genesis = self.source.data().genesis_public_data();
         let own = genesis.admission_data().id();
@@ -160,7 +177,8 @@ impl NativeTextColdFounderSource {
                     &self.source,
                     |verifier, _, _, require| {
                         let roster =
-                            NativeTextRoster::from_selected(store, verifier.replay_data(), own)?;
+                            NativeTextRoster::from_selected(store, verifier.replay_data(), own)?
+                                .with_founder_removal();
                         require()?;
                         Ok(roster)
                     },

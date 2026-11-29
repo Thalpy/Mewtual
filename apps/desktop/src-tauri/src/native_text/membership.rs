@@ -446,6 +446,7 @@ fn encode(
     let body = serde_json::to_string(&serde_json::json!({
         "members": data,
         "canRemove": roster.can_remove(),
+        "pendingRemoval": roster.pending_removal().map(|id| hex::encode(id.as_bytes())),
         "canRememberFounderRoute": roster.can_remember_founder_route(),
     }))
     .map_err(|_| FAILED)?;

@@ -124,7 +124,8 @@ impl PreparedV2FounderRecoveredAdd {
         source: &OpenedBootstrapSourceData,
     ) -> Result<(), SyncError> {
         self.bound_member(verifier)?;
-        if source.source_id_data() != self.source
+        if self.removal.is_some()
+            || source.source_id_data() != self.source
             || !self.group.is_designated_committer(&self.device)
         {
             return Err(unavailable());

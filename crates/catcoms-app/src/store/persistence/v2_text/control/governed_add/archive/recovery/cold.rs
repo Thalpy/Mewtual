@@ -22,14 +22,17 @@ use crate::store::persistence::{open_archive_directory, OriginalBootstrapReadObs
 use crate::store::{RetainedBootstrapSourceData, ServerStore};
 use catcoms_replication::chat::{
     owner_facts::OwnerFactId,
-    owner_header::OwnerHeaderId,
+    owner_header::{OwnerBodyId, OwnerHeaderId},
     owner_state::{transition::REPLAY_MATH_PRIVATE_INVOICE, StateFrame},
-    FounderGenesisAnchorData, ProjectionGroup, ProjectionGroupView, V2FrozenAdmission,
-    V2GeneralExpectation, V2GeneralPrefixVerifier, V2HostSelectionExpectation, V2ProjectionOrigin,
+    FounderGenesisAnchorData, ProjectionGroup, ProjectionGroupView, V2AdmissionCloseCompletion,
+    V2FrozenAdmission, V2GeneralCandidate, V2GeneralExpectation, V2GeneralPrefixVerifier,
+    V2HostSelectionExpectation, V2ProjectionOrigin,
 };
 use catcoms_storage::kept::{session_id, SessionId};
 use catcoms_storage::VaultPhysicalWorkLease;
-use catcoms_sync::owner_v2::{PreparedV2FounderRecoveredAdd, V2InstalledFounderAddData};
+use catcoms_sync::owner_v2::{
+    PreparedV2FounderRecoveredAdd, RetiredV2FounderRemoveInstall, V2InstalledFounderAddData,
+};
 use catcoms_sync::{
     V2AdmissionStepData, V2FirstAddProofData, V2FirstJoinDeliveryData, V2GoverningJoinPrefixData,
     V2GoverningJoinStepData,
@@ -597,9 +600,13 @@ impl OpenedColdFounderOrigin {
 
 struct ColdFounderCore {
     retired_history: Vec<V2FrozenAdmission>,
+    removal_close: Option<V2AdmissionCloseCompletion>,
     verifier: V2GeneralPrefixVerifier,
     _view: ProjectionGroupView,
     _group: ProjectionGroup,
+    // A governed replay already paid for all historical slots. The core
+    // built at genesis needs a separate paid reservation on its first Remove.
+    _live_removal_fee: Option<CatalogReadReservation>,
     _fee: CatalogReadReservation,
 }
 
@@ -662,9 +669,11 @@ impl ColdFounderCore {
         .map_err(|_| refused())?;
         Ok(Self {
             retired_history: Vec::with_capacity(maximum_retired),
+            removal_close: None,
             verifier,
             _view: view,
             _group: group,
+            _live_removal_fee: None,
             _fee: fee,
         })
     }
@@ -981,6 +990,111 @@ impl HeldColdFounderAdd {
         self.files.origin.original.require_same_original(source)?;
         let core = &mut self.core.as_mut().ok_or_else(refused)?.verifier;
         Ok(sdk.derive_recovered_add_selection_data(core, source.data())?)
+    }
+
+    /// Reserve the actual full cut and its original publication drain. Do
+    /// this before covering a Remove intent or entering a key.
+    pub(in crate::store) fn prepare_removal_capacity(
+        &mut self,
+        store: &ServerStore,
+    ) -> Result<(), AppError> {
+        let core = self.core.as_mut().ok_or_else(refused)?;
+        if let Some(close) = core.removal_close.as_mut() {
+            if !close.try_complete() {
+                return Err(AppError::ChatV2RegistryBusy);
+            }
+            core.removal_close = None;
+        }
+        let maximum = catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS;
+        if core.retired_history.len() == maximum {
+            return Err(refused());
+        }
+        if core.retired_history.capacity() == 0 {
+            let pool = &store
+                .archive_bootstrap_policy
+                .as_ref()
+                .ok_or_else(refused)?
+                .pending
+                .pool;
+            let bytes = maximum * V2FrozenAdmission::retained_layout_bytes();
+            core._live_removal_fee =
+                Some(pool.try_reserve_classified(bytes, || AppError::ChatV2ArchiveBusy)?);
+            core.retired_history = Vec::with_capacity(maximum);
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn drain_removed_admission(&mut self) -> bool {
+        self.core.as_mut().is_none_or(|core| {
+            if core
+                .removal_close
+                .as_mut()
+                .is_some_and(|close| !close.try_complete())
+            {
+                return false;
+            }
+            core.removal_close = None;
+            true
+        })
+    }
+
+    pub(in crate::store) fn derive_removal_selection(
+        &mut self,
+        sdk: &PreparedV2FounderRecoveredAdd,
+        source: &RetainedBootstrapSourceData,
+        original: &catcoms_rt::NativeChatSourceObservation,
+    ) -> Result<V2GeneralCandidate, AppError> {
+        self.files.origin.original.require_same_original(source)?;
+        let core = &mut self.core.as_mut().ok_or_else(refused)?.verifier;
+        Ok(sdk.derive_recovered_removal_selection((core, source.data()), original)?)
+    }
+
+    /// A selected signed Remove is an exact retry only for its own retired
+    /// Admission. The absence of a roster row grants no receipt.
+    pub(in crate::store) fn selected_removal_receipt(
+        &mut self,
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        target: OwnerBodyId,
+    ) -> Result<Option<(OwnerHeaderId, u64)>, AppError> {
+        let receipt = self.require_current(store, source)?;
+        let ColdRecoveredArchive::Later(chain) = &self.recovered else {
+            return Ok(None);
+        };
+        let tip = chain.public_steps().last().ok_or_else(refused)?;
+        match tip.body_data() {
+            ReplayBody::Removal(body)
+                if tip.header.id() == receipt.0
+                    && body.spec().frozen_tip.context.admission.as_bytes() == target.as_bytes() =>
+            {
+                Ok(Some(receipt))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(in crate::store) fn retain_live_removal(
+        &mut self,
+        retired: &mut RetiredV2FounderRemoveInstall,
+    ) {
+        // The same writer reserved this slot before its first durable write.
+        // Core supplies both values only after consuming the exact Remove.
+        let core = self
+            .core
+            .as_mut()
+            .expect("installed Remove retains its original Core");
+        assert!(core.retired_history.len() < core.retired_history.capacity());
+        assert!(core.removal_close.is_none());
+        let frozen = retired
+            .take_frozen_data()
+            .expect("selected Remove freezes its exact Admission");
+        let mut close = retired
+            .take_close_completion()
+            .expect("selected Remove closes its exact Admission");
+        core.retired_history.push(frozen);
+        if !close.try_complete() {
+            core.removal_close = Some(close);
+        }
     }
 
     pub(in crate::store) fn member_parts(

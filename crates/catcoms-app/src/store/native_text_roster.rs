@@ -28,6 +28,7 @@ pub struct NativeTextRoster {
     members: Vec<NativeTextRosterMember>,
     can_remove: bool,
     can_remember_founder_route: bool,
+    pending_removal: Option<OwnerBodyId>,
     _payment: CatalogReadReservation,
 }
 
@@ -38,6 +39,25 @@ impl NativeTextRoster {
 
     pub fn can_remove(&self) -> bool {
         self.can_remove
+    }
+
+    /// One original Remove awaiting the current founder's explicit retry.
+    /// A response carrying this field does not assert a selected roster.
+    pub fn pending_removal(&self) -> Option<OwnerBodyId> {
+        self.pending_removal
+    }
+
+    pub(super) fn for_pending_removal(
+        store: &ServerStore,
+        target: OwnerBodyId,
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            members: Vec::new(),
+            can_remove: false,
+            can_remember_founder_route: false,
+            pending_removal: Some(target),
+            _payment: Self::pay(store, 0)?,
+        })
     }
 
     /// Whether this is an eligible original A1 row. The actual consent
@@ -82,6 +102,21 @@ impl NativeTextRoster {
         if !(1..=usize::from(MAX_CURRENT_MEMBERS)).contains(&count) {
             return Err(refused());
         }
+        let payment = Self::pay(store, count)?;
+        let members: Vec<_> = members.collect();
+        if members.len() != count {
+            return Err(refused());
+        }
+        Ok(Self {
+            members,
+            can_remove: false,
+            can_remember_founder_route: false,
+            pending_removal: None,
+            _payment: payment,
+        })
+    }
+
+    fn pay(store: &ServerStore, count: usize) -> Result<CatalogReadReservation, AppError> {
         let pool = &store
             .governance_layout_policy
             .as_ref()
@@ -93,17 +128,8 @@ impl NativeTextRoster {
         let bytes = 4
             * (count * std::mem::size_of::<NativeTextRosterMember>() + std::mem::size_of::<Self>())
             + 1024;
-        let payment = pool.try_reserve(bytes)?;
-        let members: Vec<_> = members.collect();
-        if members.len() != count {
-            return Err(refused());
-        }
+        let payment = pool.try_reserve_classified(bytes, || AppError::ChatV2ArchiveBusy)?;
         payment.validate(pool, bytes)?;
-        Ok(Self {
-            members,
-            can_remove: false,
-            can_remember_founder_route: false,
-            _payment: payment,
-        })
+        Ok(payment)
     }
 }

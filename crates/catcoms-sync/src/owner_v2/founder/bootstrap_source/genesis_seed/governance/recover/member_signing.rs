@@ -58,6 +58,9 @@ impl PreparedV2FounderRecoveredAdd {
         original: &NativeChatSourceObservation,
         cut: &NativeChatPreparedKeyCut,
     ) -> Result<[u8; 32], V2MemberSignRefusal> {
+        if self.removal.is_some() {
+            return Err(V2MemberSignRefusal::Source);
+        }
         self.bound_member(verifier)
             .map_err(|_| V2MemberSignRefusal::Source)?;
         if !self

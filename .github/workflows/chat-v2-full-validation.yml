@@ -409,6 +409,10 @@ jobs:
                   'native-founder-complete-remove',
                   'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove',
                   1,
+              ), (
+                  'native-founder-live-remove',
+                  'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission',
+                  1,
               )] + membership
           elif scope == 'native-bubbles':
               cases = [

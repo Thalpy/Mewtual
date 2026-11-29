@@ -98,8 +98,10 @@ pub(in crate::store) use header_read::{
 mod writer;
 pub(super) use writer::read_removal_record;
 pub(super) use writer::select_named_head;
-pub(in crate::store) use writer::PreparedGovernedRemoveFence;
-pub(in crate::store) use writer::{PreparedColdGovernedAdd, PreparedGovernedAddFence};
+pub(in crate::store) use writer::{
+    PreparedColdGovernedAdd, PreparedColdGovernedRemove, PreparedGovernedAddFence,
+    PreparedGovernedRemoveFence,
+};
 
 /// An actual bounded, read-only File capture, tied to the exact selected
 /// parent through its read-resource association. All file and path custody

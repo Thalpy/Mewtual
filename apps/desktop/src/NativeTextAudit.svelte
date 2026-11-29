@@ -141,7 +141,7 @@
   void load(null, null);
 }}>Chat history</button>
 
-<dialog bind:this={dialog} onclose={() => { if (!dialog.open) clear(); }} aria-labelledby="native-audit-title">
+<dialog bind:this={dialog} onclose={(event) => { if (!event.currentTarget.open) clear(); }} aria-labelledby="native-audit-title">
   <header>
     <h2 id="native-audit-title">Chat history</h2>
     <button type="button" class="ghost small" onclick={() => { clear(); dialog.close(); }}>Close</button>

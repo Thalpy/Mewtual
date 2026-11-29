@@ -329,6 +329,17 @@ Core and MLS graph to transfer together. The last fallible source and
 physical checks occur before either graph is moved. The ordinary reply
 path then proves the selected archive before returning Welcome.
 
+The reopened governed founder can start a Remove for an exact current
+Admission under its original native row. It reserves the retired cut
+before writing and uses separate Remove SDK and Header key cuts. The
+original target remains fixed through a lost reply and a late Head
+selection. An exact selected Remove can supply a retry receipt only for
+the Admission in its signed body. The absence of a slot grants no
+receipt. An interrupted live transaction exposes its original target to
+the same authenticated founder for retry. That indication grants no key
+or selector permission. Pending removal still blocks competing founder
+mutations, and Source retirement drains the original close witness.
+
 A saved rejoin request commits to the exact prior Remove Header, its target
 Admission and the removal epoch. Its new prejoin provider contains only
 the old device signer and a fresh KeyPackage. Welcome validation replays

@@ -1050,6 +1050,14 @@ the same optional file. Both commands return JSON null on success.
 `canRememberFounderRoute`; each mutation still checks the original
 registration, current membership, source and UI generation.
 
+The same roster command can return `pendingRemoval` for a reopened
+founder whose original Remove still needs to finish. In that case
+`members` is empty and `canRemove` is false. The control retries
+`remove_native_chat_member` with the original `expectedAdmission` on
+the same `server` and `expectedContext`. A current founder command is
+required on every retry. The selected roster returns `pendingRemoval`
+as null. A completed retry returns JSON null.
+
 `owner_bodies::ReviewDecisionBody` binds one complete target, stable case ID, intent nonce, decision
 and exact previous body ID in at most665bytes. It checks data transitions and actual action/header
 signatures, not selected-current case state or owner/root provenance. A later selected Approve can

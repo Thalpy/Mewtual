@@ -390,6 +390,14 @@ repair and later-head recovery remain open. The
 current [handover](HANDOVER.md#focused-execution-checkpoint-6-november-chat-v2-still-incomplete)
 supersedes the earlier authored/UNRUN checkpoints below.
 
+A governed founder reopened from its selected archive uses the same
+Remove SDK and signed records as a warm founder. One owning native
+command retains the exact target, records, and Core candidate. The cold
+writer verifies the held predecessor and selects the prepared child.
+The same live Core and closed SDK move together after durable selection.
+The founder retains the retired Admission and waits for its publication
+readers during Source retirement.
+
 ## Private physical Current layout (5 November; authored, UNRUN)
 
 The explicit ID3 opener declares the fixed layout over the same original ID2 root and exposes

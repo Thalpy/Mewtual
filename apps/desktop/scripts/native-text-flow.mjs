@@ -31,7 +31,20 @@ export const nativeTextFlowExpression = String.raw`(async () => {
   const localScope = [...root.querySelectorAll('.native-saved-rows > article')]
     .every(row => row.querySelector('small')?.textContent.startsWith('You'));
   const calls = [], base = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
-  window.__TAURI_INTERNALS__.invoke = async (command, args, options) => { calls.push({command,args}); return base(command,args,options); };
+  const pendingAdmission = 'a7'.repeat(32);
+  let pendingRemoval = false;
+  window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
+    calls.push({command,args});
+    if (command === 'get_native_chat_members' && pendingRemoval) {
+      return { members: [], canRemove: false, pendingRemoval: pendingAdmission };
+    }
+    if (command === 'remove_native_chat_member') {
+      if (!pendingRemoval || args.expectedAdmission !== pendingAdmission) throw new Error('unexpected removal retry');
+      pendingRemoval = false;
+      return null;
+    }
+    return base(command,args,options);
+  };
   const composer = root.querySelector('textarea'); input(composer, 'Browser Native Text save');
   root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await wait(() => [...root.querySelectorAll('article')].some(row => row.textContent.includes('Browser Native Text save')), 'new original rendered');
@@ -75,10 +88,22 @@ export const nativeTextFlowExpression = String.raw`(async () => {
         && intent.caseId === decision.args.caseId && intent.token.slice(32) === decision.args.intent);
     });
   namedButton(audit(), 'Close').click();
+  pendingRemoval = true;
+  members.click();
+  await wait(() => !memberList(), 'members closed');
+  members.click();
+  await wait(() => namedButton(memberList(), 'Finish member removal'), 'pending removal retry');
+  const onlyPendingRemoval = !memberList().textContent.includes('Members (0)')
+    && !namedButton(memberList(), 'Remove') && !namedButton(memberList(), 'Chat history');
+  namedButton(memberList(), 'Finish member removal').click();
+  await wait(() => namedButton(memberList(), 'Chat history'), 'selected roster after retry');
+  const retry = calls.find(call => call.command === 'remove_native_chat_member')?.args;
+  const pendingRemovalControl = onlyPendingRemoval && retry?.server === send.args.server
+    && retry.expectedContext === send.args.expectedContext && retry.expectedAdmission === pendingAdmission;
   return { localScope, saved: !!send && /^[a-f0-9]{64}$/.test(send.args.retryToken),
     sealedFirst,
     composerRetired: composer.value === '', noLegacy: !calls.some(call => call.command === 'durable_send_context'),
-    ownerAudit, heldAudit, decisionControl,
+    ownerAudit, heldAudit, decisionControl, pendingRemovalControl,
     noUnavailableControls: !document.querySelector('.dm-circle,.inbox-circle,.orbit-btn,.join-channel,[title="Server settings"]'),
     noOverflow: document.documentElement.scrollWidth <= innerWidth };
 })()`;

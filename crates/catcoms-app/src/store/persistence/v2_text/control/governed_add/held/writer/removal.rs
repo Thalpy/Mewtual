@@ -5,6 +5,9 @@ use crate::store::persistence::v2_text::io::{archive_child, read_control_into};
 use catcoms_replication::chat::owner_header::{OwnerBodyId, OwnerHeaderId, SignedOwnerHeader};
 use catcoms_sync::owner_v2::{V2FounderRemoveOutcomeData, V2InstalledFounderAddData};
 
+mod cold;
+pub(in crate::store) use cold::PreparedColdGovernedRemove;
+
 const ROLE: &[u8] = b"catcoms/private-chat-text-governed-remove/v1\0";
 const STEPS: [&[u8]; 4] = [b"intent", b"sdk-entry", b"sdk-outcome", b"header-attempt"];
 const RECORD_DOMAIN: &str = "catcoms/private-chat-text-governed-remove-record/v1";
@@ -64,9 +67,8 @@ struct PendingSelection {
     _fee: CatalogReadReservation,
 }
 
-pub(in crate::store) struct PreparedGovernedRemoveFence {
+struct RemoveRecords {
     paths: [PathBuf; 5],
-    prior: HeldColdFounderAdd,
     admission: OwnerBodyId,
     verifier: [u8; 32],
     intent: PreparedSmallControl,
@@ -75,6 +77,11 @@ pub(in crate::store) struct PreparedGovernedRemoveFence {
     attempt: Option<PreparedSmallControl>,
     selection: Option<PendingSelection>,
     _fee: CatalogReadReservation,
+}
+
+pub(in crate::store) struct PreparedGovernedRemoveFence {
+    prior: HeldColdFounderAdd,
+    records: RemoveRecords,
 }
 
 impl PreparedGovernedRemoveFence {
@@ -103,8 +110,87 @@ impl PreparedGovernedRemoveFence {
             *seed.head_data().context.spec_data().pin.as_bytes(),
         )?;
         prior.require_installed_parent(source.source(), installed.0, installed.1)?;
+        let records = RemoveRecords::prepare(
+            store,
+            seed.physical_query_data().target,
+            &prior,
+            admission,
+            verifier,
+            rng,
+        )?;
+        source.require_original_negative(store)?;
+        Ok(Self { prior, records })
+    }
+
+    pub(in crate::store) fn matches_admission(&self, admission: OwnerBodyId) -> bool {
+        self.records.admission == admission
+    }
+
+    /// The host only enters the native private candidate after these two
+    /// original files have both been covered under Current.
+    pub(in crate::store) fn cover_sdk_entry(
+        &mut self,
+        guard: &V2TextCurrentGroupGuard<'_, '_>,
+    ) -> Result<(), AppError> {
+        self.prior.require_writer_parent_current(guard)?;
+        self.records
+            .cover_entry(|record, path, max| record.cover(path, max, guard))?;
+        self.prior.require_writer_parent_current(guard)
+    }
+
+    pub(in crate::store) fn prepare_outcome(
+        &mut self,
+        store: &ServerStore,
+        outcome: &V2FounderRemoveOutcomeData<'_>,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.records.prepare_outcome(store, outcome, rng)
+    }
+
+    pub(in crate::store) fn cover_signing_attempt(
+        &mut self,
+        guard: &V2TextCurrentGroupGuard<'_, '_>,
+    ) -> Result<(), AppError> {
+        self.prior.require_writer_parent_current(guard)?;
+        self.records
+            .cover_attempt(|record, path, max| record.cover(path, max, guard))?;
+        self.prior.require_writer_parent_current(guard)
+    }
+
+    pub(in crate::store) fn prepare_archive(
+        &mut self,
+        store: &ServerStore,
+        header: &SignedOwnerHeader,
+        outcome: &V2FounderRemoveOutcomeData<'_>,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.records.prepare_archive(
+            store,
+            self.prior.writer_parent_data().4,
+            header,
+            outcome,
+            rng,
+        )
+    }
+
+    pub(in crate::store) fn selection_entered(&self) -> bool {
+        self.records
+            .selection
+            .as_ref()
+            .is_some_and(|selection| selection.entered)
+    }
+}
+
+impl RemoveRecords {
+    fn prepare(
+        store: &ServerStore,
+        target: &Path,
+        prior: &HeldColdFounderAdd,
+        admission: OwnerBodyId,
+        verifier: [u8; 32],
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<Self, AppError> {
         let (context, parent, archive, _, _) = prior.writer_parent_data();
-        let target = seed.physical_query_data().target;
         let fee = reserve(
             store,
             15 * MAX_TEXT_PATH + 10 * SMALL + 4 * std::mem::size_of::<Self>(),
@@ -132,10 +218,8 @@ impl PreparedGovernedRemoveFence {
             rng,
         )?;
         let entry = seal_record(&key, 1, blake3::hash(&intent).as_bytes(), &[], rng)?;
-        source.require_original_negative(store)?;
         Ok(Self {
             paths,
-            prior,
             admission,
             verifier,
             intent: PreparedSmallControl::new(intent),
@@ -147,23 +231,15 @@ impl PreparedGovernedRemoveFence {
         })
     }
 
-    pub(in crate::store) fn matches_admission(&self, admission: OwnerBodyId) -> bool {
-        self.admission == admission
-    }
-
-    /// The host only enters the native private candidate after these two
-    /// original files have both been covered under Current.
-    pub(in crate::store) fn cover_sdk_entry(
+    fn cover_entry(
         &mut self,
-        guard: &V2TextCurrentGroupGuard<'_, '_>,
+        mut cover: impl FnMut(&mut PreparedSmallControl, &Path, usize) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        self.prior.require_writer_parent_current(guard)?;
-        self.intent.cover(&self.paths[0], SMALL, guard)?;
-        self.entry.cover(&self.paths[1], SMALL, guard)?;
-        self.prior.require_writer_parent_current(guard)
+        cover(&mut self.intent, &self.paths[0], SMALL)?;
+        cover(&mut self.entry, &self.paths[1], SMALL)
     }
 
-    pub(in crate::store) fn prepare_outcome(
+    fn prepare_outcome(
         &mut self,
         store: &ServerStore,
         outcome: &V2FounderRemoveOutcomeData<'_>,
@@ -207,28 +283,28 @@ impl PreparedGovernedRemoveFence {
         Ok(())
     }
 
-    pub(in crate::store) fn cover_signing_attempt(
+    fn cover_attempt(
         &mut self,
-        guard: &V2TextCurrentGroupGuard<'_, '_>,
+        mut cover: impl FnMut(&mut PreparedSmallControl, &Path, usize) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        self.prior.require_writer_parent_current(guard)?;
         self.intent.require_covered(&self.paths[0])?;
         self.entry.require_covered(&self.paths[1])?;
-        self.outcome
-            .as_mut()
-            .ok_or_else(refused)?
-            .data
-            .cover(&self.paths[2], MAX_RECORD, guard)?;
-        self.attempt
-            .as_mut()
-            .ok_or_else(refused)?
-            .cover(&self.paths[3], SMALL, guard)?;
-        self.prior.require_writer_parent_current(guard)
+        cover(
+            &mut self.outcome.as_mut().ok_or_else(refused)?.data,
+            &self.paths[2],
+            MAX_RECORD,
+        )?;
+        cover(
+            self.attempt.as_mut().ok_or_else(refused)?,
+            &self.paths[3],
+            SMALL,
+        )
     }
 
-    pub(in crate::store) fn prepare_archive(
+    fn prepare_archive(
         &mut self,
         store: &ServerStore,
+        original: &[u8],
         header: &SignedOwnerHeader,
         outcome: &V2FounderRemoveOutcomeData<'_>,
         rng: &mut dyn CryptoRngCore,
@@ -257,7 +333,6 @@ impl PreparedGovernedRemoveFence {
             outcome.unsigned.image_data(),
         ])?;
         let fee = reserve(store, 6 * (size + 1))?;
-        let original = self.prior.writer_parent_data().4;
         let key = Zeroizing::new(store.keys.db_key()?);
         let prepared = removal::seal_data(&key, original, self.verifier, header, outcome, rng)?;
         let target = self.paths[4].parent().ok_or_else(refused)?;
@@ -273,12 +348,26 @@ impl PreparedGovernedRemoveFence {
         Ok(())
     }
 
-    pub(in crate::store) fn selection_entered(&self) -> bool {
-        self.selection
-            .as_ref()
-            .is_some_and(|selection| selection.entered)
+    fn require_entry(&mut self) -> Result<(), AppError> {
+        self.intent.require_covered(&self.paths[0])?;
+        self.entry.require_covered(&self.paths[1])
     }
 
+    fn require_attempt(&mut self) -> Result<(), AppError> {
+        self.require_entry()?;
+        self.outcome
+            .as_mut()
+            .ok_or_else(refused)?
+            .data
+            .require_covered(&self.paths[2])?;
+        self.attempt
+            .as_mut()
+            .ok_or_else(refused)?
+            .require_covered(&self.paths[3])
+    }
+}
+
+impl PreparedGovernedRemoveFence {
     pub(in crate::store) fn require_selected(
         &mut self,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
@@ -286,18 +375,19 @@ impl PreparedGovernedRemoveFence {
     ) -> Result<(), AppError> {
         guard.require_governed_native_invite_parent()?;
         let selection = self
+            .records
             .selection
             .as_mut()
             .filter(|selection| selection.entered && selection.expected == expected)
             .ok_or_else(refused)?;
         let (target, directory, id) = guard.target_directory_data();
         if selection.path.parent() != Some(target)
-            || self.paths[4].parent() != Some(target)
+            || self.records.paths[4].parent() != Some(target)
             || TextHeadIdData::of_data(selection.head.covered_frame()?) != head
         {
             return Err(refused());
         }
-        require_absent(&self.paths[4])?;
+        require_absent(&self.records.paths[4])?;
         selection.archive.require_covered(&selection.path)?;
         selection
             .head
@@ -319,7 +409,7 @@ impl PreparedGovernedRemoveFence {
         self.require_selected(guard, installed)?;
         let (_, epoch) = request.parent_data();
         let wire = if epoch.checked_add(1) == Some(installed.1.epoch) {
-            let selection = self.selection.as_ref().ok_or_else(refused)?;
+            let selection = self.records.selection.as_ref().ok_or_else(refused)?;
             let key = Zeroizing::new(store.keys.db_key()?);
             let head = selected_head::GovernedHeadData::open_governed_data(
                 &key,
@@ -350,24 +440,14 @@ impl PreparedGovernedRemoveFence {
         guard.require_text_control_io_quiescent()?;
         let (target, directory, id) = guard.target_directory_data();
         let head_path = fixed_child(target, "head.bin")?;
-        let selection = self.selection.as_mut().ok_or_else(refused)?;
+        self.records.require_attempt()?;
+        let selection = self.records.selection.as_mut().ok_or_else(refused)?;
         if selection.expected != expected
             || selection.path.parent() != Some(target)
-            || self.paths[4].parent() != Some(target)
+            || self.records.paths[4].parent() != Some(target)
         {
             return Err(refused());
         }
-        self.intent.require_covered(&self.paths[0])?;
-        self.entry.require_covered(&self.paths[1])?;
-        self.outcome
-            .as_mut()
-            .ok_or_else(refused)?
-            .data
-            .require_covered(&self.paths[2])?;
-        self.attempt
-            .as_mut()
-            .ok_or_else(refused)?
-            .require_covered(&self.paths[3])?;
         let mut current = read_control(
             &head_path,
             crate::store::persistence::v2_text::head::MAX_TEXT_HEAD_FRAME,
@@ -379,10 +459,10 @@ impl PreparedGovernedRemoveFence {
                 .cover(&selection.path, MAX_RECORD, guard)?;
             selection
                 .head
-                .cover(&self.paths[4], selected_head::FRAME_LEN, guard)?;
+                .cover(&self.records.paths[4], selected_head::FRAME_LEN, guard)?;
             select_governed_head(
                 guard,
-                &self.paths[4],
+                &self.records.paths[4],
                 &head_path,
                 &mut current,
                 &mut selection.entered,
@@ -392,7 +472,7 @@ impl PreparedGovernedRemoveFence {
         {
             return Err(refused());
         }
-        require_absent(&self.paths[4])?;
+        require_absent(&self.records.paths[4])?;
         selection.archive.require_covered(&selection.path)?;
         selection.head.require_covered(&head_path)?;
         self.prior.require_writer_parent_archive(guard)?;
@@ -412,7 +492,7 @@ fn reserve(store: &ServerStore, bytes: usize) -> Result<CatalogReadReservation, 
         .ok_or_else(refused)?
         .pending
         .pool;
-    let fee = pool.try_reserve(bytes)?;
+    let fee = pool.try_reserve_classified(bytes, || AppError::ChatV2ArchiveBusy)?;
     fee.validate(pool, bytes)?;
     Ok(fee)
 }

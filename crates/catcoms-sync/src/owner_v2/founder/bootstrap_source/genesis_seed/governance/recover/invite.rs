@@ -30,7 +30,8 @@ impl PreparedV2FounderRecoveredAdd {
         native: &NativeChatSourceObservation,
         cut: &NativeChatPreparedKeyCut,
     ) -> Result<(), SyncError> {
-        if self.source != original.source_id_data()
+        if self.removal.is_some()
+            || self.source != original.source_id_data()
             || !self.group.is_designated_committer(&self.device)
             || self
                 .native_origin
