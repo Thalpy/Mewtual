@@ -958,11 +958,17 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
     let found = found_request(&founder.window, 1, group);
     run(&founder.queue).await;
     founder.row = found_value(found.await.unwrap());
-    let left = join_desktop(&founder, &root.path().join("left"), group).await;
+    let left_path = root.path().join("left");
+    let left = join_desktop(&founder, &left_path, group).await;
     let right = join_desktop(&founder, &root.path().join("right"), group).await;
     left.await_epoch("left", 2).await;
     let expected = right.share().await;
     founder.close().await;
+    // Enter this test with no discovery card for the new worker even if
+    // the previous connected founder gave the old worker time to sign one.
+    let old_row = left.row.clone();
+    left.close().await;
+    let left = Desktop::reopen(&left_path, None, &old_row).await;
 
     let state = left.app.state::<AppState>();
     let generation = state.ui_session_generation.load(Ordering::SeqCst);
@@ -973,6 +979,7 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
         peer: expected.peer,
         refreshed,
         prepared: AtomicBool::new(false),
+        refreshes: std::sync::atomic::AtomicUsize::new(0),
         verified: Notify::new(),
     });
     *state.native_text.join_discovery_turn_probe.lock().unwrap() = Some(probe.clone());
@@ -993,6 +1000,16 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
     timeout(LOCAL_SELECTION, probe.verified.notified())
         .await
         .expect("normal signed discovery finished on the permitted TCP link");
+    let refreshes = probe.refreshes.load(Ordering::SeqCst);
+    assert!(refreshes > 0);
+    timeout(LOCAL_SELECTION, probe.verified.notified())
+        .await
+        .expect("the same original peer returned a second verified reply");
+    assert_eq!(
+        probe.refreshes.load(Ordering::SeqCst),
+        refreshes,
+        "a current signed card skips the refresh turn on the next probe"
+    );
     state
         .native_text
         .join_discovery_turn_probe

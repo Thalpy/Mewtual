@@ -118,60 +118,81 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             .unwrap()
             .clone()
             .filter(|probe| probe.peer == peer);
-        #[cfg(test)]
-        let refresh_observer = probe_observer.clone();
-        // Release the local permit after refreshing the card. Preparing the
-        // probe performs a second checked read and takes its own FIFO turn,
-        // so an already waiting membership or history operation can run.
-        let Some(local) = source.member_work().foreground(scope.clone()).await else {
-            return;
-        };
-        let Some((prepared, row)) = source.capture_joined(state).await else {
-            continue;
-        };
-        let caller = source.negative();
-        let original = session.clone();
-        let Ok(Ok(())) = tauri::async_runtime::spawn_blocking(move || {
-            let _local = local;
-            let result = prepared.refresh_discovery_card(&row, &original, &caller);
+        let mut refreshed = false;
+        let probe = loop {
+            let Some(local) = source.member_work().foreground(scope.clone()).await else {
+                return;
+            };
+            let Some((prepared, row)) = source.capture_joined(state).await else {
+                break None;
+            };
+            let original = session.clone();
+            let caller = source.negative();
             #[cfg(test)]
-            if let Some(observer) = refresh_observer.filter(|_| result.is_ok()) {
-                observer.refreshed.wait_once();
+            let preparation_observer = probe_observer.clone();
+            let prepared = tauri::async_runtime::spawn_blocking(move || {
+                let _local = local;
+                let result = prepared.prepare_discovery_with_current_card(
+                    &row,
+                    &original,
+                    peer,
+                    caller,
+                    &mut OsCryptoRng,
+                );
+                #[cfg(test)]
+                if let Some(observer) =
+                    preparation_observer.filter(|_| result.as_ref().is_ok_and(Option::is_some))
+                {
+                    observer.prepared.store(true, Ordering::SeqCst);
+                }
+                result
+            })
+            .await;
+            match prepared {
+                Ok(Ok(Some(probe))) => break Some(probe),
+                Ok(Ok(None)) if !refreshed => {}
+                Ok(Err(V2MemberSaveRefusal::Busy)) => break None,
+                Ok(Err(_)) | Ok(Ok(None)) => {
+                    cursor.complete();
+                    break None;
+                }
+                Err(_) => return,
             }
-            result
-        })
-        .await
-        else {
-            continue;
-        };
 
-        let Some(local) = source.member_work().foreground(scope.clone()).await else {
-            return;
-        };
-        let Some((prepared, row)) = source.capture_joined(state).await else {
-            continue;
-        };
-        let original = session.clone();
-        let caller = source.negative();
-        #[cfg(test)]
-        let preparation_observer = probe_observer.clone();
-        let prepared = tauri::async_runtime::spawn_blocking(move || {
-            let _local = local;
+            // A checked missing card is the only reason to refresh. Use
+            // one separate FIFO turn and release it before proving a fresh
+            // route and current card for the next preparation.
+            let Some(local) = source.member_work().foreground(scope.clone()).await else {
+                return;
+            };
+            let Some((prepared, row)) = source.capture_joined(state).await else {
+                break None;
+            };
+            let original = session.clone();
+            let caller = source.negative();
             #[cfg(test)]
-            if let Some(observer) = preparation_observer {
-                observer.prepared.store(true, Ordering::SeqCst);
-            }
-            prepared.prepare_discovery_probe(&row, &original, peer, caller, &mut OsCryptoRng)
-        })
-        .await;
-        let probe = match prepared {
-            Ok(Ok(probe)) => probe,
-            Ok(Err(V2MemberSaveRefusal::Busy)) => continue,
-            Ok(Err(_)) => {
-                cursor.complete();
-                continue;
-            }
-            Err(_) => return,
+            let refresh_observer = probe_observer.clone();
+            let Ok(Ok(())) = tauri::async_runtime::spawn_blocking(move || {
+                let _local = local;
+                #[cfg(test)]
+                if let Some(observer) = &refresh_observer {
+                    observer.refreshes.fetch_add(1, Ordering::SeqCst);
+                }
+                let result = prepared.refresh_discovery_card(&row, &original, &caller);
+                #[cfg(test)]
+                if let Some(observer) = refresh_observer.filter(|_| result.is_ok()) {
+                    observer.refreshed.wait_once();
+                }
+                result
+            })
+            .await
+            else {
+                break None;
+            };
+            refreshed = true;
+        };
+        let Some(probe) = probe else {
+            continue;
         };
         // No native row permit or metadata guard crosses the wait. Net keeps
         // its lower permit through an eventual response or actual failure.

@@ -312,6 +312,21 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextJoinedDiscoveryExchange, DiscoveryRefusal> {
+        self.prepare_discovery_with_current_card(selection, session, peer, caller, rng)?
+            .ok_or(DiscoveryRefusal::Unavailable)
+    }
+
+    /// Prepare on the original authenticated route when the cached card
+    /// matches the checked head. An empty result allows the paced worker
+    /// to refresh under a separate row turn before trying this route again.
+    pub fn prepare_discovery_with_current_card(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        session: &NativeTextJoinedDiscovery,
+        peer: PeerId,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<NativeTextJoinedDiscoveryExchange>, DiscoveryRefusal> {
         session.require_row(selection)?;
         let caller = session.constrain(caller);
         let transport = session
@@ -324,29 +339,33 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             requester,
             provider,
         };
-        let (request, observed, auth, fee) =
-            self.with_member_receiver(selection, &caller, |source| {
-                if !connection.is_live() {
-                    return Err(DiscoveryRefusal::Stale);
-                }
-                let fee = source
-                    .metadata
-                    .reserve_join_node(DISCOVERY_FEE)
-                    .map_err(|_| DiscoveryRefusal::Busy)?;
-                let signed = source.discovery_card(session)?;
-                let card =
-                    V2MemberContactData::decode(&signed).map_err(|_| DiscoveryRefusal::Failed)?;
-                let request = source
-                    .node
-                    .prepare_member_discovery(source.prefix, route, &card, rng)
-                    .map_err(|_| DiscoveryRefusal::Stale)?;
-                let (observed, auth) = source.effect_data()?;
-                Ok((request, observed, auth, fee))
-            })?;
+        let prepared = self.with_member_receiver(selection, &caller, |source| {
+            if !connection.is_live() {
+                return Err(DiscoveryRefusal::Stale);
+            }
+            let fee = source
+                .metadata
+                .reserve_join_node(DISCOVERY_FEE)
+                .map_err(|_| DiscoveryRefusal::Busy)?;
+            let Some(signed) = source.current_discovery_card(session)? else {
+                return Ok(None);
+            };
+            let card =
+                V2MemberContactData::decode(&signed).map_err(|_| DiscoveryRefusal::Failed)?;
+            let request = source
+                .node
+                .prepare_member_discovery(source.prefix, route, &card, rng)
+                .map_err(|_| DiscoveryRefusal::Stale)?;
+            let (observed, auth) = source.effect_data()?;
+            Ok(Some((request, observed, auth, fee)))
+        })?;
         session.require_row(selection)?;
+        let Some((request, observed, auth, fee)) = prepared else {
+            return Ok(None);
+        };
         let (signal, _invocation) = self.dependency_signal(selection, caller, auth, observed);
         let signal = signal.retain_custody(Arc::new(JoinFramePayment { _fee: fee }));
-        Ok(NativeTextJoinedDiscoveryExchange {
+        Ok(Some(NativeTextJoinedDiscoveryExchange {
             transport,
             query: DiscoveryQuery {
                 request,
@@ -356,7 +375,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 _invocation,
                 discovery: session.original.clone(),
             },
-        })
+        }))
     }
 
     pub fn accept_discovery_reply(
@@ -489,15 +508,22 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         &self,
         session: &NativeTextJoinedDiscovery,
     ) -> Result<[u8; V2_MEMBER_CONTACT_BYTES], DiscoveryRefusal> {
+        self.current_discovery_card(session)?
+            .ok_or(DiscoveryRefusal::Unavailable)
+    }
+
+    fn current_discovery_card(
+        &self,
+        session: &NativeTextJoinedDiscovery,
+    ) -> Result<Option<[u8; V2_MEMBER_CONTACT_BYTES]>, DiscoveryRefusal> {
         let head = self.discovery_head()?;
-        session
+        Ok(session
             .card
             .try_lock()
             .map_err(|_| DiscoveryRefusal::Busy)?
             .as_ref()
             .filter(|card| card.head == head)
-            .map(|card| card.signed)
-            .ok_or(DiscoveryRefusal::Unavailable)
+            .map(|card| card.signed))
     }
 
     fn install_passive_history_peer(

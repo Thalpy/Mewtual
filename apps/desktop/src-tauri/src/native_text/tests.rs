@@ -108,6 +108,7 @@ pub(super) struct DiscoveryTurnProbe {
     pub(super) peer: catcoms_rt::PeerId,
     pub(super) refreshed: Arc<BlockingIoBarrier>,
     pub(super) prepared: AtomicBool,
+    pub(super) refreshes: std::sync::atomic::AtomicUsize,
     pub(super) verified: Notify,
 }
 
