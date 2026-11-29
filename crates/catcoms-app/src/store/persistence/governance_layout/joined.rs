@@ -37,7 +37,9 @@ pub(in crate::store) use pending::{
     AcceptedFirstJoin, AcceptedJoinTransport, JoinedPendingIo, JoinedRegistrationDependency,
 };
 #[cfg(test)]
-pub(in crate::store) use pending::{AFTER_PIN_INDEX_SELECT, BEFORE_WELCOME_SDK};
+pub(in crate::store) use pending::{
+    AFTER_PIN_INDEX_SELECT, BEFORE_WARM_REGISTRATION_PROOF, BEFORE_WELCOME_SDK,
+};
 
 fn install_catalog_stage(stage: &Path, current: &Path) -> std::io::Result<()> {
     fs::rename(stage, current)

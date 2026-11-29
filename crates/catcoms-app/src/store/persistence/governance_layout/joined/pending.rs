@@ -1455,17 +1455,23 @@ impl JoinedPendingIo {
         &self,
         store: &ServerStore,
     ) -> Result<NativeTextJoinedRegistrationData, AppError> {
-        let request = self.request_data(store)?;
         let transport = self.transport_data()?.ok_or_else(denied)?;
         let welcome = self.welcome.as_ref().ok_or_else(denied)?;
-        welcome.require_outcome(store)?;
         let selected = welcome.selected_data().ok_or_else(denied)?;
+        // Assemble from the retained immutable bytes. The exact Pending
+        // and Welcome are still checked before the receipt can escape.
         let receipt = NativeTextJoinedRegistrationData::from_selection(
-            request,
+            self.prepared.request_bytes_data(),
             self.prepared.context_data(),
             transport,
             selected,
         )?;
+        #[cfg(test)]
+        BEFORE_WARM_REGISTRATION_PROOF.with(|slot| {
+            if let Some(run) = slot.take() {
+                run();
+            }
+        });
         self.request_data(store)?;
         welcome.require_outcome(store)?;
         Ok(receipt)
@@ -1555,4 +1561,5 @@ fn require_join_intent(
 #[cfg(test)]
 std::thread_local! {
     pub(in crate::store) static BEFORE_WELCOME_SDK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(in crate::store) static BEFORE_WARM_REGISTRATION_PROOF: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }

@@ -28,6 +28,23 @@ impl ReviewDeclarationInventory {
         Ok(value)
     }
 
+    /// Acquire and authenticate the original inventory in the same cut.
+    /// The layout read already checks the complete held original.
+    pub(in crate::store) fn capture_with_layout(
+        store: &ServerStore,
+        pool: &critical::read_pool::CriticalCatalogReadPool,
+    ) -> Result<
+        (
+            Self,
+            critical::archive_current_namespace_codec::CurrentLayoutData,
+        ),
+        AppError,
+    > {
+        let inventory = Self::capture_base(store, pool)?;
+        let layout = inventory.layout(store)?;
+        Ok((inventory, layout))
+    }
+
     fn capture_base(
         store: &ServerStore,
         pool: &critical::read_pool::CriticalCatalogReadPool,

@@ -69,8 +69,7 @@ impl VerifiedRecipientReviewParent {
             .as_ref()
             .ok_or_else(refused)?;
         let pool = policy.native_pool.as_ref().ok_or_else(refused)?;
-        let native = ReviewDeclarationInventory::capture(store, pool)?;
-        let layout = native.layout(store)?;
+        let (native, layout) = ReviewDeclarationInventory::capture_with_layout(store, pool)?;
         let key = Zeroizing::new(store.keys.db_key()?);
         let plain = Zeroizing::new(unseal(&key, &unframe(native.catalog().0)?)?);
         let parsed =

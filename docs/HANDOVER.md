@@ -332,6 +332,10 @@ considers review before starting another exact fetch.
 Local archive catalogue maintenance now uses that same opportunity.
 The three focused Windows tests at `08fe652d` passed, covering the
 scheduler, custody through first selection, and nested history.
+The hosted review lane at `08fe652d` passed all twelve cases on Linux.
+Windows passed eleven. Its deepest reply arrived over the wire before
+the cutoff, then waited for local archive selection. Cleanup cancelled
+the retained replay after the cutoff.
 The Linux review lane at `e41af69e` passed the held-post audit checks.
 Its nested-history case selected the carried Edit near the deadline,
 but the deepest reply and carried Delete were pending. The reported
@@ -364,6 +368,12 @@ the new check.
 The corrected desktop attachment at `a7b4f5f0` passed all three nearby
 Windows native tests for delayed governing replies, independent paired
 replies and exact Welcome retry.
+In the subsequent 20-member Windows run, all nineteen joining members
+were admitted. The oldest member then missed the common parent before
+the split. The timed exact fetch spent 13.3 seconds preparing and timed
+out during the remaining 1.8 seconds of its original turn. The
+20-member Linux run and both 50-member runs stopped before an original
+Welcome reached a late joiner.
 
 All five isolated Windows native tests passed at `e41af69e`. They
 covered the review scheduler, complete later Add staging, recovery of
@@ -383,6 +393,14 @@ invite replacement immediately after preflight. The replacement left
 the Fence and Request absent. Restoring the original file allowed the
 same prepared reservation to proceed.
 The connected Join lane at `521ac8bc` passed on Linux and Windows.
+Warm joined registration now builds its receipt from the retained
+request bytes, then checks the exact named Pending, Entry and Outcome
+before returning it. The ordinary recipient's review declaration
+authenticates its already held inventory once before parsing the
+catalogue and still rechecks the original afterward. Both focused
+Windows App cases passed. A late equal-byte Outcome replacement
+refused before the review declaration and restoring the original
+allowed selection.
 
 Later Add recovery can rebuild the standard successor archive from the
 covered signed Response and its ten preceding original records. The

@@ -1118,6 +1118,28 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 Err(AppError::ChatV2JoinReviewReopen)
             ));
         } else {
+            use crate::store::persistence::governance_layout::joined::BEFORE_WARM_REGISTRATION_PROOF;
+            let late_original = outcome_path.with_extension("held-original-at-warm-proof");
+            let (file, held) = (outcome_path.clone(), late_original.clone());
+            let raw = std::fs::read(&outcome_path).unwrap();
+            BEFORE_WARM_REGISTRATION_PROOF.with(|slot| {
+                slot.set(Some(Box::new(move || {
+                    std::fs::rename(&file, held).unwrap();
+                    std::fs::write(file, raw).unwrap();
+                })));
+            });
+            assert!(inspect()
+                .select_registered_with_review_storage(&fresh, &mut rng)
+                .is_err());
+            assert!(
+                late_original.is_file(),
+                "the terminal proof cut was reached"
+            );
+            assert!(!review.exists());
+            assert_eq!(std::fs::read(&current).unwrap(), previous);
+            std::fs::remove_file(&outcome_path).unwrap();
+            std::fs::rename(late_original, &outcome_path).unwrap();
+
             let pool = warm_review_pool.unwrap();
             let pressure = std::rc::Rc::new(std::cell::RefCell::new(None));
             let exhaust = || {
