@@ -826,6 +826,15 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         governing_trace(source, "apply", apply_start, &result);
         match result {
             Ok((Ok((_selected, removed)), _)) => {
+                #[cfg(test)]
+                {
+                    *source.member_work.last_governing_selection.lock().unwrap() =
+                        Some(server_table::GoverningSelection {
+                            generation: source.generation,
+                            position: _selected,
+                            selected_at: SystemClock.monotonic_ms(),
+                        });
+                }
                 source.notify_membership(app, &state, removed).await;
                 if !removed && !source.publication_idle.load(Ordering::SeqCst) {
                     source.member_work.publication_wake.notify_one();

@@ -2676,12 +2676,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         // The cold hint alone supplies no connection or poll permission.
         // The same scenario below requires Ready only after the real TCP
         // reconnect and uses prepare_next_review_header without an invite.
+        let row = recovered_row();
+        let proofs = row.review_poll_proofs_for_test();
         assert_eq!(
-            recovered_row()
-                .review_header_contact_scope(&selection, false, &fresh)
+            row.review_header_contact_scope(&selection, false, &fresh)
                 .unwrap(),
             crate::store::NativeTextReviewHeaderPollStatus::Unavailable
         );
+        assert_eq!(row.review_poll_proofs_for_test(), proofs);
+        assert_eq!(
+            row.review_header_contact_scope(&selection, true, &fresh)
+                .unwrap(),
+            crate::store::NativeTextReviewHeaderPollStatus::Unavailable
+        );
+        assert_eq!(row.review_poll_proofs_for_test(), proofs + 1);
     }
     assert_eq!(
         selection.member_outbox_context_id_data(),
@@ -2832,6 +2840,33 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         let mut lane = capture()
             .open_connected_governing_requests(fresh.clone())
             .unwrap();
+        if successor == MountedSuccessor::OfflineDelivery {
+            use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+            let current = dir.path().join("chat-critical-namespaces.bin");
+            let parked = dir.path().join("original-governing-inventory-for-test");
+            let bytes = std::fs::read(&current).unwrap();
+            let substitute = {
+                let (current, parked) = (current.clone(), parked.clone());
+                Box::new(move || {
+                    std::fs::rename(&current, &parked).unwrap();
+                    std::fs::write(&current, bytes).unwrap();
+                })
+            };
+            let (attempt, reached) =
+                MetadataWork::after_governing_registry_read_for_test(substitute, || {
+                    recovered_row().prepare_governing_exchange(&selection, fresh.clone())
+                });
+            assert!(
+                reached,
+                "the exact registered row prepared its governing exchange"
+            );
+            std::fs::remove_file(&current).unwrap();
+            std::fs::rename(&parked, &current).unwrap();
+            assert!(matches!(
+                attempt,
+                Err(crate::store::V2MemberSaveRefusal::Unavailable)
+            ));
+        }
         let exchange = recovered_row()
             .prepare_governing_exchange(&selection, fresh.clone())
             .unwrap();
@@ -4956,10 +4991,14 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert_eq!(available_ui_captures(), before_page, "a parked page retains no native invocation");
                 let mut discovered = Vec::new();
                 let mut last_stage = None;
+                let mut prepared_next = None;
                 for entry in page.data().unwrap().entries() {
-                    let exchange = third_row().prepare_uncovered_discovered_original(
-                        &third_selection, &page, entry.action, fresh.clone(), &mut third_rng,
-                    ).unwrap().expect("the recipient lacks this offered original");
+                    let exchange = match prepared_next.take() {
+                        Some(exchange) => exchange,
+                        None => third_row().prepare_uncovered_discovered_original(
+                            &third_selection, &page, entry.action, fresh.clone(), &mut third_rng,
+                        ).unwrap().expect("the recipient lacks this offered original"),
+                    };
                     let (reply, served) = tokio::time::timeout(Duration::from_secs(10), async {
                         tokio::join!(exchange.receive(), serve(&mut service, &mut history_rng))
                     }).await.unwrap();
@@ -5001,6 +5040,18 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         Some(if chain.iter().any(|(id, _)| *id == entry.action) { entry.action } else { created.0 }),
                     );
                     discovered.push((entry.action, entry.ordinal));
+                    if discovered.len() == 2 {
+                        let (covered, request) = third_row().prepare_uncovered_discovered_prefix(
+                            &third_selection, &page, 0, fresh.clone(), &mut third_rng,
+                        ).unwrap();
+                        assert_eq!(covered.map(std::num::NonZeroUsize::get), Some(2));
+                        assert!(request.is_none(), "the first unknown waits for its own next turn");
+                        let (covered, request) = third_row().prepare_uncovered_discovered_prefix(
+                            &third_selection, &page, 2, fresh.clone(), &mut third_rng,
+                        ).unwrap();
+                        assert!(covered.is_none());
+                        prepared_next = Some(request.expect("the first unknown gets an exact request"));
+                    }
                     if entry.action == deepest {
                         assert!(third_row().prepare_uncovered_discovered_original(
                             &third_selection, &page, entry.action, fresh.clone(), &mut third_rng,
@@ -5009,12 +5060,20 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     }
                 }
                 assert_eq!(discovered, [created, edited, deleted].into_iter().chain(chain.iter().copied()).collect::<Vec<_>>());
+                let (covered, request) = third_row().prepare_uncovered_discovered_prefix(
+                    &third_selection, &page, 0, fresh.clone(), &mut third_rng,
+                ).unwrap();
+                assert_eq!(covered.map(std::num::NonZeroUsize::get), Some(3));
+                assert!(request.is_none(), "one turn checks at most three offers from this page");
                 assert!(third_row()
                     .prepare_history_continuation(&third_selection, &page, fresh.clone(), &mut third_rng)
                     .unwrap().is_none());
                 third_selection.replace_history_contact_for_test(provider, third_own);
                 third_selection.replace_history_contact_for_test(provider, own_add);
                 assert!(page.data().is_none(), "reapproval revived an old page");
+                assert!(matches!(third_row().prepare_uncovered_discovered_prefix(
+                    &third_selection, &page, 0, fresh.clone(), &mut third_rng,
+                ), Err(V2MemberSaveRefusal::Stale)), "covered rows cannot advance a retired page");
                 assert!(matches!(third_row().prepare_uncovered_discovered_original(
                     &third_selection, &page, deepest, fresh.clone(), &mut third_rng,
                 ), Err(V2MemberSaveRefusal::Stale)), "reapproval must not cover an expired offer");

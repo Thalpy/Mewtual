@@ -242,6 +242,28 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
     ) -> bool {
+        let no_approved_helper = selection
+            .original
+            .governing_peers
+            .try_lock()
+            .is_ok_and(|peers| peers.iter().all(Option::is_none));
+        no_approved_helper
+            && self.knows_founder_route_is_absent(
+                selection,
+                caller,
+                self.dependency_lane().ok().as_ref(),
+            )
+    }
+
+    /// Negative-only observation for work that can only use the original
+    /// founder's connection. The caller still prepares all positive work
+    /// through the fully checked receiver. An unknown connection proceeds.
+    pub(super) fn knows_founder_route_is_absent(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        lane: Option<&catcoms_net::NativeChatMemberDependencies>,
+    ) -> bool {
         let live =
             || self.original.require_current(caller).is_ok() && selection.is_current_cached();
         if !live() {
@@ -262,16 +284,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             };
             runtime.founder_contact.get().copied()
         };
-        let no_approved_helper = selection
-            .original
-            .governing_peers
-            .try_lock()
-            .is_ok_and(|peers| peers.iter().all(Option::is_none));
-        no_approved_helper
-            && founder.is_none_or(|peer| {
-                self.dependency_lane()
-                    .is_ok_and(|lane| lane.knows_peer_disconnected(peer))
-            })
+        founder.is_none_or(|peer| lane.is_some_and(|lane| lane.knows_peer_disconnected(peer)))
             && live()
     }
 
@@ -283,7 +296,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         use V2MemberSaveRefusal as Refusal;
         let lane = self.dependency_lane()?;
         let (exchange, approval, proof, observed, authentication, fee) = self
-            .with_member_receiver(selection, &caller, |source| {
+            .with_governing_receiver(selection, &caller, |source| {
                 let replay = source
                     .prefix
                     .selected_member_verifier()

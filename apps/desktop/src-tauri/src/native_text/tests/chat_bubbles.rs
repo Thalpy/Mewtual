@@ -120,6 +120,8 @@ impl Desktop {
         peer_label: &str,
         epoch: u64,
     ) -> catcoms_replication::chat::owner_header::OwnerHeaderId {
+        use connected::JoinedCaptureRefusal;
+        use V2MemberSaveRefusal as Refusal;
         let mut last = None;
         let wake = Arc::new(tokio::sync::Notify::new());
         let changed = wake.clone();
@@ -135,33 +137,74 @@ impl Desktop {
         let deadline = SystemClock
             .monotonic_ms()
             .saturating_add(LOCAL_SELECTION.as_millis() as u64);
-        let selected = timeout(LOCAL_SELECTION, async {
+        let state = self.app.state::<AppState>();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let remaining =
+            || Duration::from_millis(deadline.saturating_sub(SystemClock.monotonic_ms()));
+        let source = timeout(
+            remaining(),
+            self.installed_joined_source(&state, generation),
+        )
+        .await
+        .expect("the exact installed row is captured within the readback deadline");
+        let original = source.member_work();
+        let last_native = || {
+            original
+                .last_governing_selection
+                .lock()
+                .ok()
+                .and_then(|value| value.filter(|observation| observation.generation == generation))
+        };
+        let selected = timeout(remaining(), async {
             loop {
-                let observed = self
-                    .inspect_joined(|prepared, row, _, scope| {
-                        prepared
-                            .member_add_request_data(&row, &scope)
-                            .map(|request| request.parent_data())
-                    })
-                    .await;
+                let scope = source.negative();
+                let permit = source
+                    .member_work()
+                    .foreground(scope.clone())
+                    .await
+                    .unwrap();
+                let observed = match source.try_capture_joined(&state).await {
+                    Ok((prepared, row)) if !prepared.is_capture_busy_cached() => {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let _permit = permit;
+                            prepared
+                                .member_add_request_data(&row, &scope)
+                                .map(|request| request.parent_data())
+                        })
+                        .await
+                        .unwrap()
+                    }
+                    Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                        drop(permit);
+                        Err(Refusal::Busy)
+                    }
+                    Err(JoinedCaptureRefusal::Stale) => Err(Refusal::Stale),
+                };
                 if let Ok((head, current)) = observed {
                     assert!(
                         current <= epoch,
                         "{peer_label} passed expected epoch {epoch}"
                     );
-                    if current == epoch {
+                    if current == epoch && SystemClock.monotonic_ms() <= deadline {
                         return head;
                     }
                 }
+                let native = last_native();
+                let retry_own_cut = matches!(observed, Err(Refusal::Busy))
+                    && native.is_some_and(|observation| observation.position.1 >= epoch);
                 last = Some(observed);
                 // Each inspection needs the real row permit and disk proof.
                 // Observe the worker's notice first. Under scale load the
                 // disk proof can take longer than a two-second fallback and
                 // queue ahead of the very Add the fixture is waiting for.
-                let fallback = deadline
-                    .saturating_sub(SystemClock.monotonic_ms())
-                    .saturating_sub(2_000)
-                    .clamp(150, 8_000);
+                let fallback = if retry_own_cut {
+                    100
+                } else {
+                    deadline
+                        .saturating_sub(SystemClock.monotonic_ms())
+                        .saturating_sub(2_000)
+                        .clamp(150, 8_000)
+                };
                 tokio::select! {
                     _ = wake.notified() => {}
                     _ = SystemClock.sleep(Duration::from_millis(fallback)) => {}
@@ -183,15 +226,29 @@ impl Desktop {
             }),
         )
         .await;
-        let state = self.app.state::<AppState>();
         let id = self.row["server"].as_u64().unwrap();
-        let row = joined_work(&state, id).await;
-        let worker = row.joined_worker_generation.load(Ordering::SeqCst);
+        let worker = original.joined_worker_generation.load(Ordering::SeqCst);
+        let native =
+            last_native().map(|observation| (observation.position, observation.selected_at));
         panic!(
-            "{peer_label} failed to select epoch {epoch}, last selected {last:?}, \
-             original governing route {route:?}, worker generation {worker}, local row {:p}",
-            Arc::as_ptr(&row),
+            "{peer_label} could not prove epoch {epoch} for row {id} by {deadline} ms, last checked {last:?}, \
+             worker last selected {native:?}, original governing route {route:?}, worker generation {worker}, local row {:p}",
+            Arc::as_ptr(original),
         );
+    }
+
+    async fn installed_joined_source(
+        &self,
+        state: &AppState,
+        generation: u64,
+    ) -> connected::Source {
+        let target = state.native_text.ui_state.original_target().unwrap();
+        let account = keep_session::current(state, generation).unwrap();
+        let mut payment = Some(state.native_text.ui_budget.prepare().unwrap());
+        let table = state.servers.lock().await;
+        let id = self.row["server"].as_u64().unwrap();
+        let row = table.native(&id).unwrap();
+        connected::Source::for_installed(generation, &target, row, account, &mut payment).unwrap()
     }
 
     async fn share(&self) -> Contact {
@@ -224,16 +281,7 @@ impl Desktop {
         let raw = Arc::new(hex::decode(destination.code.as_str().unwrap()).unwrap());
         let state = self.app.state::<AppState>();
         let generation = state.ui_session_generation.load(Ordering::SeqCst);
-        let target = state.native_text.ui_state.original_target().unwrap();
-        let account = keep_session::current(&state, generation).unwrap();
-        let mut payment = Some(state.native_text.ui_budget.prepare().unwrap());
-        let source = {
-            let table = state.servers.lock().await;
-            let id = self.row["server"].as_u64().unwrap();
-            let row = table.native(&id).unwrap();
-            connected::Source::for_installed(generation, &target, row, account, &mut payment)
-                .unwrap()
-        };
+        let source = self.installed_joined_source(&state, generation).await;
         let proof = timeout(LOCAL_SELECTION, async {
             loop {
                 let scope = source.negative();

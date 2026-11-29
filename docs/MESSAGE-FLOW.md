@@ -46,6 +46,11 @@ revision changes require a fresh review Start; ordinary relay's additive
 continuation rules do not renew a removed-review page. Legacy holders retain
 their bounded catalogue path. No reviewed original becomes ordinary history
 or a moderation decision merely because it was fetched.
+One ordinary discovery turn can confirm up to three contiguous offers
+that are already covered locally. It uses the same verified page and
+checked local row for the slice. The first missing offer still uses a
+single exact fetch. An active ancestry traversal keeps its original
+single-record path, and a retired page supplies no cursor progress.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
 The disabled Chat V2 path can exchange one founder review header or one

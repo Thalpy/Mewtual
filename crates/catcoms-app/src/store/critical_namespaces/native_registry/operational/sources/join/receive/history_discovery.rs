@@ -625,28 +625,97 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<NativeTextJoinedDependencyExchange>, V2MemberSaveRefusal> {
+        self.prepare_uncovered_discovered_actions(
+            selection,
+            page,
+            action,
+            std::iter::empty(),
+            caller,
+            rng,
+        )
+        .map(|(_, exchange)| exchange)
+    }
+
+    /// Use one checked receiver for up to three contiguous offers. If the
+    /// first offer is missing, return only its ordinary exact request. If a
+    /// later offer is missing or its proof refuses, advance only the
+    /// preceding verified offers. An already active ancestry bypasses this.
+    pub fn prepare_uncovered_discovered_prefix(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        start: usize,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<
+        (
+            Option<std::num::NonZeroUsize>,
+            Option<NativeTextJoinedDependencyExchange>,
+        ),
+        V2MemberSaveRefusal,
+    > {
+        const MAX_OFFERS: usize = 3;
+        let first = page.action_at(start).ok_or(V2MemberSaveRefusal::Stale)?;
+        let following =
+            (1..MAX_OFFERS).map_while(|offset| page.action_at(start.checked_add(offset)?));
+        self.prepare_uncovered_discovered_actions(selection, page, first, following, caller, rng)
+    }
+
+    fn prepare_uncovered_discovered_actions(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        first: ActionId,
+        following: impl Iterator<Item = ActionId>,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<
+        (
+            Option<std::num::NonZeroUsize>,
+            Option<NativeTextJoinedDependencyExchange>,
+        ),
+        V2MemberSaveRefusal,
+    > {
         use V2MemberSaveRefusal as Refusal;
-        if !page.query.is_current(selection) || !page.page.contains(action) {
+        if !page.query.is_current(selection) || !page.page.contains(first) {
             return Err(Refusal::Stale);
         }
         let route = self.capture_page_request(page);
+        let authority = caller.clone();
+        let mut covered = 0;
         let prepared = self.prepare_dependency_if_missing(
             (route, |source: &ReceiverSource<'_, R>| {
-                if source.selected_discovered_target(page, action)?.is_some() {
-                    return Ok(true);
+                let check = |action| {
+                    if source.selected_discovered_target(page, action)?.is_some() {
+                        return Ok(true);
+                    }
+                    source.covers_discovered_own_create(selection, page, action)
+                };
+                if !check(first)? {
+                    return Ok(false);
                 }
-                source.covers_discovered_own_create(selection, page, action)
+                covered = 1;
+                for action in following {
+                    if authority.is_cancelled() || !page.query.is_current(selection) {
+                        return Err(Refusal::Stale);
+                    }
+                    if !matches!(check(action), Ok(true)) {
+                        break;
+                    }
+                    covered += 1;
+                }
+                Ok(true)
             }),
             selection,
-            (page.query.channel, action),
+            (page.query.channel, first),
             (None, Some(&page.query.signal), page.offered_provenance()),
             caller,
             rng,
         )?;
-        if !page.query.is_current(selection) {
+        if authority.is_cancelled() || !page.query.is_current(selection) {
             return Err(Refusal::Stale);
         }
-        Ok(prepared)
+        Ok((std::num::NonZeroUsize::new(covered), prepared))
     }
 
     /// Fetch the exact missing parent proved by a child on this archive page.

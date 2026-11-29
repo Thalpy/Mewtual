@@ -127,6 +127,23 @@ nested-history deadlines. The five-client bridge had passed on both at
 during governing catch-up, in attempts to advance to epoch 7 or 8.
 Focused test traces now record FIFO wait, native capture and blocking
 preparation separately from transport response time.
+The subsequent `cfa604af` checks passed the five-client bridge on Linux
+and Windows and missed the separate nested-history deadline on both.
+All four scale cases stopped before partition. The Linux 20-member and
+Windows 50-member logs show the exact first row applying the requested
+epoch before its fixture reported a failed readback. Windows 20-member
+and Linux 50-member still showed the oldest member behind. A successful
+worker selection now helps the fixture retry a Busy read quickly and
+appears in its diagnostics. The original checked read and deadline still
+decide success.
+
+A joined A1 governing poll can retain one paid registry inventory in
+its blocking read. It authenticates the registered row once, then
+rechecks the same file identities and bytes, missing stages, and exact
+Warm or Cold registration before the prepared request leaves the read.
+A2 continues through its existing rejoin checks. A routine removed-post
+review poll skips its expensive read when the original founder route is
+known to be absent. The periodic local tip check still runs offline.
 The Windows native TCP test proved a queued operation enters between
 refresh and probe preparation. After releasing that turn it required
 the signed reply from the original peer.

@@ -98,9 +98,19 @@ pub(super) struct NativeRowData {
 pub(super) struct NativeMemberWork {
     pub(super) publication_wake: tokio::sync::Notify,
     pub(super) joined_worker_generation: AtomicU64,
+    #[cfg(test)]
+    pub(super) last_governing_selection: StdMutex<Option<GoverningSelection>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GoverningSelection {
+    pub(super) generation: u64,
+    pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    pub(super) selected_at: u64,
 }
 
 const MAX_UNSETTLED_ARCHIVE_CHANGES: usize = 8;
@@ -123,6 +133,8 @@ impl NativeMemberWork {
         Self {
             publication_wake: tokio::sync::Notify::new(),
             joined_worker_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            last_governing_selection: StdMutex::new(None),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),

@@ -870,7 +870,16 @@ async fn turn_exact(
         },
         sweep.next_entry,
     );
-    let fetched = fetch_entry(state, source, page.clone(), planned, Some(deadline), parked).await;
+    let covered_prefix = sweep.ancestry.is_none().then_some(sweep.next_entry);
+    let fetched = fetch_entry(
+        state,
+        source,
+        page.clone(),
+        (planned, covered_prefix),
+        Some(deadline),
+        parked,
+    )
+    .await;
     #[cfg(test)]
     if let Some(result) = &fetched {
         eprintln!(
@@ -879,7 +888,11 @@ async fn turn_exact(
         );
     }
     match fetched {
-        Some(EntryResult::Covered) => sweep.finish_original(true),
+        Some(EntryResult::Covered(count)) => {
+            for _ in 0..count.get() {
+                sweep.finish_original(true);
+            }
+        }
         Some(EntryResult::Empty) => sweep.holder_archive_empty(),
         Some(EntryResult::Deferred) => sweep.finish_original(false),
         Some(EntryResult::TryAgain) if !sweep.exact_retry => {
@@ -1093,13 +1106,13 @@ async fn scan_inventory(
 }
 
 enum Fetch {
-    Covered,
+    Covered(std::num::NonZeroUsize),
     Request(NativeTextJoinedDependencyExchange),
 }
 
 #[cfg_attr(test, derive(Debug))]
 enum EntryResult {
-    Covered,
+    Covered(std::num::NonZeroUsize),
     Empty,
     Deferred,
     TryAgain,
@@ -1110,7 +1123,7 @@ async fn fetch_entry(
     state: &AppState,
     source: &Arc<Source>,
     page: Arc<NativeTextJoinedHistoryPage>,
-    planned: PlannedOriginal,
+    (planned, covered_prefix): (PlannedOriginal, Option<usize>),
     ancestry_deadline: Option<u64>,
     parked: &mut Option<ParkedOriginal>,
 ) -> Option<EntryResult> {
@@ -1130,8 +1143,22 @@ async fn fetch_entry(
             if !page.is_current_cached() {
                 return Err(V2MemberSaveRefusal::Stale);
             }
-            match request {
-                ExactRequest::Offered(action) if check_local => original
+            match (request, covered_prefix) {
+                (ExactRequest::Offered(_), Some(start)) => {
+                    let (covered, exchange) = original.prepare_uncovered_discovered_prefix(
+                        &row,
+                        &page,
+                        start,
+                        scope,
+                        &mut OsCryptoRng,
+                    )?;
+                    match (covered, exchange) {
+                        (Some(covered), None) => Ok(Fetch::Covered(covered)),
+                        (None, Some(exchange)) => Ok(Fetch::Request(exchange)),
+                        _ => Err(V2MemberSaveRefusal::Failed),
+                    }
+                }
+                (ExactRequest::Offered(action), None) if check_local => original
                     .prepare_uncovered_discovered_original(
                         &row,
                         &page,
@@ -1139,14 +1166,19 @@ async fn fetch_entry(
                         scope,
                         &mut OsCryptoRng,
                     )
-                    .map(|exchange| exchange.map_or(Fetch::Covered, Fetch::Request)),
-                ExactRequest::Offered(action) => original
+                    .map(|exchange| {
+                        exchange.map_or(Fetch::Covered(std::num::NonZeroUsize::MIN), Fetch::Request)
+                    }),
+                (ExactRequest::Offered(action), None) => original
                     .prepare_discovered_original(&row, &page, action, scope, &mut OsCryptoRng)
                     .map(Fetch::Request),
-                ExactRequest::Parent {
-                    proof,
-                    holder_outbox,
-                } => original
+                (
+                    ExactRequest::Parent {
+                        proof,
+                        holder_outbox,
+                    },
+                    _,
+                ) => original
                     .prepare_archive_parent_request_if_needed(
                         &row,
                         (&page, &proof),
@@ -1154,7 +1186,9 @@ async fn fetch_entry(
                         scope,
                         &mut OsCryptoRng,
                     )
-                    .map(|exchange| exchange.map_or(Fetch::Covered, Fetch::Request)),
+                    .map(|exchange| {
+                        exchange.map_or(Fetch::Covered(std::num::NonZeroUsize::MIN), Fetch::Request)
+                    }),
             }
         },
     );
@@ -1173,7 +1207,17 @@ async fn fetch_entry(
         return Some(EntryResult::LocallyBusy);
     };
     let exchange = match fetch {
-        Ok(Fetch::Covered) => return Some(EntryResult::Covered),
+        Ok(Fetch::Covered(count)) => {
+            return Some(
+                if observed_page.is_current_cached()
+                    && !time_remaining(ancestry_deadline, REQUEST).is_zero()
+                {
+                    EntryResult::Covered(count)
+                } else {
+                    EntryResult::Deferred
+                },
+            );
+        }
         Ok(Fetch::Request(exchange)) => exchange,
         Err(V2MemberSaveRefusal::Busy) => {
             #[cfg(test)]

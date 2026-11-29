@@ -1033,6 +1033,26 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
         read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
     ) -> Result<T, MemberReceiverRefusal> {
+        self.try_member_receiver_with_registry(selection, caller, false, read)
+    }
+
+    fn with_governing_receiver<T>(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
+    ) -> Result<T, V2MemberSaveRefusal> {
+        self.try_member_receiver_with_registry(selection, caller, true, read)
+            .map_err(MemberReceiverRefusal::into_member)
+    }
+
+    fn try_member_receiver_with_registry<T>(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        governing_read: bool,
+        read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
+    ) -> Result<T, MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
         self.original
             .require_current(caller)
@@ -1061,11 +1081,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 .ok_or(Refusal::Stale)?;
             let data = runtime.registration_data().ok_or(Refusal::Unavailable)?;
             let node = runtime.node.as_ref().ok_or(Refusal::Unavailable)?;
-            metadata.with_registered_joined_member(
-                data,
-                runtime.registration.as_deref(),
-                selection.original.row,
-                |_, store| {
+            let use_receiver =
+                |_: &crate::store::critical_namespaces::current_layout::V2CurrentLayoutStore,
+                 store: &ServerStore| {
                     node.selected_join_data()
                         .map_err(|_| Refusal::Unavailable)?;
                     if node.original_join_data() != data.selected_data() {
@@ -1096,8 +1114,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         founder: runtime.founder_contact.get().copied(),
                         founder_hint: &runtime.founder_contact,
                     })
-                },
-            )?
+                };
+            let registration = runtime.registration.as_deref();
+            let row = selection.original.row;
+            if governing_read {
+                metadata.with_registered_governing_read(data, registration, row, use_receiver)?
+            } else {
+                metadata.with_registered_joined_member(data, registration, row, use_receiver)?
+            }
         };
         self.original
             .require_current(caller)

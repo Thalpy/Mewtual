@@ -22,7 +22,16 @@ use catcoms_replication::chat::{
 use catcoms_rt::TransportError;
 
 #[cfg(test)]
+thread_local! {
+    static REVIEW_POLL_PROOFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
+    pub(in crate::store) fn review_poll_proofs_for_test(&self) -> usize {
+        REVIEW_POLL_PROOFS.with(std::cell::Cell::get)
+    }
+
     /// Observe only the inert hint through the genuine original receiver.
     /// This supplies no connection, transport handle or authorization.
     pub(in crate::store) fn remembered_founder_peer_for_test(
@@ -406,7 +415,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     ) -> Result<NativeTextReviewHeaderPollStatus, Refusal> {
         use NativeTextReviewHeaderPollStatus as Status;
         let lane = self.dependency_lane().ok();
+        // A routine remote poll cannot make progress without its pinned
+        // founder. Keep the periodic local tip and freeze check even then.
+        if !check_tip && self.knows_founder_route_is_absent(selection, caller, lane.as_ref()) {
+            return Ok(Status::Unavailable);
+        }
         self.with_member_receiver(selection, caller, |source| {
+            #[cfg(test)]
+            REVIEW_POLL_PROOFS.with(|proofs| proofs.set(proofs.get() + 1));
             let (binding, position) = source.review_poll_membership()?;
             let poll = source
                 .store

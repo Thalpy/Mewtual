@@ -2159,7 +2159,37 @@ pub(in crate::store::critical_namespaces::native_registry) struct JoinedConnecti
     pub(in crate::store::critical_namespaces::native_registry) fee: CatalogReadReservation,
 }
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+thread_local! {
+    static BEFORE_GOVERNING_INVENTORY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl MetadataWork {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn after_governing_registry_read_for_test<
+        T,
+    >(
+        hook: Box<dyn FnOnce()>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                BEFORE_GOVERNING_INVENTORY_RECHECK.replace(None);
+            }
+        }
+        assert!(BEFORE_GOVERNING_INVENTORY_RECHECK
+            .replace(Some(hook))
+            .is_none());
+        let _reset = Reset;
+        let output = run();
+        (
+            output,
+            BEFORE_GOVERNING_INVENTORY_RECHECK.with(|slot| slot.borrow().is_none()),
+        )
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn with_registered_joined_member<
         T,
     >(
@@ -2174,6 +2204,42 @@ impl MetadataWork {
             &ServerStore,
         ) -> Result<T, crate::store::V2MemberSaveRefusal>,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        self.with_original_joined_member(original, warm, row, false, run)
+    }
+
+    /// Read one governing request from a continuously held, paid A1
+    /// inventory. The exact row is authenticated once. Its files and A1
+    /// registration are still rechecked before the request can escape.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_registered_governing_read<
+        T,
+    >(
+        &self,
+        original: crate::store::NativeTextJoinedRegistrationData,
+        warm: Option<
+            &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        row: crate::store::NativeTextJoinedRegistryRowData,
+        run: impl FnOnce(
+            &V2CurrentLayoutStore,
+            &ServerStore,
+        ) -> Result<T, crate::store::V2MemberSaveRefusal>,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        self.with_original_joined_member(original, warm, row, true, run)
+    }
+
+    fn with_original_joined_member<T>(
+        &self,
+        original: crate::store::NativeTextJoinedRegistrationData,
+        warm: Option<
+            &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        row: crate::store::NativeTextJoinedRegistryRowData,
+        reuse_a1_read_inventory: bool,
+        run: impl FnOnce(
+            &V2CurrentLayoutStore,
+            &ServerStore,
+        ) -> Result<T, crate::store::V2MemberSaveRefusal>,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
         use crate::store::V2MemberSaveRefusal as Refusal;
         let guard = self.physical.cell.try_lock().map_err(|_| Refusal::Busy)?;
         guard.require_idle().map_err(|_| Refusal::Busy)?;
@@ -2181,6 +2247,15 @@ impl MetadataWork {
             .map_err(|_| Refusal::Unavailable)?;
         let layout = self.physical.current().map_err(|_| Refusal::Unavailable)?;
         let store = layout.checked_store().map_err(|_| Refusal::Unavailable)?;
+        if reuse_a1_read_inventory
+            && store
+                .with_installed_rejoin(|_| Ok(()))
+                .map_err(|_| Refusal::Unavailable)?
+                .is_none()
+        {
+            return self
+                .with_a1_governing_inventory(store, original, warm, row, || run(layout, store));
+        }
         let require_original = || {
             if self
                 .registered_joined_row_in(store, original, warm)
@@ -2195,6 +2270,51 @@ impl MetadataWork {
         require_original()?;
         let result = run(layout, store)?;
         require_original()?;
+        Ok(result)
+    }
+
+    fn with_a1_governing_inventory<T>(
+        &self,
+        store: &ServerStore,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        warm: Option<
+            &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        expected: crate::store::NativeTextJoinedRegistryRowData,
+        run: impl FnOnce() -> Result<T, crate::store::V2MemberSaveRefusal>,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        use crate::store::V2MemberSaveRefusal as Refusal;
+        let inventory = UpgradeInventory::capture(
+            store,
+            self.physical.handler.debit(),
+            self.physical.handler.pool(),
+        )
+        .map_err(|_| Refusal::Unavailable)?;
+        let (row, _) =
+            super::super::super::super::lifecycle::preparation::observe_registered_native_join(
+                store, &inventory, data,
+            )
+            .map_err(|_| Refusal::Unavailable)?;
+        if row != expected {
+            return Err(Refusal::Stale);
+        }
+        require_registered_a1_layout(store, data, warm).map_err(|_| Refusal::Unavailable)?;
+        inventory.require(store).map_err(|_| Refusal::Unavailable)?;
+        let result = run()?;
+        // Authentication above gave a meaning to these original bytes.
+        // A re-open here could accept a different physical row with equal
+        // data. Require the same held inventory, including absent stages.
+        self.require_joined_store()
+            .map_err(|_| Refusal::Unavailable)?;
+        require_registered_a1_layout(store, data, warm).map_err(|_| Refusal::Unavailable)?;
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        BEFORE_GOVERNING_INVENTORY_RECHECK.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        inventory.require(store).map_err(|_| Refusal::Unavailable)?;
         Ok(result)
     }
 
@@ -2690,6 +2810,29 @@ impl MetadataWork {
     ) -> Result<(rename::Metadata, Option<cell::CompletedDebt>), AppError> {
         self.physical.rename_metadata_data(request, rng)
     }
+}
+
+fn require_registered_a1_layout(
+    store: &ServerStore,
+    data: crate::store::NativeTextJoinedRegistrationData,
+    warm: Option<
+        &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+    >,
+) -> Result<(), AppError> {
+    // The originally authenticated A1 row cannot authorize through a
+    // newly installed replacement, even while the A1 index remains named.
+    if store.with_installed_rejoin(|_| Ok(()))?.is_some() || store.has_rejoin_evidence()? {
+        return Err(refused());
+    }
+    if let Some(warm) = warm {
+        if warm.data() != data {
+            return Err(refused());
+        }
+        warm.require(store)?;
+    } else if store.recovered_join_registration_data()? != Some(data) {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 #[cfg(test)]
