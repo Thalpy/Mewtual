@@ -376,8 +376,8 @@ impl ServerStore {
     }
 
     // Acquires the same AD-borrowed canonical and Root guards. Only the
-    // latest governing Add reader can defer full physical validation to its
-    // existing selected Head proof. Never export this unchecked guard.
+    // fixed selected-Head proof readers can defer physical validation to
+    // their complete final proof. Never export this unchecked guard.
     fn acquire_v2_text_current_group<'guard, 'writer>(
         &'guard self,
         admission: &'guard V2TextCurrentAdmission<'writer>,
@@ -411,6 +411,31 @@ impl ServerStore {
 }
 
 impl V2CurrentLayoutStore {
+    /// A retained current Welcome carries its complete physical proof.
+    /// Acquire the original guards once, then verify the selected files
+    /// and the live command before handing it back to the responder.
+    pub(in crate::store) fn read_current_governed_welcome(
+        &self,
+        owner: &V2TextOwnerRef<'_>,
+        fence: &mut PreparedGovernedAddFence,
+        parent: &PreparedV2TextParentCapture,
+        head: TextHeadIdData,
+        require_live: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextSavedJoinResponse, AppError> {
+        let store = self.cached_store()?;
+        if self.governance.as_ref().is_none_or(|g| !g.is_live_cached()) {
+            return Err(refused());
+        }
+        let selected = parent.selected_data().ok_or_else(refused)?;
+        store.with_v2_text_current(owner, |admission| {
+            let guard = store.acquire_v2_text_current_group(admission, parent.resources())?;
+            require_live()?;
+            let response = fence.saved_response_data(&guard, selected, head)?;
+            require_live()?;
+            Ok(response)
+        })
+    }
+
     /// Serve only the already retained latest Add. No response is released
     /// before the full original namespace, selected Head and held archive
     /// have been re-proved under the same guards.

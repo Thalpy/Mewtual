@@ -663,7 +663,23 @@ pub(super) async fn receive_connected_join(
             negative.clone(),
         )
         .await
-        .map_err(|_| refused())?;
+        .map_err(|_error| {
+            #[cfg(feature = "native-chat-test-hooks")]
+            {
+                use catcoms_rt::TransportError;
+                let phase = match _error {
+                    TransportError::Timeout(_) => "timeout",
+                    TransportError::NoResponse => "no response",
+                    TransportError::Busy => "busy",
+                    TransportError::Closed => "closed",
+                    TransportError::Cancelled => "cancelled",
+                    TransportError::Unreachable(_) => "unreachable",
+                    _ => "other",
+                };
+                eprintln!("native Join transport stopped: {phase}");
+            }
+            refused()
+        })?;
     if !authority.authorized() || delivery.len() > CHAT_V2_JOIN_RESPONSE_MAX_BYTES {
         return Err(refused());
     }

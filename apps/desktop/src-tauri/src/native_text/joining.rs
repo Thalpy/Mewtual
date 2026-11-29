@@ -340,12 +340,16 @@ async fn complete(
             .connect_approved_host(&invite, invocation.host, &state.endpoint_dials)
             .await
             .map_err(|_| join_phase_failed("connecting to the approved host"))?;
-        let mut delivery = Some(
-            exchange
-                .receive()
-                .await
-                .map_err(|_| join_phase_failed("receiving the Welcome"))?,
-        );
+        #[cfg(test)]
+        let receive_started = SystemClock.monotonic_ms();
+        let mut delivery = Some(exchange.receive().await.map_err(|_| {
+            #[cfg(test)]
+            eprintln!(
+                "native Join Welcome receive ended after {} ms",
+                SystemClock.monotonic_ms().saturating_sub(receive_started),
+            );
+            join_phase_failed("receiving the Welcome")
+        })?);
         let mut inputs = Some((
             OsCryptoRng,
             Box::new(SystemClock) as Box<dyn catcoms_rt::Clock + Send>,

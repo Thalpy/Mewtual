@@ -288,8 +288,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let store = layout.checked_store()?;
         let p = self.governed_add.as_mut().ok_or_else(refused)?;
         p.require_request(store, packet)?;
-        let (head, _) = p.installed.ok_or_else(refused)?;
-        let selected = p.parent.selected_data().ok_or_else(refused)?;
+        let installed = p.installed.ok_or_else(refused)?;
         let owner = self.owner.borrow_current()?;
         let require_live = || {
             if negative.is_cancelled() {
@@ -297,18 +296,25 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             }
             keys.preflight(&self.origin)
         };
-        store.with_v2_text_current(&owner, |admission| {
-            let guard = store.lock_v2_text_current_group(admission, p.parent.resources())?;
-            require_live()?;
-            let response = if let Some(removal) = &mut p.removal {
-                removal.require_selected(&guard, p.installed.ok_or_else(refused)?)?;
-                p.fence.cached_archived_response_data()?
-            } else {
-                p.fence.saved_response_data(&guard, selected, head)?
-            };
-            require_live()?;
-            Ok(response)
-        })
+        if let Some(removal) = &mut p.removal {
+            p.parent.selected_data().ok_or_else(refused)?;
+            store.with_v2_text_current(&owner, |admission| {
+                let guard = store.lock_v2_text_current_group(admission, p.parent.resources())?;
+                require_live()?;
+                removal.require_selected(&guard, installed)?;
+                let response = p.fence.cached_archived_response_data()?;
+                require_live()?;
+                Ok(response)
+            })
+        } else {
+            layout.read_current_governed_welcome(
+                &owner,
+                &mut p.fence,
+                &p.parent,
+                installed.0,
+                require_live,
+            )
+        }
     }
 
     pub(super) fn install_governed_add(
