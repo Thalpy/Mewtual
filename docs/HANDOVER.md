@@ -137,8 +137,16 @@ recovery can now finish a covered archive claim on the explicit A1 opener.
 The new `range-review-recovery` lane checks that claim, refusal at promotion
 and exposure, and restoration of the same registered recipient. The native
 fixture passed on Windows and Linux at 0a03192c. The later claim-recovery
-changes still need their focused results. Native approval receipts, A2 and
-populated migration remain open.
+checks also passed on Windows and Linux at c89b82e4. Native approval
+receipts, A2 and populated migration remain open.
+
+The first migration test reads an unfiltered ActionV1 snapshot in bounded
+pages and checks each selected locator, original signature bytes and
+encrypted bundle. It refuses a missing index file, an equal-byte file
+replacement during the read, an existing Stage or a concurrent source
+append. The focused Windows test passed. This test-only reader has no
+native entry point or migration writer. Building and selecting a separate,
+fully verified RangesV2 archive remains open.
 
 All five focused App tests passed on the combined Windows build at
 8a1beb54. They cover these two first-admission cases, passive discovery

@@ -2,6 +2,149 @@
 use super::*;
 
 #[test]
+fn indexed_action_v1_migration_reads_exact_bundles_under_one_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("received");
+    std::fs::create_dir(&path).unwrap();
+    let root = HeldDirectory::open(path.clone()).unwrap();
+    let session = acquire_vault_session(temp.path()).unwrap();
+    let pool = CriticalCatalogReadPool::new(4 * INDEXED_DISK_FEE).unwrap();
+    let work = || pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0x1d1338);
+    initialize(&root, &mut rng);
+    let disk = owner(&path, &pool, SharedHistoryDiskQuota::native()).unwrap();
+    let mut originals = (1..=8).map(create).collect::<Vec<_>>();
+    let target = originals[0].id();
+    originals.push(action(
+        9,
+        Body::Edit {
+            create: target,
+            text: "edited".into(),
+        },
+    ));
+    originals.push(action(10, Body::Delete { create: target }));
+    let mut expected = std::collections::BTreeMap::new();
+    for (index, original) in originals.iter().enumerate() {
+        let member = if index < 8 {
+            21 + (index % 2) as u8
+        } else {
+            21
+        };
+        let admission = OwnerFactId::from_bytes([member; 32]);
+        let (record, bytes) = bundle(original, admission, &mut rng);
+        disk.prepare_save(
+            &KEY,
+            record,
+            &bytes,
+            &mut rng,
+            &session,
+            pool.try_reserve(INDEXED_DISK_FEE).unwrap(),
+        )
+        .unwrap()
+        .commit(&disk, &KEY)
+        .unwrap();
+        expected.insert(
+            original.id(),
+            (admission, record.manifest, original.encode(), bytes),
+        );
+    }
+
+    let head_path = path.join(INDEXED_HEAD_NAME);
+    let current = std::fs::read(&head_path).unwrap();
+    let mut page = disk
+        .indexed_action_page(&KEY, None, None, &session, work())
+        .unwrap();
+    loop {
+        for rank in 0..page.rows_data().len() {
+            disk.visit_indexed_action_v1_migration_original(
+                &KEY,
+                &page,
+                rank,
+                &session,
+                |row, signed, sealed| {
+                    let (admission, manifest, original, bundle) =
+                        expected.remove(&row.action).unwrap();
+                    assert_eq!((row.admission, row.manifest), (admission, manifest));
+                    assert_eq!(signed, original.as_slice());
+                    assert_eq!(sealed, bundle.as_slice());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        let Some(cursor) = page.next_cursor() else {
+            break;
+        };
+        page = disk
+            .indexed_action_page(&KEY, Some(cursor), None, &session, work())
+            .unwrap();
+    }
+    assert!(expected.is_empty());
+    assert_eq!(std::fs::read(&head_path).unwrap(), current);
+
+    let (_, head) = disk.indexed_head(&KEY).unwrap();
+    let leaf = root.child(&index_name(head.root.unwrap().page));
+    let exact_leaf = std::fs::read(&leaf).unwrap();
+    std::fs::remove_file(&leaf).unwrap();
+    assert!(disk
+        .visit_indexed_action_v1_migration_original::<()>(
+            &KEY,
+            &page,
+            0,
+            &session,
+            |_, _, _| panic!("a missing selected path cannot supply input"),
+        )
+        .is_err());
+    assert!(!leaf.exists());
+    std::fs::write(&leaf, &exact_leaf).unwrap();
+    let old_leaf = root.child("migration-test-original-leaf.bin");
+    assert!(disk
+        .visit_indexed_action_v1_migration_original(&KEY, &page, 0, &session, |_, _, _| {
+            std::fs::rename(&leaf, &old_leaf).unwrap();
+            std::fs::write(&leaf, &exact_leaf).unwrap();
+            Ok(())
+        },)
+        .is_err());
+    assert_eq!(std::fs::read(&leaf).unwrap(), exact_leaf);
+    assert_eq!(std::fs::read(&old_leaf).unwrap(), exact_leaf);
+    assert_eq!(std::fs::read(&head_path).unwrap(), current);
+    std::fs::remove_file(&old_leaf).unwrap();
+
+    let stage = path.join(STAGE);
+    std::fs::write(&stage, b"unrelated archive work").unwrap();
+    assert!(disk
+        .visit_indexed_action_v1_migration_original::<()>(
+            &KEY,
+            &page,
+            0,
+            &session,
+            |_, _, _| panic!("a staged archive cannot supply migration input"),
+        )
+        .is_err());
+    assert_eq!(std::fs::read(&stage).unwrap(), b"unrelated archive work");
+    std::fs::remove_file(stage).unwrap();
+
+    // Even a valid append while the consumer runs invalidates the snapshot.
+    // The original writer wins, and migration may start a fresh census.
+    let (record, bytes) = bundle(&create(11), OwnerFactId::from_bytes([21; 32]), &mut rng);
+    assert!(disk
+        .visit_indexed_action_v1_migration_original(&KEY, &page, 0, &session, |_, _, _| {
+            disk.prepare_save(
+                &KEY,
+                record,
+                &bytes,
+                &mut rng,
+                &session,
+                pool.try_reserve(INDEXED_DISK_FEE)?,
+            )?
+            .commit(&disk, &KEY)?;
+            Ok(())
+        })
+        .is_err());
+    assert_ne!(std::fs::read(&head_path).unwrap(), current);
+}
+
+#[test]
 fn indexed_archive_relay_advances_during_appends_and_recovers_exact_delayed_offer() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("received");

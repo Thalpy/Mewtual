@@ -120,13 +120,14 @@ jobs:
               'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
               '--test-threads=1',
           ]
-          claims = [
+          focused_tests = [
               'ranges_review_keeps_one_owner_and_rejects_a_plain_range_retry',
               'ranges_review_cold_recovers_only_a_covered_indexed_claim',
               'mounted_ranges_review_recovers_the_original_registered_a1_and_archive',
+              'indexed_action_v1_migration_reads_exact_bundles_under_one_snapshot',
           ]
           focused = os.environ['CHAT_V2_RANGE_SCOPE'] == 'range-review-recovery'
-          command.extend(claims)
+          command.extend(focused_tests)
           if not focused:
               command.extend([
                   'indexed_ranges_v2_', 'ranges_history_physical_',
@@ -135,6 +136,7 @@ jobs:
                   'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
                   'mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog',
                   'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
+                  'mounted_history_discovers_disconnected_originals_and_covers_their_archive',
                   'removed_admission_ranges_',
               ])
           code, summaries, timed_out, _ = guard['run_logged'](
@@ -142,7 +144,7 @@ jobs:
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, len(claims) if focused else 29)
+          guard['validate'](''.join(summaries), code, len(focused_tests) if focused else 31)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
