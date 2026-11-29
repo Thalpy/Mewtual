@@ -1669,7 +1669,8 @@ async fn resume_entry(
             drop(_permit);
             drop(original);
             eprintln!(
-                "chat history row {local:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, result {:?}",
+                "chat history row {:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, result {:?}",
+                Arc::as_ptr(local),
                 checked_at.saturating_sub(selection_started),
                 selected.as_ref().map(Option::is_some),
             );

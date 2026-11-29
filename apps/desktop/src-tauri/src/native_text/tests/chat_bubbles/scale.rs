@@ -16,6 +16,33 @@ async fn native_text_fifty_members_converge_through_one_remaining_bridge() {
     partitioned_members(50).await;
 }
 
+async fn finish_join_startups(
+    startups: &mut tokio::task::JoinSet<()>,
+) -> Result<(), tokio::task::JoinError> {
+    while let Some(finished) = startups.join_next().await {
+        finished?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn scale_acceptance_observes_a_worker_panic_after_the_join_reply() {
+    let (reply, selected) = tokio::sync::oneshot::channel();
+    let (release, parked) = tokio::sync::oneshot::channel();
+    let mut startups = tokio::task::JoinSet::new();
+    startups.spawn(async move {
+        reply.send(()).unwrap();
+        parked.await.unwrap();
+        panic!("startup failed after publishing its reply");
+    });
+    selected.await.unwrap();
+    release.send(()).unwrap();
+    assert!(finish_join_startups(&mut startups)
+        .await
+        .unwrap_err()
+        .is_panic());
+}
+
 async fn partitioned_members(size: usize) {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
@@ -26,6 +53,7 @@ async fn partitioned_members(size: usize) {
     founder.row = found_value(request.await.unwrap());
 
     let mut peers: Vec<(String, PathBuf, Desktop)> = Vec::with_capacity(size - 1);
+    let mut startups = tokio::task::JoinSet::new();
     for index in 0..size - 1 {
         let epoch = (index + 1) as u64;
         let readback = if let Some((_, _, oldest)) = peers.first() {
@@ -39,9 +67,25 @@ async fn partitioned_members(size: usize) {
             .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
             .await;
         let mut peer = Desktop::unlock(&path, None).await;
-        peer.row = timeout(LOCAL_SELECTION, peer.join_founder(&invite, group))
-            .await
-            .unwrap_or_else(|_| panic!("{label} failed to select its signed Welcome"));
+        // Native IPC already returns the selected row before starting its
+        // connected workers. Observe that reply within the same deadline,
+        // even when this machine is hosting all the other peers' workers.
+        let joined = command_after_busy_at(
+            &peer.window,
+            &peer.queue,
+            "join_server",
+            JOIN_BUSY,
+            json!({
+                "inviteHex":invite,"approvedHost":"127.0.0.1","displayName":"Member",
+                "serverName":group,"isDm":false,"allowSwitchboards":false,
+            }),
+            CommandCompletion::Reply(&mut startups),
+        );
+        peer.row = found_value(
+            timeout(LOCAL_SELECTION, joined)
+                .await
+                .unwrap_or_else(|_| panic!("{label} failed to select its signed Welcome")),
+        );
         eprintln!(
             "native scale {size}: {label} selected its Welcome at {} ms",
             SystemClock.monotonic_ms(),
@@ -56,6 +100,11 @@ async fn partitioned_members(size: usize) {
                 .await;
         }
     }
+    // A resolver success must not hide a panic in the remaining work.
+    timeout(LOCAL_SELECTION, finish_join_startups(&mut startups))
+        .await
+        .expect("the connected startup workers finish after their IPC reply")
+        .expect("the connected startup workers finish without a panic");
     let epoch = (size - 1) as u64;
     let head = peers
         .last()

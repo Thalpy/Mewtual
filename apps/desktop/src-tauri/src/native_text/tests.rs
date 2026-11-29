@@ -1633,6 +1633,30 @@ async fn command_after_busy(
     busy: &str,
     input: serde_json::Value,
 ) -> tauri::ipc::InvokeResponse {
+    command_after_busy_at(
+        window,
+        queue,
+        command,
+        busy,
+        input,
+        CommandCompletion::Worker,
+    )
+    .await
+}
+
+enum CommandCompletion<'a> {
+    Worker,
+    Reply(&'a mut tokio::task::JoinSet<()>),
+}
+
+async fn command_after_busy_at(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    busy: &str,
+    input: serde_json::Value,
+    mut completion: CommandCompletion<'_>,
+) -> tauri::ipc::InvokeResponse {
     // A transient admission refusal can precede scheduling or come from the
     // worker. Every retry uses the same original request data.
     let retry_until = SystemClock.monotonic_ms().saturating_add(5_000);
@@ -1640,7 +1664,10 @@ async fn command_after_busy(
         let reply = invite_command(window, command, input.clone());
         let pending = queue.lock().unwrap().pop();
         if let Some(work) = pending {
-            work.await;
+            match &mut completion {
+                CommandCompletion::Worker => work.await,
+                CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
+            }
         }
         match reply.await.unwrap() {
             tauri::ipc::InvokeResponse::Err(error)
@@ -8057,9 +8084,18 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     assert_eq!(fresh["disposition"], "saved-local");
     assert_eq!(fresh["ordinal"], "2");
     assert_ne!(fresh["message_id"], saved["message_id"]);
-    let fixed_page = native_history_request(&window, &restored[0], "0", Some("2"), 8);
-    run(&queue).await;
-    assert_eq!(found_value(fixed_page.await.unwrap()), history);
+    let fixed_page = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        archive_request(
+            &restored[0],
+            serde_json::json!({"start":"0","endExclusive":"2","limit":8}),
+        ),
+    )
+    .await;
+    assert_eq!(fixed_page, history);
     let probe = command_value_after_busy(
         &window,
         &queue,

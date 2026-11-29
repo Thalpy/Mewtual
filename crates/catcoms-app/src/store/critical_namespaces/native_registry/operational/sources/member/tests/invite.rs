@@ -5037,7 +5037,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .open_history_response(&third_selection, reply.unwrap(), &fresh)
                     .unwrap();
                 assert_eq!(available_ui_captures(), before_page, "a parked page retains no native invocation");
-                let refuse_late_history_replacement = |rng: &mut rand_chacha::ChaCha20Rng| {
+                let refuse_late_history_replacement = |read: &mut dyn FnMut() -> Result<(), V2MemberSaveRefusal>| {
                     use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
                     let current = third_dir.path().join("chat-critical-namespaces.bin");
                     let parked = third_dir.path().join("original-history-inventory-for-test");
@@ -5048,18 +5048,21 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             std::fs::rename(&file, held).unwrap();
                             std::fs::write(file, bytes).unwrap();
                         }),
-                        || third_row().prepare_uncovered_discovered_prefix(
-                            &third_selection, &page, 0, fresh.clone(), rng,
-                        ),
+                        read,
                     );
                     assert!(reached, "the checked history read reached its final original-file proof");
                     std::fs::remove_file(&current).unwrap();
                     std::fs::rename(&parked, &current).unwrap();
                     assert!(matches!(result, Err(V2MemberSaveRefusal::Unavailable)));
                 };
+                let refuse_late_request = |rng: &mut rand_chacha::ChaCha20Rng| {
+                    refuse_late_history_replacement(&mut || third_row()
+                        .prepare_uncovered_discovered_prefix(&third_selection, &page, 0, fresh.clone(), rng)
+                        .map(|_| ()));
+                };
                 // Refuse both a real request and an already-covered answer
                 // if the original inventory changes just before handoff.
-                refuse_late_history_replacement(&mut third_rng);
+                refuse_late_request(&mut third_rng);
                 let mut discovered = Vec::new();
                 let mut last_stage = None;
                 let mut prepared_next = None;
@@ -5102,6 +5105,19 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             third_row().advance_discovered_archive(&mut stage, &cancelled, &mut third_rng),
                             Err(V2MemberSaveRefusal::Stale),
                         );
+                        refuse_late_history_replacement(&mut || third_row()
+                            .advance_discovered_archive(&mut stage, &fresh, &mut third_rng)
+                            .map(|_| ()));
+                        assert!(stage.missing_archive_dependency().is_none());
+                        assert_eq!(
+                            third_row().select_discovered_archive_with_admission(
+                                &stage,
+                                &fresh,
+                                &mut third_rng,
+                                || panic!("an unverified advance must never admit a write"),
+                            ),
+                            Err(V2MemberSaveRefusal::Unavailable),
+                        );
                         assert!(third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng).unwrap(),
                             "the already paid local continuation must finish without fetching again");
                         let mut reached = false;
@@ -5137,7 +5153,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     );
                     discovered.push((entry.action, entry.ordinal));
                     if discovered.len() == 2 {
-                        refuse_late_history_replacement(&mut third_rng);
+                        refuse_late_request(&mut third_rng);
                         let (covered, request) = third_row().prepare_uncovered_discovered_prefix(
                             &third_selection, &page, 0, fresh.clone(), &mut third_rng,
                         ).unwrap();

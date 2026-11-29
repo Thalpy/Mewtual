@@ -686,7 +686,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         // must never expose a previous traversal's result as a new ticket.
         ancestors.clear_exact_miss();
         require_current()?;
-        let ready = self.with_member_receiver(selection, caller, |source| {
+        // This slice reads selected dependencies and advances only the
+        // scratch ledger. Keep the authenticated A1 registry files held
+        // through it. The writer still takes its own checked custody.
+        let ready = self.with_held_registry_receiver(selection, caller, |source| {
             if archive_page.is_some()
                 && !source
                     .store
