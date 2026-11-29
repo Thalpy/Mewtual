@@ -143,6 +143,18 @@ boundary and invalidation when a different approval replaces the grant.
 The next focused Windows native run reached the deepest reply's own-outbox
 inventory entry and still missed its selection deadline.
 
+The hosted run at 7f6d53d9 passed nested history on Windows. Linux
+selected the deepest reply and missed one relayed Delete. Linux passed
+the five-client bridge. Windows reached the union and then refused an
+exact archive read with Cancelled during final verification. The two
+governing-request checks at 10154f0a passed on Windows and Linux.
+
+An archive parent's local coverage check and any required fetch now run
+under one checked receiver. A suspended entry with a signed ancestry
+witness still fetches its exact original bytes. Both focused Windows App
+TCP profiles passed, including missing and already selected parents, the
+wrong page, and the unconditional fetch after local coverage.
+
 The next Linux run passed the five-client bridge, warm and cold founder
 history, and linked Stage recovery. Its nested test still missed the
 deepest reply. A focused Windows run with the paid inventory retry also

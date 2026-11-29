@@ -4578,9 +4578,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     &third_selection, &another_page, &missing, false, fresh.clone(), &mut third_rng,
                 ), Err(V2MemberSaveRefusal::Stale)));
                 drop(another_page);
-                let relay = third_row().prepare_archive_parent_request(
-                    &third_selection, &page, &missing, false, fresh.clone(), &mut third_rng,
-                ).unwrap();
+                let relay = third_row().prepare_archive_parent_request_if_needed(
+                    &third_selection, (&page, &missing), (false, true), fresh.clone(), &mut third_rng,
+                ).unwrap().expect("a missing parent needs the exact archive request");
                 let (response, served) = tokio::time::timeout(Duration::from_secs(10), async {
                     tokio::join!(relay.receive(), serve_relay(&mut provider, &mut history_rng))
                 }).await.unwrap();
@@ -4593,6 +4593,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(third_row().advance_discovered_archive(&mut replay, &fresh, &mut third_rng).unwrap());
                 assert!(third_row().select_discovered_archive(&replay, &fresh, &mut third_rng).unwrap().is_some());
                 drop(replay);
+                assert!(third_row().prepare_archive_parent_request_if_needed(
+                    &third_selection, (&page, &missing), (false, true), fresh.clone(), &mut third_rng,
+                ).unwrap().is_none());
+                assert!(third_row().prepare_archive_parent_request_if_needed(
+                    &third_selection, (&page, &missing), (false, false), fresh.clone(), &mut third_rng,
+                ).unwrap().is_some(), "a witnessed replay still needs the signed parent bytes");
                 let relay = third_row().prepare_discovered_original(
                     &third_selection, &page, edit, fresh.clone(), &mut third_rng,
                 ).unwrap();

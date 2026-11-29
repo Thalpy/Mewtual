@@ -1116,7 +1116,6 @@ async fn fetch_entry(
 ) -> Option<EntryResult> {
     let action = planned.request.action();
     let request = planned.request.clone();
-    let channel = source.channel();
     let check_local = planned.expected.is_none();
     let observed_page = page.clone();
     let prepared = with_row_until(
@@ -1147,26 +1146,15 @@ async fn fetch_entry(
                 ExactRequest::Parent {
                     proof,
                     holder_outbox,
-                } => {
-                    if check_local
-                        && original
-                            .selected_archive_target_data(&row, channel, action, &scope)?
-                            .is_some()
-                        && page.is_current_cached()
-                    {
-                        return Ok(Fetch::Covered);
-                    }
-                    original
-                        .prepare_archive_parent_request(
-                            &row,
-                            &page,
-                            &proof,
-                            holder_outbox,
-                            scope,
-                            &mut OsCryptoRng,
-                        )
-                        .map(Fetch::Request)
-                }
+                } => original
+                    .prepare_archive_parent_request_if_needed(
+                        &row,
+                        (&page, &proof),
+                        (holder_outbox, check_local),
+                        scope,
+                        &mut OsCryptoRng,
+                    )
+                    .map(|exchange| exchange.map_or(Fetch::Covered, Fetch::Request)),
             }
         },
     );

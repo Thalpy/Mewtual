@@ -660,6 +660,30 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextJoinedDependencyExchange, V2MemberSaveRefusal> {
+        self.prepare_archive_parent_request_if_needed(
+            selection,
+            (page, dependency),
+            (holder_outbox, false),
+            caller,
+            rng,
+        )?
+        .ok_or(V2MemberSaveRefusal::Failed)
+    }
+
+    /// Check for a durable parent and prepare any remaining fetch under the
+    /// same physical receiver. A suspended child with an exact ancestry
+    /// witness still needs its original bytes, even after an archive hit.
+    pub fn prepare_archive_parent_request_if_needed(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        (page, dependency): (
+            &NativeTextJoinedHistoryPage,
+            &NativeTextJoinedArchiveDependency,
+        ),
+        (holder_outbox, check_coverage): (bool, bool),
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<NativeTextJoinedDependencyExchange>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let HistoryPage::Archive { proof, .. } = &page.page else {
             return Err(Refusal::Stale);
@@ -671,7 +695,32 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             proof: proof.clone(),
             own_author: holder_outbox.then_some(page.query.admission),
         };
-        self.prepare_page_exact(selection, page, dependency.parent, provenance, caller, rng)
+        let channel = page.query.channel;
+        let action = dependency.parent;
+        if !check_coverage {
+            return self
+                .prepare_page_exact(selection, page, action, provenance, caller, rng)
+                .map(Some);
+        }
+        let route = self.capture_page_request(page);
+        let prepared = self.prepare_dependency_if_missing(
+            (route, |source: &ReceiverSource<'_, R>| {
+                source
+                    .store
+                    .selected_shared_history_target(source.history_scope(channel), action)
+                    .map(|value| value.is_some())
+                    .map_err(|_| Refusal::Failed)
+            }),
+            selection,
+            (channel, action),
+            (None, Some(&page.query.signal), provenance),
+            caller,
+            rng,
+        )?;
+        if !page.query.is_current(selection) {
+            return Err(Refusal::Stale);
+        }
+        Ok(prepared)
     }
 
     fn prepare_page_exact(
