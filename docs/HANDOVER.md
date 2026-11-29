@@ -153,6 +153,15 @@ let startup promote the original stage file. Missing Attempt and
 competing Add checks still refused. The verified roster survived a
 second reopen, and the unentered Remove recovery control passed.
 
+First and later Add use the same write order after covering the original
+Welcome response. The focused Windows run passed a real first-Add cut
+after the stage and before the archive. Startup preserved the stage,
+response and original parent without opening the row. An actual later
+Add cut after both files were covered promoted the original stage after
+its missing-response refusal check. The same saved Join request then
+completed and the two-member roster survived cold reopen. The original
+first-Add signed Welcome replay control passed as well.
+
 An admitted founder Join now keeps its original TCP responder through a
 transient local capture refusal. It releases the row before retrying,
 stops with the original request or native session, and enters the App
@@ -163,6 +172,15 @@ exact row, then independently reads the signed Head and epoch from the
 mounted selection. The original deadline still applies. The Windows
 delayed-governing-reply test passed with that readback path. The larger
 scenarios still need to pass their membership and history phases.
+
+At `89085c2d` all four hosted scale scenarios still stopped in
+membership setup. Linux 20, Linux 50 and Windows 50 ended on the
+generic Join refusal. Their logs still lacked the failure phase.
+Windows 20 reached the correct original paid response. It waited
+4.4 seconds for the member row, then selected epoch 12 after the
+original 45-second acceptance deadline. The checked readback had
+correctly observed epoch 11 at the deadline. The split 20- and
+50-member CI lanes can now report their results independently.
 
 After a successful founder outbox scan finds no publication work, the
 worker now waits on a notification plus the existing 15-second fallback.

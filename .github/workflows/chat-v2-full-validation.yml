@@ -389,6 +389,7 @@ jobs:
           elif scope in ('native-founder-restart', 'native-first-add'):
               cases = [
                   ('native-founder-first-add-repair', 'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add', 1),
+                  ('native-founder-first-add-stage-only', 'native_text::tests::native_text_cold_founder_preserves_first_add_stage_without_its_archive', 1),
                   ('native-founder-reservation-recovery', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_first_add_reservation', 1),
                   ('native-founder-first-join-transfer', 'native_text::tests::native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer', 1),
               ]

@@ -1523,6 +1523,12 @@ async fn serve<R: tauri::Runtime>(
                             serve,
                         )
                     }
+                    FirstJoinRefusalCut::Staged { archive_covered } => {
+                        NativeTextColdFounderSource::with_staged_add_refusal_for_test(
+                            archive_covered,
+                            serve,
+                        )
+                    }
                     cut => NativeTextColdFounderSource::with_first_join_refusal_for_test(
                         matches!(cut, FirstJoinRefusalCut::BeforeFence),
                         serve,

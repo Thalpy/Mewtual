@@ -68,6 +68,7 @@ pub(super) enum FirstJoinRefusalCut {
     BeforeFence,
     Reserved,
     LaterReserved,
+    Staged { archive_covered: bool },
     Selected,
 }
 
@@ -4767,9 +4768,11 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             })
         }
         let before = if repair_staged_add {
+            use catcoms_storage::kept::session_id;
             let directory = group_directory(&founder_path, 0).expect("governed founder directory");
             let head = directory.join("head.bin");
-            Some((directory, std::fs::read(&head).unwrap()))
+            let parent_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+            Some((directory, std::fs::read(&head).unwrap(), parent_id))
         } else {
             None
         };
@@ -4863,6 +4866,96 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             );
             assert!(!fence.exists() && !request.exists() && !entry.exists());
             (recovered, main, queue)
+        } else if let Some((directory, parent, parent_id)) = before {
+            use catcoms_storage::kept::session_id;
+            let state = reopened.state::<AppState>();
+            let probe = Arc::new(FirstJoinRefusalProbe {
+                cut: FirstJoinRefusalCut::Staged {
+                    archive_covered: true,
+                },
+                reached: Notify::new(),
+            });
+            *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+            let rejected = command_after_busy(
+                &window,
+                &successor_queue,
+                "join_server",
+                joining::BUSY,
+                join_args.clone(),
+            )
+            .await;
+            refused(rejected);
+            timeout(Duration::from_secs(5), probe.reached.notified())
+                .await
+                .unwrap();
+
+            let pending = successor_path.join("chat-critical-namespaces.joined-pending.bin");
+            original_pending = Some((pending.clone(), std::fs::read(&pending).unwrap()));
+            let close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            drop((close, state));
+            drop((main, reopened));
+            wait_for_first_add_vault_release(&founder_path).await;
+
+            let head = directory.join("head.bin");
+            let response = std::fs::read_dir(&directory)
+                .unwrap()
+                .find_map(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("text.add.response.v2.next."))
+                        .then(|| entry.path())
+                })
+                .expect("the original covered later Add response");
+            let name = response.file_name().unwrap().to_str().unwrap();
+            let stage =
+                directory.join(name.replacen("text.add.response.v2", "text.add.head-stage.v2", 1));
+            let child = std::fs::read(&stage).unwrap();
+            let staged_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+            assert_ne!(child, parent);
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                parent_id
+            );
+            let parked = response.with_extension("held-response");
+            std::fs::rename(&response, &parked).unwrap();
+            {
+                let (blocked, main, queue) = app(founder_path.clone(), None, true);
+                let reply = invoke(&main, "1", SECRET);
+                run(&queue).await;
+                refused(reply.await.unwrap());
+                let state = blocked.state::<AppState>();
+                assert!(state.store.lock().await.is_none());
+                assert!(state.servers.lock().await.is_empty());
+            }
+            wait_for_first_add_vault_release(&founder_path).await;
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                parent_id
+            );
+            assert_eq!(std::fs::read(&stage).unwrap(), child);
+            assert_eq!(
+                session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+                staged_id
+            );
+            assert!(!response.exists());
+            std::fs::rename(parked, response).unwrap();
+
+            let (recovered, main, queue) = app(founder_path.clone(), None, true);
+            unlock_current(&recovered, &main, &queue).await;
+            assert!(!stage.exists());
+            assert_eq!(std::fs::read(&head).unwrap(), child);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                staged_id
+            );
+            (recovered, main, queue)
         } else {
             (reopened, main, queue)
         };
@@ -4900,74 +4993,8 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             .unwrap();
         drop((close, state));
         drop((main, reopened));
-        let repaired = if let Some((directory, parent_bytes)) = before {
-            let head = directory.join("head.bin");
-            let response = std::fs::read_dir(&directory)
-                .unwrap()
-                .find_map(|entry| {
-                    let entry = entry.unwrap();
-                    entry
-                        .file_name()
-                        .to_str()
-                        .is_some_and(|name| name.starts_with("text.add.response.v2.next."))
-                        .then(|| entry.path())
-                })
-                .expect("the covered later Add response");
-            let stage_name = response.file_name().unwrap().to_str().unwrap().replacen(
-                "text.add.response.v2",
-                "text.add.head-stage.v2",
-                1,
-            );
-            let stage = directory.join(stage_name);
-            let new_head = std::fs::read(&head).unwrap();
-            assert_ne!(new_head, parent_bytes);
-            assert!(!stage.exists());
-            // Recreate the physical cut before the durable Head rename.
-            std::fs::rename(&head, &stage).unwrap();
-            std::fs::write(&head, &parent_bytes).unwrap();
-
-            let parked = response.with_extension("held-response");
-            std::fs::rename(&response, &parked).unwrap();
-            {
-                let (blocked, main, queue) = app(founder_path.clone(), None, true);
-                let state = blocked.state::<AppState>();
-                let generation = state
-                    .ui_session_generation
-                    .load(Ordering::SeqCst)
-                    .to_string();
-                let reply = invoke(&main, &generation, SECRET);
-                run(&queue).await;
-                refused(reply.await.unwrap());
-                assert!(state.store.lock().await.is_none());
-            }
-            assert_eq!(std::fs::read(&head).unwrap(), parent_bytes);
-            assert_eq!(std::fs::read(&stage).unwrap(), new_head);
-            assert!(!response.exists());
-            std::fs::rename(parked, response).unwrap();
-
-            timeout(Duration::from_secs(5), async {
-                loop {
-                    match catcoms_storage::vault::acquire_vault_session(&founder_path) {
-                        Ok(vault) => return drop(vault),
-                        Err(catcoms_storage::StorageError::VaultBusy) => {
-                            SystemClock.sleep(Duration::from_millis(20)).await;
-                        }
-                        Err(other) => panic!("the original vault session refused: {other}"),
-                    }
-                }
-            })
-            .await
-            .expect("the failed restore released its original actor lease");
-            Some((stage, head, new_head))
-        } else {
-            None
-        };
         let (reopened, main, queue) = app(founder_path.clone(), None, true);
         unlock_current(&reopened, &main, &queue).await;
-        if let Some((stage, head, exact)) = repaired {
-            assert!(!stage.exists());
-            assert_eq!(std::fs::read(head).unwrap(), exact);
-        }
         let cold_roster = command_value_after_busy(
             &main,
             &queue,
@@ -6053,11 +6080,17 @@ async fn native_text_founder_keeps_original_join_during_table_contention() {
     first_add_welcome_retry(FirstWelcomeCase::CaptureBusy).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_preserves_first_add_stage_without_its_archive() {
+    first_add_welcome_retry(FirstWelcomeCase::StageOnly).await;
+}
+
 #[derive(Clone, Copy)]
 enum FirstWelcomeCase {
     Lock,
     CaptureBusy,
     Staged,
+    StageOnly,
     ColdTransfer,
     Reserved { request_unlinked: bool },
 }
@@ -6214,6 +6247,74 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
     .unwrap()
     .unwrap();
     let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+    if matches!(case, FirstWelcomeCase::StageOnly) {
+        use catcoms_storage::kept::session_id;
+
+        let directory = first_add_fixture_directory(&path, 0).unwrap();
+        let head = directory.join("head.bin");
+        let stage = directory.join("text.add.head-stage.v2");
+        let response = directory.join("text.add.response.v2");
+        let parent = std::fs::read(&head).unwrap();
+        let parent_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+        let archives = || {
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| {
+                    name.to_str()
+                        .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+                })
+                .count()
+        };
+        let prior_archives = archives();
+        let probe = Arc::new(FirstJoinRefusalProbe {
+            cut: FirstJoinRefusalCut::Staged {
+                archive_covered: false,
+            },
+            reached: Notify::new(),
+        });
+        *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+        assert!(matches!(send().await, Err(TransportError::NoResponse)));
+        timeout(Duration::from_secs(5), probe.reached.notified())
+            .await
+            .unwrap();
+
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(client);
+        drop((close, state));
+        drop((main, founder_app));
+        wait_for_first_add_vault_release(&path).await;
+        assert_eq!(archives(), prior_archives);
+        assert_eq!(std::fs::read(&head).unwrap(), parent);
+        let original_stage = std::fs::read(&stage).unwrap();
+        let stage_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+        let original_response = std::fs::read(&response).unwrap();
+        {
+            let (blocked, window, queue) = app(path.clone(), None, true);
+            let answer = invoke(&window, "1", SECRET);
+            run(&queue).await;
+            refused(answer.await.unwrap());
+            let state = blocked.state::<AppState>();
+            assert!(state.store.lock().await.is_none());
+            assert!(state.servers.lock().await.is_empty());
+        }
+        assert_eq!(archives(), prior_archives);
+        assert_eq!(std::fs::read(&head).unwrap(), parent);
+        assert_eq!(
+            session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+            parent_id
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), original_stage);
+        assert_eq!(
+            session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+            stage_id
+        );
+        assert_eq!(std::fs::read(&response).unwrap(), original_response);
+        return;
+    }
     let original = if matches!(case, FirstWelcomeCase::CaptureBusy) {
         let probe = Arc::new(FounderJoinCaptureProbe {
             before: AdmissionBarrier::new(),

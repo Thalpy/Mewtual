@@ -56,6 +56,16 @@ impl NativeTextColdFounderSource {
         Self::with_first_join_cut_for_test(FirstJoinCut::LaterReserved, run)
     }
 
+    /// Stop an actual Add after covering its unselected Head, with or
+    /// without the exact signed archive that it names.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_staged_add_refusal_for_test<T>(
+        archive_covered: bool,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        PreparedColdGovernedAdd::with_staged_refusal_for_test(archive_covered, run)
+    }
+
     #[cfg(feature = "native-chat-test-hooks")]
     fn with_first_join_cut_for_test<T>(cut: FirstJoinCut, run: impl FnOnce() -> T) -> (T, bool) {
         struct Reset;

@@ -629,10 +629,12 @@ new requests for that exact context, even when removal arrives during the local
 retry journal write.
 The warm founder covers the exact Remove intent and SDK entry before SDK
 work, then covers the original SDK outcome and Header attempt before signing.
-Remove covers its unselected Head stage before writing the signed archive
-named by that stage. Startup can locate the exact signed archive once it
-is durable and can preserve an incomplete stage if that archive is missing.
-Both writers recheck the original stage and archive around selection.
+The warm and recovered Add and Remove writers cover the unselected Head
+stage before writing the signed archive it names. Startup can locate the
+exact signed archive once it is durable and preserves an incomplete stage
+if that archive is missing. The writers recheck both original files
+around selection. Add covers the original signed Welcome response
+before either of these files.
 Add and Remove share the exact-file Head replacement under the original
 Current writer. A lost reply after Head replacement can finish the same
 cached Core and MLS selection. A local refusal before SDK or header signature

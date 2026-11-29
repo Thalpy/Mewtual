@@ -19,6 +19,50 @@ mod cold;
 mod header;
 pub(in crate::store) use cold::PreparedColdGovernedAdd;
 
+#[cfg(feature = "native-chat-test-hooks")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddStageCut {
+    StageOnly,
+    CompleteStage,
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+thread_local! {
+    static REFUSE_STAGED_ADD: std::cell::Cell<Option<AddStageCut>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+fn refuse_staged_add_for_test(cut: AddStageCut) -> Result<(), AppError> {
+    if REFUSE_STAGED_ADD.get() == Some(cut) {
+        REFUSE_STAGED_ADD.set(None);
+        return Err(refused());
+    }
+    Ok(())
+}
+
+impl PreparedColdGovernedAdd {
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub(in crate::store) fn with_staged_refusal_for_test<T>(
+        archive_covered: bool,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFUSE_STAGED_ADD.set(None);
+            }
+        }
+        let cut = if archive_covered {
+            AddStageCut::CompleteStage
+        } else {
+            AddStageCut::StageOnly
+        };
+        assert!(REFUSE_STAGED_ADD.replace(Some(cut)).is_none());
+        let _reset = Reset;
+        (run(), REFUSE_STAGED_ADD.get().is_none())
+    }
+}
+
 /// File custody is cached immediately after creation and survives errors or
 /// interruption. Retrying this owner can append only its own verified prefix.
 pub(in crate::store) struct PreparedGovernedAddFence {

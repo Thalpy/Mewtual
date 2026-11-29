@@ -761,15 +761,21 @@ impl PreparedColdGovernedAdd {
                             if self.stage_parent.is_none() {
                                 require_archive()?;
                                 require_native()?;
-                                for (index, name) in ADD_STAGES.iter().enumerate() {
+                                for (index, name) in
+                                    ADD_STAGES[..Stage::Head as usize].iter().enumerate()
+                                {
                                     let path = add_stage_path(target, name, None)?;
                                     self.controls[index]
                                         .as_mut()
                                         .ok_or_else(refused)?
                                         .require_covered(&path)?;
                                 }
-                                prepared.record.require_covered(&prepared.path)?;
                             }
+                            prepared.record.require_covered(&prepared.path)?;
+                            self.controls[Stage::Head as usize]
+                                .as_mut()
+                                .ok_or_else(refused)?
+                                .require_covered(&stage)?;
                             scope.require_live_cached(self.parent)
                         },
                     )?;
@@ -876,17 +882,22 @@ impl PreparedColdGovernedAdd {
         self.require_stage_inventory(scope, through)?;
         let directory = scope.directory_data();
         for (index, name) in ADD_STAGES[..=through as usize].iter().enumerate() {
+            let path = add_stage_path(directory.0, name, self.stage_parent)?;
+            let record = self.controls[index].as_mut().ok_or_else(refused)?;
+            record.cover_named(&path, CAPS[index], directory)?;
             if index == Stage::Head as usize {
+                // The covered unselected Head locates the signed archive,
+                // but startup and the rename still require both exact files.
+                #[cfg(feature = "native-chat-test-hooks")]
+                refuse_staged_add_for_test(AddStageCut::StageOnly)?;
                 let archive = self.archive.as_mut().ok_or_else(refused)?;
                 archive
                     .record
                     .cover_named(&archive.path, archive::MAX_BYTES, directory)?;
+                record.require_covered(&path)?;
+                #[cfg(feature = "native-chat-test-hooks")]
+                refuse_staged_add_for_test(AddStageCut::CompleteStage)?;
             }
-            let path = add_stage_path(directory.0, name, self.stage_parent)?;
-            self.controls[index]
-                .as_mut()
-                .ok_or_else(refused)?
-                .cover_named(&path, CAPS[index], directory)?;
         }
         scope.require_live_cached(self.parent)
     }
