@@ -477,7 +477,17 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
     } else {
         None
     };
-    let mut ui = Some(founding::ui_capture(state, call.generation, &call.target).await?);
+    let mut ui = Some(
+        founding::ui_capture(state, call.generation, &call.target)
+            .await
+            .map_err(|error| {
+                if error == founding::BUSY {
+                    BUSY.to_owned()
+                } else {
+                    error
+                }
+            })?,
+    );
     let mut founder = None;
     let mut joined = None;
     let result = {
@@ -499,12 +509,20 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
             }
         }
     };
-    result.map_err(str::to_owned)?;
+    result.map_err(|error| match error {
+        founding::BUSY | membership::BUSY => BUSY.to_owned(),
+        _ => error.to_owned(),
+    })?;
     match (&call.selection, founder, joined) {
         (server_table::NativeSelection::Founder(_), Some(original), _) => {
             Ok(Preparation::Founder(original))
         }
         (server_table::NativeSelection::Joined(row), _, Some(original)) => {
+            // The App captured the original command, but another worker
+            // still owns its physical metadata slot. No read was admitted.
+            if original.is_capture_busy_cached() {
+                return Err(BUSY.to_owned());
+            }
             Ok(Preparation::Joined(original, row.clone()))
         }
         _ => Err(STALE.to_owned()),

@@ -651,28 +651,6 @@ fn native_history_request(
     native_history_request_with_reply(window, found, start, end, limit, false)
 }
 
-fn native_received_request(
-    window: &tauri::WebviewWindow<MockRuntime>,
-    found: &serde_json::Value,
-) -> Reply {
-    let mut request = request(window, "1", SECRET);
-    request.cmd = "get_message_page".into();
-    request.body = InvokeBody::Json(serde_json::json!({
-        "server": found["server"],
-        "channel": found["channel"],
-        "expectedContext": found["context"],
-        "receivedAction": hex::encode([249; 32]),
-    }));
-    let (tx, rx) = oneshot::channel();
-    let view: &tauri::Webview<MockRuntime> = window.as_ref();
-    view.clone().on_message(
-        request,
-        Box::new(move |_, _, result, _, _| {
-            let _ = tx.send(result);
-        }),
-    );
-    rx
-}
 fn native_history_request_with_reply(
     window: &tauri::WebviewWindow<MockRuntime>,
     found: &serde_json::Value,
@@ -5826,10 +5804,32 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         .data()
         .instance;
     let original_publication = assert_joined_connected_workers(&state, id).await;
-    let probe = native_received_request(&joiner_window, &original);
-    run(&joiner_queue).await;
+    let received_probe = serde_json::json!({
+        "server": original["server"],
+        "channel": original["channel"],
+        "expectedContext": original["context"],
+        "receivedAction": hex::encode([249; 32]),
+    });
+    if !block_delete_archive {
+        let occupied = hold_vault_metadata(&state).await;
+        let probe = invite_command(&joiner_window, "get_message_page", received_probe.clone());
+        run(&joiner_queue).await;
+        assert!(matches!(
+            probe.await.unwrap(),
+            tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)
+        ));
+        drop(occupied);
+    }
+    let probe = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        received_probe,
+    )
+    .await;
     assert_eq!(
-        found_value(probe.await.unwrap()),
+        probe,
         serde_json::json!({"backend":"text-v2","scope":"received-live","item":null})
     );
     let archive_request = |row: &serde_json::Value, payload: serde_json::Value| {

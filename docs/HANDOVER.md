@@ -75,6 +75,13 @@ completed. That run failed later on an archive read after reconnect. A
 repeat stopped on a native retryable invitation response. Those broader
 failure paths still need diagnosis.
 
+History reads now report actual joined metadata and command-capture
+contention using the same Busy result the renderer already retries. The
+native fixture held the original metadata slot, then read successfully
+after releasing it with the same row and context. That run still failed
+later after reconnect, when the joined archive lookup returned Cancelled.
+The current evidence does not identify which original proof retired.
+
 The newest warm Add reply uses its already retained bytes and a full
 selected Head proof before release. The focused App TCP test refused a
 wrong proof and an equal-byte replacement Head, then succeeded on the
@@ -133,6 +140,8 @@ does not start that interval. After it expires, the normal peer rotation
 can check again, including when a remote provider restarted on the same
 connection. The focused Windows App TCP test covered the exact timing
 boundary and invalidation when a different approval replaces the grant.
+The next focused Windows native run reached the deepest reply's own-outbox
+inventory entry and still missed its selection deadline.
 
 The next Linux run passed the five-client bridge, warm and cold founder
 history, and linked Stage recovery. Its nested test still missed the
