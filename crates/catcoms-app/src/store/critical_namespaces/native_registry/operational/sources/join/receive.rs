@@ -875,6 +875,48 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         })
     }
 
+    /// Exercise normal local ancestry against this physical archive with an
+    /// empty test outbox. Count the times a real miss reaches that outbox.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn check_local_archive_ancestry_for_test(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<(Option<V2OrdinaryReceiveStatus>, usize), V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        self.with_member_receiver(selection, caller, |source| {
+            let mut paid = source.fresh_ledger(channel, ReceiverView::Live)?;
+            let verifier = source
+                .prefix
+                .selected_member_verifier()
+                .map_err(|_| Refusal::Unavailable)?;
+            let retired = source
+                .prefix
+                .retired_history_data()
+                .iter()
+                .collect::<Vec<_>>();
+            let mut outbox_reads = 0;
+            let status = replay_local_member_dependencies(
+                std::slice::from_ref(&action),
+                (verifier, &retired, &mut paid.ledger, &paid.view),
+                RECEIVE_WORK,
+                (source.store, source.history_scope(channel)),
+                |_| {
+                    outbox_reads += 1;
+                    Ok(None)
+                },
+                || {
+                    self.original
+                        .require_current(caller)
+                        .map_err(|_| Refusal::Cancelled)
+                },
+            )?;
+            Ok((status, outbox_reads))
+        })
+    }
+
     /// Find one exact selected own original for dependency catch-up. A
     /// request handler still needs a distinct current sealed response and
     /// the original requesting peer's authenticated scope.

@@ -152,6 +152,8 @@ A separate real interruption after the warm writer covered both files
 let startup promote the original stage file. Missing Attempt and
 competing Add checks still refused. The verified roster survived a
 second reopen, and the unentered Remove recovery control passed.
+The focused founder restart lane passed on Linux and Windows at
+`404446d5`.
 
 First and later Add use the same write order after covering the original
 Welcome response. The focused Windows run passed a real first-Add cut
@@ -160,7 +162,8 @@ response and original parent without opening the row. An actual later
 Add cut after both files were covered promoted the original stage after
 its missing-response refusal check. The same saved Join request then
 completed and the two-member roster survived cold reopen. The original
-first-Add signed Welcome replay control passed as well.
+first-Add signed Welcome replay control passed as well. The first-Add
+lane passed on Linux and Windows at `ffe4c99d`.
 
 An admitted founder Join now keeps its original TCP responder through a
 transient local capture refusal. It releases the row before retrying,
@@ -185,6 +188,44 @@ Windows 20 reached the correct original paid response. It waited
 original 45-second acceptance deadline. The checked readback had
 correctly observed epoch 11 at the deadline. The split 20- and
 50-member CI lanes can now report their results independently.
+
+At `af518b25` the Linux 20-member case enrolled every peer, saved
+independent replies during the split and reached the pre-bridge
+absence check. The fixture treated a transient Busy from that
+checked read as a failure. Windows 20 stopped while receiving the
+Welcome for member 11. The founder entered that handler and it
+cancelled after 7.2 seconds of handler work. This did not identify
+the caller's specific transport error. In both 50-member cases the
+worker applied the requested epoch within the deadline. The fixture's
+separately queued physical read expired before it could prove it.
+The Linux case reached epoch 20 and the Windows case reached epoch 11.
+
+The follow-up scale fixture reads the exact signed position under the
+worker's original row permit after a successful apply. It accepts that
+proof only for the same row and UI generation, within the original cutoff.
+The pre-bridge and final reads retry a typed Busy within their existing
+local selection window. The native membership fixtures use one founder
+and one joined row in a vault. At `ffe4c99d`, membership CI on both Linux
+and Windows failed both fixtures because each tried to found two servers
+in one vault. The single-founder profile still refuses the second Found.
+That Windows run also missed the deepest offline reply in the nested
+history test after selecting the other expected changes.
+
+The Linux five-client history lane passed at `43b193e2`. The Windows
+five-client bridge missed one signed original after fetching two of
+its ancestors. Its last target attempt retired at the acceptance
+cut. The Windows nested-history case selected the own Delete but
+missed the deepest reply and the carried Edit and Delete. Both
+remain open for repeatable acceptance.
+
+The history inventory worker now keeps listening for the original paid
+page to its ten-second TCP bound. Some previous waits ended at three
+seconds while the original request and its slot remained active. The
+ancestor walk checks the selected archive first and only tries the local
+outbox after a verified miss or when the archive is unmounted. Temporary
+archive pressure preserves the paid replay under its original deadline,
+including a pre-write refusal during the final dependency check. Damaged
+or ambiguous selected history still fails the check.
 
 After a successful founder outbox scan finds no publication work, the
 worker now waits on a notification plus the existing 15-second fallback.

@@ -100,6 +100,8 @@ pub(super) struct NativeMemberWork {
     pub(super) worker_generation: AtomicU64,
     #[cfg(test)]
     pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
+    #[cfg(test)]
+    pub(super) governing_readback: StdMutex<Option<GoverningReadback>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
@@ -111,6 +113,20 @@ pub(super) struct GoverningSelection {
     pub(super) generation: u64,
     pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
     pub(super) selected_at: u64,
+}
+
+#[cfg(test)]
+pub(super) struct GoverningReadback {
+    pub(super) generation: u64,
+    pub(super) epoch: u64,
+    pub(super) answer: tokio::sync::oneshot::Sender<GoverningReadbackProof>,
+}
+
+#[cfg(test)]
+pub(super) struct GoverningReadbackProof {
+    pub(super) generation: u64,
+    pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    pub(super) checked_at: u64,
 }
 
 const MAX_UNSETTLED_ARCHIVE_CHANGES: usize = 8;
@@ -135,6 +151,8 @@ impl NativeMemberWork {
             worker_generation: AtomicU64::new(0),
             #[cfg(test)]
             last_governing_selection: tokio::sync::watch::Sender::new(None),
+            #[cfg(test)]
+            governing_readback: StdMutex::new(None),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),

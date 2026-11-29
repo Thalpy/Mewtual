@@ -38,6 +38,8 @@ connection generation and cancellation custody through lower retirement.
 The desktop waits for the existing ten-second transport bound. Dropping
 its waiter earlier would leave paid network and responder work outstanding.
 Exact history, history inventory and discovery each keep their own slot.
+For a history inventory page the desktop also waits for the original
+exchange up to the existing ten-second transport bound.
 Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
 The original founder uses these same pages once the requester proves its
 current Admission and actual Noise peer in the signed Discovery exchange.

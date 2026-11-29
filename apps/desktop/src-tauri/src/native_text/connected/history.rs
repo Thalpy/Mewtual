@@ -4,9 +4,9 @@ use super::*;
 use catcoms_app::store::{
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
     NativeTextJoinedDependencyExchange, NativeTextJoinedDependencyResponse,
-    NativeTextJoinedHistoryPage, NativeTextReviewApprovalStatus, NativeTextReviewHeaderPollStatus,
-    NativeTextReviewHeaderStatus, MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES,
-    NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+    NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
+    NativeTextReviewApprovalStatus, NativeTextReviewHeaderPollStatus, NativeTextReviewHeaderStatus,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 use catcoms_replication::chat::{owner_bodies::ReviewStreamEntryId, ActionId};
 use catcoms_rt::TransportError;
@@ -914,6 +914,14 @@ async fn turn_exact(
     }
 }
 
+pub(in crate::native_text) async fn receive_history_inventory(
+    exchange: NativeTextJoinedHistoryExchange,
+) -> Result<Result<NativeTextJoinedHistoryResponse, TransportError>, tokio::time::error::Elapsed> {
+    // The lower transport keeps this inventory slot charged through its own
+    // deadline. Keep listening for the original reply while it can still arrive.
+    tokio::time::timeout(catcoms_rt::REQUEST_TIMEOUT, exchange.receive()).await
+}
+
 async fn scan_inventory(
     state: &AppState,
     source: &Arc<Source>,
@@ -995,7 +1003,7 @@ async fn scan_inventory(
             return None;
         }
     };
-    let requested = tokio::time::timeout(REQUEST, exchange.receive()).await;
+    let requested = receive_history_inventory(exchange).await;
     if matches!(&requested, Ok(Err(TransportError::Busy))) {
         sweep.due = SystemClock
             .monotonic_ms()
@@ -1472,6 +1480,9 @@ async fn resume_entry(
                 local.settle_archive_change(action, target);
                 ReplayOutcome::Selected(target)
             }
+            // Busy is a pre-write refusal. Preserve the same paid replay and
+            // reserved change through the existing deadline.
+            Err(V2MemberSaveRefusal::Busy) => return (work, None),
             other => {
                 #[cfg(test)]
                 eprintln!(

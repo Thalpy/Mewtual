@@ -333,12 +333,9 @@ impl ServerStore {
         action: ActionId,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
         self.with_selected_shared_history(scope, Some(action), |disk, _, key, pool| {
-            disk.read_ancestor(
-                key,
-                action,
-                &self._session,
-                pool.try_reserve(disk.disk_fee())?,
-            )
+            let payment =
+                pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
+            disk.read_ancestor(key, action, &self._session, payment)
         })
     }
 
@@ -422,7 +419,17 @@ impl ServerStore {
             return Err(denied());
         }
         self.validate_mounted_governance_layout()?;
-        let slot = self.shared_history_mount.try_lock().map_err(|_| denied())?;
+        let slot = self
+            .shared_history_mount
+            .try_lock()
+            .map_err(|error| match error {
+                // A local dependency may be retried after this mount's current
+                // turn. Ambiguous or invalid archive state stays a refusal.
+                std::sync::TryLockError::WouldBlock if local_ancestor.is_some() => {
+                    AppError::ChatV2ArchiveBusy
+                }
+                _ => denied(),
+            })?;
         let mounted = slot.as_ref().ok_or_else(denied)?;
         mounted.require(self)?;
         if mounted

@@ -3,6 +3,9 @@ mod contact_recovery;
 mod discovery;
 mod history;
 
+#[cfg(test)]
+pub(super) use history::receive_history_inventory;
+
 use super::*;
 use catcoms_app::store::{
     NativeTextFounderMemberPublication, NativeTextFounderMemberPublicationReceipt,
@@ -940,6 +943,8 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             continue;
         };
         let caller = source.negative();
+        #[cfg(test)]
+        let original = (source.generation, source.member_work.clone());
         let result = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             let result = prepared.apply_governing_response_with_removal(
@@ -948,25 +953,44 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 &caller,
                 &mut OsCryptoRng,
             );
+            #[cfg(test)]
+            if let Ok((selected, removed)) = result {
+                let (generation, work) = original;
+                work.last_governing_selection.send_replace(Some(
+                    server_table::GoverningSelection {
+                        generation,
+                        position: selected,
+                        selected_at: SystemClock.monotonic_ms(),
+                    },
+                ));
+                let waiting = work.governing_readback.lock().unwrap().take_if(|request| {
+                    !removed
+                        && request.generation == generation
+                        && request.epoch == selected.1
+                        && !request.answer.is_closed()
+                });
+                if let Some(request) = waiting {
+                    // Durable apply has released its App locks. The fixture
+                    // asks for a fresh physical read while the same native
+                    // row permit is still held, without queueing another turn.
+                    if let Ok(position) =
+                        prepared.checked_governing_position_for_test(&row, &caller)
+                    {
+                        if position == selected {
+                            let _ = request.answer.send(server_table::GoverningReadbackProof {
+                                generation,
+                                position,
+                                checked_at: SystemClock.monotonic_ms(),
+                            });
+                        }
+                    }
+                }
+            }
             (result, response)
         })
         .await;
         #[cfg(test)]
-        {
-            // Wake the exact row's fixture as soon as durable apply returns.
-            // The normal renderer event can still wait on UI and Store guards.
-            if let Ok((Ok((selected, _)), _)) = &result {
-                source
-                    .member_work
-                    .last_governing_selection
-                    .send_replace(Some(server_table::GoverningSelection {
-                        generation: source.generation,
-                        position: *selected,
-                        selected_at: SystemClock.monotonic_ms(),
-                    }));
-            }
-            governing_trace(source, "apply", apply_start, &result);
-        }
+        governing_trace(source, "apply", apply_start, &result);
         match result {
             Ok((Ok((_selected, removed)), _)) => {
                 source.notify_membership(app, &state, removed).await;

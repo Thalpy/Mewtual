@@ -123,13 +123,14 @@ jobs:
               'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
               'mounted_history_discovers_disconnected_originals_and_covers_their_archive',
               'removed_admission_ranges_',
+              'shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticated_wal',
           ]
           code, summaries, timed_out, _ = guard['run_logged'](
               'range-and-relay', command, directory, limit=75 * 60,
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, 27)
+          guard['validate'](''.join(summaries), code, 28)
           PY
       - uses: actions/upload-artifact@v4
         if: always()

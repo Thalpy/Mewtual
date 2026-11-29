@@ -229,7 +229,11 @@ impl SharedHistoryDisk {
         payment.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
         let _lease = session.retain_for_physical_work();
-        let _gate = self.gate.try_lock().map_err(|_| refused())?;
+        let _gate = self.gate.try_lock().map_err(|error| match error {
+            // A publication can briefly hold the disk gate outside the mount.
+            std::sync::TryLockError::WouldBlock if local_ancestor => AppError::ChatV2ArchiveBusy,
+            _ => refused(),
+        })?;
         self.directory.require()?;
         if self.indexed.is_some() {
             let mut pending = self.indexed_pending_action(key)?;

@@ -7,13 +7,17 @@ use catcoms_rt::PeerId;
 use serde_json::{json, Value};
 use tauri::Listener;
 
-const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 const LOCAL_SELECTION: Duration = Duration::from_secs(45);
 const BRIDGE_SELECTION: Duration = Duration::from_secs(90);
 
 mod governing;
 mod scale;
 type Original = (OwnerFactId, [u8; 32]);
+
+struct ArmedGoverningReadback {
+    original: std::sync::Weak<server_table::NativeMemberWork>,
+    readback: oneshot::Receiver<server_table::GoverningReadbackProof>,
+}
 
 struct Desktop {
     app: tauri::App<MockRuntime>,
@@ -115,10 +119,42 @@ impl Desktop {
         .unwrap()
     }
 
+    async fn arm_governing_readback(&self, epoch: u64) -> ArmedGoverningReadback {
+        let state = self.app.state::<AppState>();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let source = self.installed_source(&state, generation).await;
+        let (answer, readback) = oneshot::channel();
+        let prior = source
+            .member_work()
+            .governing_readback
+            .lock()
+            .unwrap()
+            .replace(server_table::GoverningReadback {
+                generation,
+                epoch,
+                answer,
+            });
+        assert!(prior.is_none_or(|waiting| waiting.answer.is_closed()));
+        ArmedGoverningReadback {
+            original: Arc::downgrade(source.member_work()),
+            readback,
+        }
+    }
+
     async fn await_epoch(
         &self,
         peer_label: &str,
         epoch: u64,
+    ) -> catcoms_replication::chat::owner_header::OwnerHeaderId {
+        self.await_epoch_with_readback(peer_label, epoch, None)
+            .await
+    }
+
+    async fn await_epoch_with_readback(
+        &self,
+        peer_label: &str,
+        epoch: u64,
+        readback: Option<ArmedGoverningReadback>,
     ) -> catcoms_replication::chat::owner_header::OwnerHeaderId {
         use connected::JoinedCaptureRefusal;
         use V2MemberSaveRefusal as Refusal;
@@ -140,7 +176,24 @@ impl Desktop {
                 wake.borrow()
                     .filter(|observation| observation.generation == generation)
             };
-        let selected = timeout(remaining(), async {
+        let worker_checked = async {
+            if let Some(witness) =
+                readback.filter(|witness| witness.original.ptr_eq(&Arc::downgrade(original)))
+            {
+                if let Ok(proof) = witness.readback.await {
+                    if proof.generation == generation
+                        && proof.position.1 == epoch
+                        && proof.checked_at <= deadline
+                        && !source.negative().is_cancelled()
+                    {
+                        eprintln!("{peer_label} independently checked epoch {epoch} at {} ms on the apply turn", proof.checked_at);
+                        return proof.position.0;
+                    }
+                }
+            }
+            std::future::pending().await
+        };
+        let inspect = async {
             loop {
                 // Only clear wakes that precede this inspection. An apply
                 // during the proof wakes another checked read immediately.
@@ -196,8 +249,21 @@ impl Desktop {
                     _ = SystemClock.sleep(Duration::from_millis(fallback)) => {}
                 }
             }
+        };
+        let selected = timeout(remaining(), async {
+            tokio::select! {
+                biased;
+                head = worker_checked => head,
+                head = inspect => head,
+            }
         })
         .await;
+        // Dropping the raced receiver retires an unclaimed test request.
+        original
+            .governing_readback
+            .lock()
+            .unwrap()
+            .take_if(|request| request.answer.is_closed());
         if let Ok(head) = selected {
             return head;
         }
@@ -683,6 +749,40 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
         ),
     );
     joined.require_founder_outbox_only(founder_peer).await;
+
+    use catcoms_replication::chat::{ActionState, V2OrdinaryReceiveStatus};
+    for (id, expected) in [
+        (
+            create,
+            (
+                Some(V2OrdinaryReceiveStatus::Retained(ActionState::Valid)),
+                0,
+            ),
+        ),
+        (ActionId::from_bytes([0xa5; 32]), (None, 1)),
+    ] {
+        let actual = timeout(LOCAL_SELECTION, async {
+            loop {
+                match joined
+                    .inspect_joined(move |prepared, row, channel, scope| {
+                        if prepared.is_capture_busy_cached() {
+                            return Err(V2MemberSaveRefusal::Busy);
+                        }
+                        prepared.check_local_archive_ancestry_for_test(&row, channel, id, &scope)
+                    })
+                    .await
+                {
+                    Err(V2MemberSaveRefusal::Busy) => {
+                        SystemClock.sleep(Duration::from_millis(100)).await
+                    }
+                    checked => return checked.expect("the local archive replay was checked"),
+                }
+            }
+        })
+        .await
+        .expect("the local archive replay completed");
+        assert_eq!(actual, expected);
+    }
     let edit = founder
         .save(
             "edit_message",

@@ -686,54 +686,56 @@ fn replay_local_member_original(
     saved_dependency: &mut impl FnMut(ActionId) -> Result<Option<MemberSavedOriginal>, Refusal>,
     require_current: &mut impl FnMut() -> Result<(), Refusal>,
 ) -> Result<Option<V2OrdinaryReceiveStatus>, Refusal> {
-    let own = saved_dependency(id)?;
     require_current()?;
-    if let Some(saved) = own
-        .as_ref()
-        .filter(|saved| verifier.admission(saved.receipt().admission).is_ok())
-    {
-        let action = saved.action();
-        if action.id() != id || &action.spec().realm != ledger.realm() {
-            return Err(Refusal::Stale);
-        }
-        return verifier
-            .replay_current_outbox_ancestor(
-                ledger,
-                view,
-                (action, saved.receipt().admission),
-                retired,
-                work,
-            )
-            .map(Some)
-            .map_err(receive_ledger_refusal);
-    }
-    if !store
+    // A selected archive record already supplies this ancestor's exact
+    // original. It is also the only source for a removed author's history.
+    // An archive error cannot establish a miss or recover a pending writer.
+    if store
         .has_mounted_shared_history()
         .map_err(|_| Refusal::Busy)?
     {
-        return Ok(None);
+        let archived = store
+            .read_selected_shared_history_ancestor(scope, id)
+            .map_err(local_archive_read_refusal)?;
+        require_current()?;
+        if let Some(archived) = archived {
+            let action = archived.original.action();
+            if action.id() != id || &action.spec().realm != ledger.realm() {
+                return Err(Refusal::Stale);
+            }
+            let selected = V2LocalArchiveOriginal::from_trusted_local_selection(
+                action,
+                archived.admission,
+                archived.original.original_bytes(),
+            )
+            .map_err(|_| Refusal::Failed)?;
+            return verifier
+                .replay_locally_selected_ancestor(ledger, view, selected, retired, work)
+                .map(Some)
+                .map_err(receive_ledger_refusal);
+        }
     }
-    // Only a selected record can supply a removed author's original.
-    // This lookup cannot recover a pending writer or select a WAL.
-    let archived = store
-        .read_selected_shared_history_ancestor(scope, id)
-        .map_err(|_| Refusal::Failed)?;
+
+    let own = saved_dependency(id)?;
     require_current()?;
-    let Some(archived) = archived else {
+    let Some(saved) = own
+        .as_ref()
+        .filter(|saved| verifier.admission(saved.receipt().admission).is_ok())
+    else {
         return Ok(None);
     };
-    let action = archived.original.action();
+    let action = saved.action();
     if action.id() != id || &action.spec().realm != ledger.realm() {
         return Err(Refusal::Stale);
     }
-    let selected = V2LocalArchiveOriginal::from_trusted_local_selection(
-        action,
-        archived.admission,
-        archived.original.original_bytes(),
-    )
-    .map_err(|_| Refusal::Failed)?;
     verifier
-        .replay_locally_selected_ancestor(ledger, view, selected, retired, work)
+        .replay_current_outbox_ancestor(
+            ledger,
+            view,
+            (action, saved.receipt().admission),
+            retired,
+            work,
+        )
         .map(Some)
         .map_err(receive_ledger_refusal)
 }
@@ -832,6 +834,13 @@ pub(in crate::store) const fn archive_ancestry_fee(limit: usize) -> usize {
     limit * 256 + (MAX_PARENTS + 1) * 32
 }
 
+fn local_archive_read_refusal(error: AppError) -> Refusal {
+    match error {
+        AppError::ChatV2ArchiveBusy => Refusal::Busy,
+        _ => Refusal::Failed,
+    }
+}
+
 /// Verify the complete bounded closure against the exact originals already
 /// selected in the local archive or own outbox. The caller also verifies
 /// the original row and pays for both sets before entering the walk.
@@ -866,7 +875,7 @@ pub(in crate::store) fn require_durable_archive_dependencies(
         require_current()?;
         let archived = store
             .read_selected_shared_history_ancestor(scope, dependency)
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(local_archive_read_refusal)?;
         let own = if archived.is_none() && dependency != target {
             read_own(dependency)?
                 .filter(|record| verifier.admission(record.receipt().admission).is_ok())

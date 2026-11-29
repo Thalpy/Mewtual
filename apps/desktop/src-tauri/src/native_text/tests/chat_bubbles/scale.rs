@@ -25,8 +25,14 @@ async fn partitioned_members(size: usize) {
     run(&founder.queue).await;
     founder.row = found_value(request.await.unwrap());
 
-    let mut peers = Vec::with_capacity(size - 1);
+    let mut peers: Vec<(String, PathBuf, Desktop)> = Vec::with_capacity(size - 1);
     for index in 0..size - 1 {
+        let epoch = (index + 1) as u64;
+        let readback = if let Some((_, _, oldest)) = peers.first() {
+            Some(oldest.arm_governing_readback(epoch).await)
+        } else {
+            None
+        };
         let label = format!("member-{index:02}");
         let path = root.join(&label);
         let invite = founder
@@ -46,7 +52,7 @@ async fn partitioned_members(size: usize) {
             // governing worker requests one successor per poll interval.
             peers[0]
                 .2
-                .await_epoch("first admission", (index + 1) as u64)
+                .await_epoch_with_readback("first admission", epoch, readback)
                 .await;
         }
     }
@@ -103,7 +109,7 @@ async fn partitioned_members(size: usize) {
     for (holder, other) in [(&left, &right_bubble), (&right, &left_bubble)] {
         for (id, _) in &other.originals {
             assert_eq!(
-                holder.selected(*id).await.unwrap(),
+                selected_after_busy(holder, *id).await,
                 None,
                 "record crossed the partition early"
             );
@@ -191,10 +197,10 @@ async fn verify_originals(
     parent: Original,
     bubbles: [&Partition; 2],
 ) {
-    assert_eq!(holder.selected(base).await.unwrap(), Some(parent));
+    assert_eq!(selected_after_busy(holder, base).await, Some(parent));
     for bubble in bubbles {
         for (id, original) in &bubble.originals {
-            assert_eq!(holder.selected(*id).await.unwrap(), Some(*original));
+            assert_eq!(selected_after_busy(holder, *id).await, Some(*original));
         }
         assert!(holder.visible(bubble.removed).await.is_null());
     }
@@ -275,6 +281,22 @@ async fn write_replies(
         offline,
         removed: removed.unwrap(),
     }
+}
+
+/// A busy local row cannot prove an entry or establish its absence.
+async fn selected_after_busy(holder: &Desktop, id: ActionId) -> Option<Original> {
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            match holder.selected(id).await {
+                Err(V2MemberSaveRefusal::Busy) => {
+                    SystemClock.sleep(Duration::from_millis(100)).await;
+                }
+                checked => return checked.expect("the original archive read succeeds"),
+            }
+        }
+    })
+    .await
+    .expect("archive read remains busy past the local selection deadline")
 }
 
 async fn observe_missing(holder: &Desktop, missing: &mut BTreeMap<ActionId, Original>) {

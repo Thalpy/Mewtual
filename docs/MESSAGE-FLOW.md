@@ -19,7 +19,8 @@ across replay turns. Catalogue maintenance backs off when it cannot acquire the 
 and continues any partial batch that made progress. The desktop worker
 rotates bounded turns through approved contacts. Joined message reads use
 the guarded archive first, including when a delayed live notice concerns a recovered
-deletion. A missed founder original can enter this path through the
+deletion. Local dependency replay also uses the selected archive first. A checked
+miss can fall through to the original outbox. A missed founder original can enter this path through the
 founder's own outbox after both sides verify current signed contacts on the
 same connected peer lifetime. The original invite supplies the expected
 founder route. Neither recovery nor paging requires the message's live

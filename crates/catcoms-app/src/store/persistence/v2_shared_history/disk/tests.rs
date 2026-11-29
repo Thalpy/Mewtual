@@ -131,7 +131,27 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
         .target_snapshot(&KEY, expected.action, &session, pay())
         .unwrap();
     assert_eq!(snapshot.actions, vec![expected.action]);
-    snapshot.observation.with_publication(|| ()).unwrap();
+    snapshot
+        .observation
+        .with_publication(|| {
+            assert!(matches!(
+                disk.read_ancestor(&KEY, expected.action, &session, pay()),
+                Err(AppError::ChatV2ArchiveBusy)
+            ));
+            assert!(matches!(
+                disk.read(&KEY, expected.action, &session, pay()),
+                Err(AppError::Invalid(_))
+            ));
+        })
+        .unwrap();
+    assert_eq!(
+        disk.read_ancestor(&KEY, expected.action, &session, pay())
+            .unwrap()
+            .unwrap()
+            .original
+            .original_bytes(),
+        first.encode()
+    );
     drop(snapshot);
 
     let second = original(&scope, 20);

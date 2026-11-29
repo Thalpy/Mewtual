@@ -7,6 +7,7 @@ use tokio::sync::{oneshot, Notify};
 mod chat_bubbles;
 
 const SECRET: &str = "native text fixture secret";
+const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 type Queue = Arc<StdMutex<Vec<Task>>>;
 type Reply = oneshot::Receiver<tauri::ipc::InvokeResponse>;
 
@@ -405,18 +406,16 @@ async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_context
     run(&queue).await;
     let empty = found_value(unlocked.await.unwrap());
     assert_eq!(empty, serde_json::json!({"backend":"text-v2","servers":[]}));
-    let mut found = Vec::new();
-    for (id, name) in [(1, "First"), (2, "Second")] {
-        let reply = found_request(&main, id, name);
-        run(&queue).await;
-        found.push(found_value(reply.await.unwrap()));
-    }
+    let first = found_request(&main, 1, "First");
+    run(&queue).await;
+    let first = found_value(first.await.unwrap());
+    let joined = join_other_founder(root.path().join("other"), &main, &queue).await;
     let resumed = resume_request(&main);
     run(&queue).await;
     let resumed = found_value(resumed.await.unwrap());
     assert_eq!(resumed["backend"], "text-v2");
     assert_eq!(resumed["servers"].as_array().unwrap().len(), 2);
-    for created in &found {
+    for (created, display_name) in [(&first, "Founder"), (&joined, "Member")] {
         let row = resumed["servers"]
             .as_array()
             .unwrap()
@@ -425,7 +424,7 @@ async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_context
             .unwrap();
         assert_eq!(row["context"], created["context"]);
         assert_eq!(row["channel"], created["channel"]);
-        assert_eq!(row["display_name"], "Founder");
+        assert_eq!(row["display_name"], display_name);
     }
     let state = app.state::<AppState>();
     lock_session_outcome_inner(&state, None).await;
@@ -440,6 +439,52 @@ async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_context
     let reauthenticated = invoke(&main, &generation, SECRET);
     run(&queue).await;
     assert_eq!(found_value(reauthenticated.await.unwrap()), resumed);
+    let _close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+}
+
+// The native layout supports one founder per vault. Use a real Join from
+// another vault so the two-row fixture still tests independent selections.
+async fn join_other_founder(
+    path: PathBuf,
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+) -> serde_json::Value {
+    let (founder, founder_window, founder_queue) = app(path, None, true);
+    unlock_current(&founder, &founder_window, &founder_queue).await;
+    let created = found_request(&founder_window, 1, "Other server");
+    run(&founder_queue).await;
+    let created = found_value(created.await.unwrap());
+    let invite = invite_command(
+        &founder_window,
+        "mint_invite_fresh",
+        serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
+    );
+    run(&founder_queue).await;
+    let code = found_value(invite.await.unwrap());
+    let joined = timeout(
+        Duration::from_secs(45),
+        command_value_after_busy(
+            window,
+            queue,
+            "join_server",
+            JOIN_BUSY,
+            serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
+                "serverName":"Other server","isDm":false,"allowSwitchboards":false}),
+        ),
+    )
+    .await
+    .expect("the additional native row joins through the real founder connection");
+    assert_eq!(joined["channel"], created["channel"]);
+    assert_eq!(joined["display_name"], "Member");
+    let state = founder.state::<AppState>();
+    let _close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    joined
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1346,15 +1391,16 @@ async fn native_text_found_router_installs_two_original_rows_retries_and_release
     let occupied = hold_vault_metadata(&state).await;
     let busy = Arc::new(Notify::new());
     *state.native_text.found_setup_busy.lock().unwrap() = Some(busy.clone());
-    let second = found_request(&main, 2, "Second");
-    let second_task = tokio::spawn(run(&queue));
+    let retry = found_request(&main, 1, "First");
+    let retry_task = tokio::spawn(run(&queue));
     timeout(Duration::from_secs(5), busy.notified())
         .await
-        .expect("the second Found reached the busy original metadata slot");
+        .expect("the original Found retry reached the busy metadata slot");
     drop(occupied);
-    second_task.await.unwrap();
-    let second = found_value(second.await.unwrap());
+    retry_task.await.unwrap();
+    assert_eq!(found_value(retry.await.unwrap()), first);
     *state.native_text.found_setup_busy.lock().unwrap() = None;
+    let second = join_other_founder(root.path().join("other"), &main, &queue).await;
     assert_ne!(second["server"], first["server"]);
     assert_eq!(state.servers.lock().await.native_iter().count(), 2);
     // Both rows must really sign/save using the production funded two-context
@@ -1379,15 +1425,28 @@ async fn native_text_found_router_installs_two_original_rows_retries_and_release
     let changed = native_send_request(&main, &first, 9, "Changed text");
     run(&queue).await;
     refused(changed.await.unwrap());
-    let other = native_send_request(&main, &second, 9, "Other native context");
-    run(&queue).await;
-    let other = found_value(other.await.unwrap());
+    let other = command_value_after_busy(
+        &main,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        serde_json::json!({"server":second["server"],"channel":second["channel"],
+            "expectedContext":second["context"],"retryToken":hex::encode([9;32]),
+            "text":"Other native context"}),
+    )
+    .await;
     assert_eq!(other["disposition"], "saved-local");
     assert_eq!(other["ordinal"], "0");
     assert_ne!(other["message_id"], post["message_id"]);
-    let exhausted = found_request(&main, 3, "Third");
+    let exhausted = found_request(&main, 2, "Second founder");
     run(&queue).await;
-    refused(exhausted.await.unwrap());
+    let tauri::ipc::InvokeResponse::Err(error) = exhausted.await.unwrap() else {
+        panic!("a second founder was created alongside the joined row");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.")
+    );
     assert_eq!(state.servers.lock().await.len(), 2);
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
@@ -5426,11 +5485,21 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         .join_dependency_pending
         .lock()
         .unwrap() = Some(entered);
-    let response = tokio::spawn(probe.receive());
+    let (start, started) = oneshot::channel();
+    let response = tokio::spawn(async move {
+        let _ = start.send(SystemClock.monotonic_ms());
+        connected::receive_history_inventory(probe).await
+    });
+    let started = started.await.unwrap();
     timeout(Duration::from_secs(5), waiting)
         .await
         .expect("the original history request reached the occupied provider")
         .unwrap();
+    // The requester used to leave this still-paid exchange after three seconds.
+    let hold_ms = started
+        .saturating_add(4_000)
+        .saturating_sub(SystemClock.monotonic_ms());
+    SystemClock.sleep(Duration::from_millis(hold_ms)).await;
     assert!(!response.is_finished());
     let (table_busy, observed) = oneshot::channel();
     let table = member_state.servers.lock().await;
@@ -5449,6 +5518,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     let response = timeout(Duration::from_secs(5), response)
         .await
         .expect("the original provider request resumed after local contention")
+        .unwrap()
         .unwrap()
         .unwrap();
     let (prepared, selection, _, scope) = capture_joined_worker(&new_state, id, generation).await;
