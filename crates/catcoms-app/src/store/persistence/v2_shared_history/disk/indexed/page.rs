@@ -456,7 +456,27 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         visit: impl FnOnce(SharedArchiveIndexValueData, &[u8], &[u8]) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
-        if self.indexed.as_ref().ok_or_else(refused)?.format != IndexedHistoryFormat::ActionV1
+        self.visit_indexed_migration_original(
+            key,
+            page,
+            index,
+            session,
+            IndexedHistoryFormat::ActionV1,
+            visit,
+        )
+    }
+
+    #[cfg(test)]
+    fn visit_indexed_migration_original<T>(
+        &self,
+        key: &[u8; 32],
+        page: &IndexedActionPage,
+        index: usize,
+        session: &VaultSessionGuard,
+        format: IndexedHistoryFormat,
+        visit: impl FnOnce(SharedArchiveIndexValueData, &[u8], &[u8]) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if self.indexed.as_ref().ok_or_else(refused)?.format != format
             || page.cursor.position.snapshot.is_none()
             || page.cursor.filter.is_some()
             || page.cursor.range.is_some()
@@ -472,14 +492,42 @@ impl SharedHistoryDisk {
         // A live Head does not prove that the path used to enumerate this
         // row still exists. Reopen and hold that exact authenticated path.
         let index = index::ActionIndex::new(key, self.indexed_layout()?, self.scope);
-        let mut path = Vec::with_capacity(MAX_PATH);
+        let mut path = Vec::with_capacity(if format == IndexedHistoryFormat::RangesV2 {
+            5 * MAX_PATH
+        } else {
+            MAX_PATH
+        });
         if index.lookup(page.cursor.selected.root, row.action, |id| {
             self.indexed_page(id, &mut path)
         })? != Some(row)
         {
             return Err(refused());
         }
+        let mut secondary = if format == IndexedHistoryFormat::RangesV2 {
+            let (mut held, head) = self.indexed_head(key)?;
+            let selected = &page.cursor.selected;
+            if held.file.1 != selected.native
+                || *blake3::hash(&held.bytes).as_bytes() != selected.digest
+            {
+                return Err(refused());
+            }
+            held.require()?;
+            let has_create = self.require_range_links(key, head, row, None, &mut path)?;
+            Some((held, has_create))
+        } else {
+            None
+        };
         let mut opened = self.indexed_original(key, row)?;
+        if secondary
+            .as_ref()
+            .is_some_and(|(_, has_create)| !has_create)
+            && matches!(
+                opened.original.action().spec().body,
+                catcoms_replication::chat::Body::Create { .. }
+            )
+        {
+            return Err(refused());
+        }
         for node in &mut path {
             node.require()?;
         }
@@ -493,7 +541,97 @@ impl SharedHistoryDisk {
             node.require()?;
         }
         opened.file.require()?;
+        if let Some((held, _)) = &mut secondary {
+            held.require()?;
+        }
         result
+    }
+
+    /// Prove every covered row of test-only shadow progress. A pair of
+    /// Heads with matching counts is insufficient. Read bounded pages
+    /// with one transient overlap per owner. Return the source page and
+    /// first uncopied rank, or its end rank if all records are covered.
+    /// The caller keeps both original offline owners alive.
+    #[cfg(test)]
+    pub(in crate::store::persistence) fn verify_indexed_migration_shadow_prefix(
+        &self,
+        shadow: &SharedHistoryDisk,
+        key: &[u8; 32],
+        session: &VaultSessionGuard,
+    ) -> Result<(IndexedActionPage, usize), AppError> {
+        if self.scope != shadow.scope
+            || self.indexed.as_ref().ok_or_else(refused)?.format != IndexedHistoryFormat::ActionV1
+            || shadow.indexed.as_ref().ok_or_else(refused)?.format != IndexedHistoryFormat::RangesV2
+        {
+            return Err(refused());
+        }
+        let page = |disk: &SharedHistoryDisk, cursor: Option<&IndexedActionCursor>| {
+            disk.indexed_action_page(
+                key,
+                cursor,
+                None,
+                session,
+                disk.pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE)?,
+            )
+            .map_err(page_error)
+        };
+        self.indexed_clean()?;
+        shadow.indexed_clean()?;
+        let mut original = page(self, None)?;
+        let mut copied = page(shadow, None)?;
+        loop {
+            let count = copied.rows_data().len();
+            if !original.rows_data().starts_with(copied.rows_data()) {
+                return Err(refused());
+            }
+            for rank in 0..count {
+                self.visit_indexed_action_v1_migration_original(
+                    key,
+                    &original,
+                    rank,
+                    session,
+                    |row, signed, sealed| {
+                        shadow.visit_indexed_migration_original(
+                            key,
+                            &copied,
+                            rank,
+                            session,
+                            IndexedHistoryFormat::RangesV2,
+                            |other, copied_signed, copied_sealed| {
+                                if row != other
+                                    || signed != copied_signed
+                                    || sealed != copied_sealed
+                                {
+                                    return Err(refused());
+                                }
+                                Ok(())
+                            },
+                        )
+                    },
+                )?;
+            }
+            self.require_indexed_page(key, &original, session)
+                .map_err(page_error)?;
+            shadow
+                .require_indexed_page(key, &copied, session)
+                .map_err(page_error)?;
+            if !copied.has_more_data() {
+                self.indexed_clean()?;
+                shadow.indexed_clean()?;
+                if count == original.rows_data().len() {
+                    if let Some(next) = original.next_cursor() {
+                        return Ok((page(self, Some(next))?, 0));
+                    }
+                }
+                return Ok((original, count));
+            }
+            let next = original
+                .next_cursor()
+                .filter(|_| count == original.rows_data().len())
+                .ok_or_else(refused)?;
+            original = page(self, Some(next))?;
+            copied = page(shadow, copied.next_cursor())?;
+        }
     }
 
     /// Range pages remain bound to one exact selected Head. The caller

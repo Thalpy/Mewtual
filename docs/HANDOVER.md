@@ -148,13 +148,17 @@ append. The focused Windows test passed. This test-only reader has no
 native entry point or migration writer. Building and selecting a separate,
 fully verified RangesV2 archive remains open.
 
-The Windows shadow rebuild fixture passed. It copies the exact selected
-ActionV1 bundles into an unselected RangesV2 directory. After interruption
-just beyond the covered Head write, it reopens, recovers the same WAL
-and restarts the scan. It checks signed bytes, encrypted bundles, manifest
-IDs, Admissions and both range indexes against the source. The source
-Head retains its original file and bytes. A durable migration checkpoint
-and authorized catalog switch are still needed.
+The Windows shadow rebuild fixture passed with nineteen originals.
+It copies the exact selected ActionV1 bundles into an unselected RangesV2
+directory. After interruption at the ninth covered Head write, it recovers
+the same WAL and reads the shadow prefix in bounded pages. The proof
+compares locators, signed bytes, encrypted bundles and both secondary
+links. An equally long shadow with the same last ActionId and a different
+earlier Admission is refused. The verified shadow writes only rows ten
+through nineteen. The original source Head retains its file and bytes.
+The verifier rereads the copied prefix after reopening. Production still
+needs to bind the shadow to the exact selected source and authorize a
+catalog switch after verifying the complete rebuilt archive.
 
 The range rejoin declaration and physical Stage checks passed locally on
 Windows. The test grammar binds the exact encrypted A1 catalog and preserves
@@ -168,8 +172,9 @@ The existing registered rejoin writer now rechecks the held A1 catalog,
 Stage, removal and competing debt after rename admission. A refused proof
 leaves Current untouched and does not record a possible handoff. The native
 file loan stays owned through selection, so lock joins the original work
-before returning. The dedicated native CI test substitutes an equal-byte
-Stage during rename admission and verifies that both files survive.
+before returning. The dedicated native CI test passed on Windows and Linux.
+It substitutes an equal-byte Stage during rename admission, verifies that
+both files survive, and confirms the unchanged retired owner stays usable.
 
 All five focused App tests passed on the combined Windows build at
 8a1beb54. They cover these two first-admission cases, passive discovery

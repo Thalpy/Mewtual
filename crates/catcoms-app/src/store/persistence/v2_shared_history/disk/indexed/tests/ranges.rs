@@ -159,7 +159,9 @@ fn action_v1_shadow_rebuild_recovers_exact_ranges_after_a_covered_write() {
         (delete, author),
         (reply, reply_author),
     ];
-    originals.extend((161..=166).map(|nonce| (create(nonce), reply_author)));
+    originals.extend((161..=175).map(|nonce| (create(nonce), reply_author)));
+    let mut sorted: Vec<_> = originals.iter().map(|(signed, _)| signed.id()).collect();
+    sorted.sort_unstable();
     let source_head_path = source_path.join(INDEXED_HEAD_NAME);
     let (source_head, interrupted) = {
         let session = acquire_vault_session(temp.path()).unwrap();
@@ -196,19 +198,33 @@ fn action_v1_shadow_rebuild_recovers_exact_ranges_after_a_covered_write() {
                 pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
             )
             .unwrap();
-        let first = page.rows_data()[0];
-        assert!(first.action < target);
+        assert!(page.rows_data()[0].action < target);
+        assert_eq!(page.rows_data().len(), 8);
+        for rank in 0..page.rows_data().len() {
+            copy_shadow_record((&source, &shadow), &page, rank, &session, &mut rng).unwrap();
+        }
+        let page = source
+            .indexed_action_page(
+                &KEY,
+                page.next_cursor(),
+                None,
+                &session,
+                pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+            )
+            .unwrap();
+        let interrupted = page.rows_data()[0];
+        assert_eq!(interrupted.action, sorted[8]);
         write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::AfterHead)));
         assert!(copy_shadow_record((&source, &shadow), &page, 0, &session, &mut rng).is_err());
         assert!(write::FAULT.with(|slot| slot.get().is_none()));
-        assert_eq!(shadow.indexed_head(&KEY).unwrap().1.count, 1);
+        assert_eq!(shadow.indexed_head(&KEY).unwrap().1.count, 9);
         assert!(shadow_path.join(WAL).exists());
         assert!(!shadow_path.join(STAGE).exists());
         (
             source_head,
             SelectedHistoryRecord {
-                action: first.action,
-                manifest: first.manifest,
+                action: interrupted.action,
+                manifest: interrupted.manifest,
             },
         )
     };
@@ -226,35 +242,118 @@ fn action_v1_shadow_rebuild_recovers_exact_ranges_after_a_covered_write() {
             .unwrap(),
         Some(interrupted),
     );
-    // No progress receipt existed at the cut. Read the source again from
-    // the start and require any duplicate to adopt the exact same bundle.
-    let mut cursor = None;
-    let mut page;
-    let mut rows = Vec::new();
+    // The settled shadow Head is the only progress record. A read-only
+    // proof must cover the entire prefix and retain the source page suffix.
+    let (head_before, _) = shadow.indexed_head(&KEY).unwrap();
+    let (mut page, mut rank) = source
+        .verify_indexed_migration_shadow_prefix(&shadow, &KEY, &session)
+        .unwrap();
+    let (head_after, _) = shadow.indexed_head(&KEY).unwrap();
+    assert_eq!(head_before.file.1, head_after.file.1);
+    assert_eq!(head_before.bytes, head_after.bytes);
+    assert_eq!(rank, 1);
+    assert_eq!(page.rows_data()[rank].action, sorted[9]);
+    let mut written = Vec::new();
     loop {
+        for rank in rank..page.rows_data().len() {
+            let row = page.rows_data()[rank];
+            let copied =
+                copy_shadow_record((&source, &shadow), &page, rank, &session, &mut rng).unwrap();
+            assert_eq!(copied.manifest, row.manifest);
+            written.push(copied.action);
+        }
+        let Some(next) = page.next_cursor() else {
+            break;
+        };
         page = source
             .indexed_action_page(
                 &KEY,
-                cursor.as_ref().and_then(IndexedActionPage::next_cursor),
+                Some(next),
                 None,
                 &session,
                 pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
             )
             .unwrap();
-        for rank in 0..page.rows_data().len() {
-            let row = page.rows_data()[rank];
-            let copied =
-                copy_shadow_record((&source, &shadow), &page, rank, &session, &mut rng).unwrap();
-            assert_eq!(copied.manifest, row.manifest);
-            rows.push(row);
-        }
-        if !page.has_more_data() {
+        rank = 0;
+    }
+    assert_eq!(written, sorted[9..]);
+    drop((page, shadow));
+
+    // An independent authentic shadow with the same count and greatest
+    // ActionId still has to match the source's earlier Admission and bytes.
+    let bad_path = temp.path().join("unselected-different");
+    std::fs::create_dir(&bad_path).unwrap();
+    initialize_ranges(&HeldDirectory::open(bad_path.clone()).unwrap(), &mut rng);
+    let wrong = ranges_owner(&bad_path, &pool);
+    let mut wrong_source = source
+        .indexed_action_page(
+            &KEY,
+            None,
+            None,
+            &session,
+            pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(wrong_source.rows_data()[0].action, sorted[0]);
+    let (signed, _) = originals
+        .iter()
+        .find(|(signed, _)| signed.id() == sorted[0])
+        .unwrap();
+    save(
+        &wrong,
+        signed,
+        OwnerFactId::from_bytes([89; 32]),
+        &mut rng,
+        &session,
+    );
+    for rank in 1..wrong_source.rows_data().len() {
+        copy_shadow_record((&source, &wrong), &wrong_source, rank, &session, &mut rng).unwrap();
+    }
+    wrong_source = source
+        .indexed_action_page(
+            &KEY,
+            wrong_source.next_cursor(),
+            None,
+            &session,
+            pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+        )
+        .unwrap();
+    let last = copy_shadow_record((&source, &wrong), &wrong_source, 0, &session, &mut rng).unwrap();
+    assert_eq!(last.action, sorted[8]);
+    drop(wrong_source);
+    assert_eq!(wrong.indexed_head(&KEY).unwrap().1.count, 9);
+    assert!(source
+        .verify_indexed_migration_shadow_prefix(&wrong, &KEY, &session)
+        .is_err());
+    drop(wrong);
+
+    let mut page = source
+        .indexed_action_page(
+            &KEY,
+            None,
+            None,
+            &session,
+            pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+        )
+        .unwrap();
+    let mut rows = Vec::new();
+    loop {
+        rows.extend_from_slice(page.rows_data());
+        let Some(next) = page.next_cursor() else {
             break;
-        }
-        cursor = Some(page);
+        };
+        page = source
+            .indexed_action_page(
+                &KEY,
+                Some(next),
+                None,
+                &session,
+                pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+            )
+            .unwrap();
     }
     assert_eq!(rows.len(), originals.len());
-    drop((page, cursor, shadow));
+    drop(page);
 
     let shadow = ranges_owner(&shadow_path, &pool);
     shadow.indexed_clean().unwrap();
