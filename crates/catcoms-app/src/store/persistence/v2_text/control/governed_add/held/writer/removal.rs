@@ -1,7 +1,7 @@
 //! Physical writer for one Remove on the exact selected founder archive.
 use super::*;
 use crate::store::persistence::v2_text::control::governed_add::archive::removal;
-use crate::store::persistence::v2_text::io::archive_child;
+use crate::store::persistence::v2_text::io::{archive_child, read_control_into};
 use catcoms_replication::chat::owner_header::{OwnerBodyId, OwnerHeaderId, SignedOwnerHeader};
 use catcoms_sync::owner_v2::{V2FounderRemoveOutcomeData, V2InstalledFounderAddData};
 
@@ -10,6 +10,44 @@ const STEPS: [&[u8]; 4] = [b"intent", b"sdk-entry", b"sdk-outcome", b"header-att
 const RECORD_DOMAIN: &str = "catcoms/private-chat-text-governed-remove-record/v1";
 const MAX_RECORD: usize = archive::MAX_BYTES;
 const SMALL: usize = 1024;
+
+/// Authenticate one loose Remove record against the exact selected archive
+/// fields and the preceding ciphertext. Recovery never recreates a record.
+pub(in crate::store::persistence::v2_text::control::governed_add) fn read_removal_record(
+    path: &Path,
+    key: &[u8; 32],
+    step: usize,
+    parent: &[u8; 32],
+    fields: &[&[u8]],
+) -> Result<OpenedTextControl, AppError> {
+    let step_tag = STEPS.get(step).ok_or_else(refused)?;
+    let record = if step == 2 {
+        read_control_into(
+            path,
+            MAX_RECORD,
+            &mut Some(Zeroizing::new(Vec::with_capacity(MAX_RECORD + 1))),
+        )?
+    } else {
+        read_control(path, SMALL)?
+    };
+    let (tag, domain, _) = TextControlKindData::Wal.domains();
+    let key = Zeroizing::new(blake3::derive_key(domain, key));
+    let plain = Zeroizing::new(unseal(&key, &unframe(&record.frame)?)?);
+    let mut decoder = catcoms_wire::Decoder::new(&plain);
+    if field(&mut decoder, tag.len())? != tag || decoder.get_u16().map_err(|_| refused())? != 3 {
+        return Err(refused());
+    }
+    for expected in [ROLE, *step_tag, parent.as_slice()]
+        .into_iter()
+        .chain(fields.iter().copied())
+    {
+        if field(&mut decoder, expected.len())? != expected {
+            return Err(refused());
+        }
+    }
+    decoder.finish().map_err(|_| refused())?;
+    Ok(record)
+}
 
 struct CertifiedOutcome {
     identity: [u8; 32],

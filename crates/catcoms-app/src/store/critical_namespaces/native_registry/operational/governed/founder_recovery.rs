@@ -316,7 +316,7 @@ impl NativeTextColdFounderSource {
             let found =
                 self.work
                     .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                        HeldColdFounderAdd::complete_staged_add(
+                        HeldColdFounderAdd::complete_staged_membership(
                             store,
                             &self.source,
                             self.selection.binding.pin,
@@ -331,7 +331,7 @@ impl NativeTextColdFounderSource {
         if let Some(governed) = self.governed.as_deref_mut() {
             self.work
                 .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                    governed.cover_selected_add_startup(store, &self.source, caller)
+                    governed.cover_selected_membership_startup(store, &self.source, caller)
                 })?;
         }
         self.bind_original_tcp(caller)?;

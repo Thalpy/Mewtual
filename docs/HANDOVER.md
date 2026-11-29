@@ -47,6 +47,19 @@ same selected Head. A reopened founder can serve a selected Remove and
 handle its successor Add. Executing a fresh Remove from that reopened
 founder is still open.
 
+Cold startup can also finish selecting a fully staged warm Remove. It
+authenticates and keeps the original intent, SDK entry, outcome and Header
+attempt, verifies the signed Remove and matching closed MLS roster, and
+checks those exact files at the rename. A missing original or a competing
+Add is preserved for recovery. Once Head selects the Remove, the archive
+contains the evidence needed to verify and cover it on subsequent opens.
+The focused Windows native test used a genuine warm Remove after a TCP
+Join. It preserved the same staged file when an original record was
+missing and when an Add record competed, then selected that file by
+identity. Reopening the selected Remove recovered the same roster even
+with the loose Header attempt parked. The removed member was already
+offline in this test.
+
 The Windows native fixture recreates the pre-rename cut from a real
 warm TCP Add. It checks that missing original response bytes prevent
 startup without moving the Stage, then restores the file and verifies

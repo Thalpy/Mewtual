@@ -12,6 +12,126 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
+    use catcoms_storage::kept::session_id;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("founder");
+    let group = "Covered Remove recovery";
+    let mut founder = Desktop::unlock(&path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let original_row = founder.row.clone();
+    let member = join_desktop(&founder, &root.path().join("member"), group).await;
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    let admission = roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["founder"] == false)
+        .unwrap()["admission"]
+        .clone();
+    member.close().await;
+    let directory = first_add_fixture_directory(&path, 0).unwrap();
+    let head = directory.join("head.bin");
+    let parent = std::fs::read(&head).unwrap();
+    let removed = founder
+        .member_command(
+            "remove_native_chat_member",
+            membership::BUSY,
+            json!({"expectedAdmission": admission}),
+        )
+        .await;
+    assert!(removed.is_null());
+    let expected = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(expected["members"].as_array().unwrap().len(), 1);
+    founder.close().await;
+    wait_for_first_add_vault_release(&path).await;
+
+    let suffix = std::fs::read_dir(&directory)
+        .unwrap()
+        .find_map(|record| {
+            let name = record.unwrap().file_name();
+            name.to_str()?
+                .strip_prefix("text.remove.header-attempt.v1.next.")
+                .map(str::to_owned)
+        })
+        .unwrap();
+    let attempt = directory.join(format!("text.remove.header-attempt.v1.next.{suffix}"));
+    let stage = directory.join(format!("text.remove.head-stage.v1.next.{suffix}"));
+    let parked = attempt.with_extension("held-attempt");
+    let competitor = directory.join(format!("text.add.request.v2.next.{suffix}"));
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, parent);
+    assert!(!stage.exists());
+    // Recreate the cut immediately before the Head rename with the real
+    // selected Remove and the same four original journal files.
+    std::fs::rename(&head, &stage).unwrap();
+    std::fs::write(&head, &parent).unwrap();
+    let stage_identity = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+    let refuse = || async {
+        let (app, window, queue) = app(path.clone(), None, true);
+        let unlock = invoke(&window, "1", SECRET);
+        run(&queue).await;
+        refused(unlock.await.unwrap());
+        let state = app.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    };
+    std::fs::rename(&attempt, &parked).unwrap();
+    refuse().await;
+    wait_for_first_add_vault_release(&path).await;
+    assert!(!attempt.exists());
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    assert_eq!(std::fs::read(&stage).unwrap(), selected);
+    std::fs::rename(&parked, &attempt).unwrap();
+
+    std::fs::write(&competitor, b"conflicting Add journal").unwrap();
+    refuse().await;
+    wait_for_first_add_vault_release(&path).await;
+    assert_eq!(
+        std::fs::read(&competitor).unwrap(),
+        b"conflicting Add journal"
+    );
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    assert_eq!(std::fs::read(&stage).unwrap(), selected);
+    std::fs::remove_file(&competitor).unwrap();
+
+    let mut recovered = Desktop::unlock(&path, None).await;
+    recovered.row = original_row.clone();
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read(&head).unwrap(), selected);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        stage_identity
+    );
+    let roster = recovered
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(roster["members"], expected["members"]);
+    recovered.close().await;
+    wait_for_first_add_vault_release(&path).await;
+
+    // Once selected, the original archive carries its own complete proof.
+    std::fs::rename(&attempt, &parked).unwrap();
+    let mut recovered = Desktop::unlock(&path, None).await;
+    recovered.row = original_row;
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        stage_identity
+    );
+    let roster = recovered
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(roster["members"], expected["members"]);
+    recovered.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join() {
     first_join_after_founder_restart(true).await;
 }

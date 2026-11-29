@@ -1,11 +1,15 @@
-//! Completion-only recovery for an already stored Add. A restarted
+//! Completion-only recovery for an already stored membership step. A restarted
 //! owner never adopts a partial stage, enters a key, or resumes MLS work.
-use super::super::super::held::{add_stage_path, select_named_head, ADD_STAGES, REMOVE_STAGES};
+use super::super::super::held::{
+    add_stage_path, read_removal_record, select_named_head, ADD_STAGES, REMOVE_STAGES, STAGE,
+};
+use super::super::super::removal::{self, RemovalRecord};
 use super::*;
 use crate::store::persistence::v2_text::io::governed_add_successor_child;
+use selected_head::GovernedHeadKind;
 use std::fs::OpenOptions;
 
-struct CompleteStagedAdd {
+struct CompleteStagedMembership {
     origin: ColdFounderOrigin,
     parent: OpenedTextControl,
     child: (PathBuf, OpenedTextControl),
@@ -28,10 +32,10 @@ enum CompleteStagedPredecessors {
 }
 
 impl HeldColdFounderAdd {
-    /// An authenticated Add already named by Head can be the result
+    /// An authenticated membership step already named by Head can be the result
     /// of an interrupted rename. Cover those same named objects before
     /// startup exposes the recovered row. No stage is recreated.
-    pub(in crate::store) fn cover_selected_add_startup(
+    pub(in crate::store) fn cover_selected_membership_startup(
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
@@ -39,13 +43,6 @@ impl HeldColdFounderAdd {
     ) -> Result<(), AppError> {
         // The warm first Add uses the base journal names. Later Adds share
         // the exact encrypted predecessor digest as their name suffix.
-        let stage_parent = match self.files.selected.kind {
-            selected_head::GovernedHeadKind::FirstAdd => None,
-            selected_head::GovernedHeadKind::Add => {
-                Some(self.files.selected.transition.before_head)
-            }
-            selected_head::GovernedHeadKind::Remove => return Ok(()),
-        };
         self.files.origin.original.require_same_original(source)?;
         self.core.as_ref().ok_or_else(refused)?;
         let parent = (
@@ -67,7 +64,12 @@ impl HeldColdFounderAdd {
             files.origin.require_named_files(source)?;
             files.require_named_parent(source)?;
             require_successor_stages_absent(target, parent.1)?;
-            let previous_stage = add_stage_path(target, selected_head::NAME, stage_parent)?;
+            let before = files.selected.transition.before_head;
+            let previous_stage = match files.selected.kind {
+                GovernedHeadKind::FirstAdd => add_stage_path(target, selected_head::NAME, None)?,
+                GovernedHeadKind::Add => add_stage_path(target, selected_head::NAME, Some(before))?,
+                GovernedHeadKind::Remove => removal_stage(target, before)?,
+            };
             absent(&previous_stage)?;
             scope.require_live_cached(parent)
         };
@@ -81,13 +83,14 @@ impl HeldColdFounderAdd {
     /// Try to cover one complete original successor before normal cold
     /// attachment. The physical vault and original founder remain held.
     /// No receipt or join response is released by the repair.
-    pub(in crate::store) fn complete_staged_add(
+    pub(in crate::store) fn complete_staged_membership(
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
         pin: [u8; 32],
         caller: &catcoms_rt::RequestCancellation,
     ) -> Result<bool, AppError> {
-        let Some(mut repair) = CompleteStagedAdd::capture(store, source, pin, caller)? else {
+        let Some(mut repair) = CompleteStagedMembership::capture(store, source, pin, caller)?
+        else {
             return Ok(false);
         };
         repair.cover_selection(store, source, caller)?;
@@ -95,7 +98,7 @@ impl HeldColdFounderAdd {
     }
 }
 
-impl CompleteStagedAdd {
+impl CompleteStagedMembership {
     fn capture(
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
@@ -117,7 +120,7 @@ impl CompleteStagedAdd {
             + 5 * (MAX_BYTES + 1)
             + 22 * MAX_TEXT_PATH
             + 8 * SEED_FRAME_LIMIT
-            + 4 * std::mem::size_of::<CompleteStagedAdd>();
+            + 4 * std::mem::size_of::<CompleteStagedMembership>();
         let fee = pool.try_reserve(FEE)?;
         fee.validate(pool, FEE)?;
         let lease = store._session.retain_for_physical_work();
@@ -132,9 +135,7 @@ impl CompleteStagedAdd {
         let first_stage = add_stage_path(target, selected_head::NAME, None)?;
         // A present base journal must pass the first-Add proof. It cannot
         // fall through to a different successor if it is partial or invalid.
-        if !matches!(fs::symlink_metadata(&first_stage),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        {
+        if !is_absent(&first_stage) {
             let child = read_control(&first_stage, selected_head::FRAME_LEN)?;
             return Self::capture_first(
                 store,
@@ -152,22 +153,25 @@ impl CompleteStagedAdd {
         let head_path = fixed_child(target, "head.bin")?;
         let mut parent = read_control(&head_path, selected_head::FRAME_LEN)?;
         let parent_id = TextHeadIdData::of_data(&parent.frame);
-        let stage_path = add_stage_path(target, selected_head::NAME, Some(parent_id))?;
+        let add = add_stage_path(target, selected_head::NAME, Some(parent_id))?;
+        let remove = removal_stage(target, parent_id)?;
         // Absence only means that this recovery role has nothing to finish.
         // The separate ordinary cold reader still authenticates the Head.
-        if matches!(fs::symlink_metadata(&stage_path),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-        {
-            return Ok(None);
-        }
+        let (stage_path, kind) = match (is_absent(&add), is_absent(&remove)) {
+            (false, true) => (add, GovernedHeadKind::Add),
+            (true, false) => (remove, GovernedHeadKind::Remove),
+            (true, true) => return Ok(None),
+            (false, false) => return Err(refused()),
+        };
         let child = read_control(&stage_path, selected_head::FRAME_LEN)?;
         let selected = selected_head::GovernedHeadData::open_governed_data(&key, &child.frame)?;
         if selected
-            != selected_head::GovernedHeadData::after_governed_archive(
+            != selected_head::GovernedHeadData::after_successor(
                 &key,
                 &parent.frame,
                 selected.transition,
                 selected.archive,
+                kind,
             )?
             || selected.transition.context != promotion.context.id_data()?
         {
@@ -179,13 +183,25 @@ impl CompleteStagedAdd {
             MAX_BYTES,
             &mut Some(Zeroizing::new(Vec::with_capacity(MAX_BYTES + 1))),
         )?;
-        let clear = open_later_data(&key, &selected, &archive.frame)?;
-        let (_, frames) = decode_later_data(&clear)?;
-        if frames.parent_head != parent.frame.as_slice() {
-            return Err(refused());
-        }
-        let stages = capture_add_records(target, Some(parent_id), &frames)?;
-        drop(clear);
+        let stages = match kind {
+            GovernedHeadKind::Add => {
+                let clear = open_later_data(&key, &selected, &archive.frame)?;
+                let (_, frames) = decode_later_data(&clear)?;
+                if frames.parent_head != parent.frame.as_slice() {
+                    return Err(refused());
+                }
+                capture_add_records(target, Some(parent_id), &frames)?
+            }
+            GovernedHeadKind::Remove => {
+                let clear = removal::open_data(&key, &selected, &archive.frame)?;
+                let record = RemovalRecord::decode(&clear)?;
+                if record.parent_head != parent.frame.as_slice() {
+                    return Err(refused());
+                }
+                capture_remove_records(target, &key, &selected, &record)?
+            }
+            GovernedHeadKind::FirstAdd => return Err(refused()),
+        };
         let initial_head = TextHeadIdData::of_data(promotion.head_frame);
         let initial_archive = ArchiveHeadId::from_bytes(
             *TextControlKindData::Archive
@@ -218,7 +234,7 @@ impl CompleteStagedAdd {
                 header: selected.transition.header,
                 state: selected.transition.state,
             },
-            Some(chain.journal.selected_admission().ok_or_else(refused)?),
+            chain.journal.selected_admission(),
             chain.public_steps().map(|step| step.proof_data()),
             chain.journal.snapshot_data()?,
             restore_admission(store)?,
@@ -372,6 +388,17 @@ impl CompleteStagedAdd {
                     require_successor_stages_absent(target, TextHeadIdData::of_data(&child.frame))?;
                     require_staged_records(&mut self.stages, &mut self.archive)?;
                 }
+                if self.selected.kind == GovernedHeadKind::Remove {
+                    scope.require_current(parent)?;
+                    self.origin.require_named_files(source)?;
+                    let CompleteStagedPredecessors::Later(chain) = &mut self.predecessors else {
+                        return Err(refused());
+                    };
+                    chain.require_predecessor_contents(target)?;
+                    require_parent_competitors_absent(target, self.parent_id, self.selected.kind)?;
+                    require_successor_stages_absent(target, TextHeadIdData::of_data(&child.frame))?;
+                    require_staged_records(&mut self.stages, &mut self.archive)?;
+                }
                 require_exact_held(stage, child)?;
                 scope.require_live_cached(parent)
             },
@@ -403,13 +430,7 @@ impl CompleteStagedAdd {
             }
             CompleteStagedPredecessors::Later(chain) => {
                 chain.require_predecessor_contents(target)?;
-                for name in REMOVE_STAGES {
-                    absent(&governed_add_successor_child(
-                        target,
-                        name,
-                        self.parent_id.as_bytes(),
-                    )?)?;
-                }
+                require_parent_competitors_absent(target, self.parent_id, self.selected.kind)?;
             }
         }
         let next = TextHeadIdData::of_data(&self.child.1.frame);
@@ -424,6 +445,72 @@ impl CompleteStagedAdd {
         }
         scope.require_live_cached(parent)
     }
+}
+
+fn removal_stage(target: &Path, parent: TextHeadIdData) -> Result<PathBuf, AppError> {
+    governed_add_successor_child(target, REMOVE_STAGES[3], parent.as_bytes())
+}
+
+fn require_parent_competitors_absent(
+    target: &Path,
+    parent: TextHeadIdData,
+    kind: GovernedHeadKind,
+) -> Result<(), AppError> {
+    let other = match kind {
+        GovernedHeadKind::Add => REMOVE_STAGES.as_slice(),
+        // The reservation name is shared. The Remove proof already owns
+        // the original encrypted file held under that one name.
+        GovernedHeadKind::Remove => &ADD_STAGES[1..],
+        GovernedHeadKind::FirstAdd => return Err(refused()),
+    };
+    for name in other {
+        absent(&governed_add_successor_child(
+            target,
+            name,
+            parent.as_bytes(),
+        )?)?;
+    }
+    Ok(())
+}
+
+fn capture_remove_records(
+    target: &Path,
+    key: &[u8; 32],
+    selected: &selected_head::GovernedHeadData,
+    record: &RemovalRecord<'_>,
+) -> Result<Vec<(PathBuf, OpenedTextControl)>, AppError> {
+    let parent = selected.transition.before_head;
+    let removal = record.removal.encode();
+    let spec = record.removal.spec();
+    let intent: [&[u8]; 4] = [
+        selected.transition.context.as_bytes(),
+        selected.transition.before_archive.as_bytes(),
+        spec.frozen_tip.context.admission.as_bytes(),
+        &record.fetch_verifier,
+    ];
+    let preimage = record.row.header().semantic_bytes();
+    let epoch = selected.transition.epoch.to_be_bytes();
+    let outcome: [&[u8]; 7] = [
+        record.commit,
+        record.snapshot,
+        &removal,
+        record.row.image(),
+        &preimage,
+        &epoch,
+        &selected.transition.authenticator,
+    ];
+    let attempt = [preimage.as_slice()];
+    let expected: [&[&[u8]]; 4] = [&intent, &[], &outcome, &attempt];
+    let names = [STAGE, REMOVE_STAGES[0], REMOVE_STAGES[1], REMOVE_STAGES[2]];
+    let mut previous = *parent.as_bytes();
+    let mut records = Vec::with_capacity(names.len());
+    for (step, (name, fields)) in names.into_iter().zip(expected).enumerate() {
+        let path = governed_add_successor_child(target, name, parent.as_bytes())?;
+        let frame = read_removal_record(&path, key, step, &previous, fields)?;
+        previous = *blake3::hash(&frame.frame).as_bytes();
+        records.push((path, frame));
+    }
+    Ok(records)
 }
 
 fn require_staged_records(
@@ -471,13 +558,16 @@ fn capture_add_records(
 }
 
 pub(super) fn absent(path: &Path) -> Result<(), AppError> {
-    if matches!(fs::symlink_metadata(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-    {
+    if is_absent(path) {
         Ok(())
     } else {
         Err(refused())
     }
+}
+
+fn is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound)
 }
 
 fn io(error: std::io::Error) -> AppError {

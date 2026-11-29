@@ -299,7 +299,7 @@ key operation can finish its own Pending or Outcome under its actual
 retained entry permit after revocation. The old caller receives no
 receipt and cannot start transport, prefix selection or publication.
 
-Cold founder startup can complete a fully staged first or later Add only after vault
+Cold founder startup can complete a fully staged first Add, later Add or Remove after vault
 authentication and replay under the original pin. It retains and rechecks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching
@@ -309,8 +309,12 @@ replaced or conflicting journal files refuse staged selection and are preserved.
 For the first Add the exact generation-1 Head and initial pages must
 agree with the sealed promotion seed, and the final pre-rename check
 requires the original unsuffixed Stage and journal files. An already
-selected first Add continues to authenticate its self-contained journal
-from the archive. The covering flush adds no new source of authority.
+selected membership head continues to authenticate its self-contained journal
+from the archive. Staged Remove also requires the original intent, SDK
+entry, outcome and Header attempt, with their exact ciphertext links.
+The intent must bind the removed Admission to the original Head. The
+closed MLS state must agree with the signed replay. A competing Add
+blocks the rename. The covering flush adds no new source of authority.
 Early torn journal recovery remains outside this path.
 
 After startup positively selects promoted genesis, its original native

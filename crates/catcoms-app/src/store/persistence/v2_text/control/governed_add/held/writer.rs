@@ -8,6 +8,7 @@ mod removal;
 use crate::store::persistence::v2_text::head::TextPendingData;
 use catcoms_storage::kept::session_id;
 use catcoms_sync::owner_v2::{V2FounderAddOutcomeData, V2InstalledFounderAddData};
+pub(in crate::store::persistence::v2_text::control::governed_add) use removal::read_removal_record;
 pub(in crate::store) use removal::PreparedGovernedRemoveFence;
 use std::fs::OpenOptions;
 use std::io::Write;
