@@ -811,24 +811,64 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), V2MemberSaveRefusal> {
+        self.serve_retained_dependency_request(selection, channel, &mut Some(request), caller, rng)
+    }
+
+    /// Keep the original responder only when the receiver could not enter
+    /// before reading. A parser, cursor, or later resource refusal retires
+    /// the request even if it also reports Busy.
+    pub fn serve_retained_dependency_request(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        retained: &mut Option<NativeChatMemberDependencyIncoming>,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), V2MemberSaveRefusal> {
+        match self.serve_dependency_once(selection, channel, retained, caller, rng) {
+            Ok(()) => Ok(()),
+            Err(MemberReceiverRefusal::ContendedBeforeRead) => Err(V2MemberSaveRefusal::Busy),
+            Err(MemberReceiverRefusal::Member(refusal)) => {
+                drop(retained.take());
+                Err(refusal)
+            }
+        }
+    }
+
+    fn serve_dependency_once(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        retained: &mut Option<NativeChatMemberDependencyIncoming>,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
-        if !self.dependency_lane()?.owns_request(&request) {
-            return Err(Refusal::Stale);
+        let request = retained.as_ref().ok_or(Refusal::Cancelled)?;
+        if !self
+            .dependency_lane()
+            .map_err(Refusal::from)?
+            .owns_request(request)
+        {
+            return Err(Refusal::Stale.into());
         }
         let (_, wire) = request.current_data().ok_or(Refusal::Cancelled)?;
         if OpenedV2MemberHistoryRequest::recognizes(wire) {
-            return self.serve_history_request(selection, channel, request, caller, rng);
+            return self.serve_history_request(selection, channel, retained, caller, rng);
         }
         if OpenedV2ArchiveHistoryRequest::recognizes(wire) {
-            return self.serve_archive_history_request(selection, channel, request, caller, rng);
+            return self.serve_archive_history_request(selection, channel, retained, caller, rng);
         }
         if OpenedV2RemovedReviewRequest::recognizes(wire) {
-            return self.serve_removed_review_request(selection, channel, request, caller, rng);
+            let request = retained.take().ok_or(Refusal::Cancelled)?;
+            return self
+                .serve_removed_review_request(selection, channel, request, caller, rng)
+                .map_err(Into::into);
         }
         let archive_relay = OpenedV2MemberDependencyRequest::recognizes_archive_relay(wire);
         let waiting = request.cancellation_authority();
         let (reply, approval, observed, auth, fee) =
-            self.with_member_receiver(selection, &caller, |source| {
+            self.try_member_receiver(selection, &caller, |source| {
                 if !waiting.authorized() {
                     return Err(Refusal::Cancelled);
                 }
@@ -886,7 +926,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 Ok((reply, approval, observed, auth, fee))
             })?;
         if !waiting.authorized() {
-            return Err(Refusal::Cancelled);
+            return Err(Refusal::Cancelled.into());
         }
         let caller = if let Some(approval) = approval {
             HistoryContactScope::constrain(approval, caller)
@@ -894,7 +934,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             caller
         };
         let (signal, invocation) = self.dependency_signal(selection, caller, auth, observed);
-        request
+        retained
+            .take()
+            .ok_or(Refusal::Cancelled)?
             .respond(
                 bytes::Bytes::from(reply),
                 Arc::new(ScopeAuthority(signal)),
@@ -903,7 +945,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     _fee: fee,
                 }),
             )
-            .map_err(|_| Refusal::Cancelled)
+            .map_err(|_| Refusal::Cancelled.into())
     }
 
     pub(super) fn dependency_lane(

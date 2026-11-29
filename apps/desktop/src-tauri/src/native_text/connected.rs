@@ -1072,50 +1072,75 @@ async fn serve_dependencies<R: tauri::Runtime>(
     loop {
         while let Some(request) = provider.next().await {
             let waiting = request.cancellation_authority();
-            let Some((local, (original, row))) = capture_admitted_joined_request(
-                &state,
-                &source,
-                waiting.as_ref(),
-                #[cfg(test)]
-                true,
-            )
-            .await
-            else {
-                continue;
-            };
-            let source = source.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _local = local;
-                #[cfg(test)]
-                let purpose = request.current_data().map(|(_, wire)| {
-                    use catcoms_sync::owner_v2::{
-                        OpenedV2ArchiveHistoryRequest, OpenedV2MemberDependencyRequest,
-                        OpenedV2MemberHistoryRequest,
-                    };
-                    if OpenedV2ArchiveHistoryRequest::recognizes(wire) {
-                        "archive inventory"
-                    } else if OpenedV2MemberDependencyRequest::recognizes_archive_relay(wire) {
-                        "archive original"
-                    } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
-                        "own-outbox inventory"
-                    } else {
-                        "own original"
+            let mut retained = Some(request);
+            for retried in [false, true] {
+                let Some((local, (original, row))) = capture_admitted_joined_request(
+                    &state,
+                    &source,
+                    waiting.as_ref(),
+                    #[cfg(test)]
+                    true,
+                )
+                .await
+                else {
+                    break;
+                };
+                let work = source.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let _local = local;
+                    let mut request = retained;
+                    #[cfg(test)]
+                    let purpose = request
+                        .as_ref()
+                        .and_then(|request| request.current_data())
+                        .map(|(_, wire)| {
+                            use catcoms_sync::owner_v2::{
+                                OpenedV2ArchiveHistoryRequest, OpenedV2MemberDependencyRequest,
+                                OpenedV2MemberHistoryRequest,
+                            };
+                            if OpenedV2ArchiveHistoryRequest::recognizes(wire) {
+                                "archive inventory"
+                            } else if OpenedV2MemberDependencyRequest::recognizes_archive_relay(
+                                wire,
+                            ) {
+                                "archive original"
+                            } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
+                                "own-outbox inventory"
+                            } else {
+                                "own original"
+                            }
+                        });
+                    let result = original.serve_retained_dependency_request(
+                        &row,
+                        work.channel,
+                        &mut request,
+                        work.scope.clone(),
+                        &mut OsCryptoRng,
+                    );
+                    #[cfg(test)]
+                    if let Err(ref failure) = result {
+                        eprintln!("joined dependency provider refused {purpose:?}: {failure:?}");
                     }
-                });
-                let result = original.serve_dependency_request(
-                    &row,
-                    source.channel,
-                    request,
-                    source.scope.clone(),
-                    &mut OsCryptoRng,
-                );
-                #[cfg(test)]
-                if let Err(ref failure) = result {
-                    eprintln!("joined dependency provider refused {purpose:?}: {failure:?}");
+                    (result, request)
+                })
+                .await;
+                let Ok((Err(V2MemberSaveRefusal::Busy), Some(request))) = result else {
+                    break;
+                };
+                if retried {
+                    break;
                 }
-                result
-            })
-            .await;
+                // App has issued no reply and holds no receiver guard. Keep
+                // the original lower responder through one short local retry.
+                retained = Some(request);
+                let mut scope = source.negative();
+                tokio::select! {
+                    biased;
+                    _ = waiting.revoked() => break,
+                    _ = scope.cancelled() => break,
+                    _ = SystemClock.sleep(std::time::Duration::from_millis(25)) => {}
+                }
+            }
         }
         // Membership selection revokes the old scope and its queued replies.
         // Capture the current original row before registering a new provider.

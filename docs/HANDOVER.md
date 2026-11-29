@@ -1,5 +1,16 @@
 # Mewtual; Handover
 
+## Retaining a paid history request while the reader is busy
+
+A joined provider keeps the original incoming request when its pending or
+mounted reader lock is contended before any read. The native worker retries
+once under the same route cutoff. A closed source, changed binding or later
+refusal still consumes the request. The Windows App TCP test held the real
+mounted reader lock, then verified that the original responder returned the
+exact signed record after release. The focused native nested test recovered
+the member's Delete, deepest reply and relayed Edit, but missed the relayed
+Delete within its existing deadline.
+
 ## Chat V2 governing requests under history load
 
 Each native mesh gives governing requests one outbound slot of their own.

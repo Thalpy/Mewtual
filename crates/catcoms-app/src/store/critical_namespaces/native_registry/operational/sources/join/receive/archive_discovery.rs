@@ -261,14 +261,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self,
         selection: &NativeTextJoinedRowSelection,
         channel: u128,
-        request: NativeChatMemberDependencyIncoming,
+        retained: &mut Option<NativeChatMemberDependencyIncoming>,
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<(), V2MemberSaveRefusal> {
+    ) -> Result<(), MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        let request = retained.as_ref().ok_or(Refusal::Cancelled)?;
         let waiting = request.cancellation_authority();
         let (reply, approval, observed, auth, fee) =
-            self.with_member_receiver(selection, &caller, |source| {
+            self.try_member_receiver(selection, &caller, |source| {
                 let (peer, wire) = request.current_data().ok_or(Refusal::Cancelled)?;
                 let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
                 let (admission, approval) =
@@ -409,11 +410,13 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 ))
             })?;
         if !waiting.authorized() {
-            return Err(Refusal::Cancelled);
+            return Err(Refusal::Cancelled.into());
         }
         let caller = HistoryContactScope::constrain(approval, caller);
         let (signal, invocation) = self.dependency_signal(selection, caller, auth, observed);
-        request
+        retained
+            .take()
+            .ok_or(Refusal::Cancelled)?
             .respond(
                 bytes::Bytes::from(reply),
                 Arc::new(ScopeAuthority(signal)),
@@ -422,7 +425,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     _fee: fee,
                 }),
             )
-            .map_err(|_| Refusal::Cancelled)
+            .map_err(|_| Refusal::Cancelled.into())
     }
 }
 

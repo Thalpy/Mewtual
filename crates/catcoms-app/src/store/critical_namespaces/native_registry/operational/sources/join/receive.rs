@@ -1023,12 +1023,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
         read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
     ) -> Result<T, V2MemberSaveRefusal> {
+        self.try_member_receiver(selection, caller, read)
+            .map_err(MemberReceiverRefusal::into_member)
+    }
+
+    fn try_member_receiver<T>(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
+    ) -> Result<T, MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
         self.original
             .require_current(caller)
             .map_err(|_| Refusal::Cancelled)?;
         if !selection.is_current_cached() {
-            return Err(Refusal::Stale);
+            return Err(Refusal::Stale.into());
         }
         let metadata = self.original.work.as_ref().ok_or(Refusal::Unavailable)?;
         let pending = self
@@ -1038,8 +1048,13 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .ok_or(Refusal::Unavailable)?;
         let mounted = self.mounted.upgrade().ok_or(Refusal::Unavailable)?;
         let result = {
-            let pending = pending.state.try_lock().map_err(|_| Refusal::Busy)?;
-            let slot = mounted.try_lock().map_err(|_| Refusal::Busy)?;
+            let pending = pending
+                .state
+                .try_lock()
+                .map_err(MemberReceiverRefusal::before_read)?;
+            let slot = mounted
+                .try_lock()
+                .map_err(MemberReceiverRefusal::before_read)?;
             let runtime = slot
                 .as_ref()
                 .filter(|runtime| runtime.matches_selection(selection))
@@ -1088,9 +1103,36 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .require_current(caller)
             .map_err(|_| Refusal::Cancelled)?;
         if !selection.is_current_cached() {
-            return Err(Refusal::Stale);
+            return Err(Refusal::Stale.into());
         }
         Ok(result)
+    }
+}
+
+enum MemberReceiverRefusal {
+    ContendedBeforeRead,
+    Member(V2MemberSaveRefusal),
+}
+
+impl MemberReceiverRefusal {
+    fn before_read<T>(error: std::sync::TryLockError<T>) -> Self {
+        match error {
+            std::sync::TryLockError::WouldBlock => Self::ContendedBeforeRead,
+            std::sync::TryLockError::Poisoned(_) => Self::Member(V2MemberSaveRefusal::Busy),
+        }
+    }
+
+    fn into_member(self) -> V2MemberSaveRefusal {
+        match self {
+            Self::ContendedBeforeRead => V2MemberSaveRefusal::Busy,
+            Self::Member(refusal) => refusal,
+        }
+    }
+}
+
+impl From<V2MemberSaveRefusal> for MemberReceiverRefusal {
+    fn from(refusal: V2MemberSaveRefusal) -> Self {
+        Self::Member(refusal)
     }
 }
 

@@ -5097,7 +5097,22 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     &selection, channel, author, fresh.clone(), &mut history_rng,
                 ).unwrap();
                 let (reply, served) = tokio::time::timeout(Duration::from_secs(10), async {
-                    tokio::join!(exchange.receive(), serve_return(&mut provider, &mut third_rng))
+                    let serve = async {
+                        let mut incoming = Some(provider.next().await.unwrap());
+                        let busy = third_row().hold_history_runtime_for_test(|preparation| {
+                            preparation.serve_retained_dependency_request(
+                                &third_selection, channel, &mut incoming, fresh.clone(), &mut third_rng,
+                            )
+                        });
+                        assert_eq!(busy, Err(V2MemberSaveRefusal::Busy));
+                        assert!(incoming.as_ref().unwrap().current_data().is_some());
+                        let served = third_row().serve_retained_dependency_request(
+                            &third_selection, channel, &mut incoming, fresh.clone(), &mut third_rng,
+                        );
+                        assert!(incoming.is_none());
+                        served
+                    };
+                    tokio::join!(exchange.receive(), serve)
                 }).await.unwrap();
                 served.unwrap();
                 let mut paid = Some(reply.unwrap());
