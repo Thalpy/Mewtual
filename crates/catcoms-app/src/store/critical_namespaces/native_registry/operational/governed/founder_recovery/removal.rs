@@ -34,6 +34,16 @@ impl NativeTextColdFounderSource {
         PreparedColdGovernedRemove::with_reserved_refusal_for_test(run)
     }
 
+    /// Stop after covering the Remove Head Stage, with or without its
+    /// exact signed archive, before the first final Head rename attempt.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_staged_removal_refusal_for_test<T>(
+        archive_covered: bool,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        PreparedColdGovernedRemove::with_staged_refusal_for_test(archive_covered, run)
+    }
+
     pub(super) fn retain_selected_removal_for_close(&mut self) -> Result<(), AppError> {
         if self
             .removal

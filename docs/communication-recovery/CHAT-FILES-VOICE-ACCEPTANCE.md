@@ -13,7 +13,8 @@ the founder's idle outbox scheduling change.
   reservation or its Fence-only remainder allowed the original request to
   complete with the same selected genesis file.
   [First-Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46261534787).
-- The later-Add regression passed on local Windows and Linux CI at `4c4c9220`.
+- The later-Add regression passed locally on Windows and in Linux and
+  Windows CI at `4c4c9220`.
   It preserved a competing Remove Entry and the original Add files. After
   removing the obstruction, the same saved Join request completed and the
   previous selected Head file remained in place until that Join.

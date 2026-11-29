@@ -323,7 +323,11 @@ from the archive. Staged Remove also requires the original intent, SDK
 entry, outcome and Header attempt, with their exact ciphertext links.
 The intent must bind the removed Admission to the original Head. The
 closed MLS state must agree with the signed replay. A competing Add
-blocks the rename. The covering flush adds no new source of authority.
+blocks the rename. The Remove writer covers the unselected Head stage
+first and then the exact archive it names. It rechecks the held stage
+after the archive flush. Startup requires both files and preserves the
+incomplete stage if its archive is absent or damaged. The covering flush
+adds no new source of authority.
 An authenticated cold startup may also retire an unentered Add
 reservation. It verifies the original selected genesis or governing
 archive, the exact parent-bound Fence and any Request, and no SDK Entry,

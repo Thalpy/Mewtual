@@ -25,6 +25,8 @@ enum Cut {
 thread_local! {
     static REFUSE_SELECTED_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(super) static REFUSE_RESERVED_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static REFUSE_REMOVE_STAGE_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static REFUSE_COMPLETE_REMOVE_STAGE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl PreparedColdGovernedRemove {
@@ -40,6 +42,19 @@ impl PreparedColdGovernedRemove {
         run: impl FnOnce() -> T,
     ) -> (T, bool) {
         Self::with_removal_refusal_for_test(&REFUSE_RESERVED_REMOVE, run)
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub(in crate::store) fn with_staged_refusal_for_test<T>(
+        archive_covered: bool,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        let cut = if archive_covered {
+            &REFUSE_COMPLETE_REMOVE_STAGE
+        } else {
+            &REFUSE_REMOVE_STAGE_ONLY
+        };
+        Self::with_removal_refusal_for_test(cut, run)
     }
 
     #[cfg(feature = "native-chat-test-hooks")]
@@ -263,12 +278,9 @@ impl PreparedColdGovernedRemove {
                     return Err(refused());
                 }
                 if parent_is_named {
-                    selected
-                        .archive
-                        .cover_named(&selected.path, MAX_RECORD, directory)?;
-                    selected
-                        .head
-                        .cover_named(stage, selected_head::FRAME_LEN, directory)?;
+                    selected.cover_staged(stage, |record, path, cap| {
+                        record.cover_named(path, cap, directory)
+                    })?;
                     let mut entered = selected.entered;
                     let result = select_named_head(
                         directory,

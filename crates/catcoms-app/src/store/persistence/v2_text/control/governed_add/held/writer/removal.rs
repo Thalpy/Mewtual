@@ -112,6 +112,31 @@ struct PendingSelection {
     _fee: CatalogReadReservation,
 }
 
+impl PendingSelection {
+    fn cover_staged(
+        &mut self,
+        stage: &Path,
+        mut cover: impl FnMut(&mut PreparedSmallControl, &Path, usize) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        // The still-unselected Head locates the exact content-addressed
+        // archive. Cover the locator first so cold recovery can find the
+        // signed result as soon as its archive reaches disk.
+        cover(&mut self.head, stage, selected_head::FRAME_LEN)?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        if cold::REFUSE_REMOVE_STAGE_ONLY.replace(false) {
+            return Err(refused());
+        }
+        cover(&mut self.archive, &self.path, MAX_RECORD)?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        if cold::REFUSE_COMPLETE_REMOVE_STAGE.replace(false) {
+            return Err(refused());
+        }
+        // The intervening archive flush may be slow. Check the exact held
+        // Stage again before the writer can hand it to the final rename.
+        self.head.require_covered(stage)
+    }
+}
+
 struct RemoveRecords {
     paths: [PathBuf; 5],
     admission: OwnerBodyId,
@@ -503,12 +528,9 @@ impl PreparedGovernedRemoveFence {
         )?;
         if current.frame.as_slice() == self.prior.writer_parent_data().4 {
             self.prior.require_writer_parent_current(guard)?;
-            selection
-                .archive
-                .cover(&selection.path, MAX_RECORD, guard)?;
-            selection
-                .head
-                .cover(&self.records.paths[4], selected_head::FRAME_LEN, guard)?;
+            selection.cover_staged(&self.records.paths[4], |record, path, cap| {
+                record.cover(path, cap, guard)
+            })?;
             select_governed_head(
                 guard,
                 &self.records.paths[4],

@@ -401,6 +401,7 @@ jobs:
                       ('native-founder-first-invite-replay', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join', 1),
                       ('native-founder-first-invite-mint', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join', 1),
                       ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),
+                      ('native-founder-remove-stage-only', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_preserves_remove_stage_without_its_archive', 1),
                       ('native-founder-remove-reservation', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_recovers_an_unentered_remove_reservation', 1),
                       ('native-founder-live-remove', 'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission', 1),
                       ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),

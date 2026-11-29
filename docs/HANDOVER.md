@@ -144,6 +144,15 @@ left the original Intent in place. Once that obstruction was removed,
 cold startup retained the original Head file and member roster, and
 the normal removal command succeeded on retry.
 
+Warm and recovered Remove now cover the unselected Head stage before
+the signed archive it names. The focused Windows native run passed the
+actual interruption after the recovered writer covered only the stage.
+Startup refused and preserved the same stage and selected parent.
+A separate real interruption after the warm writer covered both files
+let startup promote the original stage file. Missing Attempt and
+competing Add checks still refused. The verified roster survived a
+second reopen, and the unentered Remove recovery control passed.
+
 An admitted founder Join now keeps its original TCP responder through a
 transient local capture refusal. It releases the row before retrying,
 stops with the original request or native session, and enters the App

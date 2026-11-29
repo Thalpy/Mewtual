@@ -480,6 +480,17 @@ async fn native_text_cold_founder_recovers_an_unentered_remove_reservation() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
+    interrupted_remove_selection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_preserves_remove_stage_without_its_archive() {
+    interrupted_remove_selection(false).await;
+}
+
+async fn interrupted_remove_selection(archive_covered: bool) {
+    use catcoms_app::store::NativeTextColdFounderSource;
+    use catcoms_replication::chat::owner_header::OwnerBodyId;
     use catcoms_storage::kept::session_id;
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("founder");
@@ -490,34 +501,80 @@ async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     founder.row = found_value(found.await.unwrap());
     let original_row = founder.row.clone();
     let member = join_desktop(&founder, &root.path().join("member"), group).await;
+    member.close().await;
+    let founder = if archive_covered {
+        founder
+    } else {
+        // Exercise the recovered writer at the earlier cut, and the warm
+        // writer at the later cut. Both use the same physical write order.
+        founder.close().await;
+        Desktop::reopen(&path, None, &original_row).await
+    };
     let roster = founder
         .member_command("get_native_chat_members", membership::BUSY, json!({}))
         .await;
-    let admission = roster["members"]
-        .as_array()
-        .unwrap()
+    let members = roster["members"].as_array().unwrap();
+    assert_eq!(members.len(), 2);
+    let old = members
         .iter()
         .find(|entry| entry["founder"] == false)
-        .unwrap()["admission"]
-        .clone();
-    member.close().await;
+        .unwrap();
+    let target = OwnerBodyId::from_bytes(
+        membership::decode_exact_hex(old["admission"].as_str().unwrap()).unwrap(),
+    );
+    let expected = json!([members
+        .iter()
+        .find(|entry| entry["founder"] == true)
+        .unwrap()]);
     let directory = first_add_fixture_directory(&path, 0).unwrap();
     let head = directory.join("head.bin");
     let parent = std::fs::read(&head).unwrap();
-    let removed = founder
-        .member_command(
-            "remove_native_chat_member",
-            membership::BUSY,
-            json!({"expectedAdmission": admission}),
-        )
-        .await;
-    assert!(removed.is_null());
-    let expected = founder
-        .member_command("get_native_chat_members", membership::BUSY, json!({}))
-        .await;
-    assert_eq!(expected["members"].as_array().unwrap().len(), 1);
+    let parent_identity = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+    let archives = || {
+        std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| {
+                name.to_str()
+                    .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+            })
+            .count()
+    };
+    let prior_archives = archives();
+    {
+        let state = founder.app.state::<AppState>();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let source = founder.installed_source(&state, generation).await;
+        let caller = source.negative();
+        let local = source
+            .member_work()
+            .foreground(caller.clone())
+            .await
+            .unwrap();
+        let prepared = source.capture(&state).await.unwrap();
+        let (result, reached) = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            NativeTextColdFounderSource::with_staged_removal_refusal_for_test(
+                archive_covered,
+                || prepared.remove_governed_admission(target, &caller),
+            )
+        })
+        .await
+        .unwrap();
+        assert!(
+            reached,
+            "the original Remove reached its Stage cut: {result:?}"
+        );
+        assert!(result.is_err());
+    }
     founder.close().await;
     wait_for_first_add_vault_release(&path).await;
+    assert_eq!(archives(), prior_archives + usize::from(archive_covered));
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        parent_identity
+    );
 
     let suffix = std::fs::read_dir(&directory)
         .unwrap()
@@ -532,13 +589,8 @@ async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     let stage = directory.join(format!("text.remove.head-stage.v1.next.{suffix}"));
     let parked = attempt.with_extension("held-attempt");
     let competitor = directory.join(format!("text.add.request.v2.next.{suffix}"));
-    let selected = std::fs::read(&head).unwrap();
+    let selected = std::fs::read(&stage).unwrap();
     assert_ne!(selected, parent);
-    assert!(!stage.exists());
-    // Recreate the cut immediately before the Head rename with the real
-    // selected Remove and the same four original journal files.
-    std::fs::rename(&head, &stage).unwrap();
-    std::fs::write(&head, &parent).unwrap();
     let stage_identity = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
     let refuse = || async {
         let (app, window, queue) = app(path.clone(), None, true);
@@ -548,7 +600,27 @@ async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
         let state = app.state::<AppState>();
         assert!(state.store.lock().await.is_none());
         assert!(state.servers.lock().await.is_empty());
+        assert_eq!(
+            session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+            parent_identity
+        );
     };
+    if !archive_covered {
+        let intent = directory.join(format!("text.wal.stage.v1.next.{suffix}"));
+        let original_intent = std::fs::read(&intent).unwrap();
+        refuse().await;
+        wait_for_first_add_vault_release(&path).await;
+        assert_eq!(archives(), prior_archives);
+        assert_eq!(std::fs::read(&intent).unwrap(), original_intent);
+        assert_eq!(std::fs::read(&head).unwrap(), parent);
+        assert_eq!(std::fs::read(&stage).unwrap(), selected);
+        assert_eq!(
+            session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+            stage_identity
+        );
+        return;
+    }
+
     std::fs::rename(&attempt, &parked).unwrap();
     refuse().await;
     wait_for_first_add_vault_release(&path).await;
@@ -579,7 +651,7 @@ async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     let roster = recovered
         .member_command("get_native_chat_members", membership::BUSY, json!({}))
         .await;
-    assert_eq!(roster["members"], expected["members"]);
+    assert_eq!(roster["members"], expected);
     recovered.close().await;
     wait_for_first_add_vault_release(&path).await;
 
@@ -594,7 +666,7 @@ async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     let roster = recovered
         .member_command("get_native_chat_members", membership::BUSY, json!({}))
         .await;
-    assert_eq!(roster["members"], expected["members"]);
+    assert_eq!(roster["members"], expected);
     recovered.close().await;
 }
 
