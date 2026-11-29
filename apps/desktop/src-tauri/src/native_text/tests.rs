@@ -5609,6 +5609,17 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     let newcomer_work = joined_work(&new_state, id).await;
     let newcomer_scope = keep_session::current(&new_state, generation).unwrap();
     let recovery_deadline = SystemClock.monotonic_ms().saturating_add(45_000);
+    let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
+    let expected = [
+        (delete, action),
+        (reply, reply),
+        (offline_edit_id, offline_id),
+        (offline_delete, offline_id),
+    ];
+    eprintln!(
+        "automatic history requires originals {:?} by {recovery_deadline} ms",
+        expected.map(|(action, _)| action),
+    );
     timeout(Duration::from_secs(35), paid_reply.edge.arrived.notified())
         .await
         .expect("an exact reply reached the receiver before local staging");
@@ -5666,13 +5677,6 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     );
     drop(metadata);
     paid_reply.capture_busy.release.notify_one();
-    let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
-    let expected = [
-        (delete, action),
-        (reply, reply),
-        (offline_edit_id, offline_id),
-        (offline_delete, offline_id),
-    ];
     let mut progress = [false; 4];
     let recovery = timeout(
         Duration::from_millis(recovery_deadline.saturating_sub(SystemClock.monotonic_ms())),

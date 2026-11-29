@@ -732,10 +732,31 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
     {
+        self.select_discovered_archive_with_admission(replay, caller, rng, || true)
+    }
+
+    /// Reserve the caller's reconciliation record immediately before entering
+    /// the archive writer, after the exact local dependency and bundle checks.
+    /// The callback may only perform short local admission. It runs under the
+    /// joined source guards. `false` refuses before this target can be written.
+    pub fn select_discovered_archive_with_admission(
+        &self,
+        replay: &NativeTextJoinedArchiveReplay,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+        admit_write: impl FnOnce() -> bool,
+    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
+    {
         if replay.dependencies.is_some() {
             return Err(V2MemberSaveRefusal::Unavailable);
         }
-        self.archive_received_member(&replay.ledger, &replay.original, caller, rng)
+        self.archive_received_member_with_admission(
+            &replay.ledger,
+            &replay.original,
+            caller,
+            rng,
+            admit_write,
+        )
     }
 
     pub fn attach_dependency_provider(

@@ -5017,7 +5017,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     if entry.action == deepest {
                         assert!(!ready, "five nested replies must yield after one local slice");
                         assert_eq!(
-                            third_row().select_discovered_archive(&stage, &fresh, &mut third_rng),
+                            third_row().select_discovered_archive_with_admission(
+                                &stage,
+                                &fresh,
+                                &mut third_rng,
+                                || panic!("unresolved ancestry must never enter the archive writer"),
+                            ),
                             Err(V2MemberSaveRefusal::Unavailable),
                         );
                         let (_retired, signal) = tokio::sync::watch::channel(true);
@@ -5028,6 +5033,26 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         );
                         assert!(third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng).unwrap(),
                             "the already paid local continuation must finish without fetching again");
+                        let mut reached = false;
+                        assert_eq!(
+                            third_row().select_discovered_archive_with_admission(
+                                &stage,
+                                &fresh,
+                                &mut third_rng,
+                                || {
+                                    reached = true;
+                                    false
+                                },
+                            ),
+                            Err(V2MemberSaveRefusal::Busy),
+                        );
+                        assert!(reached, "the exact stage reached final local admission");
+                        assert_eq!(
+                            third_row().selected_discovered_target(
+                                &third_selection, &page, entry.action, &fresh,
+                            ).unwrap(),
+                            None,
+                        );
                     } else {
                         assert!(ready);
                     }

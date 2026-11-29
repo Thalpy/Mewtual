@@ -485,7 +485,16 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 };
                 peers.push_back(sweep);
                 if let Some(target) = notice {
+                    #[cfg(test)]
+                    let notify_started = SystemClock.monotonic_ms();
                     source.notify_received(app, &state, Some(target)).await;
+                    #[cfg(test)]
+                    {
+                        let elapsed = SystemClock.monotonic_ms().saturating_sub(notify_started);
+                        if elapsed >= 100 {
+                            eprintln!("chat history notice for {target:?} took {elapsed} ms");
+                        }
+                    }
                 }
             } else if let Some(parked) = parked {
                 replay = Some((sweep, parked));
@@ -1139,6 +1148,8 @@ async fn fetch_entry(
     let request = planned.request.clone();
     let check_local = planned.expected.is_none();
     let observed_page = page.clone();
+    #[cfg(test)]
+    let preparation_started = SystemClock.monotonic_ms();
     let prepared = with_row_until(
         state,
         source,
@@ -1214,6 +1225,13 @@ async fn fetch_entry(
         eprintln!("chat history exact fetch could not use its original row");
         return Some(EntryResult::LocallyBusy);
     };
+    #[cfg(test)]
+    eprintln!(
+        "chat history prepared {action:?} for {} ms",
+        SystemClock
+            .monotonic_ms()
+            .saturating_sub(preparation_started),
+    );
     let exchange = match fetch {
         Ok(Fetch::Covered(count)) => {
             return Some(
@@ -1245,7 +1263,14 @@ async fn fetch_entry(
         eprintln!("chat history ancestry deadline before requesting {action:?}");
         return Some(EntryResult::Deferred);
     }
+    #[cfg(test)]
+    let requested_at = SystemClock.monotonic_ms();
     let requested = tokio::time::timeout(request_time, exchange.receive()).await;
+    #[cfg(test)]
+    eprintln!(
+        "chat history request for {action:?} took {} ms",
+        SystemClock.monotonic_ms().saturating_sub(requested_at),
+    );
     if matches!(&requested, Ok(Err(TransportError::Busy))) {
         #[cfg(test)]
         eprintln!("chat history exact fetch transport was busy");
@@ -1446,7 +1471,11 @@ async fn resume_entry(
         };
         let target = replay.target_data();
         let action = work.action;
+        #[cfg(test)]
+        let advance_started = SystemClock.monotonic_ms();
         let ready = original.advance_discovered_archive(replay, &scope, &mut OsCryptoRng);
+        #[cfg(test)]
+        let advance_ms = SystemClock.monotonic_ms().saturating_sub(advance_started);
         match ready {
             Ok(false) | Err(V2MemberSaveRefusal::Busy) => return (work, None),
             Err(V2MemberSaveRefusal::Unavailable) => {
@@ -1468,32 +1497,47 @@ async fn resume_entry(
             eprintln!("chat history replay deadline before selection for {action:?}");
             return (work, Some(ReplayOutcome::Deferred(None)));
         }
-        // Reserve before any write. Even a Stale result can mean the disk
-        // selected the original and the remote route then retired.
-        if local.reserve_archive_change(action, target).is_none() {
-            // Yield this exact entry so the next turn can reconcile one of
-            // the existing debts and make room for the later sweep.
-            return (work, Some(ReplayOutcome::Deferred(None)));
-        }
-        let result = match original.select_discovered_archive(replay, &scope, &mut OsCryptoRng) {
+        // Register the exact debt after the App's pre-write checks. After
+        // admission, a refusal can still leave a durable original to reconcile.
+        let mut admission = None;
+        let deadline = work.deadline;
+        #[cfg(test)]
+        let selection_started = SystemClock.monotonic_ms();
+        let selected = original.select_discovered_archive_with_admission(
+            replay,
+            &scope,
+            &mut OsCryptoRng,
+            || {
+                let allowed = SystemClock.monotonic_ms() < deadline
+                    && local.reserve_archive_change(action, target).is_some();
+                admission = Some(allowed);
+                allowed
+            },
+        );
+        #[cfg(test)]
+        let checked_at = SystemClock.monotonic_ms();
+        let result = match &selected {
             Ok(Some(_)) => {
                 local.settle_archive_change(action, target);
-                ReplayOutcome::Selected(target)
+                Some(ReplayOutcome::Selected(target))
             }
-            // Busy is a pre-write refusal. Preserve the same paid replay and
-            // reserved change through the existing deadline.
-            Err(V2MemberSaveRefusal::Busy) => return (work, None),
-            other => {
-                #[cfg(test)]
-                eprintln!(
-                    "chat history worker selection was incomplete: {:?}",
-                    other.as_ref().err()
-                );
-                let _ = other;
-                ReplayOutcome::Deferred(Some(target))
-            }
+            // A busy source keeps the paid replay. A refused debt slot must
+            // yield so the worker can reconcile existing entries.
+            Err(V2MemberSaveRefusal::Busy) if admission.is_none() => None,
+            _ => Some(ReplayOutcome::Deferred(
+                (admission == Some(true)).then_some(target),
+            )),
         };
-        (work, Some(result))
+        #[cfg(test)]
+        {
+            drop(_permit);
+            eprintln!(
+                "chat history row {local:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, result {:?}",
+                checked_at.saturating_sub(selection_started),
+                selected.as_ref().map(Option::is_some),
+            );
+        }
+        (work, result)
     })
     .await;
     let Ok((work, result)) = processing else {

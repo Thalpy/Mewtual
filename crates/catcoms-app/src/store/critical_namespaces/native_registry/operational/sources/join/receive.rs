@@ -960,6 +960,18 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
     {
+        self.archive_received_member_with_admission(ledger, original, caller, rng, || true)
+    }
+
+    fn archive_received_member_with_admission(
+        &self,
+        ledger: &NativeTextJoinedMemberLedger,
+        original: &NativeTextJoinedReceivedOriginal,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+        admit_write: impl FnOnce() -> bool,
+    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
+    {
         use V2MemberSaveRefusal as Refusal;
         require_archivable(ledger, original)?;
         self.with_member_receiver(&ledger.selection, caller, |source| {
@@ -972,7 +984,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             }
             source.require_durable_archive_dependencies(ledger, original, caller, rng)?;
             source
-                .select_history_original(ledger, original, caller, rng)
+                .select_history_original(ledger, original, caller, rng, admit_write)
                 .map(Some)
         })
     }
@@ -988,7 +1000,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     ) -> Result<catcoms_storage::private_chat_page::PrivateChatPageId, V2MemberSaveRefusal> {
         require_archivable(ledger, original)?;
         self.with_member_receiver(&ledger.selection, caller, |source| {
-            source.select_history_original(ledger, original, caller, rng)
+            source.select_history_original(ledger, original, caller, rng, || true)
         })
     }
 
@@ -1536,12 +1548,20 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
+        admit_write: impl FnOnce() -> bool,
     ) -> Result<catcoms_storage::private_chat_page::PrivateChatPageId, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let record = self.prepare_history_original(ledger, original, rng)?;
         if caller.is_cancelled() {
             return Err(Refusal::Cancelled);
         }
+        if !admit_write() {
+            return Err(Refusal::Busy);
+        }
+        if caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        require_archivable(ledger, original)?;
         let selected = self
             .store
             .save_shared_history_record(

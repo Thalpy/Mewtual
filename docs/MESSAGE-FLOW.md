@@ -17,7 +17,10 @@ On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
 across replay turns. Catalogue maintenance backs off when it cannot acquire the row
 and continues any partial batch that made progress. The desktop worker
-rotates bounded turns through approved contacts. Joined message reads use
+rotates bounded turns through approved contacts. It reserves an archive
+change only after the durable dependency and exact record checks, just
+before the writer can enter. An admitted write with an uncertain result
+keeps its exact change for reconciliation. Joined message reads use
 the guarded archive first, including when a delayed live notice concerns a recovered
 deletion. Local dependency replay also uses the selected archive first. A checked
 miss can fall through to the original outbox. A missed founder original can enter this path through the

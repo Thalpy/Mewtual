@@ -216,6 +216,14 @@ Supporting multiple Chat V2 servers in the same
 vault remains open. That Windows CI run also missed the deepest offline
 reply in the nested history test after selecting the other expected changes.
 
+At `e40c94dc`, both Linux scale cases received repeated NoResponse on
+the oldest row despite a working TCP route. The worker itself stayed at
+epoch 18 or 15, respectively. Its target was epoch 19 or 16. Both Windows
+cases stopped on the original Welcome wait at about ten seconds. The
+founder's last observed handler in the 20-member case started after
+queueing and took 7.3 seconds before cancellation. All four runs stopped
+before the partition history check.
+
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of
 its ancestors. Its last target attempt retired at the acceptance
@@ -231,6 +239,17 @@ outbox after a verified miss or when the archive is unmounted. Temporary
 archive pressure preserves the paid replay under its original deadline,
 including a pre-write refusal during the final dependency check. Damaged
 or ambiguous selected history still fails the check.
+The archive lane passed 28 checks on each platform at `e40c94dc`,
+including contention with the selected archive publication guard. The
+Linux five-client bridge and solo-reopen case passed at the same commit.
+Linux CI and a focused Windows run still missed the deepest original in
+the nested-history case. Both logs reached the last offered outbox entry
+near the acceptance cutoff.
+The next Windows focused run passed the original nested-history cutoff
+after moving reservation of the exact archive change to write admission.
+The trace observed a pre-write Unavailable and no new reconciliation
+entry for it. Admitted uncertain writes still reconcile. Hosted repeat
+validation and the scale matrix remain open.
 
 After a successful founder outbox scan finds no publication work, the
 worker now waits on a notification plus the existing 15-second fallback.
