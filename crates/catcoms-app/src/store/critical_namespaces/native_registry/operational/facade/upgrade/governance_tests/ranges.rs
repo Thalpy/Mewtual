@@ -34,6 +34,15 @@ fn open(path: &Path) -> Result<NativeTextJoinedStorage, AppError> {
         current_policy(),
     )
 }
+
+fn open_review(path: &Path) -> Result<NativeTextJoinedStorage, AppError> {
+    NativeTextJoinedStorage::open_for_ranges_review_native_startup(
+        path,
+        SECRET,
+        &mut NeverRng,
+        current_policy(),
+    )
+}
 fn scope(store: &crate::store::ServerStore) -> SharedHistoryScope {
     SharedHistoryScope {
         vault: store.chat_vault_domain().unwrap(),
@@ -141,6 +150,71 @@ fn ranges_review_keeps_one_owner_and_rejects_a_plain_range_retry() {
     assert!(opened.recovered_join_registration_data().unwrap().is_none());
     assert!(opened.actual_store_for_test().unwrap().uses_ranges_review());
     assert!(snapshot() == selected);
+}
+
+#[cfg(test)]
+#[test]
+fn ranges_review_cold_recovers_only_a_covered_indexed_claim() {
+    use crate::store::critical_namespaces::{governance_layout::GOVERNANCE_SEED, Slot};
+    use crate::store::persistence::governance_layout::joined::{
+        indexed_history_declaration::set_indexed_final_selection_cut_for_test,
+        shared_history::CLAIM_STAGE_NAME as SHARED_CLAIM,
+    };
+
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe582);
+    let mut upgrade = base(path, &mut rng);
+    let current = path.join(Slot::Current.name());
+    let old_catalog = std::fs::read(&current).unwrap();
+    let claim = path.join(GOVERNANCE_SEED);
+    interrupt_after_indexed_claim_for_test();
+    assert!(upgrade.retry_with_ranges_review_archive(&mut rng).is_err());
+    drop(upgrade);
+    let covered = std::fs::read(&claim).unwrap();
+
+    let mut corrupted = covered.clone();
+    *corrupted.last_mut().unwrap() ^= 1;
+    std::fs::write(&claim, &corrupted).unwrap();
+    assert!(open_review(path).is_err());
+    assert_eq!(std::fs::read(&claim).unwrap(), corrupted);
+    assert_eq!(std::fs::read(&current).unwrap(), old_catalog);
+    std::fs::write(&claim, &covered).unwrap();
+
+    let competing = path.join("chat-critical-namespaces.review-receiver.claim");
+    std::fs::write(&competing, b"competing review claim").unwrap();
+    assert!(open_review(path).is_err());
+    assert_eq!(
+        std::fs::read(&competing).unwrap(),
+        b"competing review claim"
+    );
+    assert_eq!(std::fs::read(&claim).unwrap(), covered);
+    assert_eq!(std::fs::read(&current).unwrap(), old_catalog);
+    std::fs::remove_file(competing).unwrap();
+
+    let late = path.join(SHARED_CLAIM);
+    let inject = late.clone();
+    set_indexed_final_selection_cut_for_test(Box::new(move || {
+        std::fs::write(inject, b"late shared-history claim").unwrap();
+    }));
+    assert!(open_review(path).is_err());
+    assert_eq!(std::fs::read(&late).unwrap(), b"late shared-history claim");
+    assert_eq!(std::fs::read(&claim).unwrap(), covered);
+    assert_eq!(std::fs::read(&current).unwrap(), old_catalog);
+    std::fs::remove_file(late).unwrap();
+
+    let selected = open_review(path).unwrap();
+    assert!(selected
+        .recovered_join_registration_data()
+        .unwrap()
+        .is_none());
+    let store = selected.actual_store_for_test().unwrap();
+    assert!(store.uses_ranges_review());
+    store
+        .require_mounted_indexed_history_format(IndexedArchiveFormat::RangesV2)
+        .unwrap();
+    assert!(claim.try_exists().is_ok_and(|exists| !exists));
+    assert_ne!(std::fs::read(&current).unwrap(), old_catalog);
 }
 
 #[cfg(test)]

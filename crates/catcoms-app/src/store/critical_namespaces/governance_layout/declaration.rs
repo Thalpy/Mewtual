@@ -181,6 +181,23 @@ impl ServerStore {
         })
     }
 
+    /// Read the exact shared-history predecessor sealed in a fresh indexed
+    /// declaration. The active range policy still checks the successor.
+    pub(in crate::store) fn parse_indexed_history_predecessor<'a>(
+        &self,
+        plain: &'a [u8],
+    ) -> Result<(archive_current_namespace_codec::CurrentLayoutData, &'a [u8]), AppError> {
+        let parsed = pending_join_codec::parse_shared_history_native_registry_layout(
+            plain,
+            &self.chat_vault_domain()?,
+            true,
+        )?;
+        Ok((
+            parsed.current_layout.ok_or_else(refused)?,
+            parsed.shared_history_payload.ok_or_else(refused)?,
+        ))
+    }
+
     pub(in crate::store) fn prepare_governance_layout_declaration(
         &self,
         fee: &CatalogReadReservation,

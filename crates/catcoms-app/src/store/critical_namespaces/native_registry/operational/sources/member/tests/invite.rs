@@ -2571,6 +2571,22 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         assert!(!settled
             .select_review_storage_before_joined_startup(&mut rng)
             .unwrap());
+        drop(settled);
+
+        use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning;
+        use crate::store::persistence::governance_layout::joined::shared_history::CLAIM_STAGE_NAME;
+        let late = dir.path().join(CLAIM_STAGE_NAME);
+        let inject = late.clone();
+        owning::at_edge(owning::Edge::BeforeColdExposure, Box::new(move || {
+            std::fs::write(inject, b"late shared claim before exposure").unwrap();
+        }));
+        assert!(new_open(&mut rng).is_err());
+        assert_eq!(std::fs::read(&late).unwrap(), b"late shared claim before exposure");
+        assert_eq!(file_id(&catalog), original_stage);
+        assert_eq!(role_digest(&catalog), staged);
+        assert_eq!(role_digest(&receiver), original_receiver);
+        std::fs::remove_file(late).unwrap();
+        assert_eq!(new_open(&mut rng).unwrap().recovered_join_registration_data().unwrap(), Some(registration));
         return;
     }
     if successor == Some(MountedSuccessor::RemovedReview) {

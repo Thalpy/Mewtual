@@ -656,6 +656,24 @@ impl RecoveredIndexedDeclaration {
 pub(super) fn recover(
     store: &ServerStore,
 ) -> Result<Option<RecoveredIndexedDeclaration>, AppError> {
+    recover_indexed_claim(store, false)
+}
+
+/// A fresh A1 review mount can be interrupted while declaring its range
+/// archive. Route the original indexed claim here before receiver recovery.
+pub(super) fn recover_before_ranges_review(
+    store: &ServerStore,
+) -> Result<Option<RecoveredIndexedDeclaration>, AppError> {
+    if !store.uses_ranges_review() {
+        return Err(denied());
+    }
+    recover_indexed_claim(store, true)
+}
+
+fn recover_indexed_claim(
+    store: &ServerStore,
+    ranges_review: bool,
+) -> Result<Option<RecoveredIndexedDeclaration>, AppError> {
     let format = store
         .current_layout_policy
         .as_ref()
@@ -666,7 +684,7 @@ pub(super) fn recover(
     let claim_path = fixed(store, false, governance::GOVERNANCE_SEED)?;
     let scratch = fixed(store, false, CLAIM_STAGE_NAME)?;
     if absent(&claim_path).is_ok() && absent(&scratch).is_ok() {
-        if format == IndexedArchiveFormat::RangesV2 {
+        if format == IndexedArchiveFormat::RangesV2 && !ranges_review {
             // Negative mode fence before unrelated JOIN/review recovery.
             // A valid bare ID8 is not an admitted range declaration, even
             // when the later final mount check would eventually refuse it.
@@ -710,6 +728,18 @@ pub(super) fn recover(
         .try_reserve(governance::codec::DECLARATION_FEE)?;
     let inventory = store.read_governance_inventory(&fee)?;
     let scratch_file = read(&scratch, seed_cap(format))?;
+    if ranges_review
+        && scratch_file.is_none()
+        && inventory
+            .seed
+            .as_ref()
+            .is_some_and(|(_, bytes)| !AuthenticatedArchiveSeed::is_known_family(bytes))
+    {
+        // A different claim domain is handled by the strict receiver gate.
+        // An indexed candidate below must authenticate in this gate. Errors
+        // from that check cannot fall through to another recovery path.
+        return Ok(None);
+    }
     let ((claim_file, claim_bytes), staged) = match (inventory.seed, scratch_file) {
         (Some(canonical), None) => (canonical, false),
         (None, Some(staged)) => (staged, true),
@@ -742,7 +772,6 @@ pub(super) fn recover(
         Err(_) => return Ok(None),
     };
     require_no_successor_evidence(store)?;
-    absent(&fixed(store, false, shared_history::CLAIM_STAGE_NAME)?)?;
     let current = inventory.current.ok_or_else(denied)?;
     let governance = inventory.marker.ok_or_else(denied)?;
     let original_catalog = match &seed {
@@ -750,8 +779,12 @@ pub(super) fn recover(
         None => current.1.as_slice(),
     };
     let plain = Zeroizing::new(unseal(&db_key, &unframe(original_catalog)?)?);
-    let descriptors = store.parse_joined_catalog_descriptors(&plain)?;
-    let layout = descriptors.layout;
+    let (layout, shared_history) = if ranges_review {
+        store.parse_indexed_history_predecessor(&plain)?
+    } else {
+        let descriptors = store.parse_joined_catalog_descriptors(&plain)?;
+        (descriptors.layout, descriptors.shared_history.ok_or_else(denied)?)
+    };
     let native =
         NativeGovernanceInventory::capture(store, policy.native_pool.as_ref().ok_or_else(denied)?)?;
     let native = verify_indexed_history_parent(store, native, original_catalog, &governance.1)?;
@@ -761,7 +794,7 @@ pub(super) fn recover(
     }
     let archive = SelectedSharedHistory::capture(
         store,
-        descriptors.shared_history.ok_or_else(denied)?,
+        shared_history,
         layout,
         &db_key,
     )?;
@@ -888,6 +921,7 @@ pub(super) fn recover(
 }
 
 pub(super) fn require_no_successor_evidence(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, shared_history::CLAIM_STAGE_NAME)?)?;
     review_receive::require_no_claim_stage(store)?;
     review_receive::require_no_linked_claim_scratch(store)?;
     review_hold::require_no_scratch(store)?;

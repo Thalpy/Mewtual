@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-membership, native-review, native-bubbles, native-ranges-a1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-membership, native-review, native-bubbles, native-ranges-a1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges, range-review-recovery]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -89,7 +89,7 @@ jobs:
 
   archive-ranges:
     name: Chat V2 archive range and relay tests (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'archive-ranges'
+    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'archive-ranges' || inputs.scope == 'range-review-recovery')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -105,9 +105,12 @@ jobs:
           python-version: '3.12'
       - name: Verify exact range selection, compatibility, and live TCP relay
         shell: bash
+        env:
+          CHAT_V2_RANGE_SCOPE: ${{ inputs.scope }}
         run: |
           python - <<'PY'
           from pathlib import Path
+          import os
           import runpy
 
           guard = runpy.run_path('.github/scripts/check-chat-v2-member-save.py')
@@ -115,21 +118,31 @@ jobs:
           directory.mkdir(parents=True, exist_ok=True)
           command = [
               'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
-              '--test-threads=1', 'indexed_ranges_v2_', 'ranges_history_physical_',
-              'ranges_review_keeps_one_owner_and_rejects_a_plain_range_retry',
-              'indexed_archive_pair_encoder_',
-              'indexed_join_stage_',
-              'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
-              'mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog',
-              'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
-              'removed_admission_ranges_',
+              '--test-threads=1',
           ]
+          claims = [
+              'ranges_review_keeps_one_owner_and_rejects_a_plain_range_retry',
+              'ranges_review_cold_recovers_only_a_covered_indexed_claim',
+              'mounted_ranges_review_recovers_the_original_registered_a1_and_archive',
+          ]
+          focused = os.environ['CHAT_V2_RANGE_SCOPE'] == 'range-review-recovery'
+          command.extend(claims)
+          if not focused:
+              command.extend([
+                  'indexed_ranges_v2_', 'ranges_history_physical_',
+                  'indexed_archive_pair_encoder_',
+                  'indexed_join_stage_',
+                  'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
+                  'mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog',
+                  'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
+                  'removed_admission_ranges_',
+              ])
           code, summaries, timed_out, _ = guard['run_logged'](
               'range-and-relay', command, directory, limit=75 * 60,
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, 27)
+          guard['validate'](''.join(summaries), code, len(claims) if focused else 29)
           PY
       - uses: actions/upload-artifact@v4
         if: always()
@@ -230,7 +243,7 @@ jobs:
 
   native:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
-    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges' && inputs.scope != 'range-review-recovery')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:

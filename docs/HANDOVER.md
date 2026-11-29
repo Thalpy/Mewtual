@@ -133,7 +133,12 @@ prepublication review journal, the selected original and its author, the reviewe
 history cursor, and the protected files across founding refusal and
 default-opener refusal. The focused `native-ranges-a1` CI lane runs this
 fixture on Windows and Linux. Selection stays test-only. First-declaration
-restart, native approval receipts, A2 and populated migration remain open.
+recovery can now finish a covered archive claim on the explicit A1 opener.
+The new `range-review-recovery` lane checks that claim, refusal at promotion
+and exposure, and restoration of the same registered recipient. The native
+fixture passed on Windows and Linux at 0a03192c. The later claim-recovery
+changes still need their focused results. Native approval receipts, A2 and
+populated migration remain open.
 
 All five focused App tests passed on the combined Windows build at
 8a1beb54. They cover these two first-admission cases, passive discovery

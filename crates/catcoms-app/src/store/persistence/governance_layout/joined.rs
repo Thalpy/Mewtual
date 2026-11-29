@@ -204,6 +204,11 @@ impl ColdJoinedSelection {
         let seed_path = fixed(store, false, governance::GOVERNANCE_SEED)?;
         let stage_path = fixed(store, false, critical_namespaces::Slot::Stage.name())?;
         absent(&seed_path)?;
+        if store.uses_ranges_review() {
+            // Recheck the private claims before exposing the held selection,
+            // including a range declaration recovered earlier in this open.
+            review_receive::ranges_declaration::require_no_other_debt(store)?;
+        }
         if let Some(pair) = &self.indexed_join {
             pair.require(store)?;
         } else {
@@ -317,6 +322,11 @@ impl ServerStore {
         &self,
     ) -> Result<ColdJoinedSelection, AppError> {
         if self.uses_ranges_review() {
+            if let Some(indexed) = indexed_history_declaration::recover_before_ranges_review(self)? {
+                let selected = self.select_joined_pin_catalog_with(None, None)?;
+                indexed.require(self, &selected)?;
+                return Ok(selected);
+            }
             // This carrier is classified before *all* old declaration and
             // native repair gates. No other profile may reinterpret its seed.
             let mut recovered = review_receive::ranges_declaration::recover(self)?;
