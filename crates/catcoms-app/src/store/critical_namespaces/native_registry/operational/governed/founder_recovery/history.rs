@@ -167,6 +167,7 @@ impl NativeTextColdFounderSource {
             self.prove_promoted_genesis(caller)?;
             return Ok(roster);
         }
+        let can_remove = self.index.is_none();
         let governed = self.governed.as_deref_mut().ok_or_else(refused)?;
         let roster = self.work.with_recovered_founder_layout(
             &self.selection,
@@ -177,10 +178,13 @@ impl NativeTextColdFounderSource {
                     &self.source,
                     |verifier, _, _, require| {
                         let roster =
-                            NativeTextRoster::from_selected(store, verifier.replay_data(), own)?
-                                .with_founder_removal();
+                            NativeTextRoster::from_selected(store, verifier.replay_data(), own)?;
                         require()?;
-                        Ok(roster)
+                        Ok(if can_remove {
+                            roster.with_founder_removal()
+                        } else {
+                            roster
+                        })
                     },
                 )
             },
