@@ -1111,7 +1111,7 @@ async fn scan_inventory(
         Ok(page) => {
             #[cfg(test)]
             eprintln!(
-                "chat history worker opened {} page with {} entries",
+                "chat history worker opened {} page with {} entries from {:?} on row {:p}",
                 if sweep.archive {
                     "an archive"
                 } else {
@@ -1119,7 +1119,9 @@ async fn scan_inventory(
                 },
                 (0..8)
                     .filter(|index| page.action_at(*index).is_some())
-                    .count()
+                    .count(),
+                sweep.peer,
+                Arc::as_ptr(source.member_work())
             );
             sweep.page = Some(Arc::new(page));
             sweep.next_entry = 0;

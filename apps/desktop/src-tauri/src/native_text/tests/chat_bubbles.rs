@@ -13,6 +13,7 @@ const BRIDGE_SELECTION: Duration = Duration::from_secs(90);
 mod governing;
 mod scale;
 type Original = (OwnerFactId, [u8; 32]);
+type OriginalObservation = Result<Option<Original>, V2MemberSaveRefusal>;
 
 struct ArmedGoverningReadback {
     original: std::sync::Weak<server_table::NativeMemberWork>,
@@ -504,6 +505,20 @@ impl Desktop {
     }
 
     async fn await_original(&self, recipient: &str, operation: &str, id: ActionId) -> Original {
+        self.wait_for_original(id)
+            .await
+            .unwrap_or_else(|last_observation| {
+                panic!(
+                    "{recipient} never selected {operation} ({}). Last archive observation was {last_observation:?}",
+                    id_hex(id),
+                )
+            })
+    }
+
+    async fn wait_for_original(
+        &self,
+        id: ActionId,
+    ) -> Result<Original, Option<OriginalObservation>> {
         let mut last_observation = None;
         timeout(LOCAL_SELECTION, async {
             loop {
@@ -515,12 +530,7 @@ impl Desktop {
             }
         })
         .await
-        .unwrap_or_else(|_| {
-            panic!(
-                "{recipient} never selected {operation} ({}). Last archive observation was {last_observation:?}",
-                id_hex(id),
-            )
-        })
+        .map_err(|_| last_observation)
     }
 
     async fn save(&self, command: &str, token: u8, mut extra: Value) -> ActionId {

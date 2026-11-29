@@ -99,12 +99,12 @@ async fn partitioned_members(size: usize) {
     }
     founder.close().await;
 
-    let (_, left_path, left) = peers.remove(0);
-    let (_, right_path, right) = peers.remove(0);
+    let (left_label, left_path, left) = peers.remove(0);
+    let (right_label, right_path, right) = peers.remove(0);
     let right_writers = peers.split_off(peers.len() / 2);
     let (left_bubble, right_bubble) = tokio::join!(
-        write_replies(&left, peers, base),
-        write_replies(&right, right_writers, base),
+        write_replies(&left, &left_label, peers, base),
+        write_replies(&right, &right_label, right_writers, base),
     );
     for (holder, other) in [(&left, &right_bubble), (&right, &left_bubble)] {
         for (id, _) in &other.originals {
@@ -214,6 +214,7 @@ struct Partition {
 
 async fn write_replies(
     holder: &Desktop,
+    holder_label: &str,
     writers: Vec<(String, PathBuf, Desktop)>,
     base: ActionId,
 ) -> Partition {
@@ -242,9 +243,31 @@ async fn write_replies(
     for (index, (((label, _, writer), author), id)) in
         writers.iter().zip(authors).zip(replies).enumerate()
     {
-        let original = holder
-            .await_original(label, "offline bubble reply", id)
-            .await;
+        let original = match holder.wait_for_original(id).await {
+            Ok(original) => original,
+            Err(last) => {
+                // Collect the author's grant status on the original holder
+                // only after the selection deadline has failed.
+                let peer = author.peer;
+                let details = timeout(Duration::from_secs(5), async {
+                    let state = holder.app.state::<AppState>();
+                    let work = joined_work(&state, holder.row["server"].as_u64().unwrap()).await;
+                    let offers = holder
+                        .inspect_joined(move |_, row, _, _| {
+                            row.history_peer_candidates()
+                                .map(|peers| (peers.contains(&peer), peers.len()))
+                        })
+                        .await;
+                    (format!("{:p}", Arc::as_ptr(&work)), offers)
+                })
+                .await
+                .ok();
+                panic!(
+                    "{holder_label} missed {label}'s offline reply {} from {peer:?}. Last archive read {last:?}. Holder row and (author candidate, candidate count) {details:?}",
+                    id_hex(id),
+                );
+            }
+        };
         assert_eq!(original.0, author.admission);
         assert!(originals.insert(id, original).is_none());
         if index == 0 {
@@ -256,7 +279,8 @@ async fn write_replies(
                 "expectedRevision":id_hex(id),"text":"Edited during the partition"}),
                 )
                 .await;
-            let revision = holder.await_original(label, "offline edit", edit).await;
+            let operation = format!("offline edit from {label}");
+            let revision = holder.await_original(holder_label, &operation, edit).await;
             assert_eq!(revision.0, author.admission);
             assert!(originals.insert(edit, revision).is_none());
             let delete = writer
@@ -267,7 +291,10 @@ async fn write_replies(
                 "expectedRevision":id_hex(edit)}),
                 )
                 .await;
-            let tombstone = holder.await_original(label, "offline delete", delete).await;
+            let operation = format!("offline delete from {label}");
+            let tombstone = holder
+                .await_original(holder_label, &operation, delete)
+                .await;
             assert_eq!(tombstone.0, author.admission);
             assert!(originals.insert(delete, tombstone).is_none());
             removed = Some(id);
