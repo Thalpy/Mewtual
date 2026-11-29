@@ -62,9 +62,14 @@ refusal for the founder and an unrelated Admission. It interrupted the
 original Remove after Head was durable, checked the exact pending target,
 then retried through native IPC. The original member received the Remove
 and could no longer send. The same Head file and signed edit and deletion
-audit survived a second reopen. The test injects refusal at the Head cut.
-It does not exercise UI lock at that cut. The focused Edge fixture passed
-the pending removal control and the immediate audit close and unmount.
+audit survived a second reopen. The Windows follow-up also locked and
+reauthenticated after the interrupted command and saved a reply using
+the retired admission's original ancestry. The focused Edge fixture
+passed the pending removal control and the immediate audit close and
+unmount. The original Linux checkpoint passed the live Remove case.
+Its older second-founder fixture stopped at an immediate send reply
+before it could check the receipt. That fixture now attempts the same
+token again only on Busy and still requires the original receipt.
 
 Cold startup can also finish selecting a fully staged warm Remove. It
 authenticates and keeps the original intent, SDK entry, outcome and Header

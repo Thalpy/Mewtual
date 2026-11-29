@@ -117,6 +117,7 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     .await
     .unwrap();
     let (local, prepared, caller) = interrupted;
+    let interrupted_caller = caller.clone();
     let (refusal, reached) = tauri::async_runtime::spawn_blocking(move || {
         let _local = local;
         NativeTextColdFounderSource::with_selected_removal_refusal_for_test(|| {
@@ -134,6 +135,18 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     let selected_identity = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
     assert_ne!(selected_head, preceding_head);
 
+    {
+        let state = founder.app.state::<AppState>();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        lock_session_outcome_inner(&state, None).await;
+        assert_locked(&state).await;
+        assert!(interrupted_caller.is_cancelled());
+        assert_ne!(
+            state.ui_session_generation.load(Ordering::SeqCst),
+            generation
+        );
+        unlock_current(&founder.app, &founder.window, &founder.queue).await;
+    }
     let pending = founder
         .member_command("get_native_chat_members", membership::BUSY, json!({}))
         .await;
@@ -171,6 +184,14 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     run(&member.queue).await;
     refused(post.await.unwrap());
     check_retained_removal_history(&founder.window, &founder.queue, &founder.row, &history).await;
+    check_reply_to_removed_author(
+        &founder.window,
+        &founder.queue,
+        &founder.row,
+        &history.visible,
+        91,
+    )
+    .await;
     founder.close().await;
     wait_for_first_add_vault_release(&path).await;
 

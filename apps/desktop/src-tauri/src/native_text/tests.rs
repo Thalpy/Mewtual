@@ -1245,9 +1245,9 @@ async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_d
         .unwrap()
         .is_empty());
 
-    let send = native_send_request(&main, &restored[0], 3, text);
-    run(&queue).await;
-    let receipt = found_value(send.await.unwrap());
+    let send = native_send_args(&restored[0], 3, text);
+    let receipt =
+        command_value_after_busy(&main, &queue, "send_message", sending::BUSY, send.clone()).await;
     assert_eq!(receipt["disposition"], "saved-local");
     assert_eq!(receipt["ordinal"], "0");
     let close = register_vault_close(&state).await.unwrap();
@@ -1261,9 +1261,8 @@ async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_d
     // genesis signer is restored. A retry must not draw or sign another row.
     let (reopened, main, queue) = self::app(path, None, true);
     unlock_current(&reopened, &main, &queue).await;
-    let retry = native_send_request(&main, &restored[0], 3, text);
-    run(&queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), receipt);
+    let retry = command_value_after_busy(&main, &queue, "send_message", sending::BUSY, send).await;
+    assert_eq!(retry, receipt);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
