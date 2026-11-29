@@ -94,7 +94,9 @@ impl NativeChatJoinIngress {
         self.try_attach_checked(authority).ok()
     }
 
-    pub(super) fn try_attach_checked(
+    /// Distinguish an ingress lock conflict from a live subscriber or a
+    /// retired source so an installed owner can retry only contention.
+    pub fn try_attach_checked(
         &self,
         authority: Arc<dyn RequestAuthority>,
     ) -> Result<NativeChatJoinRequests, NativeChatIngressAttachRefusal> {

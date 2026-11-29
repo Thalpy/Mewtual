@@ -12,6 +12,65 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_founder_retries_both_request_listeners_after_table_contention() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Founder listener retry";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let state = founder.app.state::<AppState>();
+    let probe = Arc::new(FounderStartupProbe {
+        before: AdmissionBarrier::new(),
+        join_busy: Notify::new(),
+        governing_busy: Notify::new(),
+        join_ready: Notify::new(),
+    });
+    *state.native_text.founder_startup_probe.lock().unwrap() = Some(probe.clone());
+    let reply = found_request(&founder.window, 1, group);
+    let founding = tokio::spawn(run(&founder.queue));
+    timeout(LOCAL_SELECTION, probe.before.arrived.notified())
+        .await
+        .expect("the installed original founder reached listener setup");
+
+    let table = state.servers.lock().await;
+    probe.before.release.notify_one();
+    timeout(LOCAL_SELECTION, async {
+        tokio::join!(probe.join_busy.notified(), probe.governing_busy.notified());
+    })
+    .await
+    .expect("both original listener captures observed the held server table");
+    drop(table);
+    founder.row = found_value(timeout(LOCAL_SELECTION, reply).await.unwrap().unwrap());
+    founding.await.unwrap();
+    timeout(LOCAL_SELECTION, probe.join_ready.notified())
+        .await
+        .expect("the same founder attaches its original Join ingress");
+
+    let first = timeout(
+        LOCAL_SELECTION,
+        join_desktop(&founder, &root.path().join("first"), group),
+    )
+    .await
+    .expect("the original Join listener recovers without unlocking again");
+    first.await_epoch("first admission", 1).await;
+    let second = timeout(
+        LOCAL_SELECTION,
+        join_desktop(&founder, &root.path().join("second"), group),
+    )
+    .await
+    .expect("the same founder serves the second signed Welcome");
+    let head = second.await_epoch("second admission", 2).await;
+    assert_eq!(
+        first
+            .await_epoch("first admission after contention", 2)
+            .await,
+        head
+    );
+
+    second.close().await;
+    first.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     use catcoms_app::store::NativeTextColdFounderSource;
     use catcoms_discovery::{EndpointDialConfig, EndpointDialScheduler};

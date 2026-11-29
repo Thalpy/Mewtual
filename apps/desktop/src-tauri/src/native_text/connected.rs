@@ -11,7 +11,8 @@ use catcoms_app::store::{
     NativeTextJoinedRowSelection, NativeTextJoinedSelectionPreparation,
     NativeTextMemberPreparation, NativeUiInvocationMetadata, V2MemberSaveRefusal,
 };
-use catcoms_rt::{RequestCancellation, TransportEvent};
+use catcoms_net::{NativeChatIngressAttachRefusal as AttachFounder, NativeChatJoinRequests};
+use catcoms_rt::{NativeChatKeyPurpose, RequestCancellation, TransportEvent};
 use std::sync::atomic::AtomicBool;
 
 type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
@@ -77,60 +78,146 @@ pub(super) async fn start_current<R: tauri::Runtime>(
     for source in sources.into_iter().flatten() {
         if matches!(&source.selection, server_table::NativeSelection::Joined(_)) {
             start_dependencies(app, state, Arc::new(source)).await;
-            continue;
-        }
-        let Some(prepared) = source.capture(state).await else {
-            continue;
-        };
-        let scope = source.scope.clone();
-        let opened = tauri::async_runtime::spawn_blocking(move || {
-            prepared.open_connected_join_requests(scope)
-        })
-        .await;
-        if let Ok(Ok(requests)) = opened {
-            let governing = if let Some(prepared) = source.capture(state).await {
-                let scope = source.negative();
-                tauri::async_runtime::spawn_blocking(move || {
-                    prepared.open_connected_governing_requests(scope)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-            } else {
-                None
-            };
-            let source = Arc::new(source);
-            let app = app.clone();
-            drop(tauri::async_runtime::spawn(async move {
-                let mut scope = source.negative();
-                tokio::select! {
-                    biased;
-                    _ = scope.cancelled() => {}
-                    _ = async {
-                        #[cfg(test)]
-                        {
-                            let edge = app.state::<AppState>().native_text
-                                .founder_workers_edge.lock().unwrap().clone();
-                            if let Some(edge) = edge {
-                                edge.wait_once().await;
-                            }
-                        }
-                        tokio::join!(
-                            serve(&app, &source, requests),
-                            drain_outbox(&app, &source),
-                            super::receiving::run_founder(&app, &source),
-                            super::receiving::serve_founder_dependencies(&app, &source),
-                            async {
-                                if let Some(requests) = governing {
-                                    serve_governing(&app, &source, requests).await;
-                                }
-                            },
-                        );
-                    } => {}
-                }
-            }));
+        } else {
+            start_founder(app, state, Arc::new(source)).await;
         }
     }
+}
+
+type FounderAttachment = Result<NativeChatJoinRequests, AttachFounder>;
+
+async fn attach_founder(
+    state: &AppState,
+    source: &Source,
+    purpose: NativeChatKeyPurpose,
+) -> FounderAttachment {
+    let prepared = source.try_capture_founder(state).await?;
+    let scope = source.negative();
+    tauri::async_runtime::spawn_blocking(move || {
+        prepared.attach_founder_requests_checked(purpose, scope)
+    })
+    .await
+    .map_err(|_| AttachFounder::Closed)?
+}
+
+async fn finish_founder_attachment(
+    state: &AppState,
+    source: &Source,
+    purpose: NativeChatKeyPurpose,
+    mut attachment: FounderAttachment,
+) -> Option<NativeChatJoinRequests> {
+    let mut scope = source.negative();
+    #[cfg(test)]
+    let probe = state
+        .native_text
+        .founder_startup_probe
+        .lock()
+        .unwrap()
+        .clone();
+    loop {
+        match attachment {
+            Ok(requests) => {
+                #[cfg(test)]
+                if let Some(probe) = probe
+                    .as_ref()
+                    .filter(|_| purpose == NativeChatKeyPurpose::JoinWelcome)
+                {
+                    probe.join_ready.notify_one();
+                }
+                return Some(requests);
+            }
+            Err(AttachFounder::Contended) =>
+            {
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    match purpose {
+                        NativeChatKeyPurpose::JoinWelcome => probe.join_busy.notify_one(),
+                        NativeChatKeyPurpose::GoverningHeader => probe.governing_busy.notify_one(),
+                        _ => unreachable!("only founder ingress purposes are scheduled"),
+                    }
+                }
+            }
+            Err(_) => return None,
+        }
+        // The failed capture and its payment are gone before this wait.
+        // Reacquire only through this installed row and UI generation.
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = SystemClock.sleep(Duration::from_millis(100)) => {},
+        }
+        attachment = attach_founder(state, source, purpose).await;
+    }
+}
+
+async fn start_founder<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: Arc<Source>,
+) {
+    let Some(workers) = InstalledWorkers::claim(&source) else {
+        return;
+    };
+    #[cfg(test)]
+    {
+        let probe = state
+            .native_text
+            .founder_startup_probe
+            .lock()
+            .unwrap()
+            .clone();
+        if let Some(probe) = probe {
+            probe.before.wait_once().await;
+        }
+    }
+    // Preserve immediate readiness on the uncontended startup path. A busy
+    // lane transfers only its paid original source into the background.
+    let join = attach_founder(state, &source, NativeChatKeyPurpose::JoinWelcome).await;
+    let governing = attach_founder(state, &source, NativeChatKeyPurpose::GoverningHeader).await;
+    let can_continue = |attachment: &FounderAttachment| {
+        matches!(attachment, Ok(_) | Err(AttachFounder::Contended))
+    };
+    if !can_continue(&join) && !can_continue(&governing) {
+        return;
+    }
+    let app = app.clone();
+    drop(tauri::async_runtime::spawn(async move {
+        let _workers = workers;
+        let mut scope = source.negative();
+        let state = app.state::<AppState>();
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => {}
+            _ = async {
+                #[cfg(test)]
+                {
+                    let edge = state.native_text.founder_workers_edge.lock().unwrap().clone();
+                    if let Some(edge) = edge {
+                        edge.wait_once().await;
+                    }
+                }
+                tokio::join!(
+                    async {
+                        if let Some(requests) = finish_founder_attachment(
+                            &state, &source, NativeChatKeyPurpose::JoinWelcome, join,
+                        ).await {
+                            serve(&app, &source, requests).await;
+                        }
+                    },
+                    drain_outbox(&app, &source),
+                    super::receiving::run_founder(&app, &source),
+                    super::receiving::serve_founder_dependencies(&app, &source),
+                    async {
+                        if let Some(requests) = finish_founder_attachment(
+                            &state, &source, NativeChatKeyPurpose::GoverningHeader, governing,
+                        ).await {
+                            serve_governing(&app, &source, requests).await;
+                        }
+                    },
+                );
+            } => {}
+        }
+    }));
 }
 
 impl Source {
@@ -312,34 +399,60 @@ impl Source {
     }
 
     pub(super) async fn capture(&self, state: &AppState) -> Option<Preparation> {
+        self.try_capture_founder(state).await.ok()
+    }
+
+    async fn try_capture_founder(&self, state: &AppState) -> Result<Preparation, AttachFounder> {
         if self.scope.is_cancelled() {
-            return None;
+            return Err(AttachFounder::Revoked);
         }
-        let mut budget = Some(state.native_text.sources.policy().prepare_member().ok()?);
+        let mut budget = Some(
+            state
+                .native_text
+                .sources
+                .policy()
+                .prepare_member()
+                .map_err(|_| AttachFounder::Contended)?,
+        );
         let mut ui = Some(
             founding::ui_capture(state, self.generation, &self.target)
                 .await
-                .ok()?,
+                .map_err(|error| {
+                    if error == founding::BUSY {
+                        AttachFounder::Contended
+                    } else {
+                        AttachFounder::Closed
+                    }
+                })?,
         );
         let mut output = None;
         {
             let _commit = require_ui_session_generation(state, self.generation)
                 .await
-                .ok()?;
+                .map_err(|_| AttachFounder::Revoked)?;
             let store = state.store.lock().await;
             {
-                let table = state.servers.try_lock().ok()?;
+                let table = state
+                    .servers
+                    .try_lock()
+                    .map_err(|_| AttachFounder::Contended)?;
                 if !self.still_installed(state, &store, &table) {
-                    return None;
+                    return Err(AttachFounder::Revoked);
                 }
             }
             state
                 .native_text
                 .sources
                 .capture_member(&store, &mut ui, &self.selection, &mut budget, &mut output)
-                .ok()?;
+                .map_err(|error| {
+                    if error == sending::BUSY {
+                        AttachFounder::Contended
+                    } else {
+                        AttachFounder::Closed
+                    }
+                })?;
         }
-        output
+        output.ok_or(AttachFounder::Closed)
     }
 }
 
@@ -400,15 +513,34 @@ async fn attach_joined_dependency_provider(
     }
 }
 
-struct JoinedWorkers {
+struct InstalledWorkers {
     row: Arc<server_table::NativeMemberWork>,
     generation: u64,
 }
 
-impl Drop for JoinedWorkers {
+impl InstalledWorkers {
+    fn claim(source: &Source) -> Option<Self> {
+        if source.scope.is_cancelled() {
+            return None;
+        }
+        source
+            .member_work
+            .worker_generation
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < source.generation).then_some(source.generation)
+            })
+            .ok()?;
+        Some(Self {
+            row: source.member_work.clone(),
+            generation: source.generation,
+        })
+    }
+}
+
+impl Drop for InstalledWorkers {
     fn drop(&mut self) {
         // A previous authenticated generation cannot release a newer claim.
-        let _ = self.row.joined_worker_generation.compare_exchange(
+        let _ = self.row.worker_generation.compare_exchange(
             self.generation,
             0,
             Ordering::SeqCst,
@@ -424,20 +556,8 @@ async fn start_dependencies<R: tauri::Runtime>(
 ) {
     // Provider authority changes with membership while this group stays live.
     // A second startup must not duplicate workers during provider rollover.
-    if source.scope.is_cancelled()
-        || source
-            .member_work
-            .joined_worker_generation
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < source.generation).then_some(source.generation)
-            })
-            .is_err()
-    {
+    let Some(worker_group) = InstalledWorkers::claim(&source) else {
         return;
-    }
-    let worker_group = JoinedWorkers {
-        row: source.member_work.clone(),
-        generation: source.generation,
     };
     let Some(provider) = attach_joined_dependency_provider(state, &source).await else {
         return;

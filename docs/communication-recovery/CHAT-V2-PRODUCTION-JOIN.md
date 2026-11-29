@@ -453,8 +453,11 @@ can retire without consuming the mesh's other events. The founder's selected
 row carries a weak observation of its original mesh queue. App rechecks the
 covered row and its actual Source when attaching a receiver. The gated
 desktop path attaches after native founder publication and authenticated
-unlock. Each connected request recaptures the original row and generation
-before any founder work. Lock revokes the old receiver and any retained reply
+unlock. Join and governing each retry transient attachment contention on
+the same paid founder and generation. They keep independent ingress
+ownership, so a busy governing listener leaves Join available. An active
+subscriber keeps its own queue. Each request recaptures the original row
+and generation before founder work. Lock revokes the receiver and any retained reply
 authority. A later authenticated unlock can attach a fresh receiver for exact
 retries. Legacy invitation commands are refused in the gated native mode
 before any Legacy handler or transport work. Gated native preview verifies the
@@ -654,8 +657,7 @@ new native device cut and creates a provider containing only its original
 signer. The next signed request uses a fresh invitation nonce, request
 token and KeyPackage. The old Welcome remains bound to its original private package. The
 Windows Sync fixture completed the replacement Welcome with the new Native
-Source and restored its sealed Outcome. The desktop still needs the
-mounted rejoin route.
+Source and restored its sealed Outcome.
 
 The retired owner prepares one authenticated namespace 9 catalog after its
 original TCP actor drains. It holds the original mount, file identities
@@ -694,6 +696,14 @@ the original Pending, Welcome, prefix and replacement index. Reopen
 again to activate the new membership. A received delivery can resume
 locally without another network request. Later same-device successors
 and physical acceptance remain open.
+
+After a default-archive rejoin, a solo reopened member can replay a
+selected reply from A1 whose exact parent survives only in its original
+local outbox. The A2 row verifies the installed predecessor, stable
+outbox context and same frozen Remove before using those bytes to render
+the selected reply. The retired original confers no new publishing
+authority. The focused live TCP rejoin and solo offline read passed on
+Linux and Windows in hosted testing at `9176c457`.
 
 Selecting the rejoin catalog for a new invite checks the original
 retired vault, the signed anchor and policy, a new nonce, invite

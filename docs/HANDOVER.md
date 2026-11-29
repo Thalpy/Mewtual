@@ -125,12 +125,20 @@ The focused Windows native test used a real TCP Join, a populated A1 archive
 and same-device rejoin. With the founder offline and publication parked, A2
 recovered the reply's exact signed digest and rendered text. Substituting
 an equal-byte A2 index refused the read until the original file returned.
-The hosted Linux rejoin lane passed at `9176c457`.
+The hosted rejoin lane passed on Linux and Windows at `9176c457`.
 The focused App test also checked read-only refusal of an unselected
 journal and normal recovery by its writer. Opt-in Ranges A2 migration is
 still separate acceptance work.
 
 ## Chat V2 discovery and empty outbox scheduling
+
+Each installed founder keeps one worker set for its authenticated
+generation. Join and governing retry temporary attachment contention
+independently. A failed capture releases its payment before retrying,
+and scope revocation stops both listeners. The focused Windows native
+test held the real server table across both first captures. After release,
+two members joined without another unlock, and the first selected the
+same signed successor as the second.
 
 A paid joined-history reply or staged replay keeps its original deadline
 and custody when the native row capture is busy. The worker releases the
@@ -459,6 +467,11 @@ reply, under the same locks as the held Head and archive proof. The exact
 bearer and current caller remain required. Older replies and Remove keep
 their previous checks. A real TCP fixture rejects same-byte substitutions
 of the selected Head and governance marker.
+The subsequent `f24cae36` scale run still stopped before partition
+on both platforms. The oldest Linux peers retained epoch 7. Windows
+retained epochs 9 and 8 in the 20- and 50-member cases. Near cutoff,
+the three-second exchange often expired behind the founder's queued
+work even though the original connection was available.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.

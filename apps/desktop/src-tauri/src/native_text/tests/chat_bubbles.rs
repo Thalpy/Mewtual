@@ -227,7 +227,7 @@ impl Desktop {
         )
         .await;
         let id = self.row["server"].as_u64().unwrap();
-        let worker = original.joined_worker_generation.load(Ordering::SeqCst);
+        let worker = original.worker_generation.load(Ordering::SeqCst);
         let native =
             last_native().map(|observation| (observation.position, observation.selected_at));
         panic!(

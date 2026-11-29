@@ -63,6 +63,13 @@ pub(super) struct FirstJoinRefusalProbe {
     pub(super) reached: Notify,
 }
 
+pub(super) struct FounderStartupProbe {
+    pub(super) before: Arc<AdmissionBarrier>,
+    pub(super) join_busy: Notify,
+    pub(super) governing_busy: Notify,
+    pub(super) join_ready: Notify,
+}
+
 pub(super) struct PublicationTurnProbe {
     pub(super) before: Arc<AdmissionBarrier>,
     pub(super) queued: Notify,
@@ -6500,7 +6507,12 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     if !block_delete_archive {
         let occupied = hold_vault_metadata(&state).await;
         let probe = invite_command(&joiner_window, "get_message_page", received_probe.clone());
-        run(&joiner_queue).await;
+        // The same Busy can be returned before scheduling or during capture.
+        // Keep the slot held in either case and require the exact refusal.
+        let pending = joiner_queue.lock().unwrap().pop();
+        if let Some(work) = pending {
+            work.await;
+        }
         assert!(matches!(
             probe.await.unwrap(),
             tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)

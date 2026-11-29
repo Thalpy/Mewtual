@@ -104,12 +104,48 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         self.open_connected_requests(ingress, NativeChatKeyPurpose::GoverningHeader, caller)
     }
 
+    /// Attach the exact installed founder's ingress. The desktop retries
+    /// contention while an existing authorized subscriber keeps its lane.
+    pub fn attach_founder_requests_checked(
+        self,
+        purpose: NativeChatKeyPurpose,
+        caller: RequestCancellation,
+    ) -> Result<catcoms_net::NativeChatJoinRequests, catcoms_net::NativeChatIngressAttachRefusal>
+    {
+        use catcoms_net::NativeChatIngressAttachRefusal as Attach;
+        let ingress = match purpose {
+            NativeChatKeyPurpose::JoinWelcome => self.row.original.join_ingress.clone(),
+            NativeChatKeyPurpose::GoverningHeader => self.row.original.governing_ingress.clone(),
+            _ => return Err(Attach::Closed),
+        };
+        let (ingress, authority) = self
+            .prepare_connected_requests(ingress, purpose, caller)
+            .map_err(|error| match error {
+                V2MemberSaveRefusal::Busy => Attach::Contended,
+                V2MemberSaveRefusal::Cancelled => Attach::Revoked,
+                _ => Attach::Closed,
+            })?;
+        ingress.try_attach_checked(authority)
+    }
+
     fn open_connected_requests(
         self,
         ingress: Option<catcoms_net::NativeChatJoinIngress>,
         purpose: NativeChatKeyPurpose,
         caller: RequestCancellation,
     ) -> Result<catcoms_net::NativeChatJoinRequests, V2MemberSaveRefusal> {
+        let (ingress, authority) = self.prepare_connected_requests(ingress, purpose, caller)?;
+        ingress
+            .try_attach(authority)
+            .ok_or(V2MemberSaveRefusal::Busy)
+    }
+
+    fn prepare_connected_requests(
+        &self,
+        ingress: Option<catcoms_net::NativeChatJoinIngress>,
+        purpose: NativeChatKeyPurpose,
+        caller: RequestCancellation,
+    ) -> Result<(catcoms_net::NativeChatJoinIngress, Arc<JoinAuthority>), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         let fee = self
             .budget
@@ -133,7 +169,7 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         if !authority.authorized() {
             return Err(Error::Cancelled);
         }
-        ingress.try_attach(authority).ok_or(Error::Busy)
+        Ok((ingress, authority))
     }
 }
 

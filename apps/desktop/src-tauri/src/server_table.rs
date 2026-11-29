@@ -97,7 +97,7 @@ pub(super) struct NativeRowData {
 /// no UI guard or Core loan, and network effects never retain this permit.
 pub(super) struct NativeMemberWork {
     pub(super) publication_wake: tokio::sync::Notify,
-    pub(super) joined_worker_generation: AtomicU64,
+    pub(super) worker_generation: AtomicU64,
     #[cfg(test)]
     pub(super) last_governing_selection: StdMutex<Option<GoverningSelection>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
@@ -132,7 +132,7 @@ impl NativeMemberWork {
     fn new() -> Self {
         Self {
             publication_wake: tokio::sync::Notify::new(),
-            joined_worker_generation: AtomicU64::new(0),
+            worker_generation: AtomicU64::new(0),
             #[cfg(test)]
             last_governing_selection: StdMutex::new(None),
             received: StdMutex::new(None),
