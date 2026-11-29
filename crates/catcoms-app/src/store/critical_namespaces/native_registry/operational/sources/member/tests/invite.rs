@@ -3121,6 +3121,32 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(capture()
                     .remove_governed_admission(old_founder, &fresh)
                     .is_err());
+                if successor == MountedSuccessor::Remove {
+                    use crate::store::persistence::v2_text::PreparedGovernedRemoveFence;
+                    use catcoms_storage::kept::session_id;
+
+                    let replaced = std::rc::Rc::new(std::cell::RefCell::new(None));
+                    let observed = replaced.clone();
+                    PreparedGovernedRemoveFence::before_selection_for_test(Box::new(move |stage| {
+                        let head = stage.with_file_name("head.bin");
+                        let original_head = std::fs::read(&head).unwrap();
+                        let original_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+                        let bytes = std::fs::read(stage).unwrap();
+                        let parked = stage.with_extension("held-before-remove-selection");
+                        std::fs::rename(stage, &parked).unwrap();
+                        std::fs::write(stage, &bytes).unwrap();
+                        observed.replace(Some((head, original_head, original_id, stage.to_owned(), parked, bytes)));
+                    }));
+                    assert!(capture().remove_governed_admission(target, &fresh).is_err());
+                    let (head, original_head, original_id, stage, parked, staged) =
+                        replaced.take().expect("the real warm Remove reached final selection");
+                    assert_eq!(std::fs::read(&head).unwrap(), original_head);
+                    assert_eq!(session_id(&std::fs::File::open(&head).unwrap()).unwrap(), original_id);
+                    assert_eq!(std::fs::read(&stage).unwrap(), staged);
+                    assert_eq!(std::fs::read(&parked).unwrap(), staged);
+                    std::fs::remove_file(&stage).unwrap();
+                    std::fs::rename(parked, stage).unwrap();
+                }
                 let (cancel, signal) = tokio::sync::watch::channel(false);
                 let interrupted = RequestCancellation::new(signal, None);
                 crate::store::PreparedV2TextHost::<

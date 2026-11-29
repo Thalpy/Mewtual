@@ -338,6 +338,11 @@ governing delivery. Add and Remove retain their mutually exclusive
 named journals. A missing Response beside a canonical Stage is still
 held for recovery.
 
+Warm Remove rechecks the original journal, Stage, Archive, parent and
+live native authorization in the final selector callback. Replacing
+its held Stage before this proof cannot select a new file even if the
+replacement contains equal bytes.
+
 For fully staged membership, startup checks
 the named parent, archive, stage and each journal record against their
 authenticated bytes. It restores the closed MLS result and its matching

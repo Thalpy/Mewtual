@@ -201,7 +201,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             require_live()?;
             installation
                 .check_host_selection_data(verifier, pending.core.as_ref().ok_or_else(refused)?)?;
-            let head = pending.fence.select(&guard, fingerprint)?;
+            let head = pending.fence.select(&guard, fingerprint, &require_live)?;
             #[cfg(test)]
             super::governed_add::AFTER_GOVERNED_HEAD_SAVE.with(|hook| {
                 let hook = hook.borrow_mut().take();

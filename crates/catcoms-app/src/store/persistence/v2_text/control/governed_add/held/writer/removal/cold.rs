@@ -340,7 +340,7 @@ impl PreparedColdGovernedRemove {
     }
 }
 
-fn require_no_add(target: &Path, parent: TextHeadIdData) -> Result<(), AppError> {
+pub(super) fn require_no_add(target: &Path, parent: TextHeadIdData) -> Result<(), AppError> {
     // Index zero is shared with the exact owned Remove intent.
     for name in &ADD_STAGES[1..] {
         require_absent(&governed_add_successor_child(

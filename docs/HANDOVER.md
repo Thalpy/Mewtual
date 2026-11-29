@@ -460,6 +460,13 @@ Response still stops selection. Both new focused Windows cases passed
 individually after a prior Remove. They preserve the original Pending
 and signed Welcome through the TCP Join, refuse a damaged Raw or
 conflicting Response prefix, and reopen the selected admission.
+
+Warm Remove now checks its original parent, signed archive, staged
+Head, and held journal files immediately before rename. It also
+rechecks the original native authorization. The focused Windows App
+fixture replaced Stage with an equal-byte file at that boundary.
+Selection refused with the old Head unchanged. Restoring the original
+Stage let the same signed Remove complete and reach the surviving peer.
 Both new later-Add recovery cases passed on Linux and Windows at
 `05f03df8`. The full focused membership lane passed all 32 Windows
 cases. Linux passed 31 cases and missed the deepest nested-history reply.

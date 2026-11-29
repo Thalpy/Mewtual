@@ -14,6 +14,14 @@ const RECORD_DOMAIN: &str = "catcoms/private-chat-text-governed-remove-record/v1
 const MAX_RECORD: usize = archive::MAX_BYTES;
 const SMALL: usize = 1024;
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+type BeforeRemoveSelection = Box<dyn FnOnce(&Path)>;
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+std::thread_local! {
+    static BEFORE_REMOVE_SELECTION: std::cell::Cell<Option<BeforeRemoveSelection>> = const { std::cell::Cell::new(None) };
+}
+
 pub(in crate::store::persistence::v2_text::control::governed_add) const REMOVE_INTENT_MAX: usize =
     SMALL;
 
@@ -155,6 +163,11 @@ pub(in crate::store) struct PreparedGovernedRemoveFence {
 }
 
 impl PreparedGovernedRemoveFence {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store) fn before_selection_for_test(hook: BeforeRemoveSelection) {
+        assert!(BEFORE_REMOVE_SELECTION.replace(Some(hook)).is_none());
+    }
+
     pub(in crate::store) fn require_warm_review_parent_anchor(
         &mut self,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
@@ -509,16 +522,27 @@ impl PreparedGovernedRemoveFence {
         &mut self,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
         expected: V2InstalledFounderAddData,
+        authorize: &impl Fn() -> Result<(), AppError>,
     ) -> Result<TextHeadIdData, AppError> {
         guard.require_governed_native_invite_parent()?;
         guard.require_text_control_io_quiescent()?;
         let (target, directory, id) = guard.target_directory_data();
         let head_path = fixed_child(target, "head.bin")?;
         self.records.require_attempt()?;
-        let selection = self.records.selection.as_mut().ok_or_else(refused)?;
+        let RemoveRecords {
+            paths,
+            intent,
+            entry,
+            outcome,
+            attempt,
+            selection,
+            ..
+        } = &mut self.records;
+        let selection = selection.as_mut().ok_or_else(refused)?;
+        let stage = &paths[4];
         if selection.expected != expected
             || selection.path.parent() != Some(target)
-            || self.records.paths[4].parent() != Some(target)
+            || stage.parent() != Some(target)
         {
             return Err(refused());
         }
@@ -528,22 +552,49 @@ impl PreparedGovernedRemoveFence {
         )?;
         if current.frame.as_slice() == self.prior.writer_parent_data().4 {
             self.prior.require_writer_parent_current(guard)?;
-            selection.cover_staged(&self.records.paths[4], |record, path, cap| {
-                record.cover(path, cap, guard)
-            })?;
-            select_governed_head(
-                guard,
-                &self.records.paths[4],
+            selection.cover_staged(stage, |record, path, cap| record.cover(path, cap, guard))?;
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            if let Some(run) = BEFORE_REMOVE_SELECTION.take() {
+                run(stage);
+            }
+            let parent = self.prior.writer_parent_data().1;
+            let mut entered = selection.entered;
+            let selected = select_named_head(
+                (target, directory, id),
+                stage,
                 &head_path,
                 &mut current,
-                &mut selection.entered,
-            )?;
+                &mut entered,
+                || {
+                    self.prior.require_writer_parent_current(guard)?;
+                    cold::require_no_add(target, parent)?;
+                    intent.require_covered(&paths[0])?;
+                    entry.require_covered(&paths[1])?;
+                    outcome
+                        .as_mut()
+                        .ok_or_else(refused)?
+                        .data
+                        .require_covered(&paths[2])?;
+                    attempt
+                        .as_mut()
+                        .ok_or_else(refused)?
+                        .require_covered(&paths[3])?;
+                    // A name that now holds equal bytes cannot stand in for
+                    // the Stage or Archive this writer actually covered.
+                    selection.archive.require_covered(&selection.path)?;
+                    selection.head.require_covered(stage)?;
+                    guard.validate_source_only()?;
+                    authorize()
+                },
+            );
+            selection.entered = entered;
+            selected?;
         } else if !selection.entered
             || current.frame.as_slice() != selection.head.covered_frame()?
         {
             return Err(refused());
         }
-        require_absent(&self.records.paths[4])?;
+        require_absent(stage)?;
         selection.archive.require_covered(&selection.path)?;
         selection.head.require_covered(&head_path)?;
         self.prior.require_writer_parent_archive(guard)?;
