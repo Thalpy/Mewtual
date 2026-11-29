@@ -1,5 +1,33 @@
 # Chat, files and voice implementation evidence
 
+## Native Text Chat V2 membership and history integration
+
+The five-client TCP test exchanged exact signed originals between independent
+partitions through the only remaining bridge and proved the selected history
+after solo reopen. The focused governing and bubble lanes passed on Linux
+and Windows at `b18a808a`. The five-client case passed again on Windows with
+the founder's idle outbox scheduling change.
+
+- Linux and Windows passed the first-Add startup recovery lane at `1287fd41`.
+  A torn SDK Entry preserved the original reservation. A covered unentered
+  reservation or its Fence-only remainder allowed the original request to
+  complete with the same selected genesis file.
+  [First-Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46261534787).
+- The later-Add regression passed on local Windows and Linux CI at `4c4c9220`.
+  It preserved a competing Remove Entry and the original Add files. After
+  removing the obstruction, the same saved Join request completed and the
+  previous selected Head file remained in place until that Join.
+  [Founder restart CI](https://github.com/Thalpy/Mewtual/actions/runs/46263682020).
+- The focused Windows cases passed Join table contention at `89085c2d` and
+  an unentered Remove Intent at `7dcd5e8c`. The Join used one TCP request.
+  Remove startup retained the original selected Head and roster after
+  the obstruction was removed. The normal removal then succeeded.
+
+The 20- and 50-member scale gates, possible SDK Entry without a complete
+staged outcome, populated archive migration, rollout compatibility and
+physical two-device acceptance remain open. The native text switch is off.
+
+
 ## Automatic received history on the desktop (26 November 2026)
 
 PR #147's Windows native rerun passed both focused cases. A real approved

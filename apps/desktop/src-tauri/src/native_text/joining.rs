@@ -296,10 +296,10 @@ async fn complete(
         original.invite()?;
         prepared
             .has_parked_runtime(&original.account)
-            .map_err(|_| FAILED)
+            .map_err(|_| join_phase_failed("checking for a parked runtime"))
     })
     .await
-    .map_err(|_| FAILED)??;
+    .map_err(|_| join_phase_failed("running the parked-runtime check"))??;
     if !parked {
         let prepared: NativeTextJoinedRequestPreparation =
             capture_active(state, invocation, |sources, command| {
@@ -318,10 +318,10 @@ async fn complete(
                     &original.account,
                     &mut OsCryptoRng,
                 )
-                .map_err(|_| FAILED)
+                .map_err(|_| join_phase_failed("saving the original request"))
         })
         .await
-        .map_err(|_| FAILED)??;
+        .map_err(|_| join_phase_failed("running the request save"))??;
         let prepared = capture_active(state, invocation, |sources, command| {
             sources.capture_join_request(command)
         })
@@ -331,22 +331,29 @@ async fn complete(
             let invite = original.invite()?;
             prepared
                 .prepare_exchange(&invite, original.account.clone())
-                .map_err(|_| FAILED)
+                .map_err(|_| join_phase_failed("preparing the covered request"))
         })
         .await
-        .map_err(|_| FAILED)??;
+        .map_err(|_| join_phase_failed("running exchange preparation"))??;
         let invite = invocation.invite()?;
         exchange
             .connect_approved_host(&invite, invocation.host, &state.endpoint_dials)
             .await
-            .map_err(|_| FAILED)?;
-        let mut delivery = Some(exchange.receive().await.map_err(|_| FAILED)?);
+            .map_err(|_| join_phase_failed("connecting to the approved host"))?;
+        let mut delivery = Some(
+            exchange
+                .receive()
+                .await
+                .map_err(|_| join_phase_failed("receiving the Welcome"))?,
+        );
         let mut inputs = Some((
             OsCryptoRng,
             Box::new(SystemClock) as Box<dyn catcoms_rt::Clock + Send>,
         ));
         let mut work = None;
-        founding::with_current_vault(
+        #[cfg(test)]
+        let mut capture_refused = false;
+        let captured = founding::with_current_vault(
             state,
             invocation.generation,
             &invocation.target,
@@ -358,17 +365,31 @@ async fn complete(
                         work = Some(
                             sources
                                 .capture_join_installation(&mut delivery, &mut inputs)
-                                .map_err(|_| FAILED)?,
+                                .map_err(|_| {
+                                    #[cfg(test)]
+                                    {
+                                        capture_refused = true;
+                                    }
+                                    FAILED
+                                })?,
                         );
                         Ok(())
                     })
             },
         )
-        .await?;
-        let mut work = work.ok_or(FAILED)?;
-        tauri::async_runtime::spawn_blocking(move || work.install().map_err(|_| FAILED))
-            .await
-            .map_err(|_| FAILED)??;
+        .await;
+        #[cfg(test)]
+        if capture_refused {
+            join_phase_failed("capturing the Welcome");
+        }
+        captured?;
+        let mut work = work.ok_or_else(|| join_phase_failed("locating the captured Welcome"))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            work.install()
+                .map_err(|_| join_phase_failed("installing the Welcome"))
+        })
+        .await
+        .map_err(|_| join_phase_failed("running the Welcome install"))??;
     }
     let prepared = capture_active(state, invocation, |sources, command| {
         sources.capture_joined_selection(command)
@@ -415,6 +436,14 @@ async fn complete(
     })
     .await
     .map_err(|_| FAILED)?
+}
+
+// Integration traces locate the slow failure without echoing the invite,
+// route, request, Welcome or vault details. The renderer message is stable.
+fn join_phase_failed(_phase: &'static str) -> &'static str {
+    #[cfg(test)]
+    eprintln!("native first Join could not finish {_phase}");
+    FAILED
 }
 
 fn observed_join_error(_phase: &str, error: AppError) -> &'static str {

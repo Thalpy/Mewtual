@@ -632,13 +632,34 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
     let packet = catcoms_app::store::NativeTextInvitePacketData::decode(&bytes).unwrap();
     let founder_peer = packet.connected_peer_data();
     let founder_admission = OwnerFactId::from_bytes(packet.binding().spec_data().anchor.admission);
+    let idle = AdmissionBarrier::new();
+    {
+        let state = founder.app.state::<AppState>();
+        *state
+            .native_text
+            .founder_publication_idle_edge
+            .lock()
+            .unwrap() = Some(idle.clone());
+    }
     let park = AdmissionBarrier::new();
     let mut joined = Desktop::unlock(&joined_path, Some(&park)).await;
     joined.row = joined.join_founder(&invite, group).await;
     timeout(LOCAL_SELECTION, park.arrived.notified())
         .await
         .unwrap();
+    timeout(LOCAL_SELECTION, idle.arrived.notified())
+        .await
+        .expect("the founder's real Join wake produced one idle scan");
 
+    let turn = Arc::new(PublicationTurnProbe {
+        before: AdmissionBarrier::new(),
+        queued: Notify::new(),
+        woke_from_idle: AtomicBool::new(false),
+    });
+    {
+        let state = founder.app.state::<AppState>();
+        *state.native_text.publication_turn_probe.lock().unwrap() = Some(turn.clone());
+    }
     let create = founder
         .save(
             "send_message",
@@ -646,6 +667,12 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
             json!({"text":"Warm founder original","replyTo":null}),
         )
         .await;
+    idle.release.notify_one();
+    timeout(LOCAL_SELECTION, turn.before.arrived.notified())
+        .await
+        .expect("the original founder worker observed the saved message");
+    assert!(turn.woke_from_idle.load(Ordering::SeqCst));
+    turn.before.release.notify_one();
     assert_eq!(
         joined
             .await_original("member", "warm founder create", create)

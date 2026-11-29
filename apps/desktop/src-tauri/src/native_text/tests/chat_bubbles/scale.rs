@@ -36,6 +36,10 @@ async fn partitioned_members(size: usize) {
         peer.row = timeout(LOCAL_SELECTION, peer.join_founder(&invite, group))
             .await
             .unwrap_or_else(|_| panic!("{label} failed to select its signed Welcome"));
+        eprintln!(
+            "native scale {size}: {label} selected its Welcome at {} ms",
+            SystemClock.monotonic_ms(),
+        );
         peers.push((label, path, peer));
         if index > 0 {
             // Pace each Add against one genuine old row. Its ordinary

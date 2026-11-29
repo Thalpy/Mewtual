@@ -15,8 +15,10 @@ documents apply to their named source, not automatically to current `main`.
 ### Text Chat V2 integration branch
 
 The branch `feat/chat-v2-combined-text-validation` adds cold founder
-authoring, invite and Join retry, durable Add and Remove recovery where
-the outcome is already covered, and fresh Remove from a reopened founder.
+authoring, invite and Join retry, and fresh Remove from a reopened founder.
+Authenticated startup can finish a complete staged Add or Remove. It can
+also retire an exact Add reservation or Remove Intent before SDK Entry.
+It preserves possible entries that lack a complete staged outcome.
 The default joined archive can recover signed history through another
 member. A solo same-device rejoin can display a selected reply whose
 parent is still in its retired membership's outbox. The founder's Chat
@@ -26,10 +28,13 @@ posts under its existing authorization checks.
 The focused hosted governing and bubble lanes passed on Linux and Windows
 at `b18a808a`. The 20- and 50-member native runs then stopped in
 membership setup, before either partition could exchange history. The
-offline rejoin regression passed on local Windows at `9176c457`. Full
-acceptance still needs the scale matrix, incomplete membership recovery
-cases, populated archive migration, compatibility checks and physical
-two-device coverage. See [Handover](../HANDOVER.md) for each verified
+offline rejoin regression passed on Linux and Windows at `9176c457`.
+First-Add recovery passed on both platforms at `1287fd41`. The focused
+Windows cases passed unentered later-Add recovery at `4c4c9220`, single
+request Join recovery under native contention at `89085c2d`, and
+unentered Remove recovery at `7dcd5e8c`. Acceptance still needs the
+scale matrix, recovery after ambiguous SDK Entry, populated archive
+migration, compatibility checks and physical two-device coverage. See [Handover](../HANDOVER.md) for each verified
 revision and the remaining limits.
 
 ### Status on main after PR #143

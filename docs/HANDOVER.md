@@ -155,6 +155,17 @@ mounted selection. The original deadline still applies. The Windows
 delayed-governing-reply test passed with that readback path. The larger
 scenarios still need to pass their membership and history phases.
 
+After a successful founder outbox scan finds no publication work, the
+worker now waits on a notification plus the existing 15-second fallback.
+A successful Join or confirmed save wakes it. Failed scans keep the
+five-second retry. The Windows native outbox regression observed the
+real Join wake and the separate save wake, then compared the warm and
+cold founder's signed originals on a joined device with live receive
+parked. The five-client TCP bridge regression passed in the same run.
+Scale traces record Join failure phases and the duration of the
+founder's publication, dependency and governing work after each row
+permit leaves.
+
 ## Selected reply history after same-device rejoin
 
 A solo A2 reopen can render a previously selected A1 reply even when its

@@ -612,7 +612,12 @@ const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
 
 #[cfg(test)]
-fn governing_trace(source: &Source, phase: &str, started: u64, outcome: impl std::fmt::Debug) {
+pub(super) fn governing_trace(
+    source: &Source,
+    phase: &str,
+    started: u64,
+    outcome: impl std::fmt::Debug,
+) {
     eprintln!(
         "governing {phase} row {:p} at {started} ms, took {} ms, {outcome:?}",
         Arc::as_ptr(source.member_work()),
@@ -990,6 +995,8 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
     let local = &source.member_work;
     let mut scope = source.scope.clone();
     let mut turn = PublicationTurn::Retry;
+    #[cfg(test)]
+    let mut founder_wake_observed = false;
     loop {
         let woke = if let Some(interval) = turn.retry_interval() {
             let notified = tokio::select! {
@@ -1013,7 +1020,11 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
         let _ = woke;
         let state = app.state::<AppState>();
         #[cfg(test)]
-        let woke_from_idle = woke && turn == PublicationTurn::JoinedIdle;
+        let woke_from_idle = woke
+            && matches!(
+                turn,
+                PublicationTurn::JoinedIdle | PublicationTurn::FounderIdle
+            );
         source.publication_idle.store(false, Ordering::SeqCst);
         turn = tokio::select! {
             biased;
@@ -1030,13 +1041,25 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
             .publication_idle
             .store(turn == PublicationTurn::JoinedIdle, Ordering::SeqCst);
         #[cfg(test)]
-        if turn == PublicationTurn::JoinedIdle {
-            let edge = state
-                .native_text
-                .join_publication_idle_edge
-                .lock()
-                .unwrap()
-                .take();
+        {
+            founder_wake_observed |= woke;
+            let edge = match turn {
+                PublicationTurn::JoinedIdle => state
+                    .native_text
+                    .join_publication_idle_edge
+                    .lock()
+                    .unwrap()
+                    .take(),
+                // The fixture needs a genuine Join wake to be consumed
+                // before it tests the independent saved-local wake.
+                PublicationTurn::FounderIdle if founder_wake_observed => state
+                    .native_text
+                    .founder_publication_idle_edge
+                    .lock()
+                    .unwrap()
+                    .take(),
+                _ => None,
+            };
             if let Some(edge) = edge {
                 tokio::select! {
                     biased;
@@ -1057,6 +1080,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
 enum PublicationTurn {
     Checkpointed,
     JoinedIdle,
+    FounderIdle,
     Retry,
 }
 
@@ -1069,6 +1093,9 @@ impl PublicationTurn {
             // still wakes it, and the timer covers uncertain commits or a
             // notification lost at the command edge.
             Self::JoinedIdle => Some(OUTBOX_IDLE_SCAN),
+            // The founder also yields after an idle result. Its successful
+            // Join and saved-local wakes still apply even before the first Add.
+            Self::FounderIdle => Some(OUTBOX_IDLE_SCAN),
             Self::Retry => Some(OUTBOX_RETRY),
         }
     }
@@ -1147,6 +1174,8 @@ async fn publish_debt(
         return PublicationTurn::Retry;
     };
     let work = source.clone();
+    #[cfg(test)]
+    let publication_started = SystemClock.monotonic_ms();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         let _local = preparation_guard;
         match original {
@@ -1159,10 +1188,24 @@ async fn publish_debt(
         }
     })
     .await;
+    #[cfg(test)]
+    if matches!(source.selection, server_table::NativeSelection::Founder(_)) {
+        governing_trace(
+            source,
+            "founder publication preparation",
+            publication_started,
+            prepared
+                .as_ref()
+                .map(|outcome| outcome.as_ref().map(Option::is_some)),
+        );
+    }
     let prepared = match prepared {
         Ok(Ok(Some(prepared))) => prepared,
-        Ok(Ok(None)) if matches!(&source.selection, server_table::NativeSelection::Joined(_)) => {
-            return PublicationTurn::JoinedIdle;
+        Ok(Ok(None)) => {
+            return match &source.selection {
+                server_table::NativeSelection::Joined(_) => PublicationTurn::JoinedIdle,
+                server_table::NativeSelection::Founder(_) => PublicationTurn::FounderIdle,
+            };
         }
         _ => return PublicationTurn::Retry,
     };
@@ -1389,6 +1432,7 @@ async fn serve<R: tauri::Runtime>(
     mut requests: catcoms_net::NativeChatJoinRequests,
 ) {
     while let Some(TransportEvent::Request {
+        from: _requester,
         proto,
         data,
         responder,
@@ -1458,6 +1502,8 @@ async fn serve<R: tauri::Runtime>(
         // lower responder retain bytes and cancellation through actual send.
         #[cfg(test)]
         let refusal = state.native_text.first_join_refusal.lock().unwrap().take();
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
         let served = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             #[cfg(test)]
@@ -1490,6 +1536,13 @@ async fn serve<R: tauri::Runtime>(
             prepared.serve_connected_join_request(proto, &data, responder, scope)
         })
         .await;
+        #[cfg(test)]
+        governing_trace(
+            source,
+            "founder Join handler",
+            started,
+            (_requester, &served),
+        );
         if matches!(served, Ok(Ok(()))) {
             source.member_work.publication_wake.notify_one();
             source.notify_membership(app, &state, false).await;
@@ -1543,7 +1596,7 @@ async fn serve_governing<R: tauri::Runtime>(
             biased;
             _ = waiting.revoked() => {
                 #[cfg(test)]
-                governing_trace(source, "founder row wait", started, "request retired");
+                governing_trace(source, "founder row wait", started, (_requester, "request retired"));
                 continue;
             },
             local = source.member_work.foreground(source.negative()) => local,
@@ -1589,6 +1642,11 @@ async fn serve_governing<R: tauri::Runtime>(
         })
         .await;
         #[cfg(test)]
-        governing_trace(source, "founder reply admission", reply_start, _served);
+        governing_trace(
+            source,
+            "founder reply admission",
+            reply_start,
+            (_requester, _served),
+        );
     }
 }

@@ -364,11 +364,20 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             continue;
         };
         let caller = scope.clone();
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
         let opened = tauri::async_runtime::spawn_blocking(move || {
             let _permit = permit;
             preparation.attach_founder_dependency_provider(channel, caller)
         })
         .await;
+        #[cfg(test)]
+        super::connected::governing_trace(
+            source,
+            "founder dependency attachment",
+            started,
+            matches!(&opened, Ok(Ok(_))),
+        );
         let Ok(Ok(mut provider)) = opened else {
             continue;
         };
@@ -390,12 +399,21 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             let Some(preparation) = captured else {
                 continue;
             };
+            #[cfg(test)]
+            let started = SystemClock.monotonic_ms();
             let processed = tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
                 let _ = preparation.serve_founder_dependency_request(&provider, request);
                 provider
             })
             .await;
+            #[cfg(test)]
+            super::connected::governing_trace(
+                source,
+                "founder dependency task completion",
+                started,
+                processed.is_ok(),
+            );
             let Ok(next) = processed else {
                 break;
             };

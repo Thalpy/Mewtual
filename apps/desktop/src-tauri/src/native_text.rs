@@ -112,6 +112,8 @@ pub(super) struct Registry {
     publication_turn_probe: StdMutex<Option<Arc<tests::PublicationTurnProbe>>>,
     #[cfg(test)]
     join_publication_idle_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    founder_publication_idle_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     pub(super) ui_state: ui_state::Controller,
     retirement: retirement::Coalescer,
     pub(super) preludes: Arc<retirement::Prelude>,
@@ -266,6 +268,8 @@ impl Default for Registry {
             publication_turn_probe: StdMutex::new(None),
             #[cfg(test)]
             join_publication_idle_edge: StdMutex::new(None),
+            #[cfg(test)]
+            founder_publication_idle_edge: StdMutex::new(None),
             ui_state,
             retirement,
             preludes,
