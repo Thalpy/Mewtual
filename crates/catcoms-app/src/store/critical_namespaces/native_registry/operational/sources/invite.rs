@@ -222,6 +222,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
                 (
                     body.clock.as_deref().ok_or(Error::Unavailable)?,
                     body.rng.as_mut().ok_or(Error::Unavailable)?,
+                    body.founder_policy.genesis_seed_budget(),
                 ),
                 negative,
             );
@@ -235,7 +236,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
                 .map_err(|error| match error {
                     // Keep the same original invite token and journal. The
                     // contention can be at a reproof after a covered save.
-                    AppError::ChatV2RegistryBusy => Error::Busy,
+                    AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => Error::Busy,
                     _ => Error::Failed,
                 });
         }

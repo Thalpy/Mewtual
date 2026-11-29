@@ -316,6 +316,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
                 (
                     body.clock.as_deref().ok_or(Error::Unavailable)?,
                     body.rng.as_mut().ok_or(Error::Unavailable)?,
+                    body.founder_policy.genesis_seed_budget(),
                 ),
                 caller,
             )

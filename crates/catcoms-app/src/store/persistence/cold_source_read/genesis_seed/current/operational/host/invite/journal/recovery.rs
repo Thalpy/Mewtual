@@ -20,6 +20,7 @@ const READ_BYTES: usize = 6 * MAX_PATH + 6 * MAX_FRAME + 8 * FRAME_BYTES + 16 * 
 pub(in super::super) struct InviteRecoveryRead<'a> {
     store: &'a ServerStore,
     parent: Option<TextHeadIdData>,
+    cold_head: Option<TextHeadIdData>,
     names: InviteJournalNames,
     context: Option<[u8; 32]>,
     pages: Option<Pages>,
@@ -65,6 +66,7 @@ impl<'a> InviteRecoveryRead<'a> {
         Ok(Self {
             store,
             parent,
+            cold_head: None,
             names: InviteJournalNames::for_parent(parent),
             context: None,
             pages: None,
@@ -100,13 +102,12 @@ impl<'a> InviteRecoveryRead<'a> {
         for_cover: bool,
     ) -> Result<(), AppError> {
         let (parent, base) = guard.context_data();
-        if !std::ptr::eq(self.store, guard.store())
-            || self.parent != Some(parent)
-            || self.pages.is_some()
+        if !std::ptr::eq(self.store, guard.store()) || self.parent != parent || self.pages.is_some()
         {
             return Err(refused());
         }
         self.context = Some(selected_context(base, self.parent));
+        self.cold_head = Some(guard.head_data());
         self.pages = Some(open_pages(guard.target())?);
         self.capture_slots(for_cover)?;
         if self.intent.is_none() && (self.attempt.is_some() || self.raw.is_some()) {
@@ -144,7 +145,8 @@ impl<'a> InviteRecoveryRead<'a> {
     ) -> Result<(), AppError> {
         let (parent, base) = guard.context_data();
         if !std::ptr::eq(self.store, guard.store())
-            || self.parent != Some(parent)
+            || self.parent != parent
+            || self.cold_head != Some(guard.head_data())
             || self.context != Some(selected_context(base, self.parent))
         {
             return Err(refused());

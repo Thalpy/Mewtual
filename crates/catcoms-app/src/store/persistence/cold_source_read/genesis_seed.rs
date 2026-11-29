@@ -214,6 +214,31 @@ impl RetainedPromotedGenesisSdk {
     pub(in crate::store) fn member_bound(&self) -> Option<&PreparedV2FounderRecoveredGenesis> {
         self.member.as_ref()
     }
+
+    pub(in crate::store) fn member_bound_mut(
+        &mut self,
+    ) -> Option<&mut PreparedV2FounderRecoveredGenesis> {
+        self.member.as_mut()
+    }
+
+    /// Move the exact installed graph. A refusal puts the original
+    /// recovered SDK back in the capsule without drawing or restoring.
+    pub(in crate::store) fn take_installed_first_add(
+        &mut self,
+    ) -> Result<catcoms_sync::owner_v2::PreparedV2FounderRecoveredAdd, AppError> {
+        match self
+            .member
+            .take()
+            .ok_or_else(critical_namespaces::refused)?
+            .into_selected_first_add()
+        {
+            Ok(installed) => Ok(installed),
+            Err(original) => {
+                self.member = Some(*original);
+                Err(critical_namespaces::refused())
+            }
+        }
+    }
 }
 /// The SAME supporting ownership moves with the graph into its node. Its private constructor
 /// captures both exact original read and SDK-seed identities, not just equal source labels.

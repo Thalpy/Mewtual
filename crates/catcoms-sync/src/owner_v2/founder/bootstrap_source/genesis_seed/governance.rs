@@ -150,7 +150,7 @@ enum Phase {
 /// Dispose the WHOLE pending operation outside all Root/native writers. A host
 /// must first reconcile its real disk workers and durable journal: idle Rust
 /// ownership alone does not prove that an admitted write has finished.
-struct PendingAdd {
+pub(super) struct PendingAdd {
     request: FrozenAddRequest,
     admitted_at_ms: Option<u64>,
     cell: Option<PreparedTextCurrentAdd>,

@@ -470,7 +470,7 @@ fn capture_add_records(
     Ok(stages)
 }
 
-fn absent(path: &Path) -> Result<(), AppError> {
+pub(super) fn absent(path: &Path) -> Result<(), AppError> {
     if matches!(fs::symlink_metadata(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound)
     {

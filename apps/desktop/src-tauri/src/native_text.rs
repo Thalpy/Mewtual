@@ -99,6 +99,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     join_discovery_turn_probe: StdMutex<Option<Arc<tests::DiscoveryTurnProbe>>>,
     #[cfg(test)]
+    first_join_refusal: StdMutex<Option<Arc<tests::FirstJoinRefusalProbe>>>,
+    #[cfg(test)]
     join_governing_apply_probe: StdMutex<Option<Arc<tests::GoverningApplyProbe>>>,
     #[cfg(test)]
     join_governing_pending: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -244,6 +246,8 @@ impl Default for Registry {
             join_governing_start: StdMutex::new(None),
             #[cfg(test)]
             join_discovery_turn_probe: StdMutex::new(None),
+            #[cfg(test)]
+            first_join_refusal: StdMutex::new(None),
             #[cfg(test)]
             join_governing_apply_probe: StdMutex::new(None),
             #[cfg(test)]

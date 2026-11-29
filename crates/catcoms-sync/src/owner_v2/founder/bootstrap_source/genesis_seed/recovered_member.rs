@@ -13,17 +13,21 @@ use catcoms_rt::{
     RequestCancellation,
 };
 
+mod invite;
+
 catcoms_rt::redacted_debug! {
     PreparedV2FounderRecoveredGenesis;
 }
 
 /// The original restored genesis graph bound to the selected founder
-/// Admission and a native member source. This role can sign ordinary actions.
-/// It has no governing or invitation operation.
+/// Admission and a native source. Its operations check the selected
+/// epoch-zero graph and the native authorization for their own key purpose.
 pub struct PreparedV2FounderRecoveredGenesis {
-    member: V2AuthenticatedAdmission,
-    original: NativeChatSourceObservation,
-    seed: UnboundV2GenesisSeed,
+    pub(super) first_add: Option<Box<governance::PendingAdd>>,
+    pub(super) first_installed: Option<governance::V2InstalledFounderAddData>,
+    pub(super) member: V2AuthenticatedAdmission,
+    pub(super) original: NativeChatSourceObservation,
+    pub(super) seed: UnboundV2GenesisSeed,
 }
 
 impl PreparedV2FounderRecoveredGenesis {
@@ -44,6 +48,8 @@ impl PreparedV2FounderRecoveredGenesis {
             return Err((seed, V2MemberSignRefusal::Native(refusal)));
         }
         Ok(Self {
+            first_add: None,
+            first_installed: None,
             member,
             original: original.clone(),
             seed,

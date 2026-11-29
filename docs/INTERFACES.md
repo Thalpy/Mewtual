@@ -131,9 +131,13 @@ slot during transport waits. The renderer has no caller for this
 command yet.
 
 Cold founder invitation issuance can report that the native registry is
-busy. Retrying the same row and invocation at that parent uses the original
-journal and any already covered signature. An incomplete or unreadable
-journal still refuses issuance.
+busy. Retrying the same row at that parent uses the original journal and
+any already covered signature. An epoch-zero founder uses the same
+invite journal as the original warm founder. An incomplete or unreadable
+journal still refuses issuance. The first Join uses the existing signed
+request and first Welcome format over the reserved native connection.
+An interrupted selection can finish with the exact saved request and
+return the original Welcome.
 
 Joined contact consent is optional on the native connect command. The
 original four-field request connects once. An explicit `remember` boolean

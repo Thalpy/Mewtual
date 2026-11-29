@@ -68,6 +68,12 @@ impl NativeTextColdFounderSource {
         if caller.is_cancelled() {
             return Err(Refusal::Cancelled);
         }
+        if self.genesis.is_some() {
+            self.discard_unentered_first_add();
+            if self.add.is_some() {
+                return Err(Refusal::Busy);
+            }
+        }
         let (native, cut, ends) = keys;
         cut.preflight(native, NativeChatKeyPurpose::MemberAction)
             .map_err(|_| Refusal::Unavailable)?;

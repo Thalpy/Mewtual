@@ -45,6 +45,13 @@ archive without recovering an in-flight archive write. It returns a paid
 page with the original runtime already restored. [Audit interface](INTERFACES.md).
 [Ordinary member path](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
+The recovered epoch-zero founder uses the original retained genesis
+graph for member actions, the first invite and the first Join. The first
+Add preserves the original archive and selector formats. Once that
+selector is durable, the same advanced Core and MLS graph move into the
+governed role. The resulting row serves the existing native history and
+governing requests.
+
 16 November Score/voice integration candidate: this branch combines the reviewed
 Score and voice admission history with the newer Chat/security and Studio save
 baseline. The entries below retain each branch's evidence; they do not establish

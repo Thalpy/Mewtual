@@ -12,6 +12,118 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join() {
+    first_join_after_founder_restart(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_reopened_genesis_mints_and_accepts_its_first_join() {
+    first_join_after_founder_restart(false).await;
+}
+
+async fn first_join_after_founder_restart(covered_invite: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("founder");
+    let group = "First membership after reopen";
+    let mut warm = Desktop::unlock(&path, None).await;
+    let found = found_request(&warm.window, 1, group);
+    run(&warm.queue).await;
+    warm.row = found_value(found.await.unwrap());
+    let original = warm.row.clone();
+    let args = json!({});
+    let saved = if covered_invite {
+        Some(
+            warm.member_command("mint_invite_fresh", invite_mint::BUSY, args.clone())
+                .await,
+        )
+    } else {
+        None
+    };
+    warm.close().await;
+
+    let mut founder = Desktop::unlock(&path, None).await;
+    founder.row = original;
+    let before_join = founder
+        .save(
+            "send_message",
+            23,
+            json!({"text":"Saved before the first Add","replyTo":null}),
+        )
+        .await;
+    let exact = founder.founder_outbox_original(before_join).await;
+    if covered_invite {
+        let raw = first_add_fixture_directory(&path, 0)
+            .unwrap()
+            .join("text.pages")
+            .join("invite.raw.v1");
+        let original = std::fs::read(&raw).unwrap();
+        let parked = raw.with_extension("held-raw");
+        std::fs::rename(&raw, &parked).unwrap();
+        let missing = command_after_busy(
+            &founder.window,
+            &founder.queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            json!({"server":founder.row["server"],"expectedContext":founder.row["context"]}),
+        )
+        .await;
+        refused(missing);
+        assert!(!raw.exists(), "the incomplete journal was not re-signed");
+        assert_eq!(std::fs::read(&parked).unwrap(), original);
+        std::fs::rename(parked, raw).unwrap();
+    }
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, args.clone())
+        .await;
+    if let Some(saved) = saved {
+        assert_eq!(invite, saved);
+    }
+    assert_eq!(
+        founder
+            .member_command("mint_invite_fresh", invite_mint::BUSY, args)
+            .await,
+        invite,
+    );
+
+    let mut joined = Desktop::unlock(&root.path().join("joined"), None).await;
+    joined.row = timeout(LOCAL_SELECTION, joined.join_founder(&invite, group))
+        .await
+        .expect("the actual TCP first Join completed from the restored genesis");
+    joined.await_epoch("first joined member", 1).await;
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+    assert_eq!(founder.founder_outbox_original(before_join).await, exact);
+    let after_join = founder
+        .save(
+            "send_message",
+            24,
+            json!({"text":"Saved after the first Add","replyTo":null}),
+        )
+        .await;
+    let received = joined
+        .await_original("first joined member", "new founder message", after_join)
+        .await;
+    assert_eq!(
+        received.1,
+        founder.founder_outbox_original(after_join).await
+    );
+
+    let original = founder.row.clone();
+    founder.close().await;
+    let mut reopened = Desktop::unlock(&path, None).await;
+    reopened.row = original;
+    let retained = reopened
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(retained, roster);
+    assert_eq!(reopened.founder_outbox_original(before_join).await, exact);
+    reopened.close().await;
+    joined.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
     let root = tempfile::tempdir().unwrap();
     let group = "Discovery row fairness";

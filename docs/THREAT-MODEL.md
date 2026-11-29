@@ -311,8 +311,19 @@ agree with the sealed promotion seed, and the final pre-rename check
 requires the original unsuffixed Stage and journal files. An already
 selected first Add continues to authenticate its self-contained journal
 from the archive. The covering flush adds no new source of authority.
-Early torn journal recovery and new first-Add execution on cold start
-remain outside this path.
+Early torn journal recovery remains outside this path.
+
+After startup positively selects promoted genesis, its original native
+owner can issue the first invite and handle the first Join. The original
+physical Head and the unsuffixed journal are checked independently.
+The owner checks both member-save lanes before covering the first Add
+fence and retains the separate SDK, Header and Welcome key cuts. A
+refusal before the fence was attempted can release the memory reservation
+after rechecking strict genesis. Entered work stays with its exact request.
+Once Head selects the first Add, other workers wait for the original
+Core and MLS graph to transfer together. The last fallible source and
+physical checks occur before either graph is moved. The ordinary reply
+path then proves the selected archive before returning Welcome.
 
 A saved rejoin request commits to the exact prior Remove Header, its target
 Admission and the removal epoch. Its new prejoin provider contains only

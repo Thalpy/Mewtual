@@ -11,6 +11,8 @@ use catcoms_replication::chat::{
 };
 use catcoms_rt::Clock;
 
+mod first;
+
 catcoms_rt::redacted_debug! {
     PreparedV2RecoveredAddInstall<'_>;
     V2RecoveredFounderAddSigning<'_>;
@@ -23,10 +25,15 @@ pub struct PreparedV2RecoveredAddInstall<'a> {
     live_parent: V2LiveMemberObservation,
     founder: OwnerFactId,
     member: &'a V2AuthenticatedAdmission,
-    expected: &'a mut V2InstalledFounderAddData,
+    installed: InstallDestination<'a>,
     after: V2InstalledFounderAddData,
     core_retired: &'a mut Option<V2GeneralRetiredData>,
     sdk_retired: &'a mut Option<RetiredTextCurrentAdd>,
+}
+
+enum InstallDestination<'a> {
+    First(&'a mut Option<V2InstalledFounderAddData>),
+    Selected(&'a mut V2InstalledFounderAddData),
 }
 
 impl PreparedV2RecoveredAddInstall<'_> {
@@ -77,7 +84,10 @@ impl PreparedV2RecoveredAddInstall<'_> {
         // can leave the selected verifier ahead of the recovered SDK pair.
         *self.core_retired = Some(retired);
         *self.sdk_retired = Some(self.mls.install());
-        *self.expected = self.after;
+        match self.installed {
+            InstallDestination::First(first) => *first = Some(self.after),
+            InstallDestination::Selected(selected) => *selected = self.after,
+        }
         Ok(())
     }
 }
@@ -413,7 +423,7 @@ impl PreparedV2FounderRecoveredAdd {
             live_parent,
             founder: self.founder,
             member,
-            expected: &mut self.expected,
+            installed: InstallDestination::Selected(&mut self.expected),
             after,
             core_retired: &mut pending.retired_core,
             sdk_retired: &mut pending.retired_sdk,

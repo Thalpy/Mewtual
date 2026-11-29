@@ -393,6 +393,18 @@ jobs:
                   'native-founder-first-add-repair',
                   'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add',
                   1,
+              ), (
+                  'native-founder-first-invite-replay',
+                  'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join',
+                  1,
+              ), (
+                  'native-founder-first-invite-mint',
+                  'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join',
+                  1,
+              ), (
+                  'native-founder-first-join-transfer',
+                  'native_text::tests::native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer',
+                  1,
               )] + membership
           elif scope == 'native-bubbles':
               cases = [

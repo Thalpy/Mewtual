@@ -58,6 +58,11 @@ pub(super) struct DiscoveryTurnProbe {
     pub(super) verified: Notify,
 }
 
+pub(super) struct FirstJoinRefusalProbe {
+    pub(super) before_fence: bool,
+    pub(super) reached: Notify,
+}
+
 pub(super) struct PublicationTurnProbe {
     pub(super) before: Arc<AdmissionBarrier>,
     pub(super) queued: Notify,
@@ -5631,15 +5636,27 @@ async fn native_text_expired_preview_reproves_the_original_pending_after_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_connected_join_retries_original_welcome_after_authenticated_unlock() {
-    first_add_welcome_retry(false).await;
+    first_add_welcome_retry(FirstWelcomeCase::Lock).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_cold_founder_finishes_a_complete_first_add() {
-    first_add_welcome_retry(true).await;
+    first_add_welcome_retry(FirstWelcomeCase::Staged).await;
 }
 
-async fn first_add_welcome_retry(repair_stage: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer() {
+    first_add_welcome_retry(FirstWelcomeCase::ColdTransfer).await;
+}
+
+#[derive(Clone, Copy)]
+enum FirstWelcomeCase {
+    Lock,
+    Staged,
+    ColdTransfer,
+}
+
+async fn first_add_welcome_retry(case: FirstWelcomeCase) {
     use catcoms_rt::{MeshTransport, ProtocolId, TransportError, CHAT_V2_JOIN_KIND};
     use catcoms_sync::{DirectJoinLimits, PreparedV2JoinRequest};
 
@@ -5663,7 +5680,7 @@ async fn first_add_welcome_retry(repair_stage: bool) {
     let found = found_value(found.await.unwrap());
     let id = found["server"].as_u64().unwrap();
     let state = founder_app.state::<AppState>();
-    let parent = repair_stage.then(|| {
+    let parent = matches!(case, FirstWelcomeCase::Staged).then(|| {
         let directory = first_add_fixture_directory(&path, 0).unwrap();
         let head = std::fs::read(directory.join("head.bin")).unwrap();
         (directory, head)
@@ -5754,9 +5771,19 @@ async fn first_add_welcome_retry(repair_stage: bool) {
     read_field(&mut route);
     let port = u16::from_be_bytes(route[2..4].try_into().unwrap());
     let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}");
+    let peer = invite.connected_peer_data();
+    if matches!(case, FirstWelcomeCase::ColdTransfer) {
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, founder_app));
+        retry_first_transfer_over_tcp(&path, &address, peer, wire, &request, &found).await;
+        return;
+    }
     let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
     client.dial(address.parse().unwrap()).await.unwrap();
-    let peer = invite.connected_peer_data();
     tokio::time::timeout(
         Duration::from_secs(10),
         client.wait_for_peer_connected(peer),
@@ -5830,6 +5857,86 @@ async fn first_add_welcome_retry(repair_stage: bool) {
     tokio::join!(unlock_current(&founder_app, &main, &queue), release);
     assert_eq!(send().await.unwrap(), original);
 
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+}
+
+async fn retry_first_transfer_over_tcp(
+    path: &std::path::Path,
+    address: &str,
+    peer: catcoms_rt::PeerId,
+    wire: bytes::Bytes,
+    original: &catcoms_sync::PreparedV2JoinRequest,
+    found: &serde_json::Value,
+) {
+    use catcoms_rt::{MeshTransport, ProtocolId, TransportError};
+    wait_for_first_add_vault_release(path).await;
+    let directory = first_add_fixture_directory(path, 0).unwrap();
+    let head = directory.join("head.bin");
+    let fence = directory.join("text.wal.stage.v1");
+    let genesis = std::fs::read(&head).unwrap();
+    let (app, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let state = app.state::<AppState>();
+    let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+    client.dial(address.parse().unwrap()).await.unwrap();
+    timeout(
+        Duration::from_secs(10),
+        client.wait_for_peer_connected(peer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+    for before_fence in [true, false] {
+        let probe = Arc::new(FirstJoinRefusalProbe {
+            before_fence,
+            reached: Notify::new(),
+        });
+        *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+        assert!(matches!(
+            timeout(Duration::from_secs(20), send()).await.unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        timeout(Duration::from_secs(2), probe.reached.notified())
+            .await
+            .expect("the real first Join reached the requested custody boundary");
+        if before_fence {
+            assert_eq!(std::fs::read(&head).unwrap(), genesis);
+            assert!(!fence.exists());
+            let value = command_value_after_busy(
+                &main,
+                &queue,
+                "mint_invite_fresh",
+                invite_mint::BUSY,
+                serde_json::json!({"server":found["server"],"expectedContext":found["context"]}),
+            )
+            .await;
+            assert!(
+                value.is_string(),
+                "the unentered Join released the epoch-zero command"
+            );
+        }
+    }
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, genesis);
+    assert!(fence.exists());
+    let reply = timeout(Duration::from_secs(20), send())
+        .await
+        .unwrap()
+        .unwrap();
+    original.validate_first_join_delivery_data(&reply).unwrap();
+    assert_eq!(std::fs::read(&head).unwrap(), selected);
+    assert_eq!(
+        timeout(Duration::from_secs(20), send())
+            .await
+            .unwrap()
+            .unwrap(),
+        reply
+    );
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
         .await

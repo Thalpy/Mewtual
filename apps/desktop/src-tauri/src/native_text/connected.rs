@@ -1270,8 +1270,22 @@ async fn serve<R: tauri::Runtime>(
         let scope = source.scope.clone();
         // Keep one active blocking handler per registration. The queue and
         // lower responder retain bytes and cancellation through actual send.
+        #[cfg(test)]
+        let refusal = state.native_text.first_join_refusal.lock().unwrap().take();
         let served = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
+            #[cfg(test)]
+            if let Some(probe) = refusal {
+                let (result, reached) =
+                    catcoms_app::store::NativeTextColdFounderSource::with_first_join_refusal_for_test(
+                        probe.before_fence,
+                        || prepared.serve_connected_join_request(proto, &data, responder, scope),
+                    );
+                if reached {
+                    probe.reached.notify_one();
+                }
+                return result;
+            }
             prepared.serve_connected_join_request(proto, &data, responder, scope)
         })
         .await;

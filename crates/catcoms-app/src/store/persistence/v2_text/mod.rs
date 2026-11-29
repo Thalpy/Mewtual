@@ -64,7 +64,7 @@ pub(in crate::store) use control::governed_add::held::{
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(in crate::store) use control::governed_add::HeldGovernedArchiveRead;
 pub(in crate::store) use control::governed_add::{
-    ColdInviteParent, HeldColdFounderAdd, HeldColdFounderGenesis,
+    ColdAddParent, ColdInviteParent, HeldColdFounderAdd, HeldColdFounderGenesis,
 };
 pub(in crate::store) use head::{TextPendingData, TextRootData};
 pub(in crate::store) use invite_context::invite_base_context;

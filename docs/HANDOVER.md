@@ -26,9 +26,26 @@ and sealed source, each named Add record, the archive and the original
 unsuffixed Head stage. The archive replays through the signed first Add,
 and the closed MLS restore must agree with the replay before any flush
 or rename. When Head already selects the first Add, startup can cover
-the named Head and its self-contained original archive. Cold first-invite
-issuance, fresh first Add execution and publication from epoch zero
-remain open.
+the named Head and its self-contained original archive.
+
+The recovered genesis owner uses the warm first-invite journal and first
+Add format. It can recover the covered invite or use its original SDK
+device to sign the first invite for that parent. The first Join retains
+one request across the SDK, Header and Welcome cuts. It releases a
+never-entered reservation after checking genesis. A selected Add holds
+the same SDK and Core until their final source checks finish, and another
+worker cannot restore a second graph while the first owner is active.
+
+Three focused Windows native cases passed. The cases covered minting a new
+invite after reopen, returning the exact warm invite after temporarily
+removing and restoring its raw record, and the first real TCP Join from
+both recovered states. They checked the two-member roster, exact originals
+saved before and after the Add, and a second cold reopen. The transfer test
+interrupted once before the fence and once after selecting Head. The same
+request then returned a verified Welcome and an exact replay with the
+same selected Head. A reopened founder can serve a selected Remove and
+handle its successor Add. Executing a fresh Remove from that reopened
+founder is still open.
 
 The Windows native fixture recreates the pre-rename cut from a real
 warm TCP Add. It checks that missing original response bytes prevent

@@ -2,11 +2,18 @@
 //! signed journal, MLS and Core have selected a durable matching successor.
 use super::*;
 use crate::store::critical_namespaces::archive_bootstrap::founder::NativeFounderKeys;
-use crate::store::persistence::v2_text::{prepare_sdk_admission, PreparedColdGovernedAdd};
+use crate::store::persistence::v2_text::{
+    prepare_sdk_admission, ColdAddParent, PreparedColdGovernedAdd,
+};
 use crate::store::{persistence::RecoveredFounderInvite, ServerStore};
 use catcoms_rt::{Clock, NativeChatKeyPurpose, NativeChatPreparedKeyCut};
-use catcoms_sync::{owner_v2::V2FounderAddNativeStage, V2JoinRequestPacketData};
+use catcoms_sync::{
+    owner_v2::{PreparedV2FounderRecoveredGenesis, V2FounderAddNativeStage},
+    V2JoinRequestPacketData,
+};
 use zeroize::Zeroizing;
+
+mod first;
 
 impl NativeTextColdFounderSource {
     /// Finish a suspended exact request or prove whether a new request belongs
@@ -16,11 +23,24 @@ impl NativeTextColdFounderSource {
         &mut self,
         packet: &V2JoinRequestPacketData<'_>,
         (keys, cuts): (&mut NativeFounderKeys, [NativeChatPreparedKeyCut; 3]),
-        (clock, rng): (&dyn Clock, &mut impl CryptoRngCore),
+        (clock, rng, seed_budget): (
+            &dyn Clock,
+            &mut impl CryptoRngCore,
+            crate::store::GenesisSeedBudget,
+        ),
         caller: &RequestCancellation,
     ) -> Result<Vec<u8>, AppError> {
         if caller.is_cancelled() || self.index.is_some() {
             return Err(refused());
+        }
+        if self.genesis.is_some() {
+            self.discard_unentered_first_add();
+            let result =
+                self.handle_first_join(packet, (keys, cuts), (clock, rng, seed_budget), caller);
+            if result.is_err() {
+                self.discard_unentered_first_add();
+            }
+            return result;
         }
         if self.add.is_none() {
             if let Some(delivery) = self.classify_recovered_join_delivery(packet, caller)? {
@@ -49,9 +69,9 @@ impl NativeTextColdFounderSource {
                     PreparedColdGovernedAdd::prepare(
                         store,
                         &self.source,
-                        parent,
+                        &mut ColdAddParent::Governed(parent),
                         packet,
-                        fetch,
+                        Some(fetch),
                         rng,
                     )
                 },
@@ -97,8 +117,8 @@ impl NativeTextColdFounderSource {
                     };
                     if !pending.has_started_selection() {
                         cover_add_controls(
-                            (store, &self.source, parent),
-                            (sdk, pending),
+                            (store, &self.source, &mut ColdAddParent::Governed(parent)),
+                            (ColdAddSdk::Governed(sdk), pending),
                             packet,
                             (native.clone(), cuts),
                             (clock, rng),
@@ -112,7 +132,7 @@ impl NativeTextColdFounderSource {
                         self.source.data(),
                     )?;
                     pending.select_archive(
-                        (store, &self.source, parent),
+                        (store, &self.source, &mut ColdAddParent::Governed(parent)),
                         (install, &mut candidate),
                         caller,
                         require_invite,
@@ -149,16 +169,18 @@ impl NativeTextColdFounderSource {
     }
 }
 
+enum ColdAddSdk<'a> {
+    First(&'a mut PreparedV2FounderRecoveredGenesis),
+    Governed(&'a mut PreparedV2FounderRecoveredAdd),
+}
+
 fn cover_add_controls(
     (store, source, parent): (
         &ServerStore,
         &RetainedBootstrapSourceData,
-        &mut HeldColdFounderAdd,
+        &mut ColdAddParent<'_>,
     ),
-    (sdk, pending): (
-        &mut PreparedV2FounderRecoveredAdd,
-        &mut PreparedColdGovernedAdd,
-    ),
+    (mut sdk, pending): (ColdAddSdk<'_>, &mut PreparedColdGovernedAdd),
     packet: &V2JoinRequestPacketData<'_>,
     (native, [add, header, welcome]): (
         catcoms_rt::NativeChatSourceObservation,
@@ -168,50 +190,97 @@ fn cover_add_controls(
     caller: &RequestCancellation,
     require_invite: &mut impl FnMut() -> Result<(), AppError>,
 ) -> Result<(), AppError> {
+    // Both closed SDK roles use the same ordered journal and raw-result
+    // cuts. Keep the first Add and later Add authority checks in Sync.
+    macro_rules! sdk {
+        ($borrow:expr, $first:ident, $later:ident $(, $arg:expr)*) => {
+            match $borrow {
+                ColdAddSdk::First(sdk) => sdk.$first($($arg),*),
+                ColdAddSdk::Governed(sdk) => sdk.$later($($arg),*),
+            }
+        };
+    }
+
     require_invite()?;
     pending.cover_reservation(store, source, parent, caller)?;
     let request = packet.founder_add_data();
-    let [retry_sdk, retry_header, retry_welcome] = if sdk.has_recovered_add_pending() {
-        [Some(add), Some(header), Some(welcome)]
-    } else {
-        let admission = prepare_sdk_admission(store)?;
-        sdk.prepare_recovered_add_data(
-            (parent.member_parts()?.0, source.data()),
-            request,
-            (native, admission, [add, header, welcome]),
-        )
-        .map_err(|_| refused())?;
-        [None, None, None]
-    };
-    if sdk.completed_recovered_add_data().is_err() {
+    let [retry_sdk, retry_header, retry_welcome] =
+        if sdk!(&sdk, has_first_add_pending, has_recovered_add_pending) {
+            [Some(add), Some(header), Some(welcome)]
+        } else {
+            let admission = prepare_sdk_admission(store)?;
+            sdk!(
+                &mut sdk,
+                prepare_first_add_data,
+                prepare_recovered_add_data,
+                (parent.writer_verifier()?, source.data()),
+                request,
+                (native, admission, [add, header, welcome])
+            )
+            .map_err(|_| refused())?;
+            [None, None, None]
+        };
+    if sdk!(&sdk, completed_first_add_data, completed_recovered_add_data).is_err() {
         if let Some(cut) = retry_sdk {
-            drop(sdk.prepare_recovered_add_native_stage(V2FounderAddNativeStage::Sdk, cut));
+            drop(sdk!(
+                &mut sdk,
+                prepare_first_add_native_stage,
+                prepare_recovered_add_native_stage,
+                V2FounderAddNativeStage::Sdk,
+                cut
+            ));
         }
         pending.prepare_sdk_entry(store, source, rng)?;
         pending.cover_sdk_entry(store, source, parent, caller)?;
         require_invite()?;
         // MLS snapshots, Add and routing serialization run outside Root.
-        sdk.execute_recovered_add_native(
-            (parent.member_parts()?.0, source.data()),
+        sdk!(
+            &mut sdk,
+            execute_first_add_native,
+            execute_recovered_add_native,
+            (parent.writer_verifier()?, source.data()),
             request,
-            (clock, rng),
+            (clock, &mut *rng)
         )?;
     }
-    sdk.prepare_recovered_admission_data(parent.member_parts()?.0, source.data())?;
-    pending.prepare_outcome(store, source, &sdk.recovered_add_outcome_data()?, rng)?;
+    sdk!(
+        &mut sdk,
+        prepare_first_admission_data,
+        prepare_recovered_admission_data,
+        parent.writer_verifier()?,
+        source.data()
+    )?;
+    pending.prepare_outcome(
+        store,
+        source,
+        &sdk!(&sdk, first_add_outcome_data, recovered_add_outcome_data)?,
+        rng,
+    )?;
     pending.cover_outcome(store, source, parent, caller)?;
-    if sdk.raw_recovered_add_header_data().is_err() {
+    if sdk!(
+        &sdk,
+        raw_first_add_header_data,
+        raw_recovered_add_header_data
+    )
+    .is_err()
+    {
         if let Some(cut) = retry_header {
-            drop(
-                sdk.prepare_recovered_add_native_stage(
-                    V2FounderAddNativeStage::GoverningHeader,
-                    cut,
-                ),
-            );
+            drop(sdk!(
+                &mut sdk,
+                prepare_first_add_native_stage,
+                prepare_recovered_add_native_stage,
+                V2FounderAddNativeStage::GoverningHeader,
+                cut
+            ));
         }
         pending.prepare_header_attempt(store, source, rng)?;
-        let mut primitive =
-            sdk.recovered_add_signing_parts(parent.member_parts()?.0, source.data())?;
+        let mut primitive = sdk!(
+            &mut sdk,
+            first_add_signing_parts,
+            recovered_add_signing_parts,
+            parent.writer_verifier()?,
+            source.data()
+        )?;
         pending.cover_header_attempt(
             store,
             source,
@@ -223,26 +292,49 @@ fn cover_add_controls(
     pending.prepare_raw_header(
         store,
         source,
-        &sdk.recovered_add_outcome_data()?,
-        sdk.raw_recovered_add_header_data()?,
+        &sdk!(&sdk, first_add_outcome_data, recovered_add_outcome_data)?,
+        sdk!(
+            &sdk,
+            raw_first_add_header_data,
+            raw_recovered_add_header_data
+        )?,
         rng,
     )?;
     pending.cover_raw_header(store, source, parent, caller)?;
-    sdk.prepare_recovered_welcome_data()?;
-    let outcome = sdk.recovered_add_outcome_data()?;
-    let signed = sdk.recovered_add_header_data()?;
+    sdk!(
+        &mut sdk,
+        prepare_first_welcome_data,
+        prepare_recovered_welcome_data
+    )?;
+    let outcome = sdk!(&sdk, first_add_outcome_data, recovered_add_outcome_data)?;
+    let signed = sdk!(&sdk, first_add_header_data, recovered_add_header_data)?;
     pending.prepare_governing_record(store, source, (&outcome, signed), rng)?;
     pending.cover_governing_record(store, source, parent, caller)?;
-    let (_, intent) = sdk.recovered_welcome_intent_data()?;
+    let (_, intent) = sdk!(
+        &sdk,
+        first_welcome_intent_data,
+        recovered_welcome_intent_data
+    )?;
     pending.prepare_welcome_intent(store, source, &outcome, intent, rng)?;
     pending.cover_welcome_intent(store, source, parent, caller)?;
-    if sdk.raw_recovered_welcome_data().is_err() {
+    if sdk!(&sdk, raw_first_welcome_data, raw_recovered_welcome_data).is_err() {
         if let Some(cut) = retry_welcome {
-            drop(sdk.prepare_recovered_add_native_stage(V2FounderAddNativeStage::Welcome, cut));
+            drop(sdk!(
+                &mut sdk,
+                prepare_first_add_native_stage,
+                prepare_recovered_add_native_stage,
+                V2FounderAddNativeStage::Welcome,
+                cut
+            ));
         }
         pending.prepare_welcome_attempt(store, source, rng)?;
-        let mut primitive =
-            sdk.recovered_add_signing_parts(parent.member_parts()?.0, source.data())?;
+        let mut primitive = sdk!(
+            &mut sdk,
+            first_add_signing_parts,
+            recovered_add_signing_parts,
+            parent.writer_verifier()?,
+            source.data()
+        )?;
         pending.cover_welcome_attempt(
             store,
             source,
@@ -254,19 +346,31 @@ fn cover_add_controls(
             ),
         )?;
     }
-    let (_, intent) = sdk.recovered_welcome_intent_data()?;
+    let (_, intent) = sdk!(
+        &sdk,
+        first_welcome_intent_data,
+        recovered_welcome_intent_data
+    )?;
     pending.prepare_raw_welcome(
         store,
         source,
         intent,
-        sdk.raw_recovered_welcome_data()?,
+        sdk!(&sdk, raw_first_welcome_data, raw_recovered_welcome_data)?,
         rng,
     )?;
     pending.cover_raw_welcome(store, source, parent, caller)?;
-    sdk.materialize_recovered_welcome_data()?;
-    let (_, intent) = sdk.recovered_welcome_intent_data()?;
-    let outcome = sdk.recovered_add_outcome_data()?;
-    let (signed, response) = sdk.recovered_join_response_data()?;
+    sdk!(
+        &mut sdk,
+        materialize_first_welcome_data,
+        materialize_recovered_welcome_data
+    )?;
+    let (_, intent) = sdk!(
+        &sdk,
+        first_welcome_intent_data,
+        recovered_welcome_intent_data
+    )?;
+    let outcome = sdk!(&sdk, first_add_outcome_data, recovered_add_outcome_data)?;
+    let (signed, response) = sdk!(&sdk, first_join_response_data, recovered_join_response_data)?;
     pending.prepare_response(
         (store, source, parent),
         (intent, &outcome, signed, &response),

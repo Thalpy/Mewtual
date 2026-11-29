@@ -41,7 +41,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod first_writer;
 mod repair;
+pub(in crate::store) use first_writer::ColdAddParent;
 
 const ABSENT: [&str; 4] = [
     "head.stage",
@@ -231,6 +233,9 @@ pub(in crate::store) struct HeldColdFounderGenesis {
 struct ColdFounderGenesisFiles {
     origin: ColdFounderOrigin,
     head: OpenedTextControl,
+    context: TextContextIdData,
+    initial_archive: ArchiveHeadId,
+    initial_generation: u64,
     pages: ColdFounderGenesisPages,
     header: OwnerHeaderId,
 }
@@ -278,6 +283,9 @@ impl HeldColdFounderGenesis {
         }
         let manifest = source.data().view_data().context.spec_data().manifest;
         let initial = validate_initial_outputs(&opened.key, &seed, &public, manifest)?;
+        let context = initial.context.id_data()?;
+        let initial_archive = initial.archive;
+        let initial_generation = initial.generation;
         let pages = ColdFounderGenesisPages::capture(
             target,
             initial,
@@ -289,6 +297,9 @@ impl HeldColdFounderGenesis {
             files: ColdFounderGenesisFiles {
                 origin: opened.retained,
                 head,
+                context,
+                initial_archive,
+                initial_generation,
                 pages,
                 header: public.header.id(),
             },
@@ -394,6 +405,40 @@ impl HeldColdFounderGenesis {
             &core.retired_history,
             &mut require,
         )
+    }
+
+    pub(in crate::store) fn with_checked_invite_parent<T>(
+        &mut self,
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        perform: impl FnOnce(
+            &ColdInviteParent<'_>,
+            &V2GeneralPrefixVerifier,
+            &mut dyn FnMut() -> Result<(), AppError>,
+        ) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let parent = self.invite_parent_coordinates(store, source)?;
+        self.with_checked_member_parts(store, source, |verifier, _, _, require| {
+            let result = perform(&parent, verifier, require)?;
+            require()?;
+            Ok(result)
+        })
+    }
+
+    pub(in crate::store) fn invite_parent_coordinates<'a>(
+        &self,
+        store: &'a ServerStore,
+        source: &'a RetainedBootstrapSourceData,
+    ) -> Result<ColdInviteParent<'a>, AppError> {
+        self.files.origin.original.require_same_original(source)?;
+        source.require_original_negative(store)?;
+        Ok(ColdInviteParent {
+            store,
+            target: source.original_target_data().0,
+            head: TextHeadIdData::of_data(&self.files.head.frame),
+            journal_parent: None,
+            context: self.files.origin.invite_context,
+        })
     }
 }
 
@@ -630,7 +675,10 @@ impl ColdFounderCore {
 pub(in crate::store) struct ColdInviteParent<'a> {
     store: &'a ServerStore,
     target: &'a Path,
-    parent: TextHeadIdData,
+    head: TextHeadIdData,
+    // The original first invitation uses the base journal even though
+    // its physical generation-1 Head already exists and is held.
+    journal_parent: Option<TextHeadIdData>,
     context: [u8; 32],
 }
 
@@ -643,8 +691,12 @@ impl<'a> ColdInviteParent<'a> {
         self.target
     }
 
-    pub(in crate::store) fn context_data(&self) -> (TextHeadIdData, [u8; 32]) {
-        (self.parent, self.context)
+    pub(in crate::store) fn head_data(&self) -> TextHeadIdData {
+        self.head
+    }
+
+    pub(in crate::store) fn context_data(&self) -> (Option<TextHeadIdData>, [u8; 32]) {
+        (self.journal_parent, self.context)
     }
 }
 
@@ -798,10 +850,12 @@ impl HeldColdFounderAdd {
     ) -> Result<ColdInviteParent<'a>, AppError> {
         self.files.origin.original.require_same_original(source)?;
         source.require_original_negative(store)?;
+        let head = TextHeadIdData::of_data(&self.files.head.frame);
         Ok(ColdInviteParent {
             store,
             target: source.original_target_data().0,
-            parent: TextHeadIdData::of_data(&self.files.head.frame),
+            head,
+            journal_parent: Some(head),
             context: self.files.origin.invite_context,
         })
     }
@@ -1424,15 +1478,23 @@ impl ColdFounderOrigin {
         source: &RetainedBootstrapSourceData,
         first_stage: Option<&mut OpenedTextControl>,
     ) -> Result<(), AppError> {
+        self.require_original_names(source)?;
         let (target, directory, id) = source.original_target_data();
-        require_directory_name(target, directory, id)?;
-        require_directory_name(&self.group, &self.directory, self.directory_id)?;
-        require_exact_held(&self.group.join("pin.bin"), &mut self.pin)?;
-        require_exact_held(&fixed_child(target, "text.seed")?, &mut self.seed)?;
         require_original_stages(target, first_stage)?;
         require_directory_name(target, directory, id)?;
         require_directory_name(&self.group, &self.directory, self.directory_id)?;
         Ok(())
+    }
+
+    fn require_original_names(
+        &mut self,
+        source: &RetainedBootstrapSourceData,
+    ) -> Result<(), AppError> {
+        let (target, directory, id) = source.original_target_data();
+        require_directory_name(target, directory, id)?;
+        require_directory_name(&self.group, &self.directory, self.directory_id)?;
+        require_exact_held(&self.group.join("pin.bin"), &mut self.pin)?;
+        require_exact_held(&fixed_child(target, "text.seed")?, &mut self.seed)
     }
 }
 

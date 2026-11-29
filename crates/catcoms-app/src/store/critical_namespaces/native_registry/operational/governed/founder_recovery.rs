@@ -151,6 +151,13 @@ impl NativeTextColdFounderSource {
             // writer. End retirement can safely wake the waiting UI lock.
             drop(sdk.retire_recovered_add_for_closed_ui(closed, rng)?);
         }
+        if let Some(sdk) = self
+            .genesis_sdk
+            .as_mut()
+            .and_then(|role| role.member_bound_mut())
+        {
+            drop(sdk.retire_first_add_for_closed_ui(closed, rng)?);
+        }
         Ok(())
     }
 
@@ -160,6 +167,13 @@ impl NativeTextColdFounderSource {
     ) -> Result<(), AppError> {
         if let Some(sdk) = self.sdk.as_mut() {
             sdk.discard_recovered_add_for_closed_source(closed)?;
+        }
+        if let Some(sdk) = self
+            .genesis_sdk
+            .as_mut()
+            .and_then(|role| role.member_bound_mut())
+        {
+            sdk.discard_first_add_for_closed_source(closed)?;
         }
         Ok(())
     }
@@ -434,6 +448,15 @@ impl NativeTextColdFounderSource {
     ) -> Result<(OwnerHeaderId, u64), AppError> {
         if negative.is_cancelled() {
             return Err(refused());
+        }
+        if self.genesis.is_some() {
+            // A live first Join can have selected Head while its original
+            // SDK and Core are still in the genesis owner.
+            return Err(if self.add.is_some() {
+                AppError::ChatV2RegistryBusy
+            } else {
+                refused()
+            });
         }
         let selected = self.work.restore_recovered_founder_add(
             &self.selection,
