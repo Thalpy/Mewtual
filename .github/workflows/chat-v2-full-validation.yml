@@ -127,6 +127,7 @@ jobs:
               'indexed_action_v1_migration_reads_exact_bundles_under_one_snapshot',
               'ranges_rejoin_declaration_binds_and_preserves_the_indexed_archive',
               'ranges_rejoin_stage_holds_its_current_stage_and_archive_head',
+              'action_v1_shadow_rebuild_recovers_exact_ranges_after_a_covered_write',
           ]
           focused = os.environ['CHAT_V2_RANGE_SCOPE'] == 'range-review-recovery'
           command.extend(focused_tests)
@@ -146,7 +147,7 @@ jobs:
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, len(focused_tests) if focused else 33)
+          guard['validate'](''.join(summaries), code, len(focused_tests) if focused else 34)
           PY
       - uses: actions/upload-artifact@v4
         if: always()

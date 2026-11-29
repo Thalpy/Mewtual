@@ -148,6 +148,14 @@ append. The focused Windows test passed. This test-only reader has no
 native entry point or migration writer. Building and selecting a separate,
 fully verified RangesV2 archive remains open.
 
+The Windows shadow rebuild fixture passed. It copies the exact selected
+ActionV1 bundles into an unselected RangesV2 directory. After interruption
+just beyond the covered Head write, it reopens, recovers the same WAL
+and restarts the scan. It checks signed bytes, encrypted bundles, manifest
+IDs, Admissions and both range indexes against the source. The source
+Head retains its original file and bytes. A durable migration checkpoint
+and authorized catalog switch are still needed.
+
 The range rejoin declaration and physical Stage checks passed locally on
 Windows. The test grammar binds the exact encrypted A1 catalog and preserves
 its ID13 archive descriptor and ordinary review role. The held proof

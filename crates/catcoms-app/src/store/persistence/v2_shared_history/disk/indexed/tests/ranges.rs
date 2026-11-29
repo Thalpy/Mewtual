@@ -80,6 +80,233 @@ fn collect(
     ids
 }
 
+fn copy_shadow_record(
+    (source, shadow): (&SharedHistoryDisk, &SharedHistoryDisk),
+    page: &IndexedActionPage,
+    rank: usize,
+    session: &VaultSessionGuard,
+    rng: &mut ChaCha20Rng,
+) -> Result<SelectedHistoryRecord, AppError> {
+    source.visit_indexed_action_v1_migration_original(
+        &KEY,
+        page,
+        rank,
+        session,
+        |row, _, sealed| {
+            let expected = SelectedHistoryRecord {
+                action: row.action,
+                manifest: row.manifest,
+            };
+            let selected = shadow
+                .prepare_save(
+                    &KEY,
+                    expected,
+                    sealed,
+                    rng,
+                    session,
+                    shadow.pool.try_reserve(INDEXED_RANGES_DISK_FEE)?,
+                )?
+                .commit(shadow, &KEY)?;
+            // A matching signature alone does not authorize another manifest.
+            if selected != expected {
+                return Err(refused());
+            }
+            Ok(selected)
+        },
+    )
+}
+
+#[test]
+fn action_v1_shadow_rebuild_recovers_exact_ranges_after_a_covered_write() {
+    let temp = tempfile::tempdir().unwrap();
+    let source_path = temp.path().join("source");
+    let shadow_path = temp.path().join("unselected-ranges");
+    std::fs::create_dir(&source_path).unwrap();
+    std::fs::create_dir(&shadow_path).unwrap();
+    let pool = CriticalCatalogReadPool::new(
+        4 * INDEXED_RANGES_DISK_FEE + 3 * INDEXED_ACTION_PAGE_WORK_FEE,
+    )
+    .unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0x1d1431);
+    let root = (1..=16).map(create).max_by_key(SignedAction::id).unwrap();
+    let target = root.id();
+    let early = |nonces: std::ops::RangeInclusive<u8>, body: Body| {
+        nonces
+            .map(|nonce| action(nonce, body.clone()))
+            .find(|original| original.id() < target)
+            .expect("a signed action before the Create key")
+    };
+    let edit = early(
+        17..=64,
+        Body::Edit {
+            create: target,
+            text: "edit before its target key".into(),
+        },
+    );
+    let delete = early(65..=112, Body::Delete { create: target });
+    let reply = early(
+        113..=160,
+        Body::Create {
+            text: "reply before its parent key".into(),
+            reply_to: Some(target),
+        },
+    );
+    let author = OwnerFactId::from_bytes([24; 32]);
+    let reply_author = OwnerFactId::from_bytes([25; 32]);
+    let mut originals = vec![
+        (root, author),
+        (edit, author),
+        (delete, author),
+        (reply, reply_author),
+    ];
+    originals.extend((161..=166).map(|nonce| (create(nonce), reply_author)));
+    let source_head_path = source_path.join(INDEXED_HEAD_NAME);
+    let (source_head, interrupted) = {
+        let session = acquire_vault_session(temp.path()).unwrap();
+        initialize(&HeldDirectory::open(source_path.clone()).unwrap(), &mut rng);
+        initialize_ranges(&HeldDirectory::open(shadow_path.clone()).unwrap(), &mut rng);
+        let source = owner(&source_path, &pool, SharedHistoryDiskQuota::native()).unwrap();
+        let shadow = ranges_owner(&shadow_path, &pool);
+        for (original, admission) in &originals {
+            let (record, sealed) = bundle(original, *admission, &mut rng);
+            source
+                .prepare_save(
+                    &KEY,
+                    record,
+                    &sealed,
+                    &mut rng,
+                    &session,
+                    pool.try_reserve(INDEXED_DISK_FEE).unwrap(),
+                )
+                .unwrap()
+                .commit(&source, &KEY)
+                .unwrap();
+        }
+        let head = std::fs::File::open(&source_head_path).unwrap();
+        let source_head = (
+            catcoms_storage::kept::session_id(&head).unwrap(),
+            std::fs::read(&source_head_path).unwrap(),
+        );
+        let page = source
+            .indexed_action_page(
+                &KEY,
+                None,
+                None,
+                &session,
+                pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+            )
+            .unwrap();
+        let first = page.rows_data()[0];
+        assert!(first.action < target);
+        write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::AfterHead)));
+        assert!(copy_shadow_record((&source, &shadow), &page, 0, &session, &mut rng).is_err());
+        assert!(write::FAULT.with(|slot| slot.get().is_none()));
+        assert_eq!(shadow.indexed_head(&KEY).unwrap().1.count, 1);
+        assert!(shadow_path.join(WAL).exists());
+        assert!(!shadow_path.join(STAGE).exists());
+        (
+            source_head,
+            SelectedHistoryRecord {
+                action: first.action,
+                manifest: first.manifest,
+            },
+        )
+    };
+
+    let session = acquire_vault_session(temp.path()).unwrap();
+    let source = owner(&source_path, &pool, SharedHistoryDiskQuota::native()).unwrap();
+    let shadow = ranges_owner(&shadow_path, &pool);
+    assert_eq!(
+        shadow
+            .recover(
+                &KEY,
+                &session,
+                pool.try_reserve(INDEXED_RANGES_DISK_FEE).unwrap()
+            )
+            .unwrap(),
+        Some(interrupted),
+    );
+    // No progress receipt existed at the cut. Read the source again from
+    // the start and require any duplicate to adopt the exact same bundle.
+    let mut cursor = None;
+    let mut page;
+    let mut rows = Vec::new();
+    loop {
+        page = source
+            .indexed_action_page(
+                &KEY,
+                cursor.as_ref().and_then(IndexedActionPage::next_cursor),
+                None,
+                &session,
+                pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+            )
+            .unwrap();
+        for rank in 0..page.rows_data().len() {
+            let row = page.rows_data()[rank];
+            let copied =
+                copy_shadow_record((&source, &shadow), &page, rank, &session, &mut rng).unwrap();
+            assert_eq!(copied.manifest, row.manifest);
+            rows.push(row);
+        }
+        if !page.has_more_data() {
+            break;
+        }
+        cursor = Some(page);
+    }
+    assert_eq!(rows.len(), originals.len());
+    drop((page, cursor, shadow));
+
+    let shadow = ranges_owner(&shadow_path, &pool);
+    shadow.indexed_clean().unwrap();
+    assert_eq!(
+        shadow.indexed_head(&KEY).unwrap().1.count,
+        rows.len() as u64
+    );
+    for row in &rows {
+        let _work = pool.try_reserve(INDEXED_RANGES_DISK_FEE).unwrap();
+        let (record, admission, original) = shadow
+            .indexed_read_selected_checked(&KEY, row.action, Some(*row), true, || {
+                shadow.indexed_clean()
+            })
+            .unwrap()
+            .unwrap();
+        let (signed, expected_author) = originals
+            .iter()
+            .find(|(signed, _)| signed.id() == row.action)
+            .unwrap();
+        assert_eq!(admission, *expected_author);
+        assert_eq!(original.original_bytes(), signed.encode());
+        assert_eq!(
+            std::fs::read(shadow.bundle_path(record.manifest)).unwrap(),
+            std::fs::read(source.bundle_path(record.manifest)).unwrap(),
+        );
+    }
+    assert_eq!(
+        collect(&shadow, IndexedRangeQuery::Target(target), &session),
+        rows.iter()
+            .filter(|row| row.target == target)
+            .map(|row| row.action)
+            .collect::<Vec<_>>(),
+    );
+    assert_eq!(
+        collect(
+            &shadow,
+            IndexedRangeQuery::Admission(reply_author),
+            &session
+        ),
+        rows.iter()
+            .filter(|row| row.admission == reply_author)
+            .map(|row| row.action)
+            .collect::<Vec<_>>(),
+    );
+    let current_source = std::fs::File::open(&source_head_path).unwrap();
+    assert_eq!(
+        catcoms_storage::kept::session_id(&current_source).unwrap(),
+        source_head.0
+    );
+    assert_eq!(std::fs::read(&source_head_path).unwrap(), source_head.1);
+}
+
 #[test]
 fn indexed_ranges_v2_mounted_five_paths_split_and_reopen_one_original_per_action() {
     let temp = tempfile::tempdir().unwrap();
