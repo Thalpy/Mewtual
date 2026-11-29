@@ -436,6 +436,17 @@ Linux cases stopped at epoch 7 and both Windows cases stopped at epoch 8.
 Linux's oldest 20-member recipient received the next paid reply near
 cleanup. The 50-member trace still includes immediate refusals and full
 request timeouts. Neither fixture reached the partition.
+At `b18a808a` both hosted platforms passed the focused governing and
+bubble lanes. The 20- and 50-member runs still stopped during membership
+setup. Linux's oldest peer retained epoch 7 in both cases. Windows retained
+epochs 11 and 12. Near failure the founder's queued requests spent roughly
+one second waiting for its row and another second or more on reply proof.
+That left some requests unable to finish within the existing wire window.
+The warm founder now proves its original namespace once for a latest Add
+reply, under the same locks as the held Head and archive proof. The exact
+bearer and current caller remain required. Older replies and Remove keep
+their previous checks. A real TCP fixture rejects same-byte substitutions
+of the selected Head and governance marker.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.

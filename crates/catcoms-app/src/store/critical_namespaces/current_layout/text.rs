@@ -67,7 +67,9 @@ use crate::store::owner_evidence::canonical::current_vacancy::text::{
 pub(in crate::store) use crate::store::owner_evidence::canonical::text_lane::PreparedV2TextQueryLease;
 pub(in crate::store) use crate::store::owner_evidence::canonical::text_lane::V2TextQueryLease;
 use crate::store::owner_evidence::canonical::v2_registration::V2WriterObservation;
-use crate::store::persistence::v2_text::V2TextReadResources;
+use crate::store::persistence::v2_text::{
+    PreparedGovernedAddFence, PreparedV2TextParentCapture, TextHeadIdData, V2TextReadResources,
+};
 use crate::store::persistence::{GenesisSourceDataRef, V2TextOwnerRef};
 pub(in crate::store) use promotion::{
     AdmittedV2TextPromotionCommit, AdmittedV2TextPromotionStage, PreparedV2TextPhysicalLease,
@@ -368,6 +370,19 @@ impl ServerStore {
         admission: &'guard V2TextCurrentAdmission<'writer>,
         resources: &'guard V2TextReadResources,
     ) -> Result<V2TextCurrentGroupGuard<'guard, 'writer>, AppError> {
+        let guard = self.acquire_v2_text_current_group(admission, resources)?;
+        guard.validate_original_namespace()?;
+        Ok(guard)
+    }
+
+    // Acquires the same AD-borrowed canonical and Root guards. Only the
+    // latest governing Add reader can defer full physical validation to its
+    // existing selected Head proof. Never export this unchecked guard.
+    fn acquire_v2_text_current_group<'guard, 'writer>(
+        &'guard self,
+        admission: &'guard V2TextCurrentAdmission<'writer>,
+        resources: &'guard V2TextReadResources,
+    ) -> Result<V2TextCurrentGroupGuard<'guard, 'writer>, AppError> {
         if !std::ptr::eq(self, admission.store()) || self.dir.as_os_str().len() > MAX_OPEN_BASE_PATH
         {
             return Err(refused());
@@ -385,15 +400,41 @@ impl ServerStore {
         let root = self.archive_bootstrap_root.lock().map_err(|_| refused())?;
         root.as_ref().ok_or_else(refused)?;
         let (directory, pin) = original_directory_and_pin(admission)?;
-        let guard = V2TextCurrentGroupGuard {
+        Ok(V2TextCurrentGroupGuard {
             directory,
             pin,
             root,
             owner,
             resources,
-        };
-        guard.validate_original_namespace()?;
-        Ok(guard)
+        })
+    }
+}
+
+impl V2CurrentLayoutStore {
+    /// Serve only the already retained latest Add. No response is released
+    /// before the full original namespace, selected Head and held archive
+    /// have been re-proved under the same guards.
+    pub(in crate::store) fn read_latest_selected_governing_add(
+        &self,
+        owner: &V2TextOwnerRef<'_>,
+        fence: &mut PreparedGovernedAddFence,
+        parent: &PreparedV2TextParentCapture,
+        head: TextHeadIdData,
+        request: &catcoms_sync::V2MemberAddRequestData,
+        caller: &catcoms_rt::RequestCancellation,
+    ) -> Result<Vec<u8>, AppError> {
+        let store = self.cached_store()?;
+        if self.governance.as_ref().is_none_or(|g| !g.is_live_cached()) {
+            return Err(refused());
+        }
+        let selected = parent.selected_data().ok_or_else(refused)?;
+        store.with_v2_text_current(owner, |admission| {
+            let guard = store.acquire_v2_text_current_group(admission, parent.resources())?;
+            if caller.is_cancelled() {
+                return Err(refused());
+            }
+            fence.encode_latest_selected_member_add(&guard, selected, head, request)
+        })
     }
 }
 

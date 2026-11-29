@@ -7253,10 +7253,16 @@ async fn native_governed_add_fixture(case: JoinCase) {
         let peer = invite.connected_peer_data();
         let warm_frame = tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let mut selected = None;
-            for (wire, valid, replace_head) in [
-                (bytes::Bytes::from(forged), false, false),
-                (governing_wire.clone(), false, true),
-                (governing_wire.clone(), true, false),
+            let marker = directory
+                .path()
+                .join(ARCHIVE_BOOTSTRAP_ROOT)
+                .join(GOVERNANCE_MARKER);
+            let held_marker = marker.with_extension("original-governing-marker");
+            for (wire, valid, replace_head, replace_marker_late) in [
+                (bytes::Bytes::from(forged), false, false, false),
+                (governing_wire.clone(), false, true, false),
+                (governing_wire.clone(), false, false, true),
+                (governing_wire.clone(), true, false, false),
             ] {
                 let parked = head.with_extension("original-governing-head");
                 if replace_head {
@@ -7274,7 +7280,16 @@ async fn native_governed_add_fixture(case: JoinCase) {
                     else {
                         panic!("the native founder's governing request");
                     };
-                    capture().serve_connected_governing_request(
+                    let prepared = capture();
+                    if replace_marker_late {
+                        let marker = marker.clone();
+                        let held = held_marker.clone();
+                        set_after_original_source_hook_for_test(Box::new(move || {
+                            std::fs::rename(&marker, &held).unwrap();
+                            std::fs::copy(&held, &marker).unwrap();
+                        }));
+                    }
+                    prepared.serve_connected_governing_request(
                         proto,
                         &data,
                         responder,
@@ -7285,6 +7300,10 @@ async fn native_governed_add_fixture(case: JoinCase) {
                 if replace_head {
                     std::fs::remove_file(&head).unwrap();
                     std::fs::rename(&parked, &head).unwrap();
+                }
+                if replace_marker_late {
+                    std::fs::remove_file(&marker).unwrap();
+                    std::fs::rename(&held_marker, &marker).unwrap();
                 }
                 if valid {
                     served.unwrap();

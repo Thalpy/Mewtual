@@ -198,7 +198,6 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             keys.preflight(&self.origin)
         };
         require_live()?;
-        let store = layout.checked_store()?;
         let owner = self.owner.borrow_current()?;
         let verifier = self
             .member
@@ -207,6 +206,19 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             .selected_invite_verifier()?;
         let pending = self.governed_add.as_mut().ok_or_else(refused)?;
         let head = pending.require_selected_replay(verifier.replay_data())?;
+        if pending.removal.is_none() && pending.fence.is_latest_member_add_epoch(request) {
+            let frame = layout.read_latest_selected_governing_add(
+                &owner,
+                &mut pending.fence,
+                &pending.parent,
+                head,
+                request,
+                caller,
+            )?;
+            require_live()?;
+            return Ok(frame);
+        }
+        let store = layout.checked_store()?;
         let selected = pending.parent.selected_data().ok_or_else(refused)?;
         let frame = store.with_v2_text_current(&owner, |admission| {
             let guard = store.lock_v2_text_current_group(admission, pending.parent.resources())?;
@@ -221,7 +233,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             }
             pending
                 .fence
-                .encode_selected_member_add(store, &guard, selected, head, request)
+                .encode_retained_selected_member_add(store, &guard, selected, head, request)
         })?;
         require_live()?;
         Ok(frame)
