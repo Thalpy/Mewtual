@@ -12,7 +12,7 @@ use super::*;
 use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
 use catcoms_net::{NativeChatGoverningExchange, NativeChatMemberDependencyObservation};
 use catcoms_rt::{
-    Responder, TransportError, TransportEvent, CHAT_V2_GOVERNING_KIND,
+    RequestAuthority, Responder, TransportError, TransportEvent, CHAT_V2_GOVERNING_KIND,
     CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
 };
 use catcoms_sync::V2MemberAddRequestData;
@@ -51,6 +51,14 @@ pub struct NativeTextJoinedGoverningIncoming {
     responder: Responder,
     row: NativeTextJoinedRowSelection,
     actor: Weak<join_tcp::Transport>,
+}
+
+impl NativeTextJoinedGoverningIncoming {
+    /// Wait for local admission only while the original responder can
+    /// still reply. The returned observer grants no reply authority.
+    pub fn cancellation_authority(&self) -> Arc<dyn RequestAuthority> {
+        self.responder.cancellation_authority()
+    }
 }
 
 impl NativeTextJoinedGoverningProvider {

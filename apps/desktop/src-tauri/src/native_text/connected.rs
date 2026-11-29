@@ -511,10 +511,22 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
             continue;
         };
         while let Some(request) = provider.next().await {
-            let Some(permit) = source.member_work.try_background() else {
+            // This one request already owns its responder. Keep its place
+            // in the local queue until its original caller or row retires.
+            let waiting = request.cancellation_authority();
+            let Some(permit) = source
+                .member_work
+                .foreground_for_request(scope.clone(), waiting.as_ref())
+                .await
+            else {
                 continue;
             };
-            let Some((prepared, row)) = source.capture_joined(&state).await else {
+            let captured = tokio::select! {
+                biased;
+                _ = waiting.revoked() => continue,
+                captured = source.capture_joined(&state) => captured,
+            };
+            let Some((prepared, row)) = captured else {
                 continue;
             };
             let caller = scope.clone();

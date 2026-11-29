@@ -12,6 +12,12 @@ governing request reached a different peer and got its reply. A second
 governing request was refused while the first was in flight. The 20- and
 50-member runs remain open.
 
+The joined governing provider also keeps one already admitted request in
+the original row queue while local disk work holds the permit. Caller or
+row retirement cancels the wait. The focused Windows native test proved
+FIFO order and cancellation precedence. The surviving-peer TCP case and
+server-table contention remain open acceptance cases.
+
 ## Recover missed founder originals on the original connection
 
 The disabled native Chat V2 founder can prove its selected Founder

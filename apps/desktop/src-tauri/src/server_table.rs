@@ -9,6 +9,7 @@ use catcoms_app::store::{
     NativeUiInvocationMetadata,
 };
 use catcoms_replication::chat::ActionId;
+use catcoms_rt::RequestAuthority;
 use tokio::sync::OwnedMutexGuard;
 
 pub(super) const NATIVE_ROWS: usize = 2;
@@ -136,6 +137,20 @@ impl NativeMemberWork {
             biased;
             _ = scope.cancelled() => None,
             guard = self.local.clone().lock_owned() => Some(guard),
+        }
+    }
+
+    /// An already admitted request may keep its place while the row is
+    /// busy. Either original retirement wins before it can borrow the row.
+    pub(super) async fn foreground_for_request(
+        &self,
+        row: RequestCancellation,
+        request: &dyn RequestAuthority,
+    ) -> Option<OwnedMutexGuard<()>> {
+        tokio::select! {
+            biased;
+            _ = request.revoked() => None,
+            permit = self.foreground(row) => permit,
         }
     }
 
@@ -617,6 +632,67 @@ impl ServerTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct AdmittedRequest(RequestCancellation);
+
+    #[async_trait::async_trait]
+    impl RequestAuthority for AdmittedRequest {
+        fn authorized(&self) -> bool {
+            !self.0.is_cancelled()
+        }
+
+        async fn revoked(&self) {
+            self.0.clone().cancelled().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn joined_governing_request_keeps_its_queue_position_or_retires() {
+        let work = NativeMemberWork::new();
+        let (row_live, row_signal) = watch::channel(false);
+        let row = RequestCancellation::new(row_signal, None);
+        let (request_live, request_signal) = watch::channel(false);
+        let request = AdmittedRequest(RequestCancellation::new(request_signal, None));
+
+        let held = work.try_background().unwrap();
+        let mut admitted = Box::pin(work.foreground_for_request(row.clone(), &request));
+        let mut later = Box::pin(work.foreground(row.clone()));
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(admitted.as_mut(), ctx).is_pending());
+            assert!(std::future::Future::poll(later.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(later.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(admitted.await.unwrap());
+        drop(later.await.unwrap());
+
+        let held = work.try_background().unwrap();
+        let mut admitted = Box::pin(work.foreground_for_request(row.clone(), &request));
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(admitted.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        request_live.send_replace(true);
+        drop(held);
+        assert!(
+            admitted.await.is_none(),
+            "revocation wins over a ready permit"
+        );
+        assert!(work.try_background().is_some());
+
+        let (_fresh_live, fresh_signal) = watch::channel(false);
+        let fresh = AdmittedRequest(RequestCancellation::new(fresh_signal, None));
+        row_live.send_replace(true);
+        assert!(work.foreground_for_request(row, &fresh).await.is_none());
+    }
 
     #[test]
     fn joined_archive_debt_stays_targeted_and_recovers_exactly() {
