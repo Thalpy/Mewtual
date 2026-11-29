@@ -4,7 +4,7 @@ use super::*;
 use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
 use catcoms_rt::{
     NativeChatKeyCurrentCheck, NativeChatKeyPurpose, ProtocolId, RequestAuthority, Responder,
-    CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
+    TransportEvent, CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
     CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES, CHAT_V2_JOIN_KIND, CHAT_V2_JOIN_REQUEST_MAX_BYTES,
     CHAT_V2_JOIN_RESPONSE_MAX_BYTES,
 };
@@ -16,6 +16,31 @@ struct JoinAuthority {
     source: Arc<NativeChatKeyCurrentCheck>,
     caller: RequestCancellation,
     waiting: Option<Arc<dyn RequestAuthority>>,
+}
+
+struct GoverningReplyWait([Option<Arc<dyn RequestAuthority>>; 2]);
+
+impl std::fmt::Debug for GoverningReplyWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GoverningReplyWait")
+    }
+}
+
+#[async_trait::async_trait]
+impl RequestAuthority for GoverningReplyWait {
+    fn authorized(&self) -> bool {
+        self.0.iter().flatten().any(|waiter| waiter.authorized())
+    }
+
+    async fn revoked(&self) {
+        async fn retire(waiter: &Option<Arc<dyn RequestAuthority>>) {
+            if let Some(waiter) = waiter {
+                waiter.revoked().await;
+            }
+        }
+        let [first, second] = &self.0;
+        tokio::join!(retire(first), retire(second));
+    }
 }
 
 pub(super) fn constrain_founder_transport(
@@ -183,6 +208,22 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         responder: Responder,
         caller: RequestCancellation,
     ) -> Result<(), V2MemberSaveRefusal> {
+        self.serve_connected_governing_requests(proto, wire, responder, None, caller)
+            .map(|_| ())
+    }
+
+    /// Share one freshly checked archive read for at most two original
+    /// responders that submitted the identical governing request. The
+    /// extra request keeps its original pending position through both
+    /// admissions. Each reply still pays for its own lower handoff.
+    pub fn serve_connected_governing_requests(
+        self,
+        proto: ProtocolId,
+        wire: &[u8],
+        responder: Responder,
+        second: Option<catcoms_net::NativeChatPendingRequest>,
+        caller: RequestCancellation,
+    ) -> Result<usize, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if proto != JOIN_PROTOCOL || wire.len() > CHAT_V2_GOVERNING_REQUEST_MAX_BYTES {
             return Err(Error::Failed);
@@ -190,17 +231,45 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let body = wire
             .strip_prefix(&[CHAT_V2_GOVERNING_KIND])
             .ok_or(Error::Failed)?;
-        let waiting = responder.cancellation_authority();
-        if caller.is_cancelled() || !waiting.authorized() {
+        let (extra, _pending_position) = second.map(|pending| pending.into_parts()).unzip();
+        let second = match extra {
+            Some(TransportEvent::Request {
+                proto: other,
+                data,
+                responder,
+                ..
+            }) if proto == other
+                && wire.len() == data.len()
+                && blake3::hash(wire) == blake3::hash(&data) =>
+            {
+                Some(responder)
+            }
+            _ => None,
+        };
+        let responders = [Some(responder), second];
+        if caller.is_cancelled() || !responders.iter().flatten().any(Responder::is_current) {
             return Err(Error::Cancelled);
         }
         let request = V2MemberAddRequestData::decode(body).map_err(|_| Error::Failed)?;
-        let fee = self
-            .budget
-            .metadata
-            .pool
-            .try_reserve(4 * CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES + 4096)
-            .map_err(|_| Error::Busy)?;
+        let paid = responders.map(|responder| {
+            let responder = responder.filter(Responder::is_current)?;
+            let fee = self
+                .budget
+                .metadata
+                .pool
+                .try_reserve(4 * CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES + 4096)
+                .ok()?;
+            Some((responder, Arc::new(JoinPayment { _fee: fee })))
+        });
+        let Some((_, backing_fee)) = paid.iter().flatten().next() else {
+            return Err(Error::Busy);
+        };
+        let backing_fee = backing_fee.clone();
+        let waiting = GoverningReplyWait(paid.each_ref().map(|reply| {
+            reply
+                .as_ref()
+                .map(|(responder, _)| responder.cancellation_authority())
+        }));
         let (cell, (keys, source)) = self.prepare_using_issuer(|owner, command| {
             let cut = owner
                 .prepare_cut(command, NativeChatKeyPurpose::GoverningHeader)
@@ -216,27 +285,38 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             mount: mount.clone(),
             source: source.clone(),
             caller: caller.clone(),
-            waiting: Some(waiting),
+            waiting: Some(Arc::new(waiting)),
         }));
-        let frame = self
-            .finish_prepared((cell, keys))?
-            .run_governing_response(&request, &work)?;
+        let mut job = self.finish_prepared((cell, keys))?;
+        let frame = job.run_governing_response(&request, &work)?;
         if work.is_cancelled() || frame.len() > CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES {
             return Err(Error::Cancelled);
         }
+        let frame = bytes::Bytes::from(frame);
         let authority = Arc::new(JoinAuthority {
             mount,
             source,
             caller,
             waiting: None,
         });
-        responder
-            .try_respond_with_custody(
-                bytes::Bytes::from(frame),
-                authority,
-                Arc::new(JoinPayment { _fee: fee }),
-            )
-            .map_err(|_| Error::Cancelled)
+        let mut submitted = 0;
+        for (responder, fee) in paid.into_iter().flatten() {
+            if responder
+                .try_respond_with_custody(frame.clone(), authority.clone(), fee)
+                .is_ok()
+            {
+                submitted += 1;
+            }
+        }
+        // Release the proof's bytes and the runtime loan after both
+        // synchronous admissions. The driver owns each accepted copy.
+        drop(frame);
+        drop(backing_fee);
+        drop(job);
+        if submitted == 0 {
+            return Err(Error::Cancelled);
+        }
+        Ok(submitted)
     }
 
     /// Respond to a classified connection event through the original native
@@ -341,7 +421,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
 
 impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
     fn run_governing_response(
-        mut self,
+        &mut self,
         request: &V2MemberAddRequestData,
         caller: &RequestCancellation,
     ) -> Result<Vec<u8>, V2MemberSaveRefusal> {

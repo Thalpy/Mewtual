@@ -57,6 +57,14 @@ single exact fetch. An active ancestry traversal keeps its original
 single-record path, and a retired page supplies no cursor progress.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 
+Before requesting history under a newer governing epoch, a joined
+member can request the signed successor to its selected parent. A
+connected founder can answer two already admitted polls with identical
+request bytes from one fresh archive check. Each reply uses its own
+original connection and delivery budget. A disconnected requester
+does not take the other request with it. An unmatched poll keeps its
+original queue position for a separate check.
+
 After same-device rejoin, A2 can render a selected A1 reply while offline
 if its parent is only in the original device's outbox. The archive verifies
 the same selected A1 removal and the parent's covered, signed original

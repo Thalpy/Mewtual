@@ -1682,18 +1682,18 @@ async fn serve_governing<R: tauri::Runtime>(
             continue;
         }
         #[cfg(test)]
-        {
-            let probe = app
-                .state::<AppState>()
-                .native_text
-                .founder_governing_reply_probe
-                .lock()
-                .unwrap()
-                .clone();
-            if let Some(probe) = probe.filter(|probe| probe.peer == _requester) {
-                probe.requests.fetch_add(1, Ordering::SeqCst);
-                probe.hold.wait_once().await;
-            }
+        let probe = app
+            .state::<AppState>()
+            .native_text
+            .founder_governing_reply_probe
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|probe| probe.peer == _requester);
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.requests.fetch_add(1, Ordering::SeqCst);
+            probe.hold.wait_once().await;
         }
         // Keep one already admitted request behind local work. A lost
         // requester or retired row still revokes it before any disk read.
@@ -1729,11 +1729,46 @@ async fn serve_governing<R: tauri::Runtime>(
         #[cfg(test)]
         governing_trace(source, "founder permit", started, "admitted");
         #[cfg(test)]
+        let pair_probe = probe.as_ref().and_then(|probe| probe.paired.as_ref());
+        #[cfg(test)]
+        if pair_probe.is_some() {
+            tokio::select! {
+                _ = waiting.revoked() => continue,
+                _ = async {
+                    while !requests.has_pending_for_test() {
+                        SystemClock.sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        }
+        let extra = requests.try_take_same_governing(proto, &data);
+        let extra_wait = extra
+            .as_ref()
+            .and_then(|pending| pending.cancellation_authority());
+        #[cfg(test)]
+        if let (Some(probe), Some(extra_wait)) = (pair_probe, extra_wait.as_ref()) {
+            // The test retires the first socket after matching the second
+            // paid request, before entering the original App proof.
+            probe.wait_once().await;
+            tokio::select! {
+                biased;
+                _ = extra_wait.revoked() => continue,
+                _ = waiting.revoked() => {}
+            }
+        }
+        let all_retired = async {
+            if let Some(extra_wait) = extra_wait {
+                tokio::join!(waiting.revoked(), extra_wait.revoked());
+            } else {
+                waiting.revoked().await;
+            }
+        };
+        #[cfg(test)]
         let capture_start = SystemClock.monotonic_ms();
         let state = app.state::<AppState>();
         let prepared = tokio::select! {
             biased;
-            _ = waiting.revoked() => {
+            _ = all_retired => {
                 #[cfg(test)]
                 {
                     drop(local);
@@ -1758,7 +1793,7 @@ async fn serve_governing<R: tauri::Runtime>(
         let scope = source.negative();
         let _served = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            prepared.serve_connected_governing_request(proto, &data, responder, scope)
+            prepared.serve_connected_governing_requests(proto, &data, responder, extra, scope)
         })
         .await;
         #[cfg(test)]

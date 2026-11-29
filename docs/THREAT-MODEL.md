@@ -329,6 +329,16 @@ after the archive flush. An Add needs its original covered response
 before either file. Startup requires both files and preserves the
 incomplete stage if its archive is absent or damaged. The covering
 flush adds no new source of authority.
+
+The connected founder may use one fresh checked archive read for its
+active governing request and one already queued request with identical
+canonical bytes. The second keeps its original pending position until
+the App hands off or refuses both replies. Each responder keeps its own
+authenticated connection, cancellation and lower reply credit. The
+founder holds its original row and runtime through both submissions,
+and stops proof work when neither responder remains live. An unequal
+request stays first in its original queue. The proof expires with the
+current turn and is never reused for later requests.
 An authenticated cold startup may also retire an unentered Add
 reservation. It verifies the original selected genesis or governing
 archive, the exact parent-bound Fence and any Request, and no SDK Entry,

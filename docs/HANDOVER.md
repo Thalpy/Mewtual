@@ -263,6 +263,18 @@ or refusal. It releases the runtime loan before the next row operation
 can enter. The focused Windows native run passed the queue-order test,
 including an exact retry, and the existing reopen and first-Join case.
 
+To reduce governing queue pressure, the connected founder can answer
+two identical paid polls from one checked archive read. The second
+request retains one of the original two pending slots until both
+independent reply admissions finish. The lower TCP regression showed
+that a fourth peer is refused while one request is active and both
+pending positions remain held. Moving an unrelated request to the
+front for the next turn preserved its FIFO position and credit.
+The focused Windows native test paired two real joined peers at epoch
+2, retired the first connection, and selected the original signed
+successor at epoch 3 on the surviving connection. The existing
+delayed-governing-reply test passed in the same run.
+
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of
 its ancestors. Its last target attempt retired at the acceptance

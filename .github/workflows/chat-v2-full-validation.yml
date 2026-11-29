@@ -383,6 +383,7 @@ jobs:
                   ('native-founder-listener-retry', 'native_text::tests::chat_bubbles::governing::native_text_founder_retries_both_request_listeners_after_table_contention', 1),
                   ('native-founder-invite-fifo', 'native_text::tests::chat_bubbles::governing::native_text_invite_mint_keeps_its_place_in_the_original_founder_queue', 1),
                   ('native-governing-reply-lifetime', 'native_text::tests::chat_bubbles::governing::native_text_governing_accepts_the_original_reply_after_a_short_queue_delay', 1),
+                  ('native-governing-paid-pair', 'native_text::tests::chat_bubbles::governing::native_text_governing_exact_pair_survives_the_first_connection_closing', 1),
                   ('native-governing-survivor', 'native_text::tests::chat_bubbles::governing::native_text_joined_governing_bridge_keeps_the_original_request_through_contention', 1),
                   ('native-discovery-fifo', 'native_text::tests::chat_bubbles::governing::native_text_discovery_yields_before_preparing_the_tcp_probe', 1),
               ]

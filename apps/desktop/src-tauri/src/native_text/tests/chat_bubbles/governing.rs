@@ -105,6 +105,7 @@ async fn native_text_governing_accepts_the_original_reply_after_a_short_queue_de
     let probe = Arc::new(FounderGoverningReplyProbe {
         peer: first.share().await.peer,
         hold: AdmissionBarrier::new(),
+        paired: None,
         requests: std::sync::atomic::AtomicUsize::new(0),
     });
     *founder
@@ -139,6 +140,106 @@ async fn native_text_governing_accepts_the_original_reply_after_a_short_queue_de
 
     second.close().await;
     first.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_governing_exact_pair_survives_the_first_connection_closing() {
+    async fn join_parked(founder: &Desktop, path: &Path, group: &str) -> Desktop {
+        let invite = founder
+            .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+            .await;
+        let mut joined = Desktop::unlock(path, None).await;
+        let start = AdmissionBarrier::new();
+        *joined
+            .app
+            .state::<AppState>()
+            .native_text
+            .join_governing_start
+            .lock()
+            .unwrap() = Some(start.clone());
+        joined.row = joined.join_founder(&invite, group).await;
+        timeout(LOCAL_SELECTION, start.arrived.notified())
+            .await
+            .expect("the original autonomous governing worker is parked");
+        joined
+    }
+
+    async fn select(
+        desktop: &Desktop,
+        response: catcoms_app::store::NativeTextJoinedGoverningResponse,
+    ) -> (catcoms_replication::chat::owner_header::OwnerHeaderId, u64) {
+        desktop
+            .inspect_joined(move |prepared, row, _, scope| {
+                prepared.apply_governing_response(&row, &response, &scope, &mut OsCryptoRng)
+            })
+            .await
+            .unwrap()
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let group = "Two identical governing polls";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let first = join_parked(&founder, &root.path().join("first"), group).await;
+    let survivor = join_parked(&founder, &root.path().join("survivor"), group).await;
+    let at_two = survivor.await_epoch("second admission", 2).await;
+    let successor = exchange(&first).await.unwrap().receive().await.unwrap();
+    assert_eq!(select(&first, successor).await, (at_two, 2));
+    assert_eq!(
+        request_at_selected_head(&first).await.as_slice(),
+        request_at_selected_head(&survivor).await.as_slice()
+    );
+    let third = join_parked(&founder, &root.path().join("third"), group).await;
+    let at_three = third.await_epoch("third admission", 3).await;
+    let first_exchange = exchange(&first).await.unwrap();
+    let survivor_exchange = exchange(&survivor).await.unwrap();
+
+    let paired = AdmissionBarrier::new();
+    let probe = Arc::new(FounderGoverningReplyProbe {
+        peer: first.share().await.peer,
+        hold: AdmissionBarrier::new(),
+        paired: Some(paired.clone()),
+        requests: std::sync::atomic::AtomicUsize::new(0),
+    });
+    *founder
+        .app
+        .state::<AppState>()
+        .native_text
+        .founder_governing_reply_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+    let first_wait = tokio::spawn(first_exchange.receive());
+    timeout(LOCAL_SELECTION, probe.hold.arrived.notified())
+        .await
+        .expect("founder received the first original TCP request");
+    let survivor_wait = tokio::spawn(survivor_exchange.receive());
+    probe.hold.release.notify_one();
+    timeout(catcoms_rt::REQUEST_TIMEOUT, paired.arrived.notified())
+        .await
+        .expect("founder took both identical paid requests on the same row turn");
+    first_wait.abort();
+    assert!(first_wait.await.unwrap_err().is_cancelled());
+    let ((), reply) = tokio::join!(first.close(), async {
+        // The founder checks retirement of the actual responder. The
+        // survivor need not wait for the rest of the closing vault.
+        paired.release.notify_one();
+        timeout(catcoms_rt::REQUEST_TIMEOUT, survivor_wait)
+            .await
+            .expect("the surviving original request can receive on its own connection")
+            .unwrap()
+            .unwrap()
+    });
+    assert_eq!(select(&survivor, reply).await, (at_three, 3));
+    assert_eq!(
+        survivor.await_epoch("surviving original", 3).await,
+        at_three
+    );
+    assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
+    third.close().await;
+    survivor.close().await;
     founder.close().await;
 }
 

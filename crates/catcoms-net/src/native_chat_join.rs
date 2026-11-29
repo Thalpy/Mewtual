@@ -1,11 +1,16 @@
 //! Dedicated, bounded admission for Chat V2 requests on the original native mesh.
 catcoms_rt::redacted_debug! {
     NativeChatJoinRequests;
+    NativeChatPendingCredit;
+    NativeChatPendingRequest;
 }
 
-use catcoms_rt::{RequestAuthority, TransportEvent};
+use catcoms_rt::{
+    ProtocolId, RequestAuthority, TransportEvent, CHAT_V2_GOVERNING_KIND,
+    CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
+};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 pub(super) struct Slot {
     pub(super) subscription: Mutex<Option<Subscription>>,
@@ -33,8 +38,59 @@ impl Slot {
 }
 
 pub(super) struct Subscription {
-    queue: mpsc::Sender<TransportEvent>,
+    queue: mpsc::Sender<NativeChatPendingRequest>,
+    pending: Arc<Semaphore>,
     epoch: Weak<Epoch>,
+}
+
+pub(super) struct NativeChatRequestPermit {
+    queue: mpsc::OwnedPermit<NativeChatPendingRequest>,
+    pending: OwnedSemaphorePermit,
+}
+
+impl NativeChatRequestPermit {
+    pub(super) fn send(self, event: TransportEvent) {
+        drop(self.queue.send(NativeChatPendingRequest {
+            event,
+            credit: NativeChatPendingCredit {
+                _permit: self.pending,
+            },
+        }));
+    }
+}
+
+/// One original queue position. The next ordinary receiver may take the
+/// event into service, but an extra event shares a turn only while carrying
+/// its original pending position.
+pub struct NativeChatPendingRequest {
+    event: TransportEvent,
+    credit: NativeChatPendingCredit,
+}
+
+/// Holds exactly one original subscription's pending position.
+#[must_use]
+pub struct NativeChatPendingCredit {
+    _permit: OwnedSemaphorePermit,
+}
+
+impl NativeChatPendingRequest {
+    /// Observe the original lower reply lifetime without taking its event
+    /// or changing which request owns the pending queue position.
+    pub fn cancellation_authority(&self) -> Option<Arc<dyn RequestAuthority>> {
+        match &self.event {
+            TransportEvent::Request { responder, .. } => Some(responder.cancellation_authority()),
+            _ => None,
+        }
+    }
+
+    /// Take the original request and its pending position together.
+    pub fn into_parts(self) -> (TransportEvent, NativeChatPendingCredit) {
+        (self.event, self.credit)
+    }
+
+    fn is_current(&self) -> bool {
+        matches!(&self.event, TransportEvent::Request { responder, .. } if responder.is_current())
+    }
 }
 
 #[derive(Debug)]
@@ -131,6 +187,7 @@ impl NativeChatJoinIngress {
         });
         let previous = held.replace(Subscription {
             queue,
+            pending: Arc::new(Semaphore::new(slot.pending)),
             epoch: Arc::downgrade(&epoch),
         });
         drop(held);
@@ -138,6 +195,7 @@ impl NativeChatJoinIngress {
         Ok(NativeChatJoinRequests {
             _owner: owner,
             events,
+            parked: None,
             epoch,
         })
     }
@@ -148,24 +206,63 @@ impl NativeChatJoinIngress {
 pub struct NativeChatJoinRequests {
     // Close the original epoch before discarding any queued request bytes.
     _owner: watch::Sender<()>,
-    events: mpsc::Receiver<TransportEvent>,
+    events: mpsc::Receiver<NativeChatPendingRequest>,
+    parked: Option<NativeChatPendingRequest>,
     epoch: Arc<Epoch>,
 }
 
 impl NativeChatJoinRequests {
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn has_pending_for_test(&self) -> bool {
+        self.parked.is_some() || !self.events.is_empty()
+    }
+
     pub async fn next(&mut self) -> Option<TransportEvent> {
         loop {
-            let event = tokio::select! {
+            let pending = tokio::select! {
                 biased;
                 _ = self.epoch.revoked() => None,
-                event = self.events.recv() => event,
-            };
-            let event = event?;
-            if matches!(&event, TransportEvent::Request { responder, .. } if responder.is_current())
-            {
-                return Some(event);
+                pending = async {
+                    match self.parked.take() {
+                        Some(original) => Some(original),
+                        None => self.events.recv().await,
+                    }
+                } => pending,
+            }?;
+            if pending.is_current() {
+                return Some(pending.event);
             }
         }
+    }
+
+    /// Take at most one extra, already paid governing request for the same
+    /// exact wire frame. A different request stays at the front without
+    /// releasing its ingress position. No connection or reply is merged.
+    pub fn try_take_same_governing(
+        &mut self,
+        protocol: ProtocolId,
+        wire: &[u8],
+    ) -> Option<NativeChatPendingRequest> {
+        if self.parked.is_some()
+            || wire.first() != Some(&CHAT_V2_GOVERNING_KIND)
+            || wire.len() > CHAT_V2_GOVERNING_REQUEST_MAX_BYTES
+            || !self.epoch.authorized()
+        {
+            return None;
+        }
+        let pending = self.events.try_recv().ok()?;
+        if !pending.is_current() {
+            return None;
+        }
+        if matches!(&pending.event, TransportEvent::Request { proto, data, .. }
+            if *proto == protocol
+                && data.len() == wire.len()
+                && blake3::hash(data) == blake3::hash(wire))
+        {
+            return Some(pending);
+        }
+        self.parked = Some(pending);
+        None
     }
 }
 
@@ -181,9 +278,9 @@ pub(super) enum ReserveRefusal {
 
 pub(super) fn try_reserve(
     slot: &Slot,
-) -> Result<(mpsc::OwnedPermit<TransportEvent>, Arc<dyn RequestAuthority>), ReserveRefusal> {
+) -> Result<(NativeChatRequestPermit, Arc<dyn RequestAuthority>), ReserveRefusal> {
     use ReserveRefusal as Refusal;
-    let (queue, epoch) = {
+    let (queue, pending, epoch) = {
         let slot = slot.subscription.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => Refusal::Contended,
             TryLockError::Poisoned(_) => Refusal::Closed,
@@ -191,17 +288,22 @@ pub(super) fn try_reserve(
         let current = slot.as_ref().ok_or(Refusal::Unattached)?;
         (
             current.queue.clone(),
+            current.pending.clone(),
             current.epoch.upgrade().ok_or(Refusal::Retired)?,
         )
     };
     if !epoch.authorized() {
         return Err(Refusal::Revoked);
     }
-    let permit = queue.try_reserve_owned().map_err(|error| match error {
+    let pending = pending.try_acquire_owned().map_err(|error| match error {
+        TryAcquireError::NoPermits => Refusal::Full,
+        TryAcquireError::Closed => Refusal::Closed,
+    })?;
+    let queue = queue.try_reserve_owned().map_err(|error| match error {
         mpsc::error::TrySendError::Full(_) => Refusal::Full,
         mpsc::error::TrySendError::Closed(_) => Refusal::Closed,
     })?;
-    Ok((permit, epoch))
+    Ok((NativeChatRequestPermit { queue, pending }, epoch))
 }
 
 #[cfg(test)]
@@ -293,6 +395,7 @@ mod tests {
         let a = connect(119).await;
         let b = connect(120).await;
         let c = connect(121).await;
+        let d = connect(122).await;
         let mut governing = server
             .native_chat_governing_ingress()
             .unwrap()
@@ -350,7 +453,7 @@ mod tests {
                 .unwrap(),
             Err(TransportError::NoResponse)
         ));
-        let reply_b = request(&b, CHAT_V2_GOVERNING_KIND, 2);
+        let reply_b = request(&b, CHAT_V2_GOVERNING_KIND, 1);
         bounded(async {
             while governing.events.len() != 1 {
                 tokio::task::yield_now().await;
@@ -364,7 +467,36 @@ mod tests {
             }
         })
         .await;
-        let second = take(&mut governing, b.local_peer(), CHAT_V2_GOVERNING_KIND, 2).await;
+        let (second, pending_credit) = governing
+            .try_take_same_governing(ProtocolId(RR_PROTOCOL), &[CHAT_V2_GOVERNING_KIND, 1])
+            .unwrap()
+            .into_parts();
+        let TransportEvent::Request {
+            from, responder, ..
+        } = second
+        else {
+            panic!("expected B's original TCP request");
+        };
+        assert_eq!(from, b.local_peer());
+        assert_eq!(governing.events.len(), 1);
+        assert!(matches!(
+            bounded(request(&d, CHAT_V2_GOVERNING_KIND, 9))
+                .await
+                .unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        // The next frame differs. It stays first and consumes its old
+        // pending position even after leaving the MPSC queue.
+        assert!(governing
+            .try_take_same_governing(ProtocolId(RR_PROTOCOL), &[CHAT_V2_GOVERNING_KIND, 1])
+            .is_none());
+        assert_eq!(governing.events.len(), 0);
+        assert!(matches!(
+            bounded(request(&d, CHAT_V2_GOVERNING_KIND, 9))
+                .await
+                .unwrap(),
+            Err(TransportError::NoResponse)
+        ));
         first.try_respond(Bytes::from_static(b"A")).unwrap();
         assert_eq!(bounded(reply_a).await.unwrap().unwrap().as_ref(), b"A");
         bounded(async {
@@ -373,7 +505,6 @@ mod tests {
             }
         })
         .await;
-        assert_eq!(governing.events.len(), 1);
         assert_eq!(
             server.test_delivery_budget.peer_counts(a.local_peer()),
             [1, 0]
@@ -394,13 +525,20 @@ mod tests {
             bounded(welcome).await.unwrap().unwrap().as_ref(),
             b"Welcome"
         );
-        second.try_respond(Bytes::from_static(b"B")).unwrap();
+        responder.try_respond(Bytes::from_static(b"B")).unwrap();
+        drop(pending_credit);
+        let reply_d = request(&d, CHAT_V2_GOVERNING_KIND, 9);
         take(&mut governing, c.local_peer(), CHAT_V2_GOVERNING_KIND, 3)
             .await
             .try_respond(Bytes::from_static(b"C"))
             .unwrap();
         assert_eq!(bounded(reply_b).await.unwrap().unwrap().as_ref(), b"B");
         assert_eq!(bounded(reply_c).await.unwrap().unwrap().as_ref(), b"C");
+        take(&mut governing, d.local_peer(), CHAT_V2_GOVERNING_KIND, 9)
+            .await
+            .try_respond(Bytes::from_static(b"D"))
+            .unwrap();
+        assert_eq!(bounded(reply_d).await.unwrap().unwrap().as_ref(), b"D");
         bounded(retain_lower(false)).await;
         assert_eq!(
             server.test_delivery_budget.peer_counts(a.local_peer()),

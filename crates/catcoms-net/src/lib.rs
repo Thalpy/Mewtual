@@ -126,6 +126,7 @@ mod event_dispatch;
 mod native_chat_join;
 pub use native_chat_join::{
     NativeChatIngressAttachRefusal, NativeChatJoinIngress, NativeChatJoinRequests,
+    NativeChatPendingCredit, NativeChatPendingRequest,
 };
 mod native_chat_members;
 pub use native_chat_members::{
@@ -5591,7 +5592,7 @@ impl Actor {
                         responder,
                     };
                     if let Some(permit) = native_slot {
-                        drop(permit.send(event));
+                        permit.send(event);
                     } else if !self.delivery.queue(event, from, ingress) {
                         return;
                     }
