@@ -18,6 +18,7 @@ use catcoms_sync::{V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
 
 pub(in crate::store) const PASSIVE_DISCOVERY_PEERS: usize = 64;
 const DISCOVERY_FEE: usize = 8 * 1024;
+const DISCOVERY_REPROBE_MS: u64 = 15_000;
 type DiscoveryRefusal = V2MemberSaveRefusal;
 
 pub(in crate::store) struct PassiveHistoryPeers {
@@ -37,6 +38,7 @@ impl Default for PassiveHistoryPeers {
 struct PassiveHistoryEntry {
     signal: RequestCancellation,
     authority: Arc<PassiveHistoryGrant>,
+    last_outbound_confirmation_ms: Option<u64>,
 }
 
 impl Drop for PassiveHistoryEntry {
@@ -137,6 +139,22 @@ impl NativeTextJoinedDiscovery {
             .authorized()
             .then(|| self.lane.next_connected_after(peer))
             .flatten()
+    }
+
+    /// A recent outbound success can defer a routine probe. A remote
+    /// provider can restart without closing TCP, so the local grant alone
+    /// never defers forever. This supplies no new history authority.
+    pub fn can_defer_probe(&self, peer: PeerId, now_ms: u64) -> bool {
+        if !self.original.authorized() {
+            return false;
+        }
+        let Some(row) = self.original.row.upgrade() else {
+            return false;
+        };
+        let Ok(peers) = row.passive_history_peers.try_lock() else {
+            return false;
+        };
+        peers.has_recent_outbound_confirmation(&self.original, peer, now_ms)
     }
 
     fn require_row(
@@ -347,6 +365,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         session: &NativeTextJoinedDiscovery,
         reply: NativeTextJoinedDiscoveryReply,
         caller: &RequestCancellation,
+        now_ms: u64,
     ) -> Result<(), DiscoveryRefusal> {
         let query = &reply.query;
         session.require_row(selection)?;
@@ -375,7 +394,18 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 remote,
                 query.connection.clone(),
             )
-        })
+        })?;
+        // The exact received reply passed the final physical check. An
+        // incoming probe alone cannot postpone a confirmation of our own.
+        if let Ok(mut peers) = selection.original.passive_history_peers.try_lock() {
+            peers.note_outbound_confirmation(
+                &session.original,
+                query.route.provider,
+                &query.connection,
+                now_ms,
+            );
+        }
+        Ok(())
     }
 
     pub fn serve_discovery_probe(
@@ -574,8 +604,52 @@ impl PassiveHistoryPeers {
         let lifetime = authority.original.life.clone();
         let authority = Arc::new(authority);
         let signal = RequestCancellation::new(lifetime, None).with_authority(authority.clone());
-        *slot = Some(PassiveHistoryEntry { signal, authority });
+        *slot = Some(PassiveHistoryEntry {
+            signal,
+            authority,
+            last_outbound_confirmation_ms: None,
+        });
         Ok(())
+    }
+
+    fn note_outbound_confirmation(
+        &mut self,
+        session: &Arc<PassiveDiscoverySession>,
+        peer: PeerId,
+        connection: &ConnectionLease,
+        now_ms: u64,
+    ) {
+        if let Some(entry) = self
+            .entries
+            .iter_mut()
+            .chain([&mut self.founder_outbox])
+            .flatten()
+            .find(|entry| {
+                entry.matches_session_peer(session, peer)
+                    && entry.authority.connection.is_same(connection)
+            })
+        {
+            entry.last_outbound_confirmation_ms = Some(now_ms);
+        }
+    }
+
+    fn has_recent_outbound_confirmation(
+        &self,
+        session: &Arc<PassiveDiscoverySession>,
+        peer: PeerId,
+        now_ms: u64,
+    ) -> bool {
+        self.entries
+            .iter()
+            .chain([&self.founder_outbox])
+            .flatten()
+            .any(|entry| {
+                entry.matches_session_peer(session, peer)
+                    && entry
+                        .last_outbound_confirmation_ms
+                        .and_then(|then| now_ms.checked_sub(then))
+                        .is_some_and(|age| age < DISCOVERY_REPROBE_MS)
+            })
     }
 
     pub(in crate::store) fn approved(
@@ -637,6 +711,14 @@ impl PassiveHistoryPeers {
 }
 
 impl PassiveHistoryEntry {
+    fn matches_session_peer(&self, session: &Arc<PassiveDiscoverySession>, peer: PeerId) -> bool {
+        // Last-socket loss revokes this exact lease. A same-key reconnect
+        // cannot make the older grant eligible for deferral again.
+        self.authority.remote.peer_data() == peer
+            && Arc::ptr_eq(&self.authority.original, session)
+            && !self.signal.is_cancelled()
+    }
+
     fn approves(
         &self,
         peer: PeerId,

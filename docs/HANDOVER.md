@@ -127,6 +127,13 @@ signed original without reissuing the inventory request. A joined provider
 also keeps its original incoming request when source capture reports
 temporary metadata contention.
 
+Passive discovery now skips repeat probes for up to 15 seconds after a
+verified outbound reply on the same live grant. An inbound probe alone
+does not start that interval. After it expires, the normal peer rotation
+can check again, including when a remote provider restarted on the same
+connection. The focused Windows App TCP test covered the exact timing
+boundary and invalidation when a different approval replaces the grant.
+
 The next Linux run passed the five-client bridge, warm and cold founder
 history, and linked Stage recovery. Its nested test still missed the
 deepest reply. A focused Windows run with the paid inventory retry also

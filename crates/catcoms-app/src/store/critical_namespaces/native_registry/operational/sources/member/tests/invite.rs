@@ -4422,6 +4422,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert!(selection.history_peer_candidates().unwrap().is_empty());
                     let (discover_c, _requests_c) = third_row().open_member_discovery(&third_selection, &fresh).unwrap();
                     let (discover_b, mut requests_b) = recovered_row().open_member_discovery(&selection, &fresh).unwrap();
+                    let confirmed_at = 90;
+                    assert!(!discover_c.can_defer_probe(peer, confirmed_at));
                     third_row().refresh_discovery_card(&third_selection, &discover_c, &fresh).unwrap();
                     recovered_row().refresh_discovery_card(&selection, &discover_b, &fresh).unwrap();
                     let probe = third_row().prepare_discovery_probe(&third_selection, &discover_c, peer, fresh.clone(), &mut third_rng).unwrap();
@@ -4430,11 +4432,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         recovered_row().serve_discovery_probe(&selection, &discover_b, incoming, fresh.clone(), &mut history_rng).unwrap();
                     };
                     let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(probe.receive(), serve_probe) }).await.unwrap();
-                    third_row().accept_discovery_reply(&third_selection, &discover_c, reply.unwrap(), &fresh).unwrap();
+                    third_row().accept_discovery_reply(&third_selection, &discover_c, reply.unwrap(), &fresh, confirmed_at).unwrap();
+                    assert!(!discover_c.can_defer_probe(peer, confirmed_at - 1));
+                    assert!(discover_c.can_defer_probe(peer, confirmed_at + 14_999));
+                    assert!(!discover_c.can_defer_probe(peer, confirmed_at + 15_000));
                     assert_eq!(third_selection.history_peer_candidates().unwrap(), [peer]);
                     let card = catcoms_sync::V2MemberContactData::decode(&contact).unwrap();
                     let third_peer = catcoms_rt::PeerId::new(*blake3::hash(card.address_data().0).as_bytes());
                     assert_eq!(selection.history_peer_candidates().unwrap(), [third_peer]);
+                    assert!(!discover_b.can_defer_probe(third_peer, confirmed_at));
                     assert!(third_row().read_member_contact_approvals(&third_selection, &fresh).unwrap().is_empty());
                     assert!(recovered_row().read_member_contact_approvals(&selection, &fresh).unwrap().is_empty());
                     assert!(third_row().prepare_governing_exchange(&third_selection, fresh.clone()).is_err());
@@ -4474,6 +4480,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .unwrap().admission_data();
                     third_selection.restore_history_contact_for_test(replacement, current_admission);
                     assert_eq!(third_selection.history_peer_candidates().unwrap(), [replacement]);
+                    assert!(!discover_c.can_defer_probe(peer, confirmed_at + 1));
                     assert!(matches!(parked.receive().await, Err(catcoms_rt::TransportError::Cancelled)));
                     assert!(third_row().prepare_archive_relay_exchange(
                         &third_selection, channel, peer, action, fresh.clone(), &mut third_rng,

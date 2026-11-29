@@ -106,6 +106,10 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         let Some(peer) = cursor.pick(|after| session.next_connected_after(after)) else {
             continue;
         };
+        if session.can_defer_probe(peer, SystemClock.monotonic_ms()) {
+            cursor.complete();
+            continue;
+        }
         let Some(local) = source.member_work().foreground(scope.clone()).await else {
             return;
         };
@@ -167,7 +171,13 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         let caller = source.negative();
         let _ = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            prepared.accept_discovery_reply(&row, &original, reply, &caller)
+            prepared.accept_discovery_reply(
+                &row,
+                &original,
+                reply,
+                &caller,
+                SystemClock.monotonic_ms(),
+            )
         })
         .await;
     }
