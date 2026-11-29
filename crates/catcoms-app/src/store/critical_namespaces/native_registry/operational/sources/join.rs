@@ -1045,7 +1045,7 @@ impl NativeTextJoinedRowSelection {
         founder: Option<PeerId>,
         selected: &ReplayMath,
     ) -> Option<(
-        catcoms_net::NativeChatMemberDependencyExchange,
+        catcoms_net::NativeChatGoverningExchange,
         Option<RequestCancellation>,
     )> {
         let mut peers = self.original.governing_peers.try_lock().ok()?;
@@ -1074,7 +1074,7 @@ impl NativeTextJoinedRowSelection {
             .skip(start)
             .take(count)
             .find_map(|(peer, watch)| {
-                lane.capture_request(peer).map(|exchange| {
+                lane.capture_governing(peer).map(|exchange| {
                     (
                         exchange,
                         watch.map(|watch| RequestCancellation::new(watch.subscribe(), None)),

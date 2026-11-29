@@ -1,5 +1,17 @@
 # Mewtual; Handover
 
+## Chat V2 governing requests under history load
+
+Each native mesh gives governing requests one outbound slot of their own.
+Exact history, history inventory and discovery each keep their existing
+slot. A request keeps its charge until the lower transport retires it.
+The governing exchange still uses the same authenticated peer connection,
+request kind, proof checks and incoming transport limits.
+The focused Windows TCP test held inventory and exact replies open while a
+governing request reached a different peer and got its reply. A second
+governing request was refused while the first was in flight. The 20- and
+50-member runs remain open.
+
 ## Recover missed founder originals on the original connection
 
 The disabled native Chat V2 founder can prove its selected Founder
@@ -34,7 +46,12 @@ members. Writers stay connected within their separate bubbles while
 submitting replies, edits and deletes. Both surviving archive holders
 reopen with their live receivers parked, link over one TCP bridge and
 check the exact signed union. Each then reopens alone with the same
-originals. This larger lane has no acceptance result yet.
+originals. The first hosted Linux runs stopped while the oldest peer was
+waiting for a governing successor, at epoch 7 in the 20-member case and
+epoch 9 in the 50-member case. They did not reach the partition or the
+signed-union checks. The five-client bridge passed on hosted Linux at
+f17682a4 and missed four originals on one side on hosted Windows.
+Nested dependency recovery failed on both hosted platforms at that head.
 
 At 9a69779e, the focused five-client Windows native bridge passed. Each
 holder recovered four missing signed originals across the only remaining

@@ -134,10 +134,10 @@ pub use native_chat_members::{
 };
 mod native_chat_member_dependencies;
 pub use native_chat_member_dependencies::{
-    NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatMemberDependencies,
-    NativeChatMemberDependencyExchange, NativeChatMemberDependencyIncoming,
-    NativeChatMemberDependencyObservation, NativeChatMemberDependencyRequests,
-    NativeChatMemberInventoryExchange,
+    NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatGoverningExchange,
+    NativeChatMemberDependencies, NativeChatMemberDependencyExchange,
+    NativeChatMemberDependencyIncoming, NativeChatMemberDependencyObservation,
+    NativeChatMemberDependencyRequests, NativeChatMemberInventoryExchange,
 };
 mod publication;
 
@@ -5937,6 +5937,7 @@ pub struct MeshService {
     native_chat_discovery: Option<NativeChatJoinIngress>,
     native_chat_dependency_outbound: Option<Arc<Semaphore>>,
     native_chat_inventory_outbound: Option<Arc<Semaphore>>,
+    native_chat_governing_outbound: Option<Arc<Semaphore>>,
     native_chat_discovery_outbound: Option<Arc<Semaphore>>,
     native_member_gossip_slot: Option<Arc<Semaphore>>,
     #[cfg(test)]
@@ -6159,6 +6160,7 @@ impl MeshService {
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
         let native_chat_dependency_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         let native_chat_inventory_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
+        let native_chat_governing_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         let native_chat_discovery_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         let native_member_gossip_slot = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         #[cfg(test)]
@@ -6283,6 +6285,7 @@ impl MeshService {
             native_chat_discovery,
             native_chat_dependency_outbound,
             native_chat_inventory_outbound,
+            native_chat_governing_outbound,
             native_chat_discovery_outbound,
             native_member_gossip_slot,
             #[cfg(test)]
@@ -6326,6 +6329,7 @@ impl MeshService {
             connections: Arc::downgrade(&self.connection_leases),
             outbound: Arc::downgrade(self.native_chat_dependency_outbound.as_ref()?),
             inventory_outbound: Arc::downgrade(self.native_chat_inventory_outbound.as_ref()?),
+            governing_outbound: Arc::downgrade(self.native_chat_governing_outbound.as_ref()?),
             local: self.local,
         })
     }

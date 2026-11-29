@@ -10,7 +10,7 @@ use super::dependencies::{ReplyPayment, ScopeAuthority};
 use super::history_discovery::HistoryContactScope;
 use super::*;
 use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
-use catcoms_net::{NativeChatMemberDependencyExchange, NativeChatMemberDependencyObservation};
+use catcoms_net::{NativeChatGoverningExchange, NativeChatMemberDependencyObservation};
 use catcoms_rt::{
     Responder, TransportError, TransportEvent, CHAT_V2_GOVERNING_KIND,
     CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
@@ -21,7 +21,7 @@ const FRAME_FEE: usize =
     4 * (CHAT_V2_GOVERNING_REQUEST_MAX_BYTES + CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES) + 4096;
 
 pub struct NativeTextJoinedGoverningExchange {
-    exchange: NativeChatMemberDependencyExchange,
+    exchange: NativeChatGoverningExchange,
     proof: catcoms_sync::V2MemberAddRequestData,
     selection: NativeTextJoinedRowSelection,
     signal: RequestCancellation,
@@ -112,7 +112,7 @@ impl NativeTextJoinedGoverningExchange {
             .map_err(|_| TransportError::NoResponse)?;
         *proof.last_mut().ok_or(TransportError::NoResponse)? ^= 1;
         self.exchange
-            .request_governing(&proof, self.signal.clone())
+            .request(&proof, self.signal.clone())
             .await
     }
 
@@ -124,7 +124,7 @@ impl NativeTextJoinedGoverningExchange {
             .map_err(|_| TransportError::NoResponse)?;
         let frame = self
             .exchange
-            .request_governing(&bytes, self.signal.clone())
+            .request(&bytes, self.signal.clone())
             .await?;
         if self.signal.is_cancelled() || !original.is_current_cached() {
             return Err(TransportError::Cancelled);

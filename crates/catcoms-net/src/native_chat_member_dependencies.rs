@@ -2,6 +2,7 @@
 catcoms_rt::redacted_debug! {
     NativeChatDiscovery;
     NativeChatDiscoveryExchange;
+    NativeChatGoverningExchange;
     NativeChatMemberDependencies;
     NativeChatMemberDependencyRequests;
     NativeChatMemberDependencyIncoming;
@@ -38,6 +39,7 @@ pub struct NativeChatMemberDependencies {
     pub(super) connections: Weak<Connections>,
     pub(super) outbound: Weak<Semaphore>,
     pub(super) inventory_outbound: Weak<Semaphore>,
+    pub(super) governing_outbound: Weak<Semaphore>,
     pub(super) local: PeerId,
 }
 
@@ -90,6 +92,14 @@ impl NativeChatMemberDependencies {
         let mut exchange = self.capture_request(peer)?;
         exchange.outbound = self.inventory_outbound.clone();
         Some(NativeChatMemberInventoryExchange(exchange))
+    }
+
+    /// A paid governing request can use its original connection even while
+    /// an exact history read still owns the dependency sender slot.
+    pub fn capture_governing(&self, peer: PeerId) -> Option<NativeChatGoverningExchange> {
+        let mut exchange = self.capture_request(peer)?;
+        exchange.outbound = self.governing_outbound.clone();
+        Some(NativeChatGoverningExchange(exchange))
     }
 
     /// Use only the original connected carrier of this received frame. An
@@ -336,6 +346,36 @@ impl NativeChatMemberInventoryExchange {
     }
 }
 
+/// The typed governing lane allows one outbound request on the captured
+/// peer connection generation. The lower driver holds its slot through
+/// request retirement, even if the caller stops waiting.
+pub struct NativeChatGoverningExchange(NativeChatMemberDependencyExchange);
+
+impl NativeChatGoverningExchange {
+    pub fn route_data(&self) -> (PeerId, PeerId) {
+        self.0.route_data()
+    }
+
+    pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
+        self.0.observe_route()
+    }
+
+    pub async fn request(
+        self,
+        proof: &[u8],
+        caller: RequestCancellation,
+    ) -> Result<Bytes, TransportError> {
+        self.0.request_bounded(
+            proof,
+            caller,
+            CHAT_V2_GOVERNING_KIND,
+            CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
+            CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
+        )
+        .await
+    }
+}
+
 impl NativeChatMemberDependencyExchange {
     pub fn route_data(&self) -> (PeerId, PeerId) {
         (self.local, self.peer)
@@ -360,21 +400,6 @@ impl NativeChatMemberDependencyExchange {
             CHAT_V2_DEPENDENCY_KIND,
             CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES,
             CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES,
-        )
-        .await
-    }
-
-    pub async fn request_governing(
-        self,
-        proof: &[u8],
-        caller: RequestCancellation,
-    ) -> Result<Bytes, TransportError> {
-        self.request_bounded(
-            proof,
-            caller,
-            CHAT_V2_GOVERNING_KIND,
-            CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
-            CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
         )
         .await
     }
@@ -744,6 +769,11 @@ mod tests {
                 .unwrap()
                 .try_attach(authority_b.clone())
                 .unwrap();
+            let mut governing_a = holder_a
+                .native_chat_governing_ingress()
+                .unwrap()
+                .try_attach(authority_a.clone())
+                .unwrap();
             let signal = scope.clone();
             let inventory =
                 tokio::spawn(async move { stalled.request(b"inventory", signal).await });
@@ -762,6 +792,32 @@ mod tests {
             let serve_exact = async {
                 let request = requests_b.next().await.unwrap();
                 assert_eq!(request.current_data().unwrap().1, b"exact original");
+                // Both inventory and exact delivery still own their driver
+                // slots. Governing must reach the original TCP ingress.
+                let governing = lane.capture_governing(a).unwrap();
+                let signal = scope.clone();
+                let first =
+                    tokio::spawn(async move { governing.request(b"next epoch", signal).await });
+                let Some(TransportEvent::Request { data, responder, .. }) = governing_a.next().await
+                else {
+                    panic!("governing proof did not reach its native ingress");
+                };
+                assert_eq!(data.first(), Some(&CHAT_V2_GOVERNING_KIND));
+                assert_eq!(&data[1..], b"next epoch");
+                assert!(matches!(
+                    lane.capture_governing(b)
+                        .unwrap()
+                        .request(b"second governing", scope.clone())
+                        .await,
+                    Err(TransportError::Busy)
+                ));
+                responder
+                    .try_respond(Bytes::from_static(b"governing reply"))
+                    .unwrap();
+                assert_eq!(
+                    first.await.unwrap().unwrap(),
+                    Bytes::from_static(b"governing reply")
+                );
                 request
                     .respond(
                         Bytes::from_static(b"exact reply"),

@@ -61,6 +61,9 @@ temporary passive proof on the original attached native actor. The native
 Source binds the contact Admission and original authenticated peer lifetime
 into admission and revocation. The service reads one
 paid window and excludes other channels, Admissions and Held originals.
+The separate outbound governing slot leaves incoming per-peer and process
+limits shared with ordinary requests. The responder still checks the
+original request, governing proof and selected parent.
 The founder's responder keeps a separate bounded proof for each enrolled
 requester. A signed Discovery card proves its current Admission and exact
 connected Noise identity against the founder's selected verifier. The

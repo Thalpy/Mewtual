@@ -26,6 +26,10 @@ Ordinary archive pages still enumerate their own selected operations.
 Chat V2 history discovery uses the existing connected dependency class with
 its own authenticated page format. The joined-source methods prepare a page
 request, open its exact response, and fetch an offered ID on the same lease.
+Governing catch-up captures a separate typed kind-33 exchange with one
+outbound slot per native mesh. The exchange keeps the original peer
+connection generation and cancellation custody through lower retirement.
+Exact history, history inventory and discovery each keep their own slot.
 Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
 The original founder uses these same pages once the requester proves its
 current Admission and actual Noise peer in the signed Discovery exchange.
