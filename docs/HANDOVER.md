@@ -127,6 +127,15 @@ file and returned the same verified Welcome on a repeated TCP request.
 The fixture recreates the interruption states on disk. Separate sync
 fault and physical power-loss tests remain open.
 
+Cold startup also releases a verified, unentered Add reservation after
+a selected membership change. It checks the exact current Head, signed
+predecessors and the matching successor reservation. The Windows native
+test simulated an interrupted Add after removing the first member. A
+competing Remove Entry blocked recovery and preserved both Add files.
+With that obstruction removed, startup kept the original selected Head
+file. The original invite and saved request then joined successfully.
+The focused Windows run also passed both first-Add recovery controls.
+
 ## Selected reply history after same-device rejoin
 
 A solo A2 reopen can render a previously selected A1 reply even when its
@@ -494,6 +503,13 @@ transport kept that paid request in flight, and the founder could still
 spend a queue turn on it. The transport limits, row ownership and overall
 scale acceptance deadline are unchanged. The delayed-reply regression
 requires the original signed successor from one request.
+All five focused governing cases passed on both hosted platforms at
+`5239c1e3`. In its scale run, the oldest Linux 20-member peer selected
+epoch 14 in time, and the oldest Windows 50-member peer selected epoch 13
+in time. Their separate native readbacks did not finish by the case
+deadline. Linux 50 retained epoch 14 of 15. Windows 20 stopped later
+during a new Join with the generic same-invite retry result. The result
+does not identify the underlying Join phase.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.

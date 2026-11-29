@@ -639,12 +639,13 @@ original context.
 The native row checks permission again before issuing the operation. A surviving
 joined row and a reopened founder read the roster from their authenticated
 selected history.
-Authenticated cold startup can release a first Add reservation if the
-original genesis still selects, the Fence and any Request authenticate,
-and the SDK Entry and all later stages are absent. It removes the
-Request before the Fence and covers each removal. The joiner can retry
-the same original packet while the invite is valid. A possible SDK Entry
-and incomplete later governing transactions still need recovery work.
+Authenticated cold startup can release an unentered Add reservation.
+It verifies the selected genesis or governing Head and archive, the
+exact parent-bound Fence and any Request, and the absence of SDK Entry
+and all later or competing stages. It removes the Request before the
+Fence and covers each removal. The joiner can retry the same original
+packet while the invite is valid. A possible SDK Entry without a
+complete staged child and early Remove recovery remain open.
 Add and Remove check the same membership epoch bound as cold replay before
 covering a successor intent. Both writers can select epoch 64.
 

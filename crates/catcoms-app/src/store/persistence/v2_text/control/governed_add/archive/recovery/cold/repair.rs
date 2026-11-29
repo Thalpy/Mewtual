@@ -64,13 +64,7 @@ impl HeldColdFounderAdd {
             files.origin.require_named_files(source)?;
             files.require_named_parent(source)?;
             require_successor_stages_absent(target, parent.1)?;
-            let before = files.selected.transition.before_head;
-            let previous_stage = match files.selected.kind {
-                GovernedHeadKind::FirstAdd => add_stage_path(target, selected_head::NAME, None)?,
-                GovernedHeadKind::Add => add_stage_path(target, selected_head::NAME, Some(before))?,
-                GovernedHeadKind::Remove => removal_stage(target, before)?,
-            };
-            absent(&previous_stage)?;
+            require_consumed_stage_absent(target, files.selected)?;
             scope.require_live_cached(parent)
         };
         require(&mut self.files)?;
@@ -96,6 +90,19 @@ impl HeldColdFounderAdd {
         repair.cover_selection(store, source, caller)?;
         Ok(true)
     }
+}
+
+pub(super) fn require_consumed_stage_absent(
+    target: &Path,
+    selected: selected_head::GovernedHeadData,
+) -> Result<(), AppError> {
+    let before = selected.transition.before_head;
+    let stage = match selected.kind {
+        GovernedHeadKind::FirstAdd => add_stage_path(target, selected_head::NAME, None)?,
+        GovernedHeadKind::Add => add_stage_path(target, selected_head::NAME, Some(before))?,
+        GovernedHeadKind::Remove => removal_stage(target, before)?,
+    };
+    absent(&stage)
 }
 
 impl CompleteStagedMembership {

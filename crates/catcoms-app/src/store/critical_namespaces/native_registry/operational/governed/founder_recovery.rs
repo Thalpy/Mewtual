@@ -327,6 +327,14 @@ impl NativeTextColdFounderSource {
                         )? {
                             return Ok(true);
                         }
+                        if HeldColdFounderAdd::retire_later_add_reservation_startup(
+                            store,
+                            &self.source,
+                            self.selection.binding.pin,
+                            caller,
+                        )? {
+                            return Ok(true);
+                        }
                         HeldColdFounderGenesis::retire_first_add_reservation_startup(
                             store,
                             &self.source,

@@ -324,7 +324,12 @@ entry, outcome and Header attempt, with their exact ciphertext links.
 The intent must bind the removed Admission to the original Head. The
 closed MLS state must agree with the signed replay. A competing Add
 blocks the rename. The covering flush adds no new source of authority.
-Early torn journal recovery remains outside this path.
+An authenticated cold startup may also retire an unentered Add
+reservation. It verifies the original selected genesis or governing
+archive, the exact parent-bound Fence and any Request, and no SDK Entry,
+later stage or competing Remove. It syncs each unlink before checking
+absence. The original selected Head is retained. A possible SDK Entry
+without a complete staged child remains preserved for recovery.
 
 After startup positively selects promoted genesis, its original native
 owner can issue the first invite and handle the first Join. The original

@@ -1419,6 +1419,11 @@ async fn serve<R: tauri::Runtime>(
                             serve,
                         )
                     }
+                    FirstJoinRefusalCut::LaterReserved => {
+                        NativeTextColdFounderSource::with_later_join_reservation_refusal_for_test(
+                            serve,
+                        )
+                    }
                     cut => NativeTextColdFounderSource::with_first_join_refusal_for_test(
                         matches!(cut, FirstJoinRefusalCut::BeforeFence),
                         serve,

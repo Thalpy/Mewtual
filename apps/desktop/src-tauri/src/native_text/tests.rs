@@ -67,6 +67,7 @@ pub(super) struct FirstJoinRefusalProbe {
 pub(super) enum FirstJoinRefusalCut {
     BeforeFence,
     Reserved,
+    LaterReserved,
     Selected,
 }
 
@@ -1734,6 +1735,11 @@ async fn native_text_cold_founder_finishes_a_complete_staged_add() {
     native_text_membership_removal_reopen(MembershipAfterRemove::StagedAdd).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_recovers_an_unentered_later_add_reservation() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::ReservedAdd).await;
+}
+
 struct RetainedRemovalHistory {
     visible: serde_json::Value,
     selected_edit: serde_json::Value,
@@ -1977,6 +1983,7 @@ enum MembershipAfterRemove {
     Retired,
     NewMember,
     StagedAdd,
+    ReservedAdd,
     RejoinExchange,
     RejoinReceived,
     RejoinWelcome,
@@ -3123,7 +3130,9 @@ async fn check_ordinary_unlock_refuses_linked_stage(
 async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) {
     let join_after_restart = matches!(
         scenario,
-        MembershipAfterRemove::NewMember | MembershipAfterRemove::StagedAdd
+        MembershipAfterRemove::NewMember
+            | MembershipAfterRemove::StagedAdd
+            | MembershipAfterRemove::ReservedAdd
     );
     let repair_staged_add = scenario == MembershipAfterRemove::StagedAdd;
     use catcoms_app::store::NativeTextInvitePacketData;
@@ -4759,21 +4768,108 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         } else {
             None
         };
-        let (successor, window, successor_queue) = app(root.path().join("successor"), None, true);
+        let successor_path = root.path().join("successor");
+        let (successor, window, successor_queue) = app(successor_path.clone(), None, true);
         unlock_current(&successor, &window, &successor_queue).await;
-        let request = invite_command(
-            &window,
-            "join_server",
-            serde_json::json!({
-                "inviteHex": cold, "approvedHost": "127.0.0.1", "displayName": "Successor",
-                "serverName": "Recovered group", "isDm": false, "allowSwitchboards": false,
-            }),
-        );
+        let join_args = serde_json::json!({
+            "inviteHex": cold, "approvedHost": "127.0.0.1", "displayName": "Successor",
+            "serverName": "Recovered group", "isDm": false, "allowSwitchboards": false,
+        });
+        let mut original_pending = None;
+        let (reopened, main, queue) = if scenario == MembershipAfterRemove::ReservedAdd {
+            use catcoms_storage::kept::session_id;
+            let directory = group_directory(&founder_path, 0).unwrap();
+            let head = directory.join("head.bin");
+            let parent = std::fs::read(&head).unwrap();
+            let id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+            let state = reopened.state::<AppState>();
+            let probe = Arc::new(FirstJoinRefusalProbe {
+                cut: FirstJoinRefusalCut::LaterReserved,
+                reached: Notify::new(),
+            });
+            *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+            let rejected = command_after_busy(
+                &window,
+                &successor_queue,
+                "join_server",
+                joining::BUSY,
+                join_args.clone(),
+            )
+            .await;
+            refused(rejected);
+            timeout(Duration::from_secs(5), probe.reached.notified())
+                .await
+                .unwrap();
+            let pending = successor_path.join("chat-critical-namespaces.joined-pending.bin");
+            original_pending = Some((pending.clone(), std::fs::read(&pending).unwrap()));
+            let request = std::fs::read_dir(&directory)
+                .unwrap()
+                .find_map(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("text.add.request.v2.next."))
+                        .then(|| entry.path())
+                })
+                .expect("the original later Add reservation request");
+            let suffix = request
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("text.add.request.v2.next.")
+                .unwrap();
+            let fence = directory.join(format!("text.wal.stage.v1.next.{suffix}"));
+            let entry = directory.join(format!("text.add.sdk-entry.v2.next.{suffix}"));
+            let competing = directory.join(format!("text.remove.sdk-entry.v1.next.{suffix}"));
+            assert!(fence.is_file() && request.is_file() && !entry.exists());
+            let close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            drop((close, state));
+            drop((main, reopened));
+            wait_for_first_add_vault_release(&founder_path).await;
+
+            let exact_fence = std::fs::read(&fence).unwrap();
+            let exact_request = std::fs::read(&request).unwrap();
+            std::fs::write(&competing, []).unwrap();
+            {
+                let (blocked, main, queue) = app(founder_path.clone(), None, true);
+                let unlock = invoke(&main, "1", SECRET);
+                run(&queue).await;
+                refused(unlock.await.unwrap());
+                let state = blocked.state::<AppState>();
+                assert!(state.store.lock().await.is_none());
+                assert!(state.servers.lock().await.is_empty());
+            }
+            assert_eq!(std::fs::read(&fence).unwrap(), exact_fence);
+            assert_eq!(std::fs::read(&request).unwrap(), exact_request);
+            assert_eq!(std::fs::read(&competing).unwrap(), b"");
+            std::fs::remove_file(competing).unwrap();
+            wait_for_first_add_vault_release(&founder_path).await;
+            let (recovered, main, queue) = app(founder_path.clone(), None, true);
+            unlock_current(&recovered, &main, &queue).await;
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                id
+            );
+            assert!(!fence.exists() && !request.exists() && !entry.exists());
+            (recovered, main, queue)
+        } else {
+            (reopened, main, queue)
+        };
+        let request = invite_command(&window, "join_server", join_args);
         timeout(Duration::from_secs(45), run(&successor_queue))
             .await
             .expect("the fresh Add runs over the recovered founder TCP listener");
         let joined = found_value(request.await.unwrap());
         assert!(joined["server"].is_number());
+        if let Some((pending, original)) = original_pending {
+            assert_eq!(std::fs::read(pending).unwrap(), original);
+        }
         let new_roster = command_value_after_busy(
             &main,
             &queue,

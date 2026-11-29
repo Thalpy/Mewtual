@@ -365,6 +365,7 @@ jobs:
                   ('native-unconfirmed-delete', 'native_text::tests::native_text_unconfirmed_delete_invalidates_the_visible_founder_message', 1),
                   ('native-recovered-add', 'native_text::tests::native_text_recovered_founder_admits_a_fresh_join_after_selected_remove', 1),
                   ('native-complete-staged-add', 'native_text::tests::native_text_cold_founder_finishes_a_complete_staged_add', 1),
+                  ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
                   ('native-frame-capture', 'native_text::tests::native_text_founder_frame_capture_survives_transient_row_contention', 1),
                   ('native-invite-context', 'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock', 1),
                   ('native-invite-expiry', 'native_text::tests::native_text_expired_preview_reproves_the_original_pending_after_restart', 1),
@@ -399,6 +400,7 @@ jobs:
                       ('native-founder-first-invite-mint', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join', 1),
                       ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),
                       ('native-founder-live-remove', 'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission', 1),
+                      ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
                   ] + membership
           elif scope == 'native-bubbles':
               cases = [

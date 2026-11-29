@@ -154,6 +154,24 @@ struct ColdFounderFiles {
     selected: selected_head::GovernedHeadData,
 }
 
+#[derive(Clone, Copy)]
+enum ColdSuccessorRead {
+    Absent,
+    ReservedAdd(TextHeadIdData),
+}
+
+impl ColdSuccessorRead {
+    fn require_names(self, target: &Path, head: TextHeadIdData) -> Result<(), AppError> {
+        match self {
+            Self::Absent => require_successor_stages_absent(target, head),
+            Self::ReservedAdd(original) if original == head => {
+                reservation::require_only_add_reservation(target, head, Some(head))
+            }
+            Self::ReservedAdd(_) => Err(refused()),
+        }
+    }
+}
+
 struct ColdFounderOrigin {
     group: PathBuf,
     directory: File,
@@ -1309,6 +1327,17 @@ impl HeldColdFounderAdd {
         source: &RetainedBootstrapSourceData,
         pin_id: [u8; 32],
     ) -> Result<Self, AppError> {
+        Self::capture_selected_membership(store, source, pin_id, ColdSuccessorRead::Absent)
+    }
+
+    // A complete physical proof of the selected predecessor. The startup
+    // reservation reader alone may qualify its two exact pending Add names.
+    fn capture_selected_membership(
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        pin_id: [u8; 32],
+        successor: ColdSuccessorRead,
+    ) -> Result<Self, AppError> {
         const BYTES: usize = 6 * (MAX_BYTES + 1)
             + 12 * MAX_TEXT_PATH
             + 4 * SEED_FRAME_LIMIT
@@ -1338,7 +1367,7 @@ impl HeldColdFounderAdd {
 
         let head = read_control(&fixed_child(target, "head.bin")?, selected_head::FRAME_LEN)?;
         let selected = selected_head::GovernedHeadData::open_governed_data(&key, &head.frame)?;
-        require_successor_stages_absent(target, TextHeadIdData::of_data(&head.frame))?;
+        successor.require_names(target, TextHeadIdData::of_data(&head.frame))?;
         let context = context.id_data()?;
         let original_head = TextHeadIdData::of_data(promotion.head_frame);
         let original_archive = ArchiveHeadId::from_bytes(
@@ -1389,7 +1418,10 @@ impl HeldColdFounderAdd {
             _chain_fee: chain_fee,
             _fee: fee,
         };
-        result.require_current(store, source)?;
+        result.recovered.require_predecessors(source)?;
+        result
+            .files
+            .require_current_with_successor(store, source, successor)?;
         Ok(result)
     }
 
@@ -1554,10 +1586,19 @@ impl ColdFounderFiles {
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
     ) -> Result<(OwnerHeaderId, u64), AppError> {
+        self.require_current_with_successor(store, source, ColdSuccessorRead::Absent)
+    }
+
+    fn require_current_with_successor(
+        &mut self,
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        successor: ColdSuccessorRead,
+    ) -> Result<(OwnerHeaderId, u64), AppError> {
         self.origin.require_current(store, source)?;
         self.require_named_parent(source)?;
         let (target, directory, id) = source.original_target_data();
-        require_successor_stages_absent(target, TextHeadIdData::of_data(&self.head.frame))?;
+        successor.require_names(target, TextHeadIdData::of_data(&self.head.frame))?;
         require_directory_name(target, directory, id)?;
         source.require_original_negative(store)?;
         Ok((

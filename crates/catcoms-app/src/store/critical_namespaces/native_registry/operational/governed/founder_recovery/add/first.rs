@@ -6,6 +6,7 @@ use super::*;
 pub(super) enum FirstJoinCut {
     BeforeFence,
     Reserved,
+    LaterReserved,
     Selected,
 }
 
@@ -47,6 +48,12 @@ impl NativeTextColdFounderSource {
     #[cfg(feature = "native-chat-test-hooks")]
     pub fn with_first_join_reservation_refusal_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
         Self::with_first_join_cut_for_test(FirstJoinCut::Reserved, run)
+    }
+
+    /// Stop a later Join after covering its exact suffixed reservation.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_later_join_reservation_refusal_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        Self::with_first_join_cut_for_test(FirstJoinCut::LaterReserved, run)
     }
 
     #[cfg(feature = "native-chat-test-hooks")]
