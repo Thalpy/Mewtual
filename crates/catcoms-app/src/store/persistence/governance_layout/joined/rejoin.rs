@@ -232,6 +232,10 @@ impl RejoinCatalogPreparation {
                 let stage = fixed(store, false, REJOIN_STAGE)?;
                 let current = fixed(store, false, critical_namespaces::Slot::Current.name())?;
                 admit()?;
+                // The native caller owns the admitted retired-vault loan
+                // through this write. Reprove the exact files after admission,
+                // which can itself consult a caller authority, before rename.
+                self.require_original(store)?;
                 // Record the possible handoff before the syscall. A refused
                 // or ambiguous return keeps both exact original file loans.
                 self.selection_started = true;

@@ -164,6 +164,13 @@ partial files and equal-byte replacements in place when it refuses. The
 native opener still needs to prove the original registered removal and
 carry these same files through promotion and selected A2 recovery.
 
+The existing registered rejoin writer now rechecks the held A1 catalog,
+Stage, removal and competing debt after rename admission. A refused proof
+leaves Current untouched and does not record a possible handoff. The native
+file loan stays owned through selection, so lock joins the original work
+before returning. The dedicated native CI test substitutes an equal-byte
+Stage during rename admission and verifies that both files survive.
+
 All five focused App tests passed on the combined Windows build at
 8a1beb54. They cover these two first-admission cases, passive discovery
 on the original TCP connection, exact passive range relay, and recovery

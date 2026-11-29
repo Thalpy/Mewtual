@@ -3291,6 +3291,29 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         assert_eq!(std::fs::read(&catalog).unwrap(), before);
         assert_eq!(std::fs::read(&stage).unwrap(), bytes);
         std::fs::remove_file(conflict).unwrap();
+
+        let late_stage = stage.with_extension("late-stage-original");
+        let admission_calls = std::cell::Cell::new(0);
+        assert!(retired
+            .select_rejoin_catalog_with_admission_for_test(&mut NeverRng, &|| {
+                let call = admission_calls.get() + 1;
+                admission_calls.set(call);
+                // The first admission covers the Stage. Replace its name
+                // after the writer enters the second, rename admission.
+                if call == 2 {
+                    std::fs::rename(&stage, &late_stage).unwrap();
+                    std::fs::write(&stage, &bytes).unwrap();
+                }
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(admission_calls.get(), 2);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        assert_eq!(std::fs::read(&late_stage).unwrap(), bytes);
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::rename(&late_stage, &stage).unwrap();
+        assert!(!retired.rejoin_catalog_is_selected().unwrap());
         drop(retired);
         wait_for_original_vault().await;
         std::fs::remove_file(&stage).unwrap();
