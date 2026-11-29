@@ -177,6 +177,14 @@ pub struct NativeTextJoinedHistoryResponse {
     wire_scope: HistoryWireScope,
 }
 
+impl NativeTextJoinedHistoryResponse {
+    /// Negative observation for the owning local retry. The complete
+    /// opener still checks the exact selection, approval, and reply.
+    pub fn is_current_cached(&self) -> bool {
+        !self.wire_scope.signal.is_cancelled() && self.source.is_current(&self.source.row)
+    }
+}
+
 /// Bounded hints from the original request. The caller keeps the same
 /// connection and row live while turning any ID into an exact fetch.
 pub struct NativeTextJoinedHistoryPage {
@@ -710,7 +718,20 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         response: NativeTextJoinedHistoryResponse,
         caller: &RequestCancellation,
     ) -> Result<NativeTextJoinedHistoryPage, V2MemberSaveRefusal> {
+        self.open_retained_history_response(selection, &mut Some(response), caller)
+    }
+
+    /// Consume the original paid reply only after its page has opened under
+    /// the exact row. The caller may retry Busy with the same response and
+    /// must retire it on terminal refusal or when its original wait expires.
+    pub fn open_retained_history_response(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        retained: &mut Option<NativeTextJoinedHistoryResponse>,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextJoinedHistoryPage, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        let response = retained.as_ref().ok_or(Refusal::Stale)?;
         let query = &response.source;
         if response.wire_scope.signal.is_cancelled() || !query.is_current(selection) {
             return Err(Refusal::Stale);
@@ -755,11 +776,25 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if response.wire_scope.signal.is_cancelled() || !query.is_current(selection) {
             return Err(Refusal::Stale);
         }
-        // The response drops its paid wire before refunding that payment.
+        // Move the exact paid query only after every check passed. Busy
+        // cannot discard the original wire, request, deadline or custody.
+        let response = retained.take().ok_or(Refusal::Stale)?;
         Ok(NativeTextJoinedHistoryPage {
             page,
             query: response.source,
         })
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn hold_history_runtime_for_test<
+        T,
+    >(
+        self,
+        run: impl FnOnce(Self) -> T,
+    ) -> T {
+        let mounted = self.mounted.upgrade().unwrap();
+        let _held = mounted.lock().unwrap();
+        run(self)
     }
 
     pub(super) fn serve_history_request(

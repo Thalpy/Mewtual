@@ -5087,7 +5087,16 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     tokio::join!(exchange.receive(), serve_return(&mut provider, &mut third_rng))
                 }).await.unwrap();
                 served.unwrap();
-                let page = recovered_row().open_history_response(&selection, reply.unwrap(), &fresh).unwrap();
+                let mut paid = Some(reply.unwrap());
+                let busy = recovered_row().hold_history_runtime_for_test(|preparation| {
+                    preparation.open_retained_history_response(&selection, &mut paid, &fresh)
+                });
+                assert!(matches!(busy, Err(V2MemberSaveRefusal::Busy)));
+                assert!(paid.as_ref().unwrap().is_current_cached());
+                let page = recovered_row()
+                    .open_retained_history_response(&selection, &mut paid, &fresh)
+                    .unwrap();
+                assert!(paid.is_none());
                 assert_eq!(page.data().unwrap().entries()[0].action, action);
                 assert_eq!(page.data().unwrap().entries()[0].ordinal, ordinal);
                 let exchange = recovered_row().prepare_discovered_original(

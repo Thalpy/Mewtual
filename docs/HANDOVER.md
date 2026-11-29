@@ -64,7 +64,9 @@ An autonomous poll can defer its disk turn if the checked original
 row has no approved governing helper and cannot reach its founder.
 An inconclusive lookup goes through the full receiver. The focused Net
 test passed for a disconnected route, a held connection table and a
-later live connection. Native validation of that deferral is pending.
+later live connection. The focused Windows native test passed with a
+disconnected founder and no governing helper. The same row later selected
+the exact signed Add through the permitted surviving member over TCP.
 
 ## Recover missed founder originals on the original connection
 
@@ -94,6 +96,15 @@ five-client bridge with solo reopen and warm/cold founder recovery passed.
 Nested recovery received its own Delete and the carried Edit and Delete,
 but missed the deepest reply before the unchanged 45-second test deadline.
 The hosted native bubbles lane now also runs that nested case.
+
+A paid history inventory reply is now retained if the original local
+receiver is temporarily busy. The worker releases the row between attempts
+and checks the original request, route and approval again within the same
+deadline. The focused Windows App TCP test held the actual mounted runtime
+while opening a reply, then opened the same reply and fetched the exact
+signed original without reissuing the inventory request. A joined provider
+also keeps its original incoming request when source capture reports
+temporary metadata contention.
 
 The scheduled `native-scale` lane runs distinct TCP vaults at 20 and 50
 members. Writers stay connected within their separate bubbles while

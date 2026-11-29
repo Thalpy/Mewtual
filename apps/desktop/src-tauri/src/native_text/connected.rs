@@ -915,6 +915,13 @@ async fn capture_admitted_joined_request(
             _ = waiting.revoked() => return None,
             prepared = source.try_capture_joined(state) => prepared,
         };
+        let prepared = prepared.and_then(|(original, row)| {
+            if original.is_capture_busy_cached() {
+                Err(JoinedCaptureRefusal::Busy)
+            } else {
+                Ok((original, row))
+            }
+        });
         match prepared {
             Ok(prepared) => return Some((local, prepared)),
             Err(JoinedCaptureRefusal::Stale) => return None,

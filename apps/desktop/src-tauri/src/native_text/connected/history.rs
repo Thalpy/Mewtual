@@ -1024,13 +1024,43 @@ async fn scan_inventory(
     // paid reply through a bounded wait for the original local permit,
     // with the original route, approval and response scope still attached.
     let deadline = SystemClock.monotonic_ms().saturating_add(REPLAY_MS);
-    let page = with_row_until(
-        state,
-        source,
-        (Some(deadline), Duration::from_millis(REPLAY_MS), None),
-        move |original, row, _, scope| original.open_history_response(&row, reply, &scope),
-    )
-    .await?;
+    let mut retained = Some(reply);
+    let mut caller = source.negative();
+    let page = loop {
+        let (page, reply) = with_row_until(
+            state,
+            source,
+            (Some(deadline), Duration::from_millis(REPLAY_MS), None),
+            move |original, row, _, scope| {
+                let mut reply = retained;
+                let page = original.open_retained_history_response(&row, &mut reply, &scope);
+                (page, reply)
+            },
+        )
+        .await?;
+        let remaining = time_remaining(Some(deadline), REPLAY_TURN);
+        if remaining.is_zero() || caller.is_cancelled() {
+            return None;
+        }
+        if !matches!(&page, Err(V2MemberSaveRefusal::Busy)) {
+            break page;
+        }
+        if !reply
+            .as_ref()
+            .is_some_and(|reply| reply.is_current_cached())
+        {
+            sweep.rescan_after(RETRY_MS);
+            return None;
+        }
+        // The blocking cut released its row. A new wire request would
+        // discard the paid original and lose its place in this sweep.
+        retained = reply;
+        tokio::select! {
+            biased;
+            _ = caller.cancelled() => return None,
+            _ = SystemClock.sleep(remaining) => {},
+        }
+    };
     match page {
         Ok(page) => {
             #[cfg(test)]
@@ -1052,7 +1082,6 @@ async fn scan_inventory(
             sweep.continuation_failures = 0;
             sweep.initial_page_failures = 0;
         }
-        Err(V2MemberSaveRefusal::Busy) => {}
         Err(failure) => {
             #[cfg(test)]
             eprintln!("chat history worker refused page: {failure:?}");
@@ -1422,6 +1451,13 @@ async fn with_row_until<T: Send + 'static>(
                     .ok()?,
                 None => capture.await,
             };
+            let captured = captured.and_then(|(original, row)| {
+                if original.is_capture_busy_cached() {
+                    Err(JoinedCaptureRefusal::Busy)
+                } else {
+                    Ok((original, row))
+                }
+            });
             match captured {
                 Ok((original, row)) => return Some((permit, original, row)),
                 Err(JoinedCaptureRefusal::TableBusy | JoinedCaptureRefusal::Busy) => {

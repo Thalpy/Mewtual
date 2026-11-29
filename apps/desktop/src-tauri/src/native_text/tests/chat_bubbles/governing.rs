@@ -207,10 +207,15 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     timeout(LOCAL_SELECTION, startup.arrived.notified())
         .await
         .expect("park the recipient's autonomous membership requests");
-    assert!(
-        no_governing_route(&recipient).await,
-        "founder is offline without an approved helper"
-    );
+    timeout(LOCAL_SELECTION, async {
+        while !no_governing_route(&recipient).await {
+            // A competing cached history read may temporarily make the
+            // nonwaiting negative inconclusive.
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("founder is offline without an approved helper");
     recipient.connect_once(&bridge_contact).await;
     assert!(
         !no_governing_route(&recipient).await,
