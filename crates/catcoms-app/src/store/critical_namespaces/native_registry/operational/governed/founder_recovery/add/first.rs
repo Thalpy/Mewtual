@@ -2,14 +2,22 @@
 use super::*;
 
 #[cfg(feature = "native-chat-test-hooks")]
-thread_local! {
-    static REFUSE_FIRST_JOIN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum FirstJoinCut {
+    BeforeFence,
+    Reserved,
+    Selected,
 }
 
 #[cfg(feature = "native-chat-test-hooks")]
-fn test_refusal_at(before_fence: bool) -> bool {
+thread_local! {
+    static REFUSE_FIRST_JOIN: std::cell::Cell<Option<FirstJoinCut>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+pub(super) fn test_refusal_at(cut: FirstJoinCut) -> bool {
     REFUSE_FIRST_JOIN.with(|slot| {
-        if slot.get() == Some(before_fence) {
+        if slot.get() == Some(cut) {
             slot.set(None);
             true
         } else {
@@ -26,13 +34,30 @@ impl NativeTextColdFounderSource {
         before_fence: bool,
         run: impl FnOnce() -> T,
     ) -> (T, bool) {
+        let cut = if before_fence {
+            FirstJoinCut::BeforeFence
+        } else {
+            FirstJoinCut::Selected
+        };
+        Self::with_first_join_cut_for_test(cut, run)
+    }
+
+    /// Stop an actual first Join after both original reservation files
+    /// are covered and before the SDK Entry exists.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_first_join_reservation_refusal_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        Self::with_first_join_cut_for_test(FirstJoinCut::Reserved, run)
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    fn with_first_join_cut_for_test<T>(cut: FirstJoinCut, run: impl FnOnce() -> T) -> (T, bool) {
         struct Reset;
         impl Drop for Reset {
             fn drop(&mut self) {
                 REFUSE_FIRST_JOIN.set(None);
             }
         }
-        assert!(REFUSE_FIRST_JOIN.replace(Some(before_fence)).is_none());
+        assert!(REFUSE_FIRST_JOIN.replace(Some(cut)).is_none());
         let _reset = Reset;
         let result = run();
         (result, REFUSE_FIRST_JOIN.get().is_none())
@@ -134,7 +159,7 @@ impl NativeTextColdFounderSource {
             )?));
         }
         #[cfg(feature = "native-chat-test-hooks")]
-        if test_refusal_at(true) {
+        if test_refusal_at(FirstJoinCut::BeforeFence) {
             return Err(AppError::ChatV2RegistryBusy);
         }
 
@@ -216,7 +241,7 @@ impl NativeTextColdFounderSource {
                     )
                 })?;
         #[cfg(feature = "native-chat-test-hooks")]
-        if test_refusal_at(false) {
+        if test_refusal_at(FirstJoinCut::Selected) {
             drop(transfer);
             // The actual alternate restore entry must leave the live
             // owner alone even though it can see the selected child.

@@ -46,6 +46,7 @@ use std::{
 
 mod first_writer;
 mod repair;
+mod reservation;
 pub(in crate::store) use first_writer::ColdAddParent;
 
 const ABSENT: [&str; 4] = [
@@ -257,6 +258,19 @@ impl HeldColdFounderGenesis {
         source: &RetainedBootstrapSourceData,
         pin_id: [u8; 32],
     ) -> Result<Self, AppError> {
+        require_add_not_entered(source.original_target_data().0)?;
+        let mut result = Self::capture_selected_genesis(store, source, pin_id)?;
+        result.require_current(store, source)?;
+        Ok(result)
+    }
+
+    // Raw original-file proof for the private startup reservation reader.
+    // All operational readers must use capture and prove admission absent.
+    fn capture_selected_genesis(
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        pin_id: [u8; 32],
+    ) -> Result<Self, AppError> {
         const FEE: usize = 8 * SEED_FRAME_LIMIT
             + 12 * MAX_TEXT_PATH
             + 32 * 1024
@@ -278,7 +292,6 @@ impl HeldColdFounderGenesis {
         };
         let opened = OpenedColdFounderOrigin::capture(store, source, pin_id, &public)?;
         let (target, _, _) = source.original_target_data();
-        require_add_not_entered(target)?;
         let seed = parse_data(&opened.plain)?;
         let head = read_control(&fixed_child(target, "head.bin")?, seed.head_frame.len())?;
         if head.frame.as_slice() != seed.head_frame {
@@ -295,7 +308,7 @@ impl HeldColdFounderGenesis {
             seed.archive_frame,
             seed.directory_frame,
         )?;
-        let mut result = Self {
+        Ok(Self {
             core: None,
             files: ColdFounderGenesisFiles {
                 origin: opened.retained,
@@ -308,9 +321,7 @@ impl HeldColdFounderGenesis {
             },
             _lease: lease,
             _fee: fee,
-        };
-        result.require_current(store, source)?;
-        Ok(result)
+        })
     }
 }
 
@@ -463,6 +474,15 @@ impl ColdFounderGenesisFiles {
     ) -> Result<OwnerHeaderId, AppError> {
         let (target, target_file, target_id) = source.original_target_data();
         require_add_not_entered(target)?;
+        self.require_selected_genesis_names((target, target_file, target_id))?;
+        require_add_not_entered(target)?;
+        Ok(self.header)
+    }
+
+    fn require_selected_genesis_names(
+        &mut self,
+        (target, target_file, target_id): (&Path, &File, SessionId),
+    ) -> Result<(), AppError> {
         require_successor_stages_absent(target, TextHeadIdData::of_data(&self.head.frame))?;
         require_exact_held(&fixed_child(target, "head.bin")?, &mut self.head)?;
         self.pages.require_named()?;
@@ -472,9 +492,7 @@ impl ColdFounderGenesisFiles {
             &self.origin.directory,
             self.origin.directory_id,
         )?;
-        require_stages_absent(target)?;
-        require_add_not_entered(target)?;
-        Ok(self.header)
+        require_stages_absent(target)
     }
 }
 

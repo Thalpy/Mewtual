@@ -81,6 +81,11 @@ by one refill window after the original founder mounts again. It still
 requires the ordinary reconnect worker to establish a real authenticated
 TCP route before removal. The focused Windows run passed after refill,
 including removal, lock and reauthentication, exact retry and audit.
+The later Linux run at `55323938` passed all eleven founder restart
+tests, including the saved-route retry and the original joined-row
+readback after a held metadata slot. The fixture accepts the exact
+Busy result whether admission refuses it immediately or schedules work
+that returns the same result.
 
 Cold startup can also finish selecting a fully staged warm Remove. It
 authenticates and keeps the original intent, SDK entry, outcome and Header
@@ -110,6 +115,17 @@ The exact first-Add repair case also passed in Linux and Windows CI at
 router queued no request. Its log omitted the immediate response. The
 fixture now checks that response, retries only Busy with the same token,
 and still requires the same send receipt and publication wake.
+
+Authenticated cold startup can release a fully verified first Add
+reservation before SDK entry. It rechecks the exact selected genesis and
+the original sealed files. It unlinks and syncs the Request before the
+Fence and covers the selected directory before making the founder available.
+The focused Windows native regression passed both a complete reservation
+and the Fence-only interruption state. A torn Entry blocked startup and
+left the evidence intact. Both positive cases kept the original genesis
+file and returned the same verified Welcome on a repeated TCP request.
+The fixture recreates the interruption states on disk. Separate sync
+fault and physical power-loss tests remain open.
 
 ## Selected reply history after same-device rejoin
 

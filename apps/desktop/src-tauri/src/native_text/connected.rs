@@ -1409,11 +1409,21 @@ async fn serve<R: tauri::Runtime>(
             let _local = local;
             #[cfg(test)]
             if let Some(probe) = refusal {
-                let (result, reached) =
-                    catcoms_app::store::NativeTextColdFounderSource::with_first_join_refusal_for_test(
-                        probe.before_fence,
-                        || prepared.serve_connected_join_request(proto, &data, responder, scope),
-                    );
+                use super::tests::FirstJoinRefusalCut;
+                use catcoms_app::store::NativeTextColdFounderSource;
+                let serve =
+                    || prepared.serve_connected_join_request(proto, &data, responder, scope);
+                let (result, reached) = match probe.cut {
+                    FirstJoinRefusalCut::Reserved => {
+                        NativeTextColdFounderSource::with_first_join_reservation_refusal_for_test(
+                            serve,
+                        )
+                    }
+                    cut => NativeTextColdFounderSource::with_first_join_refusal_for_test(
+                        matches!(cut, FirstJoinRefusalCut::BeforeFence),
+                        serve,
+                    ),
+                };
                 if reached {
                     probe.reached.notify_one();
                 }

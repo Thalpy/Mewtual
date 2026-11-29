@@ -206,6 +206,11 @@ fn cover_add_controls(
 
     require_invite()?;
     pending.cover_reservation(store, source, parent, caller)?;
+    #[cfg(feature = "native-chat-test-hooks")]
+    if matches!(&sdk, ColdAddSdk::First(_)) && first::test_refusal_at(first::FirstJoinCut::Reserved)
+    {
+        return Err(AppError::ChatV2RegistryBusy);
+    }
     let request = packet.founder_add_data();
     let [retry_sdk, retry_header, retry_welcome] =
         if sdk!(&sdk, has_first_add_pending, has_recovered_add_pending) {

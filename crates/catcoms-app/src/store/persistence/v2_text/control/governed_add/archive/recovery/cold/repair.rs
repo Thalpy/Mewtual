@@ -151,7 +151,11 @@ impl CompleteStagedMembership {
         let (mut origin, key, plain) = (opened.retained, opened.key, opened.plain);
         let promotion = parse_data(&plain)?;
         let head_path = fixed_child(target, "head.bin")?;
-        let mut parent = read_control(&head_path, selected_head::FRAME_LEN)?;
+        let mut parent = read_control(
+            &head_path,
+            crate::store::persistence::v2_text::head::MAX_TEXT_HEAD_FRAME
+                .max(selected_head::FRAME_LEN),
+        )?;
         let parent_id = TextHeadIdData::of_data(&parent.frame);
         let add = add_stage_path(target, selected_head::NAME, Some(parent_id))?;
         let remove = removal_stage(target, parent_id)?;

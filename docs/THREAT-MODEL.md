@@ -220,6 +220,15 @@ verifying its child and checking the selected local stores. An original
 page, approval and connection bound the request. Chains have a fixed
 deadline, attempt cap and depth cap.
 
+Authenticated cold founder startup can release a never-entered first Add
+reservation. It proves the original promoted genesis and the held sealed
+Fence and optional matching Request. Any SDK Entry, later record or
+competing successor blocks release. It covers the Request unlink before
+unlinking the Fence and syncs the selected directory before publishing
+the recovered genesis row. These checks assume the original exclusive
+vault and cooperative private-directory writers. Startup never reissues
+an SDK operation from an ambiguous journal.
+
 For same-device Chat V2 rejoin, the retired vault retains the exact
 Attempt and Pending file handles across the exchange. It authenticates
 and rechecks both files, the selected ID9 catalog, and the original A1

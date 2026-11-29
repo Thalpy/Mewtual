@@ -402,6 +402,10 @@ jobs:
                   'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add',
                   1,
               ), (
+                  'native-founder-reservation-recovery',
+                  'native_text::tests::native_text_cold_founder_recovers_an_unentered_first_add_reservation',
+                  1,
+              ), (
                   'native-founder-first-invite-replay',
                   'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join',
                   1,

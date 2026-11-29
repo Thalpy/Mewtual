@@ -59,8 +59,15 @@ pub(super) struct DiscoveryTurnProbe {
 }
 
 pub(super) struct FirstJoinRefusalProbe {
-    pub(super) before_fence: bool,
+    pub(super) cut: FirstJoinRefusalCut,
     pub(super) reached: Notify,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FirstJoinRefusalCut {
+    BeforeFence,
+    Reserved,
+    Selected,
 }
 
 pub(super) struct FounderStartupProbe {
@@ -5933,11 +5940,19 @@ async fn native_text_cold_first_join_retries_after_unentered_fence_and_interrupt
     first_add_welcome_retry(FirstWelcomeCase::ColdTransfer).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_recovers_an_unentered_first_add_reservation() {
+    for request_unlinked in [false, true] {
+        first_add_welcome_retry(FirstWelcomeCase::Reserved { request_unlinked }).await;
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FirstWelcomeCase {
     Lock,
     Staged,
     ColdTransfer,
+    Reserved { request_unlinked: bool },
 }
 
 async fn first_add_welcome_retry(case: FirstWelcomeCase) {
@@ -6056,14 +6071,30 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
     let port = u16::from_be_bytes(route[2..4].try_into().unwrap());
     let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}");
     let peer = invite.connected_peer_data();
-    if matches!(case, FirstWelcomeCase::ColdTransfer) {
+    if matches!(
+        case,
+        FirstWelcomeCase::ColdTransfer | FirstWelcomeCase::Reserved { .. }
+    ) {
         let close = register_vault_close(&state).await.unwrap();
         sources::close_server_rows(&state, &SystemClock)
             .await
             .unwrap();
         drop((close, state));
         drop((main, founder_app));
-        retry_first_transfer_over_tcp(&path, &address, peer, wire, &request, &found).await;
+        if let FirstWelcomeCase::Reserved { request_unlinked } = case {
+            retry_reserved_first_add_over_tcp(
+                &path,
+                &address,
+                peer,
+                wire,
+                &request,
+                &found,
+                request_unlinked,
+            )
+            .await;
+        } else {
+            retry_first_transfer_over_tcp(&path, &address, peer, wire, &request, &found).await;
+        }
         return;
     }
     let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
@@ -6175,9 +6206,12 @@ async fn retry_first_transfer_over_tcp(
     .unwrap()
     .unwrap();
     let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
-    for before_fence in [true, false] {
+    for cut in [
+        FirstJoinRefusalCut::BeforeFence,
+        FirstJoinRefusalCut::Selected,
+    ] {
         let probe = Arc::new(FirstJoinRefusalProbe {
-            before_fence,
+            cut,
             reached: Notify::new(),
         });
         *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
@@ -6188,7 +6222,7 @@ async fn retry_first_transfer_over_tcp(
         timeout(Duration::from_secs(2), probe.reached.notified())
             .await
             .expect("the real first Join reached the requested custody boundary");
-        if before_fence {
+        if matches!(cut, FirstJoinRefusalCut::BeforeFence) {
             assert_eq!(std::fs::read(&head).unwrap(), genesis);
             assert!(!fence.exists());
             let value = command_value_after_busy(
@@ -6221,6 +6255,130 @@ async fn retry_first_transfer_over_tcp(
             .unwrap(),
         reply
     );
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+}
+
+async fn retry_reserved_first_add_over_tcp(
+    path: &std::path::Path,
+    address: &str,
+    peer: catcoms_rt::PeerId,
+    wire: bytes::Bytes,
+    original: &catcoms_sync::PreparedV2JoinRequest,
+    found: &serde_json::Value,
+    request_unlinked: bool,
+) {
+    use catcoms_rt::{MeshTransport, ProtocolId, TransportError};
+    use catcoms_storage::kept::session_id;
+    wait_for_first_add_vault_release(path).await;
+    let directory = first_add_fixture_directory(path, 0).unwrap();
+    let head = directory.join("head.bin");
+    let fence = directory.join("text.wal.stage.v1");
+    let request = directory.join("text.add.request.v2");
+    let entry = directory.join("text.add.sdk-entry.v2");
+    let genesis = std::fs::read(&head).unwrap();
+    let genesis_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+    let connect = || async {
+        let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+        client.dial(address.parse().unwrap()).await.unwrap();
+        timeout(
+            Duration::from_secs(10),
+            client.wait_for_peer_connected(peer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        client
+    };
+    {
+        let (app, main, queue) = app(path.to_owned(), None, true);
+        unlock_current(&app, &main, &queue).await;
+        let state = app.state::<AppState>();
+        let probe = Arc::new(FirstJoinRefusalProbe {
+            cut: FirstJoinRefusalCut::Reserved,
+            reached: Notify::new(),
+        });
+        *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+        let client = connect().await;
+        let attempt = client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+        assert!(matches!(
+            timeout(Duration::from_secs(20), attempt).await.unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        timeout(Duration::from_secs(2), probe.reached.notified())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&head).unwrap(), genesis);
+        assert!(fence.is_file() && request.is_file() && !entry.exists());
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(close);
+    }
+    wait_for_first_add_vault_release(path).await;
+    let original_fence = std::fs::read(&fence).unwrap();
+    let original_request = std::fs::read(&request).unwrap();
+    // A possible Entry is ambiguous even if its bytes were torn.
+    std::fs::write(&entry, []).unwrap();
+    {
+        let (blocked, main, queue) = app(path.to_owned(), None, true);
+        let reply = invoke(&main, "1", SECRET);
+        run(&queue).await;
+        refused(reply.await.unwrap());
+        let state = blocked.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    assert_eq!(std::fs::read(&entry).unwrap(), b"");
+    assert_eq!(std::fs::read(&fence).unwrap(), original_fence);
+    assert_eq!(std::fs::read(&request).unwrap(), original_request);
+    std::fs::remove_file(&entry).unwrap();
+    if request_unlinked {
+        // Recreate restart after the Request unlink but before the Fence
+        // unlink, using the same actual authenticated reservation.
+        std::fs::remove_file(&request).unwrap();
+    }
+    wait_for_first_add_vault_release(path).await;
+
+    let (app, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    assert_eq!(std::fs::read(&head).unwrap(), genesis);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        genesis_id
+    );
+    assert!(!fence.exists() && !request.exists() && !entry.exists());
+    let roster = command_value_after_busy(
+        &main,
+        &queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
+    )
+    .await;
+    assert_eq!(roster["members"].as_array().unwrap().len(), 1);
+    let client = connect().await;
+    let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+    let reply = timeout(Duration::from_secs(20), send())
+        .await
+        .unwrap()
+        .unwrap();
+    original.validate_first_join_delivery_data(&reply).unwrap();
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, genesis);
+    assert_eq!(
+        timeout(Duration::from_secs(20), send())
+            .await
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+    assert_eq!(std::fs::read(&head).unwrap(), selected);
+    let state = app.state::<AppState>();
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
         .await

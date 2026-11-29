@@ -310,16 +310,24 @@ impl NativeTextColdFounderSource {
             .prepare_native_authentication(ui_budget.prepare()?)
             .verify(secret)?;
         if let Err(original) = self.require_recovered_checkpoint(caller) {
-            // Only this fresh authenticated startup path can settle a
-            // wholly stored successor. An installed runtime always keeps
-            // the strict reader, including while its own writer is active.
+            // Only fresh authenticated startup can settle a stored
+            // successor or retire a never-entered first reservation.
+            // Installed runtimes always keep the strict reader.
             if self.governed.is_some() || self.sdk.is_some() || self.genesis.is_some() {
                 return Err(original);
             }
             let found =
                 self.work
                     .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                        HeldColdFounderAdd::complete_staged_membership(
+                        if HeldColdFounderAdd::complete_staged_membership(
+                            store,
+                            &self.source,
+                            self.selection.binding.pin,
+                            caller,
+                        )? {
+                            return Ok(true);
+                        }
+                        HeldColdFounderGenesis::retire_first_add_reservation_startup(
                             store,
                             &self.source,
                             self.selection.binding.pin,
@@ -335,6 +343,11 @@ impl NativeTextColdFounderSource {
             self.work
                 .with_recovered_founder_store(&self.selection, &self.source, |store| {
                     governed.cover_selected_membership_startup(store, &self.source, caller)
+                })?;
+        } else if let Some(genesis) = self.genesis.as_deref_mut() {
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    genesis.cover_promoted_genesis_startup(store, &self.source, caller)
                 })?;
         }
         self.bind_original_tcp(caller)?;
