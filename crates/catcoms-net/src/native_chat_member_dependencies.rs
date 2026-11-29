@@ -70,7 +70,7 @@ impl NativeChatMemberDependencies {
     #[doc(hidden)]
     pub fn hold_ingress_for_test(&self, hold: impl FnOnce()) -> Option<()> {
         let original = self.ingress.0.upgrade()?;
-        let _slot = original.lock().ok()?;
+        let _slot = original.subscription.lock().ok()?;
         hold();
         Some(())
     }

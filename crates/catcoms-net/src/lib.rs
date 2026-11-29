@@ -6148,7 +6148,7 @@ impl MeshService {
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
         let governing_slot = native
             .as_ref()
-            .map(|_| Arc::new(native_chat_join::Slot::default()));
+            .map(|_| Arc::new(native_chat_join::Slot::governing()));
         let native_chat_governing = governing_slot
             .as_ref()
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));

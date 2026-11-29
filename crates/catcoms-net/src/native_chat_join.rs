@@ -7,7 +7,30 @@ use catcoms_rt::{RequestAuthority, TransportEvent};
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use tokio::sync::{mpsc, watch};
 
-pub(super) type Slot = Mutex<Option<Subscription>>;
+pub(super) struct Slot {
+    pub(super) subscription: Mutex<Option<Subscription>>,
+    pending: usize,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            subscription: Mutex::new(None),
+            pending: 1,
+        }
+    }
+}
+
+impl Slot {
+    pub(super) fn governing() -> Self {
+        // Keep a second authenticated peer waiting on this one lane. The
+        // delivery budget still charges every queued and lower-owned request.
+        Self {
+            pending: 2,
+            ..Self::default()
+        }
+    }
+}
 
 pub(super) struct Subscription {
     queue: mpsc::Sender<TransportEvent>,
@@ -80,7 +103,7 @@ impl NativeChatJoinIngress {
             return Err(Refusal::Revoked);
         }
         let slot = self.0.upgrade().ok_or(Refusal::Closed)?;
-        let mut held = slot.try_lock()?;
+        let mut held = slot.subscription.try_lock()?;
         let original = held.as_ref().and_then(|old| old.epoch.upgrade());
         if let Some(original) = &original {
             // A newer authenticated generation may attach while an older
@@ -90,7 +113,7 @@ impl NativeChatJoinIngress {
             if original.authorized() {
                 return Err(Refusal::Occupied);
             }
-            held = slot.try_lock()?;
+            held = slot.subscription.try_lock()?;
             if held
                 .as_ref()
                 .is_some_and(|old| !std::ptr::eq(old.epoch.as_ptr(), Arc::as_ptr(original)))
@@ -98,7 +121,7 @@ impl NativeChatJoinIngress {
                 return Err(Refusal::Contended);
             }
         }
-        let (queue, events) = mpsc::channel(1);
+        let (queue, events) = mpsc::channel(slot.pending);
         let (owner, lifetime) = watch::channel(());
         let epoch = Arc::new(Epoch {
             authority,
@@ -148,7 +171,7 @@ pub(super) fn try_reserve(
     slot: &Slot,
 ) -> Option<(mpsc::OwnedPermit<TransportEvent>, Arc<dyn RequestAuthority>)> {
     let (queue, epoch) = {
-        let slot = slot.try_lock().ok()?;
+        let slot = slot.subscription.try_lock().ok()?;
         let current = slot.as_ref()?;
         (current.queue.clone(), current.epoch.upgrade()?)
     };
@@ -161,7 +184,7 @@ pub(super) fn try_reserve(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{keypair_from_seed, MeshService, NativeTcpPreparation, RR_PROTOCOL};
+    use crate::{keypair_from_seed, Command, MeshService, NativeTcpPreparation, RR_PROTOCOL};
     use bytes::Bytes;
     use catcoms_rt::{
         MeshTransport, ProtocolId, RequestCancellation, TransportError, CHAT_V2_GOVERNING_KIND,
@@ -192,6 +215,152 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), future)
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn native_governing_queues_distinct_tcp_peers_and_holds_the_original_credit() {
+        let mut prep = NativeTcpPreparation::new((), Arc::new(()));
+        let (server, id, _) = prep
+            .build(
+                keypair_from_seed([118; 32]).unwrap(),
+                &["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+                &[],
+            )
+            .unwrap();
+        let peer = server.local_peer();
+        let address = bounded(server.next_listen_addr()).await.unwrap();
+        let connect = async |seed| {
+            let (client, _, _) =
+                MeshService::new_tcp_with_key(keypair_from_seed([seed; 32]).unwrap(), &[], &[])
+                    .unwrap();
+            bounded(client.dial(format!("{address}/p2p/{id}").parse().unwrap()))
+                .await
+                .unwrap();
+            bounded(client.wait_for_peer_connected(peer)).await.unwrap();
+            Arc::new(client)
+        };
+        let a = connect(119).await;
+        let b = connect(120).await;
+        let c = connect(121).await;
+        let mut governing = server
+            .native_chat_governing_ingress()
+            .unwrap()
+            .try_attach(Arc::new(Current(None)))
+            .unwrap();
+        let mut join = server
+            .native_chat_join_ingress()
+            .unwrap()
+            .try_attach(Arc::new(Current(None)))
+            .unwrap();
+        let request = |client: &Arc<MeshService>, kind, marker| {
+            let client = client.clone();
+            tokio::spawn(async move {
+                client
+                    .request_connected(
+                        peer,
+                        ProtocolId(RR_PROTOCOL),
+                        Bytes::from(vec![kind, marker]),
+                    )
+                    .await
+            })
+        };
+        let retain_lower = async |hold| {
+            let (observed, result) = tokio::sync::oneshot::channel();
+            server
+                .cmd_tx
+                .send(Command::HoldInboundRetirement { hold, observed })
+                .await
+                .unwrap();
+            result.await.unwrap()
+        };
+        let take = async |receiver: &mut NativeChatJoinRequests, source, kind, marker| {
+            let Some(TransportEvent::Request {
+                from,
+                data,
+                responder,
+                ..
+            }) = bounded(receiver.next()).await
+            else {
+                panic!("expected an original native TCP request");
+            };
+            assert_eq!(from, source);
+            assert_eq!(data.as_ref(), &[kind, marker]);
+            responder
+        };
+        bounded(retain_lower(true)).await;
+        let reply_a = request(&a, CHAT_V2_GOVERNING_KIND, 1);
+        let first = take(&mut governing, a.local_peer(), CHAT_V2_GOVERNING_KIND, 1).await;
+        assert_eq!(governing.events.len(), 0);
+        // The queue is empty. Only A's original paid request can cause this
+        // refusal, even if a peer sends via the generic request entry point.
+        assert!(matches!(
+            bounded(request(&a, CHAT_V2_GOVERNING_KIND, 9))
+                .await
+                .unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        let reply_b = request(&b, CHAT_V2_GOVERNING_KIND, 2);
+        bounded(async {
+            while governing.events.len() != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let reply_c = request(&c, CHAT_V2_GOVERNING_KIND, 3);
+        bounded(async {
+            while governing.events.len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let second = take(&mut governing, b.local_peer(), CHAT_V2_GOVERNING_KIND, 2).await;
+        first.try_respond(Bytes::from_static(b"A")).unwrap();
+        assert_eq!(bounded(reply_a).await.unwrap().unwrap().as_ref(), b"A");
+        bounded(async {
+            while retain_lower(true).await != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(governing.events.len(), 1);
+        assert_eq!(
+            server.test_delivery_budget.peer_counts(a.local_peer()),
+            [1, 0]
+        );
+        assert!(matches!(
+            bounded(request(&a, CHAT_V2_GOVERNING_KIND, 9))
+                .await
+                .unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        // B can use its other ordinary request credit on a different lane.
+        let welcome = request(&b, CHAT_V2_JOIN_KIND, 4);
+        take(&mut join, b.local_peer(), CHAT_V2_JOIN_KIND, 4)
+            .await
+            .try_respond(Bytes::from_static(b"Welcome"))
+            .unwrap();
+        assert_eq!(
+            bounded(welcome).await.unwrap().unwrap().as_ref(),
+            b"Welcome"
+        );
+        second.try_respond(Bytes::from_static(b"B")).unwrap();
+        take(&mut governing, c.local_peer(), CHAT_V2_GOVERNING_KIND, 3)
+            .await
+            .try_respond(Bytes::from_static(b"C"))
+            .unwrap();
+        assert_eq!(bounded(reply_b).await.unwrap().unwrap().as_ref(), b"B");
+        assert_eq!(bounded(reply_c).await.unwrap().unwrap().as_ref(), b"C");
+        bounded(retain_lower(false)).await;
+        assert_eq!(
+            server.test_delivery_budget.peer_counts(a.local_peer()),
+            [0, 0]
+        );
+        let retry = request(&a, CHAT_V2_GOVERNING_KIND, 5);
+        take(&mut governing, a.local_peer(), CHAT_V2_GOVERNING_KIND, 5)
+            .await
+            .try_respond(Bytes::from_static(b"A again"))
+            .unwrap();
+        assert_eq!(bounded(retry).await.unwrap().unwrap().as_ref(), b"A again");
     }
 
     #[tokio::test]

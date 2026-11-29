@@ -27,6 +27,7 @@ const OVERHEAD: usize = 1024;
 pub(super) enum RequestClass {
     Ordinary,
     Maintenance,
+    Governing,
 }
 impl RequestClass {
     fn for_kind(kind: Option<u8>) -> Self {
@@ -34,6 +35,7 @@ impl RequestClass {
             // Released MLS commit catch-up, PEX, role offer and member finalization. All four
             // share one owner: using several tags never multiplies a peer's reserved capacity.
             Some(2 | 4 | 12 | 26) => Self::Maintenance,
+            Some(CHAT_V2_GOVERNING_KIND) => Self::Governing,
             _ => Self::Ordinary,
         }
     }
@@ -41,12 +43,16 @@ impl RequestClass {
         match self {
             Self::Ordinary => 0,
             Self::Maintenance => 1,
+            Self::Governing => 2,
         }
     }
-    fn limit(self) -> usize {
+    fn has_capacity(self, &[ordinary, maintenance, governing]: &[usize; 3]) -> bool {
         match self {
-            Self::Ordinary => 2,
-            Self::Maintenance => 1,
+            Self::Ordinary => ordinary + governing < 2,
+            Self::Maintenance => maintenance == 0,
+            // A governing request still occupies one of the two ordinary
+            // credits. Hold this extra limit through actual lower retirement.
+            Self::Governing => governing == 0 && ordinary < 2,
         }
     }
 }
@@ -56,7 +62,7 @@ struct Counts {
     bytes: usize,
     records: usize,
     requests: usize,
-    peers: HashMap<PeerId, [usize; 2]>,
+    peers: HashMap<PeerId, [usize; 3]>,
 }
 #[derive(Default)]
 struct Pool(StdMutex<Counts>);
@@ -109,13 +115,15 @@ impl std::fmt::Debug for Credit {
 impl Budget {
     #[cfg(test)]
     pub(super) fn peer_counts(&self, peer: PeerId) -> [usize; 2] {
-        self.counts
+        let [ordinary, maintenance, governing] = self
+            .counts
             .lock()
             .unwrap()
             .peers
             .get(&peer)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        [ordinary + governing, maintenance]
     }
     /// The first byte is only a capacity hint. Root still authenticates every request; a
     /// maintenance tag can never grant membership, a response or a protocol effect.
@@ -178,8 +186,7 @@ impl Budget {
                     || driver
                         .peers
                         .get(&peer)
-                        .map_or(0, |counts| counts[class.index()])
-                        >= class.limit()
+                        .is_some_and(|counts| !class.has_capacity(counts))
             })
         {
             let held_bytes = driver.bytes;
@@ -249,7 +256,7 @@ impl Drop for Credit {
             driver.requests -= 1;
             let count = driver.peers.get_mut(&peer).expect("charged inbound peer");
             count[class.index()] -= 1;
-            if *count == [0; 2] {
+            if *count == [0; 3] {
                 driver.peers.remove(&peer);
             }
         }
@@ -594,6 +601,37 @@ mod tests {
         assert!(ordinary
             .retain(CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES)
             .is_ok());
+    }
+
+    #[test]
+    fn native_governing_credit_is_included_in_the_existing_ordinary_limit() {
+        let budget = budget(&Arc::new(Pool::default()));
+        let peer = PeerId::from_u64(7);
+        let governing = budget
+            .charge_request(16, peer, Some(CHAT_V2_GOVERNING_KIND))
+            .unwrap();
+        assert!(budget
+            .charge_request(16, peer, Some(CHAT_V2_GOVERNING_KIND))
+            .is_none());
+        let join = budget
+            .charge_request(16, peer, Some(CHAT_V2_JOIN_KIND))
+            .unwrap();
+        assert!(budget.charge_request(16, peer, None).is_none());
+        let maintenance = budget.charge_request(16, peer, Some(2)).unwrap();
+        assert_eq!(budget.peer_counts(peer), [2, 1]);
+        let other = PeerId::from_u64(8);
+        let independent = budget
+            .charge_request(16, other, Some(CHAT_V2_GOVERNING_KIND))
+            .unwrap();
+        assert_eq!(budget.peer_counts(other), [1, 0]);
+        drop(governing);
+        let ordinary = budget.charge_request(16, peer, None).unwrap();
+        assert!(budget
+            .charge_request(16, peer, Some(CHAT_V2_GOVERNING_KIND))
+            .is_none());
+        drop((ordinary, join, independent, maintenance));
+        assert_eq!(counts(&budget), (0, 0, 0));
+        assert!(budget.counts.lock().unwrap().peers.is_empty());
     }
 
     #[test]

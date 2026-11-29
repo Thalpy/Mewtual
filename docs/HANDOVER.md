@@ -96,6 +96,14 @@ cursor after one release, then durable publication and the archive reads
 after reconnect. Earlier cold read and invitation failures remain useful
 for cross-platform checks.
 
+The native governing ingress can now queue two distinct authenticated
+peers while one request is served. Each peer has at most one governing
+request within its existing ordinary allowance. The original charge
+stays live through transport retirement. The six focused Windows Net
+tests passed, including TCP FIFO, duplicate refusals with room in the
+queue, a concurrent Join, and reuse after the lower credit retires.
+The 20- and 50-member outcomes remain open.
+
 The newest warm Add reply uses its already retained bytes and a full
 selected Head proof before release. The focused App TCP test refused a
 wrong proof and an equal-byte replacement Head, then succeeded on the
