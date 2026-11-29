@@ -75,7 +75,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let source = {
             let table = state.servers.try_lock().map_err(|_| BUSY)?;
             let row = table.native(&server).ok_or(listing::STALE)?;
-            if row.data().request != context {
+            if row.data().request != context || row.data().selection.founder().is_none() {
                 return Err(listing::STALE);
             }
             connected::Source::for_row(generation, &target, row, account, &mut source_payment)
@@ -97,6 +97,12 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     drop(invoke.message);
     spawn(Box::pin(async move {
         let state = app.state::<AppState>();
+        // The explicit invite shares the founder row with governing and
+        // Join work. Keep its FIFO position under the original session.
+        let Some(row_permit) = source.member_work().foreground(source.negative()).await else {
+            resolver.reject(listing::STALE);
+            return;
+        };
         let Some(prepared) = source.capture(&state).await else {
             resolver.reject(listing::STALE);
             return;
@@ -115,17 +121,20 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 })?;
             let body = serde_json::to_string(&hex::encode(publication.packet_bytes_data()))
                 .map_err(|_| FAILED)?;
-            Ok::<_, &'static str>((Box::new(publication), body, _payment))
+            // The publication owns the exclusive App loan. Drop it before
+            // offering the row to another writer, including on IPC failure.
+            Ok::<_, &'static str>(((Box::new(publication), row_permit), body, _payment))
         })
         .await
         .unwrap_or(Err(FAILED));
-        let (publication, body, _output_payment) = match result {
+        let (published, body, _output_payment) = match result {
             Ok(value) => value,
             Err(error) => {
                 resolver.reject(error);
                 return;
             }
         };
+        let publication = &published.0;
         // Lock and retirement can be waiting for this loan to return.
         let admit = (|| {
             let commit = state.ui_session_commit.try_lock().map_err(|_| BUSY)?;
@@ -143,6 +152,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Ok((_commit, _store, _table)) => resolver.resolve(InvokeResponseBody::Json(body)),
             Err(error) => resolver.reject(error),
         }
+        drop(published);
     }));
     true
 }

@@ -11,6 +11,67 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
     desktop
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_invite_mint_keeps_its_place_in_the_original_founder_queue() {
+    let root = tempfile::tempdir().unwrap();
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let workers = AdmissionBarrier::new();
+    let state = founder.app.state::<AppState>();
+    *state.native_text.founder_workers_edge.lock().unwrap() = Some(workers.clone());
+    let found = found_request(&founder.window, 1, "Queued invitation");
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    timeout(LOCAL_SELECTION, workers.arrived.notified())
+        .await
+        .expect("background founder work is parked before testing the queue");
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let source = founder.installed_source(&state, generation).await;
+    let held = source
+        .member_work()
+        .foreground(source.negative())
+        .await
+        .unwrap();
+
+    let reply = invite_command(
+        &founder.window,
+        "mint_invite_fresh",
+        json!({"server": founder.row["server"], "expectedContext": founder.row["context"]}),
+    );
+    let mut task = founder.queue.lock().unwrap().pop().unwrap();
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(task.as_mut(), context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    let mut later = Box::pin(source.member_work().foreground(source.negative()));
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(later.as_mut(), context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    drop(held);
+    std::future::poll_fn(|context| {
+        assert!(std::future::Future::poll(later.as_mut(), context).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+    timeout(LOCAL_SELECTION, task).await.unwrap();
+    let code = found_value(reply.await.unwrap());
+    let bytes = hex::decode(code.as_str().unwrap()).unwrap();
+    catcoms_app::store::NativeTextInvitePacketData::decode(&bytes).unwrap();
+    drop(later.await.unwrap());
+    drop(source);
+    assert_eq!(
+        founder
+            .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+            .await,
+        code,
+    );
+    workers.release.notify_one();
+    founder.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_governing_accepts_the_original_reply_after_a_short_queue_delay() {
     let root = tempfile::tempdir().unwrap();

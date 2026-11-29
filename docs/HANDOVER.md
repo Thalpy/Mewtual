@@ -238,7 +238,12 @@ case and the next governing Add on the original row. The Net queue
 classification and two-peer TCP custody cases passed in the same run.
 At `e27089b0`, the focused Windows native run also passed governing
 contention, first-Add Stage-only refusal, and exact Welcome replay after
-reauthentication. The 20- and 50-member runs are still open.
+reauthentication. The hosted Linux 20- and 50-member runs still stopped
+before the history partition. The oldest member stayed one epoch behind
+and the transport recorded 192 and 181 full governing-queue refusals,
+respectively. Windows 20 stopped while minting an invitation. Windows 50
+applied epoch 12 just before the cutoff but did not return the required
+physical readback. The signed apply alone cannot satisfy that check.
 
 A first native Join now retries the held request once when the transport
 reports a terminal Timeout for its original peer. Both attempts share one
@@ -246,8 +251,17 @@ twenty-second connected receive window. The transport actor checks that
 window before sending any queued request. A timely Welcome keeps the
 original UI and vault authority for installation. NoResponse still ends
 the exchange. The exact-byte, cutoff and refusal tests passed locally.
+Two focused Windows native cases also passed, covering exact Welcome
+recovery after authenticated unlock and the original physical file loan
+during same-vault rejoin.
 The warm lost-Head-reply regression passed with an 8 MiB test stack
 after the default Windows test stack overflowed in that fixture.
+
+Invitation creation now joins the original founder row's FIFO before
+borrowing the App runtime and keeps its turn through final publication
+or refusal. It releases the runtime loan before the next row operation
+can enter. The focused Windows native run passed the queue-order test,
+including an exact retry, and the existing reopen and first-Join case.
 
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of
