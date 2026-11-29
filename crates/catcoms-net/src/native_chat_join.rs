@@ -3,6 +3,7 @@ catcoms_rt::redacted_debug! {
     NativeChatJoinRequests;
     NativeChatPendingCredit;
     NativeChatPendingRequest;
+    Epoch;
 }
 
 use catcoms_rt::{
@@ -15,6 +16,7 @@ use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError}
 pub(super) struct Slot {
     pub(super) subscription: Mutex<Option<Subscription>>,
     pending: usize,
+    governing: bool,
 }
 
 impl Default for Slot {
@@ -22,6 +24,7 @@ impl Default for Slot {
         Self {
             subscription: Mutex::new(None),
             pending: 1,
+            governing: false,
         }
     }
 }
@@ -32,6 +35,7 @@ impl Slot {
         // delivery budget still charges every queued and lower-owned request.
         Self {
             pending: 2,
+            governing: true,
             ..Self::default()
         }
     }
@@ -93,10 +97,12 @@ impl NativeChatPendingRequest {
     }
 }
 
-#[derive(Debug)]
+type GoverningTip = Box<dyn Fn(ProtocolId, &[u8]) -> bool + Send + Sync>;
+
 struct Epoch {
     authority: Arc<dyn RequestAuthority>,
     lifetime: watch::Receiver<()>,
+    omit_at_tip: Option<GoverningTip>,
 }
 
 #[async_trait::async_trait]
@@ -156,11 +162,34 @@ impl NativeChatJoinIngress {
         &self,
         authority: Arc<dyn RequestAuthority>,
     ) -> Result<NativeChatJoinRequests, NativeChatIngressAttachRefusal> {
+        self.attach(authority, None)
+    }
+
+    /// Attach the original founder's governing listener with a nonblocking
+    /// check that may only omit a poll at its exact current tip. A false
+    /// result uses the ordinary bounded request path. The check must not do
+    /// IO, wait for a resource, or retain a runtime or transport handle.
+    pub fn try_attach_governing_checked(
+        &self,
+        authority: Arc<dyn RequestAuthority>,
+        omit_at_tip: impl Fn(ProtocolId, &[u8]) -> bool + Send + Sync + 'static,
+    ) -> Result<NativeChatJoinRequests, NativeChatIngressAttachRefusal> {
+        self.attach(authority, Some(Box::new(omit_at_tip)))
+    }
+
+    fn attach(
+        &self,
+        authority: Arc<dyn RequestAuthority>,
+        omit_at_tip: Option<GoverningTip>,
+    ) -> Result<NativeChatJoinRequests, NativeChatIngressAttachRefusal> {
         use NativeChatIngressAttachRefusal as Refusal;
         if !authority.authorized() {
             return Err(Refusal::Revoked);
         }
         let slot = self.0.upgrade().ok_or(Refusal::Closed)?;
+        if omit_at_tip.is_some() && !slot.governing {
+            return Err(Refusal::Closed);
+        }
         let mut held = slot.subscription.try_lock()?;
         let original = held.as_ref().and_then(|old| old.epoch.upgrade());
         if let Some(original) = &original {
@@ -184,6 +213,7 @@ impl NativeChatJoinIngress {
         let epoch = Arc::new(Epoch {
             authority,
             lifetime,
+            omit_at_tip,
         });
         let previous = held.replace(Subscription {
             queue,
@@ -272,12 +302,15 @@ pub(super) enum ReserveRefusal {
     Unattached,
     Retired,
     Revoked,
+    AtTip,
     Full,
     Closed,
 }
 
 pub(super) fn try_reserve(
     slot: &Slot,
+    protocol: ProtocolId,
+    wire: &[u8],
 ) -> Result<(NativeChatRequestPermit, Arc<dyn RequestAuthority>), ReserveRefusal> {
     use ReserveRefusal as Refusal;
     let (queue, pending, epoch) = {
@@ -294,6 +327,24 @@ pub(super) fn try_reserve(
     };
     if !epoch.authorized() {
         return Err(Refusal::Revoked);
+    }
+    // The original attached epoch owns the check. Do it with no slot
+    // guard and before using any of the two pending request positions.
+    // A false or unavailable observation grants no new admission path.
+    if slot.governing
+        && protocol == ProtocolId(crate::RR_PROTOCOL)
+        && wire.first() == Some(&CHAT_V2_GOVERNING_KIND)
+        && wire.len() <= CHAT_V2_GOVERNING_REQUEST_MAX_BYTES
+        && epoch
+            .omit_at_tip
+            .as_ref()
+            .is_some_and(|omit| omit(protocol, wire))
+    {
+        return Err(if epoch.authorized() {
+            Refusal::AtTip
+        } else {
+            Refusal::Revoked
+        });
     }
     let pending = pending.try_acquire_owned().map_err(|error| match error {
         TryAcquireError::NoPermits => Refusal::Full,
@@ -360,12 +411,10 @@ mod tests {
     #[test]
     fn governing_ingress_distinguishes_queue_pressure_from_retirement() {
         let slot = Arc::new(Slot::governing());
-        assert!(matches!(
-            try_reserve(&slot),
-            Err(ReserveRefusal::Unattached)
-        ));
+        let reserve = || try_reserve(&slot, ProtocolId(RR_PROTOCOL), &[]);
+        assert!(matches!(reserve(), Err(ReserveRefusal::Unattached)));
         let held = slot.subscription.lock().unwrap();
-        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Contended)));
+        assert!(matches!(reserve(), Err(ReserveRefusal::Contended)));
         drop(held);
 
         let (cancel, signal) = watch::channel(false);
@@ -374,19 +423,86 @@ mod tests {
                 signal, None,
             )))))
             .unwrap();
-        let first = try_reserve(&slot).unwrap();
-        let second = try_reserve(&slot).unwrap();
-        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Full)));
+        let first = reserve().unwrap();
+        let second = reserve().unwrap();
+        assert!(matches!(reserve(), Err(ReserveRefusal::Full)));
         drop(first);
-        let replacement = try_reserve(&slot).unwrap();
+        let replacement = reserve().unwrap();
         cancel.send(true).unwrap();
-        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Revoked)));
+        assert!(matches!(reserve(), Err(ReserveRefusal::Revoked)));
         drop((replacement, second, receiver));
-        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Retired)));
+        assert!(matches!(reserve(), Err(ReserveRefusal::Retired)));
+    }
+
+    #[test]
+    fn governing_tip_omission_uses_no_slot_and_dies_with_its_listener() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let slot = Arc::new(Slot::governing());
+        let ingress = NativeChatJoinIngress(Arc::downgrade(&slot));
+        let weak_slot = Arc::downgrade(&slot);
+        let (retire, signal) = watch::channel(false);
+        let checked = Arc::new(AtomicUsize::new(0));
+        let count = checked.clone();
+        let tip = [CHAT_V2_GOVERNING_KIND, 73];
+        let behind = [CHAT_V2_GOVERNING_KIND, 72];
+        let protocol = ProtocolId(RR_PROTOCOL);
+        let original = ingress
+            .try_attach_governing_checked(
+                Arc::new(Current(Some(RequestCancellation::new(signal, None)))),
+                move |_, wire| {
+                    let slot = weak_slot.upgrade().unwrap();
+                    assert!(slot.subscription.try_lock().is_ok());
+                    count.fetch_add(1, Ordering::SeqCst);
+                    wire == tip
+                },
+            )
+            .unwrap();
+
+        for _ in 0..2 {
+            assert!(matches!(
+                try_reserve(&slot, protocol, &tip),
+                Err(ReserveRefusal::AtTip)
+            ));
+        }
+        let first = try_reserve(&slot, protocol, &behind).unwrap();
+        let second = try_reserve(&slot, protocol, &behind).unwrap();
+        assert!(matches!(
+            try_reserve(&slot, protocol, &behind),
+            Err(ReserveRefusal::Full)
+        ));
+        let before = checked.load(Ordering::SeqCst);
+        let mut oversized = [0; CHAT_V2_GOVERNING_REQUEST_MAX_BYTES + 1];
+        oversized[0] = CHAT_V2_GOVERNING_KIND;
+        assert!(matches!(
+            try_reserve(&slot, protocol, &oversized),
+            Err(ReserveRefusal::Full)
+        ));
+        assert!(matches!(
+            try_reserve(&slot, protocol, &[CHAT_V2_JOIN_KIND, 73]),
+            Err(ReserveRefusal::Full)
+        ));
+        assert!(matches!(
+            try_reserve(&slot, ProtocolId("/different-protocol"), &tip),
+            Err(ReserveRefusal::Full)
+        ));
+        assert_eq!(checked.load(Ordering::SeqCst), before);
+
+        retire.send_replace(true);
+        assert!(matches!(
+            try_reserve(&slot, protocol, &tip),
+            Err(ReserveRefusal::Revoked)
+        ));
+        let replacement = ingress.try_attach(Arc::new(Current(None))).unwrap();
+        let admitted = try_reserve(&slot, protocol, &tip).unwrap();
+        assert_eq!(checked.load(Ordering::SeqCst), before);
+        drop((admitted, replacement, original, first, second));
     }
 
     #[tokio::test]
     async fn native_governing_queues_distinct_tcp_peers_and_holds_the_original_credit() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
         let mut prep = NativeTcpPreparation::new((), Arc::new(()));
         let (server, id, _) = prep
             .build(
@@ -411,10 +527,18 @@ mod tests {
         let b = connect(120).await;
         let c = connect(121).await;
         let d = connect(122).await;
+        let omitted = Arc::new(AtomicUsize::new(0));
+        let observed_tip = omitted.clone();
         let mut governing = server
             .native_chat_governing_ingress()
             .unwrap()
-            .try_attach(Arc::new(Current(None)))
+            .try_attach_governing_checked(Arc::new(Current(None)), move |_, wire| {
+                let omit = wire == [CHAT_V2_GOVERNING_KIND, 250];
+                if omit {
+                    observed_tip.fetch_add(1, Ordering::SeqCst);
+                }
+                omit
+            })
             .unwrap();
         let mut join = server
             .native_chat_join_ingress()
@@ -457,6 +581,13 @@ mod tests {
             responder
         };
         let (_live, scope) = watch::channel(false);
+        for _ in 0..2 {
+            let omitted = bounded(request(&a, CHAT_V2_GOVERNING_KIND, 250))
+                .await
+                .unwrap();
+            assert!(matches!(omitted, Err(TransportError::NoResponse)));
+        }
+        assert_eq!(omitted.load(Ordering::SeqCst), 2);
         let (failure, ()) = bounded(async {
             tokio::join!(
                 a.request_native_chat_join_connected(

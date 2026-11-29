@@ -5567,7 +5567,13 @@ impl Actor {
                     let (native_slot, service) = if let Some(dedicated) = dedicated {
                         let reserved = dedicated
                             .ok_or(native_chat_join::ReserveRefusal::Unattached)
-                            .and_then(native_chat_join::try_reserve);
+                            .and_then(|slot| {
+                                native_chat_join::try_reserve(
+                                    slot,
+                                    ProtocolId(RR_PROTOCOL),
+                                    &request,
+                                )
+                            });
                         let (permit, authority) = match reserved {
                             Ok(reserved) => reserved,
                             Err(_reason) => {

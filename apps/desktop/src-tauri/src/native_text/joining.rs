@@ -83,12 +83,17 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     drop(invoke.message);
     spawn(Box::pin(async move {
         let state = app.state::<AppState>();
+        #[cfg(test)]
+        join_progress("started");
         let result = complete(&state, &invocation).await;
         match result {
             Ok((selection, parked)) => {
+                #[cfg(test)]
+                join_progress("selected the original joined row");
                 if publish(&state, &invocation, selection.clone(), permit, resolver).await {
                     #[cfg(test)]
                     {
+                        join_progress("published the joined row");
                         let edge = state.native_text.join_startup_edge.lock().unwrap().clone();
                         if let Some(edge) = edge {
                             edge.wait_once().await;
@@ -101,6 +106,8 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                         &invocation.target,
                     )
                     .await;
+                    #[cfg(test)]
+                    join_progress("returned from connected worker startup");
                     if parked {
                         let Some(attempt) = prepare_reconnect(&state, &invocation, selection).await
                         else {
@@ -371,6 +378,8 @@ async fn complete(
             .await
             .map_err(|_| join_phase_failed("connecting to the approved host"))?;
         #[cfg(test)]
+        join_progress("connected to the approved host");
+        #[cfg(test)]
         let receive_started = SystemClock.monotonic_ms();
         let mut delivery = Some(exchange.receive_with_connected_retry().await.map_err(|_| {
             #[cfg(test)]
@@ -380,6 +389,8 @@ async fn complete(
             );
             join_phase_failed("receiving the Welcome")
         })?);
+        #[cfg(test)]
+        join_progress("received the Welcome");
         let mut inputs = Some((
             OsCryptoRng,
             Box::new(SystemClock) as Box<dyn catcoms_rt::Clock + Send>,
@@ -424,6 +435,8 @@ async fn complete(
         })
         .await
         .map_err(|_| join_phase_failed("running the Welcome install"))??;
+        #[cfg(test)]
+        join_progress("installed the original Welcome");
     }
     let prepared = capture_active(state, invocation, |sources, command| {
         sources.capture_joined_selection(command)
@@ -445,6 +458,8 @@ async fn complete(
     })
     .await
     .map_err(|_| FAILED)??;
+    #[cfg(test)]
+    join_progress("registered the original membership");
     let prepared = capture_active(state, invocation, |sources, command| {
         sources.capture_joined_selection(command)
     })
@@ -474,6 +489,14 @@ async fn complete(
 
 // Integration traces locate the slow failure without echoing the invite,
 // route, request, Welcome or vault details. The renderer message is stable.
+#[cfg(test)]
+fn join_progress(phase: &'static str) {
+    eprintln!(
+        "native first Join {phase} at {} ms",
+        SystemClock.monotonic_ms()
+    );
+}
+
 fn join_phase_failed(_phase: &'static str) -> &'static str {
     #[cfg(test)]
     eprintln!("native first Join could not finish {_phase}");

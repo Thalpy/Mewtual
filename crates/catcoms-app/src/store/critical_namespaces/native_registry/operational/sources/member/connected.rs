@@ -150,7 +150,7 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
                 V2MemberSaveRefusal::Cancelled => Attach::Revoked,
                 _ => Attach::Closed,
             })?;
-        ingress.try_attach_checked(authority)
+        self.attach_connected_requests(ingress, authority, purpose)
     }
 
     fn open_connected_requests(
@@ -160,9 +160,25 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         caller: RequestCancellation,
     ) -> Result<catcoms_net::NativeChatJoinRequests, V2MemberSaveRefusal> {
         let (ingress, authority) = self.prepare_connected_requests(ingress, purpose, caller)?;
-        ingress
-            .try_attach(authority)
-            .ok_or(V2MemberSaveRefusal::Busy)
+        self.attach_connected_requests(ingress, authority, purpose)
+            .map_err(|_| V2MemberSaveRefusal::Busy)
+    }
+
+    fn attach_connected_requests(
+        &self,
+        ingress: catcoms_net::NativeChatJoinIngress,
+        authority: Arc<JoinAuthority>,
+        purpose: NativeChatKeyPurpose,
+    ) -> Result<catcoms_net::NativeChatJoinRequests, catcoms_net::NativeChatIngressAttachRefusal>
+    {
+        if purpose == NativeChatKeyPurpose::GoverningHeader {
+            let original = self.row.clone();
+            ingress.try_attach_governing_checked(authority, move |protocol, wire| {
+                original.is_at_cached_governing_tip(protocol, wire)
+            })
+        } else {
+            ingress.try_attach_checked(authority)
+        }
     }
 
     fn prepare_connected_requests(

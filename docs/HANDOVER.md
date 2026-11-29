@@ -330,6 +330,26 @@ a retained local replay is active. This avoids queuing extra checks
 of the same local row during recovery. The next idle turn still
 considers review before starting another exact fetch.
 
+At `3d336edc`, Linux passed the five-client signed history union and
+solo reopen. The nested case fetched the deepest reply just before
+the cutoff and reached local replay after it. The Linux 20-member case
+selected sixteen Welcomes. The next Add became selected on the founder,
+but the original joined command reached its deadline. Test traces now
+mark successful TCP connection, Welcome, install, registration and
+publication separately. The Windows 50-member case rejected two
+governing polls from the oldest member at a full queue after epoch 18
+was selected. The original founder listener now omits a checked
+at-tip poll before reserving an ingress position. Unknown observations
+and genuine successor requests keep the existing bounded path.
+Three focused Windows Net tests passed. They covered exact listener
+replacement, both paid pending positions and real TCP omission with
+the new check.
+
+All five isolated Windows native tests passed at `e41af69e`. They
+covered the review scheduler, complete later Add staging, recovery of
+the signed Response, refusal and exact completion of partial outputs,
+and nested history with live gossip parked.
+
 Later Add recovery can rebuild the standard successor archive from the
 covered signed Response and its ten preceding original records. The
 parent-specific recovery copy covers the exact sealed output pair, so

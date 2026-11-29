@@ -71,6 +71,10 @@ request bytes from one fresh archive check. Each reply uses its own
 original connection and delivery budget. A disconnected requester
 does not take the other request with it. An unmatched poll keeps its
 original queue position for a separate check.
+The founder's connected listener can omit an exact poll at its current
+tip before reserving a pending position. It uses the same bounded
+in-memory check as the worker after dequeue. When that check is
+unavailable, the original queue limit and checked response path apply.
 An idle joined row waits five seconds before polling. A transport
 omission or expired local wait increases the interval to ten and then
 fifteen seconds. This applies only if there is no received reply
