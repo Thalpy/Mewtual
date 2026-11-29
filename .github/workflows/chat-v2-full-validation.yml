@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests. The opt1 scale lanes compare runtime throughput.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -237,7 +237,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(inputs.scope == 'native-scale-50-crypto' && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
@@ -364,18 +364,39 @@ jobs:
           ] + membership
           scope = os.environ['CHAT_V2_NATIVE_SCOPE']
           scale_scope = scope.startswith('native-scale')
+          full_opt = scope in ('native-scale-20-opt1', 'native-scale-50-opt1')
+          crypto_opt = scope == 'native-scale-50-crypto'
+          config = []
+          if crypto_opt:
+              # Keep the default profile's existing crypto overrides. The
+              # native test binary and App crate keep their ordinary profile.
+              packages = [
+                  'curve25519-dalek:5.0.0', 'ed25519-dalek:2.2.0', 'ed25519-dalek:3.0.0',
+                  'openmls:0.9.2', 'openmls_rust_crypto:0.6.0',
+                  'catcoms-crypto:0.0.0', 'catcoms-mls:0.0.0',
+              ]
+              for package in packages:
+                  config.extend(['--config', f'profile.test.package."{package}".opt-level=1'])
+              print(f'{scope}: opt-level=1 for {", ".join(packages)}', flush=True)
+              (directory / 'native-scale-crypto-profile.txt').write_text(
+                  'opt-level=1\nDebug assertions and overflow checks enabled\n'
+                  + '\n'.join(packages) + '\n',
+                  encoding='utf-8',
+              )
+          base_command = ['cargo', 'test', '--locked', *config, '--manifest-path',
+                          'apps/desktop/src-tauri/Cargo.toml', '--lib']
           test_env = None
-          if scope in ('native-scale-20-opt1', 'native-scale-50-opt1'):
+          if full_opt or crypto_opt:
               # Compare the same deadlines and assertions with optimized
               # test code. This optional lane leaves default runs alone.
-              test_env = dict(os.environ, CARGO_PROFILE_TEST_OPT_LEVEL='1',
-                              CARGO_PROFILE_TEST_DEBUG_ASSERTIONS='true',
+              test_env = dict(os.environ, CARGO_PROFILE_TEST_DEBUG_ASSERTIONS='true',
                               CARGO_PROFILE_TEST_OVERFLOW_CHECKS='true')
-              print(f'{scope}: opt-level=1 with debug assertions and overflow checks', flush=True)
-              build = ['cargo', 'test', '--locked', '--manifest-path',
-                       'apps/desktop/src-tauri/Cargo.toml', '--lib', '--no-run']
+              if full_opt:
+                  test_env['CARGO_PROFILE_TEST_OPT_LEVEL'] = '1'
+                  print(f'{scope}: opt-level=1 with debug assertions and overflow checks', flush=True)
+              build_name = 'native-scale-opt1-build' if full_opt else 'native-scale-crypto-build'
               code, _, timed_out, _ = guard['run_logged'](
-                  'native-scale-opt1-build', build, directory, env=test_env, limit=70 * 60,
+                  build_name, base_command + ['--no-run'], directory, env=test_env, limit=70 * 60,
               )
               if timed_out or code:
                   raise RuntimeError('The optimized diagnostic build did not complete')
@@ -464,7 +485,7 @@ jobs:
                   ('native-50-member-bubbles', 'native_text::tests::chat_bubbles::scale::native_text_fifty_members_converge_through_one_remaining_bridge', 1),
               ]
               if scope != 'native-scale':
-                  size = scope.removeprefix('native-scale-').removesuffix('-opt1')
+                  size = scope.removeprefix('native-scale-').removesuffix('-opt1').removesuffix('-crypto')
                   cases = [case for case in cases if case[0] == f'native-{size}-member-bubbles']
                   assert len(cases) == 1, scope
           elif scope == 'native-review':
@@ -477,9 +498,7 @@ jobs:
               ]
           failures = []
           for name, pattern, count in cases:
-              command = ['cargo', 'test', '--locked', '--manifest-path',
-                         'apps/desktop/src-tauri/Cargo.toml', '--lib', pattern,
-                         '--', '--test-threads=1']
+              command = base_command + [pattern, '--', '--test-threads=1']
               if scale_scope or scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-remove-recovery', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
                   command.append('--exact')
               if scale_scope or scope in ('native-first-add', 'native-later-add', 'native-remove-recovery', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):

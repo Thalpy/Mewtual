@@ -119,6 +119,16 @@ beside a damaged copy. Wrong prefixes and missing or competing journal
 files were preserved. The positive cases checked the original sealed
 archive, the selected Head and a second cold reopen.
 
+The same six focused cases passed in Linux and Windows CI at
+`e849578e`. Before covering a Remove Header Attempt, both writers now
+reserve capacity for the sealed outputs and their recovery copy from the
+original SDK outcome. The Windows App test filled the real pool at
+this boundary. It got Busy with the original Head and SDK Entry still
+in place and no Header Attempt. A retry completed the same Remove from
+the original SDK Entry.
+The focused Windows native Stage and Archive prefix recoveries also
+passed at `6fe5169c`, exercising both Remove writers after the change.
+
 The Windows native fixture recreates the pre-rename cut from a real
 warm TCP Add. It checks that missing original response bytes prevent
 startup without moving the Stage, then restores the file and verifies
@@ -390,6 +400,28 @@ writer admission and produced no missing-parent request. Restoring the
 original file let the same staged signed reply finish without refetching.
 The focused Remove unit test also passed after replacing the copy during
 its final live check. The replacement and the parked original survived.
+
+The joined archive provider now uses the same held-inventory check for
+preparing an exact archive reply, including ancestor requests. It
+rechecks the held files before handing that reply to TCP. The Windows
+App relay test verified that an equal-byte replacement on the holder
+retired the original request without a reply. Restoring the file and
+sending a fresh request returned the original signed Edit.
+The focused Windows native nested-history test passed at `6fe5169c`,
+with all four required originals selected by the existing cutoff and
+separately verified while live gossip was still parked.
+
+At `a4cee200`, the Linux 20-member scenario joined all 19 members before
+one contact-sharing command continued to return Busy. Windows selected
+the oldest member's epoch 16 about 2.3 seconds after the cutoff. The logs
+show the stage of each failure. The Linux native review passed and
+Windows passed 11 of 12 cases, including the pinned-range startup read.
+
+The Windows 50-member diagnostic can now use opt-level 1 for seven
+pinned crypto and MLS packages while keeping the App and native test
+crate on their ordinary profile. The lane retains the same ignored test,
+runtime deadlines and assertions. It reports its profile alongside the
+build and test logs.
 
 Exact history offers for an original A1 row now reuse its paid registry
 inventory across local coverage and request preparation. The final

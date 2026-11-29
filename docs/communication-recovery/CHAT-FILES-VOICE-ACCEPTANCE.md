@@ -53,12 +53,26 @@ the founder's idle outbox scheduling change.
   stopped on Busy in the separate pinned-range history read.
   [20-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46314295810)
   · [Native review CI](https://github.com/Thalpy/Mewtual/actions/runs/46314296229).
-- All six focused Windows Remove cases passed at `e849578e`, covering
+- All six focused Remove cases passed on Linux and Windows at `e849578e`, covering
   unentered intent, the legacy Stage-only refusal, the covered pair alone,
   the exact Stage and Archive prefixes, and independent completion from
   intact canonical files beside a damaged copy. The positive recovery
   cases checked the exact signed archive and repeated cold reopen.
   [Hosted Remove lane](https://github.com/Thalpy/Mewtual/actions/runs/46319362555).
+- At `a4cee200`, the corrected Linux 20-member fixture joined all 19 members
+  and then stopped on Busy during contact sharing. Windows stopped when
+  the oldest member selected epoch 16 about 2.3 seconds after its cutoff.
+  Linux passed the native review lane. Windows passed 11 of 12, including
+  the cold Join's pinned history read. The Windows nested-history case
+  still missed the cutoff.
+  [20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46320184163)
+  · [Native review rerun](https://github.com/Thalpy/Mewtual/actions/runs/46320185547).
+- Both focused Windows App tests passed at `6fe5169c`. The Remove case
+  exhausted the output pool before Header Attempt and then selected the
+  same Remove. The relay case preserved an equal-byte substituted file,
+  refused to reply, and returned the exact signed Edit after restoration
+  and a fresh request. The Windows native nested case then selected all
+  four originals before the same deadline with live gossip parked.
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, rollback compatibility and independent two-device

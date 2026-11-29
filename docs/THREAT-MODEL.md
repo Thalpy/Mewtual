@@ -351,6 +351,8 @@ canonical file keeps its identity and must match a prefix of the verified
 bytes. Complete canonical files can prove themselves independently of the
 copy. Cleanup of a held copy is optional after both canonical files and
 their selection are durable. A damaged or substituted copy is preserved.
+Both writers reserve capacity for these exact outputs before covering the
+Header Attempt. Quota pressure can defer the SDK outcome before signing.
 
 For fully staged membership, startup checks
 the named parent, archive, stage and each journal record against their
