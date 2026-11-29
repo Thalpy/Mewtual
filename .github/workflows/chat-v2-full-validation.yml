@@ -372,6 +372,7 @@ jobs:
               cases = [
                   ('native-governing-order', 'server_table::tests::joined_governing_request_keeps_its_queue_position_or_retires', 1),
                   ('native-governing-survivor', 'native_text::tests::chat_bubbles::governing::native_text_joined_governing_bridge_keeps_the_original_request_through_contention', 1),
+                  ('native-discovery-fifo', 'native_text::tests::chat_bubbles::governing::native_text_discovery_yields_before_preparing_the_tcp_probe', 1),
               ]
           elif scope == 'native-join':
               cases.insert(0, ('native-join-dispatch', 'native_text_connected_join_', 5))

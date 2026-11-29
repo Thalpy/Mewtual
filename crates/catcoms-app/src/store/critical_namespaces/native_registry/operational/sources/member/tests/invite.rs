@@ -4424,13 +4424,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     let (discover_b, mut requests_b) = recovered_row().open_member_discovery(&selection, &fresh).unwrap();
                     let confirmed_at = 90;
                     assert!(!discover_c.can_defer_probe(peer, confirmed_at));
+                    assert!(third_row().refresh_discovery_card(&third_selection, &discover_b, &fresh).is_err());
+                    assert!(third_row().prepare_discovery_probe(&third_selection, &discover_b, peer, fresh.clone(), &mut third_rng).is_err());
+                    third_row().refresh_discovery_card(&third_selection, &discover_c, &fresh).unwrap();
                     recovered_row().refresh_discovery_card(&selection, &discover_b, &fresh).unwrap();
-                    assert!(third_row().prepare_refreshed_discovery_probe(
-                        &third_selection, &discover_b, peer, fresh.clone(), &mut third_rng,
-                    ).unwrap().is_none(), "another row's card must be refused before preparation");
-                    let probe = third_row().prepare_refreshed_discovery_probe(
-                        &third_selection, &discover_c, peer, fresh.clone(), &mut third_rng,
-                    ).unwrap().expect("one preparation refreshes its empty card and builds the probe");
+                    let probe = third_row().prepare_discovery_probe(&third_selection, &discover_c, peer, fresh.clone(), &mut third_rng).unwrap();
                     let serve_probe = async {
                         let incoming = requests_b.next().await.unwrap();
                         recovered_row().serve_discovery_probe(&selection, &discover_b, incoming, fresh.clone(), &mut history_rng).unwrap();

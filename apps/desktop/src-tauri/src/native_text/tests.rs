@@ -51,6 +51,13 @@ pub(super) struct HistoryReplyProbe {
     pub(super) attempts: std::sync::atomic::AtomicUsize,
 }
 
+pub(super) struct DiscoveryTurnProbe {
+    pub(super) peer: catcoms_rt::PeerId,
+    pub(super) refreshed: Arc<BlockingIoBarrier>,
+    pub(super) prepared: AtomicBool,
+    pub(super) verified: Notify,
+}
+
 pub(super) struct PublicationTurnProbe {
     pub(super) before: Arc<AdmissionBarrier>,
     pub(super) queued: Notify,
@@ -979,10 +986,7 @@ fn native_send_request(
 ) -> Reply {
     let mut request = request(window, "1", SECRET);
     request.cmd = "send_message".into();
-    request.body = InvokeBody::Json(
-        serde_json::json!({"server":found["server"],"channel":found["channel"],
-        "expectedContext":found["context"],"retryToken":hex::encode([token;32]),"text":text,"replyTo":null}),
-    );
+    request.body = InvokeBody::Json(native_send_args(found, token, text));
     let (tx, rx) = oneshot::channel();
     let view: &tauri::Webview<MockRuntime> = window.as_ref();
     view.clone().on_message(
@@ -992,6 +996,17 @@ fn native_send_request(
         }),
     );
     rx
+}
+
+fn native_send_args(found: &serde_json::Value, token: u8, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "server": found["server"],
+        "channel": found["channel"],
+        "expectedContext": found["context"],
+        "retryToken": hex::encode([token; 32]),
+        "text": text,
+        "replyTo": null,
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -6287,9 +6302,14 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         *state.native_text.publication_turn_probe.lock().unwrap() = Some(probe.clone());
         probe
     });
-    let send = native_send_request(&joiner_window, &original, 20, member_text);
-    run(&joiner_queue).await;
-    let send = found_value(send.await.unwrap());
+    let send = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&original, 20, member_text),
+    )
+    .await;
     let member_action = send["message_id"].as_str().unwrap();
     assert_eq!(send["ordinal"], "0");
     if let Some(idle) = idle {

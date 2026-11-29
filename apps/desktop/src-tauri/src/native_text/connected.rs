@@ -548,26 +548,73 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
     }
 }
 
+struct GoverningPollCapture {
+    local: tokio::sync::OwnedMutexGuard<()>,
+    prepared: JoinedPreparation,
+    #[cfg(test)]
+    timing: GoverningPollTiming,
+}
+
+#[cfg(test)]
+struct GoverningPollTiming {
+    wait_ms: u64,
+    capture_ms: u64,
+    retried: bool,
+}
+
+#[cfg(test)]
+impl GoverningPollTiming {
+    fn report(&self, source: &Source, outcome: &str, proof_ms: Option<u64>) {
+        eprintln!(
+            "governing poll row {:p}, FIFO wait {} ms, capture {} ms, blocking proof {proof_ms:?} ms, short retry {}, {outcome}",
+            Arc::as_ptr(source.member_work()),
+            self.wait_ms,
+            self.capture_ms,
+            self.retried,
+        );
+    }
+}
+
 /// A poll refused at capture has no route or request yet. Release its local
 /// permit and give the same original row one short chance to prepare.
-async fn capture_governing_poll(
-    state: &AppState,
-    source: &Source,
-) -> Option<(tokio::sync::OwnedMutexGuard<()>, JoinedPreparation, bool)> {
+async fn capture_governing_poll(state: &AppState, source: &Source) -> Option<GoverningPollCapture> {
     let mut scope = source.negative();
     let mut retried = false;
     loop {
+        #[cfg(test)]
+        let wait_start = SystemClock.monotonic_ms();
         let local = source.member_work.foreground(scope.clone()).await?;
-        match source.try_capture_joined(state).await {
+        #[cfg(test)]
+        let capture_start = SystemClock.monotonic_ms();
+        let prepared = source.try_capture_joined(state).await;
+        #[cfg(test)]
+        let timing = GoverningPollTiming {
+            wait_ms: capture_start.saturating_sub(wait_start),
+            capture_ms: SystemClock.monotonic_ms().saturating_sub(capture_start),
+            retried,
+        };
+        match prepared {
             Ok(prepared) if !prepared.0.is_capture_busy_cached() => {
-                return Some((local, prepared, retried));
+                return Some(GoverningPollCapture {
+                    local,
+                    prepared,
+                    #[cfg(test)]
+                    timing,
+                });
             }
-            Err(JoinedCaptureRefusal::Stale) => return None,
+            Err(JoinedCaptureRefusal::Stale) => {
+                drop(local);
+                #[cfg(test)]
+                timing.report(source, "stale", None);
+                return None;
+            }
             Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                drop(local);
+                #[cfg(test)]
+                timing.report(source, "busy", None);
                 if retried {
                     return None;
                 }
-                drop(local);
             }
         }
         #[cfg(test)]
@@ -637,32 +684,54 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             let started = SystemClock.monotonic_ms();
             // Governing progress must survive another worker's periodic
             // local turn. Release local custody before waiting on TCP.
-            let Some((local, (prepared, row), _short_capture)) =
-                capture_governing_poll(&state, source).await
+            let Some(GoverningPollCapture {
+                local,
+                prepared: (prepared, row),
+                #[cfg(test)]
+                timing,
+            }) = capture_governing_poll(&state, source).await
             else {
                 #[cfg(test)]
-                governing_trace(source, "capture", started, "unavailable");
+                governing_trace(source, "poll", started, "unavailable");
                 continue;
             };
             let caller = source.negative();
+            #[cfg(test)]
+            let prepare_start = SystemClock.monotonic_ms();
             if prepared.can_defer_governing_poll(&row, &caller) {
                 drop(local);
                 #[cfg(test)]
-                governing_trace(source, "prepare", started, "no governing route");
+                {
+                    timing.report(source, "no governing route", None);
+                    governing_trace(source, "prepare", prepare_start, "no governing route");
+                }
                 continue;
             }
             let prepared = tauri::async_runtime::spawn_blocking(move || {
                 let _local = local;
-                prepared.prepare_governing_exchange(&row, caller)
+                #[cfg(test)]
+                let proof_start = SystemClock.monotonic_ms();
+                let result = prepared.prepare_governing_exchange(&row, caller);
+                #[cfg(test)]
+                let result = (
+                    result,
+                    SystemClock.monotonic_ms().saturating_sub(proof_start),
+                );
+                result
             })
             .await;
+            #[cfg(test)]
+            let prepared = prepared.map(|(result, proof_ms)| {
+                timing.report(source, "proof returned", Some(proof_ms));
+                result
+            });
             let Ok(Ok(exchange)) = prepared else {
                 #[cfg(test)]
-                governing_trace(source, "prepare", started, prepared);
+                governing_trace(source, "prepare", prepare_start, prepared);
                 continue;
             };
             #[cfg(test)]
-            governing_trace(source, "prepare", started, "exchange");
+            governing_trace(source, "prepare", prepare_start, "exchange");
             #[cfg(test)]
             let sent = SystemClock.monotonic_ms();
             #[cfg(test)]
@@ -693,7 +762,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                     .unwrap()
                     .take();
                 if let Some(probe) = &probe {
-                    probe.short_capture.store(_short_capture, Ordering::SeqCst);
+                    probe.short_capture.store(timing.retried, Ordering::SeqCst);
                     probe.received.wait_once().await;
                 }
             }

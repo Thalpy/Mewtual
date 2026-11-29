@@ -38,6 +38,12 @@ and the same TCP request returns the exact stored Welcome. The focused
 later-Add recovery and the existing native lock and Welcome retry also
 passed.
 
+The exact first-Add repair case also passed in Linux and Windows CI at
+`bcde10cb`. The separate Linux joined-send fixture panicked when the
+router queued no request. Its log omitted the immediate response. The
+fixture now checks that response, retries only Busy with the same token,
+and still requires the same send receipt and publication wake.
+
 ## Chat V2 discovery and empty outbox scheduling
 
 A paid joined-history reply or staged replay keeps its original deadline
@@ -48,12 +54,13 @@ passed with the real metadata slot held on top of the existing FIFO
 wait barrier. It checked that the original request was reused and that
 the signed history was archived before any live gossip could supply it.
 
-The native discovery worker uses one row admission to refresh its signed
-card and prepare an exact probe. The signing cut retires before route
-capture. The probe still checks the current head, session and connection.
-Both Windows App TCP fixtures passed with an empty requester cache. They
-refused a discovery session from another row and recovered the exact
-signed original from the eligible holder.
+The native discovery worker refreshes its signed card and prepares its
+probe in separate row turns. The two operations each check the actual
+selected storage, so retaining a single permit over both kept waiting
+membership and history work behind both reads. The probe checks the
+current head, session and connection on its own turn. App TCP tests
+cover discovery from an empty requester cache, refusing another row's
+session and recovering the exact signed original from an eligible holder.
 
 A joined worker that has checked its outbox and found no debt can skip
 the wake from an Add. Only the already paid scan sets this hint on the
@@ -67,6 +74,11 @@ At `37c8708a`, both operating systems missed the five-client bridge and
 nested-history deadlines. The five-client bridge had passed on both at
 `ba3c9619`. The 20- and 50-member runs still stopped before partition
 during governing catch-up, in attempts to advance to epoch 7 or 8.
+Focused test traces now record FIFO wait, native capture and blocking
+preparation separately from transport response time.
+The Windows native TCP test proved a queued operation enters between
+refresh and probe preparation. After releasing that turn it required
+the signed reply from the original peer.
 
 The Windows native join regression passed at ba3c9619. It recovered the
 original joined row, returned the same saved receipt after reopen and

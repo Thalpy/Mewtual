@@ -110,6 +110,41 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             cursor.complete();
             continue;
         }
+        #[cfg(test)]
+        let probe_observer = state
+            .native_text
+            .join_discovery_turn_probe
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|probe| probe.peer == peer);
+        #[cfg(test)]
+        let refresh_observer = probe_observer.clone();
+        // Release the local permit after refreshing the card. Preparing the
+        // probe performs a second checked read and takes its own FIFO turn,
+        // so an already waiting membership or history operation can run.
+        let Some(local) = source.member_work().foreground(scope.clone()).await else {
+            return;
+        };
+        let Some((prepared, row)) = source.capture_joined(state).await else {
+            continue;
+        };
+        let caller = source.negative();
+        let original = session.clone();
+        let Ok(Ok(())) = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            let result = prepared.refresh_discovery_card(&row, &original, &caller);
+            #[cfg(test)]
+            if let Some(observer) = refresh_observer.filter(|_| result.is_ok()) {
+                observer.refreshed.wait_once();
+            }
+            result
+        })
+        .await
+        else {
+            continue;
+        };
+
         let Some(local) = source.member_work().foreground(scope.clone()).await else {
             return;
         };
@@ -118,20 +153,20 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         };
         let original = session.clone();
         let caller = source.negative();
+        #[cfg(test)]
+        let preparation_observer = probe_observer.clone();
         let prepared = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            prepared.prepare_refreshed_discovery_probe(
-                &row,
-                &original,
-                peer,
-                caller,
-                &mut OsCryptoRng,
-            )
+            #[cfg(test)]
+            if let Some(observer) = preparation_observer {
+                observer.prepared.store(true, Ordering::SeqCst);
+            }
+            prepared.prepare_discovery_probe(&row, &original, peer, caller, &mut OsCryptoRng)
         })
         .await;
         let probe = match prepared {
-            Ok(Ok(Some(probe))) => probe,
-            Ok(Ok(None) | Err(V2MemberSaveRefusal::Busy)) => continue,
+            Ok(Ok(probe)) => probe,
+            Ok(Err(V2MemberSaveRefusal::Busy)) => continue,
             Ok(Err(_)) => {
                 cursor.complete();
                 continue;
@@ -158,7 +193,7 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         };
         let original = session.clone();
         let caller = source.negative();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _accepted = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             prepared.accept_discovery_reply(
                 &row,
@@ -169,6 +204,10 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             )
         })
         .await;
+        #[cfg(test)]
+        if let Some(observer) = probe_observer.filter(|_| matches!(_accepted, Ok(Ok(())))) {
+            observer.verified.notify_one();
+        }
     }
 }
 

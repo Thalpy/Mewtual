@@ -15,7 +15,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     }
 
     pub(super) fn sign_contact_for_selected_head(
-        &self,
+        self,
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
     ) -> Result<([u8; V2_MEMBER_CONTACT_BYTES], (OwnerHeaderId, u64)), V2MemberSaveRefusal> {

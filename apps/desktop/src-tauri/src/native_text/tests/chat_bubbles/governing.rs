@@ -11,6 +11,61 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
     desktop
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Discovery row fairness";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let left = join_desktop(&founder, &root.path().join("left"), group).await;
+    let right = join_desktop(&founder, &root.path().join("right"), group).await;
+    left.await_epoch("left", 2).await;
+    let expected = right.share().await;
+    founder.close().await;
+
+    let state = left.app.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let work = joined_work(&state, left.row["server"].as_u64().unwrap()).await;
+    let scope = keep_session::current(&state, generation).unwrap();
+    let (refreshed, release) = BlockingIoBarrier::new();
+    let probe = Arc::new(DiscoveryTurnProbe {
+        peer: expected.peer,
+        refreshed,
+        prepared: AtomicBool::new(false),
+        verified: Notify::new(),
+    });
+    *state.native_text.join_discovery_turn_probe.lock().unwrap() = Some(probe.clone());
+    left.open_bridge_route(&expected).await;
+    timeout(LOCAL_SELECTION, probe.refreshed.arrived.notified())
+        .await
+        .expect("the actual signed card refreshed while holding the original row");
+
+    let mut competing = Box::pin(work.foreground(scope));
+    pending_once(competing.as_mut()).await;
+    drop(release);
+    let permit = timeout(LOCAL_SELECTION, competing).await.unwrap().unwrap();
+    assert!(
+        !probe.prepared.load(Ordering::SeqCst),
+        "the already queued row operation enters before any discovery probe is prepared"
+    );
+    drop(permit);
+    timeout(LOCAL_SELECTION, probe.verified.notified())
+        .await
+        .expect("normal signed discovery finished on the permitted TCP link");
+    state
+        .native_text
+        .join_discovery_turn_probe
+        .lock()
+        .unwrap()
+        .take();
+    assert!(probe.prepared.load(Ordering::SeqCst));
+    drop(state);
+    left.close().await;
+    right.close().await;
+}
+
 async fn exchange(
     desktop: &Desktop,
 ) -> Result<NativeTextJoinedGoverningExchange, V2MemberSaveRefusal> {
