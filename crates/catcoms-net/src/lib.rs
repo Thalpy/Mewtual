@@ -5535,10 +5535,20 @@ impl Actor {
                         _ => None,
                     };
                     let (native_slot, service) = if let Some(dedicated) = dedicated {
-                        let Some((permit, authority)) =
-                            dedicated.and_then(native_chat_join::try_reserve)
-                        else {
-                            return;
+                        let reserved = dedicated
+                            .ok_or(native_chat_join::ReserveRefusal::Unattached)
+                            .and_then(native_chat_join::try_reserve);
+                        let (permit, authority) = match reserved {
+                            Ok(reserved) => reserved,
+                            Err(_reason) => {
+                                #[cfg(feature = "native-chat-test-hooks")]
+                                if kind == Some(CHAT_V2_GOVERNING_KIND) {
+                                    eprintln!(
+                                        "native governing ingress refused {from:?}: {_reason:?}"
+                                    );
+                                }
+                                return;
+                            }
                         };
                         (Some(permit), Some(authority))
                     } else {
@@ -5553,6 +5563,13 @@ impl Actor {
                         &self.delivery_budget
                     };
                     let Some(credit) = budget.charge_request(request.len(), from, kind) else {
+                        drop((native_slot, service));
+                        #[cfg(feature = "native-chat-test-hooks")]
+                        if kind == Some(CHAT_V2_GOVERNING_KIND) {
+                            eprintln!(
+                                "native governing ingress lacked delivery credit for {from:?}"
+                            );
+                        }
                         tracing::trace!(?from, kind = ?request.first(), bytes = request.len(),
                             "inbound request refused before application delivery");
                         return;

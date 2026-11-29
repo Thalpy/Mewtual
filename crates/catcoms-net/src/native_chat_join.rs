@@ -169,18 +169,39 @@ impl NativeChatJoinRequests {
     }
 }
 
+#[derive(Debug)]
+pub(super) enum ReserveRefusal {
+    Contended,
+    Unattached,
+    Retired,
+    Revoked,
+    Full,
+    Closed,
+}
+
 pub(super) fn try_reserve(
     slot: &Slot,
-) -> Option<(mpsc::OwnedPermit<TransportEvent>, Arc<dyn RequestAuthority>)> {
+) -> Result<(mpsc::OwnedPermit<TransportEvent>, Arc<dyn RequestAuthority>), ReserveRefusal> {
+    use ReserveRefusal as Refusal;
     let (queue, epoch) = {
-        let slot = slot.subscription.try_lock().ok()?;
-        let current = slot.as_ref()?;
-        (current.queue.clone(), current.epoch.upgrade()?)
+        let slot = slot.subscription.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => Refusal::Contended,
+            TryLockError::Poisoned(_) => Refusal::Closed,
+        })?;
+        let current = slot.as_ref().ok_or(Refusal::Unattached)?;
+        (
+            current.queue.clone(),
+            current.epoch.upgrade().ok_or(Refusal::Retired)?,
+        )
     };
     if !epoch.authorized() {
-        return None;
+        return Err(Refusal::Revoked);
     }
-    Some((queue.try_reserve_owned().ok()?, epoch))
+    let permit = queue.try_reserve_owned().map_err(|error| match error {
+        mpsc::error::TrySendError::Full(_) => Refusal::Full,
+        mpsc::error::TrySendError::Closed(_) => Refusal::Closed,
+    })?;
+    Ok((permit, epoch))
 }
 
 #[cfg(test)]
@@ -217,6 +238,34 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(8), future)
             .await
             .unwrap()
+    }
+
+    #[test]
+    fn governing_ingress_distinguishes_queue_pressure_from_retirement() {
+        let slot = Arc::new(Slot::governing());
+        assert!(matches!(
+            try_reserve(&slot),
+            Err(ReserveRefusal::Unattached)
+        ));
+        let held = slot.subscription.lock().unwrap();
+        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Contended)));
+        drop(held);
+
+        let (cancel, signal) = watch::channel(false);
+        let receiver = NativeChatJoinIngress(Arc::downgrade(&slot))
+            .try_attach(Arc::new(Current(Some(RequestCancellation::new(
+                signal, None,
+            )))))
+            .unwrap();
+        let first = try_reserve(&slot).unwrap();
+        let second = try_reserve(&slot).unwrap();
+        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Full)));
+        drop(first);
+        let replacement = try_reserve(&slot).unwrap();
+        cancel.send(true).unwrap();
+        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Revoked)));
+        drop((replacement, second, receiver));
+        assert!(matches!(try_reserve(&slot), Err(ReserveRefusal::Retired)));
     }
 
     #[tokio::test]

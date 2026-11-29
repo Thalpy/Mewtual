@@ -218,11 +218,24 @@ reply in the nested history test after selecting the other expected changes.
 
 At `e40c94dc`, both Linux scale cases received repeated NoResponse on
 the oldest row despite a working TCP route. The worker itself stayed at
-epoch 18 or 15, respectively. Its target was epoch 19 or 16. Both Windows
-cases stopped on the original Welcome wait at about ten seconds. The
-founder's last observed handler in the 20-member case started after
-queueing and took 7.3 seconds before cancellation. All four runs stopped
-before the partition history check.
+epoch 18 or 15, respectively. Its target was epoch 19 or 16. Windows 20
+reported NoResponse and Windows 50 reported Timeout on the original
+Welcome exchange at about ten seconds. The founder's last observed
+handler in the 20-member case started after queueing and took 7.3
+seconds before cancellation. All four runs stopped before the partition
+history check.
+
+The founder checks the cached current governing tip again after gaining
+the original row permit. A poll already proved current can leave without
+another disk read. A genuinely older poll still uses the original checked
+reply path. The opt-in native test trace distinguishes an unavailable
+receiver, a full ingress queue and delivery-credit refusal. Warm Add
+selection keeps the first durable Stage and Archive cover and removes a
+second read of each inside the final guard. The exact response, stage,
+archive and post-rename proofs are still required.
+The focused Windows App run passed the signed history write-admission
+case and the next governing Add on the original row. The Net queue
+classification and two-peer TCP custody cases passed in the same run.
 
 The Linux five-client history lane passed at `43b193e2`. The Windows
 five-client bridge missed one signed original after fetching two of

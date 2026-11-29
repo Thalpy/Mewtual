@@ -1671,11 +1671,14 @@ async fn serve_governing<R: tauri::Runtime>(
         if !responder.is_current() {
             continue;
         }
-        if source.selection.founder().is_some_and(|original| {
-            !source.scope.is_cancelled() && original.is_at_cached_governing_tip(proto, &data)
-        }) {
+        let at_tip = || {
+            source.selection.founder().is_some_and(|original| {
+                !source.scope.is_cancelled() && original.is_at_cached_governing_tip(proto, &data)
+            })
+        };
+        if at_tip() {
             #[cfg(test)]
-            governing_trace(source, "founder tip", started, "no successor");
+            governing_trace(source, "founder tip", started, (_requester, "no successor"));
             continue;
         }
         #[cfg(test)]
@@ -1709,6 +1712,20 @@ async fn serve_governing<R: tauri::Runtime>(
             governing_trace(source, "founder row wait", started, "row retired");
             continue;
         };
+        // The warm runtime may have been loaned out when the request was
+        // dequeued. Recheck this suppression-only observation now that this
+        // request owns the original row, before entering another disk proof.
+        if at_tip() {
+            drop(local);
+            #[cfg(test)]
+            governing_trace(
+                source,
+                "founder tip after wait",
+                started,
+                (_requester, "no successor"),
+            );
+            continue;
+        }
         #[cfg(test)]
         governing_trace(source, "founder permit", started, "admitted");
         #[cfg(test)]

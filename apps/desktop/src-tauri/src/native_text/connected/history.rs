@@ -1531,6 +1531,7 @@ async fn resume_entry(
         #[cfg(test)]
         {
             drop(_permit);
+            drop(original);
             eprintln!(
                 "chat history row {local:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, result {:?}",
                 checked_at.saturating_sub(selection_started),

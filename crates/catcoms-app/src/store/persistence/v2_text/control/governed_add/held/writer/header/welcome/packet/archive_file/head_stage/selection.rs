@@ -38,7 +38,10 @@ impl PreparedGovernedAddFence {
         let parent_is_selected = current.frame.as_slice() == prior.head_frame;
         let (context, before_head, before_archive) = (prior.context, prior.head, prior.archive);
         if parent_is_selected {
-            self.cover_head_stage(guard, selected)?;
+            // The install caller covered both files before preparing the
+            // Core child. Reprove the original response here. The exact
+            // archive and stage checks below require that covered pair.
+            self.cover_response(guard, selected)?;
         }
         let stage = &self.held.welcome_paths.head_stage;
         let archive = self
@@ -68,6 +71,7 @@ impl PreparedGovernedAddFence {
         archive.record.require_covered(&archive.path)?;
         if parent_is_selected {
             head.record.require_covered(stage)?;
+            guard.validate_source_only()?;
             select_governed_head(
                 guard,
                 stage,
