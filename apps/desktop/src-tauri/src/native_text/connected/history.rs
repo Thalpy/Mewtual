@@ -1424,11 +1424,11 @@ async fn with_row_until<T: Send + 'static>(
             };
             match captured {
                 Ok((original, row)) => return Some((permit, original, row)),
-                Err(JoinedCaptureRefusal::TableBusy) => {
+                Err(JoinedCaptureRefusal::TableBusy | JoinedCaptureRefusal::Busy) => {
                     drop(permit);
                     #[cfg(test)]
                     {
-                        admission_step = "retrying a busy server table";
+                        admission_step = "retrying a busy original row capture";
                     }
                     SystemClock.sleep(REPLAY_TURN).await;
                 }

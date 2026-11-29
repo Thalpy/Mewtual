@@ -62,7 +62,58 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     run(&founder.queue).await;
     founder.row = found_value(found.await.unwrap());
 
-    let bridge = join_desktop(&founder, &root.join("bridge"), group).await;
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let mut bridge = Desktop::unlock(&root.join("bridge"), None).await;
+    let bridge_state = bridge.app.state::<AppState>();
+    let bridge_startup = AdmissionBarrier::new();
+    *bridge_state.native_text.join_startup_edge.lock().unwrap() = Some(bridge_startup.clone());
+    let join = invite_command(
+        &bridge.window,
+        "join_server",
+        json!({"inviteHex":invite,"approvedHost":"127.0.0.1","displayName":"Member",
+               "serverName":group,"isDm":false,"allowSwitchboards":false}),
+    );
+    let join_task = tokio::spawn(run(&bridge.queue));
+    bridge.row = found_value(timeout(LOCAL_SELECTION, join).await.unwrap().unwrap());
+    timeout(LOCAL_SELECTION, bridge_startup.arrived.notified())
+        .await
+        .unwrap();
+
+    // The installed row's workers are parked. Leave its command exactly
+    // in the original UI generation while the physical or UI slot is busy.
+    let contact = || {
+        invite_command(
+            &bridge.window,
+            "share_native_chat_contact",
+            json!({"server":bridge.row["server"],"expectedContext":bridge.row["context"]}),
+        )
+    };
+    let share = contact();
+    let queued = run(&bridge.queue);
+    let mut filler = Vec::new();
+    while let Ok(credit) = bridge_state.native_text.ui_budget.prepare() {
+        filler.push(credit);
+    }
+    queued.await;
+    assert!(matches!(
+        share.await.unwrap(),
+        tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(membership::BUSY)
+    ));
+    drop(filler);
+
+    let occupied = hold_vault_metadata(&bridge_state).await;
+    let share = contact();
+    run(&bridge.queue).await;
+    assert!(matches!(
+        share.await.unwrap(),
+        tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(membership::BUSY)
+    ));
+    drop(occupied);
+    bridge.share().await;
+    bridge_startup.release.notify_one();
+    join_task.await.unwrap();
     let lagging_path = root.join("offline");
     let lagging = join_desktop(&founder, &lagging_path, group).await;
     let common = bridge.await_epoch("bridge before disconnection", 2).await;

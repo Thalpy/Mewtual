@@ -31,6 +31,16 @@ authorization. The focused Windows TCP test passed with the valid, wrong
 and previous-tip controls, exact successor delivery and solo recovery.
 The effect on the 20- and 50-member runs is pending.
 
+Native member commands now distinguish temporary UI credit, registry,
+server-table and physical metadata contention from lock or row replacement.
+Join and preview keep their original bounded retry, and exact relay work
+can wait for the same original source while its request is live. Local
+Windows tests passed with an actual held UI registry and after exhausting
+the live contact command's UI credits and holding its metadata slot. The
+same unlocked row then shared its contact, served the exact TCP successor
+and recovered it after a solo reopen. The earlier hosted Windows run
+had stopped at the contact command's false session-change message.
+
 ## Recover missed founder originals on the original connection
 
 The disabled native Chat V2 founder can prove its selected Founder

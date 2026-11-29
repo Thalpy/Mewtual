@@ -238,11 +238,12 @@ pub(super) async fn capture_with_retry<T: JoinCapture>(
         if account.is_cancelled() {
             return Err(listing::STALE.to_owned());
         }
-        let original = capture_once(state, generation, target, &capture).await?;
-        if !original.is_capture_busy() {
-            return Ok(original);
+        match capture_once(state, generation, target, &capture).await {
+            Ok(original) if !original.is_capture_busy() => return Ok(original),
+            Ok(_) => {}
+            Err(error) if [BUSY, founding::BUSY].contains(&error.as_str()) => {}
+            Err(error) => return Err(error),
         }
-        drop(original);
         if SystemClock.monotonic_ms() >= deadline {
             return Err(busy.to_owned());
         }
@@ -265,10 +266,14 @@ pub(super) async fn capture_once<T>(
         state
             .native_text
             .sources
-            .capture_join(store, |sources, vault| {
-                let command = vault
-                    .bind_native_source_command(&mut ui)
-                    .map_err(|_| listing::STALE)?;
+            .capture_join(store, BUSY, |sources, vault| {
+                let command =
+                    vault
+                        .bind_native_source_command(&mut ui)
+                        .map_err(|error| match error {
+                            AppError::ChatV2RegistryBusy => BUSY,
+                            _ => listing::STALE,
+                        })?;
                 output = Some(capture(sources, command));
                 Ok(())
             })
@@ -346,14 +351,17 @@ async fn complete(
             invocation.generation,
             &invocation.target,
             |store, _| {
-                state.native_text.sources.capture_join(store, |sources, _| {
-                    work = Some(
-                        sources
-                            .capture_join_installation(&mut delivery, &mut inputs)
-                            .map_err(|_| FAILED)?,
-                    );
-                    Ok(())
-                })
+                state
+                    .native_text
+                    .sources
+                    .capture_join(store, BUSY, |sources, _| {
+                        work = Some(
+                            sources
+                                .capture_join_installation(&mut delivery, &mut inputs)
+                                .map_err(|_| FAILED)?,
+                        );
+                        Ok(())
+                    })
             },
         )
         .await?;

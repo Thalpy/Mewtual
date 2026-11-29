@@ -12,7 +12,7 @@ use tauri::ipc::InvokeResponseBody;
 type Preparation = NativeTextCreationPreparation<catcoms_net::MeshService, OsCryptoRng>;
 type CreationBudget = NativeTextCreationBudget<catcoms_net::MeshService, OsCryptoRng>;
 type CreationJob = NativeTextCreationJob<catcoms_net::MeshService, OsCryptoRng>;
-const BUSY: &str = "Chat setup is busy. Retry with the same request.";
+pub(super) const BUSY: &str = "Chat setup is busy. Retry with the same request.";
 const SUPERSEDED: &str = "Chat setup was interrupted. Retry with the same request.";
 
 struct Intent {
@@ -286,7 +286,14 @@ pub(super) async fn ui_capture(
         .map_err(|_| SUPERSEDED)?;
     let mut observation = None;
     with_current_vault(state, generation, target, |_, vault| {
-        observation = Some(vault.admit_ui(&mut candidate).map_err(|_| SUPERSEDED)?);
+        observation = Some(
+            vault
+                .admit_ui(&mut candidate)
+                .map_err(|error| match error {
+                    catcoms_app::AppError::ChatV2RegistryBusy => BUSY,
+                    _ => SUPERSEDED,
+                })?,
+        );
         Ok(())
     })
     .await?;

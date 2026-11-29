@@ -69,6 +69,33 @@ fn retired(owner: &UiAdmissionOwner, generation: u64) -> RetirementBatch {
 }
 
 #[test]
+fn current_ui_capture_can_retry_registry_contention_without_unlocking() {
+    let f = Fixture::new();
+    let original = f.capture();
+    let mut retry = f.candidate();
+    let lock = f.owner.registry.state.lock().unwrap();
+    assert!(matches!(
+        f.owner.admit(&mut retry),
+        Err(AppError::ChatV2RegistryBusy)
+    ));
+    assert!(matches!(
+        f.owner.require_capture(&original),
+        Err(AppError::ChatV2RegistryBusy)
+    ));
+    drop(lock);
+    let retried = f.owner.admit(&mut retry).unwrap();
+    f.owner.require_capture(&retried).unwrap();
+
+    f.requested.store(true, SeqCst);
+    let lock = f.owner.registry.state.lock().unwrap();
+    assert!(f
+        .owner
+        .require_capture(&original)
+        .is_err_and(|error| { !matches!(error, AppError::ChatV2RegistryBusy) }));
+    drop(lock);
+}
+
+#[test]
 fn original_drain_observer_requires_closed_and_zero_even_after_batch_is_dropped() {
     let f = Fixture::new();
     let capture = f.capture();

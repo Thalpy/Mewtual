@@ -12,7 +12,7 @@ use catcoms_rt::{
 };
 use std::sync::{
     atomic::{AtomicBool, AtomicU64},
-    Mutex, Weak,
+    Mutex, TryLockError, Weak,
 };
 
 const GENERATIONS: usize = 32;
@@ -198,6 +198,7 @@ impl UiAdmissionOwner {
         }
         let result = match self.registry.state.try_lock() {
             Ok(mut state) => self.admit_under_registry(candidate, &mut state),
+            Err(TryLockError::WouldBlock) => return Err(AppError::ChatV2RegistryBusy),
             Err(error) => {
                 drop(error);
                 None
@@ -288,6 +289,7 @@ impl UiAdmissionOwner {
                     && Arc::ptr_eq(&slot.record, &capture.record)
                     && self.binding.is_current(capture.expected)
             }),
+            Err(TryLockError::WouldBlock) => return Err(AppError::ChatV2RegistryBusy),
             Err(error) => {
                 drop(error);
                 false

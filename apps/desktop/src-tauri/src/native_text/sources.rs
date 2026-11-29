@@ -181,13 +181,16 @@ impl Controller {
         if output.is_some() {
             return Err(listing::STALE);
         }
-        self.capture_join(store, |sources, vault| {
+        self.capture_join(store, membership::BUSY, |sources, vault| {
             if !selection.is_current_cached() || !selection.is_from_original_vault_cached(vault) {
                 return Err(listing::STALE);
             }
             let command = vault
                 .bind_native_source_command(ui)
-                .map_err(|_| listing::STALE)?;
+                .map_err(|error| match error {
+                    catcoms_app::AppError::ChatV2RegistryBusy => membership::BUSY,
+                    _ => listing::STALE,
+                })?;
             *output = Some(sources.capture_joined_selection(command));
             Ok(())
         })
@@ -196,9 +199,13 @@ impl Controller {
     pub(super) fn capture_join(
         &self,
         store: &Option<MountedVault>,
+        busy: &'static str,
         capture: impl FnOnce(&Sources, &NativeTextVault) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let record = self.record.try_lock().map_err(|_| listing::STALE)?;
+        let record = self.record.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => busy,
+            std::sync::TryLockError::Poisoned(_) => listing::STALE,
+        })?;
         if record.phase != Phase::Live || self.boot.is_closed_cached() {
             return Err(listing::STALE);
         }

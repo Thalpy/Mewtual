@@ -247,10 +247,7 @@ async fn perform(
         .await
         .map_err(|_| FAILED)?;
     }
-    let (prepared, selection) = source
-        .try_capture_joined(state)
-        .await
-        .map_err(joined_capture_refusal)?;
+    let (prepared, selection) = capture_joined_command(state, source).await?;
     if let Operation::RememberFounder(raw, host) = operation {
         let gesture = founder_gesture.ok_or(listing::STALE)?;
         let attempt = tauri::async_runtime::spawn_blocking(move || {
@@ -279,10 +276,7 @@ async fn perform(
             .foreground(caller.clone())
             .await
             .ok_or(listing::STALE)?;
-        let (prepared, selection) = source
-            .try_capture_joined(state)
-            .await
-            .map_err(joined_capture_refusal)?;
+        let (prepared, selection) = capture_joined_command(state, source).await?;
         let commit = contact_commit(state, source, &caller)?;
         tauri::async_runtime::spawn_blocking(move || {
             let (_local, _commit) = (local, commit);
@@ -326,10 +320,7 @@ async fn perform(
                 .foreground(caller.clone())
                 .await
                 .ok_or(listing::STALE)?;
-            let (prepared, selection) = source
-                .try_capture_joined(state)
-                .await
-                .map_err(joined_capture_refusal)?;
+            let (prepared, selection) = capture_joined_command(state, source).await?;
             let commit = contact_commit(state, source, &caller)?;
             tauri::async_runtime::spawn_blocking(move || {
                 let (_local, _commit) = (local, commit);
@@ -405,9 +396,25 @@ fn contact_commit(
     Ok(commit)
 }
 
+async fn capture_joined_command(
+    state: &AppState,
+    source: &connected::Source,
+) -> Result<connected::JoinedPreparation, &'static str> {
+    let captured = source
+        .try_capture_joined(state)
+        .await
+        .map_err(joined_capture_refusal)?;
+    // The preparation still owns the paid UI observation when the physical
+    // metadata slot was busy. Don't ask it to enter a signing cut.
+    if captured.0.is_capture_busy_cached() {
+        return Err(BUSY);
+    }
+    Ok(captured)
+}
+
 fn joined_capture_refusal(error: connected::JoinedCaptureRefusal) -> &'static str {
     match error {
-        connected::JoinedCaptureRefusal::TableBusy => BUSY,
+        connected::JoinedCaptureRefusal::TableBusy | connected::JoinedCaptureRefusal::Busy => BUSY,
         connected::JoinedCaptureRefusal::Stale => listing::STALE,
     }
 }

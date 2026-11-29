@@ -20,6 +20,7 @@ pub(super) type JoinedPreparation = (
 );
 
 pub(super) enum JoinedCaptureRefusal {
+    Busy,
     TableBusy,
     Stale,
 }
@@ -172,7 +173,7 @@ impl Source {
         &self,
         state: &AppState,
     ) -> Result<JoinedPreparation, JoinedCaptureRefusal> {
-        use JoinedCaptureRefusal::{Stale, TableBusy};
+        use JoinedCaptureRefusal::{Busy, Stale, TableBusy};
         let server_table::NativeSelection::Joined(row) = &self.selection else {
             return Err(Stale);
         };
@@ -182,7 +183,7 @@ impl Source {
         let mut ui = Some(
             founding::ui_capture(state, self.generation, &self.target)
                 .await
-                .map_err(|_| Stale)?,
+                .map_err(|error| if error == founding::BUSY { Busy } else { Stale })?,
         );
         let mut output = None;
         {
@@ -200,7 +201,13 @@ impl Source {
                 .native_text
                 .sources
                 .capture_joined_member(&store, &mut ui, row, &mut output)
-                .map_err(|_| Stale)?;
+                .map_err(|error| {
+                    if error == membership::BUSY {
+                        Busy
+                    } else {
+                        Stale
+                    }
+                })?;
         }
         Ok((output.ok_or(Stale)?, row.clone()))
     }
@@ -376,6 +383,7 @@ async fn attach_joined_dependency_provider(
                 #[cfg(test)]
                 state.native_text.join_startup_table_busy.notify_one();
             }
+            Err(JoinedCaptureRefusal::Busy) => {}
             Err(JoinedCaptureRefusal::Stale) => return None,
         }
         // Each failed attempt has returned all original guards and payment.
@@ -844,10 +852,10 @@ async fn capture_admitted_joined_request(
         match prepared {
             Ok(prepared) => return Some((local, prepared)),
             Err(JoinedCaptureRefusal::Stale) => return None,
-            Err(JoinedCaptureRefusal::TableBusy) => {
+            Err(_refusal @ (JoinedCaptureRefusal::TableBusy | JoinedCaptureRefusal::Busy)) => {
                 drop(local);
                 #[cfg(test)]
-                {
+                if matches!(_refusal, JoinedCaptureRefusal::TableBusy) {
                     let probe = if probe_dependency {
                         &state.native_text.join_dependency_table_busy
                     } else {
