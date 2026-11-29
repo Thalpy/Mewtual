@@ -248,6 +248,34 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         responder: Responder,
         caller: RequestCancellation,
     ) -> Result<(), V2MemberSaveRefusal> {
+        self.serve_connected_join_request_retaining(proto, wire, &mut Some(responder), caller)
+    }
+
+    /// Preserve the original responder only when local preparation is Busy
+    /// and the Join job has not started. The caller may resume once with the
+    /// same wire bytes and original scope. The first admitted job takes the
+    /// responder before any mutation, including its failure paths.
+    pub fn serve_connected_join_request_retaining(
+        self,
+        proto: ProtocolId,
+        wire: &[u8],
+        pending_reply: &mut Option<Responder>,
+        caller: RequestCancellation,
+    ) -> Result<(), V2MemberSaveRefusal> {
+        let result = self.run_connected_join_request(proto, wire, pending_reply, caller);
+        if !matches!(result, Err(V2MemberSaveRefusal::Busy)) {
+            drop(pending_reply.take());
+        }
+        result
+    }
+
+    fn run_connected_join_request(
+        self,
+        proto: ProtocolId,
+        wire: &[u8],
+        pending_reply: &mut Option<Responder>,
+        caller: RequestCancellation,
+    ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if proto != JOIN_PROTOCOL || wire.len() > CHAT_V2_JOIN_REQUEST_MAX_BYTES {
             return Err(Error::Failed);
@@ -255,7 +283,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let body = wire
             .strip_prefix(&[CHAT_V2_JOIN_KIND])
             .ok_or(Error::Failed)?;
-        let waiting = responder.cancellation_authority();
+        let waiting = pending_reply
+            .as_ref()
+            .ok_or(Error::Cancelled)?
+            .cancellation_authority();
         if caller.is_cancelled() || !waiting.authorized() {
             return Err(Error::Cancelled);
         }
@@ -279,6 +310,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             waiting: Some(waiting),
         }));
         let job = self.finish_prepared(keys)?;
+        let responder = pending_reply.take().ok_or(Error::Cancelled)?;
         let delivery = if let Some(packet) = packet {
             let response = job.run_join_request(&packet, [add, header, welcome], &work)?;
             response.encode_delivery_data().map_err(|_| Error::Failed)?

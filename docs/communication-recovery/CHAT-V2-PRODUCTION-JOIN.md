@@ -659,8 +659,10 @@ The founder can then issue the normal removal command for that member.
 A possible SDK Entry without a complete staged child remains open.
 The founder keeps an already admitted TCP Join request when native row
 capture is briefly busy. It releases the local permit before retrying
-under the same request lifetime and native session. The App receives
-the original request once capture succeeds.
+under the same request lifetime and native session. A Busy from App
+preparation can yield once and retry with the same request and responder.
+The first admitted Join job takes the responder before any mutation.
+A failure after that point completes the original attempt.
 
 Add and Remove check the same membership epoch bound as cold replay before
 covering a successor intent. Both writers can select epoch 64.

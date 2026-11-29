@@ -165,8 +165,12 @@ first-Add signed Welcome replay control passed as well.
 An admitted founder Join now keeps its original TCP responder through a
 transient local capture refusal. It releases the row before retrying,
 stops with the original request or native session, and enters the App
-handler once. The focused Windows native test held the actual server
-table and required the signed Welcome from one TCP request.
+job once. The focused Windows native test held the actual server
+table and required the signed Welcome from one TCP request. The
+separate App preparation regression held the real vault metadata
+slot after native capture. It observed pre-entry Busy and got the
+signed Welcome from the same request. The lost-reply transfer
+regression passed in the same run.
 The scale fixture now wakes from the worker's successful apply on the
 exact row, then independently reads the signed Head and epoch from the
 mounted selection. The original deadline still applies. The Windows

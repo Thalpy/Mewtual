@@ -82,6 +82,7 @@ pub(super) struct FounderStartupProbe {
 pub(super) struct FounderJoinCaptureProbe {
     pub(super) before: Arc<AdmissionBarrier>,
     pub(super) busy: Notify,
+    pub(super) before_app: bool,
 }
 
 pub(super) struct FounderGoverningReplyProbe {
@@ -6080,6 +6081,11 @@ async fn native_text_founder_keeps_original_join_during_table_contention() {
     first_add_welcome_retry(FirstWelcomeCase::CaptureBusy).await;
 }
 
+#[tokio::test]
+async fn native_text_founder_keeps_original_join_during_app_preparation_contention() {
+    first_add_welcome_retry(FirstWelcomeCase::AppCaptureBusy).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_preserves_first_add_stage_without_its_archive() {
     first_add_welcome_retry(FirstWelcomeCase::StageOnly).await;
@@ -6089,6 +6095,7 @@ async fn native_text_cold_founder_preserves_first_add_stage_without_its_archive(
 enum FirstWelcomeCase {
     Lock,
     CaptureBusy,
+    AppCaptureBusy,
     Staged,
     StageOnly,
     ColdTransfer,
@@ -6315,25 +6322,35 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         assert_eq!(std::fs::read(&response).unwrap(), original_response);
         return;
     }
-    let original = if matches!(case, FirstWelcomeCase::CaptureBusy) {
+    let captures_contend = matches!(
+        case,
+        FirstWelcomeCase::CaptureBusy | FirstWelcomeCase::AppCaptureBusy
+    );
+    let original = if captures_contend {
+        let before_app = matches!(case, FirstWelcomeCase::AppCaptureBusy);
         let probe = Arc::new(FounderJoinCaptureProbe {
             before: AdmissionBarrier::new(),
             busy: Notify::new(),
+            before_app,
         });
         *state.native_text.founder_join_capture_probe.lock().unwrap() = Some(probe.clone());
-        let release_table = async {
+        let release_pressure = async {
             timeout(Duration::from_secs(4), probe.before.arrived.notified())
                 .await
-                .expect("the original TCP request reached native capture");
-            let table = state.servers.lock().await;
+                .expect("the original TCP request reached its preparation barrier");
+            let (table, metadata) = if before_app {
+                (None, Some(hold_vault_metadata(&state).await))
+            } else {
+                (Some(state.servers.lock().await), None)
+            };
             probe.before.release.notify_one();
             timeout(Duration::from_secs(4), probe.busy.notified())
                 .await
-                .expect("native capture observed the held table");
-            drop(table);
+                .expect("the expected preparation boundary returned Busy");
+            drop((table, metadata));
         };
-        let (reply, ()) = tokio::join!(send(), release_table);
-        reply.expect("the same request receives its Welcome after native contention")
+        let (reply, ()) = tokio::join!(send(), release_pressure);
+        reply.expect("the same request receives its Welcome after local contention")
     } else {
         send().await.unwrap()
     };
@@ -6341,7 +6358,7 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         .validate_first_join_delivery_data(&original)
         .unwrap();
 
-    if matches!(case, FirstWelcomeCase::CaptureBusy) {
+    if captures_contend {
         let close = register_vault_close(&state).await.unwrap();
         sources::close_server_rows(&state, &SystemClock)
             .await

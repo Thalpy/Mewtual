@@ -399,6 +399,7 @@ jobs:
                       ('native-founder-restart', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                       ('native-founder-welcome-retry', 'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock', 1),
                       ('native-founder-join-capture-busy', 'native_text::tests::native_text_founder_keeps_original_join_during_table_contention', 1),
+                      ('native-founder-join-app-busy', 'native_text::tests::native_text_founder_keeps_original_join_during_app_preparation_contention', 1),
                       ('native-founder-first-invite-replay', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join', 1),
                       ('native-founder-first-invite-mint', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join', 1),
                       ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),

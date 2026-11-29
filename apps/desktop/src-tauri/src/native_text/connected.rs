@@ -1426,6 +1426,63 @@ async fn serve_dependencies<R: tauri::Runtime>(
     }
 }
 
+async fn wait_to_retry_join(source: &Source, responder: &catcoms_rt::Responder) -> bool {
+    let mut scope = source.negative();
+    tokio::select! {
+        biased;
+        _ = responder.cancelled() => false,
+        _ = scope.cancelled() => false,
+        _ = SystemClock.sleep(std::time::Duration::from_millis(100)) => true,
+    }
+}
+
+async fn capture_pending_join(
+    state: &AppState,
+    source: &Source,
+    responder: &catcoms_rt::Responder,
+    #[cfg(test)] probe: Option<&super::tests::FounderJoinCaptureProbe>,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, Preparation)> {
+    if !responder.is_current() {
+        return None;
+    }
+    loop {
+        let local = tokio::select! {
+            biased;
+            _ = responder.cancelled() => return None,
+            local = source.member_work.foreground(source.negative()) => local,
+        }?;
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            tokio::select! {
+                biased;
+                _ = responder.cancelled() => return None,
+                _ = probe.before.wait_once() => {}
+            }
+        }
+        let prepared = tokio::select! {
+            biased;
+            _ = responder.cancelled() => return None,
+            prepared = source.try_capture_founder(state) => prepared,
+        };
+        match prepared {
+            Ok(prepared) if responder.is_current() => return Some((local, prepared)),
+            Err(AttachFounder::Contended) => {
+                // Local capture has no App effect. Keep the original
+                // responder while another row operation gets its turn.
+                drop(local);
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.busy.notify_one();
+                }
+                if !wait_to_retry_join(source, responder).await {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
 async fn serve<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     source: &Source,
@@ -1439,10 +1496,10 @@ async fn serve<R: tauri::Runtime>(
         ..
     }) = requests.next().await
     {
-        let state = app.state::<AppState>();
         if !responder.is_current() {
             continue;
         }
+        let state = app.state::<AppState>();
         #[cfg(test)]
         let probe = state
             .native_text
@@ -1450,108 +1507,124 @@ async fn serve<R: tauri::Runtime>(
             .lock()
             .unwrap()
             .take();
-        let captured = loop {
-            let local = tokio::select! {
-                biased;
-                _ = responder.cancelled() => break None,
-                local = source.member_work.foreground(source.negative()) => local,
+        #[cfg(test)]
+        let mut refusal = None;
+        let mut pending = Some(responder);
+        for attempt in 0..2 {
+            let Some(original) = pending.as_ref() else {
+                break;
             };
-            let Some(local) = local else {
-                return;
+            let Some((local, prepared)) = capture_pending_join(
+                &state,
+                source,
+                original,
+                #[cfg(test)]
+                probe.as_deref().filter(|probe| !probe.before_app),
+            )
+            .await
+            else {
+                break;
             };
             #[cfg(test)]
-            if let Some(probe) = &probe {
+            if let Some(probe) = probe.as_ref().filter(|probe| probe.before_app) {
                 tokio::select! {
                     biased;
-                    _ = responder.cancelled() => break None,
+                    _ = original.cancelled() => break,
                     _ = probe.before.wait_once() => {}
                 }
             }
-            let prepared = tokio::select! {
-                biased;
-                _ = responder.cancelled() => break None,
-                prepared = source.try_capture_founder(&state) => prepared,
+            let scope = source.negative();
+            let body = data.clone();
+            #[cfg(test)]
+            let attempt_refusal = {
+                if attempt == 0 {
+                    refusal = state.native_text.first_join_refusal.lock().unwrap().take();
+                }
+                refusal.clone()
             };
-            match prepared {
-                Ok(prepared) if responder.is_current() => break Some((local, prepared)),
-                Err(AttachFounder::Contended) => {
-                    // This attempt never entered App. Retain the actual
-                    // responder and its original lifetime, but release the
-                    // row before waiting so another operation can progress.
-                    drop(local);
+            #[cfg(test)]
+            let started = SystemClock.monotonic_ms();
+            // One blocking handler runs at a time. App takes the responder
+            // before entering either Join writer. A refusal after that cut
+            // cannot cause another job for this request.
+            let served = tauri::async_runtime::spawn_blocking(move || {
+                let _local = local;
+                let mut pending = pending;
+                let serve = move || {
+                    let result = prepared.serve_connected_join_request_retaining(
+                        proto, &body, &mut pending, scope,
+                    );
+                    (result, pending)
+                };
+                #[cfg(test)]
+                if let Some(probe) = attempt_refusal {
+                    use super::tests::FirstJoinRefusalCut;
+                    use catcoms_app::store::NativeTextColdFounderSource;
+                    let (result, reached) = match probe.cut {
+                        FirstJoinRefusalCut::Reserved => {
+                            NativeTextColdFounderSource::with_first_join_reservation_refusal_for_test(
+                                serve,
+                            )
+                        }
+                        FirstJoinRefusalCut::LaterReserved => {
+                            NativeTextColdFounderSource::with_later_join_reservation_refusal_for_test(
+                                serve,
+                            )
+                        }
+                        FirstJoinRefusalCut::Staged { archive_covered } => {
+                            NativeTextColdFounderSource::with_staged_add_refusal_for_test(
+                                archive_covered, serve,
+                            )
+                        }
+                        cut => NativeTextColdFounderSource::with_first_join_refusal_for_test(
+                            matches!(cut, FirstJoinRefusalCut::BeforeFence),
+                            serve,
+                        ),
+                    };
+                    if reached {
+                        probe.reached.notify_one();
+                    }
+                    return result;
+                }
+                serve()
+            })
+            .await;
+            #[cfg(test)]
+            governing_trace(
+                source,
+                "founder Join handler",
+                started,
+                (
+                    _requester,
+                    served
+                        .as_ref()
+                        .map(|(result, pending)| (result, pending.is_some())),
+                ),
+            );
+            match served {
+                Ok((Ok(()), _)) => {
+                    drop(data);
+                    source.member_work.publication_wake.notify_one();
+                    source.notify_membership(app, &state, false).await;
+                    break;
+                }
+                Ok((Err(V2MemberSaveRefusal::Busy), Some(original))) if attempt == 0 => {
+                    // Only a proven pre-entry Busy can return the original
+                    // responder. The blocking call released its row first.
                     #[cfg(test)]
-                    if let Some(probe) = &probe {
+                    if let Some(probe) = probe.as_ref().filter(|probe| probe.before_app) {
                         probe.busy.notify_one();
                     }
-                    let mut scope = source.negative();
-                    tokio::select! {
-                        biased;
-                        _ = responder.cancelled() => break None,
-                        _ = scope.cancelled() => return,
-                        _ = SystemClock.sleep(std::time::Duration::from_millis(100)) => {}
+                    if !wait_to_retry_join(source, &original).await {
+                        break;
                     }
+                    pending = Some(original);
                 }
-                _ => break None,
+                _ => break,
             }
-        };
-        let Some((local, prepared)) = captured else {
-            continue;
-        };
-        let scope = source.scope.clone();
-        // Keep one active blocking handler per registration. The queue and
-        // lower responder retain bytes and cancellation through actual send.
-        #[cfg(test)]
-        let refusal = state.native_text.first_join_refusal.lock().unwrap().take();
-        #[cfg(test)]
-        let started = SystemClock.monotonic_ms();
-        let served = tauri::async_runtime::spawn_blocking(move || {
-            let _local = local;
-            #[cfg(test)]
-            if let Some(probe) = refusal {
-                use super::tests::FirstJoinRefusalCut;
-                use catcoms_app::store::NativeTextColdFounderSource;
-                let serve =
-                    || prepared.serve_connected_join_request(proto, &data, responder, scope);
-                let (result, reached) = match probe.cut {
-                    FirstJoinRefusalCut::Reserved => {
-                        NativeTextColdFounderSource::with_first_join_reservation_refusal_for_test(
-                            serve,
-                        )
-                    }
-                    FirstJoinRefusalCut::LaterReserved => {
-                        NativeTextColdFounderSource::with_later_join_reservation_refusal_for_test(
-                            serve,
-                        )
-                    }
-                    FirstJoinRefusalCut::Staged { archive_covered } => {
-                        NativeTextColdFounderSource::with_staged_add_refusal_for_test(
-                            archive_covered,
-                            serve,
-                        )
-                    }
-                    cut => NativeTextColdFounderSource::with_first_join_refusal_for_test(
-                        matches!(cut, FirstJoinRefusalCut::BeforeFence),
-                        serve,
-                    ),
-                };
-                if reached {
-                    probe.reached.notify_one();
-                }
-                return result;
-            }
-            prepared.serve_connected_join_request(proto, &data, responder, scope)
-        })
-        .await;
-        #[cfg(test)]
-        governing_trace(
-            source,
-            "founder Join handler",
-            started,
-            (_requester, &served),
-        );
-        if matches!(served, Ok(Ok(()))) {
-            source.member_work.publication_wake.notify_one();
-            source.notify_membership(app, &state, false).await;
+        }
+        if source.scope.is_cancelled() {
+            return;
         }
     }
 }
