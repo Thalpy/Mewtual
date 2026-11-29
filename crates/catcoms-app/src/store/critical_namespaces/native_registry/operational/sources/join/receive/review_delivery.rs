@@ -75,6 +75,32 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .map_err(|_| Refusal::Stale)?;
         Ok((binding, position))
     }
+
+    fn automatic_review_header_poll(
+        &self,
+        binding: &GenesisAnchorBindingData,
+        check_tip: bool,
+    ) -> Result<ReviewHeaderPoll, Refusal> {
+        // This verified prefix retains every selected Remove. All native
+        // review choices require one. Before then, there is no remote
+        // header this prefix could select. Still check the local journal
+        // on the periodic tip turn, including its frozen state.
+        let has_removal = !self.prefix.retired_history_data().is_empty();
+        if !has_removal && !check_tip {
+            return Ok(ReviewHeaderPoll::Unavailable);
+        }
+        let poll = self
+            .store
+            .next_received_review_header(binding, check_tip)
+            .map_err(review_storage_refusal)?;
+        Ok(
+            if !has_removal && matches!(poll, ReviewHeaderPoll::Query(_)) {
+                ReviewHeaderPoll::Unavailable
+            } else {
+                poll
+            },
+        )
+    }
 }
 
 fn review_storage_refusal(error: AppError) -> Refusal {
@@ -314,10 +340,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 return Ok(None);
             };
             let (pin, _) = source.review_poll_membership()?;
-            let poll = source
-                .store
-                .next_received_review_header(pin, check_tip)
-                .map_err(review_storage_refusal)?;
+            let poll = source.automatic_review_header_poll(pin, check_tip)?;
             let ReviewHeaderPoll::Query(sequence) = poll else {
                 return Ok(None);
             };
@@ -424,10 +447,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             #[cfg(test)]
             REVIEW_POLL_PROOFS.with(|proofs| proofs.set(proofs.get() + 1));
             let (binding, position) = source.review_poll_membership()?;
-            let poll = source
-                .store
-                .next_received_review_header(binding, check_tip)
-                .map_err(review_storage_refusal)?;
+            let poll = source.automatic_review_header_poll(binding, check_tip)?;
             match poll {
                 ReviewHeaderPoll::Frozen => Ok(Status::Frozen),
                 ReviewHeaderPoll::Unavailable => Ok(Status::Unavailable),

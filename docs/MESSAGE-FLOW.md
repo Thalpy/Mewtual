@@ -90,6 +90,10 @@ before replay. A1 outbox ancestry supplies no independent message entry.
 The disabled Chat V2 path can exchange one founder review header or one
 covered approval over the current authenticated connection. Header reads
 use a group-wide exporter and proceed across the founder's open channels.
+Automatic remote review polling begins once the verified local prefix
+contains a Remove. Before then, the worker still checks the local
+journal and its frozen state on the periodic tip turn. An explicitly
+addressed review query follows its regular authorization checks.
 An approval additionally names the post's channel and exact entry. The
 original founder retains Reject and Reopen bodies. The joined source
 checks the decision's exact membership anchor and the approval's Remove

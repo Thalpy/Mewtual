@@ -330,10 +330,22 @@ a retained local replay is active. This avoids queuing extra checks
 of the same local row during recovery. The next idle turn still
 considers review before starting another exact fetch.
 Local archive catalogue maintenance now uses that same opportunity.
+The three focused Windows tests at `08fe652d` passed, covering the
+scheduler, custody through first selection, and nested history.
 The Linux review lane at `e41af69e` passed the held-post audit checks.
 Its nested-history case selected the carried Edit near the deadline,
 but the deepest reply and carried Delete were pending. The reported
 page retirement followed the fixture's cleanup after the cutoff.
+
+An Add-only verified prefix now skips automatic remote review queries.
+Its periodic local journal and freeze check still runs. The same verified
+prefix keeps every selected Remove, and after one applies the ordinary
+automatic review path can resume. Explicit addressed review is available
+through its existing authorization path.
+All three focused Windows App cases passed. They exercised the quiet
+check on a connected Add-only member, the explicit TCP exchange, the
+review declaration before first row publication, and a decision across
+lock and reopen.
 
 At `3d336edc`, Linux passed the five-client signed history union and
 solo reopen. The nested case fetched the deepest reply just before
@@ -370,6 +382,7 @@ replay, recovery after a lost selector reply and refusal of an equal-byte
 invite replacement immediately after preflight. The replacement left
 the Fence and Request absent. Restoring the original file allowed the
 same prepared reservation to proceed.
+The connected Join lane at `521ac8bc` passed on Linux and Windows.
 
 Later Add recovery can rebuild the standard successor archive from the
 covered signed Response and its ten preceding original records. The
@@ -378,6 +391,9 @@ a repeat completes the same bytes. The final rename for any later
 membership step rechecks the held predecessor files, journal and
 opposite operation. A Remove whose signed Header never reached its
 archive still cannot be completed from the loose records.
+Both new later-Add recovery cases passed on Linux and Windows at
+`05f03df8`. The full focused membership lane passed all 32 Windows
+cases. Linux passed 31 cases and missed the deepest nested-history reply.
 
 The later membership and review runs on both platforms missed at least
 the deepest offline reply by the nested-history cutoff. The signed

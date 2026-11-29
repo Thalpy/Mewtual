@@ -1,6 +1,8 @@
 //! A real freshly founded and joined group with both review mounts ready.
 use super::*;
-use crate::store::{NativeTextInvitePacketData, NativeTextJoinedRowSelection};
+use crate::store::{
+    NativeTextInvitePacketData, NativeTextJoinedRowSelection, NativeTextReviewHeaderPollStatus,
+};
 use catcoms_replication::chat::owner_bodies::ReviewStreamQuery;
 use catcoms_rt::OsCryptoRng;
 use std::path::Path;
@@ -71,6 +73,23 @@ pub(super) async fn prove_empty_review_on_original_live_owner(
     let contact = member_prepare()
         .sign_member_contact(member, caller)
         .unwrap();
+    for check_tip in [false, true] {
+        assert_eq!(
+            member_prepare()
+                .review_header_contact_scope(member, check_tip, caller)
+                .unwrap(),
+            NativeTextReviewHeaderPollStatus::Unavailable
+        );
+        assert!(member_prepare()
+            .prepare_next_review_header(
+                member,
+                (&contact, check_tip),
+                caller.clone(),
+                &mut OsCryptoRng
+            )
+            .unwrap()
+            .is_none());
+    }
     // The positive response must go through the original warm founder. A
     // dropped request or generic failure cannot substitute for a checked
     // empty journal, even when the ordinary carrier uses another channel.

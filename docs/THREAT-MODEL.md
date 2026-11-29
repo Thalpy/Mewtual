@@ -50,6 +50,10 @@ the same historical plaintext independently of this native UI restriction.
 
 The removed-post hold proof verifies historical delegation against the
 actual selected Remove before returning an exact signed envelope binding.
+Automatic review polling uses the joined prefix's complete retained
+removal history to decide when a remote query can advance. The periodic
+local freeze check and the original verification of each review record
+still apply.
 It cannot import, serve or release a post. Waiting for a valid reply
 parent changes no stored identity. A plaintext record's matching digest
 and real signature do not authenticate its claimed removal or store
