@@ -74,7 +74,13 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     let mut bridge = Desktop::unlock(&root.join("bridge"), None).await;
     let bridge_state = bridge.app.state::<AppState>();
     let bridge_startup = AdmissionBarrier::new();
+    let governing_start = AdmissionBarrier::new();
     *bridge_state.native_text.join_startup_edge.lock().unwrap() = Some(bridge_startup.clone());
+    *bridge_state
+        .native_text
+        .join_governing_start
+        .lock()
+        .unwrap() = Some(governing_start.clone());
     let join = invite_command(
         &bridge.window,
         "join_server",
@@ -125,6 +131,9 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     bridge_startup.release.notify_one();
     join_task.await.unwrap();
     let apply = Arc::new(GoverningApplyProbe {
+        preparation_busy: AdmissionBarrier::new(),
+        short_capture: AtomicBool::new(false),
+        submissions: std::sync::atomic::AtomicUsize::new(0),
         received: AdmissionBarrier::new(),
         local_busy: AdmissionBarrier::new(),
         fast_selected: StdMutex::new(None),
@@ -137,9 +146,35 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
         .unwrap() = Some(apply.clone());
     let lagging_path = root.join("offline");
     let lagging = join_desktop(&founder, &lagging_path, group).await;
+    timeout(LOCAL_SELECTION, governing_start.arrived.notified())
+        .await
+        .unwrap();
+    let bridge_id = bridge.row["server"].as_u64().unwrap();
+    let generation = bridge_state.ui_session_generation.load(Ordering::SeqCst);
+    let local = joined_work(&bridge_state, bridge_id).await;
+    let held = local
+        .foreground(keep_session::current(&bridge_state, generation).unwrap())
+        .await
+        .unwrap();
+    let (first, ..) = capture_joined_worker(&bridge_state, bridge_id, generation).await;
+    let (second, ..) = capture_joined_worker(&bridge_state, bridge_id, generation).await;
+    assert!(!first.is_capture_busy_cached());
+    assert!(second.is_capture_busy_cached());
+    drop(held);
+    governing_start.release.notify_one();
+    timeout(LOCAL_SELECTION, apply.preparation_busy.arrived.notified())
+        .await
+        .expect("the first poll reached the occupied preparation slots");
+    drop((first, second));
+    apply.preparation_busy.release.notify_one();
     timeout(LOCAL_SELECTION, apply.received.arrived.notified())
         .await
         .expect("bridge received the original Add reply");
+    assert!(
+        apply.short_capture.load(Ordering::SeqCst),
+        "the short retry itself got the reply"
+    );
+    assert_eq!(apply.submissions.load(Ordering::SeqCst), 1);
     let held = bridge_state.servers.lock().await;
     apply.received.release.notify_one();
     timeout(LOCAL_SELECTION, apply.local_busy.arrived.notified())

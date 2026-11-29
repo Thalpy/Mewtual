@@ -32,6 +32,9 @@ impl AdmissionBarrier {
 }
 
 pub(super) struct GoverningApplyProbe {
+    pub(super) preparation_busy: Arc<AdmissionBarrier>,
+    pub(super) short_capture: AtomicBool,
+    pub(super) submissions: std::sync::atomic::AtomicUsize,
     pub(super) received: Arc<AdmissionBarrier>,
     pub(super) local_busy: Arc<AdmissionBarrier>,
     pub(super) fast_selected:
@@ -5707,11 +5710,6 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let startup = AdmissionBarrier::new();
     let history = AdmissionBarrier::new();
     *joiner_state.native_text.join_startup_edge.lock().unwrap() = Some(startup.clone());
-    *joiner_state
-        .native_text
-        .history_capture_edge
-        .lock()
-        .unwrap() = Some(history.clone());
     let original = join("127.0.0.1", "Member");
     let join_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
     let initial_response = tokio::time::timeout(Duration::from_secs(30), async {
@@ -5738,6 +5736,35 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     timeout(Duration::from_secs(5), startup.arrived.notified())
         .await
         .expect("Join published before starting the original row workers");
+    let id = original["server"].as_u64().unwrap();
+    let generation = joiner_state.ui_session_generation.load(Ordering::SeqCst);
+    if !block_delete_archive {
+        // No workers can take these ends while startup is parked. The first
+        // preparation also owns metadata. The next retains only its end.
+        let (first, ..) = capture_joined_worker(&joiner_state, id, generation).await;
+        let (second, ..) = capture_joined_worker(&joiner_state, id, generation).await;
+        assert!(!first.is_capture_busy_cached());
+        assert!(second.is_capture_busy_cached());
+        let blocked = native_history_request(&joiner_window, &original, "0", None, 8);
+        run(&joiner_queue).await;
+        assert!(matches!(
+            blocked.await.unwrap(),
+            tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)
+        ));
+        drop(first);
+        let read = native_history_request(&joiner_window, &original, "0", None, 8);
+        run(&joiner_queue).await;
+        assert_eq!(
+            found_value(read.await.unwrap())["items"],
+            serde_json::json!([])
+        );
+        drop(second);
+    }
+    *joiner_state
+        .native_text
+        .history_capture_edge
+        .lock()
+        .unwrap() = Some(history.clone());
     let first_history = native_history_request(&joiner_window, &original, "0", None, 8);
     let history_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
     timeout(Duration::from_secs(5), history.arrived.notified())
@@ -5759,8 +5786,6 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         .await
         .expect("startup retries a contended row lookup before attaching workers");
     }
-    let id = original["server"].as_u64().unwrap();
-    let generation = joiner_state.ui_session_generation.load(Ordering::SeqCst);
     let (original_ingress, _, _, _) = capture_joined_worker(&joiner_state, id, generation).await;
     let (ingress, release_ingress) = BlockingIoBarrier::new();
     let held = ingress.clone();

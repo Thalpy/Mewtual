@@ -154,6 +154,7 @@ pub struct NativeTextJoinedRequestPreparation {
     tcp: Weak<join_tcp::Transport>,
     command: NativeTextSourceCommand,
     work: Option<MetadataWork>,
+    can_retry_capture: bool,
     end: Option<retirement::PreparationEnd>,
     _control: Arc<retirement::Control>,
 }
@@ -172,8 +173,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
         &self,
         command: NativeTextSourceCommand,
     ) -> NativeTextJoinedRequestPreparation {
-        let end = self.retirement.enter_preparation();
-        let work = if end.is_some() && self.require_command(&command).is_ok() {
+        let admission = self.retirement.enter_preparation();
+        let current = self.require_command(&command).is_ok();
+        let can_retry_capture =
+            current && !matches!(&admission, Err(retirement::PreparationRefusal::Closed));
+        let end = admission.ok();
+        let work = if end.is_some() && current {
             self.work.metadata()
         } else {
             None
@@ -184,6 +189,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
             tcp: Arc::downgrade(&self.joined_tcp),
             command,
             work,
+            can_retry_capture,
             end,
             _control: self.retirement.clone(),
         }
@@ -191,10 +197,11 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
 }
 
 impl NativeTextJoinedRequestPreparation {
-    /// The original command and source are still current, but the physical
-    /// metadata slot was occupied at capture. This cannot admit any work.
+    /// The original command and source are still current, but either the
+    /// preparation limit or the physical metadata slot was occupied.
+    /// This result carries no authority to admit work.
     pub fn is_capture_busy_cached(&self) -> bool {
-        self.end.is_some()
+        self.can_retry_capture
             && Arc::ptr_eq(&self.scope, &self.command.scope)
             && self.scope.is_open()
             && self.command.ui.is_current_cached()

@@ -281,6 +281,9 @@ impl Desktop {
         id: ActionId,
     ) -> Result<Option<Original>, catcoms_app::store::V2MemberSaveRefusal> {
         self.inspect_joined(move |prepared, row, channel, scope| {
+            if prepared.is_capture_busy_cached() {
+                return Err(catcoms_app::store::V2MemberSaveRefusal::Busy);
+            }
             prepared.selected_archive_original_for_test(&row, channel, id, &scope)
         })
         .await
@@ -507,14 +510,34 @@ async fn require_union(
     right: &Bubble,
     base: (ActionId, Original),
 ) {
-    assert_eq!(holder.selected(base.0).await.unwrap(), Some(base.1));
-    for bubble in [left, right] {
-        for (id, original) in &bubble.originals {
-            assert_eq!(holder.selected(*id).await.unwrap(), Some(*original));
+    use catcoms_app::store::V2MemberSaveRefusal;
+
+    timeout(LOCAL_SELECTION, async {
+        let originals = std::iter::once(base)
+            .chain(left.originals.iter().copied())
+            .chain(right.originals.iter().copied());
+        for (id, original) in originals {
+            // Background workers may hold the metadata slot even when all
+            // expected originals are already durable. Only Busy retries.
+            loop {
+                match holder.selected(id).await {
+                    Err(V2MemberSaveRefusal::Busy) => {
+                        SystemClock.sleep(Duration::from_millis(25)).await;
+                    }
+                    result => {
+                        assert_eq!(result, Ok(Some(original)), "signed original {}", id_hex(id));
+                        break;
+                    }
+                }
+            }
         }
-        assert!(holder.visible(bubble.removed).await.is_null());
-        assert_eq!(holder.visible(bubble.survivor).await["text"], bubble.label);
-    }
+        for bubble in [left, right] {
+            assert!(holder.visible(bubble.removed).await.is_null());
+            assert_eq!(holder.visible(bubble.survivor).await["text"], bubble.label);
+        }
+    })
+    .await
+    .expect("the selected signed union and its projections remain readable");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

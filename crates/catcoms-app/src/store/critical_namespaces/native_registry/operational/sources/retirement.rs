@@ -10,6 +10,12 @@ use std::sync::Weak;
 const PREPARATIONS_CLOSED: usize = 1 << (usize::BITS - 1);
 const MAX_PREPARATIONS: usize = 2;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreparationRefusal {
+    Busy,
+    Closed,
+}
+
 /// Fee-only collection control. Neither capture acknowledgements nor a future
 /// negative observer may retain the collection, an issuer or Physical here.
 pub(super) struct Control {
@@ -33,13 +39,23 @@ impl Control {
             .ok()
             .map(|_| UiAddPass(&self.ui_add_pass))
     }
-    pub(super) fn enter_preparation(self: &Arc<Self>) -> Option<PreparationEnd> {
+    pub(super) fn enter_preparation(
+        self: &Arc<Self>,
+    ) -> Result<PreparationEnd, PreparationRefusal> {
         self.preparations
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
                 (value & PREPARATIONS_CLOSED == 0 && value < MAX_PREPARATIONS).then_some(value + 1)
             })
-            .ok()?;
-        Some(PreparationEnd(self.clone()))
+            .map_err(|observed| {
+                // Classify the exact refused admission. A later load could
+                // see a slot released or a different retirement state.
+                if observed & PREPARATIONS_CLOSED != 0 {
+                    PreparationRefusal::Closed
+                } else {
+                    PreparationRefusal::Busy
+                }
+            })?;
+        Ok(PreparationEnd(self.clone()))
     }
     pub(super) fn close_preparations(&self) {
         self.preparations
@@ -65,6 +81,33 @@ impl Drop for PreparationEnd {
         let previous = self.0.preparations.fetch_sub(1, Ordering::SeqCst);
         debug_assert!(previous & !PREPARATIONS_CLOSED != 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_admission_distinguishes_full_from_closed() {
+    let pool = crate::store::CriticalCatalogReadPool::new(4096).unwrap();
+    let control = Arc::new(Control::new(pool.try_reserve(4096).unwrap()));
+    let first = control.enter_preparation().unwrap();
+    let second = control.enter_preparation().unwrap();
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Busy)
+    ));
+    drop(first);
+    let replacement = control.enter_preparation().unwrap();
+    control.close_preparations();
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Closed)
+    ));
+    assert!(!control.preparations_drained());
+    drop((replacement, second));
+    assert!(control.preparations_drained());
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Closed)
+    ));
 }
 
 pub(super) fn invoice<T: MeshTransport, R: CryptoRngCore>() -> usize {

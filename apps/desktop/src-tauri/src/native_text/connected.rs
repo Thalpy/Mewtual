@@ -543,6 +543,53 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
     }
 }
 
+/// A poll refused at capture has no route or request yet. Release its local
+/// permit and give the same original row one short chance to prepare.
+async fn capture_governing_poll(
+    state: &AppState,
+    source: &Source,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, JoinedPreparation, bool)> {
+    let mut scope = source.negative();
+    let mut retried = false;
+    loop {
+        let local = source.member_work.foreground(scope.clone()).await?;
+        match source.try_capture_joined(state).await {
+            Ok(prepared) if !prepared.0.is_capture_busy_cached() => {
+                return Some((local, prepared, retried));
+            }
+            Err(JoinedCaptureRefusal::Stale) => return None,
+            Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                if retried {
+                    return None;
+                }
+                drop(local);
+            }
+        }
+        #[cfg(test)]
+        {
+            let probe = state
+                .native_text
+                .join_governing_apply_probe
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(probe) = probe {
+                tokio::select! {
+                    biased;
+                    _ = scope.cancelled() => return None,
+                    _ = probe.preparation_busy.wait_once() => {},
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = SystemClock.sleep(GOVERNING_LOCAL_RETRY) => {},
+        }
+        retried = true;
+    }
+}
+
 async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Source) {
     #[cfg(test)]
     {
@@ -584,16 +631,12 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             #[cfg(test)]
             let started = SystemClock.monotonic_ms();
             // Governing progress must survive another worker's periodic
-            // local turn. Queue once and release the permit before TCP.
-            let Some(local) = source.member_work.foreground(scope.clone()).await else {
-                return;
-            };
-            let Some((prepared, row)) = source.capture_joined(&state).await else {
+            // local turn. Release local custody before waiting on TCP.
+            let Some((local, (prepared, row), _short_capture)) =
+                capture_governing_poll(&state, source).await
+            else {
                 #[cfg(test)]
-                {
-                    drop(local);
-                    governing_trace(source, "capture", started, "unavailable");
-                }
+                governing_trace(source, "capture", started, "unavailable");
                 continue;
             };
             let caller = source.negative();
@@ -617,6 +660,16 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             governing_trace(source, "prepare", started, "exchange");
             #[cfg(test)]
             let sent = SystemClock.monotonic_ms();
+            #[cfg(test)]
+            if let Some(probe) = state
+                .native_text
+                .join_governing_apply_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+            {
+                probe.submissions.fetch_add(1, Ordering::SeqCst);
+            }
             let received = tokio::time::timeout(GOVERNING_TIMEOUT, exchange.receive()).await;
             let Ok(Ok(response)) = received else {
                 #[cfg(test)]
@@ -635,6 +688,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                     .unwrap()
                     .take();
                 if let Some(probe) = &probe {
+                    probe.short_capture.store(_short_capture, Ordering::SeqCst);
                     probe.received.wait_once().await;
                 }
             }

@@ -82,6 +82,20 @@ after releasing it with the same row and context. That run still failed
 later after reconnect, when the joined archive lookup returned Cancelled.
 The current evidence does not identify which original proof retired.
 
+A joined source now distinguishes its two occupied preparation slots from
+a closed source at the original atomic admission. The focused App test
+passed for full, one release, closure while full, and final drainage. A
+governing poll gives pre-wire capture contention one short local retry.
+It releases the row before waiting, then reacquires the same original.
+The focused Windows TCP regression passed, including one wire attempt
+after both preparation slots were held, a separate contention after the
+paid reply, and checked successor recovery through the surviving member.
+The focused Windows gated Join passed in the same build. It verified
+Busy with both original preparation slots occupied, the same history
+cursor after one release, then durable publication and the archive reads
+after reconnect. Earlier cold read and invitation failures remain useful
+for cross-platform checks.
+
 The newest warm Add reply uses its already retained bytes and a full
 selected Head proof before release. The focused App TCP test refused a
 wrong proof and an equal-byte replacement Head, then succeeded on the
@@ -184,6 +198,11 @@ recipient selected epoch 10 during failure cleanup, after the cutoff.
 Only the original founder route is available during this setup. The
 trace shows immediate no-response results, full wire timeouts and a
 later paid response. Neither case tested history convergence yet.
+The follow-up run at 7f6d53d9 still stopped during membership setup. Both
+Linux cases stopped at epoch 7 and both Windows cases stopped at epoch 8.
+Linux's oldest 20-member recipient received the next paid reply near
+cleanup. The 50-member trace still includes immediate refusals and full
+request timeouts. Neither fixture reached the partition.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.

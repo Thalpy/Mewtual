@@ -83,7 +83,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
         command: NativeTextSourceCommand,
         budget: NativeTextMemberBudget<T, R>,
     ) -> NativeTextMemberPreparation<T, R> {
-        let end = self.retirement.enter_preparation();
+        let end = self.retirement.enter_preparation().ok();
         let refusal = if !Arc::ptr_eq(&self.scope, &row.original.scope)
             || !self.policy.pool.same_pool_cached(&budget.metadata.pool)
             || self.require_command(&command).is_err()
