@@ -1003,6 +1003,14 @@ mounted Store/permit path. The helper alone authenticates no catalog: the constr
 required the supported EMPTY v6 catalog. The selected member fixture binds its actual transport
 once using `bind_direct_transport`, then borrows that same owner for `finish_direct` retries.
 
+Authenticated native founder startup can finish a first Add from its
+complete signed response journal. A bounded private recovery file holds
+the concatenated sealed first-Add selector and archive. Their existing
+authentication binds both frames to the original promoted seed and
+journal. This file is synced before either canonical output it covers.
+The member's original connected request and signed Welcome format stay
+the same. The selected child continues to use the normal cold reader.
+
 ## Retained direct client source (5 November; authored, unexecuted)
 
 `OwnerCheckpointJoinAttempt::bind_direct_transport` now consumes into a typed bound attempt;

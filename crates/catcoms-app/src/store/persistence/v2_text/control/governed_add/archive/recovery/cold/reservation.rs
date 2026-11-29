@@ -1,7 +1,7 @@
 //! Retire an Add or Remove reservation whose durable SDK Entry was never made.
 //! Only authenticated fresh native startup has this role.
 use super::{
-    repair::{absent, require_consumed_stage_absent},
+    repair::{absent, require_consumed_stage_absent, FIRST_OUTPUT_PAIR},
     *,
 };
 use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
@@ -27,6 +27,8 @@ impl HeldColdFounderGenesis {
             return Err(refused());
         }
         let (target, _, _) = source.original_target_data();
+        let output_pair = fixed_child(target, FIRST_OUTPUT_PAIR)?;
+        absent(&output_pair)?;
         let fence_path = add_stage_path(target, STAGE, None)?;
         if absent(&fence_path).is_ok() {
             return Ok(false);
@@ -49,6 +51,7 @@ impl HeldColdFounderGenesis {
         retire_add_names(&scope, None, fence_path, fence, || {
             let files = &mut genesis.files;
             scope.require_current(parent)?;
+            absent(&output_pair)?;
             files.origin.original.require_same_original(source)?;
             files.origin.require_named_files(source)?;
             files.require_selected_genesis_names(scope.directory_data())
@@ -312,7 +315,7 @@ fn retire_add_names(
     require_unentered()
 }
 
-fn retire_named_control(
+pub(super) fn retire_named_control(
     directory: &Path,
     path: &Path,
     held: OpenedTextControl,

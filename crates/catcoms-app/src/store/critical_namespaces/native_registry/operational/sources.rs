@@ -300,6 +300,10 @@ impl<R> NativeTextCreationInputs<R> {
             clock,
         }
     }
+
+    pub(super) fn recovery_control_rng(&mut self) -> &mut R {
+        &mut self.rng
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

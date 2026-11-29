@@ -110,6 +110,17 @@ and the same TCP request returns the exact stored Welcome. The focused
 later-Add recovery and the existing native lock and Welcome retry also
 passed.
 
+First-Add recovery can now finish from the original complete signed
+response journal before either canonical output is present. A private
+sealed output pair lets another startup finish the exact Stage and
+Archive prefixes. The first role carries its original held names
+through selection. A later-role handoff retains its exact observed Head
+and origin, and a complete canonical pair still proves itself if the
+private copy is damaged. Five focused Windows native cases passed
+with original TCP Welcome replay, including response alone, a torn
+private copy, and both partial outputs with a conflicting prefix
+refused. The fixtures recreate the file cuts from a real signed Add.
+
 The exact first-Add repair case also passed in Linux and Windows CI at
 `bcde10cb`. The separate Linux joined-send fixture panicked when the
 router queued no request. Its log omitted the immediate response. The

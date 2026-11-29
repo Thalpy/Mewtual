@@ -68,6 +68,7 @@ fn require_fixed_leaf(leaf: &'static str) -> Result<(), AppError> {
             | "text.add.raw-welcome.v2"
             | "text.add.response.v2"
             | "text.add.head-stage.v2"
+            | "text.add.first-output-pair.v1"
             | "text.remove.sdk-entry.v1"
             | "text.remove.outcome.v1"
             | "text.remove.header-attempt.v1"
@@ -137,7 +138,24 @@ pub(super) fn read_control(path: &Path, maximum: usize) -> Result<OpenedTextCont
     if maximum == 0 || maximum > 2 * 1024 * 1024 + 40 {
         return Err(refused());
     }
-    let (mut file, id, length) = open_control_file(path, maximum)?;
+    read_paid_control(path, maximum, false)
+}
+
+/// Read a precharged private output prefix, including an entered empty
+/// create. This is a physical observation, not an authenticated frame.
+pub(super) fn read_paid_control_prefix(
+    path: &Path,
+    maximum: usize,
+) -> Result<OpenedTextControl, AppError> {
+    read_paid_control(path, maximum, true)
+}
+
+fn read_paid_control(
+    path: &Path,
+    maximum: usize,
+    allow_empty: bool,
+) -> Result<OpenedTextControl, AppError> {
+    let (mut file, id, length) = open_control_file(path, maximum, allow_empty)?;
     let mut frame = Zeroizing::new(vec![0; length + 1]);
     read_control_frame(&mut file, &mut frame, length)?;
     let object = OpenedTextControl { file, id, frame };
@@ -152,7 +170,7 @@ pub(super) fn read_control_into(
     maximum: usize,
     frame: &mut Option<Zeroizing<Vec<u8>>>,
 ) -> Result<OpenedTextControl, AppError> {
-    let (mut file, id, length) = open_control_file(path, maximum)?;
+    let (mut file, id, length) = open_control_file(path, maximum, false)?;
     let bytes = frame.as_mut().ok_or_else(refused)?;
     let required = length.checked_add(1).ok_or_else(refused)?;
     if bytes.capacity() < required {
@@ -168,15 +186,22 @@ pub(super) fn read_control_into(
     })
 }
 
-fn open_control_file(path: &Path, maximum: usize) -> Result<(File, SessionId, usize), AppError> {
+fn open_control_file(
+    path: &Path,
+    maximum: usize,
+    allow_empty: bool,
+) -> Result<(File, SessionId, usize), AppError> {
     let metadata = fs::symlink_metadata(path).map_err(io)?;
-    if !regular(&metadata) || metadata.len() == 0 || metadata.len() > maximum as u64 {
+    if !regular(&metadata)
+        || (!allow_empty && metadata.len() == 0)
+        || metadata.len() > maximum as u64
+    {
         return Err(refused());
     }
     let file = File::open(path).map_err(io)?;
     let metadata = file.metadata().map_err(io)?;
     let length = usize::try_from(metadata.len()).map_err(|_| refused())?;
-    if !regular(&metadata) || length == 0 || length > maximum {
+    if !regular(&metadata) || (!allow_empty && length == 0) || length > maximum {
         return Err(refused());
     }
     let id = session_id(&file).map_err(io)?;

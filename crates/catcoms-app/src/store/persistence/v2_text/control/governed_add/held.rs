@@ -482,10 +482,41 @@ pub(super) fn require_exact_held(
     require_named(path, original)
 }
 
-fn read_matching_prefix(file: &mut std::fs::File, expected: &[u8]) -> Result<usize, AppError> {
-    if expected.is_empty() {
+/// Cover a fixed output from its authenticated recovery copy. Adoption
+/// requires the exact observed inode and a prefix of the approved bytes.
+pub(super) fn cover_recovery_control(
+    path: &Path,
+    frame: Zeroizing<Vec<u8>>,
+    mut prefix: Option<OpenedTextControl>,
+) -> Result<OpenedTextControl, AppError> {
+    use crate::store::persistence::v2_member_outbox::fs::{open_exact_write, WriteMode};
+
+    if frame.is_empty() {
         return Err(refused());
     }
+    if let Some(original) = prefix.as_mut() {
+        if !frame.starts_with(&original.frame) {
+            return Err(refused());
+        }
+        require_exact_held(path, original)?;
+    } else {
+        require_absent(path)?;
+    }
+    let mode = if prefix.is_some() {
+        WriteMode::Existing
+    } else {
+        WriteMode::Create
+    };
+    let (file, id) = open_exact_write(path, mode)?;
+    if prefix.as_ref().is_some_and(|original| original.id != id) {
+        return Err(refused());
+    }
+    let mut original = OpenedTextControl { file, id, frame };
+    writer::fill_original(path, &mut original)?;
+    Ok(original)
+}
+
+fn read_matching_prefix(file: &mut std::fs::File, expected: &[u8]) -> Result<usize, AppError> {
     let metadata = file.metadata().map_err(io)?;
     if !metadata.is_file() || metadata.len() > expected.len() as u64 {
         return Err(refused());

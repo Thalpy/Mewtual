@@ -330,6 +330,21 @@ before either file. Startup requires both files and preserves the
 incomplete stage if its archive is absent or damaged. The covering
 flush adds no new source of authority.
 
+Authenticated startup can also finish the first Add after the original
+signed Welcome and its complete journal have been written. It checks
+the sealed promotion, exact original genesis pages, all eleven journal
+records and the closed SDK snapshot. It seals a private recovery copy
+of both output frames before creating the canonical Stage or Archive.
+A retry covers only the verified exact prefixes in their original
+files. The Stage is directory-synced before creating the Archive. A
+short scratch with no Stage can be retired only while the original
+promoted Head and the complete original journal still verify. A
+conflicting complete copy or output stays in place. The ordinary
+staged proof remains available for an independently complete pair.
+After its child or a descendant is selected, the recovery copy grants
+no authority. Recovery reuses the existing MLS result, signed Header
+and Welcome. Fresh randomness is limited to storage nonces.
+
 The connected founder may use one fresh checked archive read for its
 active governing request and one already queued request with identical
 canonical bytes. The second keeps its original pending position until

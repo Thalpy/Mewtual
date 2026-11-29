@@ -634,7 +634,7 @@ fn ensure_original(
     Ok(())
 }
 
-fn fill_original(path: &Path, original: &mut OpenedTextControl) -> Result<(), AppError> {
+pub(super) fn fill_original(path: &Path, original: &mut OpenedTextControl) -> Result<(), AppError> {
     require_named(path, original)?;
     let prefix = read_matching_prefix(&mut original.file, &original.frame)?;
     require_named(path, original)?;

@@ -6170,6 +6170,21 @@ async fn native_text_cold_founder_finishes_a_complete_first_add() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_finishes_first_add_from_the_signed_response() {
+    first_add_welcome_retry(FirstWelcomeCase::ResponseOnly).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_restarts_after_torn_first_output_copy() {
+    first_add_welcome_retry(FirstWelcomeCase::TornOutputCopy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_exact_first_output_prefixes() {
+    first_add_welcome_retry(FirstWelcomeCase::PartialOutputs).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer() {
     first_add_welcome_retry(FirstWelcomeCase::ColdTransfer).await;
 }
@@ -6203,6 +6218,9 @@ enum FirstWelcomeCase {
     AppCaptureBusy,
     Staged,
     StageOnly,
+    ResponseOnly,
+    TornOutputCopy,
+    PartialOutputs,
     ColdTransfer,
     Reserved { request_unlinked: bool },
 }
@@ -6231,7 +6249,14 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
     let found = found_value(found.await.unwrap());
     let id = found["server"].as_u64().unwrap();
     let state = founder_app.state::<AppState>();
-    let parent = matches!(case, FirstWelcomeCase::Staged).then(|| {
+    let parent = matches!(
+        case,
+        FirstWelcomeCase::Staged
+            | FirstWelcomeCase::ResponseOnly
+            | FirstWelcomeCase::TornOutputCopy
+            | FirstWelcomeCase::PartialOutputs
+    )
+    .then(|| {
         let directory = first_add_fixture_directory(&path, 0).unwrap();
         let head = std::fs::read(directory.join("head.bin")).unwrap();
         (directory, head)
@@ -6480,7 +6505,11 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         drop(client);
         drop((close, state));
         drop((main, founder_app));
-        let (reopened, main, queue) = reopen_staged_first_add(&path, &directory, &parent).await;
+        let (reopened, main, queue) = if matches!(case, FirstWelcomeCase::Staged) {
+            reopen_staged_first_add(&path, &directory, &parent).await
+        } else {
+            reopen_first_add_outputs(&path, &directory, &parent, case).await
+        };
         let roster = command_value_after_busy(
             &main,
             &queue,
@@ -6811,6 +6840,120 @@ async fn reopen_staged_first_add(
         session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
         original_id
     );
+    (reopened, main, queue)
+}
+
+async fn reopen_first_add_outputs(
+    path: &std::path::Path,
+    directory: &std::path::Path,
+    parent: &[u8],
+    case: FirstWelcomeCase,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
+    use catcoms_storage::kept::session_id;
+    wait_for_first_add_vault_release(path).await;
+    let head = directory.join("head.bin");
+    let stage = directory.join("text.add.head-stage.v2");
+    let scratch = directory.join("text.add.first-output-pair.v1");
+    let response = directory.join("text.add.response.v2");
+    let original_response = std::fs::read(&response).unwrap();
+    let child = std::fs::read(&head).unwrap();
+    assert_ne!(child, parent);
+    let archives = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+        })
+        .collect::<Vec<_>>();
+    let [archive] = archives.as_slice() else {
+        panic!("the first governed Add has one immutable archive");
+    };
+    let archive_bytes = std::fs::read(archive).unwrap();
+    let hold_id = |name: &std::path::Path| session_id(&std::fs::File::open(name).unwrap()).unwrap();
+    let mut pair = child.clone();
+    pair.extend_from_slice(&archive_bytes);
+    // Recreate earlier file cuts from the real first TCP Add. The original
+    // journal and signed delivery stay unchanged in every case.
+    std::fs::write(&head, parent).unwrap();
+    let earlier_ids = match case {
+        FirstWelcomeCase::ResponseOnly | FirstWelcomeCase::TornOutputCopy => {
+            std::fs::remove_file(archive).unwrap();
+            assert!(!stage.exists());
+            if matches!(case, FirstWelcomeCase::TornOutputCopy) {
+                std::fs::write(&scratch, &pair[..child.len() / 2]).unwrap();
+            }
+            None
+        }
+        FirstWelcomeCase::PartialOutputs => {
+            std::fs::write(&scratch, &pair).unwrap();
+            std::fs::write(&stage, []).unwrap();
+            let prefix = &archive_bytes[..archive_bytes.len() / 2];
+            let mut conflicting = prefix.to_vec();
+            conflicting[0] ^= 1;
+            std::fs::write(archive, &conflicting).unwrap();
+            let ids = (hold_id(&stage), hold_id(archive), hold_id(&scratch));
+            {
+                let (blocked, main, queue) = app(path.to_owned(), None, true);
+                let reply = invoke(&main, "1", SECRET);
+                run(&queue).await;
+                refused(reply.await.unwrap());
+                let state = blocked.state::<AppState>();
+                assert!(state.store.lock().await.is_none());
+                assert!(state.servers.lock().await.is_empty());
+            }
+            wait_for_first_add_vault_release(path).await;
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert!(std::fs::read(&stage).unwrap().is_empty());
+            assert_eq!(std::fs::read(archive).unwrap(), conflicting);
+            assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+            assert_eq!((hold_id(&stage), hold_id(archive), hold_id(&scratch)), ids);
+            std::fs::write(archive, prefix).unwrap();
+            Some(ids)
+        }
+        _ => unreachable!("an original signed-response cut"),
+    };
+    let (reopened, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, parent);
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read(&response).unwrap(), original_response);
+    assert!(std::fs::read(&scratch).unwrap().starts_with(&selected));
+    if let Some(ids) = earlier_ids {
+        assert_eq!(selected, child);
+        assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+        assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+        assert_eq!((hold_id(&head), hold_id(archive), hold_id(&scratch)), ids);
+        // Once both canonical outputs verify independently, damaged
+        // scratch cannot make that older source of recovery unavailable.
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((reopened, main, queue));
+        wait_for_first_add_vault_release(path).await;
+        std::fs::rename(&head, &stage).unwrap();
+        std::fs::write(&head, parent).unwrap();
+        let damaged = b"damaged private recovery copy";
+        std::fs::write(&scratch, damaged).unwrap();
+        let (reopened, main, queue) = app(path.to_owned(), None, true);
+        unlock_current(&reopened, &main, &queue).await;
+        assert_eq!(std::fs::read(&head).unwrap(), child);
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+        assert_eq!(std::fs::read(&scratch).unwrap(), damaged);
+        assert_eq!((hold_id(&head), hold_id(archive), hold_id(&scratch)), ids);
+        return (reopened, main, queue);
+    }
     (reopened, main, queue)
 }
 

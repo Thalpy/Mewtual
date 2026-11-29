@@ -519,6 +519,7 @@ fn require_add_not_entered(target: &Path) -> Result<(), AppError> {
     // epoch-zero recovery even when the Add has not written another stage.
     for name in [
         GOVERNED_ADD_FENCE,
+        repair::FIRST_OUTPUT_PAIR,
         "text.add.request.v2",
         "text.add.sdk-entry.v2",
         "text.add.outcome.v2",

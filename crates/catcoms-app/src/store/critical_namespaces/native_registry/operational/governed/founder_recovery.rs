@@ -302,7 +302,7 @@ impl NativeTextColdFounderSource {
         ui_budget: crate::store::NativeUiInvocationBudget,
         policy: &crate::store::NativeTextSourcePolicy,
         secret: &[u8],
-        inputs: crate::store::NativeTextCreationInputs<R>,
+        mut inputs: crate::store::NativeTextCreationInputs<R>,
         caller: &RequestCancellation,
     ) -> Result<RecoveredFounderNativeSources<R>, AppError> {
         let vault = self.take_original_native_vault(atoms, ui_budget.clone(), caller)?;
@@ -324,6 +324,7 @@ impl NativeTextColdFounderSource {
                             &self.source,
                             self.selection.binding.pin,
                             caller,
+                            inputs.recovery_control_rng(),
                         )? {
                             return Ok(true);
                         }
