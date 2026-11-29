@@ -40,6 +40,14 @@ passed.
 
 ## Chat V2 discovery and empty outbox scheduling
 
+A paid joined-history reply or staged replay keeps its original deadline
+and custody when the native row capture is busy. The worker releases the
+local permit, retries on the next replay turn, and clears the parked
+original when the row is stale. The Windows native nested-history test
+passed with the real metadata slot held on top of the existing FIFO
+wait barrier. It checked that the original request was reused and that
+the signed history was archived before any live gossip could supply it.
+
 The native discovery worker uses one row admission to refresh its signed
 card and prepare an exact probe. The signing cut retires before route
 capture. The probe still checks the current head, session and connection.

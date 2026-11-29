@@ -1271,6 +1271,8 @@ async fn resume_entry(
     // Keep the original queue registration with the paid continuation
     // across pacing turns. Once a permit is acquired, native capture still
     // uses the remainder of this short turn.
+    #[cfg(test)]
+    let mut metadata_busy = false;
     let admitted = tokio::time::timeout(Duration::from_millis(remaining).min(TURN), async {
         let waiting = original.row_wait.get_or_insert_with(|| {
             let member_work = source.member_work.clone();
@@ -1279,13 +1281,43 @@ async fn resume_entry(
         });
         let permit = waiting.as_mut().await;
         original.row_wait = None;
-        let permit = permit?;
-        let (original, row) = source.capture_joined(state).await?;
-        Some((permit, original, row))
+        let permit = permit.ok_or(JoinedCaptureRefusal::Stale)?;
+        let (prepared, row) = source.try_capture_joined(state).await?;
+        if prepared.is_capture_busy_cached() {
+            #[cfg(test)]
+            {
+                metadata_busy = true;
+            }
+            return Err(JoinedCaptureRefusal::Busy);
+        }
+        Ok((permit, prepared, row))
     })
     .await;
     let (permit, original, row) = match admitted {
-        Ok(value) => value?,
+        Ok(Ok(value)) => value,
+        Ok(Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy)) => {
+            // Temporary refusal before App sees the reply cannot consume it.
+            // The next turn still owns the original wire bytes or replay and
+            // their original deadline. Retire only this local permit.
+            #[cfg(test)]
+            if metadata_busy {
+                let probe = state
+                    .native_text
+                    .join_history_reply_probe
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .filter(|probe| probe.action == original.action);
+                if let Some(probe) = probe {
+                    probe.capture_busy.wait_once().await;
+                }
+            }
+            return None;
+        }
+        Ok(Err(JoinedCaptureRefusal::Stale)) => {
+            *parked = None;
+            return Some(ReplayOutcome::Deferred(None));
+        }
         Err(_) if remaining <= TURN.as_millis() as u64 => {
             #[cfg(test)]
             eprintln!(

@@ -46,6 +46,7 @@ pub(super) struct HistoryReplyProbe {
     pub(super) action: catcoms_replication::chat::ActionId,
     pub(super) edge: Arc<AdmissionBarrier>,
     pub(super) staging_retry: Arc<AdmissionBarrier>,
+    pub(super) capture_busy: Arc<AdmissionBarrier>,
     pub(super) waiter_retained: AtomicBool,
     pub(super) attempts: std::sync::atomic::AtomicUsize,
 }
@@ -5045,6 +5046,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         action,
         edge: AdmissionBarrier::new(),
         staging_retry: AdmissionBarrier::new(),
+        capture_busy: AdmissionBarrier::new(),
         waiter_retained: AtomicBool::new(false),
         attempts: std::sync::atomic::AtomicUsize::new(0),
     });
@@ -5112,7 +5114,20 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         })
         .await;
     }
+    let metadata = hold_vault_metadata(&new_state).await;
     paid_reply.staging_retry.release.notify_one();
+    timeout(
+        Duration::from_secs(5),
+        paid_reply.capture_busy.arrived.notified(),
+    )
+    .await
+    .expect("the same paid reply waits when its real metadata capture is busy");
+    assert_eq!(
+        paid_reply.attempts.load(Ordering::SeqCst),
+        original_attempts
+    );
+    drop(metadata);
+    paid_reply.capture_busy.release.notify_one();
     let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
     let expected = [
         (delete, action),
