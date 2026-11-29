@@ -472,6 +472,12 @@ on both platforms. The oldest Linux peers retained epoch 7. Windows
 retained epochs 9 and 8 in the 20- and 50-member cases. Near cutoff,
 the three-second exchange often expired behind the founder's queued
 work even though the original connection was available.
+The joined worker now waits for the existing ten-second transport window.
+The previous three-second wait ended only the desktop's interest. The
+transport kept that paid request in flight, and the founder could still
+spend a queue turn on it. The transport limits, row ownership and overall
+scale acceptance deadline are unchanged. The delayed-reply regression
+requires the original signed successor from one request.
 The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.

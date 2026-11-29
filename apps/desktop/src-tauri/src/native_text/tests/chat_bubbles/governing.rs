@@ -12,6 +12,70 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_governing_accepts_the_original_reply_after_a_short_queue_delay() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Governing reply lifetime";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let mut first = Desktop::unlock(&root.path().join("first"), None).await;
+    let start = AdmissionBarrier::new();
+    *first
+        .app
+        .state::<AppState>()
+        .native_text
+        .join_governing_start
+        .lock()
+        .unwrap() = Some(start.clone());
+    first.row = first.join_founder(&invite, group).await;
+    timeout(LOCAL_SELECTION, start.arrived.notified())
+        .await
+        .expect("the original member is parked before it can request a successor");
+    first.await_epoch("first admission", 1).await;
+    let second = join_desktop(&founder, &root.path().join("second"), group).await;
+    let selected = second.await_epoch("second admission", 2).await;
+
+    let probe = Arc::new(FounderGoverningReplyProbe {
+        peer: first.share().await.peer,
+        hold: AdmissionBarrier::new(),
+        requests: std::sync::atomic::AtomicUsize::new(0),
+    });
+    *founder
+        .app
+        .state::<AppState>()
+        .native_text
+        .founder_governing_reply_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+    start.release.notify_one();
+    timeout(LOCAL_SELECTION, probe.hold.arrived.notified())
+        .await
+        .expect("the expected peer's original request reached the founder over TCP");
+    // Measure from real ingress. The former three-second waiter expired
+    // here even though the responder and its paid request were still live.
+    SystemClock.sleep(Duration::from_secs(4)).await;
+    probe.hold.release.notify_one();
+    assert_eq!(
+        first.await_epoch("delayed governing reply", 2).await,
+        selected
+    );
+    assert_eq!(
+        probe.requests.load(Ordering::SeqCst),
+        1,
+        "the first exchange supplied the successor"
+    );
+
+    second.close().await;
+    first.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_founder_retries_both_request_listeners_after_table_contention() {
     let root = tempfile::tempdir().unwrap();
     let group = "Founder listener retry";

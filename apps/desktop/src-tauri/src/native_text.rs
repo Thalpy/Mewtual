@@ -133,6 +133,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     founder_startup_probe: StdMutex<Option<Arc<tests::FounderStartupProbe>>>,
     #[cfg(test)]
+    founder_governing_reply_probe: StdMutex<Option<Arc<tests::FounderGoverningReplyProbe>>>,
+    #[cfg(test)]
     founder_ingress_ready: tokio::sync::Notify,
     #[cfg(test)]
     founder_receive_busy: tokio::sync::Notify,
@@ -282,6 +284,8 @@ impl Default for Registry {
             founder_workers_edge: StdMutex::new(None),
             #[cfg(test)]
             founder_startup_probe: StdMutex::new(None),
+            #[cfg(test)]
+            founder_governing_reply_probe: StdMutex::new(None),
             #[cfg(test)]
             founder_ingress_ready: tokio::sync::Notify::new(),
             #[cfg(test)]

@@ -70,6 +70,12 @@ pub(super) struct FounderStartupProbe {
     pub(super) join_ready: Notify,
 }
 
+pub(super) struct FounderGoverningReplyProbe {
+    pub(super) peer: catcoms_rt::PeerId,
+    pub(super) hold: Arc<AdmissionBarrier>,
+    pub(super) requests: std::sync::atomic::AtomicUsize,
+}
+
 pub(super) struct PublicationTurnProbe {
     pub(super) before: Arc<AdmissionBarrier>,
     pub(super) queued: Notify,

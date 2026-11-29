@@ -35,6 +35,8 @@ request, open its exact response, and fetch an offered ID on the same lease.
 Governing catch-up captures a separate typed kind-33 exchange with one
 outbound slot per native mesh. The exchange keeps the original peer
 connection generation and cancellation custody through lower retirement.
+The desktop waits for the existing ten-second transport bound. Dropping
+its waiter earlier would leave paid network and responder work outstanding.
 Exact history, history inventory and discovery each keep their own slot.
 Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
 The original founder uses these same pages once the requester proves its

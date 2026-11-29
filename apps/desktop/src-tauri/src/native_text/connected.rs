@@ -610,7 +610,6 @@ const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const OUTBOX_IDLE_SCAN: std::time::Duration = std::time::Duration::from_secs(15);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
-const GOVERNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[cfg(test)]
 fn governing_trace(source: &Source, phase: &str, started: u64, outcome: impl std::fmt::Debug) {
@@ -864,7 +863,12 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             {
                 probe.submissions.fetch_add(1, Ordering::SeqCst);
             }
-            let received = tokio::time::timeout(GOVERNING_TIMEOUT, exchange.receive()).await;
+            // The lower request keeps its paid slot and the founder can
+            // still serve it after this waiter goes away. Stay interested
+            // for the existing transport window. The outer deadline also
+            // bounds a request that has yet to enter the driver.
+            let received =
+                tokio::time::timeout(catcoms_rt::REQUEST_TIMEOUT, exchange.receive()).await;
             let Ok(Ok(response)) = received else {
                 #[cfg(test)]
                 governing_trace(source, "receive", sent, received);
@@ -1431,6 +1435,7 @@ async fn serve_governing<R: tauri::Runtime>(
     mut requests: catcoms_net::NativeChatJoinRequests,
 ) {
     while let Some(TransportEvent::Request {
+        from: _requester,
         proto,
         data,
         responder,
@@ -1448,6 +1453,20 @@ async fn serve_governing<R: tauri::Runtime>(
             #[cfg(test)]
             governing_trace(source, "founder tip", started, "no successor");
             continue;
+        }
+        #[cfg(test)]
+        {
+            let probe = app
+                .state::<AppState>()
+                .native_text
+                .founder_governing_reply_probe
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(probe) = probe.filter(|probe| probe.peer == _requester) {
+                probe.requests.fetch_add(1, Ordering::SeqCst);
+                probe.hold.wait_once().await;
+            }
         }
         // Keep one already admitted request behind local work. A lost
         // requester or retired row still revokes it before any disk read.
