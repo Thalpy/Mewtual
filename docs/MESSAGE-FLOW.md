@@ -67,6 +67,12 @@ request bytes from one fresh archive check. Each reply uses its own
 original connection and delivery budget. A disconnected requester
 does not take the other request with it. An unmatched poll keeps its
 original queue position for a separate check.
+An idle joined row waits five seconds before polling. A transport
+omission or expired local wait increases the interval to ten and then
+fifteen seconds. This applies only if there is no received reply
+awaiting local verification. Applying a signed successor or replacing
+the observed connection restores the five-second interval. An omission
+does not prove that the requested successor is absent.
 
 After same-device rejoin, A2 can render a selected A1 reply while offline
 if its parent is only in the original device's outbox. The archive verifies

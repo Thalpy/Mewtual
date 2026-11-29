@@ -498,6 +498,12 @@ pub struct NativeChatMemberDependencyObservation {
 }
 
 impl NativeChatMemberDependencyObservation {
+    /// Compare original connection owners for scheduling. Liveness and
+    /// request authorization still need their ordinary checks.
+    pub fn is_same_connection(&self, other: &Self) -> bool {
+        self.connection.is_same(&other.connection)
+    }
+
     pub fn is_current_cached(&self) -> bool {
         self.connection.is_live()
             && self

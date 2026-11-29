@@ -396,6 +396,16 @@ impl NativeTextRemovedJoinedVault {
     /// cold opener to acquire the selected catalog in a fresh mount.
     #[cfg(any(test, feature = "native-chat-test-hooks"))]
     pub fn select_rejoin_catalog(&mut self, rng: &mut dyn CryptoRngCore) -> Result<bool, AppError> {
+        self.select_rejoin_catalog_with_admission_for_test(rng, &|| Ok(()))
+    }
+
+    /// Exercise the final catalog admission with a controlled custody race.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub fn select_rejoin_catalog_with_admission_for_test(
+        &mut self,
+        rng: &mut dyn CryptoRngCore,
+        admit: &impl Fn() -> Result<(), AppError>,
+    ) -> Result<bool, AppError> {
         if !self.transport.is_drained() {
             return Ok(false);
         }
@@ -403,8 +413,7 @@ impl NativeTextRemovedJoinedVault {
             return Ok(false);
         }
         let prepared = self.rejoin_catalog.as_mut().ok_or_else(refused)?;
-        self.index
-            .select_retired_rejoin_catalog(prepared, &|| Ok(()))?;
+        self.index.select_retired_rejoin_catalog(prepared, admit)?;
         Ok(true)
     }
 }

@@ -3805,6 +3805,28 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         assert_eq!(std::fs::read(&catalog).unwrap(), before);
         assert_eq!(std::fs::read(&stage).unwrap(), bytes);
         std::fs::remove_file(conflict).unwrap();
+        let displaced = stage.with_extension("late-stage-original");
+        let admissions = std::cell::Cell::new(0);
+        assert!(retired
+            .select_rejoin_catalog_with_admission_for_test(&mut NeverRng, &|| {
+                let count = admissions.get() + 1;
+                admissions.set(count);
+                // The first admission covers the original Stage. Swap its
+                // name at the next admission, immediately before rename.
+                if count == 2 {
+                    std::fs::rename(&stage, &displaced).unwrap();
+                    std::fs::write(&stage, &bytes).unwrap();
+                }
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(admissions.get(), 2);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        assert_eq!(std::fs::read(&displaced).unwrap(), bytes);
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::rename(&displaced, &stage).unwrap();
+        assert!(!retired.rejoin_catalog_is_selected().unwrap());
         drop(retired);
         wait_for_original_vault().await;
         std::fs::remove_file(&stage).unwrap();

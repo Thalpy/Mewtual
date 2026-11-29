@@ -301,6 +301,22 @@ respectively. Those runs each stopped on a late NoResponse. The logs
 recorded 49, 62 and 67 governing proof turns that handed off both
 original replies, respectively. Scale acceptance remains open.
 
+The Linux 20-member run selected every Join, then reached its local
+history wait bound while recovering the founder's first original.
+Repeated idle governing probes competed for row turns with signed
+history work. The joined worker now increases its idle interval from
+five seconds to ten and then fifteen after network omissions or an
+elapsed receive window. It restarts at five seconds after verified
+governing progress or retirement or replacement of the exact observed
+connection. Paid replies keep their existing local retry cadence and
+the transport deadline is unchanged.
+
+Default same-vault rejoin rechecks the held Stage, Current and removal
+proof after final native admission and before renaming Stage. A Stage
+replaced during admission is refused before selection, even if its
+bytes are unchanged. The focused native registry test covers that cut
+while retaining the original staged file.
+
 The later membership and review runs on both platforms missed at least
 the deepest offline reply by the nested-history cutoff. The signed
 ancestor fetches were still making progress. The history worker now

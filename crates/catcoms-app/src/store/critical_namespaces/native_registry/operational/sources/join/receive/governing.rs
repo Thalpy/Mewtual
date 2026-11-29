@@ -103,6 +103,12 @@ impl NativeTextJoinedGoverningResponse {
 }
 
 impl NativeTextJoinedGoverningExchange {
+    /// Observe the original connected route to pace later autonomous polls.
+    /// The observation owns no request bytes or outbound slot.
+    pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
+        self.exchange.observe_route()
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store::critical_namespaces::native_registry) fn connected_peer_for_test(
         &self,

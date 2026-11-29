@@ -376,10 +376,12 @@ jobs:
               cases = [
                   ('native-rejoin-startup', 'native_text::tests::native_text_rejoin_activates_the_replacement_row_on_startup', 1),
                   ('native-rejoin-local-ancestry', 'native_text::tests::native_text_direct_rejoin_replays_a_selected_reply_offline', 1),
+                  ('native-rejoin-rename-custody', 'native_text::tests::native_text_rejoin_index_recovers_saved_invite_and_preserves_original_membership', 1),
               ]
           elif scope == 'native-governing':
               cases = [
                   ('native-governing-order', 'server_table::tests::joined_governing_request_keeps_its_queue_position_or_retires', 1),
+                  ('native-governing-omission-pacing', 'native_text::connected::governing_poll_schedule_tests::governing_poll_omissions_back_off_only_the_original_row', 1),
                   ('native-founder-listener-retry', 'native_text::tests::chat_bubbles::governing::native_text_founder_retries_both_request_listeners_after_table_contention', 1),
                   ('native-founder-invite-fifo', 'native_text::tests::chat_bubbles::governing::native_text_invite_mint_keeps_its_place_in_the_original_founder_queue', 1),
                   ('native-governing-reply-lifetime', 'native_text::tests::chat_bubbles::governing::native_text_governing_accepts_the_original_reply_after_a_short_queue_delay', 1),

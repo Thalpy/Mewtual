@@ -230,6 +230,10 @@ impl RejoinCatalogPreparation {
                 let stage = fixed(store, false, REJOIN_STAGE)?;
                 let current = fixed(store, false, critical_namespaces::Slot::Current.name())?;
                 admit()?;
+                // Admission keeps the native file loan through selection.
+                // Recheck the held files after admission so a Stage replaced
+                // during that callback is refused before the path-based rename.
+                self.require_original(store)?;
                 // Record the possible handoff before the syscall. A refused
                 // or ambiguous return keeps both exact original file loans.
                 self.selection_started = true;
