@@ -477,6 +477,15 @@ const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const GOVERNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
+#[cfg(test)]
+fn governing_trace(source: &Source, phase: &str, started: u64, outcome: impl std::fmt::Debug) {
+    eprintln!(
+        "governing {phase} row {:p} at {started} ms, took {} ms, {outcome:?}",
+        Arc::as_ptr(source.member_work()),
+        SystemClock.monotonic_ms().saturating_sub(started),
+    );
+}
+
 async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Source) {
     let mut scope = source.negative();
     loop {
@@ -529,36 +538,57 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         }
         let state = app.state::<AppState>();
         if waiting.is_none() {
+            #[cfg(test)]
+            let started = SystemClock.monotonic_ms();
             // Governing progress must survive another worker's periodic
             // local turn. Queue once and release the permit before TCP.
             let Some(local) = source.member_work.foreground(scope.clone()).await else {
                 return;
             };
             let Some((prepared, row)) = source.capture_joined(&state).await else {
+                #[cfg(test)]
+                {
+                    drop(local);
+                    governing_trace(source, "capture", started, "unavailable");
+                }
                 continue;
             };
             let caller = source.negative();
-            let Ok(Ok(exchange)) = tauri::async_runtime::spawn_blocking(move || {
+            let prepared = tauri::async_runtime::spawn_blocking(move || {
                 let _local = local;
                 prepared.prepare_governing_exchange(&row, caller)
             })
-            .await
-            else {
+            .await;
+            let Ok(Ok(exchange)) = prepared else {
+                #[cfg(test)]
+                governing_trace(source, "prepare", started, prepared);
                 continue;
             };
-            let Ok(Ok(response)) =
-                tokio::time::timeout(GOVERNING_TIMEOUT, exchange.receive()).await
-            else {
+            #[cfg(test)]
+            let sent = SystemClock.monotonic_ms();
+            let received = tokio::time::timeout(GOVERNING_TIMEOUT, exchange.receive()).await;
+            let Ok(Ok(response)) = received else {
+                #[cfg(test)]
+                governing_trace(source, "receive", sent, received);
                 continue;
             };
+            #[cfg(test)]
+            governing_trace(source, "receive", sent, "paid reply");
             waiting = Some(response);
         }
         // Hold the paid reply while waiting; applying it rechecks the
         // original request, selected parent and connection after the wait.
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
         let Some(local) = source.member_work.foreground(scope.clone()).await else {
             return;
         };
         let Some((prepared, row)) = source.capture_joined(&state).await else {
+            #[cfg(test)]
+            {
+                drop(local);
+                governing_trace(source, "apply capture", started, "unavailable");
+            }
             continue;
         };
         let Some(response) = waiting.take() else {
@@ -576,6 +606,8 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             (result, response)
         })
         .await;
+        #[cfg(test)]
+        governing_trace(source, "apply", started, &result);
         match result {
             Ok((Ok((_, removed)), _)) => {
                 source.notify_membership(app, &state, removed).await;
@@ -932,6 +964,8 @@ async fn serve_governing<R: tauri::Runtime>(
         ..
     }) = requests.next().await
     {
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
         if !responder.is_current() {
             continue;
         }
@@ -940,26 +974,46 @@ async fn serve_governing<R: tauri::Runtime>(
         let waiting = responder.cancellation_authority();
         let local = tokio::select! {
             biased;
-            _ = waiting.revoked() => continue,
+            _ = waiting.revoked() => {
+                #[cfg(test)]
+                governing_trace(source, "founder row wait", started, "request retired");
+                continue;
+            },
             local = source.member_work.foreground(source.negative()) => local,
         };
         let Some(local) = local else {
+            #[cfg(test)]
+            governing_trace(source, "founder row wait", started, "row retired");
             continue;
         };
         let state = app.state::<AppState>();
         let prepared = tokio::select! {
             biased;
-            _ = waiting.revoked() => continue,
+            _ = waiting.revoked() => {
+                #[cfg(test)]
+                {
+                    drop(local);
+                    governing_trace(source, "founder capture", started, "request retired");
+                }
+                continue;
+            },
             prepared = source.capture(&state) => prepared,
         };
         let Some(prepared) = prepared else {
+            #[cfg(test)]
+            {
+                drop(local);
+                governing_trace(source, "founder capture", started, "unavailable");
+            }
             continue;
         };
         let scope = source.negative();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _served = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             prepared.serve_connected_governing_request(proto, &data, responder, scope)
         })
         .await;
+        #[cfg(test)]
+        governing_trace(source, "founder reply admission", started, _served);
     }
 }

@@ -48,8 +48,13 @@ reopen with their live receivers parked, link over one TCP bridge and
 check the exact signed union. Each then reopens alone with the same
 originals. The first hosted Linux runs stopped while the oldest peer was
 waiting for a governing successor, at epoch 7 in the 20-member case and
-epoch 9 in the 50-member case. They did not reach the partition or the
-signed-union checks. The five-client bridge passed on hosted Linux at
+epoch 9 in the 50-member case. Both Windows cases stopped at epoch 8.
+None reached the partition or the signed-union checks. The scale fixture
+now wakes on its own selected membership notice, then verifies the signed
+head through the same native row. This reduces repeated inspection of the
+oldest member's vault. The governing trace reports preparation, receipt,
+apply and founder admission separately under the original deadlines.
+The five-client bridge passed on hosted Linux at
 f17682a4 and missed four originals on one side on hosted Windows.
 Nested dependency recovery failed on both hosted platforms at that head.
 

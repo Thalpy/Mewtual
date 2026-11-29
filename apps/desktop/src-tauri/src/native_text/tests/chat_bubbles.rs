@@ -5,6 +5,7 @@ use catcoms_app::store::V2MemberSaveRefusal;
 use catcoms_replication::chat::{owner_facts::OwnerFactId, ActionId};
 use catcoms_rt::PeerId;
 use serde_json::{json, Value};
+use tauri::Listener;
 
 const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 const LOCAL_SELECTION: Duration = Duration::from_secs(45);
@@ -119,6 +120,20 @@ impl Desktop {
         epoch: u64,
     ) -> catcoms_replication::chat::owner_header::OwnerHeaderId {
         let mut last = None;
+        let wake = Arc::new(tokio::sync::Notify::new());
+        let changed = wake.clone();
+        let server = self.row["server"].clone();
+        let context = self.row["context"].clone();
+        let listener = self.app.listen_any("chat-v2-membership", move |event| {
+            if serde_json::from_str::<Value>(event.payload())
+                .is_ok_and(|change| change["server"] == server && change["context"] == context)
+            {
+                changed.notify_one();
+            }
+        });
+        let deadline = SystemClock
+            .monotonic_ms()
+            .saturating_add(LOCAL_SELECTION.as_millis() as u64);
         let selected = timeout(LOCAL_SELECTION, async {
             loop {
                 let observed = self
@@ -138,10 +153,21 @@ impl Desktop {
                     }
                 }
                 last = Some(observed);
-                SystemClock.sleep(Duration::from_millis(150)).await;
+                // Each inspection needs the real row permit and disk proof.
+                // Observe the worker's notice with a slower fallback so the
+                // test does not queue a proof ahead of every next Add.
+                let fallback = deadline
+                    .saturating_sub(SystemClock.monotonic_ms())
+                    .saturating_sub(2_000)
+                    .clamp(150, 2_000);
+                tokio::select! {
+                    _ = wake.notified() => {}
+                    _ = SystemClock.sleep(Duration::from_millis(fallback)) => {}
+                }
             }
         })
         .await;
+        self.app.unlisten(listener);
         if let Ok(head) = selected {
             return head;
         }
@@ -157,13 +183,12 @@ impl Desktop {
         .await;
         let state = self.app.state::<AppState>();
         let id = self.row["server"].as_u64().unwrap();
-        let worker = joined_work(&state, id)
-            .await
-            .joined_worker_generation
-            .load(Ordering::SeqCst);
+        let row = joined_work(&state, id).await;
+        let worker = row.joined_worker_generation.load(Ordering::SeqCst);
         panic!(
             "{peer_label} failed to select epoch {epoch}, last selected {last:?}, \
-             original governing route {route:?}, worker generation {worker}"
+             original governing route {route:?}, worker generation {worker}, local row {:p}",
+            Arc::as_ptr(&row),
         );
     }
 
