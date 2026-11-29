@@ -83,9 +83,25 @@ fn app(
     tauri::WebviewWindow<MockRuntime>,
     Queue,
 ) {
+    app_with_dial_scheduler(path, edge, enabled, None)
+}
+
+fn app_with_dial_scheduler(
+    path: PathBuf,
+    edge: Option<Arc<AdmissionBarrier>>,
+    enabled: bool,
+    dial_scheduler: Option<catcoms_discovery::EndpointDialScheduler>,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
     let mut state = initial_state_selected(enabled);
+    if let Some(dial_scheduler) = dial_scheduler {
+        state.endpoint_dials = dial_scheduler;
+    }
     state.native_text.directory = Some(path);
     state.native_text.final_edge = edge;
     let queue: Queue = Arc::new(StdMutex::new(Vec::new()));

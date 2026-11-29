@@ -12,6 +12,28 @@ documents apply to their named source, not automatically to current `main`.
 
 ## Chat V2 completion status
 
+### Text Chat V2 integration branch
+
+The branch `feat/chat-v2-combined-text-validation` adds cold founder
+authoring, invite and Join retry, durable Add and Remove recovery where
+the outcome is already covered, and fresh Remove from a reopened founder.
+The default joined archive can recover signed history through another
+member. A solo same-device rejoin can display a selected reply whose
+parent is still in its retired membership's outbox. The founder's Chat
+history view includes original messages, revisions, deletions and held
+posts under its existing authorization checks.
+
+The focused hosted governing and bubble lanes passed on Linux and Windows
+at `b18a808a`. The 20- and 50-member native runs then stopped in
+membership setup, before either partition could exchange history. The
+offline rejoin regression passed on local Windows at `9176c457`. Full
+acceptance still needs the scale matrix, incomplete membership recovery
+cases, populated archive migration, compatibility checks and physical
+two-device coverage. See [Handover](../HANDOVER.md) for each verified
+revision and the remaining limits.
+
+### Status on main after PR #143
+
 | Area | Implementation and evidence | Still required |
 | --- | --- | --- |
 | Invitations and joining | The desktop saves a signed invite, retains the original JoinRequest and mounts a joined row after the founder covers the MLS Add and Welcome. The node contacts an explicitly approved address. Joined startup replays the pinned governing chain and restores authoring. | Cold founder invite creation, certified contacts and crash recovery during an incomplete governing transaction. |

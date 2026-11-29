@@ -71,6 +71,17 @@ Its older second-founder fixture stopped at an immediate send reply
 before it could check the receipt. That fixture now attempts the same
 token again only on Busy and still requires the original receipt.
 
+In the follow-up at `f362444d`, the complete founder restart lane passed
+on Windows. Linux passed the first- and later-Add recovery, staged Remove
+and second-founder refusal checks. The live Remove case stopped during
+saved-route reconnect. A ten-second dial during the restart was followed
+by immediate refusals, consistent with the default endpoint quota still
+being spent. The native fixture now advances the same scheduler's clock
+by one refill window after the original founder mounts again. It still
+requires the ordinary reconnect worker to establish a real authenticated
+TCP route before removal. The focused Windows run passed after refill,
+including removal, lock and reauthentication, exact retry and audit.
+
 Cold startup can also finish selecting a fully staged warm Remove. It
 authenticates and keeps the original intent, SDK entry, outcome and Header
 attempt, verifies the signed Remove and matching closed MLS roster, and
@@ -114,6 +125,7 @@ The focused Windows native test used a real TCP Join, a populated A1 archive
 and same-device rejoin. With the founder offline and publication parked, A2
 recovered the reply's exact signed digest and rendered text. Substituting
 an equal-byte A2 index refused the read until the original file returned.
+The hosted Linux rejoin lane passed at `9176c457`.
 The focused App test also checked read-only refusal of an unselected
 journal and normal recovery by its writer. Opt-in Ranges A2 migration is
 still separate acceptance work.

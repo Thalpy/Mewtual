@@ -31,6 +31,36 @@ diagram, a failed direct dial, or a selected candidate label alone.
 - Have a rollback build and a fresh test profile available. Preserve the original profiles
   when testing upgrades; never substitute a fresh profile for a claimed migration result.
 
+## Text Chat V2
+
+Use a reviewed Chat V2 acceptance build after the text gates pass. Start
+with a founder and one member on separate networks and independent vaults.
+Keep the voice and media entry conditions for their own cases.
+
+1. Create the group on the founder and join from the member using the
+   approved founder address. On the member, use **Connect and remember**
+   to retain that route. Save a message and a reply in each direction.
+   Confirm that the receiver sees the other device's message and author.
+2. Disconnect the member. On both devices, reply to a previously shared
+   message, edit an existing message you authored and delete another.
+   Close and reopen the member while disconnected. Restore the network
+   and check that both devices converge without resending. Check the
+   visible replies, edits and deletions after closing and reopening both
+   applications again.
+3. Open the founder's Chat history and check the originals, edits and
+   deletions. On the member, confirm the founder's audit controls and
+   records are unavailable. Record whether retained originals match
+   the actions originally authored.
+4. With the member connected, reopen the founder and remove the member.
+   Check that the member sees the removal and loses its composer. Use
+   a fresh invitation to rejoin the same device. Verify the new
+   membership can send and that selected historical replies still
+   display after a solo reopen.
+
+Record which passes used a restored route and which required an explicit
+connection, along with disconnect and recovery times. Use additional
+isolated peers for the alternate-helper and 20- and 50-member scenarios.
+
 ## Cases and evidence
 
 | Case | Procedure | Pass evidence |

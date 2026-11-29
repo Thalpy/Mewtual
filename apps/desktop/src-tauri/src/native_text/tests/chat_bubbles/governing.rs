@@ -14,7 +14,9 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     use catcoms_app::store::NativeTextColdFounderSource;
+    use catcoms_discovery::{EndpointDialConfig, EndpointDialScheduler};
     use catcoms_replication::chat::owner_header::OwnerBodyId;
+    use catcoms_rt::ManualClock;
     use catcoms_storage::kept::session_id;
 
     let root = tempfile::tempdir().unwrap();
@@ -28,7 +30,25 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     let invite = warm
         .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
         .await;
-    let mut member = Desktop::unlock(&root.path().join("member"), None).await;
+    let dial_config = EndpointDialConfig::default();
+    let dial_window = dial_config.window_ms;
+    let dial_clock = Arc::new(ManualClock::new(0));
+    let (app, window, queue) = app_with_dial_scheduler(
+        root.path().join("member"),
+        None,
+        true,
+        Some(EndpointDialScheduler::new_with_clock(
+            dial_config,
+            dial_clock.clone(),
+        )),
+    );
+    unlock_current(&app, &window, &queue).await;
+    let mut member = Desktop {
+        app,
+        window,
+        queue,
+        row: Value::Null,
+    };
     member.row = member.join_founder(&invite, group).await;
     assert!(member
         .member_command(
@@ -51,6 +71,10 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     wait_for_first_add_vault_release(&path).await;
 
     let founder = Desktop::reopen(&path, None, &original).await;
+    // Join and a failed attempt during restart can spend this endpoint's
+    // whole window. Refill the real scheduler only after the original
+    // listener is back. The live worker still has to dial and authenticate.
+    dial_clock.advance_ms(dial_window);
     timeout(LOCAL_SELECTION, async {
         loop {
             let route = member
