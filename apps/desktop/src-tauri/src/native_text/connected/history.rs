@@ -1367,6 +1367,56 @@ fn stage_parked_reply(
     None
 }
 
+enum ReplayAdmissionRefusal {
+    WaitingForRow,
+    CaptureTurnElapsed,
+    Expired,
+    Capture(JoinedCaptureRefusal),
+}
+
+async fn admit_replay_row<T>(
+    clock: &impl Clock,
+    deadline: u64,
+    row_wait: &mut Option<ReplayRowWait>,
+    capture: impl Future<Output = Result<T, JoinedCaptureRefusal>>,
+) -> Result<(tokio::sync::OwnedMutexGuard<()>, T), ReplayAdmissionRefusal> {
+    use ReplayAdmissionRefusal::*;
+
+    let wait = || Duration::from_millis(deadline.saturating_sub(clock.monotonic_ms())).min(TURN);
+    if wait().is_zero() {
+        return Err(Expired);
+    }
+    let Some(waiting) = row_wait.as_mut() else {
+        return Err(Capture(JoinedCaptureRefusal::Stale));
+    };
+    let permit = tokio::select! {
+        biased;
+        _ = clock.sleep(wait()) => {
+            return Err(if wait().is_zero() { Expired } else { WaitingForRow });
+        }
+        permit = waiting.as_mut() => permit,
+    };
+    *row_wait = None;
+    let permit = permit.ok_or(Capture(JoinedCaptureRefusal::Stale))?;
+
+    // A late FIFO grant still gets a short capture turn. It can't buy
+    // more time for this paid response beyond its original deadline.
+    if wait().is_zero() {
+        return Err(Expired);
+    }
+    let result = tokio::select! {
+        biased;
+        _ = clock.sleep(wait()) => {
+            return Err(if wait().is_zero() { Expired } else { CaptureTurnElapsed });
+        }
+        result = capture => result,
+    };
+    if wait().is_zero() {
+        return Err(Expired);
+    }
+    result.map(|value| (permit, value)).map_err(Capture)
+}
+
 async fn resume_entry(
     state: &AppState,
     source: &Arc<Source>,
@@ -1386,33 +1436,39 @@ async fn resume_entry(
         return Some(ReplayOutcome::Deferred(None));
     }
     // Keep the original queue registration with the paid continuation
-    // across pacing turns. Once a permit is acquired, native capture still
-    // uses the remainder of this short turn.
+    // across pacing turns until it receives its FIFO grant.
+    original.row_wait.get_or_insert_with(|| {
+        let member_work = source.member_work.clone();
+        let scope = source.negative();
+        box_replay_row_wait(async move { member_work.foreground(scope).await })
+    });
     #[cfg(test)]
     let mut metadata_busy = false;
-    let admitted = tokio::time::timeout(Duration::from_millis(remaining).min(TURN), async {
-        let waiting = original.row_wait.get_or_insert_with(|| {
-            let member_work = source.member_work.clone();
-            let scope = source.negative();
-            box_replay_row_wait(async move { member_work.foreground(scope).await })
-        });
-        let permit = waiting.as_mut().await;
-        original.row_wait = None;
-        let permit = permit.ok_or(JoinedCaptureRefusal::Stale)?;
-        let (prepared, row) = source.try_capture_joined(state).await?;
-        if prepared.is_capture_busy_cached() {
-            #[cfg(test)]
-            {
-                metadata_busy = true;
+    let admitted = admit_replay_row(
+        &SystemClock,
+        original.deadline,
+        &mut original.row_wait,
+        async {
+            let (prepared, row) = source.try_capture_joined(state).await?;
+            if prepared.is_capture_busy_cached() {
+                #[cfg(test)]
+                {
+                    metadata_busy = true;
+                }
+                return Err(JoinedCaptureRefusal::Busy);
             }
-            return Err(JoinedCaptureRefusal::Busy);
-        }
-        Ok((permit, prepared, row))
-    })
+            Ok((prepared, row))
+        },
+    )
     .await;
     let (mut permit, mut original, row) = match admitted {
-        Ok(Ok(value)) => value,
-        Ok(Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy)) => {
+        Ok((permit, (prepared, row))) => (permit, prepared, row),
+        Err(
+            ReplayAdmissionRefusal::Capture(
+                JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy,
+            )
+            | ReplayAdmissionRefusal::CaptureTurnElapsed,
+        ) => {
             // Temporary refusal before App sees the reply cannot consume it.
             // The next turn still owns the original wire bytes or replay and
             // their original deadline. Retire only this local permit.
@@ -1431,11 +1487,11 @@ async fn resume_entry(
             }
             return None;
         }
-        Ok(Err(JoinedCaptureRefusal::Stale)) => {
+        Err(ReplayAdmissionRefusal::Capture(JoinedCaptureRefusal::Stale)) => {
             *parked = None;
             return Some(ReplayOutcome::Deferred(None));
         }
-        Err(_) if remaining <= TURN.as_millis() as u64 => {
+        Err(ReplayAdmissionRefusal::Expired) => {
             #[cfg(test)]
             eprintln!(
                 "chat history replay deadline during row admission for {:?}",
@@ -1444,7 +1500,7 @@ async fn resume_entry(
             *parked = None;
             return Some(ReplayOutcome::Deferred(None));
         }
-        Err(_) => {
+        Err(ReplayAdmissionRefusal::WaitingForRow) => {
             #[cfg(test)]
             if matches!(&original.work, ParkedWork::Reply { .. }) {
                 state.native_text.join_history_staging_wait.notify_one();
@@ -1727,6 +1783,108 @@ async fn with_row_until<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_fifo_grant_keeps_a_short_turn_for_paid_capture() {
+        use catcoms_rt::ManualClock;
+        use std::task::{Context, Poll, Waker};
+
+        let clock = ManualClock::default();
+        let local = Arc::new(tokio::sync::Mutex::new(()));
+        let held = local.clone().try_lock_owned().unwrap();
+        let waiting = local.clone();
+        let mut row_wait = Some(box_replay_row_wait(async move {
+            Some(waiting.lock_owned().await)
+        }));
+        let (finish, capture_ready) = tokio::sync::oneshot::channel();
+        let mut admission = std::pin::pin!(admit_replay_row(&clock, 1_500, &mut row_wait, async {
+            Ok(capture_ready.await.unwrap())
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut cx).is_pending());
+        let mut competitor = std::pin::pin!(local.lock_owned());
+        assert!(competitor.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(490);
+        drop(held);
+        assert!(admission.as_mut().poll(&mut cx).is_pending());
+        assert!(competitor.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(400);
+        finish.send(7_u8).unwrap();
+        let Poll::Ready(Ok((permit, value))) = admission.as_mut().poll(&mut cx) else {
+            panic!("the late FIFO grant must still get time to capture");
+        };
+        assert_eq!(value, 7);
+        assert!(competitor.as_mut().poll(&mut cx).is_pending());
+        drop(permit);
+        assert!(competitor.as_mut().poll(&mut cx).is_ready());
+    }
+
+    #[tokio::test]
+    async fn paid_capture_does_not_outlive_its_original_deadline() {
+        use catcoms_rt::ManualClock;
+        use std::task::{Context, Poll, Waker};
+
+        let clock = ManualClock::default();
+        let local = Arc::new(tokio::sync::Mutex::new(()));
+        let held = local.clone().try_lock_owned().unwrap();
+        let waiting = local.clone();
+        let mut row_wait = Some(box_replay_row_wait(async move {
+            Some(waiting.lock_owned().await)
+        }));
+        let (finish, capture_ready) = tokio::sync::oneshot::channel();
+        let mut admission = std::pin::pin!(admit_replay_row(&clock, 550, &mut row_wait, async {
+            Ok(capture_ready.await.unwrap())
+        }));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(admission.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(490);
+        drop(held);
+        assert!(admission.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(60);
+        finish.send(()).unwrap();
+        assert!(matches!(
+            admission.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ReplayAdmissionRefusal::Expired))
+        ));
+        assert!(
+            local.try_lock_owned().is_ok(),
+            "expiration releases the permit"
+        );
+    }
+
+    #[tokio::test]
+    async fn paid_capture_can_retry_after_a_short_turn_expires() {
+        use catcoms_rt::ManualClock;
+        use std::task::{Context, Poll, Waker};
+
+        let clock = ManualClock::default();
+        let local = Arc::new(tokio::sync::Mutex::new(()));
+        let waiting = local.clone();
+        let mut row_wait = Some(box_replay_row_wait(async move {
+            Some(waiting.lock_owned().await)
+        }));
+        {
+            let mut admission = std::pin::pin!(admit_replay_row::<()>(
+                &clock,
+                1_500,
+                &mut row_wait,
+                std::future::pending(),
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(admission.as_mut().poll(&mut cx).is_pending());
+            assert!(local.clone().try_lock_owned().is_err());
+            clock.advance_ms(500);
+            assert!(matches!(
+                admission.as_mut().poll(&mut cx),
+                Poll::Ready(Err(ReplayAdmissionRefusal::CaptureTurnElapsed))
+            ));
+        }
+        assert!(row_wait.is_none(), "the prior waiter received its grant");
+        assert!(
+            local.try_lock_owned().is_ok(),
+            "the paid turn released its row"
+        );
+    }
 
     #[test]
     fn due_maintenance_waits_for_the_active_exact_turn_and_its_paid_replay() {
