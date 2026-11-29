@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -311,7 +311,7 @@ jobs:
           guard['validate'](''.join(summaries), code, 4)
           PY
       - name: Check focused native chat dispatch and restart
-        if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-founder-restart' || inputs.scope == 'native-membership' || inputs.scope == 'native-rejoin' || inputs.scope == 'native-governing' || inputs.scope == 'native-review' || inputs.scope == 'native-bubbles' || inputs.scope == 'native-scale'
+        if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-founder-restart' || inputs.scope == 'native-first-add' || inputs.scope == 'native-membership' || inputs.scope == 'native-rejoin' || inputs.scope == 'native-governing' || inputs.scope == 'native-review' || inputs.scope == 'native-bubbles' || inputs.scope == 'native-scale'
         shell: bash
         env:
           RUST_BACKTRACE: '1'
@@ -384,48 +384,22 @@ jobs:
               ]
           elif scope == 'native-join':
               cases.insert(0, ('native-join-dispatch', 'native_text_connected_join_', 5))
-          elif scope == 'native-founder-restart':
-              cases = [(
-                  'native-founder-single-slot',
-                  'native_text::tests::native_text_found_refuses_second_birth_without_stranding_the_first_on_disk',
-                  1,
-              ), (
-                  'native-founder-restart',
-                  'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row',
-                  1,
-              ), (
-                  'native-founder-welcome-retry',
-                  'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock',
-                  1,
-              ), (
-                  'native-founder-first-add-repair',
-                  'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add',
-                  1,
-              ), (
-                  'native-founder-reservation-recovery',
-                  'native_text::tests::native_text_cold_founder_recovers_an_unentered_first_add_reservation',
-                  1,
-              ), (
-                  'native-founder-first-invite-replay',
-                  'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join',
-                  1,
-              ), (
-                  'native-founder-first-invite-mint',
-                  'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join',
-                  1,
-              ), (
-                  'native-founder-first-join-transfer',
-                  'native_text::tests::native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer',
-                  1,
-              ), (
-                  'native-founder-complete-remove',
-                  'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove',
-                  1,
-              ), (
-                  'native-founder-live-remove',
-                  'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission',
-                  1,
-              )] + membership
+          elif scope in ('native-founder-restart', 'native-first-add'):
+              cases = [
+                  ('native-founder-first-add-repair', 'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add', 1),
+                  ('native-founder-reservation-recovery', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_first_add_reservation', 1),
+                  ('native-founder-first-join-transfer', 'native_text::tests::native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer', 1),
+              ]
+              if scope == 'native-founder-restart':
+                  cases += [
+                      ('native-founder-single-slot', 'native_text::tests::native_text_found_refuses_second_birth_without_stranding_the_first_on_disk', 1),
+                      ('native-founder-restart', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
+                      ('native-founder-welcome-retry', 'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock', 1),
+                      ('native-founder-first-invite-replay', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join', 1),
+                      ('native-founder-first-invite-mint', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join', 1),
+                      ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),
+                      ('native-founder-live-remove', 'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission', 1),
+                  ] + membership
           elif scope == 'native-bubbles':
               cases = [
                   ('native-five-node-bubbles', 'native_text::tests::chat_bubbles::native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge', 1),
@@ -450,9 +424,9 @@ jobs:
               command = ['cargo', 'test', '--locked', '--manifest-path',
                          'apps/desktop/src-tauri/Cargo.toml', '--lib', pattern,
                          '--', '--test-threads=1']
-              if scope in ('native-founder-restart', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles', 'native-scale'):
+              if scope in ('native-founder-restart', 'native-first-add', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles', 'native-scale'):
                   command.append('--exact')
-              if scope in ('native-rejoin', 'native-governing', 'native-review', 'native-bubbles', 'native-scale'):
+              if scope in ('native-first-add', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles', 'native-scale'):
                   command.append('--nocapture')
               if scope == 'native-scale':
                   command.append('--ignored')
