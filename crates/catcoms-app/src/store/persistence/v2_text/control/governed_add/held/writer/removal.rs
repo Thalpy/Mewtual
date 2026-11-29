@@ -14,6 +14,49 @@ const RECORD_DOMAIN: &str = "catcoms/private-chat-text-governed-remove-record/v1
 const MAX_RECORD: usize = archive::MAX_BYTES;
 const SMALL: usize = 1024;
 
+pub(in crate::store::persistence::v2_text::control::governed_add) const REMOVE_INTENT_MAX: usize =
+    SMALL;
+
+pub(in crate::store::persistence::v2_text::control::governed_add) fn open_remove_intent(
+    frame: &[u8],
+    key: &[u8; 32],
+    parent: TextHeadIdData,
+    context: TextContextIdData,
+    archive: ArchiveHeadId,
+) -> Result<OwnerBodyId, AppError> {
+    if frame.len() > SMALL {
+        return Err(refused());
+    }
+    let key = GovernedAddFenceData::wal_key(key);
+    let plain = Zeroizing::new(unseal(&key, &unframe(frame)?)?);
+    let mut decoder = catcoms_wire::Decoder::new(&plain);
+    if field(&mut decoder, WAL_TAG.len())? != WAL_TAG
+        || decoder.get_u16().map_err(|_| refused())? != REMOVE_WAL_VERSION
+    {
+        return Err(refused());
+    }
+    for expected in [
+        ROLE,
+        STEPS[0],
+        parent.as_bytes(),
+        context.as_bytes(),
+        archive.as_bytes(),
+    ] {
+        if field(&mut decoder, expected.len())? != expected {
+            return Err(refused());
+        }
+    }
+    let admission = OwnerBodyId::from_bytes(b32(&mut decoder)?);
+    let verifier = b32(&mut decoder)?;
+    decoder.finish().map_err(|_| refused())?;
+    if verifier == [0; 32] {
+        return Err(refused());
+    }
+    // Recovery only needs the authenticated label of an open Admission.
+    // The fetch verifier is neither returned nor used as live authority.
+    Ok(admission)
+}
+
 /// Authenticate one loose Remove record against the exact selected archive
 /// fields and the preceding ciphertext. Recovery never recreates a record.
 pub(in crate::store::persistence::v2_text::control::governed_add) fn read_removal_record(
@@ -37,7 +80,9 @@ pub(in crate::store::persistence::v2_text::control::governed_add) fn read_remova
     let key = Zeroizing::new(blake3::derive_key(domain, key));
     let plain = Zeroizing::new(unseal(&key, &unframe(&record.frame)?)?);
     let mut decoder = catcoms_wire::Decoder::new(&plain);
-    if field(&mut decoder, tag.len())? != tag || decoder.get_u16().map_err(|_| refused())? != 3 {
+    if field(&mut decoder, tag.len())? != tag
+        || decoder.get_u16().map_err(|_| refused())? != REMOVE_WAL_VERSION
+    {
         return Err(refused());
     }
     for expected in [ROLE, *step_tag, parent.as_slice()]
@@ -236,6 +281,10 @@ impl RemoveRecords {
         mut cover: impl FnMut(&mut PreparedSmallControl, &Path, usize) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
         cover(&mut self.intent, &self.paths[0], SMALL)?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        if cold::REFUSE_RESERVED_REMOVE.replace(false) {
+            return Err(refused());
+        }
         cover(&mut self.entry, &self.paths[1], SMALL)
     }
 
@@ -541,7 +590,7 @@ fn seal_record(
     let mut encoded = Encoder::with_capacity(outcome_size(fields)?);
     let (tag, domain, _) = TextControlKindData::Wal.domains();
     put(&mut encoded, tag)?;
-    encoded.put_u16(3);
+    encoded.put_u16(REMOVE_WAL_VERSION);
     for value in [ROLE, STEPS[step], parent] {
         put(&mut encoded, value)?;
     }

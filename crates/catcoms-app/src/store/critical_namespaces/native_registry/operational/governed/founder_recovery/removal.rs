@@ -28,6 +28,12 @@ impl NativeTextColdFounderSource {
         PreparedColdGovernedRemove::with_selected_refusal_for_test(run)
     }
 
+    /// Stop with the exact Remove intent covered and no SDK Entry written.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_reserved_removal_refusal_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        PreparedColdGovernedRemove::with_reserved_refusal_for_test(run)
+    }
+
     pub(super) fn retain_selected_removal_for_close(&mut self) -> Result<(), AppError> {
         if self
             .removal

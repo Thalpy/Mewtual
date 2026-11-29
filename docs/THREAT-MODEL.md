@@ -327,9 +327,13 @@ blocks the rename. The covering flush adds no new source of authority.
 An authenticated cold startup may also retire an unentered Add
 reservation. It verifies the original selected genesis or governing
 archive, the exact parent-bound Fence and any Request, and no SDK Entry,
-later stage or competing Remove. It syncs each unlink before checking
-absence. The original selected Head is retained. A possible SDK Entry
-without a complete staged child remains preserved for recovery.
+later stage or competing Remove. The same startup path distinguishes a
+Remove Intent by its authenticated WAL version and role. The Intent must
+bind the exact selected Head, archive and open nonfounder Admission.
+Competing Request, Entry or later stage files prevent retirement.
+Startup syncs each unlink before checking absence. The original selected
+Head remains in place. A possible SDK Entry without a complete staged
+child remains preserved for recovery.
 
 After startup positively selects promoted genesis, its original native
 owner can issue the first invite and handle the first Join. The original

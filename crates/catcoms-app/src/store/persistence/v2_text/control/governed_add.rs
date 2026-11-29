@@ -25,6 +25,7 @@ mod welcome_intent;
 const ROLE: &[u8] = b"catcoms/private-chat-text-governed-add-fence/v2\0";
 const REQUEST_DOMAIN: &str = "catcoms/private-chat-text-governed-add-request/v2";
 const FENCE_VERSION: u16 = 2;
+const REMOVE_WAL_VERSION: u16 = 3;
 const WAL_TAG: &[u8] = TextControlKindData::Wal.domains().0;
 const PLAIN_BYTES: usize = 4 + WAL_TAG.len() + 2 + 4 + ROLE.len() + 4 * (4 + 32);
 pub(in crate::store::persistence::v2_text) const FRAME_BYTES: usize = PLAIN_BYTES + 40;

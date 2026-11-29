@@ -24,6 +24,7 @@ enum Cut {
 #[cfg(feature = "native-chat-test-hooks")]
 thread_local! {
     static REFUSE_SELECTED_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static REFUSE_RESERVED_REMOVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl PreparedColdGovernedRemove {
@@ -31,16 +32,30 @@ impl PreparedColdGovernedRemove {
     pub(in crate::store) fn with_selected_refusal_for_test<T>(
         run: impl FnOnce() -> T,
     ) -> (T, bool) {
-        struct Reset;
+        Self::with_removal_refusal_for_test(&REFUSE_SELECTED_REMOVE, run)
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub(in crate::store) fn with_reserved_refusal_for_test<T>(
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        Self::with_removal_refusal_for_test(&REFUSE_RESERVED_REMOVE, run)
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    fn with_removal_refusal_for_test<T>(
+        cut: &'static std::thread::LocalKey<std::cell::Cell<bool>>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        struct Reset(&'static std::thread::LocalKey<std::cell::Cell<bool>>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                REFUSE_SELECTED_REMOVE.set(false);
+                self.0.set(false);
             }
         }
-        assert!(!REFUSE_SELECTED_REMOVE.replace(true));
-        let _reset = Reset;
-        let result = run();
-        (result, !REFUSE_SELECTED_REMOVE.get())
+        assert!(!cut.replace(true));
+        let _reset = Reset(cut);
+        (run(), !cut.get())
     }
 
     pub(in crate::store) fn prepare(

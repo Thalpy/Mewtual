@@ -96,8 +96,8 @@ pub(in crate::store) use header_read::{
     GovernedAddHeaderRecoveryState, GovernedAddWelcomeRecoveryState,
 };
 mod writer;
-pub(super) use writer::read_removal_record;
 pub(super) use writer::select_named_head;
+pub(super) use writer::{open_remove_intent, read_removal_record, REMOVE_INTENT_MAX};
 pub(in crate::store) use writer::{
     PreparedColdGovernedAdd, PreparedColdGovernedRemove, PreparedGovernedAddFence,
     PreparedGovernedRemoveFence,

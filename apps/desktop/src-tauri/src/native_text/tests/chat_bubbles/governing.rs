@@ -363,6 +363,122 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_recovers_an_unentered_remove_reservation() {
+    use catcoms_app::store::NativeTextColdFounderSource;
+    use catcoms_replication::chat::owner_header::OwnerBodyId;
+    use catcoms_storage::kept::session_id;
+
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("founder");
+    let group = "Unentered Remove recovery";
+    let mut founder = Desktop::unlock(&path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let original = founder.row.clone();
+    let member = join_desktop(&founder, &root.path().join("member"), group).await;
+    member.close().await;
+    founder.close().await;
+
+    let founder = Desktop::reopen(&path, None, &original).await;
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    let admission = roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["founder"] == false)
+        .unwrap()["admission"]
+        .clone();
+    let target =
+        OwnerBodyId::from_bytes(membership::decode_exact_hex(admission.as_str().unwrap()).unwrap());
+    let directory = first_add_fixture_directory(&path, 0).unwrap();
+    let head = directory.join("head.bin");
+    let parent = std::fs::read(&head).unwrap();
+    let identity = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+    {
+        let state = founder.app.state::<AppState>();
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let source = founder.installed_source(&state, generation).await;
+        let caller = source.negative();
+        let local = source
+            .member_work()
+            .foreground(caller.clone())
+            .await
+            .unwrap();
+        let prepared = source.capture(&state).await.unwrap();
+        let (result, reached) = tauri::async_runtime::spawn_blocking(move || {
+            let _local = local;
+            NativeTextColdFounderSource::with_reserved_removal_refusal_for_test(|| {
+                prepared.remove_governed_admission(target, &caller)
+            })
+        })
+        .await
+        .unwrap();
+        assert!(reached, "the real Remove intent was covered: {result:?}");
+        assert!(result.is_err());
+    }
+    founder.close().await;
+    wait_for_first_add_vault_release(&path).await;
+
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    let name = std::fs::read_dir(&directory)
+        .unwrap()
+        .find_map(|record| {
+            let name = record.unwrap().file_name().into_string().unwrap();
+            name.starts_with("text.wal.stage.v1.next.").then_some(name)
+        })
+        .unwrap();
+    let entry = directory.join(name.replacen("text.wal.stage.v1", "text.remove.sdk-entry.v1", 1));
+    let intent = directory.join(name);
+    let reserved = std::fs::read(&intent).unwrap();
+    assert!(!entry.exists());
+
+    // Any possible entry, even a torn one, must preserve the original intent.
+    std::fs::write(&entry, b"torn Remove Entry").unwrap();
+    {
+        let (app, window, queue) = app(path.clone(), None, true);
+        let unlock = invoke(&window, "1", SECRET);
+        run(&queue).await;
+        refused(unlock.await.unwrap());
+        let state = app.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    wait_for_first_add_vault_release(&path).await;
+    assert_eq!(std::fs::read(&intent).unwrap(), reserved);
+    assert_eq!(std::fs::read(&entry).unwrap(), b"torn Remove Entry");
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    std::fs::remove_file(&entry).unwrap();
+
+    let founder = Desktop::reopen(&path, None, &original).await;
+    assert!(!intent.exists());
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        identity
+    );
+    let still_selected = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(still_selected["members"], roster["members"]);
+    assert!(founder
+        .member_command(
+            "remove_native_chat_member",
+            membership::BUSY,
+            json!({"expectedAdmission": admission}),
+        )
+        .await
+        .is_null());
+    let selected = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(selected["members"].as_array().unwrap().len(), 1);
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     use catcoms_storage::kept::session_id;
     let root = tempfile::tempdir().unwrap();

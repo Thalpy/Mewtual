@@ -136,6 +136,14 @@ With that obstruction removed, startup kept the original selected Head
 file. The original invite and saved request then joined successfully.
 The focused Windows run also passed both first-Add recovery controls.
 
+The same startup check retires a covered Remove Intent before SDK Entry.
+It authenticates the Remove role and the active nonfounder in the exact
+selected archive. The focused Windows run passed the new Remove case
+and the complete staged Remove and later Add controls. A torn Entry
+left the original Intent in place. Once that obstruction was removed,
+cold startup retained the original Head file and member roster, and
+the normal removal command succeeded on retry.
+
 An admitted founder Join now keeps its original TCP responder through a
 transient local capture refusal. It releases the row before retrying,
 stops with the original request or native session, and enters the App

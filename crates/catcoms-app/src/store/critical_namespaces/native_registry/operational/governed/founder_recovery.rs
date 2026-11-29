@@ -311,7 +311,7 @@ impl NativeTextColdFounderSource {
             .verify(secret)?;
         if let Err(original) = self.require_recovered_checkpoint(caller) {
             // Only fresh authenticated startup can settle a stored
-            // successor or retire a never-entered first reservation.
+            // successor or retire a reservation from before SDK Entry.
             // Installed runtimes always keep the strict reader.
             if self.governed.is_some() || self.sdk.is_some() || self.genesis.is_some() {
                 return Err(original);
@@ -327,7 +327,7 @@ impl NativeTextColdFounderSource {
                         )? {
                             return Ok(true);
                         }
-                        if HeldColdFounderAdd::retire_later_add_reservation_startup(
+                        if HeldColdFounderAdd::retire_later_membership_reservation_startup(
                             store,
                             &self.source,
                             self.selection.binding.pin,

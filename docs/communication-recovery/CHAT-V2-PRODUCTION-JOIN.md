@@ -644,8 +644,13 @@ It verifies the selected genesis or governing Head and archive, the
 exact parent-bound Fence and any Request, and the absence of SDK Entry
 and all later or competing stages. It removes the Request before the
 Fence and covers each removal. The joiner can retry the same original
-packet while the invite is valid. A possible SDK Entry without a
-complete staged child and early Remove recovery remain open.
+packet while the invite is valid. For a covered Remove Intent, startup
+verifies the selected Head and archive, and checks that the intent
+names an open nonfounder Admission. It requires the Add Request, both
+SDK Entry names and all later or competing stages to be absent. It
+syncs the unlink before making the same selected roster available.
+The founder can then issue the normal removal command for that member.
+A possible SDK Entry without a complete staged child remains open.
 The founder keeps an already admitted TCP Join request when native row
 capture is briefly busy. It releases the local permit before retrying
 under the same request lifetime and native session. The App receives

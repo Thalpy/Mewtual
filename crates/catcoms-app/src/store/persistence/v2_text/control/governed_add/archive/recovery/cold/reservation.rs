@@ -1,4 +1,4 @@
-//! Retire an Add reservation whose durable SDK Entry was never made.
+//! Retire an Add or Remove reservation whose durable SDK Entry was never made.
 //! Only authenticated fresh native startup has this role.
 use super::{
     repair::{absent, require_consumed_stage_absent},
@@ -6,8 +6,10 @@ use super::{
 };
 use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
 use crate::store::persistence::v2_text::control::governed_add::{
-    held::{add_stage_path, ADD_STAGES, REMOVE_STAGES, STAGE},
-    request, GovernedAddFenceData, FRAME_BYTES,
+    held::{
+        add_stage_path, open_remove_intent, ADD_STAGES, REMOVE_INTENT_MAX, REMOVE_STAGES, STAGE,
+    },
+    request, GovernedAddFenceData, FENCE_VERSION, FRAME_BYTES, REMOVE_WAL_VERSION, WAL_TAG,
 };
 
 impl HeldColdFounderGenesis {
@@ -43,7 +45,8 @@ impl HeldColdFounderGenesis {
             native: caller,
             parent,
         };
-        retire_add_names(&scope, None, fence_path, || {
+        let fence = read_control(&fence_path, FRAME_BYTES)?;
+        retire_add_names(&scope, None, fence_path, fence, || {
             let files = &mut genesis.files;
             scope.require_current(parent)?;
             files.origin.original.require_same_original(source)?;
@@ -88,10 +91,9 @@ impl HeldColdFounderGenesis {
 }
 
 impl HeldColdFounderAdd {
-    /// Later Add reservations bind their exact selected archive predecessor.
-    /// Startup can retire them only ahead of SDK Entry; the stored fetch
-    /// verifier is authenticated data and supplies no request authority here.
-    pub(in crate::store) fn retire_later_add_reservation_startup(
+    /// Later reservations bind their exact selected archive predecessor.
+    /// Startup can retire either role only ahead of SDK Entry.
+    pub(in crate::store) fn retire_later_membership_reservation_startup(
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
         pin: [u8; 32],
@@ -116,7 +118,7 @@ impl HeldColdFounderAdd {
             store,
             source,
             pin,
-            ColdSuccessorRead::ReservedAdd(digest),
+            ColdSuccessorRead::ReservedMembership(digest),
         )?;
         if observed.id != selected.files.head.id {
             return Err(refused());
@@ -131,7 +133,24 @@ impl HeldColdFounderAdd {
             native: caller,
             parent,
         };
-        retire_add_names(&scope, Some(digest), stage, || {
+        let mut reservation = read_control(&stage, FRAME_BYTES.max(REMOVE_INTENT_MAX))?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let version = reservation_version(&key, &reservation.frame)?;
+        if version == REMOVE_WAL_VERSION {
+            let target_admission = open_remove_intent(
+                &reservation.frame,
+                &key,
+                digest,
+                parent.0,
+                selected.files.selected.archive,
+            )?;
+            selected.require_removable_admission(source, target_admission)?;
+        } else if version != FENCE_VERSION {
+            return Err(refused());
+        }
+        drop(key);
+
+        let mut require_parent = || {
             scope.require_current(parent)?;
             selected
                 .files
@@ -142,10 +161,64 @@ impl HeldColdFounderAdd {
             selected.files.require_named_parent(source)?;
             selected.recovered.require_predecessor_contents(source)?;
             require_consumed_stage_absent(target, selected.files.selected)
-        })?;
+        };
+        if version == FENCE_VERSION {
+            retire_add_names(&scope, Some(digest), stage, reservation, require_parent)?;
+        } else {
+            let (_, directory, id) = scope.directory_data();
+            require_parent()?;
+            require_exact_held(&stage, &mut reservation)?;
+            require_no_sdk_entry(target, digest, Some(digest))?;
+            absent(&add_stage_path(target, request::NAME, Some(digest))?)?;
+            require_directory_name(target, directory, id)?;
+            scope.require_live_cached(parent)?;
+            retire_named_control(target, &stage, reservation)?;
+            require_parent()?;
+        }
         require_successor_stages_absent(target, digest)?;
         Ok(true)
     }
+
+    fn require_removable_admission(
+        &self,
+        source: &RetainedBootstrapSourceData,
+        admission: OwnerBodyId,
+    ) -> Result<(), AppError> {
+        let founder = source
+            .data()
+            .genesis_public_data()
+            .admission_data()
+            .admission_id();
+        if admission.as_bytes() == founder.as_bytes() {
+            return Err(refused());
+        }
+        let image = match &self.recovered {
+            ColdRecoveredArchive::First(first) => first.image_data()?,
+            ColdRecoveredArchive::Later(chain) => {
+                &chain.public_steps().last().ok_or_else(refused)?.image
+            }
+        };
+        if !StateFrame::decode(image)
+            .map_err(|_| refused())?
+            .slots()
+            .any(|slot| slot.admission == admission)
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+}
+
+fn reservation_version(key: &[u8; 32], frame: &[u8]) -> Result<u16, AppError> {
+    // Both roles occupy the same name and use the same authenticated WAL
+    // envelope. Select one decoder once, before checking its complete role.
+    let key = GovernedAddFenceData::wal_key(key);
+    let plain = Zeroizing::new(unseal(&key, &unframe(frame)?)?);
+    let mut decoder = catcoms_wire::Decoder::new(&plain);
+    if field(&mut decoder, WAL_TAG.len())? != WAL_TAG {
+        return Err(refused());
+    }
+    decoder.get_u16().map_err(|_| refused())
 }
 
 fn reserve_recovery(store: &ServerStore) -> Result<CatalogReadReservation, AppError> {
@@ -164,7 +237,7 @@ fn reserve_recovery(store: &ServerStore) -> Result<CatalogReadReservation, AppEr
     Ok(fee)
 }
 
-pub(super) fn require_only_add_reservation(
+pub(super) fn require_no_sdk_entry(
     target: &Path,
     head: TextHeadIdData,
     suffix: Option<TextHeadIdData>,
@@ -194,11 +267,11 @@ fn retire_add_names(
     scope: &ColdGovernedWriteScope<'_>,
     suffix: Option<TextHeadIdData>,
     fence_path: PathBuf,
+    mut fence: OpenedTextControl,
     mut require_parent: impl FnMut() -> Result<(), AppError>,
 ) -> Result<(), AppError> {
     let parent = scope.parent;
     let (target, directory, id) = scope.directory_data();
-    let mut fence = read_control(&fence_path, FRAME_BYTES)?;
     let key = Zeroizing::new(scope.store.keys.db_key()?);
     GovernedAddFenceData::open_data(&key, &fence.frame)?.require_parent(parent.0, parent.1)?;
     let request_path = add_stage_path(target, request::NAME, suffix)?;
@@ -218,7 +291,7 @@ fn retire_add_names(
     drop(key);
     let require_unentered = || {
         // Any file after Request, including torn Entry, blocks retirement.
-        require_only_add_reservation(target, parent.1, suffix)?;
+        require_no_sdk_entry(target, parent.1, suffix)?;
         require_directory_name(target, directory, id)?;
         scope.require_live_cached(parent)
     };

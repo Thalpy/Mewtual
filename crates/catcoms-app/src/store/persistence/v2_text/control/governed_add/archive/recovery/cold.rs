@@ -157,17 +157,17 @@ struct ColdFounderFiles {
 #[derive(Clone, Copy)]
 enum ColdSuccessorRead {
     Absent,
-    ReservedAdd(TextHeadIdData),
+    ReservedMembership(TextHeadIdData),
 }
 
 impl ColdSuccessorRead {
     fn require_names(self, target: &Path, head: TextHeadIdData) -> Result<(), AppError> {
         match self {
             Self::Absent => require_successor_stages_absent(target, head),
-            Self::ReservedAdd(original) if original == head => {
-                reservation::require_only_add_reservation(target, head, Some(head))
+            Self::ReservedMembership(original) if original == head => {
+                reservation::require_no_sdk_entry(target, head, Some(head))
             }
-            Self::ReservedAdd(_) => Err(refused()),
+            Self::ReservedMembership(_) => Err(refused()),
         }
     }
 }
@@ -1331,7 +1331,7 @@ impl HeldColdFounderAdd {
     }
 
     // A complete physical proof of the selected predecessor. The startup
-    // reservation reader alone may qualify its two exact pending Add names.
+    // reservation reader alone may qualify this exact parent's pending names.
     fn capture_selected_membership(
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,

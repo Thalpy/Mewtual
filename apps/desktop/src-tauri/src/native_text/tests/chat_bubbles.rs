@@ -130,12 +130,9 @@ impl Desktop {
         let generation = state.ui_session_generation.load(Ordering::SeqCst);
         let remaining =
             || Duration::from_millis(deadline.saturating_sub(SystemClock.monotonic_ms()));
-        let source = timeout(
-            remaining(),
-            self.installed_joined_source(&state, generation),
-        )
-        .await
-        .expect("the exact installed row is captured within the readback deadline");
+        let source = timeout(remaining(), self.installed_source(&state, generation))
+            .await
+            .expect("the exact installed row is captured within the readback deadline");
         let original = source.member_work();
         let mut selection_wake = original.last_governing_selection.subscribe();
         let last_native =
@@ -225,11 +222,7 @@ impl Desktop {
         );
     }
 
-    async fn installed_joined_source(
-        &self,
-        state: &AppState,
-        generation: u64,
-    ) -> connected::Source {
+    async fn installed_source(&self, state: &AppState, generation: u64) -> connected::Source {
         let target = state.native_text.ui_state.original_target().unwrap();
         let account = keep_session::current(state, generation).unwrap();
         let mut payment = Some(state.native_text.ui_budget.prepare().unwrap());
@@ -269,7 +262,7 @@ impl Desktop {
         let raw = Arc::new(hex::decode(destination.code.as_str().unwrap()).unwrap());
         let state = self.app.state::<AppState>();
         let generation = state.ui_session_generation.load(Ordering::SeqCst);
-        let source = self.installed_joined_source(&state, generation).await;
+        let source = self.installed_source(&state, generation).await;
         let proof = timeout(LOCAL_SELECTION, async {
             loop {
                 let scope = source.negative();
