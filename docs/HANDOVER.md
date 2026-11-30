@@ -107,6 +107,16 @@ archive root. The hosted Linux check is pending.
 
 ## Native Text V2 Leave
 
+Temporary registry pressure is retryable while the original Leave is
+still preparing. A busy Root retirement claim also returns the same Busy
+result to callers already waiting for that Leave. Each retry checks the
+active row and vault again before either source or table fence enters.
+After either fence admits the operation, an uncertain result still
+requires reconciliation of the original claim.
+The Windows focused run passed the lock orderings, both kinds of
+pre-admission contention, lost reply and restart. The same run passed
+selected eviction and the retained signed-history audit.
+
 On a mounted native Text V2 row, the legacy Leave command now refuses.
 An empty success would hide a row that cold startup can still reopen.
 The Windows regression kept the original row, saved a message on it, and

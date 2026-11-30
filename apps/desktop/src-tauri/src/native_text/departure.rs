@@ -16,6 +16,7 @@ const REFUSED: &str = "This conversation could not be closed. Its history is sti
 enum Outcome {
     Pending,
     NotStarted,
+    Busy,
     Durable,
     Uncertain,
 }
@@ -104,7 +105,7 @@ impl Lane {
             .active
             .as_ref()
             .filter(|call| {
-                *call.outcome.borrow() != Outcome::NotStarted
+                !matches!(*call.outcome.borrow(), Outcome::NotStarted | Outcome::Busy)
                     && call.matches(server, context, target)
             })
             .cloned())
@@ -122,11 +123,9 @@ impl Lane {
         if state.closing {
             return Err(listing::STALE);
         }
-        if state
-            .active
-            .as_ref()
-            .is_some_and(|call| *call.outcome.borrow() != Outcome::NotStarted)
-        {
+        if state.active.as_ref().is_some_and(|call| {
+            !matches!(*call.outcome.borrow(), Outcome::NotStarted | Outcome::Busy)
+        }) {
             return Err(BUSY);
         }
         let call = candidate.take().expect("prepaid departure admission");
@@ -165,6 +164,43 @@ impl Lane {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(super) async fn assert_coalesced_busy_for_test(
+    state: &AppState,
+    server: u64,
+    context: [u8; 32],
+) {
+    // The barrier-backed command installed this exact live Call. A direct
+    // BUSY reply alone cannot prove that its published receipt agrees.
+    let lane = &state.native_text.departure;
+    let retained = lane.state.lock().unwrap().active.clone().unwrap();
+    let target = state.native_text.ui_state.original_target().unwrap();
+    assert!(retained.matches(server, context, &target));
+    assert!(matches!(*retained.outcome.borrow(), Outcome::Busy));
+    assert!(lane.current(server, context, &target).unwrap().is_none());
+
+    let lane = Lane::default();
+    let prepare = || {
+        Some(Arc::new(Call {
+            generation: state.ui_session_generation.load(Ordering::SeqCst),
+            server,
+            context,
+            target: target.clone(),
+            outcome: tokio::sync::watch::channel(Outcome::Pending).0,
+            _credit: state.native_text.ui_budget.prepare().unwrap(),
+        }))
+    };
+    let mut prior = None;
+    let completion = lane.enter(&mut prepare(), &mut prior).unwrap();
+    let waiting = lane.current(server, context, &target).unwrap().unwrap();
+    completion.finish(Outcome::Busy);
+    assert!(matches!(waiting.wait().await, Outcome::Busy));
+    assert!(lane.current(server, context, &target).unwrap().is_none());
+    let retry = lane.enter(&mut prepare(), &mut prior).unwrap();
+    assert!(prior.is_some_and(|call| Arc::ptr_eq(&call, &waiting)));
+    drop(retry);
 }
 
 struct Original {
@@ -265,6 +301,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         match result {
             Ok(Outcome::Durable) => resolver.resolve(()),
             Ok(Outcome::NotStarted) => resolver.reject(REFUSED),
+            Ok(Outcome::Busy) => resolver.reject(BUSY),
             Ok(Outcome::Uncertain | Outcome::Pending) => resolver.reject(FAILED),
             Err(error) => resolver.reject(error),
         };
@@ -356,6 +393,12 @@ async fn run(state: &AppState, call: &Arc<Call>, original: &Original) -> Result<
                 completion.admitted();
                 match sources.admit_local_departure(&mut prepared.plan) {
                     Ok(work) => admitted = Some(work),
+                    Err(catcoms_app::AppError::ChatV2RegistryBusy) => {
+                        // The Root never entered its fence. Publish the
+                        // same retryable result to every exact observer.
+                        completion.fallback = Outcome::Busy;
+                        return Err(BUSY);
+                    }
                     Err(_) => {
                         // All fallible Root admission checks precede its fence.
                         completion.fallback = Outcome::NotStarted;

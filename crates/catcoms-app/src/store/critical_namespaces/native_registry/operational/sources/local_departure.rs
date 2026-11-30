@@ -95,7 +95,15 @@ impl NativeTextLocalDepartureCapture {
         self,
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextPreparedLocalDeparture, AppError> {
-        let work = self.work.metadata().ok_or_else(refused)?;
+        let work = self.work.metadata().ok_or_else(|| {
+            // A live physical owner can be waiting on another short
+            // registry read. No claim has been selected at this point.
+            if self.work.is_live_cached() {
+                AppError::ChatV2RegistryBusy
+            } else {
+                refused()
+            }
+        })?;
         let plan = work.local_departure(|store| store.prepare_local_departure(self.target, rng))?;
         Ok(NativeTextPreparedLocalDeparture {
             plan,

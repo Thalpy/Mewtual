@@ -303,6 +303,13 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
             .map(|_| CaptureAck(self.retirement.clone()))
     }
 
+    #[cfg(feature = "native-chat-test-hooks")]
+    #[doc(hidden)]
+    pub fn hold_local_departure_claim_for_test(&self) -> Option<impl FnOnce() + 'static> {
+        let claim = self.claim_retirement()?;
+        Some(move || drop(claim))
+    }
+
     fn retirement_capture(
         &self,
         ack: Option<CaptureAck>,

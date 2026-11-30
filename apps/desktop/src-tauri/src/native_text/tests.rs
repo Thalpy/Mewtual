@@ -9080,6 +9080,57 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
     assert!(state.servers.lock().await.native(&server).is_some());
     assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
 
+    let expect_busy = |reply| {
+        let tauri::ipc::InvokeResponse::Err(error) = reply else {
+            panic!("pre-admission contention must not close the conversation");
+        };
+        assert_eq!(error.0, departure::BUSY);
+    };
+    // The cold-reopened founder still owns its original row. A paid
+    // registry reader can occupy its physical preflight slot.
+    let metadata = hold_vault_metadata(&state).await;
+    let contended = leave();
+    run(&queue).await;
+    expect_busy(contended.await.unwrap());
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    drop(metadata);
+
+    // Reserve the exact source's retirement claim without entering its
+    // fence. Final native admission must also remain retryable.
+    let release_claim = {
+        let store = state.store.lock().await;
+        let mut held = None;
+        state
+            .native_text
+            .sources
+            .capture_join(&store, departure::BUSY, |sources, _| {
+                held = sources.hold_local_departure_claim_for_test();
+                Ok(())
+            })
+            .unwrap();
+        held.expect("the original live retirement claim")
+    };
+    let final_edge = AdmissionBarrier::new();
+    *state.native_text.departure_before_admission.lock().unwrap() = Some(final_edge.clone());
+    let contended = leave();
+    let contending = tokio::spawn(run(&queue));
+    timeout(Duration::from_secs(60), final_edge.arrived.notified())
+        .await
+        .expect("the contended Leave reached the final admission edge");
+    final_edge.release.notify_one();
+    contending.await.unwrap();
+    expect_busy(contended.await.unwrap());
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    release_claim();
+    departure::assert_coalesced_busy_for_test(
+        &state,
+        server,
+        membership::decode_exact_hex(found["context"].as_str().unwrap()).unwrap(),
+    )
+    .await;
+
     let edge = AdmissionBarrier::new();
     *state.native_text.departure_after_admission.lock().unwrap() = Some(edge.clone());
     let lost = leave();
