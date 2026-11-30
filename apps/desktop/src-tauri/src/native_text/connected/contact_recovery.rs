@@ -11,6 +11,9 @@ pub(super) async fn restore_founder<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     source: &Arc<Source>,
 ) {
+    let server_table::NativeSelection::Joined(row) = &source.selection else {
+        return;
+    };
     let mut scope = source.negative();
     let mut wait = PEER_TURN;
     loop {
@@ -20,6 +23,9 @@ pub(super) async fn restore_founder<R: tauri::Runtime>(
             _ = SystemClock.sleep(wait) => {}
         }
         wait = REFRESH;
+        if row.knows_founder_restore_disabled(&scope) {
+            continue;
+        }
         let state = app.state::<AppState>();
         let Some(local) = source.member_work().try_background() else {
             wait = PEER_TURN;

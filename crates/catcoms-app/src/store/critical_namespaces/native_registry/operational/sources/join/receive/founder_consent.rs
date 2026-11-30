@@ -46,6 +46,20 @@ impl FounderRouteConsentState {
 pub struct NativeTextFounderRouteGesture(NativeTextJoinedContactConsent);
 
 impl NativeTextJoinedRowSelection {
+    /// Defer periodic restore when this exact row has disabled it for the
+    /// current mount. A busy or retired row cannot advise a skip.
+    /// The original checked Remember path re-enables restore on this row.
+    pub fn knows_founder_restore_disabled(&self, caller: &RequestCancellation) -> bool {
+        let current = || self.is_current_cached() && !caller.is_cancelled();
+        current()
+            && self
+                .original
+                .founder_route_consent
+                .try_lock()
+                .is_ok_and(|state| !state.allow_restore)
+            && current()
+    }
+
     pub fn capture_founder_route_gesture(&self) -> Result<NativeTextFounderRouteGesture, AppError> {
         if !self.is_current_cached() {
             return Err(refused());

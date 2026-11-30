@@ -3,7 +3,7 @@
 use super::*;
 use catcoms_app::store::NativeTextJoinedDiscovery;
 use catcoms_net::NativeChatMemberDependencyRequests;
-use catcoms_rt::PeerId;
+use catcoms_rt::{PeerId, TransportError};
 use catcoms_sync::owner_v2::OpenedV2MemberDiscovery;
 use std::time::Duration;
 
@@ -106,7 +106,8 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         let Some(peer) = cursor.pick(|after| session.next_connected_after(after)) else {
             continue;
         };
-        if session.can_defer_probe(peer, SystemClock.monotonic_ms()) {
+        let now = SystemClock.monotonic_ms();
+        if cursor.defers(peer, now) || session.can_defer_probe(peer, now) {
             cursor.complete();
             continue;
         }
@@ -196,11 +197,12 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         };
         // No native row permit or metadata guard crosses the wait. Net keeps
         // its lower permit through an eventual response or actual failure.
+        let started = SystemClock.monotonic_ms();
         let reply = tokio::select! {
-            _ = SystemClock.sleep(REQUEST) => Err(catcoms_rt::TransportError::Timeout(peer)),
+            _ = SystemClock.sleep(REQUEST) => Err(TransportError::Timeout(peer)),
             reply = probe.receive() => reply,
         };
-        cursor.on_transport(&reply);
+        cursor.on_transport(&reply, started);
         let Ok(reply) = reply else {
             continue;
         };
@@ -236,6 +238,7 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
 struct ProbeCursor {
     previous: Option<PeerId>,
     pending: Option<PeerId>,
+    retry: Option<(PeerId, u64)>,
 }
 
 impl ProbeCursor {
@@ -250,17 +253,39 @@ impl ProbeCursor {
         self.previous = self.pending.take();
     }
 
-    fn on_transport<T>(&mut self, reply: &Result<T, catcoms_rt::TransportError>) {
-        if !matches!(reply, Err(catcoms_rt::TransportError::Busy)) {
-            self.complete();
+    fn defers(&mut self, peer: PeerId, now: u64) -> bool {
+        let Some((previous, retry_at)) = self.retry else {
+            return false;
+        };
+        if now >= retry_at {
+            self.retry = None;
+            return false;
         }
+        previous == peer
+    }
+
+    fn on_transport<T>(&mut self, reply: &Result<T, TransportError>, started: u64) {
+        if matches!(reply, Err(TransportError::Busy)) {
+            return;
+        }
+        if matches!(
+            reply,
+            Err(TransportError::Timeout(_) | TransportError::NoResponse)
+        ) {
+            // The two-second observer may have left an original lower
+            // request running. Avoid repeating proof work for this peer
+            // during that request's window. Let other peers take turns.
+            self.retry = self
+                .pending
+                .map(|peer| (peer, started.saturating_add(catcoms_rt::REQUEST_TIMEOUT_MS)));
+        }
+        self.complete();
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use catcoms_rt::TransportError;
 
     #[test]
     fn passive_discovery_busy_lower_slot_cannot_skip_the_next_peer() {
@@ -269,13 +294,13 @@ mod tests {
         let arriving = PeerId::from_u64(2);
         let mut cursor = ProbeCursor::default();
         assert_eq!(cursor.pick(|_| Some(silent)), Some(silent));
-        cursor.on_transport::<()>(&Err(TransportError::Timeout(silent)));
+        cursor.on_transport::<()>(&Err(TransportError::Timeout(silent)), 0);
         assert_eq!(cursor.pick(|_| Some(healthy)), Some(healthy));
         for _ in 0..50 {
-            cursor.on_transport::<()>(&Err(TransportError::Busy));
+            cursor.on_transport::<()>(&Err(TransportError::Busy), 2_000);
             assert_eq!(cursor.pick(|_| Some(arriving)), Some(healthy));
         }
-        cursor.on_transport(&Ok(()));
+        cursor.on_transport(&Ok(()), 2_000);
         assert_eq!(
             cursor.pick(|previous| {
                 assert_eq!(previous, Some(healthy));
@@ -283,5 +308,27 @@ mod tests {
             }),
             Some(arriving)
         );
+    }
+
+    #[test]
+    fn omitted_discovery_defers_only_the_original_peer_until_its_request_window_ends() {
+        let silent = PeerId::from_u64(1);
+        let healthy = PeerId::from_u64(2);
+        let started = 100;
+        let deadline = started + catcoms_rt::REQUEST_TIMEOUT_MS;
+        let mut cursor = ProbeCursor::default();
+        assert_eq!(cursor.pick(|_| Some(silent)), Some(silent));
+        cursor.on_transport::<()>(&Err(TransportError::Timeout(silent)), started);
+        assert_eq!(cursor.pick(|_| Some(healthy)), Some(healthy));
+        assert!(!cursor.defers(healthy, deadline - 1));
+        cursor.on_transport(&Ok(()), deadline - 1);
+        assert_eq!(cursor.pick(|_| Some(silent)), Some(silent));
+        assert!(cursor.defers(silent, deadline - 1));
+        cursor.complete();
+        assert_eq!(cursor.pick(|_| Some(silent)), Some(silent));
+        assert!(!cursor.defers(silent, deadline));
+        cursor.on_transport::<()>(&Err(TransportError::NoResponse), deadline);
+        assert!(cursor.defers(silent, deadline));
+        assert!(!cursor.defers(healthy, deadline));
     }
 }

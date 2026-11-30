@@ -635,16 +635,20 @@ const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_mil
 struct GoverningPollSchedule {
     omissions: u8,
     completed_wait: std::time::Duration,
+    counted_wait: std::time::Duration,
 }
 
 impl GoverningPollSchedule {
     fn next_delay(&mut self) -> std::time::Duration {
-        // Count a connected wait once when it advances the backoff tier.
-        // Keep the ordinary cooldown and the full saturated-tier spacing.
+        // One verified local frontier can count at most one request window
+        // toward its retries. Quiet omissions consume only their own wait.
+        // Keep at least the ordinary cooldown after each request completes.
         let interval = GOVERNING_RETRY * (u32::from(self.omissions) + 1);
-        interval
-            .saturating_sub(std::mem::take(&mut self.completed_wait))
-            .max(GOVERNING_RETRY)
+        let credit = std::mem::take(&mut self.completed_wait)
+            .min(catcoms_rt::REQUEST_TIMEOUT.saturating_sub(self.counted_wait))
+            .min(interval - GOVERNING_RETRY);
+        self.counted_wait += credit;
+        interval - credit
     }
 
     fn note_receive<T>(
@@ -654,18 +658,21 @@ impl GoverningPollSchedule {
     ) {
         use catcoms_rt::TransportError;
         self.completed_wait = std::time::Duration::ZERO;
-        if self.omissions < 2
-            && matches!(
-                received,
-                Err(_) | Ok(Err(TransportError::NoResponse | TransportError::Timeout(_)))
-            )
-        {
-            self.omissions += 1;
+        if matches!(
+            received,
+            Err(_) | Ok(Err(TransportError::NoResponse | TransportError::Timeout(_)))
+        ) {
+            self.omissions = (self.omissions + 1).min(2);
             self.completed_wait = wait.min(catcoms_rt::REQUEST_TIMEOUT);
         }
     }
 
-    fn reset(&mut self) {
+    fn reset_route(&mut self) {
+        self.omissions = 0;
+        self.completed_wait = std::time::Duration::ZERO;
+    }
+
+    fn selected_successor(&mut self) {
         *self = Self::default();
     }
 }
@@ -683,8 +690,18 @@ mod governing_poll_schedule_tests {
         assert_eq!(schedule.next_delay(), Duration::from_secs(5));
         schedule.note_receive::<()>(&Ok(Err(TransportError::Busy)), Duration::from_secs(8));
         assert_eq!(schedule.next_delay(), Duration::from_secs(5));
-        schedule.note_receive::<()>(&Ok(Err(TransportError::NoResponse)), Duration::ZERO);
-        assert_eq!(schedule.next_delay(), Duration::from_secs(10));
+        // The failing 50-member run reached the high tier with a quiet tip
+        // omission (81 ms) and a full queue omission (3 ms) before the Add.
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::NoResponse)),
+            Duration::from_millis(81),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_millis(9_919));
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::NoResponse)),
+            Duration::from_millis(3),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_millis(14_997));
         let elapsed = tokio::time::timeout(
             Duration::ZERO,
             std::future::pending::<Result<(), TransportError>>(),
@@ -692,21 +709,25 @@ mod governing_poll_schedule_tests {
         .await;
         assert!(elapsed.is_err());
         schedule.note_receive(&elapsed, Duration::from_secs(10));
-        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
-        // A busy local preparation cannot spend that wire wait again.
+        assert_eq!(schedule.next_delay(), Duration::from_millis(5_084));
+        // A local retry or a permanently silent peer cannot reuse the time.
         assert_eq!(schedule.next_delay(), Duration::from_secs(15));
         schedule.note_receive::<()>(
             &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
             Duration::from_secs(7),
         );
         assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        schedule.reset_route();
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
         schedule.note_receive::<()>(&Ok(Err(TransportError::NoResponse)), Duration::ZERO);
+        assert_eq!(schedule.next_delay(), Duration::from_secs(10));
+        schedule.note_receive(&elapsed, Duration::from_secs(10));
         assert_eq!(schedule.next_delay(), Duration::from_secs(15));
         assert_eq!(other.next_delay(), Duration::from_secs(5));
         schedule.note_receive::<()>(&Ok(Err(TransportError::Cancelled)), Duration::from_secs(5));
         schedule.note_receive(&Ok(Ok(())), Duration::from_secs(5));
         assert_eq!(schedule.next_delay(), Duration::from_secs(15));
-        schedule.reset();
+        schedule.selected_successor();
         schedule.note_receive::<()>(
             &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
             Duration::from_secs(3),
@@ -714,7 +735,8 @@ mod governing_poll_schedule_tests {
         assert_eq!(schedule.next_delay(), Duration::from_secs(7));
         schedule.note_receive(&elapsed, Duration::from_secs(10));
         assert_eq!(schedule.completed_wait, Duration::from_secs(10));
-        schedule.reset();
+        assert_eq!(schedule.next_delay(), Duration::from_secs(8));
+        schedule.selected_successor();
         assert_eq!(schedule.completed_wait, Duration::ZERO);
         assert_eq!(schedule.next_delay(), Duration::from_secs(5));
         for outcome in [
@@ -726,7 +748,7 @@ mod governing_poll_schedule_tests {
             assert_eq!(schedule.completed_wait, catcoms_rt::REQUEST_TIMEOUT);
             schedule.note_receive(&outcome, Duration::MAX);
             assert_eq!(schedule.next_delay(), Duration::from_secs(10));
-            schedule.reset();
+            schedule.selected_successor();
         }
     }
 }
@@ -962,7 +984,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             _ = scope.cancelled() => return,
             _ = retired_route => {
                 previous_route = None;
-                poll_schedule.reset();
+                poll_schedule.reset_route();
                 continue;
             }
             _ = SystemClock.sleep(delay) => {}
@@ -1019,7 +1041,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             if previous_route.as_ref().is_some_and(|previous| {
                 !previous.is_current_cached() || !previous.is_same_connection(&route)
             }) {
-                poll_schedule.reset();
+                poll_schedule.reset_route();
             }
             previous_route = Some(route);
             #[cfg(test)]
@@ -1161,7 +1183,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         governing_trace(source, "apply", apply_start, &result);
         match result {
             Ok((Ok((_selected, removed)), _)) => {
-                poll_schedule.reset();
+                poll_schedule.selected_successor();
                 source.notify_membership(app, &state, removed).await;
                 if !removed && !source.publication_idle.load(Ordering::SeqCst) {
                     source.member_work.publication_wake.notify_one();

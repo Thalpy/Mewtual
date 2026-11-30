@@ -87,13 +87,14 @@ in-memory check as the worker after dequeue. When that check is
 unavailable, the original queue limit and checked response path apply.
 An idle joined row waits five seconds before polling. A transport
 omission or expired local wait increases the interval to ten and then
-fifteen seconds. On either increase, the completed connected-request wait
-counts once toward the new interval, up to the original request timeout.
-The idle cooldown still takes at least five seconds after completion.
-Further omissions at the highest tier wait the full fifteen seconds.
-This applies only if there is no received reply awaiting local verification.
-Applying a signed successor or replacing the observed connection restores
-the five-second interval. An omission does not prove that the requested
+fifteen seconds. Each locally selected governing frontier can count a
+total of one request window of completed connected waits toward its
+cooldowns. Each wait is used once, and the worker always leaves at least
+five seconds after completion. An exhausted frontier waits the full
+interval. Selecting a signed successor restores the allowance. A route
+replacement restores the usual five-second cadence and keeps the amount
+already used. A received reply awaiting local verification keeps its
+normal retry and authority. An omission does not prove that the requested
 successor is absent.
 After its first checked capture, the same worker can defer a periodic
 poll before the row queue when its original founder is disconnected and
@@ -131,6 +132,9 @@ ordinary history requests retain their own lower slot.
 An A1 joined desktop can restore that connection from its explicit saved
 founder address. It uses the signed original peer and TCP port, rechecks
 live membership, then releases its local row permit before dialing.
+When the row has established that standing consent is disabled, the
+periodic worker skips the restore before taking the row. A successful
+Remember enables the checked restore path on that row.
 The original invitation and normal Join alone retain only the peer hint.
 [Review flow](communication-recovery/CHAT-OWNER-V2-REVIEW-DECISION.md#founder-review-stream).
 

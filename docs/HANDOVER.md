@@ -17,14 +17,19 @@ their own replies and selected the exact signed Add.
 [Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46436101153).
 
 The Windows rerun at `54bcd2b6` selected epoch 21 on the oldest member
-2.6 seconds after its cutoff. Two connected poll waits each occupied
-about ten seconds. After the second, the additional fifteen-second
-cooldown plus queue and proof work delayed the successful third poll.
-On the two increases of its backoff tier, the worker now counts the
-completed connected-request wait once toward the next interval. It
-still cools down for at least five seconds. A peer that stays silent at
-the highest tier still waits fifteen seconds after each result.
+2.6 seconds after its cutoff. Two ten-second polls and another full
+cooldown delayed the successful third poll. At `39a6412c`, an exact
+at-tip omission and a full ingress queue both occurred before the new
+Welcome. They occupied 81 ms and 3 ms respectively and ended both tier
+increases before the first actual ten-second wait. The original route
+still worked at cutoff while the oldest member was at epoch 18.
+The worker now counts up to one request window of completed waits per
+locally selected governing frontier. A route change keeps the used
+allowance. A signed successor restores it. The completion cooldown
+stays at least five seconds, and a persistent omission uses the full
+interval after the allowance is exhausted.
 [Windows scale rerun](https://github.com/Thalpy/Mewtual/actions/runs/46449199361).
+[Further Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46457739839).
 
 The Windows 20-member run at `b52874ce` verified the common signed parent
 on every member and missed one offline reply inside a partition. The
@@ -46,6 +51,19 @@ archives. Each holder then verified its complete archive after reopening
 alone. The optional Linux-only scale dispatch uses the same test profiles
 and deadlines and can run alongside the separate Windows lane.
 [Passing 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46449192954).
+
+Both 20-member runs at `92f805f7` reached the founder twice on the last
+failed Join. The first Welcome preparation was cancelled after about
+7 seconds in the Linux handler and 9 seconds in the Windows handler.
+The caller retired while the second handler was still working. The
+Linux 50-member run stopped while the oldest member held epoch 16.
+The next candidate limits repeated passive discovery preparation for a
+silent peer during one lower request window. It skips periodic founder
+restore when the original row has already disabled it for the current
+mount. A successful Remember re-enables the same restore.
+[Linux 20 members](https://github.com/Thalpy/Mewtual/actions/runs/46459535080)
+· [Linux 50 members](https://github.com/Thalpy/Mewtual/actions/runs/46459540758)
+· [Windows 20 members](https://github.com/Thalpy/Mewtual/actions/runs/46459548302).
 
 At `e8f31e9e`, Linux passed the focused native history lane. In Windows
 CI the nested case selected three signed originals within 45 seconds.

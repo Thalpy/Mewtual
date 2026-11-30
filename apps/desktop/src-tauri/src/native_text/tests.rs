@@ -6279,7 +6279,18 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_original_founder_address_reconnects_only_after_explicit_consent() {
-    use catcoms_app::store::{NativeTextFounderRouteAttempt, V2MemberSaveRefusal};
+    use catcoms_app::store::{
+        NativeTextFounderRouteAttempt, NativeTextJoinedRowSelection, V2MemberSaveRefusal,
+    };
+
+    async fn original_row(state: &AppState, id: u64) -> NativeTextJoinedRowSelection {
+        let table = state.servers.lock().await;
+        let association = &table.native(&id).unwrap().data().selection;
+        let server_table::NativeSelection::Joined(row) = association else {
+            panic!("the original joined row is installed");
+        };
+        row.clone()
+    }
 
     async fn attempt(
         state: &AppState,
@@ -6352,6 +6363,13 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     );
     let state = joiner.state::<AppState>();
     assert!(attempt(&state, id).await.unwrap().is_none());
+    let original = original_row(&state, id).await;
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let current = keep_session::current(&state, generation).unwrap();
+    {
+        let _occupied = state.store.lock().await;
+        assert!(original.knows_founder_restore_disabled(&current));
+    }
 
     let roster = command_value_after_busy(
         &joiner_window,
@@ -6443,6 +6461,8 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     )
     .await;
     assert!(saved.is_null());
+    assert!(!original.knows_founder_restore_disabled(&current));
+    drop((original, current));
     assert!(attempt(&state, id).await.unwrap().is_some());
     assert!(path.is_file());
     close(&state).await;
@@ -6481,6 +6501,7 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     .await
     .expect("the reopened joined worker must reach its original founder");
 
+    let reopened_row = original_row(&state, id).await;
     let queued = attempt(&state, id).await.unwrap().unwrap();
     let stage = joiner_path.join("chat-v2-a1-founder-consent.stage");
     std::fs::create_dir(&stage).unwrap();
@@ -6499,6 +6520,7 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
         "the older durable approval must stay suppressed"
     );
     assert!(path.is_file() && stage.is_dir());
+    assert!(reopened_row.knows_founder_restore_disabled(&caller));
     std::fs::remove_dir(stage).unwrap();
     let cleared = command_value_after_busy(
         &joiner_window,
@@ -6511,8 +6533,17 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     assert!(cleared.is_null());
     assert!(attempt(&state, id).await.unwrap().is_none());
     close(&state).await;
+    assert!(!reopened_row.knows_founder_restore_disabled(&caller));
     close(&founder.state::<AppState>()).await;
-    drop((caller, work, joiner_window, joiner, founder_window, founder));
+    drop((
+        reopened_row,
+        caller,
+        work,
+        joiner_window,
+        joiner,
+        founder_window,
+        founder,
+    ));
 
     let (joiner, window, queue) = app(joiner_path, None, true);
     unlock_current(&joiner, &window, &queue).await;

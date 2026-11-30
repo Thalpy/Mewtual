@@ -382,6 +382,19 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             continue;
         };
         while let Some(request) = provider.next().await {
+            #[cfg(test)]
+            let wire_class = request.current_data().map(|(_, wire)| {
+                use catcoms_sync::owner_v2::{
+                    OpenedV2MemberDiscovery, OpenedV2MemberHistoryRequest,
+                };
+                if OpenedV2MemberDiscovery::recognizes(wire) {
+                    "discovery"
+                } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
+                    "history inventory"
+                } else {
+                    "other"
+                }
+            });
             let waiting = request.cancellation_authority();
             let permit = tokio::select! {
                 biased;
@@ -412,7 +425,7 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 source,
                 "founder dependency task completion",
                 started,
-                processed.as_ref().map(|(_, outcome)| outcome),
+                (wire_class, processed.as_ref().map(|(_, outcome)| outcome)),
             );
             let Ok((next, _)) = processed else {
                 break;
