@@ -146,6 +146,7 @@ async fn partitioned_members(size: usize) {
             parent
         );
     }
+    eprintln!("native scale {size}: all peers verified the common parent");
     founder.close().await;
 
     let (left_label, left_path, left) = peers.remove(0);
@@ -164,15 +165,19 @@ async fn partitioned_members(size: usize) {
             );
         }
     }
+    eprintln!("native scale {size}: both bubbles selected their own writes and verified isolation");
     let left_row = left.row.clone();
     let right_row = right.row.clone();
     left.close().await;
     right.close().await;
+    eprintln!("native scale {size}: both holders closed");
 
     let park_left = AdmissionBarrier::new();
     let park_right = AdmissionBarrier::new();
     let left = Desktop::reopen(&left_path, Some(&park_left), &left_row).await;
+    eprintln!("native scale {size}: left holder reopened");
     let right = Desktop::reopen(&right_path, Some(&park_right), &right_row).await;
+    eprintln!("native scale {size}: right holder reopened");
     timeout(LOCAL_SELECTION, async {
         tokio::join!(park_left.arrived.notified(), park_right.arrived.notified());
     })
@@ -186,6 +191,7 @@ async fn partitioned_members(size: usize) {
         left.grant("left scale holder", right_contact.peer, offline),
         right.grant("right scale holder", left_contact.peer, offline),
     );
+    eprintln!("native scale {size}: both live receivers parked and archive grants installed");
 
     // Both holders have only this TCP bridge and neither can use live
     // receive. Apply the five-client allowance per bounded inventory page.
@@ -209,6 +215,11 @@ async fn partitioned_members(size: usize) {
         );
     })
     .await;
+    eprintln!(
+        "native scale {size}: remaining after bridge selection: left {}, right {}",
+        missing_left.len(),
+        missing_right.len(),
+    );
     let bubbles = [&left_bubble, &right_bubble];
     if recovered.is_ok() {
         tokio::join!(
@@ -233,10 +244,14 @@ async fn partitioned_members(size: usize) {
             .collect::<Vec<_>>(),
     );
 
-    for (path, row) in [(&left_path, &left_row), (&right_path, &right_row)] {
+    for (side, path, row) in [
+        ("left", &left_path, &left_row),
+        ("right", &right_path, &right_row),
+    ] {
         let solo = Desktop::reopen(path, None, row).await;
         verify_originals(&solo, base, parent, bubbles).await;
         solo.close().await;
+        eprintln!("native scale {size}: {side} holder verified its full archive alone");
     }
 }
 
