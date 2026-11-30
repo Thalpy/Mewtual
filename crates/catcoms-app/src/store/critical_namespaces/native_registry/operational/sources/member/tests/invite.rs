@@ -62,7 +62,11 @@ fn find_named(root: &std::path::Path, name: &str) -> Vec<std::path::PathBuf> {
 }
 fn only_named(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     let mut paths = find_named(root, name);
-    assert_eq!(paths.len(), 1);
+    assert_eq!(
+        paths.len(),
+        1,
+        "expected one {name} under {root:?}: {paths:?}"
+    );
     paths.pop().unwrap()
 }
 
@@ -6774,9 +6778,8 @@ async fn native_governed_add_fixture(case: JoinCase) {
         &vault,
         &budget,
     );
-    let named_archives = || {
-        let head = only_named(directory.path(), "head.bin");
-        std::fs::read_dir(head.parent().unwrap())
+    let named_governed_archives = |current: &std::path::Path| {
+        std::fs::read_dir(current)
             .unwrap()
             .map(|entry| entry.unwrap())
             .filter(|entry| {
@@ -6787,7 +6790,6 @@ async fn native_governed_add_fixture(case: JoinCase) {
             .map(|entry| entry.path())
             .collect::<std::collections::BTreeSet<_>>()
     };
-    let genesis_archives = (case == JoinCase::WarmRuntime).then(named_archives);
     let (_sender, receiver) = tokio::sync::watch::channel(false);
     let negative = RequestCancellation::new(receiver, None);
     let saved = prepare(&owner, &row, &vault, &budget)
@@ -6870,6 +6872,18 @@ async fn native_governed_add_fixture(case: JoinCase) {
         request.as_ref().unwrap().request_bytes_data()
     };
     let raw = only_named(directory.path(), "invite.raw.v1");
+    // The original invite's text.pages directory identifies its founder
+    // Current. Other stores in this vault can have their own head.bin.
+    let invite_pages = raw.parent().unwrap();
+    assert_eq!(
+        invite_pages.file_name(),
+        Some(std::ffi::OsStr::new("text.pages"))
+    );
+    let founder_directory = invite_pages.parent().unwrap();
+    // Governed Add archives share the Current with its selector.
+    // The genesis archive stays in text.pages with the invite journal.
+    let genesis_archives =
+        (case == JoinCase::NativeResponse).then(|| named_governed_archives(founder_directory));
     let parked = raw.with_extension("held");
     let original = std::fs::read(&raw).unwrap();
     let check =
@@ -7330,7 +7344,8 @@ async fn native_governed_add_fixture(case: JoinCase) {
             ..sign_request(&message)
         };
         let head = only_named(directory.path(), "text.add.response.v2").with_file_name("head.bin");
-        let first_archives = named_archives();
+        assert_eq!(head.parent(), Some(founder_directory));
+        let first_archives = named_governed_archives(founder_directory);
         let mut first = first_archives.difference(genesis_archives.as_ref().unwrap());
         let first_archive = first.next().expect("the covered first Add archive");
         assert!(first.next().is_none());
