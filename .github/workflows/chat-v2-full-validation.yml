@@ -146,11 +146,11 @@ jobs:
     name: ${{ inputs.scope == 'root-final-catchup' && 'Final Chat V2 catch-up cost test' || inputs.scope == 'root-chat-gates' && 'Focused App Chat V2 gates' || 'Root tests, slow case deferred' }} (${{ matrix.os }})
     if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'all' || inputs.scope == 'root' || inputs.scope == 'root-chat-gates' || inputs.scope == 'root-final-catchup')
     runs-on: ${{ matrix.os }}
-    # Both OSes have reached the old aggregate120-minute CI bound while
-    # individual tests still reported progress (Linux run43547127334 included).
-    # Keep every test/protocol deadline and the one explicit deferral unchanged;
-    # this is an outer job allowance for the growing complete workspace.
-    timeout-minutes: 240
+    # The successful Windows run 46419949801 finished with under half a
+    # minute left of the previous 240-minute job allowance. This leaves
+    # enough outer job time for the full suite and its result, with the
+    # original test deadlines and the same explicit deferral.
+    timeout-minutes: 270
     strategy:
       fail-fast: false
       matrix:

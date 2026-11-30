@@ -63,7 +63,9 @@ The `d01e3622` Windows native compile, strict root Clippy, formatting,
 offline dependency checks, and 38 focused frontend cases passed locally.
 The built application passed the Windows startup gate with a fresh
 WebView2 profile after the normal profile reported a resource in use.
-The full desktop and frontend CI lane is running at that revision. The
+The Windows desktop built at `ef4e731d` passed the same actual startup
+gate with another fresh WebView2 profile.
+The full desktop and frontend CI lane at `d01e3622` is still running. The
 earlier full Linux root suite passed with the slow case deferred. The slow
 case and independent two-desktop acceptance remain open. At final acceptance,
 the `root-final-catchup` CI scope builds and runs just the deferred Linux
@@ -72,6 +74,14 @@ case after the other gates pass.
 · [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46419949801).
 
 ## Full Rust validation
+
+The root workspace passed on Linux and Windows at `b3479824`, with the
+single 10,000-operation test deferred. Both jobs printed 60 passing test
+summaries. The App crate passed 2,702 cases on Linux and 2,950 on Windows.
+Windows finished under the workflow's four-hour limit with less than half
+a minute to spare. The latest full run gets a 270-minute outer allowance
+with the same individual tests and deadlines.
+[Whole root results](https://github.com/Thalpy/Mewtual/actions/runs/46419949801).
 
 The Linux root run at `31d256a1` aborted in the Studio test for discovery
 across hidden owner tenures. Boxing the retained peers and exchanges
