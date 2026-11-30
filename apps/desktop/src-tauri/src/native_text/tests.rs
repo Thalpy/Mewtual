@@ -5461,7 +5461,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         &queue,
         "mint_invite_fresh",
         invite_mint::BUSY,
-        mint_args,
+        mint_args.clone(),
     )
     .await;
     let tauri::ipc::InvokeResponse::Err(error) = invalid else {
@@ -5479,9 +5479,21 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
 
     #[cfg(any(windows, target_os = "linux"))]
     if let Some(history) = retained_history {
-        // Undo the invite fault above. The selected history was built from
-        // real member signatures over TCP, including Edit and Delete.
+        // Undo the invite fault and start the Leave case from a fresh
+        // mount that can again reproduce the original invite.
         std::fs::write(&raw, &original).unwrap();
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, reopened));
+        let (reopened, main, queue) = app(founder_path.clone(), None, true);
+        unlock_current(&reopened, &main, &queue).await;
+        assert_eq!(mint(&main, &queue, &mint_args).await, cold);
+        // The selected history was built from real member signatures
+        // over TCP, including the exact Edit and Delete.
         let audit = command_value_after_busy(
             &main,
             &queue,
@@ -5508,7 +5520,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
             }),
         )
         .await;
-        assert!(matches!(left, tauri::ipc::InvokeResponse::Ok(_)));
+        assert_eq!(found_value(left), serde_json::Value::Null);
         let state = reopened.state::<AppState>();
         let close = register_vault_close(&state).await.unwrap();
         sources::close_server_rows(&state, &SystemClock)

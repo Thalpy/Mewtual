@@ -34,6 +34,10 @@ normal queue. A stage that loses authority before replay sends no new
 request on the preferred turn. This addresses a Linux run in which the
 carried Edit was fetched again after waiting behind an unrelated fetch,
 leaving no time to select the carried Delete.
+The focused Linux TCP run at `31d256a1` selected all four expected
+records before the original cutoff. Its trace recorded the paid root
+resuming locally. The same run also passed the reopened joined-row
+test that now retries the exact saved token only on Busy.
 
 The Windows App test refused the original Edit before the Create was
 available, selected the Create over TCP and then selected the same signed
@@ -82,6 +86,10 @@ The Windows native route checked Lock before archive installation, a lost
 Open reply, Lock during a paid page, two overlapping Locks and whole close.
 The desktop browser fixture displayed an original, an edit and a deletion,
 then cleared them on Lock.
+The populated Windows TCP fixture also reopened a founder after Remove,
+completed local Leave, and compared the archived Create, Edit and Delete
+with the exact signed audit pages from before Leave. Opening, reading and
+locking the departed archive preserved the stored history bytes.
 
 ## Cold founder ordinary saves before the first Add
 
