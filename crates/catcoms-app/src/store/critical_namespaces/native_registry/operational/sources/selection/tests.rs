@@ -234,6 +234,54 @@ async fn local_departure_waits_for_the_original_live_founder_source() {
         ),
         Err(AppError::ChatV2LocalDeparture)
     ));
+    assert!(NativeTextJoinedStorage::open_departed_archive(
+        directory.path(),
+        b"wrong secret",
+        &mut rng,
+        current_policy(),
+    )
+    .is_err());
+    let archive = NativeTextJoinedStorage::open_departed_archive(
+        directory.path(),
+        SECRET,
+        &mut rng,
+        current_policy(),
+    )
+    .unwrap();
+    assert!(archive.can_audit());
+    let (cancel, observed) = tokio::sync::watch::channel(false);
+    let caller = catcoms_rt::RequestCancellation::new(observed, None);
+    let wal = directory
+        .path()
+        .join("chat-v2-received-history/history.wal");
+    let debt = b"interrupted write";
+    std::fs::write(&wal, debt).unwrap();
+    assert!(archive
+        .read_founder_history(None, None, 8, &caller)
+        .is_err());
+    assert_eq!(std::fs::read(&wal).unwrap(), debt);
+    std::fs::remove_file(wal).unwrap();
+    let page = archive
+        .read_founder_history(None, None, 8, &caller)
+        .unwrap();
+    page.with_records(|rows, next| {
+        assert!(rows.unwrap().is_empty());
+        assert!(next.is_none());
+    })
+    .unwrap();
+    cancel.send_replace(true);
+    assert!(page
+        .with_records(|_, _| panic!("revoked archive page escaped"))
+        .is_err());
+    let (_still_authorized, viewer) = tokio::sync::watch::channel(false);
+    let caller = catcoms_rt::RequestCancellation::new(viewer, None);
+    let page = archive
+        .read_founder_history(None, None, 8, &caller)
+        .unwrap();
+    drop(archive);
+    assert!(page
+        .with_records(|_, _| panic!("page outlived the original archive"))
+        .is_err());
 }
 
 #[tokio::test]

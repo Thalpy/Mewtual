@@ -22,6 +22,42 @@ impl CatalogPolicies {
 }
 
 impl ServerStore {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) fn open_departed_chat_archive(
+        dir: &Path,
+        passphrase: &[u8],
+        rng: &mut impl CryptoRngCore,
+        policy: V2GovernanceLayoutPolicy,
+    ) -> Result<
+        super::persistence::governance_layout::joined::local_departure::NativeTextDepartedArchive,
+        AppError,
+    > {
+        use super::persistence::governance_layout::joined::local_departure::NativeTextDepartedArchive;
+
+        policy.require_local_departure_persistent_capacity()?;
+        let current = policy.current.clone();
+        let session = VaultSessionGuard::acquire_existing(dir)?;
+        let (store, format) = Self::authenticate_catalog_wrapper(
+            dir.to_path_buf(),
+            passphrase,
+            rng,
+            CatalogPolicies {
+                catalog_read_pool: Some(current.archive.pending.pool.clone()),
+                pending_join_policy: Some(current.archive.pending.clone()),
+                archive_bootstrap_policy: Some(current.archive.clone()),
+                current_layout_policy: Some(current),
+                governance_layout_policy: Some(policy),
+            },
+            session,
+        )?;
+        if format != catcoms_storage::VaultFormat::CriticalNamespaces
+            || !store.uses_joined_pin_layout()
+        {
+            return Err(critical_namespaces::refused());
+        }
+        NativeTextDepartedArchive::from_authenticated_terminal(Box::new(store))
+    }
+
     /// Only the new opaque private physical constructor calls this; no exposed
     /// Store is upgraded and no Source/Scope or generic SDK operation is issued.
     pub(in crate::store) fn open_with_governance_catalog_policy(

@@ -1,5 +1,6 @@
 //! Custody for the real native registry while the independent departure
 //! transaction owns the Current, Stage and shared claim names.
+use super::super::super::data::FounderBindingData;
 use super::*;
 use crate::store::critical_namespaces::local_departure_namespace::{Departure, Role};
 use crate::store::persistence::native_registry::lifecycle::review_declaration::ReviewDeclarationInventory;
@@ -11,6 +12,7 @@ use crate::store::ServerStore;
 pub(in crate::store) struct OriginalDepartureRegistry {
     native: ReviewDeclarationInventory,
     departure: Departure,
+    founder: Option<FounderBindingData>,
 }
 
 impl OriginalDepartureRegistry {
@@ -79,13 +81,14 @@ impl OriginalDepartureRegistry {
         let [row] = index.rows.as_slice() else {
             return Err(refused());
         };
-        let (role, context) = match &row.backend {
+        let (role, context, founder) = match &row.backend {
             Backend::Founder { birth, binding }
                 if birth.kind == BirthKind::NativeFounder
                     && binding.vault == layout.vault
                     && binding.layout == layout.root =>
             {
-                (Role::Founder, birth.invocation)
+                let audit = (!row.is_dm && binding.signer == birth.signer).then(|| binding.clone());
+                (Role::Founder, birth.invocation, audit)
             }
             Backend::Joined { birth, binding }
                 if birth.kind.is_native_joined()
@@ -93,7 +96,7 @@ impl OriginalDepartureRegistry {
                     && binding.layout == layout.root
                     && binding.join_context == binding.source =>
             {
-                (Role::Joined, birth.request)
+                (Role::Joined, birth.request, None)
             }
             _ => return Err(refused()),
         };
@@ -111,7 +114,39 @@ impl OriginalDepartureRegistry {
             catalog_frame: *blake3::hash(predecessor).as_bytes(),
         };
         native.require_preserved(store)?;
-        Ok(Self { native, departure })
+        Ok(Self {
+            native,
+            departure,
+            founder,
+        })
+    }
+
+    /// Authenticate the original founder bootstrap under the paid archive
+    /// root. The caller derives the public scope and drops the opened state.
+    pub(in crate::store) fn founder_history_source(
+        &self,
+        store: &ServerStore,
+        archive: &crate::store::critical_namespaces::archive_bootstrap::MountedRoot,
+    ) -> Result<crate::store::RetainedBootstrapSourceData, AppError> {
+        self.require_preserved(store, self.departure)?;
+        let original = self.founder.as_ref().ok_or_else(refused)?;
+        let source = store.read_saved_bootstrap_source_under_root(
+            archive,
+            &original.group,
+            original.signer,
+        )?;
+        let data = source.data();
+        let context = data.view_data().context.spec_data();
+        if context.vault != original.vault
+            || context.group != original.group
+            || context.signer != original.signer
+            || context.profile.as_bytes() != &original.profile
+            || data.source_id_data().as_bytes() != &original.source
+        {
+            return Err(refused());
+        }
+        self.require_preserved(store, self.departure)?;
+        Ok(source)
     }
 
     pub(in crate::store) fn departure(&self) -> Departure {

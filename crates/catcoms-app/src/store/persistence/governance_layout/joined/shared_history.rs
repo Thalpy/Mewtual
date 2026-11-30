@@ -51,6 +51,30 @@ pub(in crate::store) struct SelectedSharedHistory {
 }
 
 impl SelectedSharedHistory {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn read_selected_audit(
+        &self,
+        store: &ServerStore,
+        scope: SharedHistoryScope,
+        query: SharedHistoryActionQuery,
+        caller: &RequestCancellation,
+    ) -> Result<SelectedSharedHistoryAuditPage, AppError> {
+        self.require(store)?;
+        let pool = &store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(denied)?
+            .current
+            .archive
+            .pending
+            .pool;
+        let key = member_outbox_key(store)?;
+        let disk = self.open_disk(scope, pool.clone(), &key)?;
+        let page = disk.selected_audit_page(&key, query, &store._session, caller)?;
+        self.require(store)?;
+        Ok(page)
+    }
+
     pub(super) fn matches_original(&self, other: &Self) -> Result<bool, AppError> {
         Ok(self.directory.same_original(&other.directory)
             && match (&self.indexed, &other.indexed) {

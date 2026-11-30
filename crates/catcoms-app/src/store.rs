@@ -51,6 +51,8 @@ mod chat_admission;
 mod chat_fences;
 mod critical_namespaces;
 mod governance_open;
+#[cfg(any(windows, target_os = "linux"))]
+pub use persistence::governance_layout::joined::local_departure::NativeTextDepartedArchive;
 mod mounted;
 mod native_text_invite;
 mod native_text_roster;
@@ -6072,6 +6074,28 @@ impl ServerStore {
         policies: governance_open::CatalogPolicies,
         session: VaultSessionGuard,
     ) -> Result<Self, AppError> {
+        let (store, format) =
+            Self::authenticate_catalog_wrapper(dir, passphrase, rng, policies, session)?;
+        // Classify from the SAME authenticated wrapper bytes, then validate mandatory lineage
+        // before returning any usable mount. A later public-header read cannot replace this
+        // evidence. Even legacy wrappers cannot ignore a nonempty prior managed inventory.
+        store.open_critical_namespace_gate(format, passphrase, rng)?;
+        // Persist the directory entry as well as later contents.
+        store
+            .sync_own_vault_root()
+            .map_err(|error| AppError::Io(error.to_string()))?;
+        Ok(store)
+    }
+
+    /// Internal constructor state. The normal gate or the dedicated terminal
+    /// archive proof must select the catalog before this can be consumed.
+    fn authenticate_catalog_wrapper(
+        dir: PathBuf,
+        passphrase: &[u8],
+        rng: &mut impl CryptoRngCore,
+        policies: governance_open::CatalogPolicies,
+        session: VaultSessionGuard,
+    ) -> Result<(Self, catcoms_storage::VaultFormat), AppError> {
         let joined = policies.requires_existing_joined_vault();
         let governance_open::CatalogPolicies {
             catalog_read_pool,
@@ -6163,17 +6187,7 @@ impl ServerStore {
             replay_mount: std::sync::Arc::new(()),
             _session: session,
         };
-        // Classify from the SAME authenticated wrapper bytes, then validate mandatory lineage
-        // before returning any usable mount. A later public-header read cannot replace this
-        // evidence. Even legacy wrappers cannot ignore a nonempty prior managed inventory.
-        store.open_critical_namespace_gate(format, passphrase, rng)?;
-        // Persist the `servers` directory entry as well as later contents. Without this flush, a
-        // first-launch power loss could retain a synced record but forget the newly created
-        // parent. It runs through the store so the destination cannot be supplied by a caller.
-        store
-            .sync_own_vault_root()
-            .map_err(|error| AppError::Io(error.to_string()))?;
-        Ok(store)
+        Ok((store, format))
     }
 
     /// Authenticate a secret against the already-mounted vault without trying to acquire a

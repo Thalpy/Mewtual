@@ -3,6 +3,8 @@
 use super::*;
 
 pub(in crate::store) struct JoinedCatalogDescriptors<'a> {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) archive: Option<super::archive_bootstrap::Descriptor>,
     pub(in crate::store) layout: archive_current_namespace_codec::CurrentLayoutData,
     pub(in crate::store) governance:
         governance_namespace_codec::capability::GovernanceCapabilityData,
@@ -169,6 +171,8 @@ impl ServerStore {
         }
         let parsed = self.parse_configured_join_catalog(plain)?;
         Ok(JoinedCatalogDescriptors {
+            #[cfg(any(windows, target_os = "linux"))]
+            archive: parsed.archive,
             layout: parsed.current_layout.ok_or_else(refused)?,
             governance: parsed.governance.ok_or_else(refused)?,
             shared_history: parsed.shared_history_payload,

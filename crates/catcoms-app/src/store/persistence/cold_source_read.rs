@@ -93,6 +93,22 @@ pub struct RetainedBootstrapSourceData {
     opened: Box<OpenedBootstrapSourceData>,
     capture: Arc<ReadCapture>,
 }
+
+/// Original paid file witness for read-only consumers that have already
+/// derived their public scope. It retains no opened bootstrap or SDK data.
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) struct BootstrapReadEvidence(Arc<ReadCapture>);
+
+#[cfg(any(windows, target_os = "linux"))]
+impl BootstrapReadEvidence {
+    pub(in crate::store) fn validate_under_archive_root(
+        &self,
+        store: &ServerStore,
+        root: &critical_namespaces::archive_bootstrap::MountedRoot,
+    ) -> Result<(), AppError> {
+        self.0.validate_against_root(store, root)
+    }
+}
 const _: () =
     assert!(std::mem::size_of::<RetainedBootstrapSourceData>() <= 2 * std::mem::size_of::<usize>());
 /// Weak original READ identity for a retained group task. Matching whole ciphertext alone
@@ -129,6 +145,11 @@ impl std::fmt::Debug for RetainedBootstrapSourceData {
     }
 }
 impl RetainedBootstrapSourceData {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) fn into_read_evidence(self) -> BootstrapReadEvidence {
+        BootstrapReadEvidence(self.capture)
+    }
+
     /// Original physical lifetime observation ONLY. Safe while an actual writer already
     /// holds Root: no host writer, fee/pool access, filesystem, codec/SDK or new owner is involved.
     /// Full original control/name/resource validation remains separately mandatory before I/O.

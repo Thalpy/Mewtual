@@ -59,9 +59,14 @@ The desktop exposes local Leave through the authenticated main-window
 route. The Windows regression ordered Lock on both sides of admission,
 dropped the first completion reply, then reauthenticated and retrieved the
 same durable result. The renderer distinguishes this operation from file
-cleanup. The departed vault still needs an authorized read-only history
-route. The founder-signed Remove and rejoin paths continue to use their
-original governing records.
+cleanup. The App can also authenticate the original terminal vault and
+read the selected shared history by page. It proves the founder from the
+retained genesis before showing audit entries. A former joined member can
+authenticate the terminal vault without gaining founder access. This read
+path leaves an unfinished departure claim and the archive files intact.
+The focused Windows App tests passed. The desktop archive screen and its
+Lock and close checks are still in progress. The founder-signed Remove
+and rejoin paths continue to use their original governing records.
 
 ## Cold founder ordinary saves before the first Add
 

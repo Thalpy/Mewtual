@@ -6,14 +6,215 @@ use crate::store::critical_namespaces::local_departure_namespace::{
     verify_frames, Claim, Departure, DepartureTarget, Selection,
 };
 use crate::store::critical_namespaces::native_registry::OriginalDepartureRegistry;
+use crate::store::persistence::cold_source_read::BootstrapReadEvidence;
 use crate::store::persistence::v2_member_outbox::fs::{
     finish_exact_write, open_exact_write, HeldDirectory, WriteMode,
 };
+use crate::store::persistence::v2_shared_history::{SharedHistoryActionQuery, SharedHistoryScope};
+use crate::store::NativeTextFounderAudit;
+use catcoms_replication::chat::ActionId;
+use catcoms_rt::RequestCancellation;
 
 const CLAIM_SCRATCH: &str = "chat-critical-namespaces.leave-claim.tmp";
 const CATALOG_SCRATCH: &str = "chat-critical-namespaces.leave-catalog.tmp";
 const PREVIOUS_SCRATCH: &str = "chat-critical-namespaces.leave-parent.tmp";
 const PREVIOUS: &str = "chat-critical-namespaces.leave-parent.v1";
+
+/// An authenticated terminal vault. It cannot install a native row or issue
+/// a key, SDK, network or write operation. First joined devices keep their
+/// archive on disk without gaining the founder's revision audit.
+pub struct NativeTextDepartedArchive {
+    terminal: TerminalCatalog,
+    founder: Option<FounderArchive>,
+    store: Box<ServerStore>,
+}
+
+impl std::fmt::Debug for NativeTextDepartedArchive {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeTextDepartedArchive")
+            .finish_non_exhaustive()
+    }
+}
+
+struct TerminalCatalog {
+    root: HeldDirectory,
+    current: OpenedArchiveObject,
+    predecessor: OpenedArchiveObject,
+    authority: OriginalDepartureRegistry,
+    _fee: CatalogReadReservation,
+}
+
+struct FounderArchive {
+    root: critical_namespaces::archive_bootstrap::MountedRoot,
+    source: BootstrapReadEvidence,
+    history: shared_history::SelectedSharedHistory,
+    scope: SharedHistoryScope,
+}
+
+#[derive(Debug)]
+struct ArchiveViewer(RequestCancellation);
+
+#[async_trait::async_trait]
+impl catcoms_rt::RequestAuthority for ArchiveViewer {
+    fn authorized(&self) -> bool {
+        !self.0.is_cancelled()
+    }
+
+    async fn revoked(&self) {
+        self.0.clone().cancelled().await;
+    }
+}
+
+impl TerminalCatalog {
+    fn capture(
+        store: &ServerStore,
+        pool: &critical_namespaces::read_pool::CriticalCatalogReadPool,
+    ) -> Result<Self, AppError> {
+        let fee = pool.try_reserve(governance::codec::DECLARATION_FEE)?;
+        let root = HeldDirectory::open(fixed(store, false, "")?)?;
+        let current = read(
+            &root.child(critical_namespaces::Slot::Current.name()),
+            governance::codec::MAX_CATALOG_FRAME,
+        )?
+        .ok_or_else(denied)?;
+        let predecessor = read(&root.child(PREVIOUS), governance::codec::MAX_CATALOG_FRAME)?
+            .ok_or_else(denied)?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let departed = verify_frames(
+            &key,
+            &store.chat_vault_domain()?,
+            &predecessor.1,
+            &current.1,
+        )?;
+        let authority = OriginalDepartureRegistry::recover(store, &predecessor.1)?;
+        if departed != authority.departure() {
+            return Err(denied());
+        }
+        let terminal = Self {
+            root,
+            current,
+            predecessor,
+            authority,
+            _fee: fee,
+        };
+        terminal.require(store)?;
+        Ok(terminal)
+    }
+
+    fn require(&self, store: &ServerStore) -> Result<(), AppError> {
+        store.require_no_local_departure_conflicts(&self.root)?;
+        require_terminal_names(&self.root, &self.current, &self.predecessor)?;
+        self.authority
+            .require_preserved(store, self.authority.departure())?;
+        require_terminal_names(&self.root, &self.current, &self.predecessor)
+    }
+}
+
+impl NativeTextDepartedArchive {
+    pub(in crate::store) fn from_authenticated_terminal(
+        store: Box<ServerStore>,
+    ) -> Result<Self, AppError> {
+        use crate::store::critical_namespaces::{
+            archive_bootstrap::ROOT_METADATA_FEE, local_departure_namespace::Role,
+        };
+
+        let pool = &store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(denied)?
+            .current
+            .archive
+            .pending
+            .pool;
+        let terminal = TerminalCatalog::capture(&store, pool)?;
+        let founder = if terminal.authority.departure().role == Role::Founder {
+            let key = Zeroizing::new(store.keys.db_key()?);
+            let plain = Zeroizing::new(unseal(&key, &unframe(&terminal.predecessor.1)?)?);
+            let parsed = store.parse_joined_catalog_descriptors(&plain)?;
+            let root = store.capture_declared_archive_root(
+                parsed.archive.as_ref().ok_or_else(denied)?,
+                pool.try_reserve(ROOT_METADATA_FEE)?,
+            )?;
+            let source = terminal.authority.founder_history_source(&store, &root)?;
+            let genesis = source.data().genesis_public_data();
+            let profile = genesis.profile_data();
+            let context = source.data().view_data().context.spec_data();
+            let scope = SharedHistoryScope {
+                vault: context.vault,
+                group: context.group.try_into().map_err(|_| denied())?,
+                profile: profile.id(),
+                tenure: profile.tenure(),
+                creation: profile.spec().creation,
+                channel: crate::channel_id("general"),
+            };
+            let history = shared_history::SelectedSharedHistory::capture(
+                &store,
+                parsed.shared_history.ok_or_else(denied)?,
+                parsed.layout,
+                &key,
+            )?;
+            Some(FounderArchive {
+                root,
+                source: source.into_read_evidence(),
+                history,
+                scope,
+            })
+        } else {
+            None
+        };
+        terminal.require(&store)?;
+        Ok(Self {
+            terminal,
+            founder,
+            store,
+        })
+    }
+
+    pub fn can_audit(&self) -> bool {
+        self.founder.is_some()
+    }
+
+    /// Open exactly the selected records for this desktop's registered general
+    /// channel. Holding this handle never lets a caller resolve archive debt.
+    /// The native viewer independently fences the authorization for release.
+    pub fn read_founder_history(
+        &self,
+        target: Option<ActionId>,
+        after: Option<ActionId>,
+        limit: usize,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextFounderAudit, AppError> {
+        let original = self.founder.as_ref().ok_or_else(denied)?;
+        let signal = self
+            .store
+            .chat_mount
+            .observer()
+            .with_authority(Arc::new(ArchiveViewer(caller.clone())));
+        let require = || {
+            if signal.is_cancelled() {
+                return Err(denied());
+            }
+            self.terminal.require(&self.store)?;
+            original
+                .source
+                .validate_under_archive_root(&self.store, &original.root)?;
+            original.history.require(&self.store)
+        };
+        require()?;
+        let page = original.history.read_selected_audit(
+            &self.store,
+            original.scope,
+            SharedHistoryActionQuery {
+                target,
+                after,
+                limit,
+            },
+            &signal,
+        )?;
+        require()?;
+        Ok(NativeTextFounderAudit::new(Some(page), signal))
+    }
+}
 
 /// The paid exact plan has performed no write. It can cross a source drain
 /// without the metadata slot, but only the retired original may commit it.
@@ -419,27 +620,31 @@ fn verify_terminal(
     current: &OpenedArchiveObject,
     require_preserved: impl Fn(Departure, &[u8]) -> Result<(), AppError>,
 ) -> Result<Departure, AppError> {
-    let current_name = critical_namespaces::Slot::Current.name();
     let parent =
         read(&root.child(PREVIOUS), governance::codec::MAX_CATALOG_FRAME)?.ok_or_else(denied)?;
     let departed = verify_frames(key, domain, &parent.1, &current.1)?;
-    let require_exact = || {
-        for name in [
-            critical_namespaces::Slot::Stage.name(),
-            governance::GOVERNANCE_SEED,
-            CLAIM_SCRATCH,
-            PREVIOUS_SCRATCH,
-            CATALOG_SCRATCH,
-        ] {
-            absent(&root.child(name))?;
-        }
-        require_named(root, PREVIOUS, &parent)?;
-        require_named(root, current_name, current)
-    };
-    require_exact()?;
+    require_terminal_names(root, current, &parent)?;
     require_preserved(departed, &parent.1)?;
-    require_exact()?;
+    require_terminal_names(root, current, &parent)?;
     Ok(departed)
+}
+
+fn require_terminal_names(
+    root: &HeldDirectory,
+    current: &OpenedArchiveObject,
+    predecessor: &OpenedArchiveObject,
+) -> Result<(), AppError> {
+    for name in [
+        critical_namespaces::Slot::Stage.name(),
+        governance::GOVERNANCE_SEED,
+        CLAIM_SCRATCH,
+        PREVIOUS_SCRATCH,
+        CATALOG_SCRATCH,
+    ] {
+        absent(&root.child(name))?;
+    }
+    require_named(root, PREVIOUS, predecessor)?;
+    require_named(root, critical_namespaces::Slot::Current.name(), current)
 }
 
 fn require_duplicate_or_absent(

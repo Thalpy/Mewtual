@@ -10,8 +10,16 @@ or authorization to read the retained history. The App prepares one claim
 for a supported original live row and consumes that preparation into
 an admitted job under the original UI and row fence. The job commits
 only after the original source drains. A failed storage cut requires
-cold reconciliation. Native UI coordination and departed-vault audit
-remain separate.
+cold reconciliation.
+
+The explicit App archive opener authenticates the vault password, the
+selected terminal catalog and the original paid registry. A founder
+history page also requires the retained founder genesis and the exact
+selected archive. A former joined member cannot request these pages.
+The opener reads only an already selected terminal catalog and leaves
+incomplete claims and archive WALs untouched. A page loses authority if
+its original mount or the caller's observation is retired. Audit reads
+give the viewer no membership, publication or network authority.
 
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,

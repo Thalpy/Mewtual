@@ -261,6 +261,40 @@ impl NativeTextJoinedStorage {
         Self::open_native_storage(directory, secret, rng, current, None)
     }
 
+    /// Authenticate an exclusively held, already departed default native
+    /// vault. A normal or imported vault cannot take the archive-only path.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub fn open_departed_archive(
+        directory: &std::path::Path,
+        secret: &[u8],
+        rng: &mut impl CryptoRngCore,
+        mut current: crate::store::V2CurrentLayoutPolicy,
+    ) -> Result<crate::store::NativeTextDepartedArchive, AppError> {
+        use super::super::lifecycle::admission::Handler;
+        use super::super::preparation::NativeRegistryHandler;
+
+        let policy = Self::opening_policy()?;
+        if policy.pool.same_account(&current.archive.pending.pool)
+            || current
+                .member_outbox
+                .as_ref()
+                .is_none_or(|outbox| policy.pool.same_account(&outbox.pool))
+        {
+            return Err(refused());
+        }
+        let handler = Handler::from_reserved(&policy, policy.reserve()?)?
+            .with_joined_pin_layout()
+            .with_rejoin_startup()
+            .with_local_departure_startup();
+        current.native_registry = Some(NativeRegistryHandler::GovernanceOpening(handler));
+        crate::store::ServerStore::open_departed_chat_archive(
+            directory,
+            secret,
+            rng,
+            crate::store::V2GovernanceLayoutPolicy::for_native(current)?,
+        )
+    }
+
     /// Explicitly open the indexed-archive family, including its interrupted
     /// pre-row declaration. The ordinary desktop startup stays on ID8.
     pub fn open_for_indexed_native_startup(

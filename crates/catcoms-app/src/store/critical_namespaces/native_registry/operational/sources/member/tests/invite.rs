@@ -1168,6 +1168,17 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .map(|path| std::fs::read(path).unwrap()),
                 originals,
             );
+            let joined_archive = NativeTextJoinedStorage::open_departed_archive(
+                dir.path(),
+                SECRET,
+                &mut rng,
+                current_policy(),
+            )
+            .unwrap();
+            assert!(!joined_archive.can_audit());
+            assert!(joined_archive
+                .read_founder_history(None, None, 8, &fresh)
+                .is_err());
             return;
         } else if successor == Some(MountedSuccessor::WarmReviewCut) {
             let (interrupted, reached) =
@@ -1421,6 +1432,17 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             // Recreate the preceding crash cut with the same covered
             // ciphertext present only under the original private name.
             std::fs::rename(saved, &private).unwrap();
+            assert!(NativeTextJoinedStorage::open_departed_archive(
+                dir.path(),
+                SECRET,
+                &mut rng,
+                current_policy(),
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&current).unwrap(), parent);
+            assert_eq!(std::fs::read(&private).unwrap(), shared_original);
+            assert!(!shared.exists());
+            assert!(!fixed_stage.exists());
             // Recover the genuine original claim before startup can restore
             // an active source or manufacture governing removal authority.
             assert!(matches!(

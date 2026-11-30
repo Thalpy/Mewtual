@@ -1090,8 +1090,9 @@ impl NativeTextFounderAudit {
         !self.signal.is_cancelled()
     }
 
-    /// Permit inspection only while the original founder source and
-    /// covered membership remain live. None means the archive was unavailable.
+    /// Permit inspection under the original founder source and membership,
+    /// or the authenticated viewer of its departed archive. None means the
+    /// archive was unavailable.
     pub fn with_records<T>(
         &self,
         read: impl FnOnce(Option<&[(OwnerFactId, AssembledActionOriginal)]>, Option<ActionId>) -> T,
