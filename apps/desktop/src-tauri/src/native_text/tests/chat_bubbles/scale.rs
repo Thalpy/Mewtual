@@ -48,16 +48,32 @@ async fn partitioned_members(size: usize) {
     let root = temp.path();
     let group = "Independent chat bubbles";
     let mut founder = Desktop::unlock(&root.join("founder"), None).await;
+
+    // Give each prospective member its own native window and unlocked,
+    // empty vault before the shared test process starts the group workers.
+    // Keep each original desktop through its genuine Join below.
+    let mut vacant = Vec::with_capacity(size - 1);
+    for index in 0..size - 1 {
+        let label = format!("member-{index:02}");
+        let path = root.join(&label);
+        let started = SystemClock.monotonic_ms();
+        let peer = Desktop::unlock(&path, None).await;
+        assert_eq!(peer.app.state::<AppState>().servers.lock().await.len(), 0);
+        eprintln!(
+            "native scale {size}: {label} unlocked an empty vault in {} ms",
+            SystemClock.monotonic_ms().saturating_sub(started),
+        );
+        vacant.push((label, path, peer));
+    }
+
     let request = found_request(&founder.window, 1, group);
     run(&founder.queue).await;
     founder.row = found_value(request.await.unwrap());
 
     let mut peers: Vec<(String, PathBuf, Desktop)> = Vec::with_capacity(size - 1);
     let mut startups = tokio::task::JoinSet::new();
-    for index in 0..size - 1 {
+    for (index, (label, path, mut peer)) in vacant.into_iter().enumerate() {
         let epoch = (index + 1) as u64;
-        let label = format!("member-{index:02}");
-        let path = root.join(&label);
         let started = SystemClock.monotonic_ms();
         let readback = if let Some((_, _, oldest)) = peers.first() {
             Some(oldest.arm_governing_readback(epoch).await)
@@ -69,14 +85,11 @@ async fn partitioned_members(size: usize) {
             .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
             .await;
         let minted = SystemClock.monotonic_ms();
-        let mut peer = Desktop::unlock(&path, None).await;
-        let unlocked = SystemClock.monotonic_ms();
         eprintln!(
-            "native scale {size}: {label} prepared in {} ms (readback arm {} ms, mint {} ms, unlock {} ms)",
-            unlocked.saturating_sub(started),
+            "native scale {size}: {label} prepared its invite in {} ms (readback arm {} ms, mint {} ms)",
+            minted.saturating_sub(started),
             armed.saturating_sub(started),
             minted.saturating_sub(armed),
-            unlocked.saturating_sub(minted),
         );
         // Native IPC already returns the selected row before starting its
         // connected workers. Observe that reply within the same deadline,

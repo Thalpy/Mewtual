@@ -62,6 +62,16 @@ verifies that the predecessor's original TCP request gets no response
 before installation. After exact Join recovery it verifies the same
 request gets the signed successor.
 
+The Windows run at `5962fdf6` selected four more Welcomes before the
+next connected receive expired. Starting each empty vault took about
+13 seconds at the start and nearly 115 seconds with 20 joined desktops
+and the founder running in the same test process. The fixture now serially unlocks
+the original empty vaults before creating the group. Each desktop
+then uses its actual native Join, and each Add still has the oldest
+member's checked readback. The same scenario checks the common parent,
+both offline bubbles, recovery through one bridge and solo reopen.
+[Windows 50-member timing](https://github.com/Thalpy/Mewtual/actions/runs/46424214449)
+
 ## Native Text V2 contact replies
 
 A successful Connect keeps its original result while the native window
