@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests. The opt1 scale lanes compare runtime throughput.
         type: choice
-        options: [all, root, root-chat-gates, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, root-chat-gates, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -304,6 +304,9 @@ jobs:
       - name: Run exact native gate regressions (focused, not complete acceptance)
         if: github.event_name == 'workflow_dispatch' && inputs.scope == 'native-focused'
         run: python .github/scripts/check-chat-v2-native-gates.py
+      - name: Check populated Chat V2 rollback against pinned main
+        if: github.event_name == 'workflow_dispatch' && inputs.scope == 'native-default-rollback'
+        run: python .github/scripts/check-chat-v2-default-rollback.py
       - name: Check native UI retirement and original lock worker lifetimes
         if: github.event_name == 'workflow_dispatch' && inputs.scope == 'native-lock'
         shell: bash

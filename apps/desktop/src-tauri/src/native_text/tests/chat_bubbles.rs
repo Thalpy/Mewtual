@@ -11,6 +11,7 @@ const LOCAL_SELECTION: Duration = Duration::from_secs(45);
 const BRIDGE_SELECTION: Duration = Duration::from_secs(90);
 
 mod governing;
+mod rollback;
 mod scale;
 type Original = (OwnerFactId, [u8; 32]);
 type OriginalObservation = Result<Option<Original>, V2MemberSaveRefusal>;
@@ -1135,6 +1136,7 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
         missing(&left, received_right),
     );
 
+    rollback::check_with_pinned_main(&left_path).await;
     let solo = Desktop::reopen(&left_path, None, &left_row).await;
     require_union(&solo, &left, &right, (base_id, base)).await;
     solo.close().await;
