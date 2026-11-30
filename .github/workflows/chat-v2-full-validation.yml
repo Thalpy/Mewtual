@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests. Use root-final-catchup for the deferred test after the other gates pass.
         type: choice
-        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, native-scale-50-app-sync-replication-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -294,7 +294,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.scale_linux_only && startsWith(inputs.scope, 'native-scale')) && '["ubuntu-latest"]' || (inputs.scope == 'native-scale-50-crypto' || endsWith(inputs.scope, '-app-opt1')) && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ fromJSON((inputs.scale_linux_only && startsWith(inputs.scope, 'native-scale')) && '["ubuntu-latest"]' || (inputs.scope == 'native-scale-50-crypto' || inputs.scope == 'native-scale-50-app-sync-replication-opt1' || endsWith(inputs.scope, '-app-opt1')) && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
@@ -431,7 +431,8 @@ jobs:
           scale_scope = scope.startswith('native-scale')
           full_opt = scope in ('native-scale-20-opt1', 'native-scale-50-opt1')
           crypto_opt = scope == 'native-scale-50-crypto'
-          app_opt = scope.endswith('-app-opt1')
+          opt_sync_and_replication = scope == 'native-scale-50-app-sync-replication-opt1'
+          app_opt = scope.endswith('-app-opt1') or opt_sync_and_replication
           config = []
           if crypto_opt or app_opt:
               # Keep the default profile's existing crypto overrides. App
@@ -444,10 +445,14 @@ jobs:
               ]
               if app_opt:
                   packages.append('catcoms-app:0.0.0')
+              if opt_sync_and_replication:
+                  packages.extend(('catcoms-sync:0.0.0', 'catcoms-replication:0.0.0'))
               for package in packages:
                   config.extend(['--config', f'profile.test.package."{package}".opt-level=1'])
               print(f'{scope}: opt-level=1 for {", ".join(packages)}', flush=True)
-              profile_artifact = 'app-opt1' if app_opt else 'crypto'
+              profile_artifact = scope.removeprefix('native-scale-50-') if opt_sync_and_replication else (
+                  'app-opt1' if app_opt else 'crypto'
+              )
               (directory / f'native-scale-{profile_artifact}-profile.txt').write_text(
                   'opt-level=1\nDebug assertions and overflow checks enabled\n'
                   + '\n'.join(packages) + '\n',

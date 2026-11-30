@@ -2,6 +2,21 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The `7baaeaca` Windows 50-member run completed member 20's Welcome
+and selected epoch 21 on the oldest member. Member 21's first request
+then waited 4.5 seconds after connecting before founder admission and
+expired during Add reservation. Its retry entered after a further 3.0
+seconds, including one Discovery proof. The founder covered an SDK
+outcome just after the original 20-second connected window expired.
+The trace identifies overall phases, with no separate CPU estimate
+for the App, Sync, Replication or filesystem work. An optional Windows
+diagnostic profile adds opt-level 1 only for `catcoms-sync` and
+`catcoms-replication` alongside the existing App and crypto packages.
+It retains debug assertions, overflow checks, the same scenario and
+the original build and test deadlines. The existing profiles stay
+available for comparison.
+[Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46483323644).
+
 At `9fca9fee` the focused governing and populated-vault rollback lanes
 passed on Windows and Linux. The Windows application built at that
 commit passed the native startup check with a fresh WebView2 profile.
