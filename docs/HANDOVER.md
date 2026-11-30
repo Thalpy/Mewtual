@@ -1,5 +1,16 @@
 # Mewtual; Handover
 
+## Native Text V2 recovery after gossip loss
+
+A joined worker can use the latest signed gossip publisher from a dropped
+frame to move an already eligible own-outbox inventory turn forward. The
+publisher must already appear among the current history contacts. The hint
+expires after 30 seconds and cannot advance a retry, interrupt a paid page,
+change exact replay priority or make a new route eligible. A normal
+discovery turn follows every jump in the queue. The real TCP regression
+filled the native inbox, observed the publisher hint and then read the
+unchanged queued frame. The 20-member recovery result remains open.
+
 ## Native Text V2 Leave
 
 On a mounted native Text V2 row, the legacy Leave command now refuses.

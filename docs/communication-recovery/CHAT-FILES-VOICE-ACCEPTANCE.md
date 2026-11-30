@@ -151,9 +151,24 @@ the founder's idle outbox scheduling change.
   then staged the same paid TCP reply after restoring the original file.
   The last archive write still uses its full proof.
   [Native review results](https://github.com/Thalpy/Mewtual/actions/runs/46348480193).
+- At `fe9c757f`, the default Windows 20-member run reached both
+  partitions. Eight other recipients archived the same signed reply.
+  The isolated holder reported a live gossip drop and its final completed
+  archive read still found no reply from that author. The cached contact
+  was present at cutoff. The run recorded neither a received history
+  offer from that author to the holder nor an exact reply request for
+  that action. The drop event had no action ID.
+  [Windows scale result](https://github.com/Thalpy/Mewtual/actions/runs/46350257342).
+- At `a0798bf9` the focused Windows native review passed, including
+  the four exact originals from the joined provider. Linux selected
+  the first three originals before the existing 45-second cutoff.
+  The worker had selected the last Delete's ancestors and attempted the
+  last fetch again when the cutoff expired. Both platforms exercised the
+  same authorized archive path.
+  [Held archive review results](https://github.com/Thalpy/Mewtual/actions/runs/46352858608).
 
 The native text switch is off. The remaining cross-platform scale evidence,
-whole-suite gates, mixed-version network evidence and independent two-device
+whole-suite gates, mixed-version deployment testing, durable voluntary Leave and independent two-device
 testing are open. Ambiguous SDK entry without a covered signed outcome
 still holds the original journal for recovery. Populated opt-in archive
 migration remains broader rollout work.

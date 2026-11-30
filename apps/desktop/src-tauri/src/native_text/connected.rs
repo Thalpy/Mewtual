@@ -41,8 +41,14 @@ pub(super) struct Source {
     // Scheduling hint for this original worker pair. Only a checked empty
     // outbox sets it. Saved messages bypass this hint at the native resolver.
     publication_idle: AtomicBool,
+    // A coalesced gossip loss is only an ordering hint for this original
+    // worker. Nothing survives a row replacement or UI generation change.
+    history_loss: std::sync::Mutex<Option<(catcoms_rt::PeerId, u64)>>,
     _payment: NativeUiInvocationMetadata,
 }
+const _: () = assert!(
+    size_of::<Source>() + 2 * size_of::<usize>() <= NativeUiInvocationBudget::metadata_bytes()
+);
 
 /// Called after authenticated unlock or after publishing a native row.
 /// Each actual mesh admits one receiver. Foreign, removed and superseded rows
@@ -256,8 +262,18 @@ impl Source {
             scope,
             member_work: data.member_work.clone(),
             publication_idle: AtomicBool::new(false),
+            history_loss: std::sync::Mutex::new(None),
             _payment: payment.take()?,
         })
+    }
+
+    pub(super) fn note_history_loss(&self, peer: catcoms_rt::PeerId) {
+        if self.scope.is_cancelled() {
+            return;
+        }
+        if let Ok(mut loss) = self.history_loss.lock() {
+            *loss = Some((peer, SystemClock.monotonic_ms()));
+        }
     }
 
     pub(super) async fn capture_joined(&self, state: &AppState) -> Option<JoinedPreparation> {

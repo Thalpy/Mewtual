@@ -5493,10 +5493,7 @@ impl Actor {
                 propagation_source,
                 ..
             })) => {
-                let from = message
-                    .source
-                    .map(|s| to_peer(&s))
-                    .unwrap_or_else(|| to_peer(&propagation_source));
+                let publisher = message.source.map(|s| to_peer(&s));
                 let topic = from_topic_hash(&message.topic);
                 tracing::trace!(bytes = message.data.len(), "gossip received");
                 let carrier = to_peer(&propagation_source);
@@ -5508,7 +5505,7 @@ impl Actor {
                     let connection =
                         connection_leases::current(&self.connection_leases.table, carrier)
                             .map(|connection| (carrier, connection));
-                    registered.deliver(from, message.data, connection, &self.delivery_budget);
+                    registered.deliver(publisher, message.data, connection, &self.delivery_budget);
                     return;
                 }
                 if let (Some(ingress), Some(credit)) = (
@@ -5518,7 +5515,7 @@ impl Actor {
                     self.delivery.queue(
                         TransportEvent::Gossip {
                             topic,
-                            from,
+                            from: publisher.unwrap_or(carrier),
                             data: event_dispatch::charged_bytes(Bytes::from(message.data), credit),
                         },
                         carrier,

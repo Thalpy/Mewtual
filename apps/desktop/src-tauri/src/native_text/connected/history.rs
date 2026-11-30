@@ -171,6 +171,43 @@ fn select_due_turn(
     }
 }
 
+/// One hinted own-outbox turn may overtake the ordinary discovery queue.
+/// A normal Discovery turn is then owed even if losses keep arriving.
+fn prefer_loss_discovery(
+    ordinary: usize,
+    peers: &VecDeque<PeerSweep>,
+    now: u64,
+    can_open_page: bool,
+    candidates: &[catcoms_rt::PeerId],
+    hint: &mut Option<(catcoms_rt::PeerId, u64)>,
+    owe_ordinary: &mut bool,
+) -> usize {
+    if std::mem::take(owe_ordinary) {
+        return ordinary;
+    }
+    let Some((publisher, observed)) = *hint else {
+        return ordinary;
+    };
+    if now.saturating_sub(observed) >= RESCAN_MS {
+        *hint = None;
+        return ordinary;
+    }
+    if !candidates.contains(&publisher) {
+        return ordinary;
+    }
+    let Some(hinted) = peers.iter().position(|sweep| {
+        !sweep.archive
+            && sweep.peer == publisher
+            && sweep.page.is_none()
+            && sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
+    }) else {
+        return ordinary;
+    };
+    *hint = None;
+    *owe_ordinary = hinted != ordinary;
+    hinted
+}
+
 struct ParkedOriginal {
     action: ActionId,
     work: ParkedWork,
@@ -426,6 +463,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut catalogue_due = 0;
     let mut peer_due = 0;
     let mut exact_turns = 0;
+    let mut owe_ordinary_discovery = false;
     // A single owned inventory await can overlap exact fetch/replay. Each
     // lane has its own paid lower slot and retains the original route.
     let mut inventory = JoinSet::new();
@@ -554,7 +592,8 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             catalogue_due = SystemClock.monotonic_ms().saturating_add(delay);
         }
         for (peer, archive) in candidates
-            .into_iter()
+            .iter()
+            .copied()
             .flat_map(|peer| [(peer, false), (peer, true)])
             .chain(founder_outbox.map(|founder| (founder, false)))
         {
@@ -623,7 +662,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             }
             continue;
         }
-        let Some((index, kind)) = select_due_turn(
+        let Some((mut index, kind)) = select_due_turn(
             peers.iter().map(|sweep| {
                 sweep
                     .due_turn(now, inventory.is_empty(), can_open_page)
@@ -633,6 +672,19 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         ) else {
             continue;
         };
+        if kind == HistoryTurn::Discovery {
+            if let Ok(mut hint) = source.history_loss.lock() {
+                index = prefer_loss_discovery(
+                    index,
+                    &peers,
+                    now,
+                    can_open_page,
+                    &candidates,
+                    &mut hint,
+                    &mut owe_ordinary_discovery,
+                );
+            }
+        }
         approvals.owe_ordinary = false;
         // Local replay can wake early without increasing peer request cadence.
         peer_due = now.saturating_add(TURN.as_millis() as u64);
@@ -1816,6 +1868,64 @@ async fn with_row_until<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_loss_hint_advances_an_approved_outbox_without_resetting_fairness() {
+        use catcoms_rt::PeerId;
+
+        let peer = PeerId::from_u64;
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), true),
+            PeerSweep::new(peer(9), true),
+            PeerSweep::new(peer(9), false),
+        ]);
+        let now = 100;
+        let candidates = [peer(1), peer(9)];
+        let mut hint = Some((peer(9), now));
+        let mut owe = false;
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
+            2
+        );
+        assert_eq!(hint, None);
+        assert!(owe);
+        hint = Some((peer(9), now));
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(hint, Some((peer(9), now)));
+        assert!(!owe);
+
+        peers[2].due = now + 1;
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(peers[2].due, now + 1);
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, now + 1, false, &candidates, &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, now + 1, true, &[peer(1)], &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(peers.len(), 3);
+        assert_eq!(
+            prefer_loss_discovery(
+                0,
+                &peers,
+                now + RESCAN_MS,
+                true,
+                &candidates,
+                &mut hint,
+                &mut owe
+            ),
+            0
+        );
+        assert_eq!(hint, None);
+    }
 
     #[tokio::test]
     async fn late_fifo_grant_keeps_a_short_turn_for_paid_capture() {

@@ -90,6 +90,12 @@ reads. A cold joined row without its original saved founder hint will
 still recover history from other verified members. A remote inventory
 cannot initialize or settle an outbox. Local publication or authoring
 must open the selected outbox first.
+On a native gossip drop the receiver can retain one signed transport
+publisher as a short-lived scheduling hint for the original joined
+worker. The publisher may differ from the signed message author.
+The hint only reorders an already due own-outbox request to a currently
+approved contact and leaves an ordinary discovery turn owed afterward.
+The same original route, proof, payment and retry bounds still apply.
 Replies authenticate only that request and offer no proof of global absence,
 authorization to write, or remote custody. The receiver verifies signed
 originals and dependencies before selecting an archive write. Archive relay

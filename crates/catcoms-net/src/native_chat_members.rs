@@ -65,7 +65,7 @@ impl NativeChatMemberIngress {
             slot: self.slot,
         });
         let (sender, receiver) = mpsc::channel(1);
-        let (loss, loss_receiver) = watch::channel(0);
+        let (loss, loss_receiver) = watch::channel(None);
         let (reply, opened) = oneshot::channel();
         let registration = Registration {
             topic: Topic::new(Bytes::copy_from_slice(topic.as_bytes())),
@@ -130,13 +130,15 @@ impl Original {
 pub struct NativeChatMemberGossip {
     _owner: watch::Sender<()>,
     receiver: mpsc::Receiver<NativeChatMemberFrame>,
-    loss: watch::Receiver<u64>,
+    loss: watch::Receiver<Option<PeerId>>,
     original: Arc<Original>,
 }
 
 pub enum NativeChatMemberGossipEvent {
     Frame(NativeChatMemberFrame),
-    RecoveryNeeded,
+    /// A dropped frame can supply the original gossip publisher as a
+    /// scheduling hint. This carries no author, membership or route proof.
+    RecoveryNeeded(Option<PeerId>),
 }
 
 impl NativeChatMemberGossip {
@@ -144,7 +146,9 @@ impl NativeChatMemberGossip {
         tokio::select! {
             biased;
             _ = self.original.retired() => None,
-            result = self.loss.changed() => result.ok().map(|()| NativeChatMemberGossipEvent::RecoveryNeeded),
+            result = self.loss.changed() => result.ok().map(|()| {
+                NativeChatMemberGossipEvent::RecoveryNeeded(*self.loss.borrow_and_update())
+            }),
             frame = self.receiver.recv() => frame.map(NativeChatMemberGossipEvent::Frame),
         }
     }
@@ -209,14 +213,14 @@ pub(super) struct Registration {
     maximum: usize,
     pub(super) original: Arc<Original>,
     sender: mpsc::Sender<NativeChatMemberFrame>,
-    loss: watch::Sender<u64>,
+    loss: watch::Sender<Option<PeerId>>,
     _permit: OwnedSemaphorePermit,
 }
 
 impl Registration {
     pub(super) fn deliver(
         &self,
-        from: PeerId,
+        publisher: Option<PeerId>,
         data: Vec<u8>,
         carrier: Option<(PeerId, ConnectionLease)>,
         budget: &Arc<event_dispatch::Budget>,
@@ -224,24 +228,25 @@ impl Registration {
         if !self.original.is_current_cached() || data.len() > self.maximum {
             return;
         }
+        let carrier = carrier.filter(|(_, connection)| connection.is_live());
         let delivered = (|| {
-            let (peer, carrier) = carrier.filter(|(_, connection)| connection.is_live())?;
+            let (peer, carrier) = carrier.as_ref()?;
             let queued = self.sender.try_reserve().ok()?;
             let credit = budget.charge(data.len(), None)?;
             queued.send(NativeChatMemberFrame {
                 topic: self.topic.clone(),
-                from,
+                from: publisher.unwrap_or(*peer),
                 data: event_dispatch::charged_bytes(Bytes::from(data), credit),
                 observation: NativeChatMemberFrameObservation {
-                    peer,
-                    carrier,
+                    peer: *peer,
+                    carrier: carrier.clone(),
                     original: self.original.clone(),
                 },
             });
             Some(())
         })();
         if delivered.is_none() {
-            self.loss.send_modify(|loss| *loss = loss.wrapping_add(1));
+            self.loss.send_replace(carrier.and(publisher));
         }
     }
 }
@@ -367,6 +372,28 @@ mod tests {
             assert_eq!(
                 current_frame.current_data(),
                 Some((&topic, sender.local_peer(), sent.as_slice()))
+            );
+            // Wait for the first real TCP gossip frame to occupy the
+            // capacity-one inbox, then leave it there for the second.
+            let queued = send(400).await;
+            while current.receiver.is_empty() {
+                tokio::task::yield_now().await;
+            }
+            send(600).await;
+            while !current.loss.has_changed().unwrap() {
+                tokio::task::yield_now().await;
+            }
+            assert!(matches!(
+                current.next().await,
+                Some(NativeChatMemberGossipEvent::RecoveryNeeded(Some(peer))) if peer == sender.local_peer()
+            ));
+            let Some(NativeChatMemberGossipEvent::Frame(still_queued)) = current.next().await
+            else {
+                panic!("the scheduling hint replaced the queued original");
+            };
+            assert_eq!(
+                still_queued.current_data(),
+                Some((&topic, sender.local_peer(), queued.as_slice()))
             );
             assert!(original_frame.current_data().is_none());
             drop(current);

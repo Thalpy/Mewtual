@@ -119,7 +119,7 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                     }
                 }
             }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded) => receiver = Some(original),
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded(_)) => receiver = Some(original),
             None => {
                 drop(original);
                 source.notify_received(app, &state, None).await;
@@ -471,11 +471,14 @@ pub(super) async fn run<R: tauri::Runtime>(
                     source.notify_received(app, &state, Some(action)).await;
                 }
             }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded) => {
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
+                if let Some(publisher) = publisher {
+                    source.note_history_loss(publisher);
+                }
                 #[cfg(test)]
                 eprintln!(
-                    "chat live receiver row {:p} needs recovery",
-                    Arc::as_ptr(local)
+                    "chat live receiver row {:p} needs recovery (publisher {publisher:?})",
+                    Arc::as_ptr(local),
                 );
             }
             None => {
