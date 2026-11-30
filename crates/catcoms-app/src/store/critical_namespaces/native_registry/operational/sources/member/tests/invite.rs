@@ -66,44 +66,48 @@ fn only_named(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     paths.pop().unwrap()
 }
 
-#[tokio::test]
-async fn native_runtime_invite_join_request_requires_the_actual_signed_journal() {
-    native_governed_add_fixture(JoinCase::Staged).await;
+#[test]
+fn native_runtime_invite_join_request_requires_the_actual_signed_journal() {
+    run_native_governed_add_fixture(JoinCase::Staged);
 }
 
-#[tokio::test]
-async fn native_runtime_invite_governed_add_resumes_install_after_a_lost_head_save_reply() {
-    native_governed_add_fixture(JoinCase::InterruptedInstall).await;
+#[test]
+fn native_runtime_invite_governed_add_resumes_install_after_a_lost_head_save_reply() {
+    run_native_governed_add_fixture(JoinCase::InterruptedInstall);
 }
 
-#[tokio::test]
-async fn native_runtime_invite_returns_only_the_original_installed_join_response() {
-    native_governed_add_fixture(JoinCase::NativeResponse).await;
+#[test]
+fn native_runtime_invite_returns_only_the_original_installed_join_response() {
+    run_native_governed_add_fixture(JoinCase::NativeResponse);
 }
 
 #[test]
 fn native_runtime_invite_returns_only_the_original_installed_join_response_into_one_joined_runtime()
 {
-    // The debug fixture holds multiple live and cold vaults on one thread,
-    // like the mounted-join fixtures below. Give that harness the same stack.
+    run_native_governed_add_fixture(JoinCase::WarmRuntime);
+}
+
+#[test]
+fn native_runtime_invite_returns_only_the_original_installed_join_response_to_reopened_pending() {
+    run_native_governed_add_fixture(JoinCase::ColdPending);
+}
+
+fn run_native_governed_add_fixture(case: JoinCase) {
+    // Every case builds the same debug future with several live and cold
+    // vaults. Construct and run it on the same bounded stack used by the
+    // mounted-join fixtures below.
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(native_governed_add_fixture(JoinCase::WarmRuntime));
+                .block_on(native_governed_add_fixture(case));
         })
         .unwrap()
         .join()
         .unwrap();
-}
-
-#[tokio::test]
-async fn native_runtime_invite_returns_only_the_original_installed_join_response_to_reopened_pending(
-) {
-    native_governed_add_fixture(JoinCase::ColdPending).await;
 }
 
 #[test]
