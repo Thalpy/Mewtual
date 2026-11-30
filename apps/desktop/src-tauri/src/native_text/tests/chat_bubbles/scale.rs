@@ -56,17 +56,28 @@ async fn partitioned_members(size: usize) {
     let mut startups = tokio::task::JoinSet::new();
     for index in 0..size - 1 {
         let epoch = (index + 1) as u64;
+        let label = format!("member-{index:02}");
+        let path = root.join(&label);
+        let started = SystemClock.monotonic_ms();
         let readback = if let Some((_, _, oldest)) = peers.first() {
             Some(oldest.arm_governing_readback(epoch).await)
         } else {
             None
         };
-        let label = format!("member-{index:02}");
-        let path = root.join(&label);
+        let armed = SystemClock.monotonic_ms();
         let invite = founder
             .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
             .await;
+        let minted = SystemClock.monotonic_ms();
         let mut peer = Desktop::unlock(&path, None).await;
+        let unlocked = SystemClock.monotonic_ms();
+        eprintln!(
+            "native scale {size}: {label} prepared in {} ms (readback arm {} ms, mint {} ms, unlock {} ms)",
+            unlocked.saturating_sub(started),
+            armed.saturating_sub(started),
+            minted.saturating_sub(armed),
+            unlocked.saturating_sub(minted),
+        );
         // Native IPC already returns the selected row before starting its
         // connected workers. Observe that reply within the same deadline,
         // even when this machine is hosting all the other peers' workers.
@@ -94,10 +105,15 @@ async fn partitioned_members(size: usize) {
         if index > 0 {
             // Pace each Add against one genuine old row. Its ordinary
             // governing worker requests one successor per poll interval.
+            let started = SystemClock.monotonic_ms();
             peers[0]
                 .2
                 .await_epoch_with_readback("first admission", epoch, readback)
                 .await;
+            eprintln!(
+                "native scale {size}: oldest peer verified epoch {epoch} in {} ms",
+                SystemClock.monotonic_ms().saturating_sub(started),
+            );
         }
     }
     // A resolver success must not hide a panic in the remaining work.
