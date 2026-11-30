@@ -198,10 +198,10 @@ impl PendingAdd {
             return pending.retire_unstarted_native().map(Some);
         }
         if phase == Phase::SdkEntered
-            && !pending
+            && pending
                 .cell
                 .as_ref()
-                .is_some_and(|cell| cell.completed_result_data().is_ok())
+                .is_none_or(|cell| cell.completed_result_data().is_err())
         {
             pending.finish_admitted_sdk(rng)?;
         }
