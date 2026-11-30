@@ -1,5 +1,15 @@
 # Mewtual; Handover
 
+## Full Rust validation
+
+The Linux root run at `31d256a1` aborted in the Studio test for discovery
+across hidden owner tenures. The test identifies the stack overflow without
+identifying the exact child future. Its existing outer box still stored
+several whole peers and large child futures by value. The revised fixture
+uses heap storage for those peers and boxes the large child calls. It
+keeps its original discovery, restart and recovery assertions. The
+focused Linux and Windows jobs run this case on the default test stack.
+
 ## Native Text V2 buffered Join retries
 
 The warm founder can give one already buffered Join retry the remainder of
