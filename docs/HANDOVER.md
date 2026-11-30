@@ -155,6 +155,13 @@ its own native row capture and independently proves durable ancestry.
 This removes a duplicate registry and membership read on the common path
 where earlier originals in the sweep are already selected.
 
+When the initial scratch slice is incomplete, native parks the same
+paid reply immediately. The next real ancestry slice and archive write
+use fresh checked captures. The focused Windows App test passed with an
+expired reply, a retired original and late registry replacement. It
+consumed the valid incomplete result once and selected the exact signed
+record after the separate continuation.
+
 The worker can hold one already staged archive original while it retrieves
 the missing parent. It resumes that same original through the existing
 archive writer after the parent is durable. Deeper parents keep the

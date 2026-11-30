@@ -1966,7 +1966,7 @@ async fn resume_entry(
             let outcome = stage_parked_reply(&mut work, original, &row, scope);
             #[cfg(test)]
             eprintln!(
-                "chat history stage for {:?} took {} ms, staged {}",
+                "chat history stage for {:?} at {started} ms took {} ms, staged {}",
                 work.action,
                 SystemClock.monotonic_ms().saturating_sub(started),
                 matches!(&work.work, ParkedWork::Replay(_))
@@ -1987,21 +1987,49 @@ async fn resume_entry(
         }
         work = staged_work;
         permit = original_permit;
-        if matches!(&work.work, ParkedWork::Reply { .. }) {
+        let ParkedWork::Replay(replay) = &mut work.work else {
             // App refused before it could stage the retained parent. Give
             // its existing paid reply the space occupied by the child.
             *suspended = None;
             *parked = Some(work);
             return None;
-        }
-        // A fresh short capture proves the same installed row under its
-        // existing permit. An unrelated worker need not enter between the
-        // completed stage and its one bounded ancestry or selection cut.
+        };
         let remaining = time_remaining(Some(work.deadline), TURN);
         if remaining.is_zero() || source.scope.is_cancelled() {
             return Some(ReplayOutcome::Deferred(None));
         }
-        match tokio::time::timeout(remaining, source.try_capture_joined(state)).await {
+        if replay.take_initial_ancestry_yield() {
+            // This turn already advanced one scratch slice. Park the paid
+            // original just as an ordinary incomplete advance would.
+            #[cfg(test)]
+            eprintln!(
+                "chat history staged {:?} yielded its initial ancestry at {} ms",
+                work.action,
+                SystemClock.monotonic_ms()
+            );
+            *parked = Some(work);
+            return None;
+        }
+        // A fresh short capture proves the same installed row under its
+        // existing permit before the next ancestry or selection cut.
+        #[cfg(test)]
+        let capture_started = SystemClock.monotonic_ms();
+        let capture = tokio::time::timeout(remaining, source.try_capture_joined(state)).await;
+        #[cfg(test)]
+        {
+            let phase = match &capture {
+                Ok(Ok((next, _))) if !next.is_capture_busy_cached() => "ready",
+                Ok(Err(JoinedCaptureRefusal::Stale)) => "stale",
+                Err(_) => "elapsed",
+                _ => "busy",
+            };
+            eprintln!(
+                "chat history staged {:?} capture at {capture_started} ms took {} ms ({phase})",
+                work.action,
+                SystemClock.monotonic_ms().saturating_sub(capture_started)
+            );
+        }
+        match capture {
             Ok(Ok((next, _))) if !next.is_capture_busy_cached() => original = next,
             Ok(Err(JoinedCaptureRefusal::Stale)) => return Some(ReplayOutcome::Deferred(None)),
             _ => {

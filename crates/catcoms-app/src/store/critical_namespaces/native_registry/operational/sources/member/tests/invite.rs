@@ -5410,6 +5410,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                                 &third_selection, &reply, fresh.clone(), &mut third_rng, expired,
                             ).unwrap().unwrap();
                         assert_eq!(deadline_checks.get(), 1);
+                        assert!(!expired_stage.take_initial_ancestry_yield());
                         assert_eq!(
                             third_row().advance_discovered_archive(&mut expired_stage, &fresh, &mut third_rng),
                             Err(V2MemberSaveRefusal::Cancelled),
@@ -5448,16 +5449,26 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             Err(V2MemberSaveRefusal::Unavailable),
                         );
                         drop(rejected);
+                        let (retire, signal) = tokio::sync::watch::channel(false);
+                        let stage_scope = RequestCancellation::new(signal, None);
+                        let mut stale = third_row()
+                            .prepare_parked_discovered_archive_with_local_ancestry(
+                                &third_selection, &reply, stage_scope, &mut third_rng, || true,
+                            ).unwrap().unwrap();
+                        retire.send_replace(true);
+                        assert!(!stale.take_initial_ancestry_yield());
+                        drop(stale);
                         let mut stage = third_row()
                             .prepare_parked_discovered_archive_with_local_ancestry(
                                 &third_selection, &reply, fresh.clone(), &mut third_rng, || true,
                             ).unwrap().unwrap();
-                        let (ready, reopened) = MetadataWork::after_joined_inventory_read_for_test(
+                        let (yielded, reopened) = MetadataWork::after_joined_inventory_read_for_test(
                             Box::new(|| {}),
-                            || third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng),
+                            || stage.take_initial_ancestry_yield(),
                         );
                         assert!(!reopened, "the original scratch slice does not reopen the registry");
-                        assert_eq!(ready, Ok(false), "the first bounded slice yields for the deeper chain");
+                        assert!(yielded, "the first bounded slice yields for the deeper chain");
+                        assert!(!stage.take_initial_ancestry_yield(), "a scratch slice yields once");
                         stage
                     } else {
                         third_row().prepare_discovered_archive(

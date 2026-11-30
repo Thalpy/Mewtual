@@ -151,6 +151,17 @@ impl NativeTextJoinedArchiveDependency {
 }
 
 impl NativeTextJoinedArchiveReplay {
+    /// Yield once on an incomplete scratch slice already finished under the
+    /// held receiver. This observes the original stage only. Any subsequent
+    /// slice or durable write still needs its own checked capture.
+    pub fn take_initial_ancestry_yield(&mut self) -> bool {
+        self.is_current_cached()
+            && self
+                .initial_advance
+                .take_if(|advance| matches!(advance, Ok(false)))
+                .is_some()
+    }
+
     /// A negative cache check for an exact staged reply held while its parent
     /// is recovered. Resuming still requires the original paid page, current
     /// row and full selection proof.
