@@ -4739,18 +4739,25 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     std::fs::rename(&parked, &current).unwrap();
                     assert!(matches!(result, Err(V2MemberSaveRefusal::Unavailable)));
                 }
-                let mut replay = third_row().prepare_parked_discovered_archive(
+                let mut child = third_row().prepare_parked_discovered_archive(
                     &third_selection, &response, fresh.clone(),
                 ).unwrap().unwrap();
                 drop(response);
-                assert_eq!(replay.original_digest_for_test(), edit_digest);
+                assert_eq!(child.original_digest_for_test(), edit_digest);
                 assert_eq!(
-                    third_row().advance_discovered_archive(&mut replay, &fresh, &mut third_rng),
+                    third_row().advance_discovered_archive(&mut child, &fresh, &mut third_rng),
                     Err(V2MemberSaveRefusal::Unavailable),
                 );
-                let missing = replay.missing_archive_dependency().expect("the exact edit named an absent parent");
+                let missing = child.missing_archive_dependency().expect("the exact edit named an absent parent");
                 assert_eq!(missing.parent_data(), action);
-                drop(replay);
+                assert!(matches!(
+                    third_row().select_discovered_archive(&child, &fresh, &mut third_rng),
+                    Err(V2MemberSaveRefusal::Unavailable)
+                ), "an already staged Edit remains unwritable while its actual parent is absent");
+                assert_eq!(
+                    third_row().selected_archive_target_data(&third_selection, channel, edit, &fresh).unwrap(),
+                    None
+                );
                 let another = third_row().prepare_archive_history_exchange(
                     &third_selection, channel, peer, fresh.clone(), &mut third_rng,
                 ).unwrap();
@@ -4786,19 +4793,16 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(third_row().prepare_archive_parent_request_if_needed(
                     &third_selection, (&page, &missing), (false, false), fresh.clone(), &mut third_rng,
                 ).unwrap().is_some(), "a witnessed replay still needs the signed parent bytes");
-                let relay = third_row().prepare_discovered_original(
-                    &third_selection, &page, edit, fresh.clone(), &mut third_rng,
-                ).unwrap();
-                let (response, served) = tokio::time::timeout(Duration::from_secs(10), async {
-                    tokio::join!(relay.receive(), serve_relay(&mut provider, &mut history_rng))
-                }).await.unwrap();
-                served.unwrap();
-                let mut replay = third_row().prepare_discovered_archive(
-                    &third_selection, response.unwrap(), fresh.clone(),
-                ).unwrap().unwrap();
-                assert!(missing.matches_child(&replay));
-                assert!(third_row().advance_discovered_archive(&mut replay, &fresh, &mut third_rng).unwrap());
-                assert!(third_row().select_discovered_archive(&replay, &fresh, &mut third_rng).unwrap().is_some());
+                assert!(child.is_current_cached());
+                assert!(missing.matches_child(&child));
+                assert_eq!(child.original_digest_for_test(), edit_digest);
+                assert!(third_row().advance_discovered_archive(&mut child, &fresh, &mut third_rng).unwrap());
+                assert!(third_row().select_discovered_archive(&child, &fresh, &mut third_rng).unwrap().is_some());
+                assert_eq!(
+                    third_row().selected_archive_target_data(&third_selection, channel, edit, &fresh).unwrap(),
+                    Some(action),
+                    "the same paid stage covered the exact signed Edit without a second fetch"
+                );
             }
             let text = super::body("The existing member sent this after the founder stopped");
             let offline = V2MemberSignRequest {

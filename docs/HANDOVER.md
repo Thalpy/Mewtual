@@ -11,6 +11,22 @@ discovery turn follows every jump in the queue. The real TCP regression
 filled the native inbox, observed the publisher hint and then read the
 unchanged queued frame. The 20-member recovery result remains open.
 
+## Nested signed history through another member
+
+The worker can hold one already staged archive original while it retrieves
+the missing parent. It resumes that same original through the existing
+archive writer after the parent is durable. Deeper parents keep the
+bounded refetch path. A stale or expired stage is dropped, and pressure
+releases the stage so the parent can proceed. Rereading an expired stage
+requires a fresh request within the existing ancestry limits.
+
+The Windows App test refused the original Edit before the Create was
+available, selected the Create over TCP and then selected the same signed
+Edit from its original stage. The Windows native test recovered all four
+expected originals before its existing cutoff with gossip parked. Its
+trace recorded one exact request and one local resumption for the staged
+archive root. The hosted Linux check is pending.
+
 ## Native Text V2 Leave
 
 On a mounted native Text V2 row, the legacy Leave command now refuses.

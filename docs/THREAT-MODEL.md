@@ -124,6 +124,13 @@ checks at most 63 paid originals separately. A parked page
 releases its old UI invocation and full wire fee. Fresh effects recheck the
 same original row and approval. One paid exact task waits on the row under
 its original entry and ancestry deadlines while inventory work can run.
+The worker may suspend one already paid archive root while acquiring a
+missing parent. The stage keeps its original approval, connection, row,
+signed digest and earlier deadline. Its weak page reference cannot
+revive a retired offer. A pre-write capacity refusal releases the
+suspended stage and keeps any independently paid parent work. Fresh
+refetch uses the original ancestry path and request limit. All resumed
+writes still prove the durable ancestor closure before selection.
 Retirement drops the queued observer. A started blocking cut retains the
 permit and fees until it exits, and a discarded result cannot send.
 Archive-first reads keep already deleted

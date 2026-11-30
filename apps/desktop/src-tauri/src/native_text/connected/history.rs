@@ -212,8 +212,44 @@ struct ParkedOriginal {
     action: ActionId,
     work: ParkedWork,
     deadline: u64,
+    resumed: bool,
     row_wait: Option<ReplayRowWait>,
 }
+
+impl ParkedOriginal {
+    fn expired_before_write(&self) -> ReplayOutcome {
+        if self.resumed {
+            ReplayOutcome::Refetch
+        } else {
+            ReplayOutcome::Deferred(None)
+        }
+    }
+}
+
+/// At most one worker-wide suspended root preserves its already paid stage.
+/// The weak page identity cannot keep a retired inventory alive.
+struct SuspendedRoot {
+    page: std::sync::Weak<NativeTextJoinedHistoryPage>,
+    entry: usize,
+    work: ParkedOriginal,
+}
+
+impl SuspendedRoot {
+    fn belongs_to(&self, page: &Arc<NativeTextJoinedHistoryPage>, entry: usize) -> bool {
+        self.entry == entry && self.page.ptr_eq(&Arc::downgrade(page))
+    }
+
+    fn is_current(&self, now: u64) -> bool {
+        now < self.work.deadline
+            && self
+                .page
+                .upgrade()
+                .is_some_and(|page| page.is_current_cached())
+            && matches!(&self.work.work, ParkedWork::Replay(replay) if replay.is_current_cached())
+    }
+}
+
+type Suspended = Option<Box<SuspendedRoot>>;
 
 type ReplayRowWait = Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send>>;
 
@@ -259,8 +295,8 @@ struct PlannedOriginal {
     expected: Option<NativeTextJoinedArchiveDependency>,
 }
 
-/// Only IDs and original digests are held between requests. Each suspended
-/// child's paid stage is dropped before asking for its missing parent.
+/// IDs and original digests track every child. A separate single paid
+/// stage may preserve the offered root while its missing parent is fetched.
 struct ArchiveAncestry {
     stack: Vec<PlannedOriginal>,
     requests: u8,
@@ -432,6 +468,9 @@ impl PeerSweep {
                 self.holder_archive_empty();
                 None
             }
+            // A local-only fallback keeps the original digest in the
+            // existing ancestry walk and does not move the page cursor.
+            ReplayOutcome::Refetch => None,
             ReplayOutcome::Deferred(notice) => {
                 self.finish_original(false);
                 notice
@@ -440,7 +479,12 @@ impl PeerSweep {
     }
 }
 
-type ExactTurn = (PeerSweep, Option<ParkedOriginal>, Option<ActionId>);
+type ExactTurn = (
+    PeerSweep,
+    Option<ParkedOriginal>,
+    Suspended,
+    Option<ActionId>,
+);
 
 fn spawn_exact_turn<F>(tasks: &mut JoinSet<ExactTurn>, turn: F)
 where
@@ -448,7 +492,12 @@ where
 {
     // The row pays for one future and its executor bookkeeping. The sweep
     // moves into this slot, retaining the same page and receipt payments.
-    const { assert!(size_of::<F>() + 1024 + REPLAY_WAITER_BYTES <= NATIVE_HISTORY_EXACT_TURN_BYTES) };
+    const {
+        assert!(
+            size_of::<F>() + size_of::<SuspendedRoot>() + 1024 + REPLAY_WAITER_BYTES
+                <= NATIVE_HISTORY_EXACT_TURN_BYTES
+        )
+    };
     tasks.spawn(turn);
 }
 
@@ -460,6 +509,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut peers: VecDeque<PeerSweep> = VecDeque::with_capacity(2 * MAX_NATIVE_HISTORY_PEERS + 1);
     let mut pending_cursor = 0;
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
+    let mut suspended: Suspended = None;
     let mut catalogue_due = 0;
     let mut peer_due = 0;
     let mut exact_turns = 0;
@@ -485,7 +535,8 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let state = app.state::<AppState>();
         if let Some(completed) = completed {
             exact_peer = None;
-            if let Ok((sweep, parked, notice)) = completed {
+            if let Ok((sweep, parked, retained, notice)) = completed {
+                suspended = retained;
                 if let Some(parked) = parked {
                     replay = Some((sweep, parked));
                     // The exact task already used its first bounded slice.
@@ -497,6 +548,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                     source.notify_received(app, &state, Some(target)).await;
                 }
             }
+        }
+        if suspended
+            .as_ref()
+            .is_some_and(|root| !root.is_current(SystemClock.monotonic_ms()))
+        {
+            suspended = None;
         }
         if let Some(finished) = inventory.try_join_next() {
             if inventory_peer.take().is_none() {
@@ -522,8 +579,8 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         }
         if let Some((mut sweep, parked)) = replay.take() {
             let mut parked = Some(parked);
-            if let Some(outcome) = resume_entry(&state, source, &mut parked).await {
-                let notice = sweep.observe_replay(outcome);
+            if let Some(outcome) = resume_entry(&state, source, &mut parked, &mut suspended).await {
+                let notice = finish_replay(&mut sweep, parked.take(), &mut suspended, outcome);
                 peers.push_back(sweep);
                 if let Some(target) = notice {
                     #[cfg(test)]
@@ -706,11 +763,20 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
         let app = app.clone();
         let source = source.clone();
+        let mut retained = suspended.take();
         spawn_exact_turn(&mut exact, async move {
             let mut parked = None;
-            let notice =
-                turn_exact(&app.state::<AppState>(), &source, &mut sweep, &mut parked).await;
-            (sweep, parked, notice)
+            let entry = sweep.next_entry;
+            let notice = turn_exact(
+                &app.state::<AppState>(),
+                &source,
+                &mut sweep,
+                &mut parked,
+                &mut retained,
+            )
+            .await;
+            retire_consumed_root(&sweep, entry, &mut retained);
+            (sweep, parked, retained, notice)
         });
     }
 }
@@ -900,6 +966,7 @@ async fn turn_exact(
     source: &Arc<Source>,
     sweep: &mut PeerSweep,
     parked: &mut Option<ParkedOriginal>,
+    suspended: &mut Suspended,
 ) -> Option<ActionId> {
     let page = sweep.page.clone()?;
     let Some(action) = page.action_at(sweep.next_entry) else {
@@ -916,11 +983,10 @@ async fn turn_exact(
         return None;
     }
     let planned = if let Some(ancestry) = &mut sweep.ancestry {
-        if ancestry.requests == MAX_ARCHIVE_ANCESTRY_REQUESTS || now >= ancestry.deadline {
+        if now >= ancestry.deadline {
             sweep.finish_original(false);
             return None;
         }
-        ancestry.requests += 1;
         deadline = deadline.min(ancestry.deadline);
         ancestry.stack.last().expect("active original").clone()
     } else {
@@ -929,6 +995,37 @@ async fn turn_exact(
             expected: None,
         }
     };
+    if let Some(root) = suspended.as_ref().filter(|root| {
+        root.belongs_to(&page, sweep.next_entry) && root.work.action == planned.request.action()
+    }) {
+        let reusable = root.is_current(now)
+            && matches!(
+                &root.work.work,
+                ParkedWork::Replay(replay)
+                    if planned.expected.as_ref().is_some_and(|proof| proof.matches_child(replay))
+            );
+        let mut root = suspended.take().expect("matched suspended root");
+        if reusable {
+            root.work.deadline = root.work.deadline.min(deadline);
+            root.work.resumed = true;
+            #[cfg(test)]
+            eprintln!(
+                "chat history resumed exact staged root {:?}",
+                root.work.action
+            );
+            *parked = Some(root.work);
+            return resume_entry(state, source, parked, suspended)
+                .await
+                .and_then(|outcome| finish_replay(sweep, parked.take(), suspended, outcome));
+        }
+    }
+    if let Some(ancestry) = &mut sweep.ancestry {
+        if ancestry.requests == MAX_ARCHIVE_ANCESTRY_REQUESTS {
+            sweep.finish_original(false);
+            return None;
+        }
+        ancestry.requests += 1;
+    }
     #[cfg(test)]
     let requested = planned.request.action();
     #[cfg(test)]
@@ -973,6 +1070,9 @@ async fn turn_exact(
         }
         Some(EntryResult::TryAgain) => sweep.finish_original(false),
         Some(EntryResult::LocallyBusy) => {
+            // Holding the child must not use the last credit its parent
+            // needs. Preserve the original ID/digest walk and retry normally.
+            *suspended = None;
             // No wire attempt entered the driver. Local admission
             // can retry within the same original deadline.
             if let Some(ancestry) = &mut sweep.ancestry {
@@ -983,12 +1083,56 @@ async fn turn_exact(
         // Start bounded local replay on the same exact task. If it yields,
         // the main loop retains the original reply or staged proof.
         None => {
-            return resume_entry(state, source, parked)
+            return resume_entry(state, source, parked, suspended)
                 .await
-                .and_then(|outcome| sweep.observe_replay(outcome));
+                .and_then(|outcome| finish_replay(sweep, parked.take(), suspended, outcome));
         }
     }
     None
+}
+
+fn finish_replay(
+    sweep: &mut PeerSweep,
+    work: Option<ParkedOriginal>,
+    suspended: &mut Suspended,
+    outcome: ReplayOutcome,
+) -> Option<ActionId> {
+    let missing = matches!(&outcome, ReplayOutcome::Missing(..));
+    let prior_entry = sweep.next_entry;
+    let notice = sweep.observe_replay(outcome);
+    retire_consumed_root(sweep, prior_entry, suspended);
+    if !missing || suspended.is_some() || sweep.next_entry != prior_entry {
+        return notice;
+    }
+    let (Some(mut work), Some(page), Some(ancestry)) =
+        (work, sweep.page.as_ref(), sweep.ancestry.as_ref())
+    else {
+        return notice;
+    };
+    if page.action_at(prior_entry) != Some(work.action) {
+        return notice;
+    }
+    work.deadline = work.deadline.min(ancestry.deadline);
+    let held = SuspendedRoot {
+        page: Arc::downgrade(page),
+        entry: prior_entry,
+        work,
+    };
+    if held.is_current(SystemClock.monotonic_ms()) {
+        *suspended = Some(Box::new(held));
+    }
+    notice
+}
+
+fn retire_consumed_root(sweep: &PeerSweep, entry: usize, suspended: &mut Suspended) {
+    if sweep.next_entry != entry
+        && suspended
+            .as_ref()
+            .zip(sweep.page.as_ref())
+            .is_some_and(|(held, page)| held.belongs_to(page, entry))
+    {
+        *suspended = None;
+    }
 }
 
 pub(in crate::native_text) async fn receive_history_inventory(
@@ -1373,6 +1517,7 @@ async fn fetch_entry(
             expected: planned.expected,
         },
         deadline: ancestry_deadline.map_or(deadline, |earlier| earlier.min(deadline)),
+        resumed: false,
         row_wait: None,
     });
     #[cfg(test)]
@@ -1386,7 +1531,14 @@ enum ReplayOutcome {
     Missing(ActionId, NativeTextJoinedArchiveDependency),
     Selected(ActionId),
     Empty,
+    Refetch,
     Deferred(Option<ActionId>),
+}
+
+enum ArchiveReplayStep {
+    Yield,
+    Pressure,
+    Done(ReplayOutcome),
 }
 
 fn stage_parked_reply(
@@ -1478,6 +1630,7 @@ async fn resume_entry(
     state: &AppState,
     source: &Arc<Source>,
     parked: &mut Option<ParkedOriginal>,
+    suspended: &mut Suspended,
 ) -> Option<ReplayOutcome> {
     let original = parked.as_mut()?;
     let remaining = original.deadline.saturating_sub(SystemClock.monotonic_ms());
@@ -1489,8 +1642,13 @@ async fn resume_entry(
             "chat history paused original {:?} retired with {remaining} ms remaining",
             original.action
         );
+        let outcome = if remaining == 0 {
+            original.expired_before_write()
+        } else {
+            ReplayOutcome::Deferred(None)
+        };
         *parked = None;
-        return Some(ReplayOutcome::Deferred(None));
+        return Some(outcome);
     }
     // Keep the original queue registration with the paid continuation
     // across pacing turns until it receives its FIFO grant.
@@ -1542,6 +1700,7 @@ async fn resume_entry(
                     probe.capture_busy.wait_once().await;
                 }
             }
+            *suspended = None;
             return None;
         }
         Err(ReplayAdmissionRefusal::Capture(JoinedCaptureRefusal::Stale)) => {
@@ -1554,8 +1713,9 @@ async fn resume_entry(
                 "chat history replay deadline during row admission for {:?}",
                 original.action
             );
+            let outcome = original.expired_before_write();
             *parked = None;
-            return Some(ReplayOutcome::Deferred(None));
+            return Some(outcome);
         }
         Err(ReplayAdmissionRefusal::WaitingForRow) => {
             #[cfg(test)]
@@ -1620,6 +1780,9 @@ async fn resume_entry(
         work = staged_work;
         permit = original_permit;
         if matches!(&work.work, ParkedWork::Reply { .. }) {
+            // App refused before it could stage the retained parent. Give
+            // its existing paid reply the space occupied by the child.
+            *suspended = None;
             *parked = Some(work);
             return None;
         }
@@ -1634,6 +1797,7 @@ async fn resume_entry(
             Ok(Ok((next, _))) if !next.is_capture_busy_cached() => original = next,
             Ok(Err(JoinedCaptureRefusal::Stale)) => return Some(ReplayOutcome::Deferred(None)),
             _ => {
+                *suspended = None;
                 *parked = Some(work);
                 return None;
             }
@@ -1658,7 +1822,8 @@ async fn resume_entry(
                 "chat history replay deadline before blocking work for {:?}",
                 work.action
             );
-            return (work, Some(ReplayOutcome::Deferred(None)));
+            let outcome = work.expired_before_write();
+            return (work, ArchiveReplayStep::Done(outcome));
         }
         let scope = source.negative();
         let local = source.member_work();
@@ -1673,29 +1838,37 @@ async fn resume_entry(
         #[cfg(test)]
         let advance_ms = SystemClock.monotonic_ms().saturating_sub(advance_started);
         match ready {
-            Ok(false) | Err(V2MemberSaveRefusal::Busy) => return (work, None),
+            Ok(false) => return (work, ArchiveReplayStep::Yield),
+            Err(V2MemberSaveRefusal::Busy) => return (work, ArchiveReplayStep::Pressure),
             Err(V2MemberSaveRefusal::Unavailable) => {
                 let missing = replay
                     .missing_archive_dependency()
                     .map(|proof| ReplayOutcome::Missing(action, proof));
-                return (work, Some(missing.unwrap_or(ReplayOutcome::Deferred(None))));
+                let outcome = missing.unwrap_or(if work.resumed {
+                    ReplayOutcome::Refetch
+                } else {
+                    ReplayOutcome::Deferred(None)
+                });
+                return (work, ArchiveReplayStep::Done(outcome));
             }
             Err(refusal) => {
                 #[cfg(test)]
                 eprintln!("chat history replay refused {action:?}: {refusal:?}");
                 let _ = refusal;
-                return (work, Some(ReplayOutcome::Deferred(None)));
+                return (work, ArchiveReplayStep::Done(ReplayOutcome::Deferred(None)));
             }
             Ok(true) => {}
         }
         if SystemClock.monotonic_ms() >= work.deadline {
             #[cfg(test)]
             eprintln!("chat history replay deadline before selection for {action:?}");
-            return (work, Some(ReplayOutcome::Deferred(None)));
+            let outcome = work.expired_before_write();
+            return (work, ArchiveReplayStep::Done(outcome));
         }
         // Register the exact debt after the App's pre-write checks. After
         // admission, a refusal can still leave a durable original to reconcile.
         let mut admission = None;
+        let mut expired_before_admission = false;
         let deadline = work.deadline;
         #[cfg(test)]
         let selection_started = SystemClock.monotonic_ms();
@@ -1704,7 +1877,8 @@ async fn resume_entry(
             &scope,
             &mut OsCryptoRng,
             || {
-                let allowed = SystemClock.monotonic_ms() < deadline
+                expired_before_admission = SystemClock.monotonic_ms() >= deadline;
+                let allowed = !expired_before_admission
                     && local.reserve_archive_change(action, target).is_some();
                 admission = Some(allowed);
                 allowed
@@ -1719,12 +1893,13 @@ async fn resume_entry(
                 if let Some(observer) = &selection_readback {
                     observer.record(action, target, checked_at);
                 }
-                Some(ReplayOutcome::Selected(target))
+                ArchiveReplayStep::Done(ReplayOutcome::Selected(target))
             }
             // A busy source keeps the paid replay. A refused debt slot must
             // yield so the worker can reconcile existing entries.
-            Err(V2MemberSaveRefusal::Busy) if admission.is_none() => None,
-            _ => Some(ReplayOutcome::Deferred(
+            Err(V2MemberSaveRefusal::Busy) if admission.is_none() => ArchiveReplayStep::Pressure,
+            _ if expired_before_admission => ArchiveReplayStep::Done(work.expired_before_write()),
+            _ => ArchiveReplayStep::Done(ReplayOutcome::Deferred(
                 (admission == Some(true)).then_some(target),
             )),
         };
@@ -1745,10 +1920,23 @@ async fn resume_entry(
     let Ok((work, result)) = processing else {
         return Some(ReplayOutcome::Deferred(None));
     };
-    if result.is_none() {
-        *parked = Some(work);
+    match result {
+        ArchiveReplayStep::Done(outcome) => {
+            if matches!(&outcome, ReplayOutcome::Missing(..)) {
+                *parked = Some(work);
+            }
+            Some(outcome)
+        }
+        ArchiveReplayStep::Yield => {
+            *parked = Some(work);
+            None
+        }
+        ArchiveReplayStep::Pressure => {
+            *suspended = None;
+            *parked = Some(work);
+            None
+        }
     }
-    result
 }
 
 fn time_remaining(deadline: Option<u64>, maximum: Duration) -> Duration {

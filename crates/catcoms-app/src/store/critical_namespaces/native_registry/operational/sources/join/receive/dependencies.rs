@@ -150,16 +150,22 @@ impl NativeTextJoinedArchiveDependency {
 }
 
 impl NativeTextJoinedArchiveReplay {
+    /// A negative cache check for an exact staged reply held while its parent
+    /// is recovered. Resuming still requires the original paid page, current
+    /// row and full selection proof.
+    pub fn is_current_cached(&self) -> bool {
+        self.ledger.is_current_cached()
+            && self
+                .original
+                .is_for_original_row_cached(&self.ledger.selection)
+    }
+
     /// Only a checked original that found no selected local parent may
     /// issue this ticket. Refusals and traversal limits carry no ActionId.
     pub fn missing_archive_dependency(&self) -> Option<NativeTextJoinedArchiveDependency> {
         let page = self.archive_page.as_ref()?;
         let parent = self.dependencies.as_ref()?.exact_miss()?;
-        if !self.ledger.is_current_cached()
-            || !self
-                .original
-                .is_for_original_row_cached(&self.ledger.selection)
-        {
+        if !self.is_current_cached() {
             return None;
         }
         Some(NativeTextJoinedArchiveDependency {
