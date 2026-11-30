@@ -21,6 +21,12 @@ before releasing the frame. The later ledger and archive writer still
 use their full checks. The Windows TCP fixture rejected an equal-byte
 registry replacement at the final proof, then restored the original
 file and archived the same signed frame.
+Private staging also reuses that proof while it keeps the verified
+record in memory. A missing dependency falls back to the full registry
+path before reading or reconciling the outbox. Windows verified that a
+failed final registry proof leaves the message held and the archive
+unchanged. Restoring the original permits the same signed message to
+be selected. A second fixture verified recovery of both missing parents.
 
 The own-outbox provider now holds and rechecks the same physical first-join
 registry while preparing a read-only reply. A real TCP App test replaced

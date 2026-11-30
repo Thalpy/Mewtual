@@ -739,7 +739,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
         rng: &mut R,
     ) -> Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal> {
-        self.apply_received_member(ledger, original, caller, (false, Some(rng)))
+        let status = self.stage_received_member(ledger, original, caller)?;
+        if matches!(&status, V2OrdinaryReceiveStatus::WaitingForDependencies(_)) {
+            // Waiting does not import the child. Ancestor recovery can
+            // reconcile an already admitted own-outbox WAL, so use the full
+            // registry path before invoking any persistent recovery.
+            self.apply_received_member(ledger, original, caller, (false, Some(rng)))
+        } else {
+            Ok(status)
+        }
     }
 
     /// Apply one exact frame on the same paid mounted row. Waiting children
@@ -772,7 +780,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if ledger.signal.is_cancelled() || !original.is_for_original_row_cached(&ledger.selection) {
             return Err(Refusal::Stale);
         }
-        self.with_member_receiver(&ledger.selection, caller, |source| {
+        // Only private in-memory staging can reuse this held read proof.
+        // Projection and ancestor recovery keep the full registry checks.
+        let held = !publish && replay.is_none();
+        self.try_member_receiver_with_registry(&ledger.selection, caller, held, |source| {
             let verifier = source
                 .prefix
                 .selected_member_verifier()
@@ -826,6 +837,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             require()?;
             apply(&mut ledger.ledger)
         })
+        .map_err(MemberReceiverRefusal::into_member)
     }
 
     /// Prove the original row will still read bodies from its selected archive

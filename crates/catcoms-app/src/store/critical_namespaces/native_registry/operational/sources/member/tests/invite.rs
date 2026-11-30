@@ -6175,21 +6175,50 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
                 let index = only_named(dir.path(), "native-registry.bin");
                 let parked = dir.path().join("original-gossip-registry-for-test");
-                let (file, held) = (index.clone(), parked.clone());
-                let bytes = std::fs::read(&index).unwrap();
-                let (attempt, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                let substitute = || {
+                    let (file, held) = (index.clone(), parked.clone());
+                    let bytes = std::fs::read(&index).unwrap();
                     Box::new(move || {
                         std::fs::rename(&file, held).unwrap();
                         std::fs::write(&file, bytes).unwrap();
-                    }),
+                    }) as Box<dyn FnOnce()>
+                };
+                let restore = || {
+                    std::fs::remove_file(&index).unwrap();
+                    std::fs::rename(&parked, &index).unwrap();
+                };
+                let (attempt, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                    substitute(),
                     || recovered_row().open_member_frame(&selection, channel, &frame, &live),
                 );
                 assert!(reached, "the original TCP frame reached the final registry proof");
-                std::fs::remove_file(&index).unwrap();
-                std::fs::rename(&parked, &index).unwrap();
+                restore();
                 assert!(matches!(attempt, Err(crate::store::V2MemberSaveRefusal::Unavailable)));
                 let exact = recovered_row().open_member_frame(&selection, channel, &frame, &live).unwrap();
                 assert_eq!(exact.action_id_data(), action);
+
+                let mut stage_rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x77af);
+                let (staged, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                    substitute(),
+                    || recovered_row().stage_received_member_with_history(
+                        &mut ledger, &exact, &live, &mut stage_rng,
+                    ),
+                );
+                assert!(reached, "private staging checked the held registry before returning");
+                restore();
+                assert_eq!(staged, Err(crate::store::V2MemberSaveRefusal::Unavailable));
+                let private = ledger.prepare_message_projection(action).unwrap();
+                assert!(private.with_publication(|entry| {
+                    matches!(entry, GuardedProjection::Held { create } if *create == action)
+                }).unwrap());
+                drop(private);
+                assert!(recovered_row().archived_message_projection(
+                    &selection, channel, action, live.clone(), &mut history_rng,
+                ).unwrap().is_none());
+                assert_eq!(
+                    recovered_row().stage_received_member_with_history(&mut ledger, &exact, &live, &mut stage_rng).unwrap(),
+                    V2OrdinaryReceiveStatus::Retained(ActionState::Valid),
+                );
             }
             let (received, status) = recovered_row()
                 .receive_member_frame(&mut ledger, &frame, &live)
