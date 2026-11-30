@@ -58,6 +58,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
         packet: &V2JoinRequestPacketData<'_>,
         cuts: [catcoms_rt::NativeChatPreparedKeyCut; 3],
         negative: &RequestCancellation,
+        retained_outcome: &mut bool,
     ) -> Result<crate::store::NativeTextSavedJoinResponse, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if negative.is_cancelled() {
@@ -83,6 +84,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
             body.rng.as_mut().ok_or(Error::Unavailable)?,
             negative,
         );
+        *retained_outcome = driver.has_retained_join_outcome(packet);
         inner.loan.recorded = true;
         if negative.is_cancelled() {
             return Err(Error::Cancelled);

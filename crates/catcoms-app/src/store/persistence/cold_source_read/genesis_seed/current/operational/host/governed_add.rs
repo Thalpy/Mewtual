@@ -16,6 +16,31 @@ use catcoms_sync::{
 };
 use std::sync::Arc;
 
+/// Match the connected handler's monotonic timestamps without logging any
+/// request, response, or key material from the membership transaction.
+#[inline]
+fn observe_governed_add<T>(
+    _stage: &str,
+    work: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    #[cfg(feature = "native-chat-test-hooks")]
+    let started = catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock);
+    let result = work();
+    #[cfg(feature = "native-chat-test-hooks")]
+    {
+        let ended = catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock);
+        let _ = std::io::Write::write_fmt(
+            &mut std::io::stderr(),
+            format_args!(
+                "Chat V2 governing Add {_stage} at {started} ms, took {} ms, success {}\n",
+                ended.saturating_sub(started),
+                result.is_ok(),
+            ),
+        );
+    }
+    result
+}
+
 pub(super) struct PendingGovernedAdd {
     // Physical write handles drain before the associated selected capture.
     pub(super) fence: PreparedGovernedAddFence,
@@ -159,6 +184,19 @@ impl PendingGovernedAdd {
 }
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
+    /// Scheduling observation only. An exact, authenticated Add already
+    /// owns an SDK outcome or selected Head on this original warm host.
+    /// Its next responder must still perform the normal checked retry.
+    pub(in crate::store) fn has_retained_join_outcome(
+        &self,
+        packet: &V2JoinRequestPacketData<'_>,
+    ) -> bool {
+        self.governed_add.as_ref().is_some_and(|add| {
+            add.matches_request(packet)
+                && (add.installed.is_some() || add.fence.has_prepared_outcome_data())
+        })
+    }
+
     /// Skip disk work only for a poll with the exact current membership proof.
     /// This cached observation supplies no physical or reply proof.
     pub(in crate::store) fn is_at_cached_governing_tip(
@@ -256,7 +294,9 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             .as_ref()
             .is_some_and(|pending| pending.removal.is_some() && pending.matches_request(packet))
         {
-            return self.saved_governed_response(layout, packet, keys, negative);
+            return observe_governed_add("read historical Welcome", || {
+                self.saved_governed_response(layout, packet, keys, negative)
+            });
         }
         if self.governed_removal.is_some() {
             return Err(refused());
@@ -269,23 +309,31 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             .as_ref()
             .is_some_and(|pending| pending.installed.is_some() && pending.matches_request(packet))
         {
-            return self.saved_governed_response(layout, packet, keys, negative);
+            return observe_governed_add("read retained Welcome", || {
+                self.saved_governed_response(layout, packet, keys, negative)
+            });
         }
         let continuing_selection = self.governed_add.as_mut().is_some_and(|pending| {
             pending.matches_request(packet) && pending.fence.head_selection_entered()
         });
         if !continuing_selection {
-            self.execute_governed_add_sdk(
-                layout,
-                packet,
-                routing_plan,
-                (keys, cuts),
-                rng,
-                negative,
-            )?;
+            observe_governed_add("record SDK outcome", || {
+                self.execute_governed_add_sdk(
+                    layout,
+                    packet,
+                    routing_plan,
+                    (keys, cuts),
+                    rng,
+                    negative,
+                )
+            })?;
         }
-        self.install_governed_add(layout, packet, routing_plan, keys, rng, negative)?;
-        self.saved_governed_response(layout, packet, keys, negative)
+        observe_governed_add("install Add", || {
+            self.install_governed_add(layout, packet, routing_plan, keys, rng, negative)
+        })?;
+        observe_governed_add("read selected Welcome", || {
+            self.saved_governed_response(layout, packet, keys, negative)
+        })
     }
 
     pub(super) fn saved_governed_response(
@@ -361,7 +409,9 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             });
         }
         if !p.fence.head_selection_entered() {
-            self.stage_governed_head(layout, packet, routing_plan, keys, rng, negative)?;
+            observe_governed_add("cover Head stage", || {
+                self.stage_governed_head(layout, packet, routing_plan, keys, rng, negative)
+            })?;
         }
         let p = self.governed_add.as_mut().ok_or_else(refused)?;
         let selected = p.parent.selected_data().ok_or_else(refused)?;
@@ -417,7 +467,9 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         rng: &mut impl catcoms_rt::CryptoRngCore,
         negative: &catcoms_rt::RequestCancellation,
     ) -> Result<TextHeadIdData, AppError> {
-        self.cover_governed_response(layout, packet, routing_plan, keys, rng, negative)?;
+        observe_governed_add("cover Welcome response", || {
+            self.cover_governed_response(layout, packet, routing_plan, keys, rng, negative)
+        })?;
         let store = layout.checked_store()?;
         let owner = self.owner.borrow_current()?;
         let outcome = self.owner.governed_outcome_data(store)?;
@@ -661,7 +713,9 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         rng: &mut impl catcoms_rt::CryptoRngCore,
         negative: &catcoms_rt::RequestCancellation,
     ) -> Result<(), AppError> {
-        self.reserve_governed_add(layout, packet, routing_plan, keys, rng, negative)?;
+        observe_governed_add("reserve exact Add", || {
+            self.reserve_governed_add(layout, packet, routing_plan, keys, rng, negative)
+        })?;
         self.require_member_quiescent_for_add(layout)?;
         let store = layout.checked_store()?;
         let require_live = || {

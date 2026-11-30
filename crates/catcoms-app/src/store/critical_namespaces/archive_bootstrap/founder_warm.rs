@@ -246,6 +246,19 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedFreshV2TextFounder<T, R> {
             .handle_received_join_request(layout, incoming, routing_plan, signing, rng, negative)
     }
 
+    /// The unchanged warm host retains a verified outcome for this exact
+    /// encoded request. This does not supply native or physical authority.
+    pub(in crate::store) fn has_retained_join_outcome(
+        &self,
+        request: &catcoms_sync::V2JoinRequestPacketData<'_>,
+    ) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.has_retained_join_outcome(request))
+    }
+
     pub(in crate::store) fn is_at_cached_governing_tip(
         &self,
         request: &catcoms_sync::V2MemberAddRequestData,

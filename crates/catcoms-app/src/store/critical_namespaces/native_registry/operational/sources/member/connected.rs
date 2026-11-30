@@ -19,6 +19,14 @@ struct JoinAuthority {
     waiting: Option<Arc<dyn RequestAuthority>>,
 }
 
+#[cfg(feature = "native-chat-test-hooks")]
+type JoinDeliveryHook = Box<dyn FnOnce(&[u8], &RequestCancellation)>;
+
+#[cfg(feature = "native-chat-test-hooks")]
+thread_local! {
+    static JOIN_DELIVERY_HOOK: std::cell::RefCell<Option<JoinDeliveryHook>> = const { std::cell::RefCell::new(None) };
+}
+
 struct GoverningReplyWait([Option<Arc<dyn RequestAuthority>>; NATIVE_CHAT_GOVERNING_BATCH]);
 
 impl std::fmt::Debug for GoverningReplyWait {
@@ -207,6 +215,24 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
 }
 
 impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
+    /// Pause the real warm response after retaining its exact bytes but
+    /// before checking whether the original lower responder is still live.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_join_delivery_hook_for_test<U>(
+        hook: impl FnOnce(&[u8], &RequestCancellation) + 'static,
+        run: impl FnOnce() -> U,
+    ) -> U {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                JOIN_DELIVERY_HOOK.with(|slot| drop(slot.borrow_mut().take()));
+            }
+        }
+        assert!(JOIN_DELIVERY_HOOK.with(|slot| slot.replace(Some(Box::new(hook))).is_none()));
+        let _clear = Clear;
+        run()
+    }
+
     /// Serve an immediate Add from the mounted founder's warm or recovered
     /// archive on the same native request and with the same row lifetime.
     pub fn serve_connected_governing_request(
@@ -345,24 +371,36 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         caller: RequestCancellation,
     ) -> Result<(), V2MemberSaveRefusal> {
         self.serve_connected_join_request_retaining(proto, wire, &mut Some(responder), caller)
+            .0
     }
 
     /// Preserve the original responder only when local preparation is Busy
     /// and the Join job has not started. The caller may resume once with the
     /// same wire bytes and original scope. The first admitted job takes the
-    /// responder before any mutation, including its failure paths.
+    /// responder before any mutation, including its failure paths. The
+    /// second result reports that this handler reached the warm writer
+    /// and the original host retained a verified outcome for these bytes.
+    /// It is a scheduling hint only. A new lower responder must authorize
+    /// its own effects and bind to the original request independently.
     pub fn serve_connected_join_request_retaining(
         self,
         proto: ProtocolId,
         wire: &[u8],
         pending_reply: &mut Option<Responder>,
         caller: RequestCancellation,
-    ) -> Result<(), V2MemberSaveRefusal> {
-        let result = self.run_connected_join_request(proto, wire, pending_reply, caller);
+    ) -> (Result<(), V2MemberSaveRefusal>, bool) {
+        let mut retained_outcome = false;
+        let result = self.run_connected_join_request(
+            proto,
+            wire,
+            pending_reply,
+            caller,
+            &mut retained_outcome,
+        );
         if !matches!(result, Err(V2MemberSaveRefusal::Busy)) {
             drop(pending_reply.take());
         }
-        result
+        (result, retained_outcome)
     }
 
     fn run_connected_join_request(
@@ -371,6 +409,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         wire: &[u8],
         pending_reply: &mut Option<Responder>,
         caller: RequestCancellation,
+        retained_outcome: &mut bool,
     ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if proto != JOIN_PROTOCOL || wire.len() > CHAT_V2_JOIN_REQUEST_MAX_BYTES {
@@ -410,12 +449,19 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let responder = pending_reply.take().ok_or(Error::Cancelled)?;
         let delivery = observe_join_stage("prepare Welcome", || {
             if let Some(packet) = packet {
-                let response = job.run_join_request(&packet, [add, header, welcome], &work)?;
+                let response =
+                    job.run_join_request(&packet, [add, header, welcome], &work, retained_outcome)?;
                 response.encode_delivery_data().map_err(|_| Error::Failed)
             } else {
                 job.run_recovered_join_response(body, [add, header, welcome], &work)
             }
         })?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        if *retained_outcome {
+            if let Some(hook) = JOIN_DELIVERY_HOOK.with(|slot| slot.borrow_mut().take()) {
+                hook(&delivery, &work);
+            }
+        }
         if work.is_cancelled() {
             return Err(Error::Cancelled);
         }

@@ -99,6 +99,16 @@ paid window and excludes other channels, Admissions and Held originals.
 The separate outbound governing slot leaves incoming per-peer and process
 limits shared with ordinary requests. The responder still checks the
 original request, governing proof and selected parent.
+
+After a warm Join's lower responder retires, the founder can give one
+already paid retry the same local row turn if the original host retained
+the exact verified Add outcome or selected Head. Queue matching binds the
+new responder to the same authenticated peer and uninterrupted transport
+lease, protocol and complete request bytes. This is local scheduling
+only. The new responder's own lease, deadline, native row, session keys
+and App checks still gate every effect. No additional capacity is
+reserved and a different queued request retains its original position.
+
 The founder's responder keeps a separate bounded proof for each enrolled
 requester. A signed Discovery card proves its current Admission and exact
 connected Noise identity against the founder's selected verifier. The

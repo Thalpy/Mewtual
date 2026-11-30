@@ -173,6 +173,12 @@ pub(super) struct FounderJoinCaptureProbe {
     pub(super) before_app: bool,
 }
 
+pub(super) struct FounderJoinContinuationProbe {
+    pub(super) before_reply: Arc<BlockingIoBarrier>,
+    pub(super) first_reply: StdMutex<Option<blake3::Hash>>,
+    pub(super) joined_same_turn: AtomicBool,
+}
+
 pub(super) struct FounderGoverningReplyProbe {
     pub(super) peer: catcoms_rt::PeerId,
     pub(super) hold: Arc<AdmissionBarrier>,
@@ -6609,6 +6615,11 @@ async fn native_text_founder_keeps_original_join_during_app_preparation_contenti
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_buffered_exact_join_continues_before_an_older_row_waiter() {
+    first_add_welcome_retry(FirstWelcomeCase::Continuation).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_preserves_first_add_stage_without_its_archive() {
     first_add_welcome_retry(FirstWelcomeCase::StageOnly).await;
 }
@@ -6618,6 +6629,7 @@ enum FirstWelcomeCase {
     Lock,
     CaptureBusy,
     AppCaptureBusy,
+    Continuation,
     Staged,
     StageOnly,
     ResponseOnly,
@@ -6862,7 +6874,75 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         case,
         FirstWelcomeCase::CaptureBusy | FirstWelcomeCase::AppCaptureBusy
     );
-    let original = if captures_contend {
+    let original = if matches!(case, FirstWelcomeCase::Continuation) {
+        let (before_reply, release) = BlockingIoBarrier::new();
+        let probe = Arc::new(FounderJoinContinuationProbe {
+            before_reply,
+            first_reply: StdMutex::new(None),
+            joined_same_turn: AtomicBool::new(false),
+        });
+        *state
+            .native_text
+            .founder_join_continuation_probe
+            .lock()
+            .unwrap() = Some(probe.clone());
+        let mut first = std::pin::pin!(send());
+        timeout(Duration::from_secs(12), async {
+            tokio::select! {
+                biased;
+                _ = probe.before_reply.arrived.notified() => {}
+                result = &mut first => panic!("original Join finished before the reply cut: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        let member_work = state
+            .servers
+            .lock()
+            .await
+            .native(&id)
+            .unwrap()
+            .data()
+            .member_work
+            .clone();
+        let (_retire, lifetime) = tokio::sync::watch::channel(false);
+        let mut older =
+            std::pin::pin!(member_work.foreground(RequestCancellation::new(lifetime, None)));
+        std::future::poll_fn(|cx| {
+            assert!(older.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let expired = timeout(Duration::from_secs(15), first).await.unwrap();
+        assert!(matches!(
+            expired,
+            Err(TransportError::NoResponse | TransportError::Timeout(_))
+        ));
+        drop(release);
+        let (retry, ()) = timeout(Duration::from_secs(15), async {
+            tokio::join!(send(), async {
+                let guard = older
+                    .await
+                    .expect("older local operation was still eligible");
+                assert!(probe.joined_same_turn.load(Ordering::SeqCst));
+                drop(guard);
+            })
+        })
+        .await
+        .unwrap();
+        let retry = retry.expect("already buffered retry delivers the covered original Welcome");
+        assert_eq!(
+            Some(blake3::hash(&retry)),
+            *probe.first_reply.lock().unwrap()
+        );
+        state
+            .native_text
+            .founder_join_continuation_probe
+            .lock()
+            .unwrap()
+            .take();
+        retry
+    } else if captures_contend {
         let before_app = matches!(case, FirstWelcomeCase::AppCaptureBusy);
         let probe = Arc::new(FounderJoinCaptureProbe {
             before: AdmissionBarrier::new(),
@@ -6894,7 +6974,18 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         .validate_first_join_delivery_data(&original)
         .unwrap();
 
-    if captures_contend {
+    if matches!(case, FirstWelcomeCase::Continuation) {
+        let roster = command_value_after_busy(
+            &main,
+            &queue,
+            "get_native_chat_members",
+            membership::BUSY,
+            serde_json::json!({ "server": id, "expectedContext": found["context"] }),
+        )
+        .await;
+        assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+    }
+    if captures_contend || matches!(case, FirstWelcomeCase::Continuation) {
         let close = register_vault_close(&state).await.unwrap();
         sources::close_server_rows(&state, &SystemClock)
             .await

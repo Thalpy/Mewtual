@@ -1,5 +1,23 @@
 # Mewtual; Handover
 
+## Native Text V2 buffered Join retries
+
+The warm founder can give one already buffered Join retry the remainder of
+the current local row turn. The lookup runs only after the original lower
+responder retires and the original host still has the verified outcome or
+selected Head for those request bytes. The retry must present the same
+authenticated peer, continuous connection, protocol and complete wire frame.
+It uses its own original responder and deadline and performs ordinary native
+capture and App checks again. The founder does not wait for a packet with
+the row held. A different request keeps its queue position and the next
+unrelated row waiter can proceed after one continuation.
+
+The earlier Windows scale runs reached the same warm Join twice, with
+other local work between the attempts. The 20-member run spent 4.7 seconds
+there and the 50-member run spent 4.6 seconds there. There are no changes
+to the Join cutoffs. Scale acceptance is pending at the revised head.
+
+
 ## Native Text V2 recovery after gossip loss
 
 A joined worker can use the latest signed gossip publisher from a dropped

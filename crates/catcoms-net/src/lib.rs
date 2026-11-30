@@ -5611,12 +5611,14 @@ impl Actor {
                         event_dispatch::IngressAuthority::new(ingress.clone(), service);
                     let (responder, rx) =
                         Responder::channel_owned(credit.clone(), authority.clone(), budget.clone());
-                    let responder =
-                        if matches!(kind, Some(CHAT_V2_DEPENDENCY_KIND | CHAT_V2_DISCOVERY_KIND)) {
-                            responder.with_original_connection(ingress.clone())
-                        } else {
-                            responder
-                        };
+                    let responder = if matches!(
+                        kind,
+                        Some(CHAT_V2_JOIN_KIND | CHAT_V2_DEPENDENCY_KIND | CHAT_V2_DISCOVERY_KIND)
+                    ) {
+                        responder.with_original_connection(ingress.clone())
+                    } else {
+                        responder
+                    };
                     let event = TransportEvent::Request {
                         from,
                         proto: ProtocolId(RR_PROTOCOL),

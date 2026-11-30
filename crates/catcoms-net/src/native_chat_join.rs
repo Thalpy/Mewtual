@@ -7,8 +7,8 @@ catcoms_rt::redacted_debug! {
 }
 
 use catcoms_rt::{
-    ProtocolId, RequestAuthority, TransportEvent, CHAT_V2_GOVERNING_KIND,
-    CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
+    ConnectionLease, PeerId, ProtocolId, RequestAuthority, TransportEvent, CHAT_V2_GOVERNING_KIND,
+    CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_JOIN_KIND, CHAT_V2_JOIN_REQUEST_MAX_BYTES,
 };
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
@@ -267,6 +267,39 @@ impl NativeChatJoinRequests {
                 return Some(pending.event);
             }
         }
+    }
+
+    /// Poll once for an already paid retry on the same authenticated
+    /// connection. A different request keeps the front position. This
+    /// compares transport identity only and supplies no Join authority.
+    pub fn try_take_same_join(
+        &mut self,
+        requester: PeerId,
+        connection: &ConnectionLease,
+        wire: &[u8],
+    ) -> Option<NativeChatPendingRequest> {
+        if self.parked.is_some()
+            || wire.first() != Some(&CHAT_V2_JOIN_KIND)
+            || wire.len() > CHAT_V2_JOIN_REQUEST_MAX_BYTES
+            || !connection.is_live()
+            || !self.epoch.authorized()
+        {
+            return None;
+        }
+        let pending = self.events.try_recv().ok()?;
+        if !pending.is_current() {
+            return None;
+        }
+        if matches!(&pending.event, TransportEvent::Request { from, proto, data, responder }
+            if *from == requester
+                && *proto == ProtocolId(crate::RR_PROTOCOL)
+                && data.as_ref() == wire
+                && responder.original_connection().is_some_and(|lease| lease.is_same(connection)))
+        {
+            return Some(pending);
+        }
+        self.parked = Some(pending);
+        None
     }
 
     /// Take one extra, already paid governing request for the same
@@ -765,6 +798,105 @@ mod tests {
             .try_respond(Bytes::from_static(b"A again"))
             .unwrap();
         assert_eq!(bounded(retry).await.unwrap().unwrap().as_ref(), b"A again");
+    }
+
+    #[tokio::test]
+    async fn native_join_continuation_keeps_the_original_tcp_credit_and_fifo() {
+        let mut prep = NativeTcpPreparation::new((), Arc::new(()));
+        let (server, id, _) = prep
+            .build(
+                keypair_from_seed([119; 32]).unwrap(),
+                &["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+                &[],
+            )
+            .unwrap();
+        let ingress = server.native_chat_join_ingress().unwrap();
+        let slot = ingress.0.upgrade().unwrap();
+        let mut requests = ingress.try_attach(Arc::new(Current(None))).unwrap();
+        let (client, _) = MeshService::new_tcp(None, &[]).unwrap();
+        let client = Arc::new(client);
+        let address = bounded(server.next_listen_addr()).await.unwrap();
+        bounded(client.dial(format!("{address}/p2p/{id}").parse().unwrap()))
+            .await
+            .unwrap();
+        let peer = server.local_peer();
+        let requester = client.local_peer();
+        bounded(client.wait_for_peer_connected(peer)).await.unwrap();
+        let proto = ProtocolId(RR_PROTOCOL);
+        let wire = Bytes::from_static(&[CHAT_V2_JOIN_KIND, 16]);
+        let request = || {
+            let client = client.clone();
+            let wire = wire.clone();
+            tokio::spawn(async move { client.request_connected(peer, proto, wire).await })
+        };
+        let first = request();
+        let Some(TransportEvent::Request { responder, .. }) = bounded(requests.next()).await else {
+            panic!("original TCP Join did not arrive");
+        };
+        let lease = responder
+            .original_connection()
+            .expect("original Join lease");
+        let reply = Bytes::from_static(b"original");
+        responder.try_respond(reply.clone()).unwrap();
+        assert_eq!(bounded(first).await.unwrap().unwrap(), reply);
+        assert!(requests
+            .try_take_same_join(requester, &lease, &wire)
+            .is_none());
+
+        let different_lease = ConnectionLease::default();
+        for (expected_peer, expected_lease, expected_wire) in [
+            (peer, &lease, wire.as_ref()),
+            (requester, &different_lease, wire.as_ref()),
+            (requester, &lease, &[CHAT_V2_JOIN_KIND, 17][..]),
+            (requester, &lease, wire.as_ref()),
+        ] {
+            let retry = request();
+            bounded(async {
+                while requests.events.is_empty() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
+            let pending = requests.try_take_same_join(expected_peer, expected_lease, expected_wire);
+            let (event, credit) = if expected_peer == requester
+                && expected_lease.is_same(&lease)
+                && expected_wire == wire.as_ref()
+            {
+                let (event, credit) = pending
+                    .expect("exact retry reached the paid inbox")
+                    .into_parts();
+                (event, Some(credit))
+            } else {
+                assert!(pending.is_none());
+                assert!(matches!(
+                    try_reserve(&slot, proto, &wire),
+                    Err(ReserveRefusal::Full)
+                ));
+                // The different request was parked with its original
+                // credit and returns unchanged to the ordinary consumer.
+                (bounded(requests.next()).await.unwrap(), None)
+            };
+            let TransportEvent::Request {
+                from,
+                data,
+                responder,
+                ..
+            } = event
+            else {
+                panic!("wrong original event");
+            };
+            assert_eq!(from, requester);
+            assert_eq!(data, wire);
+            if credit.is_some() {
+                assert!(matches!(
+                    try_reserve(&slot, proto, &wire),
+                    Err(ReserveRefusal::Full)
+                ));
+            }
+            responder.try_respond(reply.clone()).unwrap();
+            drop(credit);
+            assert_eq!(bounded(retry).await.unwrap().unwrap(), reply);
+        }
     }
 
     #[tokio::test]
