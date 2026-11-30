@@ -233,6 +233,26 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let fence = &mut original.fence;
         let owner = self.owner.borrow_current()?;
         let outcome = self.owner.governed_outcome_data(store)?;
+        // The already-covered branches are read-only. Equal bytes under a
+        // replacement name must still refuse, while restoring the held file
+        // lets the original request continue into the signing stages.
+        for name in ["text.add.sdk-entry.v2", "text.add.outcome.v2"] {
+            inject(name, true);
+            store.with_v2_text_current(&owner, |admission| {
+                let guard = store.lock_v2_text_current_group(admission, &resources)?;
+                if name == "text.add.sdk-entry.v2" {
+                    assert!(fence.cover_sdk_entry(&guard, selected).is_err());
+                }
+                assert!(fence.cover_outcome(&guard, selected).is_err());
+                Ok(())
+            })?;
+            inject(name, false);
+        }
+        store.with_v2_text_current(&owner, |admission| {
+            let guard = store.lock_v2_text_current_group(admission, &resources)?;
+            fence.cover_sdk_entry(&guard, selected)?;
+            fence.cover_outcome(&guard, selected)
+        })?;
         let mut verified = read_fence(fence, &owner, selected)?;
         verified.prepare_outcome_read(store, owner.source())?;
         store.with_v2_text_current(&owner, |admission| {

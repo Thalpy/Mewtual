@@ -7746,14 +7746,31 @@ async fn native_governed_add_fixture(case: JoinCase) {
                     }
                     return;
                 }
-                assert_eq!(name, "text.add.outcome.v2");
-                let outcome = only_named(directory.path(), "text.add.sdk-entry.v2")
-                    .with_file_name("text.add.outcome.v2");
+                assert!(matches!(
+                    name,
+                    "text.add.sdk-entry.v2" | "text.add.outcome.v2"
+                ));
+                let path = only_named(directory.path(), "text.add.request.v2").with_file_name(name);
+                let parked_control = path.with_extension("test-parked");
                 if present {
-                    std::fs::write(&outcome, vec![3; 4096]).unwrap();
+                    if path.exists() {
+                        let bytes = std::fs::read(&path).unwrap();
+                        std::fs::rename(&path, &parked_control).unwrap();
+                        std::fs::write(&path, bytes).unwrap();
+                    } else {
+                        assert_eq!(name, "text.add.outcome.v2");
+                        std::fs::write(&path, vec![3; 4096]).unwrap();
+                    }
                 } else {
-                    assert_eq!(std::fs::read(&outcome).unwrap(), vec![3; 4096]);
-                    std::fs::remove_file(&outcome).unwrap();
+                    let replacement = std::fs::read(&path).unwrap();
+                    std::fs::remove_file(&path).unwrap();
+                    if parked_control.exists() {
+                        assert_eq!(std::fs::read(&parked_control).unwrap(), replacement);
+                        std::fs::rename(&parked_control, &path).unwrap();
+                    } else {
+                        assert_eq!(name, "text.add.outcome.v2");
+                        assert_eq!(replacement, vec![3; 4096]);
+                    }
                 }
             },
         )

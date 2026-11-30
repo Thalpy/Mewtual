@@ -455,13 +455,17 @@ impl PreparedGovernedAddFence {
         guard: &V2TextCurrentGroupGuard<'_, '_>,
         selected: &SelectedV2TextHead,
     ) -> Result<(), AppError> {
+        if self.entry.as_ref().is_some_and(|entry| entry.covered) {
+            // The original Entry is durable. A retry only reads it, so
+            // one full proof can check the same files and live authority.
+            guard.require_text_control_io_quiescent()?;
+            return self.require_covered_sdk_entry(guard, selected);
+        }
         self.require_covered(guard, selected)?;
         guard.require_text_control_io_quiescent()?;
         let entry = self.entry.as_mut().ok_or_else(refused)?;
-        if !entry.covered {
-            require_absent(&self.held.outcome_path)?;
-            self.held.require_header_stages_absent()?;
-        }
+        require_absent(&self.held.outcome_path)?;
+        self.held.require_header_stages_absent()?;
         entry.cover(&self.held.entry_path, ENTRY_BYTES, guard)?;
         self.require_covered_sdk_entry(guard, selected)
     }
@@ -472,9 +476,12 @@ impl PreparedGovernedAddFence {
         selected: &SelectedV2TextHead,
     ) -> Result<(), AppError> {
         self.require_covered(guard, selected)?;
+        let (target, directory, id) = guard.target_directory_data();
+        if self.held.entry_path.parent() != Some(target) {
+            return Err(refused());
+        }
         let entry = self.entry.as_mut().ok_or_else(refused)?;
         entry.require_covered(&self.held.entry_path)?;
-        let (target, directory, id) = guard.target_directory_data();
         crate::store::persistence::v2_genesis_activation::require_directory_name(
             target, directory, id,
         )?;
@@ -535,7 +542,10 @@ impl PreparedGovernedAddFence {
         guard: &V2TextCurrentGroupGuard<'_, '_>,
         selected: &SelectedV2TextHead,
     ) -> Result<(), AppError> {
-        self.require_covered_sdk_entry(guard, selected)?;
+        let covered = self.outcome.as_ref().is_some_and(|outcome| outcome.covered);
+        if !covered {
+            self.require_covered_sdk_entry(guard, selected)?;
+        }
         guard.require_text_control_io_quiescent()?;
         let (target, directory, id) = guard.target_directory_data();
         let outcome = self.outcome.as_mut().ok_or_else(refused)?;
@@ -545,7 +555,9 @@ impl PreparedGovernedAddFence {
             .and_then(|entry| entry.original.as_ref())
             .ok_or_else(refused)?;
         outcome.sealed.require_entry(&entry.frame)?;
-        if !outcome.covered {
+        // No writes occur on a covered retry. The final proof below still
+        // checks the original Entry, Outcome and governing parent.
+        if !covered {
             self.held.require_header_stages_absent()?;
             ensure_original(
                 &self.held.outcome_path,
