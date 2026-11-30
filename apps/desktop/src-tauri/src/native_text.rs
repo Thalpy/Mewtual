@@ -49,6 +49,8 @@ pub(super) struct Registry {
     founder_route_requests: Arc<Semaphore>,
     #[cfg(test)]
     founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    share_reply_probe: StdMutex<Option<Arc<tests::ContactShareReplyProbe>>>,
     bootstrap: Arc<StdMutex<Option<boot::Bootstrap>>>,
     retired_authorized: Arc<AtomicU64>,
     retired_lock_requested: Arc<AtomicBool>,
@@ -205,6 +207,8 @@ impl Default for Registry {
             founder_route_requests: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             founder_route_edge: StdMutex::new(None),
+            #[cfg(test)]
+            share_reply_probe: StdMutex::new(None),
             bootstrap: Arc::new(StdMutex::new(Some(boot::Bootstrap::Fresh))),
             retired_authorized: Arc::new(AtomicU64::new(0)),
             retired_lock_requested: Arc::new(AtomicBool::new(true)),

@@ -73,6 +73,12 @@ the founder's idle outbox scheduling change.
   refused to reply, and returned the exact signed Edit after restoration
   and a fresh request. The Windows native nested case then selected all
   four originals before the same deadline with live gossip parked.
+- At `c6d861f3` the focused native review and all six Remove recovery
+  tests passed on both Linux and Windows. This includes the hosted
+  nested history case, the pinned-range read, and authorized held-post
+  review and lock tests.
+  [Native review](https://github.com/Thalpy/Mewtual/actions/runs/46324586751)
+  · [Remove recovery](https://github.com/Thalpy/Mewtual/actions/runs/46324584633).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, rollback compatibility and independent two-device

@@ -33,6 +33,40 @@ impl AdmissionBarrier {
     }
 }
 
+pub(super) struct ContactShareReplyProbe {
+    pub(super) signed: Arc<AdmissionBarrier>,
+    pub(super) waiting_for_table: Notify,
+    pub(super) body: StdMutex<Option<blake3::Hash>>,
+}
+
+impl ContactShareReplyProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            signed: AdmissionBarrier::new(),
+            waiting_for_table: Notify::new(),
+            body: StdMutex::new(None),
+        })
+    }
+
+    pub(super) fn record_signed_body(&self, body: &[u8]) {
+        let mut recorded = self.body.lock().unwrap();
+        assert!(recorded.is_none(), "one Share must produce one signed body");
+        *recorded = Some(blake3::hash(body));
+    }
+
+    pub(super) async fn observe_table_wait<F: Future>(&self, lock: F) -> F::Output {
+        let mut lock = std::pin::pin!(lock);
+        std::future::poll_fn(|context| {
+            let polled = lock.as_mut().poll(context);
+            if polled.is_pending() {
+                self.waiting_for_table.notify_one();
+            }
+            polled
+        })
+        .await
+    }
+}
+
 pub(super) struct GoverningApplyProbe {
     pub(super) preparation_busy: Arc<AdmissionBarrier>,
     pub(super) short_capture: AtomicBool,

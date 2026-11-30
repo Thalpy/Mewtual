@@ -7,7 +7,7 @@ use catcoms_app::store::{
 use catcoms_replication::chat::owner_facts::OwnerFactId;
 use catcoms_replication::chat::owner_header::OwnerBodyId;
 use catcoms_sync::V2_MEMBER_CONTACT_BYTES;
-use std::net::IpAddr;
+use std::{net::IpAddr, time::Duration};
 use tauri::ipc::InvokeResponseBody;
 use zeroize::Zeroizing;
 
@@ -16,6 +16,8 @@ mod review_decision;
 
 pub(super) const BUSY: &str = "Chat membership is busy. Retry the request.";
 const FAILED: &str = "Chat membership is unavailable for this conversation.";
+const CONTACT_REPLY_WAIT: Duration = Duration::from_secs(2);
+const CONTACT_REPLY_EXPIRED: &str = "Couldn't return the contact. Try sharing it again.";
 pub(super) const COMMANDS: &[&str] = &[
     "get_native_chat_members",
     "remove_native_chat_member",
@@ -162,6 +164,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         match captured {
             Ok(value) => value,
             Err(error) => {
+                #[cfg(test)]
+                if error == BUSY && invoke.message.command() == SHARE {
+                    eprintln!("share contact was busy at native admission");
+                }
                 invoke.resolver.reject(error);
                 return true;
             }
@@ -172,6 +178,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let _permit = permit;
         let _founder_packet_payment = founder_packet_payment;
         let state = app.state::<AppState>();
+        let share = matches!(&operation, Operation::Share);
         let result = perform(
             &state,
             &source,
@@ -181,19 +188,56 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             founder_gesture,
         )
         .await;
-        let result = result.and_then(|body| {
-            let _commit = state.ui_session_commit.try_lock().map_err(|_| BUSY)?;
-            let store = state.store.try_lock().map_err(|_| BUSY)?;
-            let table = state.servers.try_lock().map_err(|_| BUSY)?;
-            if !source.still_installed(&state, &store, &table) {
-                return Err(listing::STALE);
+        #[cfg(test)]
+        if share && matches!(&result, Err(error) if *error == BUSY) {
+            eprintln!("share contact was busy before preparing a reply");
+        }
+        let result = match result {
+            Ok(body) if share => {
+                #[cfg(test)]
+                let probe = state.native_text.share_reply_probe.lock().unwrap().clone();
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    probe.record_signed_body(body.0.as_bytes());
+                    probe.signed.wait_once().await;
+                }
+                // Only the signed snapshot and original invocation remain.
+                // Wait in UI order with no row, metadata or key guard held.
+                // The peer still verifies the contact's signed membership.
+                let mut stop = source.negative();
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => Err(listing::STALE),
+                    _ = SystemClock.sleep(CONTACT_REPLY_WAIT) => Err(CONTACT_REPLY_EXPIRED),
+                    result = async {
+                        let commit = state.ui_session_commit.lock().await;
+                        let store = state.store.lock().await;
+                        let table = state.servers.lock();
+                        #[cfg(test)]
+                        let table = match &probe {
+                            Some(probe) => probe.observe_table_wait(table).await,
+                            None => table.await,
+                        };
+                        #[cfg(not(test))]
+                        let table = table.await;
+                        Ok((body, commit, store, table))
+                    } => result,
+                }
             }
-            Ok((body, _commit, store, table))
-        });
+            result => result.and_then(|body| {
+                let commit = state.ui_session_commit.try_lock().map_err(|_| BUSY)?;
+                let store = state.store.try_lock().map_err(|_| BUSY)?;
+                let table = state.servers.try_lock().map_err(|_| BUSY)?;
+                Ok((body, commit, store, table))
+            }),
+        };
         match result {
-            Ok(((body, _roster), _commit, _store, _table)) => {
+            Ok(((body, _roster), _commit, store, table))
+                if source.still_installed(&state, &store, &table) =>
+            {
                 resolver.resolve(InvokeResponseBody::Json(body))
             }
+            Ok(_) => resolver.reject(listing::STALE),
             Err(error) => resolver.reject(error),
         }
     }));

@@ -647,6 +647,98 @@ async fn native_text_cold_founder_recovers_an_unentered_remove_reservation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Contact reply custody";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let member = join_desktop(&founder, &root.path().join("member"), group).await;
+    let state = member.app.state::<AppState>();
+    let request = || {
+        json!({
+            "server": member.row["server"],
+            "expectedContext": member.row["context"],
+        })
+    };
+    let mut tasks = tokio::task::JoinSet::new();
+    let probe = ContactShareReplyProbe::new();
+    *state.native_text.share_reply_probe.lock().unwrap() = Some(probe.clone());
+    let share = command_after_busy_at(
+        &member.window,
+        &member.queue,
+        "share_native_chat_contact",
+        membership::BUSY,
+        request(),
+        CommandCompletion::Reply(&mut tasks),
+    );
+    let contend = async {
+        probe.signed.arrived.notified().await;
+        let table = state.servers.lock().await;
+        probe.signed.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (response, ()) = timeout(LOCAL_SELECTION, async { tokio::join!(share, contend) })
+        .await
+        .expect("the signed reply kept its original work during table contention");
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    let body = found_value(response);
+    assert!(body.is_string());
+    let published = blake3::hash(body.to_string().as_bytes());
+    assert_eq!(Some(published), *probe.body.lock().unwrap());
+
+    let probe = ContactShareReplyProbe::new();
+    *state.native_text.share_reply_probe.lock().unwrap() = Some(probe.clone());
+    let share = command_after_busy_at(
+        &member.window,
+        &member.queue,
+        "share_native_chat_contact",
+        membership::BUSY,
+        request(),
+        CommandCompletion::Reply(&mut tasks),
+    );
+    let response = timeout(LOCAL_SELECTION, async {
+        let mut share = std::pin::pin!(share);
+        let table = tokio::select! {
+            _ = share.as_mut() => panic!("the reply escaped before its final lock wait"),
+            table = async {
+                probe.signed.arrived.notified().await;
+                let table = state.servers.lock().await;
+                probe.signed.release.notify_one();
+                probe.waiting_for_table.notified().await;
+                table
+            } => table,
+        };
+        let mut close = std::pin::pin!(lock_session_outcome_inner(&state, None));
+        let response = tokio::select! {
+            response = share.as_mut() => response,
+            _ = close.as_mut() => panic!("the lock crossed the held table"),
+        };
+        // The reply must retire even while the table is still unavailable.
+        assert!(ui_session_closed(&state));
+        drop(table);
+        close.await;
+        response
+    })
+    .await
+    .expect("locking revokes the original contact reply during its table wait");
+    assert!(matches!(
+        response,
+        tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(listing::STALE)
+    ));
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    drop(state);
+    drop(member);
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     interrupted_remove_selection(RemoveRecoveryCut::Complete).await;
 }

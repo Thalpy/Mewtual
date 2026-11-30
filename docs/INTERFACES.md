@@ -1080,6 +1080,12 @@ the same optional file. Both commands return JSON null on success.
 `canRememberFounderRoute`; each mutation still checks the original
 registration, current membership, source and UI generation.
 
+`share_native_chat_contact` returns the signed contact snapshot from the
+original joined row. Brief contention during reply delivery keeps the
+same signed body within that invocation. A lock request or source
+replacement before the final check revokes the pending reply. The
+recipient checks the contact against its current governing membership.
+
 The same roster command can return `pendingRemoval` for a reopened
 founder whose original Remove still needs to finish. In that case
 `members` is empty and `canRemove` is false. The control retries

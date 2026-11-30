@@ -410,12 +410,23 @@ sending a fresh request returned the original signed Edit.
 The focused Windows native nested-history test passed at `6fe5169c`,
 with all four required originals selected by the existing cutoff and
 separately verified while live gossip was still parked.
+At `c6d861f3` the hosted native review and all six Remove recovery
+cases also passed on Linux and Windows.
 
 At `a4cee200`, the Linux 20-member scenario joined all 19 members before
 one contact-sharing command continued to return Busy. Windows selected
 the oldest member's epoch 16 about 2.3 seconds after the cutoff. The logs
 show the stage of each failure. The Linux native review passed and
 Windows passed 11 of 12 cases, including the pinned-range startup read.
+
+Native contact sharing keeps its original signed reply while the UI
+publisher waits briefly for the original row and vault checks. The
+Windows native regression took the actual server-table lock after
+signing and verified the exact original reply when the lock cleared.
+It also requested vault lock during a pending table wait. The reply
+retired before the table was released, and the real lock then drained.
+The earlier Linux scale log did not identify which Share stage returned
+Busy.
 
 The Windows 50-member diagnostic can now use opt-level 1 for seven
 pinned crypto and MLS packages while keeping the App and native test
