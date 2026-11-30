@@ -8364,7 +8364,7 @@
     catch { return null; }
   }
 
-  async function leaveServer(id: number, expectedContext?: string) {
+  async function leaveServer(id: number, expectedContext: string | undefined) {
     if (windowCloseInFlight || locked || !uiStateReady) return;
     const session = uiStateLoadGeneration;
     const current = () => !locked && uiStateReady && session === uiStateLoadGeneration;
