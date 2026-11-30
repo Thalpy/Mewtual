@@ -2,7 +2,7 @@
 
 The main baseline is `95763d15` from 26 November 2026, which includes the
 invitation and joined-member stack from PR #143. The latest branch evidence
-below is from 29 November. Chat V2 remains **disabled pending acceptance**.
+below is from 30 November. Chat V2 remains **disabled pending acceptance**.
 The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
 the earlier integration backlog. See
 [the source-pinned evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md).
@@ -31,18 +31,25 @@ posts under its existing authorization checks.
 The five-client bridge and offline rejoin have passed on Linux and Windows.
 Optimized Linux passed the 50-member native scenario at `70694064`,
 including the signed history union through the remaining TCP bridge and
-solo reopen. Its Windows counterpart stopped in prebuild. The newer
-default-profile 20-member jobs stopped before partition when the test
-waited past the already published Join reply for connected worker startup.
-Focused Windows Remove recovery passed all six cases at `e849578e`.
+solo reopen. Later default-profile 20-member jobs used the original
+Welcome window before finishing enrollment. A Windows 50-member rerun
+reached Add 17, then the oldest member's governing requests met the full
+queue. The new four-position governing lane passed focused Windows TCP
+checks, including two members selecting the same signed successor after
+the first request's connection closed. Scale remains open.
+The populated default archive passed the pinned-main rollback check on
+Linux and Windows. The test preserved the complete vault through refusal
+and verified the signed history on candidate reopen.
 See [the evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md) and
 [Handover](../HANDOVER.md) for the pinned runs and the remaining failures.
 
-The default ActionV1 archive still needs the remaining scale, compatibility
-and whole-suite validation. The independent two-device run needs a second
-desktop. An ambiguous SDK entry before a covered signed outcome still
-holds the original journal for recovery. The opt-in RangesV2 archive
-and populated archive migration remain open for broader rollout.
+The default ActionV1 archive still needs scale, mixed-version TCP and
+whole-suite validation. Voluntary Leave still needs a native command that
+durably closes the original local admission before reporting success.
+The independent two-device run needs a second desktop. An ambiguous SDK
+entry before a covered signed outcome still holds the original journal
+for recovery. The opt-in RangesV2 archive and populated archive migration
+remain open for broader rollout.
 
 ### Status on main after PR #143
 

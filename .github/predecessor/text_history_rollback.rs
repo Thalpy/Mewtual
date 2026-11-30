@@ -1,12 +1,17 @@
-//! Copied alone into the pinned main checkout. Exercise its plain vault opener.
-use catcoms_app::{store::ServerStore, AppError};
+//! Copied alone into pinned main. Exercise its legacy vault and TCP paths.
+use catcoms_app::{channel_id, spawn, store::ServerStore, AppError, Server};
+use catcoms_mls::MlsDevice;
+use catcoms_net::MeshService;
+use catcoms_rt::{Clock, OsCryptoRng, PeerId, SystemClock};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
+    time::Duration,
 };
+use tokio::time::timeout;
 
 const SECRET: &[u8] = b"native text fixture secret";
 const UNSUPPORTED: &str = "critical vault metadata is unavailable or unsupported";
@@ -65,4 +70,77 @@ fn pinned_main_refuses_populated_text_history_and_preserves_files() {
         "the refusal changed the holder vault"
     );
     println!("pinned main refused populated Text Chat V2 and preserved its files");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pinned_main_rejects_text_v2_kinds_and_serves_legacy_chat() {
+    let directory = PathBuf::from(
+        std::env::var_os("MEWTUAL_TEXT_COMPAT_DIRECTORY").expect("isolated TCP fixture directory"),
+    );
+    assert!(directory.is_absolute() && directory.is_dir());
+    timeout(Duration::from_secs(50), async {
+        let (mesh, identity) =
+            MeshService::new_tcp(Some("/ip4/127.0.0.1/tcp/0".parse().unwrap()), &[]).unwrap();
+        let address = mesh.next_listen_addr().await.unwrap();
+        let endpoint = format!("{address}/p2p/{identity}");
+        let general = channel_id("general");
+        let mut legacy = Server::found(
+            mesh,
+            MlsDevice::generate().unwrap(),
+            OsCryptoRng,
+            Box::new(SystemClock),
+            "pinned legacy founder",
+        )
+        .unwrap();
+        legacy.subscribe_control().await.unwrap();
+        let (legacy, _events, _task) = spawn(legacy);
+        legacy.open_channel(general).await;
+        legacy
+            .publish_self_record(vec![address.to_string()], 65_536)
+            .await;
+        let invite = legacy
+            .mint_invite([49; 16], u64::MAX, vec![endpoint])
+            .await
+            .unwrap();
+        assert_eq!(legacy.member_count().await, 1);
+        assert!(legacy.messages(general).await.is_empty());
+        let mode = legacy.group_mode().await.unwrap();
+        fs::write(directory.join("invite.next"), invite).unwrap();
+        fs::rename(directory.join("invite.next"), directory.join("invite.raw")).unwrap();
+
+        // The candidate observes all four terminal outcomes before allowing
+        // ordinary Join. These reads query the same legacy App actor.
+        while !directory.join("text-v2-probes-finished").is_file() {
+            SystemClock.sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(legacy.member_count().await, 1);
+        assert!(legacy.messages(general).await.is_empty());
+        assert_eq!(legacy.group_mode().await.unwrap(), mode);
+        fs::write(directory.join("legacy-ready"), []).unwrap();
+
+        let sent = directory.join("legacy-message.raw");
+        while !sent.is_file() {
+            SystemClock.sleep(Duration::from_millis(10)).await;
+        }
+        let sent = fs::read(sent).unwrap();
+        let (peer, expected_id) = sent.split_at(32);
+        legacy
+            .catch_up(PeerId::new(peer.try_into().unwrap()), general)
+            .await;
+        loop {
+            let messages = legacy.messages(general).await;
+            if let Some(message) = messages.first() {
+                assert_eq!(messages.len(), 1);
+                assert_eq!(message.text, "mixed-version legacy chat control");
+                assert_eq!(message.id.as_bytes(), expected_id);
+                assert_eq!(legacy.member_count().await, 2);
+                assert_eq!(legacy.group_mode().await.unwrap(), mode);
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("pinned main processed the reserved requests and real legacy chat");
+    println!("pinned main rejected Text Chat V2 traffic and received legacy chat");
 }

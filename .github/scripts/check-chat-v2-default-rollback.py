@@ -1,4 +1,4 @@
-"""Run the populated default-archive test with the pinned main vault opener."""
+"""Check populated archive rollback and legacy TCP with a pinned main binary."""
 
 import json
 import os
@@ -16,15 +16,36 @@ CASE = (
     "native_text::tests::chat_bubbles::"
     "native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge"
 )
+NETWORK_CASE = (
+    "native_text::tests::chat_bubbles::rollback::"
+    "native_text_reserved_requests_against_pinned_main_preserve_legacy_chat"
+)
 ARTIFACT = re.compile(
     r'^(?=.*"reason":"compiler-artifact")(?=.*"name":"text_history_rollback")(\{.*\})$'
 )
 PROOF = re.compile(r"^(pinned main refused populated Text Chat V2 and preserved its files)$")
+NETWORK_PROOF = re.compile(r"^(pinned main rejected Text Chat V2 traffic and received legacy chat)$")
 
 
 def git(*arguments, cwd=REPO):
     return GUARD["git"]("-c", f"safe.directory={cwd}", "-c", "core.longpaths=true",
                         *arguments, cwd=cwd)
+
+
+def check_native(executable, logs, name, case, marker, *extra):
+    command = [
+        "cargo", "test", "--locked", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
+        "--lib", "--", "--exact", case, "--nocapture", "--test-threads=1", *extra,
+    ]
+    code, summaries, timed_out, markers = GUARD["run_logged"](
+        name, command, logs, limit=45 * 60,
+        env=dict(os.environ, MEWTUAL_TEXT_ROLLBACK_PROBE=str(executable)), markers=(marker,),
+    )
+    if timed_out:
+        raise RuntimeError(f"{case} exceeded its deadline")
+    GUARD["validate"]("".join(summaries), code, 1)
+    if len(markers[0]) != 1:
+        raise RuntimeError(f"{case} did not report one predecessor result")
 
 
 def run():
@@ -63,20 +84,8 @@ def run():
             if git("status", "--porcelain", "--untracked-files=all", cwd=old) != f"?? {PROBE}":
                 raise RuntimeError("pinned main changed beyond the test probe")
 
-            command = [
-                "cargo", "test", "--locked", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml",
-                "--lib", "--", "--exact", CASE, "--nocapture", "--test-threads=1",
-            ]
-            code, summaries, timed_out, markers = GUARD["run_logged"](
-                "text-default-rollback", command, logs, limit=45 * 60,
-                env=dict(os.environ, MEWTUAL_TEXT_ROLLBACK_PROBE=str(executable)), markers=(PROOF,),
-            )
-            if timed_out:
-                raise RuntimeError("native rollback case exceeded its deadline")
-            GUARD["validate"]("".join(summaries), code, 1)
-            GUARD["require_marker"](
-                markers[0], ("pinned main refused populated Text Chat V2 and preserved its files",)
-            )
+            check_native(executable, logs, "text-default-rollback", CASE, PROOF)
+            check_native(executable, logs, "text-mixed-tcp", NETWORK_CASE, NETWORK_PROOF, "--ignored")
         finally:
             def remove():
                 if old.resolve().parent != owned:
