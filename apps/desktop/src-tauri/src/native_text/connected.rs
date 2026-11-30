@@ -1910,6 +1910,7 @@ async fn serve_join(
             }
         }
         let scope = source.negative();
+        let original_row = scope.clone();
         let body = data.clone();
         let waiting = original.cancellation_authority();
         #[cfg(test)]
@@ -1937,7 +1938,7 @@ async fn serve_join(
             let continued = continuation_probe.clone().filter(|_| !may_continue);
             let serve =
                 move || {
-                    let (result, retained_outcome) = prepared
+                    let (result, retained_request) = prepared
                         .serve_connected_join_request_retaining(proto, &body, &mut pending, scope);
                     #[cfg(test)]
                     if let Some(probe) = continued.filter(|_| result.is_ok()) {
@@ -1946,27 +1947,28 @@ async fn serve_join(
                         probe.joined_same_turn.store(true, Ordering::SeqCst);
                     }
                     let continuation = (may_continue
-                        && retained_outcome
+                        && retained_request
                         && matches!(result, Err(V2MemberSaveRefusal::Cancelled))
+                        && !original_row.is_cancelled()
                         && !waiting.authorized())
                     .then_some(local);
                     (result, pending, continuation)
                 };
             #[cfg(test)]
             if let Some(probe) = continuation_probe.filter(|_| may_continue && attempt == 0) {
+                if probe.before_cover {
+                    return catcoms_app::store::PreparedV2TextHost::<
+                        catcoms_net::MeshService,
+                        OsCryptoRng,
+                    >::with_join_preparation_hook_for_test(
+                        move |cancellation| probe.wait_for_first_request(cancellation),
+                        serve,
+                    );
+                }
                 return Preparation::with_join_delivery_hook_for_test(
                     move |delivery, cancellation| {
                         *probe.first_reply.lock().unwrap() = Some(blake3::hash(delivery));
-                        probe.before_reply.wait_once();
-                        let mut original = cancellation.clone();
-                        tokio::runtime::Handle::current().block_on(async {
-                            tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                original.cancelled(),
-                            )
-                            .await
-                            .expect("the original lower responder retires");
-                        });
+                        probe.wait_for_first_request(cancellation);
                     },
                     serve,
                 );

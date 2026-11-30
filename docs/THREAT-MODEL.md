@@ -109,7 +109,9 @@ original request, governing proof and selected parent.
 
 After a warm Join's lower responder retires, the founder can give one
 already paid retry the same local row turn if the original host retained
-the exact verified Add outcome or selected Head. Queue matching binds the
+the exact paid request after checking the signed invite and KeyPackage.
+This preparation may still be in memory before the first reservation
+write. Queue matching binds the
 new responder to the same authenticated peer and uninterrupted transport
 lease, protocol and complete request bytes. This is local scheduling
 only. The new responder's own lease, deadline, native row, session keys

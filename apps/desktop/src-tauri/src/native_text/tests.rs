@@ -180,6 +180,19 @@ pub(super) struct FounderJoinContinuationProbe {
     pub(super) before_reply: Arc<BlockingIoBarrier>,
     pub(super) first_reply: StdMutex<Option<blake3::Hash>>,
     pub(super) joined_same_turn: AtomicBool,
+    pub(super) before_cover: bool,
+}
+
+impl FounderJoinContinuationProbe {
+    pub(super) fn wait_for_first_request(&self, cancellation: &RequestCancellation) {
+        self.before_reply.wait_once();
+        let mut original = cancellation.clone();
+        tokio::runtime::Handle::current().block_on(async {
+            timeout(Duration::from_secs(5), original.cancelled())
+                .await
+                .expect("the original lower responder retires");
+        });
+    }
 }
 
 pub(super) struct FounderGoverningReplyProbe {
@@ -6718,7 +6731,15 @@ async fn native_text_founder_keeps_original_join_during_app_preparation_contenti
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_buffered_exact_join_continues_before_an_older_row_waiter() {
-    first_add_welcome_retry(FirstWelcomeCase::Continuation).await;
+    first_add_welcome_retry(FirstWelcomeCase::Continuation {
+        before_cover: false,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_buffered_exact_join_keeps_its_turn_before_covering_the_request() {
+    first_add_welcome_retry(FirstWelcomeCase::Continuation { before_cover: true }).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6731,7 +6752,7 @@ enum FirstWelcomeCase {
     Lock,
     CaptureBusy,
     AppCaptureBusy,
-    Continuation,
+    Continuation { before_cover: bool },
     Staged,
     StageOnly,
     ResponseOnly,
@@ -6976,12 +6997,13 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         case,
         FirstWelcomeCase::CaptureBusy | FirstWelcomeCase::AppCaptureBusy
     );
-    let original = if matches!(case, FirstWelcomeCase::Continuation) {
+    let original = if let FirstWelcomeCase::Continuation { before_cover } = case {
         let (before_reply, release) = BlockingIoBarrier::new();
         let probe = Arc::new(FounderJoinContinuationProbe {
             before_reply,
             first_reply: StdMutex::new(None),
             joined_same_turn: AtomicBool::new(false),
+            before_cover,
         });
         *state
             .native_text
@@ -6998,6 +7020,15 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         })
         .await
         .unwrap();
+        if before_cover {
+            let directory = first_add_fixture_directory(&path, 0).unwrap();
+            assert!(!directory.join("text.add.request.v2").try_exists().unwrap());
+            assert!(!directory
+                .join("text.add.sdk-entry.v2")
+                .try_exists()
+                .unwrap());
+            assert!(!directory.join("text.add.response.v2").try_exists().unwrap());
+        }
         let member_work = state
             .servers
             .lock()
@@ -7032,11 +7063,13 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         })
         .await
         .unwrap();
-        let retry = retry.expect("already buffered retry delivers the covered original Welcome");
-        assert_eq!(
-            Some(blake3::hash(&retry)),
-            *probe.first_reply.lock().unwrap()
-        );
+        let retry = retry.expect("the exact buffered retry delivers its original Welcome");
+        let first_reply = *probe.first_reply.lock().unwrap();
+        if before_cover {
+            assert!(first_reply.is_none());
+        } else {
+            assert_eq!(Some(blake3::hash(&retry)), first_reply);
+        }
         state
             .native_text
             .founder_join_continuation_probe
@@ -7076,7 +7109,7 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         .validate_first_join_delivery_data(&original)
         .unwrap();
 
-    if matches!(case, FirstWelcomeCase::Continuation) {
+    if matches!(case, FirstWelcomeCase::Continuation { .. }) {
         let roster = command_value_after_busy(
             &main,
             &queue,
@@ -7087,7 +7120,7 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         .await;
         assert_eq!(roster["members"].as_array().unwrap().len(), 2);
     }
-    if captures_contend || matches!(case, FirstWelcomeCase::Continuation) {
+    if captures_contend || matches!(case, FirstWelcomeCase::Continuation { .. }) {
         let close = register_vault_close(&state).await.unwrap();
         sources::close_server_rows(&state, &SystemClock)
             .await

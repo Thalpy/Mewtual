@@ -2,6 +2,17 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The complete root workspace passed on Linux and Windows at `c905657e`,
+with the single slow catch-up case deferred. The complete native run at
+`7baaeaca` passed 1,374 library tests on each platform, including the
+Text Chat V2 cases. It failed the tracked three-peer Voice V2 case on
+both platforms. The focused App gates passed on each platform. The
+Windows focused native lane missed one of four signed originals in the
+nested history case, which passed in the complete native run.
+[Root suite](https://github.com/Thalpy/Mewtual/actions/runs/46464462998)
+· [Native suite](https://github.com/Thalpy/Mewtual/actions/runs/46483331012)
+· [Focused native run](https://github.com/Thalpy/Mewtual/actions/runs/46483330984).
+
 The `7baaeaca` Windows 50-member run completed member 20's Welcome
 and selected epoch 21 on the oldest member. Member 21's first request
 then waited 4.5 seconds after connecting before founder admission and
@@ -188,8 +199,9 @@ stack. Focused CI runs the same module on both default stacks.
 
 The warm founder can give one already buffered Join retry the remainder of
 the current local row turn. The lookup runs only after the original lower
-responder retires and the original host still has the verified outcome or
-selected Head for those request bytes. The retry must present the same
+responder retires and the original live host still holds the exact paid
+request. That preparation follows the signed invite and KeyPackage checks
+and may precede the first durable write. The retry must present the same
 authenticated peer, continuous connection, protocol and complete wire frame.
 It uses its own original responder and deadline and performs ordinary native
 capture and App checks again. The founder does not wait for a packet with

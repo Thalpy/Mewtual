@@ -545,9 +545,11 @@ jobs:
           elif scope == 'native-join':
               cases.insert(0, ('native-join-dispatch', 'native_text_connected_join_', 5))
               cases.insert(1, ('native-join-buffered-retry', 'native_text::tests::native_text_buffered_exact_join_continues_before_an_older_row_waiter', 1))
+              cases.insert(2, ('native-join-buffered-before-cover', 'native_text::tests::native_text_buffered_exact_join_keeps_its_turn_before_covering_the_request', 1))
           elif scope in ('native-founder-restart', 'native-first-add'):
               cases = [
                   ('native-join-buffered-retry', 'native_text::tests::native_text_buffered_exact_join_continues_before_an_older_row_waiter', 1),
+                  ('native-join-buffered-before-cover', 'native_text::tests::native_text_buffered_exact_join_keeps_its_turn_before_covering_the_request', 1),
                   ('native-founder-first-add-repair', 'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add', 1),
                   ('native-founder-first-add-response-only', 'native_text::tests::native_text_cold_founder_finishes_first_add_from_the_signed_response', 1),
                   ('native-founder-first-add-raw-welcome', 'native_text::tests::native_text_cold_founder_rebuilds_first_response_from_the_original_signature', 1),

@@ -386,8 +386,8 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
     /// and the Join job has not started. The caller may resume once with the
     /// same wire bytes and original scope. The first admitted job takes the
     /// responder before any mutation, including its failure paths. The
-    /// second result reports that this handler reached the warm writer
-    /// and the original host retained a verified outcome for these bytes.
+    /// second result reports that the original warm host holds the exact
+    /// authenticated and paid request. This can precede its first write.
     /// It is a scheduling hint only. A new lower responder must authorize
     /// its own effects and bind to the original request independently.
     pub fn serve_connected_join_request_retaining(
@@ -397,18 +397,18 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         pending_reply: &mut Option<Responder>,
         caller: RequestCancellation,
     ) -> (Result<(), V2MemberSaveRefusal>, bool) {
-        let mut retained_outcome = false;
+        let mut retained_request = false;
         let result = self.run_connected_join_request(
             proto,
             wire,
             pending_reply,
             caller,
-            &mut retained_outcome,
+            &mut retained_request,
         );
         if !matches!(result, Err(V2MemberSaveRefusal::Busy)) {
             drop(pending_reply.take());
         }
-        (result, retained_outcome)
+        (result, retained_request)
     }
 
     fn run_connected_join_request(
@@ -417,7 +417,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         wire: &[u8],
         pending_reply: &mut Option<Responder>,
         caller: RequestCancellation,
-        retained_outcome: &mut bool,
+        retained_request: &mut bool,
     ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if proto != JOIN_PROTOCOL || wire.len() > CHAT_V2_JOIN_REQUEST_MAX_BYTES {
@@ -458,14 +458,14 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let delivery = observe_join_stage("prepare Welcome", || {
             if let Some(packet) = packet {
                 let response =
-                    job.run_join_request(&packet, [add, header, welcome], &work, retained_outcome)?;
+                    job.run_join_request(&packet, [add, header, welcome], &work, retained_request)?;
                 response.encode_delivery_data().map_err(|_| Error::Failed)
             } else {
                 job.run_recovered_join_response(body, [add, header, welcome], &work)
             }
         })?;
         #[cfg(feature = "native-chat-test-hooks")]
-        if *retained_outcome {
+        if *retained_request {
             if let Some(hook) = JOIN_DELIVERY_HOOK.with(|slot| slot.borrow_mut().take()) {
                 hook(&delivery, &work);
             }

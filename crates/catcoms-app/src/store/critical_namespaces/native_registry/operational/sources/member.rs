@@ -210,9 +210,9 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let packet =
             catcoms_sync::V2JoinRequestPacketData::decode(bytes).map_err(|_| Error::Failed)?;
         let (keys, cuts) = self.prepare_join_keys()?;
-        let mut retained_outcome = false;
+        let mut retained_request = false;
         self.finish_prepared(keys)?
-            .run_join_request(&packet, cuts, negative, &mut retained_outcome)
+            .run_join_request(&packet, cuts, negative, &mut retained_request)
     }
 
     /// Remove an exact selected admission on this original founder row. The

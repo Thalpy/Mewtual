@@ -184,17 +184,17 @@ impl PendingGovernedAdd {
 }
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
-    /// Scheduling observation only. An exact, authenticated Add already
-    /// owns an SDK outcome or selected Head on this original warm host.
-    /// Its next responder must still perform the normal checked retry.
-    pub(in crate::store) fn has_retained_join_outcome(
+    /// The original warm host retains the paid request after authenticating
+    /// the invitation and KeyPackage. This only informs scheduling. Even an
+    /// unentered preparation can match, so the next responder has to run the
+    /// normal checked retry and establish its own durable result.
+    pub(in crate::store) fn has_retained_join_request(
         &self,
         packet: &V2JoinRequestPacketData<'_>,
     ) -> bool {
-        self.governed_add.as_ref().is_some_and(|add| {
-            add.matches_request(packet)
-                && (add.installed.is_some() || add.fence.has_prepared_outcome_data())
-        })
+        self.governed_add
+            .as_ref()
+            .is_some_and(|add| add.matches_request(packet))
     }
 
     /// Skip disk work only for a poll with the exact current membership proof.

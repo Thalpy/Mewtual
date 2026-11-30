@@ -29,6 +29,15 @@ std::thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+#[cfg(feature = "native-chat-test-hooks")]
+type JoinPreparationHook = Box<dyn FnOnce(&RequestCancellation)>;
+
+#[cfg(feature = "native-chat-test-hooks")]
+std::thread_local! {
+    static AFTER_JOIN_PREPARATION: std::cell::RefCell<Option<JoinPreparationHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
 pub(super) struct PendingInvite {
     request: V2FounderInviteRequestData,
     // Retain exact public bytes so journal/publication never reconstructs the
@@ -78,6 +87,24 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
     pub(in crate::store) fn after_invite_read_for_test(hook: Box<dyn FnOnce()>) {
         AFTER_INVITE_READ.with(|slot| assert!(slot.replace(Some(hook)).is_none()));
     }
+
+    /// Pause the authenticated warm request before covering any reservation.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_join_preparation_hook_for_test<U>(
+        hook: impl FnOnce(&RequestCancellation) + 'static,
+        run: impl FnOnce() -> U,
+    ) -> U {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                AFTER_JOIN_PREPARATION.with(|slot| drop(slot.borrow_mut().take()));
+            }
+        }
+        assert!(AFTER_JOIN_PREPARATION.with(|slot| slot.replace(Some(Box::new(hook))).is_none()));
+        let _clear = Clear;
+        run()
+    }
+
     /// Private owning native call-through. The route commitment is produced by
     /// the actual Runtime's transport reservation, never supplied by the UI.
     /// Returned hash/expiry are unsigned historical DATA, not a Saved invite.
@@ -374,6 +401,10 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             let original =
                 PendingGovernedAdd::prepare(store, &owner, parent, packet, rng, installed)?;
             self.governed_add = Some(Box::new(original));
+            #[cfg(feature = "native-chat-test-hooks")]
+            if let Some(hook) = AFTER_JOIN_PREPARATION.with(|slot| slot.borrow_mut().take()) {
+                hook(negative);
+            }
         }
         self.governed_add
             .as_ref()
