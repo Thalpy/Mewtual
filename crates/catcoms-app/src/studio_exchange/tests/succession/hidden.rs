@@ -201,11 +201,7 @@ async fn discover_and_install(
 
 #[tokio::test]
 async fn studio_discovery_rewinds_hidden_old_tenure_history_into_recovery_never_adopting_it() {
-    // Poll the fixture setup directly on the runtime rather than with
-    // the succession scenario's peer and exchange temporaries on stack.
-    let pair = tokio::spawn(async { Box::new(Pair::new_legacy().await) })
-        .await
-        .expect("peer fixture setup must complete");
+    let pair = prepare_legacy_pair().await;
     Box::pin(run_hidden_tenure_recovery(pair)).await;
 }
 

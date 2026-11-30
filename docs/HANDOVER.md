@@ -8,9 +8,11 @@ alone still overflowed on Linux and Windows at `7aa45780`. A local phase
 probe placed the overflow inside the initial pair setup while the
 succession scenario was already on the stack. The fixture now finishes
 pair setup on its own Tokio task before creating the scenario future. The
-instrumented test passed locally on the default Windows stack. Focused
-CI reruns the original discovery, restart and recovery assertions on
-both default stacks.
+original regression passed on Linux and Windows at `ece16080`. The
+remaining newcomer cases now share that setup, and the repeated B→A→B
+case completes its original first phase before constructing its next
+scenario. All 21 succession cases passed on the default local Windows
+stack. Focused CI runs the same module on both default stacks.
 
 ## Native Text V2 buffered Join retries
 

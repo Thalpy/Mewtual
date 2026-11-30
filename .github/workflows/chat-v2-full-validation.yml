@@ -194,10 +194,10 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked -p catcoms-app --all-features --lib -- \
-            --exact studio_exchange::tests::succession::hidden::studio_discovery_rewinds_hidden_old_tenure_history_into_recovery_never_adopting_it \
+          cargo test --locked -p catcoms-app --all-features --lib studio_exchange::tests::succession -- \
+            --test-threads=1 \
             | tee root-studio-succession-stack.log
-          grep -F 'test result: ok. 1 passed; 0 failed; 0 ignored;' root-studio-succession-stack.log
+          grep -F 'test result: ok. 21 passed; 0 failed; 0 ignored;' root-studio-succession-stack.log
       - name: Check original route custody and collection regressions
         if: inputs.scope != 'root-chat-gates'
         run: >-
