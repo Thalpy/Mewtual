@@ -380,7 +380,7 @@ async fn run(state: &AppState, call: &Arc<Call>, original: &Original) -> Result<
             .native_text
             .departure
             .enter(&mut Some(call.clone()), &mut previous)?;
-        state
+        let result = state
             .native_text
             .sources
             .capture_join(&store, BUSY, |sources, vault| {
@@ -393,12 +393,7 @@ async fn run(state: &AppState, call: &Arc<Call>, original: &Original) -> Result<
                 completion.admitted();
                 match sources.admit_local_departure(&mut prepared.plan) {
                     Ok(work) => admitted = Some(work),
-                    Err(catcoms_app::AppError::ChatV2RegistryBusy) => {
-                        // The Root never entered its fence. Publish the
-                        // same retryable result to every exact observer.
-                        completion.fallback = Outcome::Busy;
-                        return Err(BUSY);
-                    }
+                    Err(catcoms_app::AppError::ChatV2RegistryBusy) => return Err(BUSY),
                     Err(_) => {
                         // All fallible Root admission checks precede its fence.
                         completion.fallback = Outcome::NotStarted;
@@ -406,7 +401,15 @@ async fn run(state: &AppState, call: &Arc<Call>, original: &Original) -> Result<
                     }
                 }
                 Ok(())
-            })?;
+            });
+        if let Err(error) = result {
+            if error == BUSY {
+                // Neither controller nor Root contention enters the fence.
+                // Publish the same retryable result to every exact observer.
+                completion.fallback = Outcome::Busy;
+            }
+            return Err(error.into());
+        }
         table.fence_native_departure(call.server);
         admitted
             .take()
@@ -498,7 +501,10 @@ fn capture(
             *command = Some(
                 vault
                     .bind_native_source_command(ui)
-                    .map_err(|_| listing::STALE)?,
+                    .map_err(|error| match error {
+                        catcoms_app::AppError::ChatV2RegistryBusy => BUSY,
+                        _ => listing::STALE,
+                    })?,
             );
             captured = Some(
                 match &original.selection {

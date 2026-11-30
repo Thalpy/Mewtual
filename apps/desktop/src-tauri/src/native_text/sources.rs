@@ -241,6 +241,12 @@ impl Controller {
         capture(sources, vault)
     }
 
+    #[cfg(test)]
+    pub(super) fn with_record_held_for_test(&self, hold: impl FnOnce()) {
+        let _record = self.record.lock().unwrap();
+        hold();
+    }
+
     pub(super) fn capture_ui_add_retirement(
         &self,
         store: &Option<MountedVault>,

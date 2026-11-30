@@ -9163,17 +9163,45 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
             }),
         )
     };
+    let leave_at = async |edge: &AdmissionBarrier| {
+        timeout(Duration::from_secs(60), async {
+            loop {
+                // Ordinary founder work can yield Busy before the barrier.
+                // Observe the actual reply, including a router refusal that
+                // never scheduled a worker.
+                let mut reply = leave();
+                let task = queue.lock().unwrap().pop().map(tokio::spawn);
+                let result = tokio::select! {
+                    biased;
+                    _ = edge.arrived.notified() => {
+                        break (reply, task.expect("the Leave at the barrier owns its worker"));
+                    }
+                    result = &mut reply => result.expect("the Leave command replied"),
+                };
+                if let Some(task) = task {
+                    task.await.unwrap();
+                }
+                let tauri::ipc::InvokeResponse::Err(error) = result else {
+                    panic!("Leave completed without waiting at its admission barrier");
+                };
+                assert!(
+                    matches!(error.0.as_str(), Some(departure::BUSY | founding::BUSY)),
+                    "Leave stopped before the admission barrier: {}",
+                    error.0
+                );
+                SystemClock.sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the original Leave reaches its barrier within the existing bound")
+    };
     let current = path.join("chat-critical-namespaces.bin");
     let original_catalog = std::fs::read(&current).unwrap();
     let original_index = index(&path);
 
     let edge = AdmissionBarrier::new();
     *state.native_text.departure_before_admission.lock().unwrap() = Some(edge.clone());
-    let old = leave();
-    let old_task = tokio::spawn(run(&queue));
-    timeout(Duration::from_secs(60), edge.arrived.notified())
-        .await
-        .unwrap();
+    let (old, old_task) = leave_at(&edge).await;
     let _locked = lock_session_outcome_inner(&state, None).await;
     unlock_current(&app, &main, &queue).await;
     edge.release.notify_one();
@@ -9215,11 +9243,7 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
     };
     let final_edge = AdmissionBarrier::new();
     *state.native_text.departure_before_admission.lock().unwrap() = Some(final_edge.clone());
-    let contended = leave();
-    let contending = tokio::spawn(run(&queue));
-    timeout(Duration::from_secs(60), final_edge.arrived.notified())
-        .await
-        .expect("the contended Leave reached the final admission edge");
+    let (contended, contending) = leave_at(&final_edge).await;
     final_edge.release.notify_one();
     contending.await.unwrap();
     expect_busy(contended.await.unwrap());
@@ -9233,13 +9257,46 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
     )
     .await;
 
+    // The controller can refuse before the Root's claim check. The exact
+    // coalesced receipt must still report the same Busy as the IPC owner.
+    let controller_edge = AdmissionBarrier::new();
+    *state.native_text.departure_before_admission.lock().unwrap() = Some(controller_edge.clone());
+    let (contended, contending) = leave_at(&controller_edge).await;
+    let (record_edge, release_record) = BlockingIoBarrier::new();
+    let handle = app.handle().clone();
+    let holder = tauri::async_runtime::spawn_blocking({
+        let record_edge = record_edge.clone();
+        move || {
+            handle
+                .state::<AppState>()
+                .native_text
+                .sources
+                .with_record_held_for_test(|| record_edge.wait_once());
+        }
+    });
+    timeout(Duration::from_secs(60), record_edge.arrived.notified())
+        .await
+        .expect("the original controller record is held");
+    controller_edge.release.notify_one();
+    timeout(Duration::from_secs(60), contending)
+        .await
+        .unwrap()
+        .unwrap();
+    expect_busy(contended.await.unwrap());
+    departure::assert_coalesced_busy_for_test(
+        &state,
+        server,
+        membership::decode_exact_hex(found["context"].as_str().unwrap()).unwrap(),
+    )
+    .await;
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    drop(release_record);
+    holder.await.unwrap();
+
     let edge = AdmissionBarrier::new();
     *state.native_text.departure_after_admission.lock().unwrap() = Some(edge.clone());
-    let lost = leave();
-    let task = tokio::spawn(run(&queue));
-    timeout(Duration::from_secs(60), edge.arrived.notified())
-        .await
-        .unwrap();
+    let (lost, task) = leave_at(&edge).await;
     drop(lost);
     let locking = lock_session_outcome_inner(&state, None);
     tokio::pin!(locking);

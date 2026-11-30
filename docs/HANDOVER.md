@@ -2,6 +2,61 @@
 
 ## Native Text Chat V2 recovery under contention
 
+At `9fca9fee` the focused governing and populated-vault rollback lanes
+passed on Windows and Linux. The Windows application built at that
+commit passed the native startup check with a fresh WebView2 profile.
+The Windows audit and Leave lane passed. Its Linux counterpart stopped
+while waiting for the lost-reply Leave test to reach its final barrier.
+The test had left the original IPC reply unread. It now observes that
+reply and retries only the two recognized Busy results within the
+existing 60-second observation. An actual admission still binds the
+original task and reply to the subsequent Lock and cold-reopen checks.
+Native Leave returns Busy for a contended UI registry check, and an
+exact waiter sees the same Busy as the initiating command when controller
+contention prevents the Root from entering its fence.
+[Governing checks](https://github.com/Thalpy/Mewtual/actions/runs/46471059156)
+· [Rollback](https://github.com/Thalpy/Mewtual/actions/runs/46471737727)
+· [Audit and Leave](https://github.com/Thalpy/Mewtual/actions/runs/46471746045).
+
+The `9fca9fee` Windows 50-member run verified epoch 20 on the oldest
+member. The next Join retained its SDK outcome after the first request
+expired. Before the exact retry entered, a Discovery attempt took 2.1
+seconds and returned unavailable. An outbox probe took another 2.1
+seconds and returned no work. The retry covered the original Welcome,
+and the receive window expired before the joiner obtained it. The ready
+warm founder now omits these two operations after it takes their original
+row turn if its governing Head has yet to install. A running or cold
+source still follows the full proof, and Join retry keeps the original
+wire, authority, durable outcome and 20-second receive window.
+[Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46471074352).
+The optimized Linux run at the same commit passed in 375.77 seconds.
+It enrolled all 49 joiners, checked both isolated sets of writes, recovered
+the exact signed union through one remaining bridge with gossip parked,
+and verified the complete archives after both holders reopened alone.
+[Linux 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46471089247).
+
+At the same head, Windows enrolled all 20 members and selected the common
+parent. Two recipients saved the exact offline reply that the oldest
+holder missed. The holder used the author's gossip loss hint, then its
+outbox and archive requests to that author both timed out. Its last
+completed checked read still found no original. Neither provider timeout
+has been attributed to a specific provider-side refusal. The requester
+spent 16.9 and 17.5 seconds respectively from entering the local queue
+to starting those requests. This includes both queueing and proof time.
+Page preparation now uses the existing held A1 registry read. It checks
+the original named files again before a request can leave and retains
+the existing full A2 rejoin check. Grant, payment, response and archive
+selection checks keep their existing boundaries.
+[Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46471068151).
+
+The full native run at `d01e3622` passed 1,371 Linux and 1,370 Windows
+library tests, with three ignored per platform. Both failed the Leave
+barrier and the tracked three-peer Voice V2 case. Windows also missed
+the carried Edit and Delete in the joined-provider history case. The
+later focused history lane passed on both platforms at `54bcd2b6`.
+[Full native run](https://github.com/Thalpy/Mewtual/actions/runs/46442425806)
+· [Voice V2 follow-up](https://github.com/Thalpy/Mewtual/issues/73).
+
 The Windows 50-member run at `11c6fcf2` enrolled 26 members before
 the oldest member stayed at epoch 25. Its first catch-up wait elapsed.
 The founder's four-position ingress queue rejected both later polls
@@ -83,8 +138,9 @@ The built application passed the Windows startup gate with a fresh
 WebView2 profile after the normal profile reported a resource in use.
 The Windows desktop built at `ef4e731d` passed the same actual startup
 gate with another fresh WebView2 profile.
-The full desktop and frontend CI lane at `d01e3622` is still running. The
-earlier full Linux root suite passed with the slow case deferred. The slow
+The complete desktop CI lane at `d01e3622` finished. Its native failures
+are recorded above. The earlier full Linux and Windows root suites
+passed with the slow case deferred. The slow
 case and independent two-desktop acceptance remain open. At final acceptance,
 the `root-final-catchup` CI scope builds and runs just the deferred Linux
 case after the other gates pass.
