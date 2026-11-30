@@ -1,5 +1,15 @@
 # Mewtual; Interfaces & Hooks Schema
 
+In the selected native Chat V2 mode, the locked main window can open an
+already departed vault using its passphrase and the exact native Lock
+generation. The reply reports whether that vault can show founder audit.
+The founder can page through the selected message originals and revisions.
+The archive uses the same bounded audit-page schema as the active founder
+view, with no server ID or filesystem path supplied by the renderer.
+Opening the archive leaves the ordinary vault session locked. Lock and
+window close release the viewer and wait for its older file work. After
+a lost Open reply, a fresh Lock and passphrase can open a new viewer.
+
 Native Chat V2 Found reports the one-server limit when the selected
 registry has allocated its founder slot to another request. The slot
 can hold an existing founder or a setup in progress. The original

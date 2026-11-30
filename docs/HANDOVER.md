@@ -64,9 +64,16 @@ read the selected shared history by page. It proves the founder from the
 retained genesis before showing audit entries. A former joined member can
 authenticate the terminal vault without gaining founder access. This read
 path leaves an unfinished departure claim and the archive files intact.
-The focused Windows App tests passed. The desktop archive screen and its
-Lock and close checks are still in progress. The founder-signed Remove
-and rejoin paths continue to use their original governing records.
+The focused App tests passed on Windows and Linux. The desktop's locked
+main window offers to open saved history after detecting a departed vault.
+The original founder can view selected messages and revisions. The
+former joined member sees that the conversation is closed. Lock and
+window close revoke the viewer and join its file work. The founder-signed
+Remove and rejoin paths continue to use their original governing records.
+The Windows native route checked Lock before archive installation, a lost
+Open reply, Lock during a paid page, two overlapping Locks and whole close.
+The desktop browser fixture displayed an original, an edit and a deletion,
+then cleared them on Lock.
 
 ## Cold founder ordinary saves before the first Add
 

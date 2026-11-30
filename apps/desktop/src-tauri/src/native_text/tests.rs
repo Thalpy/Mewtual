@@ -8905,13 +8905,15 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
         .unwrap();
     catcoms_storage::acquire_vault_session(&path).unwrap();
 
-    let (reopened, window, reopened_queue) = self::app(path, None, true);
-    let generation = reopened
-        .state::<AppState>()
-        .ui_session_generation
-        .load(Ordering::SeqCst)
-        .to_string();
-    let reply = invoke(&window, &generation, SECRET);
+    let (reopened, window, reopened_queue) = self::app(path.clone(), None, true);
+    let state = reopened.state::<AppState>();
+    let generation = || {
+        state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string()
+    };
+    let reply = invoke(&window, &generation(), SECRET);
     run(&reopened_queue).await;
     let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
         panic!("a locally departed conversation must never reinstall an active row");
@@ -8920,7 +8922,177 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
         error.0,
         "You left this conversation on this device. Its saved chat history is still here."
     );
-    assert!(reopened.state::<AppState>().servers.lock().await.is_empty());
+    let open = |secret: &str| {
+        invite_command(
+            &window,
+            archive::COMMANDS[0],
+            serde_json::json!({
+                "passphrase": secret, "expectedUiGeneration": generation(),
+            }),
+        )
+    };
+    let read = |expected: String| {
+        invite_command(
+            &window,
+            archive::COMMANDS[1],
+            serde_json::json!({
+                "expectedUiGeneration": expected, "target": null, "after": null,
+            }),
+        )
+    };
+    let wrong = open("the wrong password");
+    run(&reopened_queue).await;
+    refused(wrong.await.unwrap());
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opening_edge = AdmissionBarrier::new();
+    *state.native_text.archive_before_install.lock().unwrap() = Some(opening_edge.clone());
+    let interrupted_open = open(SECRET);
+    let opening = tokio::spawn(run(&reopened_queue));
+    timeout(Duration::from_secs(60), opening_edge.arrived.notified())
+        .await
+        .unwrap();
+    let opening_generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let locking = lock_session_outcome_inner(&state, None);
+    tokio::pin!(locking);
+    pending_once(locking.as_mut()).await;
+    assert!(state
+        .native_text
+        .archive
+        .is_draining_for_test(opening_generation));
+    opening_edge.release.notify_one();
+    timeout(Duration::from_secs(60), opening)
+        .await
+        .unwrap()
+        .unwrap();
+    refused(interrupted_open.await.unwrap());
+    assert!(timeout(Duration::from_secs(60), locking)
+        .await
+        .unwrap()
+        .continuity_error
+        .is_none());
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    *state.native_text.archive_before_install.lock().unwrap() = None;
+
+    let lost = open(SECRET);
+    drop(lost);
+    run(&reopened_queue).await;
+    assert!(matches!(
+        catcoms_storage::acquire_vault_session(&path),
+        Err(catcoms_storage::StorageError::VaultBusy)
+    ));
+    // The renderer issues a new native Lock barrier before retrying Open.
+    lock_session_outcome_inner(&state, None).await;
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opened = open(SECRET);
+    run(&reopened_queue).await;
+    assert_eq!(
+        found_value(opened.await.unwrap()),
+        serde_json::json!({
+            "generation": generation(), "canAudit": true,
+        })
+    );
+    assert_locked(&state).await;
+    assert!(state.store.lock().await.is_none());
+    assert!(state.servers.lock().await.is_empty());
+    let page = read(generation());
+    run(&reopened_queue).await;
+    let page = found_value(page.await.unwrap());
+    assert_eq!(page["scope"], "selected-shared-history-audit");
+    assert_eq!(page["items"], serde_json::json!([]));
+
+    let edge = AdmissionBarrier::new();
+    *state.native_text.archive_before_reply.lock().unwrap() = Some(edge.clone());
+    let old_generation = generation();
+    let late = read(old_generation.clone());
+    let task = tokio::spawn(run(&reopened_queue));
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .unwrap();
+    let keys = lock_session_outcome_inner(&state, None);
+    tokio::pin!(keys);
+    pending_once(keys.as_mut()).await;
+    assert_ne!(generation(), old_generation);
+    assert!(state
+        .native_text
+        .archive
+        .is_draining_for_test(old_generation.parse().unwrap()));
+    assert!(matches!(
+        catcoms_storage::acquire_vault_session(&path),
+        Err(catcoms_storage::StorageError::VaultBusy)
+    ));
+    edge.release.notify_one();
+    timeout(Duration::from_secs(60), task)
+        .await
+        .unwrap()
+        .unwrap();
+    refused(late.await.unwrap());
+    assert!(timeout(Duration::from_secs(60), keys)
+        .await
+        .unwrap()
+        .continuity_error
+        .is_none());
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opened = open(SECRET);
+    run(&reopened_queue).await;
+    assert_eq!(
+        found_value(opened.await.unwrap())["generation"],
+        generation()
+    );
+    let stale = read(old_generation);
+    assert!(reopened_queue.lock().unwrap().is_empty());
+    refused(stale.await.unwrap());
+
+    // An idle viewer also holds keys until its destructor. A second Lock
+    // cannot bypass the first after it takes the viewer out of the slot.
+    let dropping_edge = AdmissionBarrier::new();
+    *state
+        .native_text
+        .archive
+        .before_retired_drop
+        .lock()
+        .unwrap() = Some(dropping_edge.clone());
+    let first_lock = lock_session_outcome_inner(&state, None);
+    tokio::pin!(first_lock);
+    pending_once(first_lock.as_mut()).await;
+    timeout(Duration::from_secs(60), dropping_edge.arrived.notified())
+        .await
+        .unwrap();
+    let second_lock = lock_session_outcome_inner(&state, None);
+    tokio::pin!(second_lock);
+    pending_once(second_lock.as_mut()).await;
+    assert!(matches!(
+        catcoms_storage::acquire_vault_session(&path),
+        Err(catcoms_storage::StorageError::VaultBusy)
+    ));
+    dropping_edge.release.notify_one();
+    let (first_result, second_result) = timeout(Duration::from_secs(60), async {
+        tokio::join!(first_lock, second_lock)
+    })
+    .await
+    .unwrap();
+    assert!(first_result.continuity_error.is_none());
+    assert!(second_result.continuity_error.is_none());
+    *state
+        .native_text
+        .archive
+        .before_retired_drop
+        .lock()
+        .unwrap() = None;
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opened = open(SECRET);
+    run(&reopened_queue).await;
+    assert_eq!(
+        found_value(opened.await.unwrap())["generation"],
+        generation()
+    );
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    assert_eq!(std::fs::read(current).unwrap(), selected);
+    assert_eq!(index(&path), original_index);
 }
 
 async fn assert_locked(state: &AppState) {

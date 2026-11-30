@@ -3,7 +3,7 @@ import type { NativeAuditRecord, NativeHeldPost, NativeOriginal, NativeOwnRevisi
 /** Development-only IPC data for the actual Native Text App route. This models
  * local saves and a recovered projection. A new fixture owns a
  * fresh journal and rows so browser interactions cannot affect another tab. */
-export function createVisualNativeTextFixture(empty = false, joined = false) {
+export function createVisualNativeTextFixture(empty = false, joined = false, departed = false) {
   const context = "a1".repeat(32);
   const server = { backend: "text-v2", server: 1, context, channel: "1", name: "Lantern Room", display_name: "Rowan", is_dm: false };
   const servers = empty ? [] : [server];
@@ -19,6 +19,12 @@ export function createVisualNativeTextFixture(empty = false, joined = false) {
       presented_ms: "1787227201001", parents: [archived.action],
       body: { kind: "edit", create: archived.action, text: "A retained edit from the same device." } },
   ] : [];
+  const departureDeletion: NativeAuditRecord | undefined = auditRecords[1] && {
+    ...auditRecords[1], action: "d5".repeat(32), original_digest: "e3".repeat(32),
+    parents: [auditRecords[1].action], body: { kind: "delete", create: auditRecords[0].action },
+  };
+  let generation = 0;
+  let archiveOpen = false;
   const held: NativeHeldPost = {
     caseId: "da".repeat(32), action: "db".repeat(32), signer: "dc".repeat(32),
     admission: "dd".repeat(32), originalDigest: "de".repeat(32), removalHeader: "df".repeat(32),
@@ -41,6 +47,35 @@ export function createVisualNativeTextFixture(empty = false, joined = false) {
   let ui = JSON.stringify({ version: 4, drafts: empty ? {} : { "1:1": "A deterministic composer draft" }, nativeTextIntents: {} });
   return (command: string, args: Record<string, unknown>): { handled: true; value: unknown } | { handled: false } => {
     const result = (value: unknown) => ({ handled: true as const, value });
+    if (departed) {
+      if (command === "resume_session") return result(null);
+      if (command === "lock_session") {
+        archiveOpen = false;
+        return result({ generation: String(++generation), continuity_error: null });
+      }
+      if (command === "unlock" || command === "open_departed_chat_archive") {
+        if (args.passphrase !== "fixture password" || args.expectedUiGeneration !== String(generation)) {
+          throw new Error("Could not unlock saved history.");
+        }
+        if (command === "unlock") {
+          // The native resolver rejects with a string value.
+          return result(Promise.reject("You left this conversation on this device. Its saved chat history is still here."));
+        }
+        archiveOpen = true;
+        return result({ generation: String(generation), canAudit: true });
+      }
+      if (command === "get_departed_chat_history") {
+        const target = args.target;
+        if (!archiveOpen || args.expectedUiGeneration !== String(generation)
+          || args.after !== null || (target !== null && target !== archived?.action)) {
+          throw new Error("Could not read saved history.");
+        }
+        const items = target === null ? auditRecords.slice(0, 1)
+          : [...auditRecords, ...(departureDeletion ? [departureDeletion] : [])];
+        return result(structuredClone({ backend: "text-v2", scope: "selected-shared-history-audit", target, next: null, items }));
+      }
+      return { handled: false };
+    }
     if (command === "resume_session") return result(structuredClone({ backend: "text-v2", servers }));
     if (command === "get_ui_state") return result(ui);
     if (command === "save_ui_state") { ui = String(args.json); return result(null); }

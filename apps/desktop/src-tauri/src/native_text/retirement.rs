@@ -333,6 +333,12 @@ pub(super) async fn older_with_spawn(
     spawn: impl Fn(Task),
 ) -> Result<(), String> {
     #[cfg(any(windows, target_os = "linux"))]
+    state
+        .native_text
+        .archive
+        .retire_before(Some(generation))
+        .await;
+    #[cfg(any(windows, target_os = "linux"))]
     state.native_text.departure.wait_before(generation).await?;
     state
         .native_text

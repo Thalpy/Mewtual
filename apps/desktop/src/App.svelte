@@ -1,6 +1,8 @@
 <script lang="ts">
   import ChatAdminLedger from "./ChatAdminLedger.svelte";
   import NativeTextAudit from "./NativeTextAudit.svelte";
+  import NativeDepartedHistory from "./NativeDepartedHistory.svelte";
+  import { openNativeDepartedArchive, type NativeDepartedArchive } from "./native-text-history.ts";
   import NativeTextFounderRoute from "./NativeTextFounderRoute.svelte";
   import type { LedgerReads } from "./chat-admin-ledger.ts";
   import { memberRole, identityForRoleLabel } from "./member-role.ts";
@@ -1576,6 +1578,8 @@
   let locked = $state(true);
   let passphrase = $state("");
   let unlocking = $state(false);
+  let departedArchiveOffered = $state(false);
+  let departedArchive = $state<NativeDepartedArchive | null>(null);
   // Attempt ownership is separate from UI generation: a successful restore advances
   // the latter, while only the owning authentication may release its busy flag.
   let unlockAttempt = 0;
@@ -1747,7 +1751,7 @@
     if (!locked || unlocking || windowCloseInFlight) return;
     if (!unlockSecret()) return;
     if (!inSetup) {
-      unlock();
+      unlock(unlockSecret(), departedArchiveOffered);
       return;
     }
     if (setupStep === "secret") setupCapture();
@@ -6839,11 +6843,11 @@
     return true;
   }
 
-  async function unlock(secret = unlockSecret()): Promise<{ attempt: number; generation: number } | null> {
+  async function unlock(secret = unlockSecret(), openArchive = false): Promise<{ attempt: number; generation: number } | null> {
     if(uiSessionRetired)return null;
     // Close and unlock are competing generation changes. The close handler sets this before its
     // first await, so an unlock can never reopen native IPC underneath an older close operation.
-    if (!locked || unlocking || windowCloseInFlight || !secret) return null;
+    if (!locked || unlocking || windowCloseInFlight || departedArchive || !secret) return null;
     const attempt = ++unlockAttempt;
     const generation = uiStateLoadGeneration;
     const current = () => attempt === unlockAttempt && generation === uiStateLoadGeneration
@@ -6891,6 +6895,14 @@
       nativeVaultLock.reset();
       // The passphrase is an argument and never a recorded field: invokeDebugged records the
       // command name and its outcome, not what it was called with.
+      if (openArchive) {
+        const archive = await openNativeDepartedArchive(invoke, secret, expectedUiGeneration, current);
+        if (!archive || !current()) return null;
+        abortSummon();
+        clearUnlockEntry();
+        departedArchive = archive;
+        return null;
+      }
       const { value: reloaded } = await invokeDebugged<Reloaded[]>("unlock", { passphrase: secret, expectedUiGeneration });
       if (!current()) return null;
       closeAfterContinuityError = false;
@@ -6905,6 +6917,7 @@
       stopPlayback();
       melodySeq = [];
       if (!restoreReloaded(reloaded)) return null;
+      departedArchiveOffered = false;
       return { attempt, generation: uiStateLoadGeneration };
     } catch (e) {
       if (!current()) return null;
@@ -6912,6 +6925,9 @@
       // `unlock` returns a typed AppError. Stringifying that object produces only
       // "[object Object]"; the shared reader preserves its useful message, code and trace.
       error = vaultUnlockErrorText(e);
+      if (!openArchive && error === "You left this conversation on this device. Its saved chat history is still here.") {
+        departedArchiveOffered = true;
+      }
       return null;
     } finally {
       // The successful restore itself advances UI generation. Ticket ownership,
@@ -6930,6 +6946,7 @@
   // passphrase again. Re-entering calls `unlock`, which no-ops on an already-open vault and hands
   // back the registered servers, so no actor or transport is duplicated.
   function lockScreen(nativeAlreadyLocked = false) {
+    departedArchive = null;
     resetNativeRejoin();
     unlockAttempt += 1;
     unlocking = false;
@@ -27629,7 +27646,11 @@
   {/if}
   {#if locked || changingVaultSecret}
     <div class="start gate" class:setup={inSetup}>
-      {#if vaultExists === null}
+      {#if departedArchive}
+        <NativeDepartedHistory archive={departedArchive}
+          isCurrent={(generation) => departedArchive?.generation === generation && !windowCloseInFlight}
+          onLock={() => lockScreen()} />
+      {:else if vaultExists === null}
         <!-- One frame of nothing beats guessing: showing "unlock" to a new user, or "set up" to
              someone who already has a vault, is worse than a moment of quiet. -->
         {@render brandMark("")}
@@ -28081,9 +28102,15 @@
           </button>
         </div>
       {:else}
-        <button onclick={() => unlock()} disabled={unlocking || !unlockSecret()}>
-          {unlocking ? "Unlocking…" : "Unlock"}
-        </button>
+        {#if departedArchiveOffered}
+          <button onclick={() => unlock(unlockSecret(), true)} disabled={unlocking || !unlockSecret()}>
+            {unlocking ? "Opening…" : "Open saved history"}
+          </button>
+        {:else}
+          <button onclick={() => unlock()} disabled={unlocking || !unlockSecret()}>
+            {unlocking ? "Unlocking…" : "Unlock"}
+          </button>
+        {/if}
       {/if}
       {/if}
     </div>

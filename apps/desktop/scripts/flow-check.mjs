@@ -679,6 +679,46 @@ try {
       const capture = await cdp.send("Page.captureScreenshot", { format: "png" });
       if (capture.result?.data) writeFileSync(new URL(`../../../target/chat-v2-native-${mode}.png`, import.meta.url), Buffer.from(capture.result.data, "base64"));
     }
+  } else if (process.env.FLOW_SCENARIO === "native-text-departed") {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=departed");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async () => {
+      const wait = async (find, label) => {
+        const end = performance.now() + 7000;
+        while (performance.now() < end) {
+          const value = find();
+          if (value) return value;
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw new Error("Saved history flow did not reach " + label);
+      };
+      const gate = () => document.querySelector(".start.gate");
+      const button = (label) => [...(gate()?.querySelectorAll("button") ?? [])]
+        .find(node => !node.disabled && node.textContent.trim() === label);
+      const passphrase = await wait(() => gate()?.querySelector("input[type=password]"), "passphrase");
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(passphrase, "fixture password");
+      passphrase.dispatchEvent(new Event("input", { bubbles: true }));
+      (await wait(() => button("Unlock"), "unlock")).click();
+      (await wait(() => button("Open saved history"), "departure offer")).click();
+      (await wait(() => button("View revisions"), "saved message")).click();
+      const history = await wait(() => {
+        const view = document.querySelector(".departed-history");
+        return view?.textContent.includes("Deletion") && view;
+      }, "signed revisions");
+      const revisions = history.textContent.includes("A retained edit from the same device.");
+      const noComposer = !document.querySelector(".native-saved-chat textarea");
+      return { revisions, noComposer };
+    })()`);
+    failed |= !assertEqual("Departed founder sees saved revisions", result, { revisions: true, noComposer: true });
+    const capture = await cdp.send("Page.captureScreenshot", { format: "png" });
+    if (capture.result?.data) writeFileSync(new URL("../../../target/chat-v2-native-departed.png", import.meta.url), Buffer.from(capture.result.data, "base64"));
+    const locked = await cdp.eval(`(async () => {
+      document.querySelector(".departed-history header button").click();
+      for (let count = 0; count < 30; count++) await Promise.resolve();
+      return !document.querySelector(".departed-history") && !!document.querySelector(".start.gate input[type=password]");
+    })()`);
+    failed |= !assertEqual("Lock clears saved history", locked, true);
   } else if (process.env.FLOW_SCENARIO === "native-text-founder-route") {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
     await cdp.navigate(URL_UNDER_TEST + "&nativeText=joined");

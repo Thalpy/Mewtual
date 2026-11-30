@@ -9,6 +9,8 @@ use catcoms_app::store::{
 use tauri::ipc::{Invoke, InvokeBody};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[cfg(any(windows, target_os = "linux"))]
+mod archive;
 mod boot;
 mod boot_lifetime;
 mod connected;
@@ -59,6 +61,12 @@ pub(super) struct Registry {
     rejoin_files: rejoin::files::Lane,
     #[cfg(any(windows, target_os = "linux"))]
     departure: departure::Lane,
+    #[cfg(any(windows, target_os = "linux"))]
+    archive: archive::Slot,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    archive_before_install: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    archive_before_reply: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(all(test, any(windows, target_os = "linux")))]
     departure_before_admission: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -223,6 +231,12 @@ impl Default for Registry {
             rejoin_files: rejoin::files::Lane::default(),
             #[cfg(any(windows, target_os = "linux"))]
             departure: departure::Lane::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            archive: archive::Slot::default(),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            archive_before_install: StdMutex::new(None),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            archive_before_reply: StdMutex::new(None),
             #[cfg(all(test, any(windows, target_os = "linux")))]
             departure_before_admission: StdMutex::new(None),
             #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -480,6 +494,10 @@ fn router<R: tauri::Runtime>(
         #[cfg(any(windows, target_os = "linux"))]
         if enabled && invoke.message.command() == departure::COMMAND {
             return departure::route(invoke, &spawn);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if enabled && archive::handles(invoke.message.command()) {
+            return archive::route(invoke, &spawn);
         }
         if enabled && membership::handles(invoke.message.command()) {
             return membership::route(invoke, &spawn);

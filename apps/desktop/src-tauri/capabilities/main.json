@@ -22,6 +22,7 @@
     "allow-lock-session",
     "allow-close-vault-window",
     "allow-unlock",
+    "allow-open-departed-chat-archive",
     "allow-default-route-address",
     "allow-get-ui-state",
     "allow-save-ui-state",
@@ -110,6 +111,7 @@
     "allow-get-message-tail",
     "allow-get-messages-by-id",
     "allow-get-message-page",
+    "allow-get-departed-chat-history",
     "allow-get-pinned-messages",
     "allow-get-channel-heads",
 

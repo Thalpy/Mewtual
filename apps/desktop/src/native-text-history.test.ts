@@ -1,7 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
+import { openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
 const item={ordinal:"0",action:"01".repeat(32),signer:"02".repeat(32),channel:"9",presented_ms:"18446744073709551615",status:"pending",body:{kind:"create",text:"original",reply_to:null}};
+test("departed audit binds the original native lock generation and discards late history", async () => {
+  const archive = { generation: "18446744073709551615", canAudit: true };
+  const opened = await openNativeDepartedArchive(async (command, args) => {
+    assert.equal(command, "open_departed_chat_archive");
+    assert.deepEqual(args, { passphrase: "secret", expectedUiGeneration: archive.generation });
+    return archive;
+  }, "secret", archive.generation, () => true);
+  assert.deepEqual(opened, archive);
+  await assert.rejects(openNativeDepartedArchive(async () => ({ ...archive, generation: "12" }),
+    "secret", archive.generation, () => true));
+  assert.equal(await readNativeDepartedArchive(async () => assert.fail("former member audit"),
+    { ...archive, canAudit: false }, null, null, () => true), null);
+  const reply = { backend: "text-v2", scope: "selected-shared-history-audit", target: null, next: null, items: [] };
+  assert.deepEqual(await readNativeDepartedArchive(async (command, args) => {
+    assert.equal(command, "get_departed_chat_history");
+    assert.deepEqual(args, { expectedUiGeneration: archive.generation, target: null, after: null });
+    return reply;
+  }, archive, null, null, () => true), { items: [], next: null });
+  let current = true;
+  assert.equal(await readNativeDepartedArchive(async () => { current = false; return reply; },
+    archive, null, null, () => current), null);
+});
 test("the founder audit reader binds each revision and drops replies for a departed view", async () => {
   const scope = { server: 1, channel: "9", context: "03".repeat(32) };
   const create = { action: item.action, signer: item.signer, original_digest: "04".repeat(32),

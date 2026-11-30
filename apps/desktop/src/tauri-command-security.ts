@@ -24,6 +24,7 @@ export const TAURI_COMMAND_GROUPS = {
     boundary: "Local vault/session state; secrets and filesystem paths must remain native-side.",
     commands: [
       "vault_exists", "resume_session", "lock_session", "close_vault_window", "unlock", "get_ui_state", "save_ui_state",
+      "open_departed_chat_archive",
       // Called from the OS close handler even when the vault gate is already visible. It does not
       // bypass the session boundary: native code unconditionally closes that boundary under the
       // commit mutex before it may destroy the sole main webview. A first continuity error defers
@@ -162,6 +163,7 @@ export const TAURI_COMMAND_GROUPS = {
       // A bounded, contiguous slice of one channel around an anchor (tail / message id / index),
       // with per-row reply context: the paged replacement for reading the whole log.
       "get_message_page",
+      "get_departed_chat_history",
       // The pinned rows of one channel by name, so a paged client need not scan for the flag.
       "get_pinned_messages",
       // Counts and timestamps only, no message text: the projection unread badges are rebuilt

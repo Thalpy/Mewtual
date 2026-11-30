@@ -1137,7 +1137,7 @@ struct AuditPage<'a> {
     items: Option<Vec<AuditRecord<'a>>>,
 }
 
-fn serialize_audit(
+pub(super) fn serialize_audit(
     audit: &NativeTextFounderAudit,
     target: Option<ActionId>,
 ) -> Result<String, String> {

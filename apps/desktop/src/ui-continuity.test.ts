@@ -115,7 +115,7 @@ test("ordinary window close awaits the native final vault snapshot before destru
 
 test("the vault gate renders a typed unlock refusal instead of object Object", () => {
   const source = readFileSync(fileURLToPath(new URL("./App.svelte", import.meta.url)), "utf8");
-  const start = source.indexOf("async function unlock(secret = unlockSecret())");
+  const start = source.indexOf("async function unlock(secret = unlockSecret(),");
   const end = source.indexOf("// Ctrl+L: drop back", start);
   assert.ok(start >= 0 && end > start);
   const unlock = source.slice(start, end);

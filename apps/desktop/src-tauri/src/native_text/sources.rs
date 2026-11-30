@@ -661,6 +661,8 @@ pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Re
     // All callers of this function have admitted irreversible whole-close.
     // Even the first fallible cached lookup must leave that fence published.
     controller.boot.close();
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.archive.retire_before(None).await;
     state.native_text.rejoin_operation.close();
     {
         let store = state.store.lock().await;

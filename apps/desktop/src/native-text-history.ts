@@ -93,6 +93,36 @@ export function decodeNativeReceived(
 
 export type NativeHistoryTarget = { server: number; channel: string; context: string };
 type NativeInvoke = (command: string, args: Record<string, unknown>) => Promise<unknown>;
+export type NativeDepartedArchive = { generation: string; canAudit: boolean };
+
+export async function openNativeDepartedArchive(
+  invoke: NativeInvoke,
+  passphrase: string,
+  generation: string,
+  current: () => boolean,
+): Promise<NativeDepartedArchive | null> {
+  if (!current()) return null;
+  const raw = await invoke("open_departed_chat_archive", { passphrase, expectedUiGeneration: generation });
+  if (!current()) return null;
+  const result = object(raw);
+  fields(result, ["generation", "canAudit"]);
+  if (decimal(result.generation) !== generation || typeof result.canAudit !== "boolean") return fail();
+  return { generation, canAudit: result.canAudit };
+}
+
+export async function readNativeDepartedArchive(
+  invoke: NativeInvoke,
+  archive: NativeDepartedArchive,
+  action: string | null,
+  after: string | null,
+  current: () => boolean,
+): Promise<NativeAuditPage | null> {
+  if (!archive.canAudit || !current()) return null;
+  const raw = await invoke("get_departed_chat_history", {
+    expectedUiGeneration: archive.generation, target: action, after,
+  });
+  return current() ? decodeAuditPage(raw, action, after) : null;
+}
 
 export async function readNativeAudit(
   invoke: NativeInvoke,
@@ -107,6 +137,10 @@ export async function readNativeAudit(
     auditAction: action, auditAfter: after, limit: 8,
   });
   if (!current()) return null;
+  return decodeAuditPage(raw, action, after);
+}
+
+function decodeAuditPage(raw: unknown, action: string | null, after: string | null): NativeAuditPage {
   const result = object(raw);
   fields(result, ["backend", "scope", "target", "next", "items"]);
   if (result.backend !== "text-v2" || result.scope !== "selected-shared-history-audit"
