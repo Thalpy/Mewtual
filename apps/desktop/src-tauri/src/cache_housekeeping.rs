@@ -549,7 +549,7 @@ pub(super) async fn sweep_leaving(state: &AppState, generation: Option<u64>) {
 }
 
 /// Take the cleanup claim for `server`'s group while the server is still registered and running,
-/// before `leave_server` stops it. `None` only when the server is not registered. Waits while
+/// before `leave_server` stops it. Returns `None` when there is no legacy row. Waits while
 /// another leave holds the claim: a concurrent leave of the same server, or of an alias row (the
 /// sweep never claims a group a registered server uses). The claim is taken even when an alias
 /// shares the group; `leave_server` drops it after removing the row if an alias still remains.

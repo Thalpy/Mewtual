@@ -31,14 +31,18 @@ pub(super) async fn stop_server(
     server: u64,
     clock: &dyn Clock,
 ) -> Result<Option<StoppedServer>, String> {
-    let Some((actor, instance)) = state
-        .servers
-        .lock()
-        .await
-        .legacy(&server)
-        .map(|entry| (entry.actor.clone(), entry.instance))
-    else {
-        return Ok(None);
+    let (actor, instance) = {
+        let table = state.servers.lock().await;
+        if table.native(&server).is_some() {
+            // The native admission still exists on disk. An empty legacy
+            // result would make the renderer hide a row that cold startup
+            // will reopen.
+            return Err("Leaving this Chat V2 server is currently unavailable.".into());
+        }
+        let Some(entry) = table.legacy(&server) else {
+            return Ok(None);
+        };
+        (entry.actor.clone(), entry.instance)
     };
     tokio::select! {
         biased;

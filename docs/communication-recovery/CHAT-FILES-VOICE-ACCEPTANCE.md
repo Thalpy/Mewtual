@@ -115,6 +115,12 @@ the founder's idle outbox scheduling change.
   verified its files byte for byte. The candidate reopened the same vault
   alone and verified the exact signed originals and deletion projection.
   [Populated rollback results](https://github.com/Thalpy/Mewtual/actions/runs/46342010856).
+- At `fd283d70`, the focused governing lane passed on Linux and Windows.
+  The same row turn accepted three identical TCP requests. After the
+  first connection closed, both survivors selected the signed successor
+  through their own replies. The Windows Net test also held four queue
+  positions and verified that a different request kept its FIFO place.
+  [Native governing results](https://github.com/Thalpy/Mewtual/actions/runs/46345148299).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version network evidence and independent two-device

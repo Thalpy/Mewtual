@@ -29,6 +29,30 @@ struct Desktop {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn legacy_leave_refuses_a_live_native_text_row() {
+    let root = tempfile::tempdir().unwrap();
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, "Original native row");
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let server = founder.row["server"].as_u64().unwrap();
+    let state = founder.app.state::<AppState>();
+    assert!(matches!(
+        crate::leaving::stop_server(&state, server, &SystemClock).await,
+        Err(error) if error == "Leaving this Chat V2 server is currently unavailable."
+    ));
+    assert!(state.servers.lock().await.native(&server).is_some());
+    founder
+        .save(
+            "send_message",
+            2,
+            json!({"text": "The original row still saves", "replyTo": null}),
+        )
+        .await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     let root = tempfile::tempdir().unwrap();
     let group = "Original history row custody";

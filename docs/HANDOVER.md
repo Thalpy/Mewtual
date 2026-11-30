@@ -1,5 +1,14 @@
 # Mewtual; Handover
 
+## Native Text V2 Leave
+
+On a mounted native Text V2 row, the legacy Leave command now refuses.
+An empty success would hide a row that cold startup can still reopen.
+The Windows regression kept the original row, saved a message on it, and
+closed the vault through the normal sealed path. Voluntary Leave still
+needs a durable local admission closure. The authenticated founder Remove
+and rejoin paths continue to use their original signed governing records.
+
 ## Cold founder ordinary saves before the first Add
 
 The reopened founder selects epoch zero from the original held promoted
