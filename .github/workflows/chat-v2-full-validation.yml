@@ -178,7 +178,7 @@ jobs:
             local_departure mounted_join_review_selected_cut_reopens_same_original_without_a_live_row \
             | tee root-local-departure.log
           grep -F 'test result: ok. 17 passed; 0 failed; 0 ignored;' root-local-departure.log
-      - name: Check original joined gossip frame and private stage
+      - name: Check original joined gossip frame, private stage and paid ancestry
         if: inputs.scope == 'root-chat-gates'
         shell: bash
         run: |
@@ -186,8 +186,9 @@ jobs:
           cargo test --locked -p catcoms-app --all-features --lib -- --exact --test-threads=1 \
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_join_request_uses_the_original_native_command_and_retains_its_pending \
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_joined_replacement_ledger_restores_both_selected_parents \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_history_discovers_disconnected_originals_and_covers_their_archive \
             | tee root-live-private-stage.log
-          grep -F 'test result: ok. 2 passed; 0 failed; 0 ignored;' root-live-private-stage.log
+          grep -F 'test result: ok. 3 passed; 0 failed; 0 ignored;' root-live-private-stage.log
       - name: Check original route custody and collection regressions
         if: inputs.scope != 'root-chat-gates'
         run: >-

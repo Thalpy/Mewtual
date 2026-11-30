@@ -17,6 +17,12 @@ On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
 across replay turns. Once the response is staged, the original row permit
 covers one fresh App capture and one bounded ancestry or selection slice.
+A paid own-outbox original can run its first read-only ancestor slice
+while staging still holds the checked registry. A selected archive miss
+keeps that exact ancestor for the normal continuation, which can consult
+the local outbox. The cached slice result is available after the registry
+recheck and remains scoped to the original reply and deadline. The final
+selector independently proves durable ancestry before writing.
 A busy or incomplete slice yields the same paid stage and its original
 deadline for the next turn. Catalogue maintenance backs off when it cannot acquire the row
 and continues any partial batch that made progress. The desktop worker

@@ -780,7 +780,9 @@ impl LocalHistoryDependencyReplay {
         ),
         work: usize,
         archive: (&ServerStore, SharedHistoryScope),
-        mut saved_dependency: impl FnMut(ActionId) -> Result<Option<MemberSavedOriginal>, Refusal>,
+        mut saved_dependency: Option<
+            impl FnMut(ActionId) -> Result<Option<MemberSavedOriginal>, Refusal>,
+        >,
         mut require_current: impl FnMut() -> Result<(), Refusal>,
     ) -> Result<bool, Refusal> {
         let mut reads = 0;
@@ -798,15 +800,29 @@ impl LocalHistoryDependencyReplay {
             }
             reads += 1;
             self.reads += 1;
-            let Some(status) = replay_local_member_original(
+            let mut needs_outbox = false;
+            let status = replay_local_member_original(
                 id,
                 (verifier, retired, ledger, view),
                 work,
                 archive,
-                &mut saved_dependency,
+                &mut |dependency| {
+                    if let Some(read) = saved_dependency.as_mut() {
+                        return read(dependency);
+                    }
+                    needs_outbox = true;
+                    Ok(None)
+                },
                 &mut require_current,
-            )?
-            else {
+            )?;
+            if needs_outbox {
+                // The initial held stage cannot reconcile outbox WALs.
+                // Leave this exact ancestor on the stack for the normal
+                // checked slice. No outbox read or replay was attempted.
+                self.reads -= 1;
+                return Ok(false);
+            }
+            let Some(status) = status else {
                 require_current()?;
                 self.exact_miss = Some(id);
                 return Err(Refusal::Unavailable);

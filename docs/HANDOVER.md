@@ -16,6 +16,9 @@ The earlier Windows scale runs reached the same warm Join twice, with
 other local work between the attempts. The 20-member run spent 4.7 seconds
 there and the 50-member run spent 4.6 seconds there. There are no changes
 to the Join cutoffs. Scale acceptance is pending at the revised head.
+The exact TCP regression passed on Linux and Windows at `592f15fc`. It
+expired the first reply, queued an older row waiter, and admitted the
+byte-identical Welcome before yielding the row to that waiter.
 
 
 ## Native Text V2 recovery after gossip loss
@@ -54,6 +57,15 @@ expected signed history. The test passed on Windows. Native scale traces
 now record the local queue, request and reply-open times separately.
 
 ## Nested signed history through another member
+
+On a paid own-outbox reply, staging can read one bounded slice of its
+ancestors from the selected local archive under the same checked receiver.
+It keeps the result private until the original file proof succeeds.
+An archive miss yields the same paid stage to the normal outbox-aware
+continuation, with the exact ancestor still pending. Final selection takes
+its own native row capture and independently proves durable ancestry.
+This removes a duplicate registry and membership read on the common path
+where earlier originals in the sweep are already selected.
 
 The worker can hold one already staged archive original while it retrieves
 the missing parent. It resumes that same original through the existing

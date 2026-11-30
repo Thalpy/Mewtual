@@ -5397,19 +5397,78 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         tokio::join!(exchange.receive(), serve(&mut service, &mut history_rng))
                     }).await.unwrap();
                     served.unwrap();
-                    let mut stage = third_row()
-                        .prepare_discovered_archive(
-                            &third_selection, reply.unwrap(), fresh.clone(),
-                        )
-                        .unwrap()
-                        .unwrap();
+                    let reply = reply.unwrap();
+                    let mut stage = if entry.action == deepest {
+                        use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                        let deadline_checks = std::cell::Cell::new(0);
+                        let expired = || {
+                            deadline_checks.set(deadline_checks.get() + 1);
+                            false
+                        };
+                        let mut expired_stage = third_row()
+                            .prepare_parked_discovered_archive_with_local_ancestry(
+                                &third_selection, &reply, fresh.clone(), &mut third_rng, expired,
+                            ).unwrap().unwrap();
+                        assert_eq!(deadline_checks.get(), 1);
+                        assert_eq!(
+                            third_row().advance_discovered_archive(&mut expired_stage, &fresh, &mut third_rng),
+                            Err(V2MemberSaveRefusal::Cancelled),
+                        );
+                        assert_eq!(
+                            third_row().select_discovered_archive_with_admission(
+                                &expired_stage, &fresh, &mut third_rng,
+                                || panic!("expired ancestry must not admit a write"),
+                            ),
+                            Err(V2MemberSaveRefusal::Unavailable),
+                        );
+                        drop(expired_stage);
+                        refuse_late_history_replacement(&mut || third_row()
+                            .prepare_parked_discovered_archive_with_local_ancestry(
+                                &third_selection, &reply, fresh.clone(), &mut third_rng, || true,
+                            ).map(|_| ()));
+                        assert!(third_row().selected_discovered_target(
+                            &third_selection, &page, entry.action, &fresh,
+                        ).unwrap().is_none());
+                        // A refused ordinary slice can still change its
+                        // scratch state. Exercise that case on a different
+                        // stage so it cannot help the actual fused replay.
+                        let mut rejected = third_row().prepare_parked_discovered_archive(
+                            &third_selection, &reply, fresh.clone(),
+                        ).unwrap().unwrap();
+                        assert!(!third_row().advance_discovered_archive(&mut rejected, &fresh, &mut third_rng).unwrap());
+                        refuse_late_history_replacement(&mut || third_row()
+                            .advance_discovered_archive(&mut rejected, &fresh, &mut third_rng)
+                            .map(|_| ()));
+                        assert!(rejected.missing_archive_dependency().is_none());
+                        assert_eq!(
+                            third_row().select_discovered_archive_with_admission(
+                                &rejected, &fresh, &mut third_rng,
+                                || panic!("an unverified advance must never admit a write"),
+                            ),
+                            Err(V2MemberSaveRefusal::Unavailable),
+                        );
+                        drop(rejected);
+                        let mut stage = third_row()
+                            .prepare_parked_discovered_archive_with_local_ancestry(
+                                &third_selection, &reply, fresh.clone(), &mut third_rng, || true,
+                            ).unwrap().unwrap();
+                        let (ready, reopened) = MetadataWork::after_joined_inventory_read_for_test(
+                            Box::new(|| {}),
+                            || third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng),
+                        );
+                        assert!(!reopened, "the original scratch slice does not reopen the registry");
+                        assert_eq!(ready, Ok(false), "the first bounded slice yields for the deeper chain");
+                        stage
+                    } else {
+                        third_row().prepare_discovered_archive(
+                            &third_selection, reply, fresh.clone(),
+                        ).unwrap().unwrap()
+                    };
                     let saved = recovered_row()
                         .read_member_dependency(&selection, channel, entry.action, &fresh, &mut history_rng)
                         .unwrap().unwrap();
                     assert_eq!(stage.original_digest_for_test(), blake3::hash(saved.original_bytes()));
-                    let ready = third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng).unwrap();
                     if entry.action == deepest {
-                        assert!(!ready, "five nested replies must yield after one local slice");
                         assert_eq!(
                             third_row().select_discovered_archive_with_admission(
                                 &stage,
@@ -5425,21 +5484,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             third_row().advance_discovered_archive(&mut stage, &cancelled, &mut third_rng),
                             Err(V2MemberSaveRefusal::Stale),
                         );
-                        refuse_late_history_replacement(&mut || third_row()
-                            .advance_discovered_archive(&mut stage, &fresh, &mut third_rng)
-                            .map(|_| ()));
-                        assert!(stage.missing_archive_dependency().is_none());
-                        assert_eq!(
-                            third_row().select_discovered_archive_with_admission(
-                                &stage,
-                                &fresh,
-                                &mut third_rng,
-                                || panic!("an unverified advance must never admit a write"),
-                            ),
-                            Err(V2MemberSaveRefusal::Unavailable),
-                        );
                         assert!(third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng).unwrap(),
-                            "the already paid local continuation must finish without fetching again");
+                            "the initial held slice and this continuation complete the same paid chain");
                         let mut reached = false;
                         assert_eq!(
                             third_row().select_discovered_archive_with_admission(
@@ -5461,7 +5507,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                             None,
                         );
                     } else {
-                        assert!(ready);
+                        assert!(third_row().advance_discovered_archive(&mut stage, &fresh, &mut third_rng).unwrap());
                     }
                     assert!(third_row()
                         .select_discovered_archive(&stage, &fresh, &mut third_rng)

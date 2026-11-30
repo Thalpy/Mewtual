@@ -96,6 +96,13 @@ temporary passive proof on the original attached native actor. The native
 Source binds the contact Admission and original authenticated peer lifetime
 into admission and revocation. The service reads one
 paid window and excludes other channels, Admissions and Held originals.
+Staging a paid own-outbox reply can also read one bounded slice of the
+selected local ancestry. The first-admission path holds and rechecks its
+original registry files before releasing the private result. Rejoined rows
+revalidate their full registration around the read. An archive miss leaves
+the original ancestor pending. Any outbox
+lookup that can settle an earlier WAL runs on the normal checked continuation.
+Selection still requires fresh native admission and a full durable proof.
 The separate outbound governing slot leaves incoming per-peer and process
 limits shared with ordinary requests. The responder still checks the
 original request, governing proof and selected parent.

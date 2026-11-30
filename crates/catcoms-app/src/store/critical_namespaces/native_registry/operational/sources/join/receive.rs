@@ -459,7 +459,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     LedgerRegistryProof::Full,
                 ),
                 |_| Ok(Some(())),
-                |source, ledger, view, ()| match source.replay_archived_target(
+                |source, ledger, view, (), _| match source.replay_archived_target(
                     ledger,
                     view,
                     create,
@@ -639,7 +639,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             channel,
             (caller, ReceiverView::Live, LedgerRegistryProof::Full),
             |_| Ok(Some(())),
-            |_, _, _, ()| Ok(()),
+            |_, _, _, (), _| Ok(()),
         )?
         .map(|(ledger, ())| ledger)
         .ok_or(V2MemberSaveRefusal::Unavailable)
@@ -656,6 +656,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             &mut ChatLedger,
             &ProjectionView,
             T,
+            &dyn Fn() -> Result<(), V2MemberSaveRefusal>,
         ) -> Result<U, V2MemberSaveRefusal>,
     ) -> Result<Option<(NativeTextJoinedMemberLedger, U)>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
@@ -677,7 +678,28 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .metadata
                     .authentication_negative()
                     .map_err(|_| Refusal::Unavailable)?;
-                let result = populate(&source, &mut paid.ledger, &paid.view, original)?;
+                // The publication invocation has no external owner until
+                // this held read succeeds. Inside it, check the same live
+                // command, authentication and MLS/row negatives directly.
+                let require_current = || {
+                    self.original
+                        .require_current(&caller)
+                        .map_err(|_| Refusal::Cancelled)?;
+                    if !selection.is_current_cached()
+                        || !authentication.is_live_cached()
+                        || !observed.is_current_cached()
+                    {
+                        return Err(Refusal::Stale);
+                    }
+                    Ok(())
+                };
+                let result = populate(
+                    &source,
+                    &mut paid.ledger,
+                    &paid.view,
+                    original,
+                    &require_current,
+                )?;
                 let PaidReceiverLedger { view, ledger, fee } = paid;
                 Ok(Some((view, ledger, observed, authentication, result, fee)))
             })

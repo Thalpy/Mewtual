@@ -118,6 +118,7 @@ pub struct NativeTextJoinedArchiveReplay {
     ledger: NativeTextJoinedMemberLedger,
     original: NativeTextJoinedReceivedOriginal,
     dependencies: Option<LocalHistoryDependencyReplay>,
+    initial_advance: Option<Result<bool, V2MemberSaveRefusal>>,
     archive_page: Option<Arc<ArchivePageProof>>,
     _fee: CatalogReadReservation,
 }
@@ -585,6 +586,36 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         response: &NativeTextJoinedDependencyResponse,
         caller: RequestCancellation,
     ) -> Result<Option<NativeTextJoinedArchiveReplay>, V2MemberSaveRefusal> {
+        self.prepare_discovered_archive_inner(selection, response, caller, None)
+    }
+
+    /// Try one bounded selected-archive ancestry slice for an offered
+    /// own-outbox original while its exact receiver is still held. Any
+    /// ancestor requiring an outbox read yields to the regular continuation.
+    /// A fresh selection must still recheck every durable dependency.
+    pub fn prepare_parked_discovered_archive_with_local_ancestry(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        response: &NativeTextJoinedDependencyResponse,
+        caller: RequestCancellation,
+        rng: &mut R,
+        within_deadline: impl Fn() -> bool,
+    ) -> Result<Option<NativeTextJoinedArchiveReplay>, V2MemberSaveRefusal> {
+        let initial = matches!(
+            &response.provenance,
+            DependencyProvenance::ApprovedAuthor(_)
+        )
+        .then_some((rng, &within_deadline as &dyn Fn() -> bool));
+        self.prepare_discovered_archive_inner(selection, response, caller, initial)
+    }
+
+    fn prepare_discovered_archive_inner(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        response: &NativeTextJoinedDependencyResponse,
+        caller: RequestCancellation,
+        initial: Option<(&mut R, &dyn Fn() -> bool)>,
+    ) -> Result<Option<NativeTextJoinedArchiveReplay>, V2MemberSaveRefusal> {
         use catcoms_replication::chat::ActionState;
         use V2MemberSaveRefusal as Refusal;
         if matches!(&response.provenance, DependencyProvenance::Direct) {
@@ -603,49 +634,77 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 Ok(())
             }
         };
-        let Some((ledger, (original, dependencies, fee))) = self.prepare_member_ledger_with(
-            selection,
-            channel,
-            (
-                caller.clone(),
-                ReceiverView::Live,
-                LedgerRegistryProof::Held,
-            ),
-            |source| source.open_dependency_reply(selection, response),
-            |source, ledger, view, original| {
-                require_current(&original)?;
-                let verifier = source
-                    .prefix
-                    .selected_member_verifier()
-                    .map_err(|_| Refusal::Unavailable)?;
-                let fee = source
-                    .metadata
-                    .reserve_join_node(HISTORY_REPLAY_FEE)
-                    .map_err(|_| Refusal::Busy)?;
-                let retired = source
-                    .prefix
-                    .retired_history_data()
-                    .iter()
-                    .collect::<Vec<_>>();
-                let status = original
-                    .opened
-                    .apply_with_local_ancestry(
-                        (verifier, &retired),
-                        (ledger, view),
-                        RECEIVE_WORK,
-                        false,
-                    )
-                    .map_err(|_| Refusal::Failed)?;
-                let dependencies = match status {
-                    V2OrdinaryReceiveStatus::WaitingForDependencies(missing) => {
-                        Some(LocalHistoryDependencyReplay::new(missing)?)
+        let Some((ledger, (original, dependencies, initial_advance, fee))) = self
+            .prepare_member_ledger_with(
+                selection,
+                channel,
+                (
+                    caller.clone(),
+                    ReceiverView::Live,
+                    LedgerRegistryProof::Held,
+                ),
+                |source| source.open_dependency_reply(selection, response),
+                |source, ledger, view, original, require_receiver| {
+                    require_current(&original)?;
+                    let verifier = source
+                        .prefix
+                        .selected_member_verifier()
+                        .map_err(|_| Refusal::Unavailable)?;
+                    let fee = source
+                        .metadata
+                        .reserve_join_node(HISTORY_REPLAY_FEE)
+                        .map_err(|_| Refusal::Busy)?;
+                    let retired = source
+                        .prefix
+                        .retired_history_data()
+                        .iter()
+                        .collect::<Vec<_>>();
+                    let status = original
+                        .opened
+                        .apply_with_local_ancestry(
+                            (verifier, &retired),
+                            (ledger, view),
+                            RECEIVE_WORK,
+                            false,
+                        )
+                        .map_err(|_| Refusal::Failed)?;
+                    let mut dependencies = match status {
+                        V2OrdinaryReceiveStatus::WaitingForDependencies(missing) => {
+                            Some(LocalHistoryDependencyReplay::new(missing)?)
+                        }
+                        V2OrdinaryReceiveStatus::Retained(ActionState::Valid) => None,
+                        V2OrdinaryReceiveStatus::Retained(_) => return Err(Refusal::Failed),
+                    };
+                    let initial_advance =
+                        if let (Some(dependencies), Some((rng, within_deadline))) =
+                            (dependencies.as_mut(), initial)
+                        {
+                            let require_current = || {
+                                if !within_deadline() {
+                                    return Err(Refusal::Cancelled);
+                                }
+                                require_receiver()?;
+                                require_current(&original)
+                            };
+                            Some(advance_local_archive_dependencies(
+                                source,
+                                &original,
+                                (dependencies, ledger, view),
+                                (false, false),
+                                rng,
+                                require_current,
+                            ))
+                        } else {
+                            None
+                        };
+                    if matches!(initial_advance, Some(Ok(true))) {
+                        dependencies = None;
                     }
-                    V2OrdinaryReceiveStatus::Retained(ActionState::Valid) => None,
-                    V2OrdinaryReceiveStatus::Retained(_) => return Err(Refusal::Failed),
-                };
-                Ok((original, dependencies, fee))
-            },
-        )?
+                    // Scratch results stay private until the original held
+                    // registry and the current App command have passed again.
+                    Ok((original, dependencies, initial_advance, fee))
+                },
+            )?
         else {
             response.require_original_selection(selection)?;
             return Ok(None);
@@ -655,6 +714,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             ledger,
             original,
             dependencies,
+            initial_advance,
             archive_page,
             _fee: fee,
         }))
@@ -668,12 +728,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<bool, V2MemberSaveRefusal> {
-        use catcoms_replication::chat::ActionState;
         use V2MemberSaveRefusal as Refusal;
         let NativeTextJoinedArchiveReplay {
             ledger,
             original,
             dependencies,
+            initial_advance,
             archive_page,
             ..
         } = replay;
@@ -688,6 +748,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             }
             Ok(())
         };
+        if let Some(initial) = initial_advance.take() {
+            require_current()?;
+            return initial;
+        }
         let Some(ancestors) = dependencies.as_mut() else {
             require_current()?;
             return Ok(true);
@@ -700,47 +764,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         // scratch ledger. Keep the authenticated A1 registry files held
         // through it. The writer still takes its own checked custody.
         let ready = self.with_held_registry_receiver(selection, caller, |source| {
-            if archive_page.is_some()
-                && !source
-                    .store
-                    .has_mounted_shared_history()
-                    .map_err(|_| Refusal::Busy)?
-            {
-                return Err(Refusal::Unavailable);
-            }
-            let verifier = source
-                .prefix
-                .selected_member_verifier()
-                .map_err(|_| Refusal::Unavailable)?;
-            let channel = ledger.ledger.realm().channel();
-            let retired = source
-                .prefix
-                .retired_history_data()
-                .iter()
-                .collect::<Vec<_>>();
-            if !ancestors.advance(
-                (verifier, &retired, &mut ledger.ledger, &ledger.view),
-                RECEIVE_WORK,
-                (source.store, source.history_scope(channel)),
-                |id| source.read_dependency(channel, id, rng),
+            advance_local_archive_dependencies(
+                &source,
+                original,
+                (ancestors, &mut ledger.ledger, &ledger.view),
+                (archive_page.is_some(), true),
+                rng,
                 require_current,
-            )? {
-                return Ok(false);
-            }
-            let status = original
-                .opened
-                .apply_with_local_ancestry(
-                    (verifier, &retired),
-                    (&mut ledger.ledger, &ledger.view),
-                    RECEIVE_WORK,
-                    false,
-                )
-                .map_err(|_| Refusal::Failed)?;
-            if status != V2OrdinaryReceiveStatus::Retained(ActionState::Valid) {
-                return Err(Refusal::Unavailable);
-            }
-            require_current()?;
-            Ok(true)
+            )
         })?;
         if ready {
             *dependencies = None;
@@ -1027,6 +1058,58 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             invocation,
         )
     }
+}
+
+fn advance_local_archive_dependencies<R: CryptoRngCore>(
+    source: &ReceiverSource<'_, R>,
+    original: &NativeTextJoinedReceivedOriginal,
+    (ancestors, ledger, view): (
+        &mut LocalHistoryDependencyReplay,
+        &mut ChatLedger,
+        &ProjectionView,
+    ),
+    (require_archive, read_outbox): (bool, bool),
+    rng: &mut impl CryptoRngCore,
+    require_current: impl Fn() -> Result<(), V2MemberSaveRefusal>,
+) -> Result<bool, V2MemberSaveRefusal> {
+    use catcoms_replication::chat::ActionState;
+    use V2MemberSaveRefusal as Refusal;
+    if require_archive
+        && !source
+            .store
+            .has_mounted_shared_history()
+            .map_err(|_| Refusal::Busy)?
+    {
+        return Err(Refusal::Unavailable);
+    }
+    let verifier = source
+        .prefix
+        .selected_member_verifier()
+        .map_err(|_| Refusal::Unavailable)?;
+    let channel = ledger.realm().channel();
+    let retired = source
+        .prefix
+        .retired_history_data()
+        .iter()
+        .collect::<Vec<_>>();
+    if !ancestors.advance(
+        (verifier, &retired, ledger, view),
+        RECEIVE_WORK,
+        (source.store, source.history_scope(channel)),
+        read_outbox.then_some(|id| source.read_dependency(channel, id, rng)),
+        &require_current,
+    )? {
+        return Ok(false);
+    }
+    let status = original
+        .opened
+        .apply_with_local_ancestry((verifier, &retired), (ledger, view), RECEIVE_WORK, false)
+        .map_err(|_| Refusal::Failed)?;
+    if status != V2OrdinaryReceiveStatus::Retained(ActionState::Valid) {
+        return Err(Refusal::Unavailable);
+    }
+    require_current()?;
+    Ok(true)
 }
 
 impl<R: CryptoRngCore> ReceiverSource<'_, R> {

@@ -1643,7 +1643,14 @@ fn stage_parked_reply(
     let ParkedWork::Reply { response, expected } = &work.work else {
         unreachable!("staging requires the retained wire response");
     };
-    let replay = match original.prepare_parked_discovered_archive(row, response, scope) {
+    let deadline = work.deadline;
+    let replay = match original.prepare_parked_discovered_archive_with_local_ancestry(
+        row,
+        response,
+        scope,
+        &mut OsCryptoRng,
+        || SystemClock.monotonic_ms() < deadline,
+    ) {
         Ok(Some(replay)) => replay,
         Ok(None) => return Some(ReplayOutcome::Empty),
         Err(V2MemberSaveRefusal::Busy) => return None,
