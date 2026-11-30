@@ -265,15 +265,48 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
     /// Its caller has already fenced the actual UI generation. No entries lock,
     /// RT owner/issuer lookup, payment release, SDK call or IO occurs here.
     pub fn capture_retirement(&self) -> NativeTextSourceRetirementPreparation<T, R> {
+        self.close_for_retirement();
+        self.retirement_capture(self.claim_retirement())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn capture_departure_retirement(
+        &self,
+        command: &NativeTextSourceCommand,
+        row_is_live: impl FnOnce() -> bool,
+    ) -> Result<NativeTextSourceRetirementPreparation<T, R>, AppError> {
+        let ack = self
+            .claim_retirement()
+            .ok_or(AppError::ChatV2RegistryBusy)?;
+        // A concurrent whole retirement or UI generation change must refuse
+        // before this invocation fences a live source. Native separately
+        // arbitrates its detached job against whole-vault shutdown.
+        self.require_command(command)?;
+        if !row_is_live() {
+            return Err(refused());
+        }
+        self.close_for_retirement();
+        Ok(self.retirement_capture(Some(ack)))
+    }
+
+    fn close_for_retirement(&self) {
         self.scope.close_first();
         self.retirement.close_preparations();
         self.pending_join.close_keys();
-        let ack = self
-            .retirement
+    }
+
+    fn claim_retirement(&self) -> Option<CaptureAck> {
+        self.retirement
             .captured
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
-            .map(|_| CaptureAck(self.retirement.clone()));
+            .map(|_| CaptureAck(self.retirement.clone()))
+    }
+
+    fn retirement_capture(
+        &self,
+        ack: Option<CaptureAck>,
+    ) -> NativeTextSourceRetirementPreparation<T, R> {
         NativeTextSourceRetirementPreparation {
             book: Arc::downgrade(&self.entries),
             #[cfg(test)]
@@ -292,6 +325,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSourceRetirementPreparation<T
     /// directly to the worker; lost finish/reply cannot briefly admit a second.
     pub fn finish(
         mut self,
+    ) -> Result<NativeTextSourceRetirement<T, R>, NativeTextSourceRetirementRefusal> {
+        self.finish_retained()
+    }
+
+    pub(super) fn finish_retained(
+        &mut self,
     ) -> Result<NativeTextSourceRetirement<T, R>, NativeTextSourceRetirementRefusal> {
         use NativeTextSourceRetirementRefusal as Error;
         if self.ack.is_none() {
@@ -327,6 +366,46 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSourceRetirementPreparation<T
 }
 
 impl<T: MeshTransport, R: CryptoRngCore> NativeTextSourceRetirement<T, R> {
+    /// Advance the original drain and commit one prepared local departure.
+    /// None keeps the same preparation and retirement for a later pass. Once
+    /// the commit cut is entered the plan is spent, even on error. Any files
+    /// after an ambiguous write are reconciled only by the original cold opener.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn try_commit_local_departure(
+        &mut self,
+        prepared: &mut Option<NativeTextPreparedLocalDeparture>,
+    ) -> Result<Option<NativeTextLocalDepartureReceipt>, AppError> {
+        let original = prepared.as_ref().ok_or_else(refused)?;
+        if !original.is_for(&self._ack.0) {
+            return Err(refused());
+        }
+        if self.try_retire().map_err(|_| refused())? == NativeTextSourceRetirementStatus::Pending {
+            return Ok(None);
+        }
+        let Some(metadata) = original.work().metadata() else {
+            return if original.work().is_live_cached() {
+                Ok(None)
+            } else {
+                Err(refused())
+            };
+        };
+        let mut entered = false;
+        let result = metadata.local_departure(|store| {
+            entered = true;
+            original.commit(store)?;
+            Ok(NativeTextLocalDepartureReceipt::new(original.row_data()))
+        });
+        drop(metadata);
+        if entered {
+            // Drop the independently paid proof and physical handle outside
+            // the metadata/cell and catalog writer guards.
+            drop(prepared.take());
+        } else if matches!(&result, Err(AppError::ChatV2RegistryBusy)) {
+            return Ok(None);
+        }
+        result.map(Some)
+    }
+
     /// Make one bounded pass over original rows. SDK/transport destruction and
     /// any admitted finite SDK close work execute outside every control writer.
     /// Pending preserves the same partial SDK state for another pass; there is

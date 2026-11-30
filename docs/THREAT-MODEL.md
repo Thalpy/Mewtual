@@ -6,8 +6,12 @@ registry. It selects the closure only for the matching original founder
 or first joined row. It retains the exact encrypted predecessor and
 archive. Ambiguous files are preserved and startup refuses. A local
 departure supplies no governing membership evidence, transport authority,
-or authorization to read the retained history. The live Leave producer
-and departed-vault audit route are still pending.
+or authorization to read the retained history. The App prepares one claim
+for a supported original live row and consumes that preparation into
+an admitted job under the original UI and row fence. The job commits
+only after the original source drains. A failed storage cut requires
+cold reconciliation. Native UI coordination and departed-vault audit
+remain separate.
 
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,

@@ -150,7 +150,9 @@ impl V2GovernanceLayoutPolicy {
     pub(in crate::store::critical_namespaces) fn for_native(
         current: current_layout::V2CurrentLayoutPolicy,
     ) -> Result<Self, AppError> {
-        let mut policy = Self::new(current, codec::PERSISTENT_MINIMUM)?;
+        // Local departure keeps one additional original encrypted catalog
+        // beside Current and Stage, including during interrupted selection.
+        let mut policy = Self::new(current, codec::LOCAL_DEPARTURE_PERSISTENT_MINIMUM)?;
         if policy.current.member_outbox.is_none() {
             return Err(refused());
         }
@@ -163,6 +165,16 @@ impl V2GovernanceLayoutPolicy {
     pub(in crate::store) fn require_persistent_capacity(&self) -> Result<(), AppError> {
         self.current.require_persistent_capacity()?;
         if self.persistent_capacity < codec::PERSISTENT_MINIMUM {
+            return Err(refused());
+        }
+        Ok(())
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) fn require_local_departure_persistent_capacity(
+        &self,
+    ) -> Result<(), AppError> {
+        self.require_persistent_capacity()?;
+        if self.persistent_capacity < codec::LOCAL_DEPARTURE_PERSISTENT_MINIMUM {
             return Err(refused());
         }
         Ok(())

@@ -26,6 +26,8 @@ const _: () = assert!(LINKED_REVIEW_CLAIM_FRAME <= MAX_SEED_FRAME);
 pub(in crate::store) const DECLARATION_FEE: usize = 12 * MAX_SEED_FRAME + 512 * 1024;
 pub(in crate::store) const PERSISTENT_MINIMUM: usize =
     2 * MAX_CATALOG_FRAME + MAX_SEED_FRAME + MAX_MARKER_FRAME;
+pub(in crate::store) const LOCAL_DEPARTURE_PERSISTENT_MINIMUM: usize =
+    PERSISTENT_MINIMUM + MAX_CATALOG_FRAME;
 const MARKER_TAG: &[u8] = b"catcoms/private-chat-v2-governance-marker/v1\0";
 const SEED_TAG: &[u8] = b"catcoms/private-chat-v2-governance-declaration/v1\0";
 const MARKER_KEY: &str = "catcoms/private-chat-v2-governance-marker-key/v1";
@@ -354,7 +356,7 @@ pub(in crate::store) fn open_native_seed(
 /// openers. Use the exact old carrier key with a distinct authenticated
 /// kind so those openers preserve the claim instead of treating it as a
 /// torn first declaration. The Leave parser checks the entire inner pair.
-#[cfg(all(test, any(windows, target_os = "linux")))]
+#[cfg(any(windows, target_os = "linux"))]
 pub(in crate::store::critical_namespaces) fn seal_local_departure_carrier(
     key: &[u8; 32],
     plain: &[u8],

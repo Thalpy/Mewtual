@@ -47,13 +47,19 @@ retains the original encrypted catalog and stored history. A partial private
 claim stays on disk for diagnosis. The actual joined-vault Windows test
 checks that the optional Ranges startup refuses, that a truncated claim
 survives, and that the default startup completes the restored exact claim.
-Fourteen focused Windows App cases passed.
+The App now prepares the exact claim for a live founder or first joined
+row. Final admission checks the original UI generation and row before
+fencing its sources. The admitted worker waits for source teardown and
+verifies the durable catalog before it returns a receipt. Seventeen
+focused Windows App cases passed, including both live roles, lock and
+unlock before admission, a retired original row and an unsupported vault
+layout.
 
-The native Leave command still needs the live admission, writer drain and
-durable completion path. Cold startup reports the selected departure in
-App. The renderer still needs a departure outcome and an authorized
-read-only history route. The founder-signed Remove and rejoin paths
-continue to use their original governing records.
+The desktop bridge still needs validation for loss of a Leave reply and
+both Lock orderings around admission. The renderer still needs a
+departure outcome and an authorized read-only history route. The
+founder-signed Remove and rejoin paths continue to use their original
+governing records.
 
 ## Cold founder ordinary saves before the first Add
 

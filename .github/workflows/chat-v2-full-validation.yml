@@ -177,7 +177,7 @@ jobs:
           cargo test --locked -p catcoms-app --all-features --lib -- --color never --test-threads=1 \
             local_departure mounted_join_review_selected_cut_reopens_same_original_without_a_live_row \
             | tee root-local-departure.log
-          grep -F 'test result: ok. 13 passed; 0 failed; 0 ignored;' root-local-departure.log
+          grep -F 'test result: ok. 17 passed; 0 failed; 0 ignored;' root-local-departure.log
       - name: Check original route custody and collection regressions
         if: inputs.scope != 'root-chat-gates'
         run: >-

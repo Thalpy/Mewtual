@@ -97,6 +97,11 @@ pub use critical_namespaces::{
     ReturnedArchiveFounderPlanning, ReturnedCheckpointJoinActivation, V2CurrentLayoutPolicy,
     V2CurrentLayoutStore, V2GovernanceLayoutPolicy, V2GovernanceLayoutStore, V2MemberOutboxPolicy,
 };
+#[cfg(any(windows, target_os = "linux"))]
+pub use critical_namespaces::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 pub use critical_namespaces::{
     NativeTextColdFounderGoverningRequest, NativeTextColdFounderGoverningRequests,
     NativeTextColdFounderJoinRequest, NativeTextColdFounderJoinRequests,

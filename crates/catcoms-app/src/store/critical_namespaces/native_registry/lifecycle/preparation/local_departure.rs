@@ -14,7 +14,6 @@ pub(in crate::store) struct OriginalDepartureRegistry {
 }
 
 impl OriginalDepartureRegistry {
-    #[cfg(test)]
     pub(in crate::store) fn capture(store: &ServerStore) -> Result<Self, AppError> {
         let policy = store
             .governance_layout_policy
@@ -60,7 +59,11 @@ impl OriginalDepartureRegistry {
         let key = Zeroizing::new(store.keys.db_key()?);
         let plain = Zeroizing::new(unseal(&key, &unframe(predecessor)?)?);
         let parsed = parse_selected_catalog(store, &plain, &layout.vault)?;
-        if parsed.current_layout != Some(layout) || parsed.rejoin_payload.is_some() {
+        if parsed.current_layout != Some(layout)
+            || parsed.joined_pin_payload.is_none()
+            || parsed.rejoin_payload.is_some()
+            || parsed.indexed_history_payload.is_some()
+        {
             return Err(refused());
         }
         let capability = Capability {
@@ -111,12 +114,10 @@ impl OriginalDepartureRegistry {
         Ok(Self { native, departure })
     }
 
-    #[cfg(test)]
     pub(in crate::store) fn departure(&self) -> Departure {
         self.departure
     }
 
-    #[cfg(test)]
     pub(in crate::store) fn original_catalog(&self) -> (&[u8], catcoms_storage::kept::SessionId) {
         self.native.catalog()
     }

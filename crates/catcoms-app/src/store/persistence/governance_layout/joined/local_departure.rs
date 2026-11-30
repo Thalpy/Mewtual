@@ -3,7 +3,7 @@
 //! cannot supply the founder Remove required by rejoin.
 use super::*;
 use crate::store::critical_namespaces::local_departure_namespace::{
-    verify_frames, Claim, Departure, Selection,
+    verify_frames, Claim, Departure, DepartureTarget, Selection,
 };
 use crate::store::critical_namespaces::native_registry::OriginalDepartureRegistry;
 use crate::store::persistence::v2_member_outbox::fs::{
@@ -15,7 +15,151 @@ const CATALOG_SCRATCH: &str = "chat-critical-namespaces.leave-catalog.tmp";
 const PREVIOUS_SCRATCH: &str = "chat-critical-namespaces.leave-parent.tmp";
 const PREVIOUS: &str = "chat-critical-namespaces.leave-parent.v1";
 
+/// The paid exact plan has performed no write. It can cross a source drain
+/// without the metadata slot, but only the retired original may commit it.
+pub(in crate::store) struct PreparedLocalDeparture {
+    root: HeldDirectory,
+    prior: OpenedArchiveObject,
+    registry: OriginalDepartureRegistry,
+    sealed: Zeroizing<Vec<u8>>,
+    _fee: CatalogReadReservation,
+}
+
+impl PreparedLocalDeparture {
+    pub(in crate::store) fn commit(&self, store: &ServerStore) -> Result<(), AppError> {
+        let require_original = || self.require_original(store);
+        require_original()?;
+        absent(&self.root.child(CLAIM_SCRATCH))?;
+        absent(&self.root.child(governance::GOVERNANCE_SEED))?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let domain = store.chat_vault_domain()?;
+        let carrier = publish(
+            &self.root,
+            governance::GOVERNANCE_SEED,
+            CLAIM_SCRATCH,
+            &self.sealed,
+            None,
+            require_original,
+        )?;
+        let held = HeldClaim::authenticate(&key, &domain, carrier)?.ok_or_else(denied)?;
+        store.finish_local_departure(
+            &self.root,
+            (&key, &domain),
+            &self.prior,
+            held,
+            &self.registry,
+        )
+    }
+
+    fn require_original(&self, store: &ServerStore) -> Result<(), AppError> {
+        store.require_no_local_departure_conflicts(&self.root)?;
+        self.registry
+            .require_preserved(store, self.registry.departure())?;
+        require_named(
+            &self.root,
+            critical_namespaces::Slot::Current.name(),
+            &self.prior,
+        )?;
+        for name in [
+            PREVIOUS,
+            PREVIOUS_SCRATCH,
+            CATALOG_SCRATCH,
+            critical_namespaces::Slot::Stage.name(),
+        ] {
+            absent(&self.root.child(name))?;
+        }
+        Ok(())
+    }
+}
+
 impl ServerStore {
+    /// Prepare a single exact claim for a supported original live row.
+    /// Unsupported layouts and ambiguous names fail before Source retirement.
+    pub(in crate::store) fn prepare_local_departure(
+        &self,
+        target: DepartureTarget,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedLocalDeparture, AppError> {
+        let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
+        policy.require_local_departure_persistent_capacity()?;
+        let fee = policy
+            .current
+            .archive
+            .pending
+            .pool
+            .try_reserve(governance::codec::DECLARATION_FEE)?;
+        let root = HeldDirectory::open(fixed(self, false, "")?)?;
+        let registry = OriginalDepartureRegistry::capture(self)?;
+        let departure = registry.departure();
+        if departure.target() != target {
+            return Err(denied());
+        }
+        let current_name = critical_namespaces::Slot::Current.name();
+        let prior = read(
+            &root.child(current_name),
+            governance::codec::MAX_CATALOG_FRAME,
+        )?
+        .ok_or_else(denied)?;
+        let (catalog, identity) = registry.original_catalog();
+        if prior.1.as_slice() != catalog || session_id(&prior.0).map_err(io)? != identity {
+            return Err(denied());
+        }
+        let key = Zeroizing::new(self.keys.db_key()?);
+        let domain = self.chat_vault_domain()?;
+        let sealed = Claim::prepare(&key, &domain, catalog, departure, rng)?;
+        let prepared = PreparedLocalDeparture {
+            root,
+            prior,
+            registry,
+            sealed,
+            _fee: fee,
+        };
+        prepared.require_original(self)?;
+        absent(&prepared.root.child(CLAIM_SCRATCH))?;
+        absent(&prepared.root.child(governance::GOVERNANCE_SEED))?;
+        Ok(prepared)
+    }
+
+    fn require_no_local_departure_conflicts(&self, root: &HeldDirectory) -> Result<(), AppError> {
+        self.require_no_prior_governance_declaration_debts()?;
+        review_hold::require_no_scratch(self)?;
+        review_receive::require_no_claim_stage(self)?;
+        review_receive::require_no_linked_claim_scratch(self)?;
+        for name in [
+            shared_history::CLAIM_STAGE_NAME,
+            indexed_history_declaration::CLAIM_STAGE_NAME,
+        ] {
+            absent(&root.child(name))?;
+        }
+        rejoin::require_no_rejoin_catalog_stage(self)
+    }
+
+    fn finish_local_departure(
+        &self,
+        root: &HeldDirectory,
+        (key, domain): (&[u8; 32], &[u8; 32]),
+        current: &OpenedArchiveObject,
+        held: HeldClaim,
+        authority: &OriginalDepartureRegistry,
+    ) -> Result<(), AppError> {
+        let found = held.claim.departure;
+        let require_preserved = || {
+            self.require_no_local_departure_conflicts(root)?;
+            authority.require_preserved(self, found)
+        };
+        let stage = read(
+            &root.child(critical_namespaces::Slot::Stage.name()),
+            governance::codec::MAX_CATALOG_FRAME,
+        )?;
+        let previous = read(&root.child(PREVIOUS), governance::codec::MAX_CATALOG_FRAME)?;
+        let selected = select(root, current, held, stage, previous, require_preserved)?;
+        verify_terminal(root, key, domain, &selected, |departure, _| {
+            self.require_no_local_departure_conflicts(root)?;
+            authority.require_preserved(self, departure)
+        })
+        .map(|_| ())
+    }
+
     /// Recognize only this closed native transaction before the ordinary
     /// catalog cleaners. A verified result retires local startup and gives
     /// no membership-removal or rejoin authority.
@@ -36,6 +180,7 @@ impl ServerStore {
             return Ok(false);
         }
         let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
+        policy.require_local_departure_persistent_capacity()?;
         let _fee = policy
             .current
             .archive
@@ -60,19 +205,7 @@ impl ServerStore {
             }
             None => None,
         };
-        let require_no_conflicts = || {
-            self.require_no_prior_governance_declaration_debts()?;
-            review_hold::require_no_scratch(self)?;
-            review_receive::require_no_claim_stage(self)?;
-            review_receive::require_no_linked_claim_scratch(self)?;
-            for name in [
-                shared_history::CLAIM_STAGE_NAME,
-                indexed_history_declaration::CLAIM_STAGE_NAME,
-            ] {
-                absent(&root.child(name))?;
-            }
-            rejoin::require_no_rejoin_catalog_stage(self)
-        };
+        let require_no_conflicts = || self.require_no_local_departure_conflicts(&root);
         require_no_conflicts()?;
         let current_name = critical_namespaces::Slot::Current.name();
         let current = read(
@@ -94,21 +227,7 @@ impl ServerStore {
             )?),
         };
         if let Some((held, authority)) = recovery {
-            let found = held.claim.departure;
-            let require_preserved = || {
-                require_no_conflicts()?;
-                authority.require_preserved(self, found)
-            };
-            let stage = read(
-                &root.child(critical_namespaces::Slot::Stage.name()),
-                governance::codec::MAX_CATALOG_FRAME,
-            )?;
-            let previous = read(&root.child(PREVIOUS), governance::codec::MAX_CATALOG_FRAME)?;
-            let selected = select(&root, &current, held, stage, previous, require_preserved)?;
-            verify_terminal(&root, &key, &domain, &selected, |departure, _| {
-                require_no_conflicts()?;
-                authority.require_preserved(self, departure)
-            })?;
+            self.finish_local_departure(&root, (&key, &domain), &current, held, &authority)?;
         } else {
             verify_terminal(&root, &key, &domain, &current, |departure, predecessor| {
                 require_no_conflicts()?;

@@ -71,6 +71,11 @@ pub use sources::{
     MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 mod ui_state;
+#[cfg(any(windows, target_os = "linux"))]
+pub use sources::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 mod work_retirement;
 pub use work_retirement::{NativeTextWorkRetirement, NativeTextWorkRetirementPreparation};
 mod upgrade;

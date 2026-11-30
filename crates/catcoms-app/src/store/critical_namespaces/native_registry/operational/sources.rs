@@ -42,7 +42,14 @@ pub use join::{
     NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
     MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
+#[cfg(any(windows, target_os = "linux"))]
+mod local_departure;
 mod member;
+#[cfg(any(windows, target_os = "linux"))]
+pub use local_departure::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 mod network;
 mod recovered_founder;
 pub use member::NativeTextFounderDependencyProvider;

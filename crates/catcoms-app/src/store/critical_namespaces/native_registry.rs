@@ -56,6 +56,11 @@ pub use operational::{
     NativeUiInvocationBudget, NativeUiInvocationMetadata, NativeUiStateBudget, NativeUiStateCredit,
     NativeUiStatePreparation, NativeUiStateRead, NativeUiStateSaved,
 };
+#[cfg(any(windows, target_os = "linux"))]
+pub use operational::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 pub use operational::{
     NativeTextColdFounderGoverningRequest, NativeTextColdFounderGoverningRequests,
     NativeTextColdFounderJoinRequest, NativeTextColdFounderJoinRequests,

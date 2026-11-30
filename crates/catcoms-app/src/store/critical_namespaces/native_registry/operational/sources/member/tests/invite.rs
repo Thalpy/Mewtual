@@ -219,6 +219,11 @@ fn mounted_join_review_selected_cut_reopens_same_original_without_a_live_row() {
     run_mounted_successor(MountedSuccessor::WarmReviewCut);
 }
 
+#[test]
+fn mounted_local_departure_finishes_the_exact_joined_runtime() {
+    run_mounted_successor(MountedSuccessor::WarmReviewLeave);
+}
+
 fn run_mounted_successor(successor: MountedSuccessor) {
     run_mounted_join_fixture(false, Some(successor));
 }
@@ -254,6 +259,7 @@ enum MountedSuccessor {
     RemovedReviewRanges,
     WarmReview,
     WarmReviewCut,
+    WarmReviewLeave,
     WarmReviewMutation,
     UnsettledCreate,
     ReceiveCapacity,
@@ -566,6 +572,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, Some(MountedSuccessor::RemovedReviewRanges)) => 0xe8c0,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
         (false, Some(MountedSuccessor::WarmReviewCut)) => 0xe850,
+        (false, Some(MountedSuccessor::WarmReviewLeave)) => 0xe870,
         (false, Some(MountedSuccessor::WarmReviewMutation)) => 0xe860,
         (false, Some(MountedSuccessor::MissedHistory)) => 0xe7a0,
         (false, Some(MountedSuccessor::UnsettledCreate)) => 0xe7b0,
@@ -592,6 +599,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         successor,
         Some(
             MountedSuccessor::WarmReview
+                | MountedSuccessor::WarmReviewLeave
                 | MountedSuccessor::WarmReviewMutation
                 | MountedSuccessor::RangesReviewWarm
         )
@@ -734,6 +742,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         Some(
             MountedSuccessor::WarmReview
                 | MountedSuccessor::WarmReviewCut
+                | MountedSuccessor::WarmReviewLeave
                 | MountedSuccessor::RangesReviewWarm
         )
     );
@@ -1111,6 +1120,55 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 &fresh,
             )
             .await;
+        } else if successor == Some(MountedSuccessor::WarmReviewLeave) {
+            let view = inspect()
+                .select_registered_with_review_storage(&fresh, &mut rng)
+                .unwrap();
+            let selected = std::fs::read(&current).unwrap();
+            let capture = original
+                .capture_joined_local_departure(
+                    &mut Some(command(&vault, &budget)),
+                    &view,
+                    &mut Some(budget.prepare().unwrap()),
+                )
+                .unwrap();
+            let mut prepared = Some(capture.finish(&mut rng).unwrap());
+            assert_eq!(std::fs::read(&current).unwrap(), selected);
+            let mut departing = original.admit_local_departure(&mut prepared).unwrap();
+            view.close_original_cached();
+            let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    if let Some(receipt) = departing.try_finish().unwrap() {
+                        break receipt;
+                    }
+                    catcoms_rt::SystemClock
+                        .sleep(Duration::from_millis(10))
+                        .await;
+                }
+            })
+            .await
+            .unwrap();
+            assert_eq!(receipt.row_data(), row.id);
+            assert_eq!(
+                std::fs::read(dir.path().join("chat-critical-namespaces.leave-parent.v1")).unwrap(),
+                selected,
+            );
+            drop((departing, original, vault));
+            assert!(matches!(
+                NativeTextJoinedStorage::open_for_native_startup(
+                    dir.path(),
+                    SECRET,
+                    &mut rng,
+                    current_policy(),
+                ),
+                Err(AppError::ChatV2LocalDeparture)
+            ));
+            assert_eq!(
+                [&pins, &path, &welcome, &outcome_path, &index]
+                    .map(|path| std::fs::read(path).unwrap()),
+                originals,
+            );
+            return;
         } else if successor == Some(MountedSuccessor::WarmReviewCut) {
             let (interrupted, reached) =
                 with_receiver_fault(ReceiverFault::CatalogSelected, || {

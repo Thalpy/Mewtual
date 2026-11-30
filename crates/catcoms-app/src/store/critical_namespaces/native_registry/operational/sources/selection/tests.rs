@@ -119,6 +119,193 @@ async fn native_runtime_selection_reuses_one_paid_allocation_through_actual_reti
 }
 
 #[tokio::test]
+async fn local_departure_waits_for_the_original_live_founder_source() {
+    use super::super::tests::selected_with_ui;
+    use crate::store::critical_namespaces::native_registry::preparation::tests::{
+        current_policy, SECRET,
+    };
+    use crate::store::NativeTextJoinedStorage;
+    use std::time::Duration;
+
+    let directory = tempfile::tempdir().unwrap();
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    let generation = Arc::new(AtomicU64::new(7));
+    let authorized = Arc::new(AtomicU64::new(7));
+    let locked = Arc::new(AtomicBool::new(false));
+    let (vault, budget) = selected_with_ui(
+        directory.path(),
+        true,
+        (generation.clone(), authorized.clone(), locked.clone()),
+    );
+    let sources = prepared_mesh_founder(&vault, &budget, 0xeb41);
+    let start = || {
+        sources
+            .prepare_creation(command(&vault, &budget), request(1, "Original"), inputs())
+            .unwrap()
+    };
+    start().cover_founder_activation().unwrap();
+    let row = start().select_stored_runtime().unwrap();
+    let parent = directory.path().join("chat-critical-namespaces.bin");
+    let previous = std::fs::read(&parent).unwrap();
+    let shared = directory
+        .path()
+        .join(crate::store::critical_namespaces::governance_layout::GOVERNANCE_SEED);
+    let mut rng = ChaCha20Rng::seed_from_u64(0xeb42);
+    let command_at = |generation| {
+        let mut candidate = vault
+            .capture_ui(generation, budget.prepare().unwrap())
+            .finish()
+            .unwrap();
+        vault
+            .bind_native_source_command(&mut Some(vault.admit_ui(&mut candidate).unwrap()))
+            .unwrap()
+    };
+    let prep = |generation, rng: &mut ChaCha20Rng| {
+        let mut credit = Some(budget.prepare().unwrap());
+        let mut command = Some(command_at(generation));
+        let capture = sources
+            .capture_founder_local_departure(&mut command, &row, &mut credit)
+            .unwrap();
+        assert!(credit.is_none() && command.is_none());
+        Some(capture.finish(rng).unwrap())
+    };
+    let mut obsolete = prep(7, &mut rng);
+    generation.store(8, Ordering::SeqCst);
+    locked.store(true, Ordering::SeqCst);
+    assert!(sources.admit_local_departure(&mut obsolete).is_err());
+    generation.store(9, Ordering::SeqCst);
+    authorized.store(9, Ordering::SeqCst);
+    locked.store(false, Ordering::SeqCst);
+    assert!(sources.admit_local_departure(&mut obsolete).is_err());
+    assert!(obsolete.is_some());
+    drop(obsolete);
+
+    let mut prepared = prep(9, &mut rng);
+    assert!(!shared.exists());
+    assert_eq!(std::fs::read(&parent).unwrap(), previous);
+    assert!(row.original.source_close.is_open());
+
+    // A real captured member preparation is still in the original source's
+    // counted work. The first retirement pass may not publish any Leave data.
+    let member = sources.capture_member(
+        &row,
+        command_at(9),
+        sources.policy.prepare_member().unwrap(),
+    );
+    let mut retirement = sources.admit_local_departure(&mut prepared).unwrap();
+    row.close_original_cached();
+    assert!(retirement.try_finish().unwrap().is_none());
+    assert!(prepared.is_none());
+    assert!(!shared.exists());
+    assert_eq!(std::fs::read(&parent).unwrap(), previous);
+    drop(member);
+    let receipt = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(receipt) = retirement.try_finish().unwrap() {
+                break receipt;
+            }
+            catcoms_rt::SystemClock
+                .sleep(Duration::from_millis(10))
+                .await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(receipt.row_data(), row.id_data());
+    assert!(prepared.is_none());
+    assert!(!shared.exists());
+    assert_ne!(std::fs::read(&parent).unwrap(), previous);
+    assert_eq!(
+        std::fs::read(
+            directory
+                .path()
+                .join("chat-critical-namespaces.leave-parent.v1")
+        )
+        .unwrap(),
+        previous,
+    );
+    drop((retirement, sources, vault));
+    assert!(matches!(
+        NativeTextJoinedStorage::open_for_native_startup(
+            directory.path(),
+            SECRET,
+            &mut rng,
+            current_policy(),
+        ),
+        Err(AppError::ChatV2LocalDeparture)
+    ));
+}
+
+#[tokio::test]
+async fn local_departure_refuses_a_closed_original_with_the_same_ui_session() {
+    use super::super::tests::selected_joined;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (vault, budget) = selected_joined(directory.path());
+    let sources = prepared_mesh_founder(&vault, &budget, 0xeb45);
+    let start = || {
+        sources
+            .prepare_creation(command(&vault, &budget), request(1, "Original"), inputs())
+            .unwrap()
+    };
+    start().cover_founder_activation().unwrap();
+    let row = start().select_stored_runtime().unwrap();
+    let current = directory.path().join("chat-critical-namespaces.bin");
+    let parent = std::fs::read(&current).unwrap();
+    let capture = sources
+        .capture_founder_local_departure(
+            &mut Some(command(&vault, &budget)),
+            &row,
+            &mut Some(budget.prepare().unwrap()),
+        )
+        .unwrap();
+    let mut prepared = Some(
+        capture
+            .finish(&mut ChaCha20Rng::seed_from_u64(0xeb46))
+            .unwrap(),
+    );
+    row.close_original_cached();
+    assert!(sources.admit_local_departure(&mut prepared).is_err());
+    assert!(prepared.is_some());
+    assert!(
+        sources.scope.is_open(),
+        "the original collection was not fenced"
+    );
+    assert_eq!(std::fs::read(&current).unwrap(), parent);
+}
+
+#[tokio::test]
+async fn local_departure_refuses_a_nonnative_startup_profile_before_fencing() {
+    use super::super::tests::selected_governed;
+
+    let directory = tempfile::tempdir().unwrap();
+    let (vault, budget) = selected_governed(directory.path());
+    let sources = prepared_mesh_founder(&vault, &budget, 0xeb43);
+    let start = || {
+        sources
+            .prepare_creation(command(&vault, &budget), request(1, "Original"), inputs())
+            .unwrap()
+    };
+    start().cover_founder_activation().unwrap();
+    let row = start().select_stored_runtime().unwrap();
+    let path = directory.path().join("chat-critical-namespaces.bin");
+    let original = std::fs::read(&path).unwrap();
+    let capture = sources
+        .capture_founder_local_departure(
+            &mut Some(command(&vault, &budget)),
+            &row,
+            &mut Some(budget.prepare().unwrap()),
+        )
+        .unwrap();
+    assert!(capture
+        .finish(&mut ChaCha20Rng::seed_from_u64(0xeb44))
+        .is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), original);
+    assert!(row.original.source_close.is_open());
+    assert!(row.same_original(&start().select_stored_runtime().unwrap()));
+}
+
+#[tokio::test]
 async fn native_runtime_selection_close_fences_only_the_original_row_with_its_whole_runtime_borrowed(
 ) {
     let directory = tempfile::tempdir().unwrap();

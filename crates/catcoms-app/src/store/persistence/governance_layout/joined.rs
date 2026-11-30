@@ -26,7 +26,7 @@ pub(in crate::store) enum JoinedPinOpening {
 pub(in crate::store) mod indexed_history_declaration;
 mod indexed_join;
 #[cfg(any(windows, target_os = "linux"))]
-mod local_departure;
+pub(in crate::store) mod local_departure;
 #[cfg(test)]
 pub(in crate::store) use indexed_join::set_indexed_join_before_change_for_test;
 mod pending;

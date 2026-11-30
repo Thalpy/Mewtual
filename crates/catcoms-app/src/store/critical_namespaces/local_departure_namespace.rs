@@ -3,18 +3,11 @@
 #[cfg(test)]
 use super::catalog_envelope;
 use super::{catalog_declaration, governance_layout::codec, refused};
-#[cfg(test)]
-use crate::store::frame;
-use crate::store::unframe;
+use crate::store::{frame, unframe};
 use crate::AppError;
-#[cfg(test)]
-use catcoms_crypto::keystore::seal;
-use catcoms_crypto::keystore::unseal;
-#[cfg(test)]
+use catcoms_crypto::keystore::{seal, unseal};
 use catcoms_rt::CryptoRngCore;
-use catcoms_wire::Decoder;
-#[cfg(test)]
-use catcoms_wire::Encoder;
+use catcoms_wire::{Decoder, Encoder};
 use zeroize::Zeroizing;
 
 pub(super) const ID: u32 = 14;
@@ -45,7 +38,26 @@ pub(in crate::store) struct Departure {
     pub catalog_frame: [u8; 32],
 }
 
+/// Values contributed by the actual registered runtime. Registry and catalog
+/// digests come from the authenticated storage reader, separately.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::store) struct DepartureTarget {
+    pub role: Role,
+    pub row: u64,
+    pub identity: [u8; 32],
+    pub context: [u8; 32],
+}
+
 impl Departure {
+    pub(in crate::store) fn target(self) -> DepartureTarget {
+        DepartureTarget {
+            role: self.role,
+            row: self.row,
+            identity: self.identity,
+            context: self.context,
+        }
+    }
+
     fn require_shape(self) -> Result<Self, AppError> {
         if self.row == 0
             || self.identity == [0; 32]
@@ -59,7 +71,6 @@ impl Departure {
         Ok(self)
     }
 
-    #[cfg(test)]
     fn encode(self) -> Result<[u8; PAYLOAD_BYTES], AppError> {
         let valid = self.require_shape()?;
         let mut bytes = [0; PAYLOAD_BYTES];
@@ -109,7 +120,6 @@ impl Departure {
     }
 }
 
-#[cfg(test)]
 pub(super) fn prepare_declaration(
     previous: &[u8],
     domain: &[u8; 32],
@@ -166,7 +176,6 @@ pub(in crate::store) enum Selection {
 }
 
 impl Claim {
-    #[cfg(test)]
     pub(in crate::store) fn prepare(
         key: &[u8; 32],
         domain: &[u8; 32],

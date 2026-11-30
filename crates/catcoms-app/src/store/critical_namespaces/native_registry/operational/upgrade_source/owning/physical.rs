@@ -1340,6 +1340,13 @@ impl Physical {
 }
 
 impl SourceWork {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn for_local_departure(
+        &self,
+        _credit: &crate::store::NativeUiInvocationMetadata,
+    ) -> Option<Self> {
+        self.physical.capture_source()
+    }
     pub(in crate::store::critical_namespaces::native_registry) fn require_warm_founder_review_current(
         &self,
         current: &WarmFounderReviewCurrent,
@@ -2163,6 +2170,42 @@ thread_local! {
 }
 
 impl MetadataWork {
+    /// Run only the exact local-departure storage cut. Its caller proves the
+    /// live selection when preparing and the matching source drain at commit.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn local_departure<T>(
+        &self,
+        run: impl FnOnce(&ServerStore) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let physical = &self.physical;
+        let contention = |would_block| {
+            if would_block {
+                AppError::ChatV2RegistryBusy
+            } else {
+                refused()
+            }
+        };
+        let cell = physical
+            .cell
+            .try_lock()
+            .map_err(|error| contention(matches!(error, std::sync::TryLockError::WouldBlock)))?;
+        cell.require_idle()?;
+        physical.handler.require()?;
+        physical.handler.require_idle_cached()?;
+        if !physical.handler.uses_joined_pin_layout() {
+            return Err(refused());
+        }
+        let store = physical.current()?.checked_store()?;
+        let pending = store
+            .pending_join_catalog
+            .try_lock()
+            .map_err(|error| contention(matches!(error, std::sync::TryLockError::WouldBlock)))?;
+        if pending.as_ref().ok_or_else(refused)?.pending.is_some() {
+            return Err(refused());
+        }
+        run(store)
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store::critical_namespaces::native_registry) fn after_joined_inventory_read_for_test<
         T,

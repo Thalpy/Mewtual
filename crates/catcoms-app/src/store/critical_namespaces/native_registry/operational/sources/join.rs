@@ -826,6 +826,22 @@ impl NativeTextJoinedRowSelection {
         self.original.request
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn local_departure_target(
+        &self,
+        scope: &Arc<Scope>,
+    ) -> Option<crate::store::critical_namespaces::local_departure_namespace::DepartureTarget> {
+        use crate::store::critical_namespaces::local_departure_namespace::{DepartureTarget, Role};
+        (Arc::ptr_eq(scope, &self.original.scope) && self.is_current_cached()).then_some(
+            DepartureTarget {
+                role: Role::Joined,
+                row: self.original.row.id,
+                identity: self.original.row.identity,
+                context: self.original.request,
+            },
+        )
+    }
+
     /// Stable outbox identity derived from the original joined pin and Profile.
     pub fn member_outbox_context_id_data(&self) -> [u8; 32] {
         *self.original.member_outbox.as_bytes()
