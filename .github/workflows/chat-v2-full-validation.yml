@@ -166,8 +166,10 @@ jobs:
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response \
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response_into_one_joined_runtime \
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response_to_reopened_pending \
+            store::critical_namespaces::native_registry::operational::sources::selection::tests::native_runtime_selection_close_fences_only_the_original_row_with_its_whole_runtime_borrowed \
+            studio_exchange::tests::scheduling::studio_actor_owner_return_installs_both_classes_with_cancelled_preview_parser \
             | tee root-chat-gates.log
-          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' root-chat-gates.log
+          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' root-chat-gates.log
       - name: Check original route custody and collection regressions
         if: inputs.scope != 'root-chat-gates'
         run: >-

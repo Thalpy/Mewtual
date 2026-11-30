@@ -196,6 +196,13 @@ the founder's idle outbox scheduling change.
   The later retained-stage change passed the focused Windows App and
   native tests. New scale and native review results are pending.
   [Gossip-loss review](https://github.com/Thalpy/Mewtual/actions/runs/46356905128).
+- The full Linux root run at `fd283d70` reported a failure in the exact
+  row-close authorization test. A separate Studio fixture then overflowed
+  its test thread stack and aborted the App test binary before it could
+  print the earlier failure's details. The Studio fixture now runs on
+  a dedicated test stack with the same actor logic and existing timeout.
+  Both cases are in the focused root lane. The full root gate remains open.
+  [Linux root run](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378457).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version deployment testing, durable voluntary Leave and independent two-device
