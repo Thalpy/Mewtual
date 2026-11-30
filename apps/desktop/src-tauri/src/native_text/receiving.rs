@@ -403,8 +403,8 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             let started = SystemClock.monotonic_ms();
             let processed = tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
-                let _ = preparation.serve_founder_dependency_request(&provider, request);
-                provider
+                let outcome = preparation.serve_founder_dependency_request(&provider, request);
+                (provider, outcome)
             })
             .await;
             #[cfg(test)]
@@ -412,9 +412,9 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 source,
                 "founder dependency task completion",
                 started,
-                processed.is_ok(),
+                processed.as_ref().map(|(_, outcome)| outcome),
             );
-            let Ok(next) = processed else {
+            let Ok((next, _)) = processed else {
                 break;
             };
             provider = next;
