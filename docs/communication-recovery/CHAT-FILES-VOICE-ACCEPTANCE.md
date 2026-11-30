@@ -128,13 +128,19 @@ the founder's idle outbox scheduling change.
   signed Edit. The log lacks monotonic times for that result and its last
   completed read, so it cannot determine which crossed the cutoff.
   [20-member results](https://github.com/Thalpy/Mewtual/actions/runs/46345148454).
-- At `c98fc730`, the two-process Linux TCP test passed. The pinned main
-  actor omitted the three reserved request tags and returned an empty
-  reply for the later discovery tag. Its local mode, roster and history
+- At `c98fc730`, the two-process TCP test passed on Linux and Windows.
+  The pinned main actor omitted the three reserved request tags and
+  returned an empty reply for the later discovery tag. Its mode, roster and history
   held through those requests. The candidate then joined the same legacy
   group normally, and the pinned actor selected its actual message.
-  The Windows replay is still pending.
   [Mixed-version TCP results](https://github.com/Thalpy/Mewtual/actions/runs/46347070166).
+- The `fd283d70` Windows 50-member diagnostic enrolled 27 joiners
+  before another Welcome expired. The earlier whole-harness opt-level 1
+  attempt at `9dc53dd0` hit its 70-minute Windows build limit. New
+  Windows runs optimize the App crate alongside the existing seven
+  crypto crates, with debug checks and the same scenario deadlines.
+  [50-member results](https://github.com/Thalpy/Mewtual/actions/runs/46345146585)
+  · [Whole-harness optimization results](https://github.com/Thalpy/Mewtual/actions/runs/46343617956).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version network evidence and independent two-device
