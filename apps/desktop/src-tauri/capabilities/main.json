@@ -190,6 +190,7 @@
     "allow-rejoin-server",
     "allow-apply-join-reply",
     "allow-leave-server",
+    "allow-leave-native-chat-server",
     "allow-get-invite",
     "allow-mint-invite-fresh",
     "allow-create-kick-case",

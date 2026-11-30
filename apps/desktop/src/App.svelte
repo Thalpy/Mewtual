@@ -3986,7 +3986,7 @@
   let savedLimitForgets = $state<number | null>(null);
   let savedLimitBusy = $state(false);
   // Leave confirmation: what leaving will permanently delete from this device, loaded on request.
-  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null } | null>(null);
+  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null; context?: string } | null>(null);
   // Second review R2-M1: the Pause/Remove/Keep (and pre-acquisition Resume) owner of each row, by
   // download ID. Native removal can wait indefinitely on an external folder, so one row's pending
   // mutation must never disable or refuse actions on another row; native also claims per download.
@@ -8364,7 +8364,7 @@
     catch { return null; }
   }
 
-  async function leaveServer(id: number) {
+  async function leaveServer(id: number, expectedContext?: string) {
     if (windowCloseInFlight || locked || !uiStateReady) return;
     const session = uiStateLoadGeneration;
     const current = () => !locked && uiStateReady && session === uiStateLoadGeneration;
@@ -8389,6 +8389,8 @@
     // A Save gate may have waited through lock/unlock. It cannot authorize a native leave in
     // the replacement session, even if the same server is selected there again.
     if (!current() || windowCloseInFlight || leavingServers.get(id)?.session === session) return;
+    const original = servers.find((server) => server.id === id);
+    if ((original?.backend === "text-v2" ? original.context : undefined) !== expectedContext) return;
     // Leaving a server is also a privacy boundary. End its independent WebRTC session before the
     // native request can hang or fail so a forgotten server can never retain a hot mic, display or
     // separately granted application-audio source.
@@ -8399,7 +8401,11 @@
     const leftName = servers.find((s) => s.id === id)?.name ?? "the server";
     let leaveReport: unknown = null;
     try {
-      leaveReport = await invoke("leave_server", { server: id });
+      if (expectedContext !== undefined) {
+        await invoke("leave_native_chat_server", { server: id, expectedContext });
+      } else {
+        leaveReport = await invoke("leave_server", { server: id });
+      }
     } catch (e) {
       const owns = leavingServers.get(id) === operation;
       if (owns) leavingServers.delete(id);
@@ -8419,7 +8425,13 @@
     fileTrustPolicies = remainingTrust;
     serverGone(id, true); // first, so the continuity saved next no longer carries its Studio work
     void saveUiStateImmediately();
-    toast(leaveReportText(leftName, checkedLeaveReport(leaveReport)), "ok", 6000);
+    toast(
+      expectedContext === undefined
+        ? leaveReportText(leftName, checkedLeaveReport(leaveReport))
+        : `Left ${leftName} on this device. Chat history was kept.`,
+      "ok",
+      6000,
+    );
   }
 
   /** Native's leave report, or `null` when it is missing or malformed (the toast then claims nothing). */
@@ -8435,14 +8447,19 @@
   /** Every Leave entry point comes here first: load what leaving would permanently delete from
    * this device (Keep copies and unfinished Downloads, by name) and ask before leaving. */
   async function requestLeave(id: number) {
-    const name = servers.find((s) => s.id === id)?.name ?? "this server";
+    const server = servers.find((item) => item.id === id);
+    const name = server?.name ?? "this server";
+    if (server?.backend === "text-v2") {
+      leaveConfirm = { id, name, loss: null, context: server.context };
+      return;
+    }
     leaveConfirm = { id, name, loss: null };
     const [kept, downloads, listed] = await Promise.allSettled([
       invoke<KeptFiles>("get_kept_files", { server: id }),
       invoke<unknown>("get_private_downloads", { server: id }).then(checkedPrivateDownloads),
       invoke<UiFile[]>("get_files", { server: id }),
     ]);
-    if (leaveConfirm?.id !== id) return; // dismissed or replaced meanwhile
+    if (leaveConfirm?.id !== id || leaveConfirm.context !== undefined) return;
     leaveConfirm = {
       id,
       name,
@@ -8461,7 +8478,7 @@
     if (!target) return;
     leaveConfirm = null;
     showServerSettings = false;
-    void leaveServer(target.id);
+    void leaveServer(target.id, target.context);
   }
 
   /** This server's cache status (cheap natively). A stale reply for another server is dropped. */
@@ -31664,6 +31681,9 @@
             <div><span class="name-studio-label">LEAVE // {leaving.name.toUpperCase()}</span><h2 id="leave-confirm-title">Leave {leaving.name}?</h2></div>
             <button class="ghost" title="Stay" onclick={() => (leaveConfirm = null)}>✕</button>
           </header>
+          {#if leaving.context !== undefined}
+            <p>This closes the conversation on this device. Your saved chat history stays here.</p>
+          {:else}
           <p>Leaving forgets this server on this device and removes its cached files from this device. Coming back needs a fresh invite. Studio work keeps the files it still uses.</p>
           <!-- PR #56: leaving forgets the server's list of saved files, never the files. -->
           <p class="muted small">Files you saved from it stay where they are. Mewtual forgets where they went.</p>
@@ -31684,9 +31704,12 @@
               <p class="muted small">No Keep copies or unfinished downloads on this device.</p>
             {/if}
           {/if}
+          {/if}
           <div class="leave-confirm-actions">
             <button class="ghost" onclick={() => (leaveConfirm = null)}>Stay</button>
-            <button class="danger-btn" disabled={!leaving.loss} onclick={confirmLeave}>Leave and delete</button>
+            <button class="danger-btn" disabled={leaving.context === undefined && !leaving.loss} onclick={confirmLeave}>
+              {leaving.context === undefined ? "Leave and delete" : "Leave on this device"}
+            </button>
           </div>
         </div>
       </div>

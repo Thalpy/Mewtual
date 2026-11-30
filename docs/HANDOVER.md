@@ -55,11 +55,13 @@ focused Windows App cases passed, including both live roles, lock and
 unlock before admission, a retired original row and an unsupported vault
 layout.
 
-The desktop bridge still needs validation for loss of a Leave reply and
-both Lock orderings around admission. The renderer still needs a
-departure outcome and an authorized read-only history route. The
-founder-signed Remove and rejoin paths continue to use their original
-governing records.
+The desktop exposes local Leave through the authenticated main-window
+route. The Windows regression ordered Lock on both sides of admission,
+dropped the first completion reply, then reauthenticated and retrieved the
+same durable result. The renderer distinguishes this operation from file
+cleanup. The departed vault still needs an authorized read-only history
+route. The founder-signed Remove and rejoin paths continue to use their
+original governing records.
 
 ## Cold founder ordinary saves before the first Add
 

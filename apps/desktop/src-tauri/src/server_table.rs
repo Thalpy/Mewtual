@@ -518,6 +518,40 @@ impl ServerTable {
             _ => None,
         }
     }
+
+    /// Called in the same short exact-row guard as admitted departure.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn fence_native_departure(&mut self, id: u64) {
+        match self.rows.get_mut(&id) {
+            Some(Row::TextV2(row)) => row.fence(),
+            _ => unreachable!("checked original native row"),
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn matches_native_departure(
+        &self,
+        id: u64,
+        selection: &NativeSelection,
+        instance: u64,
+        target: &NativeTextVaultAuthenticationCheck,
+    ) -> bool {
+        self.native(&id).is_some_and(|row| {
+            row.data.retiring
+                && row.data.instance == instance
+                && row.data.selection.same_original(selection)
+                && row.data.target.same_original(target)
+        })
+    }
+
+    /// Extract the already checked original after a physical durability receipt.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn take_native_departure(&mut self, id: u64) -> NativeRow {
+        match self.rows.remove(&id) {
+            Some(Row::TextV2(row)) => row,
+            _ => unreachable!("the same table guard retained the retiring row"),
+        }
+    }
     pub(super) fn native_iter(&self) -> impl Iterator<Item = (&u64, &NativeRow)> {
         self.rows.iter().filter_map(|(id, row)| match row {
             Row::TextV2(row) => Some((id, row)),

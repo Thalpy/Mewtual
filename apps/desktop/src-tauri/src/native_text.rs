@@ -13,6 +13,8 @@ mod boot;
 mod boot_lifetime;
 mod connected;
 pub(super) mod continuity;
+#[cfg(any(windows, target_os = "linux"))]
+mod departure;
 mod founding;
 mod history;
 mod invite_mint;
@@ -55,6 +57,12 @@ pub(super) struct Registry {
     retired_authorized: Arc<AtomicU64>,
     retired_lock_requested: Arc<AtomicBool>,
     rejoin_files: rejoin::files::Lane,
+    #[cfg(any(windows, target_os = "linux"))]
+    departure: departure::Lane,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    departure_before_admission: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    departure_after_admission: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     rejoin_operation: Arc<boot_lifetime::Control>,
     #[cfg(test)]
     rejoin_file_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
@@ -213,6 +221,12 @@ impl Default for Registry {
             retired_authorized: Arc::new(AtomicU64::new(0)),
             retired_lock_requested: Arc::new(AtomicBool::new(true)),
             rejoin_files: rejoin::files::Lane::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            departure: departure::Lane::default(),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            departure_before_admission: StdMutex::new(None),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            departure_after_admission: StdMutex::new(None),
             rejoin_operation,
             #[cfg(test)]
             rejoin_file_edge: StdMutex::new(None),
@@ -462,6 +476,10 @@ fn router<R: tauri::Runtime>(
         }
         if enabled && invoke.message.command() == "mint_invite_fresh" {
             return invite_mint::route(invoke, &spawn);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if enabled && invoke.message.command() == departure::COMMAND {
+            return departure::route(invoke, &spawn);
         }
         if enabled && membership::handles(invoke.message.command()) {
             return membership::route(invoke, &spawn);

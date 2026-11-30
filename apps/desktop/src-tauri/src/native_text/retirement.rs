@@ -332,6 +332,8 @@ pub(super) async fn older_with_spawn(
     generation: u64,
     spawn: impl Fn(Task),
 ) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.departure.wait_before(generation).await?;
     state
         .native_text
         .rejoin_files

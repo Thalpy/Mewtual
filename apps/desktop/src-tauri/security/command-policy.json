@@ -10,6 +10,7 @@
   { "command": "rejoin_server", "risk": "membership-admin", "surfaces": ["main"] },
   { "command": "apply_join_reply", "risk": "membership-admin", "surfaces": ["main"] },
   { "command": "leave_server", "risk": "membership-admin", "surfaces": ["main"] },
+  { "command": "leave_native_chat_server", "risk": "membership-admin", "surfaces": ["main"] },
   { "command": "open_channel", "risk": "account-write", "surfaces": ["main"] },
   { "command": "get_channels", "risk": "account-read", "surfaces": ["main"] },
   { "command": "durable_send_context", "risk": "account-read", "surfaces": ["main"] },

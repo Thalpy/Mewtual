@@ -138,7 +138,11 @@ impl Bootstrap {
                             NativeTextJoinedStorage::open_for_native_startup(
                                 directory, secret, rng, current,
                             )
-                            .map_err(|_| EXISTING)
+                            .map_err(|error| match error {
+                                catcoms_app::AppError::ChatV2LocalDeparture =>
+                                    "You left this conversation on this device. Its saved chat history is still here.",
+                                _ => EXISTING,
+                            })
                         };
                         let mut storage = open(&mut rng)?;
                         // A founder can need two successive declarations.

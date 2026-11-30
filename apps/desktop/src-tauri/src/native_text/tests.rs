@@ -8826,6 +8826,103 @@ async fn native_text_send_lost_observer_keeps_actual_admitted_io_ahead_of_lock_c
     run(&queue).await;
     assert_eq!(found_value(again.await.unwrap()), saved);
 }
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (app, main, queue) = app(path.clone(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let found = found_request(&main, 1, "Original");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    let state = app.state::<AppState>();
+    let server = found["server"].as_u64().unwrap();
+    let leave = || {
+        invite_command(
+            &main,
+            departure::COMMAND,
+            serde_json::json!({
+                "server": server,
+                "expectedContext": found["context"],
+            }),
+        )
+    };
+    let current = path.join("chat-critical-namespaces.bin");
+    let original_catalog = std::fs::read(&current).unwrap();
+    let original_index = index(&path);
+
+    let edge = AdmissionBarrier::new();
+    *state.native_text.departure_before_admission.lock().unwrap() = Some(edge.clone());
+    let old = leave();
+    let old_task = tokio::spawn(run(&queue));
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .unwrap();
+    let _locked = lock_session_outcome_inner(&state, None).await;
+    unlock_current(&app, &main, &queue).await;
+    edge.release.notify_one();
+    old_task.await.unwrap();
+    refused(old.await.unwrap());
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+
+    let edge = AdmissionBarrier::new();
+    *state.native_text.departure_after_admission.lock().unwrap() = Some(edge.clone());
+    let lost = leave();
+    let task = tokio::spawn(run(&queue));
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .unwrap();
+    drop(lost);
+    let locking = lock_session_outcome_inner(&state, None);
+    tokio::pin!(locking);
+    pending_once(locking.as_mut()).await;
+    assert!(state.session_lock_requested.load(Ordering::SeqCst));
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    edge.release.notify_one();
+    timeout(Duration::from_secs(60), task)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(60), locking).await.unwrap();
+
+    assert!(state.servers.lock().await.is_empty());
+    let selected = std::fs::read(&current).unwrap();
+    assert_ne!(selected, original_catalog);
+    assert_eq!(index(&path), original_index);
+    unlock_current(&app, &main, &queue).await;
+    let retry = leave();
+    run(&queue).await;
+    assert!(matches!(
+        retry.await.unwrap(),
+        tauri::ipc::InvokeResponse::Ok(_)
+    ));
+    assert_eq!(std::fs::read(&current).unwrap(), selected);
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+
+    let (reopened, window, reopened_queue) = self::app(path, None, true);
+    let generation = reopened
+        .state::<AppState>()
+        .ui_session_generation
+        .load(Ordering::SeqCst)
+        .to_string();
+    let reply = invoke(&window, &generation, SECRET);
+    run(&reopened_queue).await;
+    let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+        panic!("a locally departed conversation must never reinstall an active row");
+    };
+    assert_eq!(
+        error.0,
+        "You left this conversation on this device. Its saved chat history is still here."
+    );
+    assert!(reopened.state::<AppState>().servers.lock().await.is_empty());
+}
+
 async fn assert_locked(state: &AppState) {
     assert!(require_unlocked_session(state).await.is_err());
     assert!(!*state.session_resumable.lock().await);

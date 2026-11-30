@@ -94,10 +94,13 @@ function manualCommands(sources: Map<string, string>): string[] {
     "the native membership inventory must dispatch through the production router");
   assert.match(sources.get("native_text.rs") ?? "", /if enabled && rejoin::handles\(invoke\.message\.command\(\)\) \{\s*return rejoin::route\(invoke, &spawn\);/,
     "the retired rejoin inventory must dispatch through the production router");
+  assert.match(sources.get("native_text.rs") ?? "", /if enabled && invoke\.message\.command\(\) == departure::COMMAND \{\s*return departure::route\(invoke, &spawn\);/,
+    "the native Leave inventory must dispatch through the production router");
   return [
     ...inventory("admin_chat_ledger/mod.rs", ["get_admin_chat_ledger", "get_admin_chat_ledger_detail"]),
     ...inventory("native_text/membership.rs", ["get_native_chat_members", "remove_native_chat_member", "share_native_chat_contact", "connect_native_chat_contact", "forget_native_chat_contacts", "check_native_chat_removed_posts", "decide_native_chat_held_post", "remember_native_chat_founder_route", "forget_native_chat_founder_route"]),
     ...inventory("native_text/rejoin.rs", ["rejoin_server"]),
+    ...inventory("native_text/departure.rs", ["leave_native_chat_server"]),
   ];
 }
 

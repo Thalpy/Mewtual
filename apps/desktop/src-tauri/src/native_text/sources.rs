@@ -154,6 +154,8 @@ impl ReadyBundle {
 enum Phase {
     Booting,
     Live,
+    #[cfg(any(windows, target_os = "linux"))]
+    LocallyDeparted,
     Closing,
     Disposing,
     Disposed,
@@ -171,6 +173,27 @@ pub(super) struct Controller {
     pub(super) boot: Arc<boot_lifetime::Control>,
 }
 impl Controller {
+    /// Leave has drained its sources and selected the terminal catalog. Keep
+    /// the original physical pair for UI lock and the ordinary vault close.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn finish_local_departure(
+        &self,
+        store: &Option<MountedVault>,
+        target: &NativeTextVaultAuthenticationCheck,
+    ) -> Result<(), &'static str> {
+        let mut record = self.record.lock().map_err(|_| listing::STALE)?;
+        record.require_pair(store)?;
+        if record.phase != Phase::Live
+            || !store
+                .as_ref()
+                .and_then(MountedVault::as_text_v2)
+                .is_some_and(|vault| target.is_for_original_vault(vault))
+        {
+            return Err(listing::STALE);
+        }
+        record.phase = Phase::LocallyDeparted;
+        Ok(())
+    }
     pub(super) fn capture_joined_member(
         &self,
         store: &Option<MountedVault>,
@@ -602,6 +625,8 @@ pub(crate) async fn close_server_rows(
     state: &AppState,
     clock: &dyn catcoms_rt::Clock,
 ) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.departure.shut_down().await?;
     {
         let mut table = state.servers.lock().await;
         if table.legacy_iter().next().is_some() {
@@ -630,6 +655,8 @@ pub(crate) async fn close_server_rows(
 }
 
 pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.departure.shut_down().await?;
     let controller = &state.native_text.sources;
     // All callers of this function have admitted irreversible whole-close.
     // Even the first fallible cached lookup must leave that fence published.
