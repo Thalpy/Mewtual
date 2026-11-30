@@ -130,6 +130,13 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
             && self.observe_idle_warm(|driver| driver.lacks_installed_governing_head())
     }
 
+    /// Only the original warm host knows whether it ever admitted a save.
+    /// Observe it under the admitted row turn, after any earlier save.
+    pub(super) fn founder_publication_is_idle(&self) -> bool {
+        !self.original.recovered_founder
+            && self.observe_idle_warm(|driver| driver.founder_publication_is_idle())
+    }
+
     fn observe_idle_warm(
         &self,
         inspect: impl FnOnce(&crate::store::PreparedFreshV2TextFounder<T, R>) -> bool,

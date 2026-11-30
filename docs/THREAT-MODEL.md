@@ -138,6 +138,15 @@ reads. A cold joined row without its original saved founder hint will
 still recover history from other verified members. A remote inventory
 cannot initialize or settle an outbox. Local publication or authoring
 must open the selected outbox first.
+
+An idle original warm founder can omit publication preparation after
+acquiring its row turn if the governing Head has yet to install, or if
+its existing member lane has never been bound to an outbox. Every save
+must bind that lane before final admission, including a save whose
+caller later stops waiting. Once the lane has been bound, each
+publication attempt still proves the selected outbox. Cold recovery and
+publication checkpointing keep their full storage checks.
+
 On a native gossip drop the receiver can retain one signed transport
 publisher as a short-lived scheduling hint for the original joined
 worker. The publisher may differ from the signed message author.

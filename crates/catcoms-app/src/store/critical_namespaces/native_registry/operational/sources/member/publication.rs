@@ -95,9 +95,9 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         if caller.is_cancelled() {
             return Err(Refusal::Cancelled);
         }
-        if self.row.lacks_installed_governing_head() {
-            // The warm host reports Idle until the Add installs. Its outbox
-            // remains in place for the next ordinary publication turn.
+        if self.row.founder_publication_is_idle() {
+            // Before the Add installs, wait for the next publication turn.
+            // An installed warm host with an unbound lane has no saved debt.
             return Ok(None);
         }
         let (cell, mut keys) = self.prepare_keys()?;

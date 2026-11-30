@@ -1502,6 +1502,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         };
         use catcoms_net::NativeChatMemberGossipEvent;
         use catcoms_replication::chat::{ActionState, V2OrdinaryReceiveStatus};
+        let idle = founder_capture();
+        assert!(!idle.row.lacks_installed_governing_head());
+        let held_metadata = idle.work.as_ref().unwrap().metadata().unwrap();
+        assert!(matches!(
+            idle.prepare_founder_member_publication(fresh.clone()),
+            Ok(None)
+        ));
+        drop(held_metadata);
+
         let founder_text = catcoms_replication::chat::Body::Create {
             text: "Original founder message over TCP".into(),
             reply_to: None,
@@ -1528,6 +1537,14 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             pending.try_admit(custody).unwrap().run(),
             MemberSaveJobReport::SavedLocal
         );
+        let publication = founder_capture();
+        let held_metadata = publication.work.as_ref().unwrap().metadata().unwrap();
+        assert!(matches!(
+            publication.prepare_founder_member_publication(fresh.clone()),
+            Err(V2MemberSaveRefusal::Busy)
+        ));
+        drop(held_metadata);
+
         let (cancel, signal) = tokio::sync::watch::channel(false);
         let cancelled = founder_capture()
             .prepare_founder_member_publication(RequestCancellation::new(signal, None))

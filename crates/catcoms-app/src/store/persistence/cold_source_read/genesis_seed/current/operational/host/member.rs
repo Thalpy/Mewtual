@@ -93,6 +93,17 @@ const MAX_UNSAVED_RETIREMENTS: usize = 64;
 const FOUNDER_TRANSPORT_FEE: usize = 5 * MAX_V2_MEMBER_TRANSPORT_BYTES + 4096;
 
 impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
+    /// An unbound member lane in the original warm host has never admitted a
+    /// save. Even a detached save job needs the lane's bound context before
+    /// it can write. A bound lane still needs the full outbox proof.
+    pub(in crate::store) fn founder_publication_is_idle(&self) -> bool {
+        self.lacks_installed_governing_head()
+            || self
+                .member
+                .as_deref()
+                .is_some_and(|lane| lane.outbox_context().is_none())
+    }
+
     pub(in crate::store) fn run_founder_member_debt(
         &mut self,
         layout: &V2CurrentLayoutStore,

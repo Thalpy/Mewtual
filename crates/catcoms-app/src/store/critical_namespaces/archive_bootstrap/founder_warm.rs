@@ -278,6 +278,14 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedFreshV2TextFounder<T, R> {
                 .is_some_and(|host| host.lacks_installed_governing_head())
     }
 
+    pub(in crate::store) fn founder_publication_is_idle(&self) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.founder_publication_is_idle())
+    }
+
     pub(in crate::store) fn encode_selected_member_add(
         &mut self,
         layout: &V2CurrentLayoutStore,
