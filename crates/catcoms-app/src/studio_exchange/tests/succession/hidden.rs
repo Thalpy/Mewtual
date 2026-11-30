@@ -201,17 +201,15 @@ async fn discover_and_install(
 
 #[tokio::test]
 async fn studio_discovery_rewinds_hidden_old_tenure_history_into_recovery_never_adopting_it() {
-    // This scenario retains several whole peers across successive owner tenures. Keep its
-    // complete future on the heap, as production actor ownership does, rather than embedding
-    // every phase's graph in the registered test's default-stack poll frame.
-    Box::pin(run_hidden_tenure_recovery()).await;
+    // Poll the fixture setup directly on the runtime rather than with
+    // the succession scenario's peer and exchange temporaries on stack.
+    let pair = tokio::spawn(async { Box::new(Pair::new_legacy().await) })
+        .await
+        .expect("peer fixture setup must complete");
+    Box::pin(run_hidden_tenure_recovery(pair)).await;
 }
 
-async fn run_hidden_tenure_recovery() {
-    // Box the peers that live across several polls and the large child
-    // exchanges. Boxing only this function's future still constructs that
-    // future by value on the test thread before its first poll.
-    let mut p = Box::new(Box::pin(Pair::new_legacy()).await);
+async fn run_hidden_tenure_recovery(mut p: Box<Pair>) {
     let target = target();
     let logical = target.document(&p.alice.group_id()).unwrap();
 

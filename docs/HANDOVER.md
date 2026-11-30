@@ -3,12 +3,14 @@
 ## Full Rust validation
 
 The Linux root run at `31d256a1` aborted in the Studio test for discovery
-across hidden owner tenures. The test identifies the stack overflow without
-identifying the exact child future. Its existing outer box still stored
-several whole peers and large child futures by value. The revised fixture
-uses heap storage for those peers and boxes the large child calls. It
-keeps its original discovery, restart and recovery assertions. The
-focused Linux and Windows jobs run this case on the default test stack.
+across hidden owner tenures. Boxing the retained peers and exchanges
+alone still overflowed on Linux and Windows at `7aa45780`. A local phase
+probe placed the overflow inside the initial pair setup while the
+succession scenario was already on the stack. The fixture now finishes
+pair setup on its own Tokio task before creating the scenario future. The
+instrumented test passed locally on the default Windows stack. Focused
+CI reruns the original discovery, restart and recovery assertions on
+both default stacks.
 
 ## Native Text V2 buffered Join retries
 
