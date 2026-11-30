@@ -108,7 +108,7 @@ impl ServerStore {
         self.select_rejoin_index(
             RejoinReadCatalog::Current {
                 inventory,
-                original,
+                original: &original,
             },
             sources,
             invite,

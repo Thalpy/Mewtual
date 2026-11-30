@@ -2,6 +2,13 @@
 use super::*;
 const KEY_DOMAIN: &str = "catcoms/private-chat-indexed-history-page-key/v1";
 const CONTEXT: &str = "catcoms/private-chat-indexed-history-index-context/v1";
+// New root, sealed output pages and the original path's frame sizes.
+type PreparedIndexWrite = (
+    NodeRefData,
+    Vec<(NodeRefData, PreparedPrivateChatPage)>,
+    Vec<(NodeRefData, usize)>,
+);
+
 pub(super) struct ActionIndex {
     key: Zeroizing<[u8; 32]>,
     context: PrivateIndexContextData,
@@ -158,14 +165,7 @@ impl ActionIndex {
         row: SharedArchiveIndexValueData,
         read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<
-        (
-            NodeRefData,
-            Vec<(NodeRefData, PreparedPrivateChatPage)>,
-            Vec<(NodeRefData, usize)>,
-        ),
-        AppError,
-    > {
+    ) -> Result<PreparedIndexWrite, AppError> {
         self.prepare_value(
             root,
             None,
@@ -184,14 +184,7 @@ impl ActionIndex {
         row: PrivateIndexLeafRowData,
         read: impl FnMut(PrivateChatPageId) -> Result<Zeroizing<Vec<u8>>, AppError>,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<
-        (
-            NodeRefData,
-            Vec<(NodeRefData, PreparedPrivateChatPage)>,
-            Vec<(NodeRefData, usize)>,
-        ),
-        AppError,
-    > {
+    ) -> Result<PreparedIndexWrite, AppError> {
         let mut outputs = Vec::with_capacity(MAX_OUTPUTS);
         let mut read = read;
         let original = if let Some(root) = root {

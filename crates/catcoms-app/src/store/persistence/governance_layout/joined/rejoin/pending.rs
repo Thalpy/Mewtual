@@ -669,8 +669,10 @@ impl ServerStore {
     /// inventory. No socket or Welcome work may follow from this receipt.
     pub(in crate::store) fn cover_rejoin_pending(
         &self,
-        inventory: &UpgradeInventory,
-        (registration, removal): (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        (inventory, (registration, removal)): (
+            &UpgradeInventory,
+            (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        ),
         slot: &mut Option<RejoinPendingOwner>,
         (invite, token, now_ms): (&NativeTextInvitePacketData<'_>, [u8; 32], u64),
         (native, cut, ends): RejoinKeyEntry<'_>,
@@ -829,9 +831,8 @@ impl ServerStore {
                     &key,
                     layout,
                     raw,
-                    registration,
+                    (registration, removal),
                     (invite.binding(), token, now_ms),
-                    removal,
                     limits,
                     (NativeV2JoinKeyEntry::new(native, cut, ends), || {
                         require_current().is_ok()

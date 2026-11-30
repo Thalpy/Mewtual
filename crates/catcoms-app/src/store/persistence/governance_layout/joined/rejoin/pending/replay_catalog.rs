@@ -15,7 +15,7 @@ const PREDECESSOR_CHECK_FEE: usize = 16 * 1024;
 pub(super) enum RejoinReadCatalog<'a> {
     Current {
         inventory: &'a UpgradeInventory,
-        original: (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        original: &'a (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
     },
     Installed(&'a InstalledReplayCatalog<'a>),
 }
@@ -31,7 +31,7 @@ impl<'a> RejoinReadCatalog<'a> {
             Self::Current {
                 inventory,
                 original,
-            } => (inventory, original),
+            } => (inventory, *original),
             Self::Installed(original) => (original.inventory, original.original),
         }
     }
@@ -44,8 +44,8 @@ impl<'a> RejoinReadCatalog<'a> {
         match self {
             Self::Current {
                 inventory,
-                original: (registration, removal),
-            } => store.cover_selected_rejoin_catalog(registration, removal, inventory),
+                original,
+            } => store.cover_selected_rejoin_catalog(original.0, original.1, inventory),
             Self::Installed(replay) => {
                 replay.require_current(store)?;
                 Ok(replay.birth_digest)

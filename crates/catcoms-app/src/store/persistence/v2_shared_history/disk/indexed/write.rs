@@ -406,7 +406,7 @@ impl SharedHistoryDisk {
         selected_file.sync()?;
         self.directory.sync()?;
         #[cfg(test)]
-        if take_fault(IndexedHistoryFault::AfterHead) {
+        if take_fault(IndexedHistoryFault::HeadCovered) {
             return Err(refused());
         }
         // The exact selected root must actually point to this record before
@@ -469,7 +469,7 @@ impl SharedHistoryDisk {
                 self.directory.sync()?;
                 require_absent(&name)?;
                 #[cfg(test)]
-                if take_fault(IndexedHistoryFault::AfterPageRetirement) {
+                if take_fault(IndexedHistoryFault::PageRetired) {
                     return Err(refused());
                 }
             } else {
@@ -557,7 +557,7 @@ impl SharedHistoryDisk {
                     // Close every application WAL handle before true absence.
                     drop(proof.wal.take());
                     #[cfg(test)]
-                    if take_fault(IndexedHistoryFault::AfterWalUnlink) {
+                    if take_fault(IndexedHistoryFault::WalUnlinked) {
                         return Err(refused());
                     }
                 }
@@ -707,9 +707,9 @@ fn require_absent(path: &std::path::Path) -> Result<(), AppError> {
 #[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum IndexedHistoryFault {
-    AfterHead,
-    AfterPageRetirement,
-    AfterWalUnlink,
+    HeadCovered,
+    PageRetired,
+    WalUnlinked,
 }
 #[cfg(test)]
 thread_local! { pub(super) static FAULT: std::cell::Cell<Option<IndexedHistoryFault>> = const { std::cell::Cell::new(None) }; }

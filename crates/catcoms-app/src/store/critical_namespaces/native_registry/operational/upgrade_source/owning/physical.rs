@@ -525,8 +525,7 @@ impl Physical {
         }
         self.with_registered_native_join(original.0, |store, inventory| {
             store.cover_rejoin_pending(
-                inventory,
-                original,
+                (inventory, original),
                 warm,
                 request,
                 native,
@@ -556,8 +555,7 @@ impl Physical {
         // after it has established the original reply receipt.
         self.with_registered_native_join_inventory(original.0, |store, inventory| {
             store.cover_rejoin_received(
-                inventory,
-                original,
+                (inventory, original),
                 funds,
                 invite,
                 input,
@@ -587,8 +585,7 @@ impl Physical {
         }
         self.with_registered_native_join_inventory(original.0, |store, inventory| {
             store.cover_rejoin_welcome(
-                inventory,
-                original,
+                (inventory, original),
                 sources,
                 invite,
                 authority,

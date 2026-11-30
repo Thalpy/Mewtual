@@ -88,10 +88,10 @@ impl NativeTextColdFounderSource {
         let Some(parent) = self.genesis.as_deref_mut() else {
             return;
         };
-        if !self
+        if self
             .add
             .as_ref()
-            .is_some_and(|pending| !pending.has_entered_reservation())
+            .is_none_or(|pending| pending.has_entered_reservation())
         {
             return;
         }

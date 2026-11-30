@@ -134,12 +134,15 @@ pub(in crate::store) fn seal_test_linked_review_catalog(
     Ok((frame, marker))
 }
 
+// Sealed successor catalog, then its layout and declaration marker.
+type PreparedLinkedReviewCatalog = (Zeroizing<Vec<u8>>, (CurrentLayoutData, [u8; 32]));
+
 pub(in crate::store::critical_namespaces) fn prepare_linked_review_catalog(
     key: &[u8; 32],
     original: &[u8],
     domain: &[u8; 32],
     rng: &mut impl catcoms_rt::CryptoRngCore,
-) -> Result<(Zeroizing<Vec<u8>>, (CurrentLayoutData, [u8; 32])), AppError> {
+) -> Result<PreparedLinkedReviewCatalog, AppError> {
     use super::super::review_receive_namespace as review;
     let plain = open_framed_catalog(key, original)?;
     let prior = catalog::parse_rejoin_native_registry_layout(&plain, domain, true)?;

@@ -178,7 +178,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if let Some(host) = contact.outbound {
             return self
                 .prepare_member_contact(selection, contact.raw(), host, caller)
-                .map(|reconnect| Some(reconnect.as_restored()));
+                .map(|reconnect| Some(reconnect.into_restored()));
         }
         let transport = self
             .original

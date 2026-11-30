@@ -58,6 +58,10 @@ const _: () = assert!(MAX_DESCENT_PAGES == 10);
 
 /// Structural continuation from a completed point path. A sibling lower
 /// bound nominates another exact descent from the same root.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the bounded point cursor returns one row by value and keeps no heap allocation per step"
+)]
 pub(in crate::store) enum PrivateIndexSuccessorData {
     Row(PrivateIndexLeafRowData),
     NextLower([u8; 32]),

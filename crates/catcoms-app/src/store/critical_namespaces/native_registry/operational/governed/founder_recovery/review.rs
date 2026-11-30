@@ -252,6 +252,10 @@ pub(in crate::store) struct FounderReviewIntake<'a> {
     pub(in crate::store) frozen: &'a [V2FrozenAdmission],
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one opened reply is consumed under its existing work reservation and is never queued"
+)]
 pub(in crate::store) enum OpenedFounderReview {
     Page(NativeTextFounderReviewPage),
     Original(ActionId, V2RemovedReviewOriginal),

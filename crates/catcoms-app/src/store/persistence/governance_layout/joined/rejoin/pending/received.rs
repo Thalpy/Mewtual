@@ -159,8 +159,10 @@ impl ServerStore {
     /// original terminal membership. LocalRetry can only recover that data.
     pub(in crate::store) fn cover_rejoin_received(
         &self,
-        inventory: &UpgradeInventory,
-        (registration, removal): (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        (inventory, original): (
+            &UpgradeInventory,
+            (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        ),
         (pending, slot): (&RejoinPendingOwner, &mut Option<RejoinReceivedOwner>),
         (invite, token): (&NativeTextInvitePacketData<'_>, [u8; 32]),
         input: RejoinReceivedInput<'_>,
@@ -170,7 +172,7 @@ impl ServerStore {
         self.select_rejoin_received(
             RejoinReadCatalog::Current {
                 inventory,
-                original: (registration, removal),
+                original: &original,
             },
             (pending, slot),
             (invite, token),

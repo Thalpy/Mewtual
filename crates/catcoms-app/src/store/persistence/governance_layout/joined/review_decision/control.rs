@@ -178,10 +178,7 @@ impl DecisionControl {
             match (&warm.prior, &prior) {
                 (None, None) => (),
                 (Some((old, seq)), Some((provided, next)))
-                    if seq == next && old.same_original(provided) =>
-                {
-                    ()
-                }
+                    if seq == next && old.same_original(provided) => {}
                 _ => return Err(denied()),
             }
             let data = mount.warm.take().ok_or_else(denied)?;

@@ -225,8 +225,8 @@ fn indexed_archive_exact_cow_append_reopen_audit_and_saved_retry_keep_all_origin
 #[test]
 fn indexed_archive_cold_wal_finishes_after_head_and_partial_derived_retirement() {
     for fault in [
-        write::IndexedHistoryFault::AfterHead,
-        write::IndexedHistoryFault::AfterPageRetirement,
+        write::IndexedHistoryFault::HeadCovered,
+        write::IndexedHistoryFault::PageRetired,
     ] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("received");
@@ -595,7 +595,7 @@ fn indexed_archive_known_wal_unlink_retains_cleanup_until_true_absence() {
     let mut pending = disk
         .prepare_save(&KEY, expected, &bytes, &mut rng, &session, pay())
         .unwrap();
-    write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::AfterWalUnlink)));
+    write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::WalUnlinked)));
     assert!(pending.commit(&disk, &KEY).is_err());
     assert!(!root.child(WAL).exists());
     assert!(pending.has_wal());
@@ -642,7 +642,7 @@ fn indexed_archive_ancestor_refuses_a_valid_wal_from_another_selected_generation
     let mut pending = disk
         .prepare_save(&KEY, second, &bytes, &mut rng, &session, pay())
         .unwrap();
-    write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::AfterHead)));
+    write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::HeadCovered)));
     assert!(pending.commit(&disk, &KEY).is_err());
     let prior_wal = std::fs::read(root.child(WAL)).unwrap();
     let mut absent_stage = disk.indexed_pending_action(&KEY).unwrap().unwrap();

@@ -707,9 +707,11 @@ impl PassiveHistoryPeers {
     }
 
     pub(in crate::store) fn live_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
-        self.entries.iter().flatten().filter_map(|entry| {
-            (!entry.signal.is_cancelled()).then(|| entry.authority.remote.peer_data())
-        })
+        self.entries
+            .iter()
+            .flatten()
+            .filter(|entry| !entry.signal.is_cancelled())
+            .map(|entry| entry.authority.remote.peer_data())
     }
 
     pub(in crate::store) fn prune(&mut self) {

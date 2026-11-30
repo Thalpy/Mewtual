@@ -50,6 +50,10 @@ pub struct NativeTextJoinedRuntime<T: MeshTransport, R: CryptoRngCore> {
 /// Authenticated cold result for the original joined vault. A retired row
 /// retains the physical owner and a drain observation for the original TCP
 /// actor. It has no live MLS node, Source or native signing cut.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "one startup recovery result transfers the owned active or removed source without an extra allocation"
+)]
 pub enum NativeTextJoinedRecovery<R: CryptoRngCore> {
     Active(
         crate::store::NativeTextVault,

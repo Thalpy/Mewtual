@@ -190,7 +190,7 @@ fn founder_status_refuses_legacy_or_missing_selected_pages_without_repair() {
     std::fs::remove_file(page).unwrap();
     assert!(read(&fixture).is_err());
     assert!(!page.exists());
-    std::fs::write(&page, original).unwrap();
+    std::fs::write(page, original).unwrap();
     assert!(read(&fixture).is_ok());
     assert!(read_cases(
         &fixture.root,

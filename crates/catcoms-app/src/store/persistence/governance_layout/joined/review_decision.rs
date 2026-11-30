@@ -86,31 +86,6 @@ impl InitialReviewHead {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn review_selection_refuses_a_replacement_initial_head_on_warm_retry() {
-        let temp = tempfile::tempdir().unwrap();
-        let path = temp.path().join("journal");
-        std::fs::create_dir(&path).unwrap();
-        let directory = HeldDirectory::open(path).unwrap();
-        let mut initial =
-            InitialReviewHead::capture(&directory, &[1; 32], &[2; 32], WriteMode::Create).unwrap();
-        let head = directory.child(HEAD_NAME);
-        finish_exact_write(&head, &mut initial.file, &initial.bytes[..16]).unwrap();
-        let parked = temp.path().join("saved-head");
-        std::fs::rename(&head, &parked).unwrap();
-        std::fs::write(&head, initial.bytes).unwrap();
-        assert!(initial.cover(&directory, false).is_err());
-        assert_eq!(std::fs::read(&head).unwrap(), initial.bytes);
-        std::fs::remove_file(&head).unwrap();
-        std::fs::rename(&parked, &head).unwrap();
-        initial.cover(&directory, false).unwrap();
-    }
-}
-
 pub(in crate::store) struct SelectedReviewDecision {
     pub(super) marker: OpenedArchiveObject,
     pub(super) directory: HeldDirectory,
@@ -216,4 +191,29 @@ impl ServerStore {
 pub(super) fn require_absent(store: &ServerStore) -> Result<(), AppError> {
     absent(&fixed(store, false, MARKER_NAME)?)?;
     absent(&fixed(store, false, DIRECTORY_NAME)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn review_selection_refuses_a_replacement_initial_head_on_warm_retry() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("journal");
+        std::fs::create_dir(&path).unwrap();
+        let directory = HeldDirectory::open(path).unwrap();
+        let mut initial =
+            InitialReviewHead::capture(&directory, &[1; 32], &[2; 32], WriteMode::Create).unwrap();
+        let head = directory.child(HEAD_NAME);
+        finish_exact_write(&head, &mut initial.file, &initial.bytes[..16]).unwrap();
+        let parked = temp.path().join("saved-head");
+        std::fs::rename(&head, &parked).unwrap();
+        std::fs::write(&head, initial.bytes).unwrap();
+        assert!(initial.cover(&directory, false).is_err());
+        assert_eq!(std::fs::read(&head).unwrap(), initial.bytes);
+        std::fs::remove_file(&head).unwrap();
+        std::fs::rename(&parked, &head).unwrap();
+        initial.cover(&directory, false).unwrap();
+    }
 }

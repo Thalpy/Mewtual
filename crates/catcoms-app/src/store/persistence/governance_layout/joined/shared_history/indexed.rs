@@ -46,13 +46,16 @@ impl IndexedArchiveMount {
     }
 }
 
+// Authenticated layout, declaration marker digest and empty archive Head digest.
+type EmptyRangesParent = ([u8; 32], [u8; 32], [u8; 32]);
+
 impl SelectedSharedHistory {
     /// Fresh combined declaration input, never a general archive snapshot.
     /// Its caller retains this owner and rechecks the same proof at every cut.
     pub(in crate::store::persistence::governance_layout::joined) fn empty_ranges_parent(
         &self,
         store: &ServerStore,
-    ) -> Result<([u8; 32], [u8; 32], [u8; 32]), AppError> {
+    ) -> Result<EmptyRangesParent, AppError> {
         let indexed = self.indexed.as_ref().ok_or_else(denied)?;
         self.require(store)?;
         let names = bounded_entries(&self.directory, 1)?;

@@ -276,9 +276,9 @@ fn indexed_ranges_v2_filtered_empty_directory_advances_and_create_flag_is_monoto
 #[test]
 fn indexed_ranges_v2_private_wal_binds_five_roles_and_every_crash_reuses_exact_outputs() {
     for fault in [
-        write::IndexedHistoryFault::AfterHead,
-        write::IndexedHistoryFault::AfterPageRetirement,
-        write::IndexedHistoryFault::AfterWalUnlink,
+        write::IndexedHistoryFault::HeadCovered,
+        write::IndexedHistoryFault::PageRetired,
+        write::IndexedHistoryFault::WalUnlinked,
     ] {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("received");
@@ -343,7 +343,7 @@ fn indexed_ranges_v2_private_wal_binds_five_roles_and_every_crash_reuses_exact_o
         assert!(pending.commit(&disk, &KEY).is_err());
         // The same warm owner retains an exact post-unlink retirement. Cold
         // reopening is tested for the cuts that still have a canonical WAL.
-        if fault == write::IndexedHistoryFault::AfterWalUnlink {
+        if fault == write::IndexedHistoryFault::WalUnlinked {
             assert_eq!(pending.commit(&disk, &KEY).unwrap(), record);
         } else {
             drop(pending);

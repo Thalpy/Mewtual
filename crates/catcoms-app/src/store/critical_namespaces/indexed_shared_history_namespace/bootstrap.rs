@@ -305,29 +305,6 @@ fn open_sealed(
     Ok(Zeroizing::new(unseal(&seed_key, &unframe(raw)?)?))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use rand_chacha::ChaCha20Rng;
-    use rand_core::SeedableRng;
-
-    #[test]
-    fn indexed_shared_history_damaged_seed_length_preserves_an_authentic_body() {
-        let key = [29; 32];
-        let seed_key = blake3::derive_key(SEED_KEY, &key);
-        let mut rng = ChaCha20Rng::seed_from_u64(13);
-        let body = frame(&seal(&seed_key, b"original indexed seed", &mut rng).unwrap());
-        let mut raw = FRAME_TAG.to_vec();
-        raw.extend_from_slice(&((body.len() + 1) as u32).to_le_bytes());
-        raw.extend_from_slice(&body);
-
-        assert!(AuthenticatedArchiveSeed::open(&key, &raw).is_err());
-        assert!(!AuthenticatedArchiveSeed::is_incomplete_scratch(&key, &raw));
-        raw.pop();
-        assert!(AuthenticatedArchiveSeed::is_incomplete_scratch(&key, &raw));
-    }
-}
-
 fn selected_descriptor(
     format: IndexedArchiveFormat,
     plain: &[u8],
@@ -355,4 +332,27 @@ fn require_head_size(format: IndexedArchiveFormat, frame: &[u8]) -> Result<(), A
         return Err(refused());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    #[test]
+    fn indexed_shared_history_damaged_seed_length_preserves_an_authentic_body() {
+        let key = [29; 32];
+        let seed_key = blake3::derive_key(SEED_KEY, &key);
+        let mut rng = ChaCha20Rng::seed_from_u64(13);
+        let body = frame(&seal(&seed_key, b"original indexed seed", &mut rng).unwrap());
+        let mut raw = FRAME_TAG.to_vec();
+        raw.extend_from_slice(&((body.len() + 1) as u32).to_le_bytes());
+        raw.extend_from_slice(&body);
+
+        assert!(AuthenticatedArchiveSeed::open(&key, &raw).is_err());
+        assert!(!AuthenticatedArchiveSeed::is_incomplete_scratch(&key, &raw));
+        raw.pop();
+        assert!(AuthenticatedArchiveSeed::is_incomplete_scratch(&key, &raw));
+    }
 }

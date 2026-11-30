@@ -3598,7 +3598,6 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert!(matches!(turn(other).await, NativeTextFounderReviewResult::Held(held) if held == other_action));
                     assert!(sweep.count_result_once(other_action).unwrap());
                     if let Some(probe) = &range_probe { assert_eq!(probe.counts(), (1, 2, 2, 0)); }
-                    drop(turn);
                     assert!(cold.archived_message_projection(channel, action, &fresh, &mut history_rng).unwrap().is_none());
                     drop((sweep, provider));
                     tokio::time::timeout(std::time::Duration::from_secs(8), async {

@@ -80,7 +80,7 @@ impl ServerStore {
         self.select_rejoin_prefix(
             RejoinReadCatalog::Current {
                 inventory,
-                original: (registration, removal),
+                original: &(registration, removal),
             },
             (pending, received, welcome, slot),
             (invite, token),

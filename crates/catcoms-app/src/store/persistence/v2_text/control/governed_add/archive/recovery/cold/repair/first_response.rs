@@ -353,12 +353,15 @@ pub(super) fn observe_prefix(
     read_paid_control_prefix(path, maximum).map(Some)
 }
 
+// Sealed selector followed by its canonical archive ciphertext.
+type SealedFirstAddOutputs = (Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>);
+
 fn seal_first_outputs(
     key: &[u8; 32],
     frames: &GovernedArchiveFrames<'_>,
     (context, before_archive, generation): (TextContextIdData, ArchiveHeadId, u64),
     rng: &mut dyn CryptoRngCore,
-) -> Result<(Zeroizing<Vec<u8>>, Zeroizing<Vec<u8>>), AppError> {
+) -> Result<SealedFirstAddOutputs, AppError> {
     let labels = original_archive_labels(key, frames, context, before_archive)?;
     let archive = seal_data(key, labels, frames, rng)?;
     let head = selected_head::GovernedHeadData::after_first_archive(

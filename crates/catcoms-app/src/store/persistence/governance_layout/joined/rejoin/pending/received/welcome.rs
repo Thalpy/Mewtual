@@ -256,8 +256,10 @@ fn open_outcome(
 impl ServerStore {
     pub(in crate::store) fn cover_rejoin_welcome(
         &self,
-        inventory: &UpgradeInventory,
-        (registration, removal): (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        (inventory, original): (
+            &UpgradeInventory,
+            (NativeTextJoinedRegistrationData, SelectedRejoinRemoval),
+        ),
         (pending, received, slot): RejoinWelcomeOwners<'_>,
         (invite, token): (&NativeTextInvitePacketData<'_>, [u8; 32]),
         entry: (Option<RejoinWelcomeKeyEntry<'_>>, &RequestCancellation),
@@ -267,7 +269,7 @@ impl ServerStore {
         self.select_rejoin_welcome(
             RejoinReadCatalog::Current {
                 inventory,
-                original: (registration, removal),
+                original: &original,
             },
             (pending, received, slot),
             (invite, token),

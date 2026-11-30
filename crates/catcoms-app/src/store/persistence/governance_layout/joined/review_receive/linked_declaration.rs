@@ -733,7 +733,7 @@ pub(in crate::store) fn check_linked_outputs_at_each_cut_for_test(
             std::fs::rename(parked, &predecessor).unwrap();
         }
         if point == ReceiverFault::LinkedClaimRenamed {
-            let (second, reached) = with_receiver_fault(ReceiverFault::LinkedClaim, &complete);
+            let (second, reached) = with_receiver_fault(ReceiverFault::LinkedClaim, complete);
             assert!(reached && second.is_err());
             assert_eq!(std::fs::read(&claim_path).unwrap(), seed.as_slice());
             assert!(predecessor.symlink_metadata().is_err());

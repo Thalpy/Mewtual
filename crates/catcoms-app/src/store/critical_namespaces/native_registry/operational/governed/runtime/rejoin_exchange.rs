@@ -120,7 +120,7 @@ impl NativeTextRemovedJoinedVault {
                     ),
                 ))
             },
-            &require_current,
+            require_current,
         )?;
         require_current()?;
         let (invocation, observer) = tokio::sync::watch::channel(false);

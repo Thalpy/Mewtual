@@ -18,6 +18,10 @@ use std::cell::RefCell;
 
 const APPEND_WORK: usize = 8 * MAX_APPEND_BYTES + 4 * MAX_RECORD_BYTES + 256 * 1024;
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "an exact saved hit is returned immediately and moving it inline needs no allocation"
+)]
 pub(in crate::store) enum PreparedReviewBase {
     First,
     Saved(ReviewStreamEntry),

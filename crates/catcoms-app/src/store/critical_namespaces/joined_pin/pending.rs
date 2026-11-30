@@ -446,9 +446,11 @@ impl RecoveredPinnedPending {
         key: &[u8; 32],
         layout: CurrentLayoutData,
         raw: &[u8],
-        registration: NativeTextJoinedRegistrationData,
+        (registration, removal): (
+            NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
         (invite, token, now_ms): (&SignedInviteBindingData, [u8; 32], u64),
-        removal: catcoms_sync::SelectedRejoinRemoval,
         limits: DirectJoinLimits,
         (native, caller_current): (NativeV2JoinKeyEntry<'_>, impl FnOnce() -> bool),
     ) -> Result<Result<PreparedV2JoinRequest, catcoms_sync::NativeV2RejoinFailure>, AppError> {
