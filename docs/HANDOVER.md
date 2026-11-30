@@ -2,6 +2,28 @@
 
 ## Native Text Chat V2 recovery under contention
 
+At `5a0101e7`, the Windows 20-member test passed in 1,590.13 seconds.
+Both isolated groups recovered every expected signed original from the
+remaining bridge while their live receivers were parked. The prior
+`856cbb70` Linux 20- and 50-member tests passed in 149.07 and 367.74
+seconds respectively. Focused governing and history tests passed on
+both platforms at `5a0101e7`.
+[Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46534063926)
+· [Linux 20](https://github.com/Thalpy/Mewtual/actions/runs/46525491792)
+· [Linux 50](https://github.com/Thalpy/Mewtual/actions/runs/46525490936)
+· [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46534066731)
+· [History](https://github.com/Thalpy/Mewtual/actions/runs/46534064656).
+
+The Windows 50-member test stalled on member 24 after the oldest member
+selected epoch 24. The first handler entered 6.6 seconds after connection
+approval, following Discovery and governing work. Its retry covered the
+Welcome and handed it to the responder near cutoff. The joiner still
+timed out. The next candidate lets the original founder Discovery yield
+once to a waiting Join. If that Discovery expires, the next live Discovery
+still keeps its ordinary place. The transport windows and fresh authority
+checks are the same. The larger Windows scenario remains open.
+[Windows 50](https://github.com/Thalpy/Mewtual/actions/runs/46534065437).
+
 At `856cbb70`, the Linux and Windows focused Join, governing, history
 and populated-vault rollback lanes passed. The Windows application
 built and started with a fresh WebView2 profile. All ten browser flow

@@ -101,6 +101,11 @@ poll before the row queue when its original founder is disconnected and
 no helper is approved. A connected or uncertain route still takes the
 row queue and prepares a fresh authenticated request.
 
+The founder can let an already waiting Join pass one Discovery turn at
+row admission. The same Discovery keeps its responder and deadline and
+rejoins the queue. The next live Discovery has its ordinary place even
+if the requeued request expires.
+
 After same-device rejoin, A2 can render a selected A1 reply while offline
 if its parent is only in the original device's outbox. The archive verifies
 the same selected A1 removal and the parent's covered, signed original

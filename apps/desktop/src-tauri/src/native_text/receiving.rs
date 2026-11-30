@@ -349,6 +349,10 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
 ) {
     let mut scope = source.negative();
     let channel = source.channel();
+    // If one Discovery yields, a later live request keeps its ordinary
+    // place until Discovery can finish. Expiry or reattachment keeps this
+    // obligation on the same original worker.
+    let mut owes_discovery = false;
     loop {
         tokio::select! {
             biased;
@@ -382,12 +386,11 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             continue;
         };
         while let Some(request) = provider.next().await {
+            let discovery = provider.owns_discovery_request(&request);
             #[cfg(test)]
             let wire_class = request.current_data().map(|(_, wire)| {
-                use catcoms_sync::owner_v2::{
-                    OpenedV2MemberDiscovery, OpenedV2MemberHistoryRequest,
-                };
-                if OpenedV2MemberDiscovery::recognizes(wire) {
+                use catcoms_sync::owner_v2::OpenedV2MemberHistoryRequest;
+                if discovery {
                     "discovery"
                 } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
                     "history inventory"
@@ -396,13 +399,14 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 }
             });
             let waiting = request.cancellation_authority();
-            let permit = tokio::select! {
-                biased;
-                _ = waiting.revoked() => continue,
-                permit = local.foreground(scope.clone()) => permit,
-            };
+            let permit = source
+                .take_founder_dependency_turn(waiting.as_ref(), discovery, &mut owes_discovery)
+                .await;
             let Some(permit) = permit else {
-                return;
+                if scope.is_cancelled() {
+                    return;
+                }
+                continue;
             };
             let captured = tokio::select! {
                 biased;
@@ -427,9 +431,12 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 started,
                 (wire_class, processed.as_ref().map(|(_, outcome)| outcome)),
             );
-            let Ok((next, _)) = processed else {
+            let Ok((next, result)) = processed else {
                 break;
             };
+            if discovery && result.is_ok() {
+                owes_discovery = false;
+            }
             provider = next;
         }
     }

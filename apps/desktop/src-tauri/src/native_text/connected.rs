@@ -1,6 +1,7 @@
 //! Native connected request dispatch for the exact mounted row.
 mod contact_recovery;
 mod discovery;
+mod founder_turn;
 mod history;
 
 #[cfg(test)]
@@ -16,7 +17,7 @@ use catcoms_app::store::{
     V2MemberSaveRefusal,
 };
 use catcoms_net::{NativeChatIngressAttachRefusal as AttachFounder, NativeChatJoinRequests};
-use catcoms_rt::{NativeChatKeyPurpose, RequestCancellation, TransportEvent};
+use catcoms_rt::{NativeChatKeyPurpose, RequestAuthority, RequestCancellation, TransportEvent};
 use std::sync::atomic::AtomicBool;
 
 type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
@@ -39,6 +40,7 @@ pub(super) struct Source {
     channel: u128,
     scope: RequestCancellation,
     member_work: Arc<server_table::NativeMemberWork>,
+    founder_join: founder_turn::FounderJoinWaiter,
     // Scheduling hint for this original worker pair. Only a checked empty
     // outbox sets it. Saved messages bypass this hint at the native resolver.
     publication_idle: AtomicBool,
@@ -262,6 +264,7 @@ impl Source {
             channel: data.channel,
             scope,
             member_work: data.member_work.clone(),
+            founder_join: founder_turn::FounderJoinWaiter::default(),
             publication_idle: AtomicBool::new(false),
             history_loss: std::sync::Mutex::new(None),
             _payment: payment.take()?,
@@ -275,6 +278,23 @@ impl Source {
         if let Ok(mut loss) = self.history_loss.lock() {
             *loss = Some((peer, SystemClock.monotonic_ms()));
         }
+    }
+
+    pub(super) async fn take_founder_dependency_turn(
+        &self,
+        original: &dyn RequestAuthority,
+        discovery: bool,
+        owes_discovery: &mut bool,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.founder_join
+            .take_dependency_turn(
+                &self.member_work,
+                self.negative(),
+                original,
+                discovery,
+                owes_discovery,
+            )
+            .await
     }
 
     pub(super) async fn capture_joined(&self, state: &AppState) -> Option<JoinedPreparation> {
@@ -1746,11 +1766,16 @@ async fn capture_pending_join(
     loop {
         let local = match same_turn.take() {
             Some(local) => local,
-            None => tokio::select! {
-                biased;
-                _ = responder.cancelled() => return None,
-                local = source.member_work.foreground(source.negative()) => local,
-            }?,
+            None => {
+                source
+                    .founder_join
+                    .take_join_turn(
+                        &source.member_work,
+                        source.negative(),
+                        responder.cancellation_authority(),
+                    )
+                    .await?
+            }
         };
         #[cfg(test)]
         if let Some(probe) = probe {

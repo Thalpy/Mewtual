@@ -126,6 +126,14 @@ only. The new responder's own lease, deadline, native row, session keys
 and App checks still gate every effect. No additional capacity is
 reserved and a different queued request retains its original position.
 
+A current responder on the founder's original Discovery lane can yield
+its row turn once before capture when an admitted Join is waiting on
+that same source. It keeps the original lower responder, deadline and
+payment when it rejoins the FIFO. The founder then owes Discovery an
+ordinary turn until one live Discovery hands its checked reply to the
+responder. Probe expiry and provider reattachment keep that obligation.
+The Join still needs the full invite, key and request checks at entry.
+
 The founder's responder keeps a separate bounded proof for each enrolled
 requester. A signed Discovery card proves its current Admission and exact
 connected Noise identity against the founder's selected verifier. The

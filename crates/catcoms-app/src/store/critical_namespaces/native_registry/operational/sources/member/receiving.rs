@@ -124,6 +124,14 @@ struct FounderDiscoveryRequests {
 }
 
 impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
+    /// Identify the current original Discovery responder for native
+    /// scheduling. The serving path still validates the exact request.
+    pub fn owns_discovery_request(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
+        self.discovery
+            .as_ref()
+            .is_some_and(|discovery| discovery.lane.owns_request(request))
+    }
+
     pub async fn next(&mut self) -> Option<NativeChatMemberDependencyIncoming> {
         loop {
             if self.row.original.member_discovery.is_none() {
@@ -252,7 +260,7 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         }
         let (_, wire) = incoming.current_data().ok_or(Refusal::Cancelled)?;
         let discovery = provider.discovery.as_ref();
-        let outcome = if discovery.is_some_and(|discovery| discovery.lane.owns_request(&incoming)) {
+        let outcome = if provider.owns_discovery_request(&incoming) {
             if !OpenedV2MemberDiscovery::recognizes(wire) {
                 return Err(Refusal::Stale);
             }
