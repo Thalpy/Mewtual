@@ -204,20 +204,28 @@ async fn native_text_governing_exact_batch_survives_the_first_connection_closing
     let survivor_exchange = exchange(&survivor).await.unwrap();
     let other_exchange = exchange(&other).await.unwrap();
 
-    let batch = AdmissionBarrier::new();
     let probe = Arc::new(FounderGoverningReplyProbe {
         peer: first.share().await.peer,
         hold: AdmissionBarrier::new(),
-        batch: Some((2, batch.clone())),
+        batch: Some(FounderGoverningBatchProbe {
+            expected: 2,
+            queued: Notify::new(),
+            continued: Notify::new(),
+            admitted: AdmissionBarrier::new(),
+        }),
         requests: std::sync::atomic::AtomicUsize::new(0),
     });
-    *founder
-        .app
-        .state::<AppState>()
+    let state = founder.app.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let work = joined_work(&state, founder.row["server"].as_u64().unwrap()).await;
+    let scope = keep_session::current(&state, generation).unwrap();
+    let held = work.foreground(scope.clone()).await.unwrap();
+    *state
         .native_text
         .founder_governing_reply_probe
         .lock()
         .unwrap() = Some(probe.clone());
+    let batch = probe.batch.as_ref().unwrap();
     let first_wait = tokio::spawn(first_exchange.receive());
     timeout(LOCAL_SELECTION, probe.hold.arrived.notified())
         .await
@@ -225,20 +233,32 @@ async fn native_text_governing_exact_batch_survives_the_first_connection_closing
     let survivor_wait = tokio::spawn(survivor_exchange.receive());
     let other_wait = tokio::spawn(other_exchange.receive());
     probe.hold.release.notify_one();
-    timeout(catcoms_rt::REQUEST_TIMEOUT, batch.arrived.notified())
+    timeout(catcoms_rt::REQUEST_TIMEOUT, batch.queued.notified())
         .await
-        .expect("founder took all three identical paid requests on the same row turn");
+        .expect("both identical requests arrived before the first entered the held row queue");
+    let mut later = Box::pin(work.foreground(scope));
+    pending_once(later.as_mut()).await;
     first_wait.abort();
     assert!(first_wait.await.unwrap_err().is_cancelled());
     let ((), (survivor_reply, other_reply)) = tokio::join!(first.close(), async {
-        // The founder checks retirement of the actual responder. The
-        // survivor need not wait for the rest of the closing vault.
-        batch.release.notify_one();
+        timeout(catcoms_rt::REQUEST_TIMEOUT, batch.continued.notified())
+            .await
+            .expect("a queued survivor takes over while the original row is still held");
+        drop(held);
+        timeout(
+            catcoms_rt::REQUEST_TIMEOUT,
+            batch.admitted.arrived.notified(),
+        )
+        .await
+        .expect("the original batch owns the FIFO position ahead of the later waiter");
+        pending_once(later.as_mut()).await;
+        batch.admitted.release.notify_one();
         let (survivor_reply, other_reply) = timeout(catcoms_rt::REQUEST_TIMEOUT, async {
             tokio::join!(survivor_wait, other_wait)
         })
         .await
         .expect("both surviving original requests receive on their own connections");
+        drop(timeout(LOCAL_SELECTION, later).await.unwrap().unwrap());
         (
             survivor_reply.unwrap().unwrap(),
             other_reply.unwrap().unwrap(),
@@ -249,6 +269,7 @@ async fn native_text_governing_exact_batch_survives_the_first_connection_closing
         assert_eq!(member.await_epoch("surviving original", 4).await, at_four);
     }
     assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
+    drop(state);
     newest.close().await;
     other.close().await;
     survivor.close().await;

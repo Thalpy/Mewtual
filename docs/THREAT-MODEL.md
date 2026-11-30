@@ -451,6 +451,12 @@ stops proof work when no responder remains live. A bounded scan discards
 retired positions and keeps the first live unequal request in its original
 queue. The proof expires with the current turn and is never reused for
 later requests.
+The original founder row wait can keep its place if the lead retires and
+another already admitted identical request is at the live queue front.
+Each replacement occupies one of the same three extra positions, even if
+it also retires. The source's own cancellation takes precedence. Each
+survivor still needs its exact live request authority before proof and
+lower transport submission.
 The joined worker's pre-queue route observation holds weak references to
 the original row, mount and TCP owner. It can suppress one periodic poll
 only after checking the original cancellation, the absence of the founder

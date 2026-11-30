@@ -2021,21 +2021,70 @@ async fn serve_governing<R: tauri::Runtime>(
             probe.requests.fetch_add(1, Ordering::SeqCst);
             probe.hold.wait_once().await;
         }
-        // Keep one already admitted request behind local work. A lost
-        // requester or retired row still revokes it before any disk read.
         let waiting = responder.cancellation_authority();
-        let local = tokio::select! {
-            biased;
-            _ = waiting.revoked() => {
-                #[cfg(test)]
-                governing_trace(source, "founder row wait", started, (_requester, "request retired"));
-                continue;
-            },
-            local = source.member_work.foreground(source.negative()) => local,
+        #[cfg(test)]
+        let batch_probe = probe.as_ref().and_then(|probe| probe.batch.as_ref());
+        #[cfg(test)]
+        if let Some(probe) = batch_probe {
+            tokio::select! {
+                _ = waiting.revoked() => continue,
+                _ = async {
+                    while requests.pending_count_for_test() < probe.expected {
+                        SystemClock.sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        }
+        let mut extra = [const { None }; catcoms_net::NATIVE_CHAT_GOVERNING_BATCH - 1];
+        let mut source_scope = source.negative();
+        let row_turn = source.member_work.foreground(source_scope.clone());
+        tokio::pin!(row_turn);
+        #[cfg(test)]
+        let mut row_turn = std::pin::pin!(std::future::poll_fn(|cx| {
+            let outcome = std::future::Future::poll(row_turn.as_mut(), cx);
+            if outcome.is_pending() {
+                if let Some(probe) = batch_probe {
+                    probe.queued.notify_one();
+                }
+            }
+            outcome
+        }));
+        let mut live_waiter = waiting.clone();
+        let local = loop {
+            // Keep the original FIFO turn if another paid, byte-identical
+            // request is already queued when the current waiter retires.
+            // Each pickup uses one extra slot for the rest of this turn.
+            tokio::select! {
+                biased;
+                _ = source_scope.cancelled() => break None,
+                _ = live_waiter.revoked() => {
+                    let Some(slot) = extra.iter_mut().find(|slot| slot.is_none()) else {
+                        break None;
+                    };
+                    let Some(pending) = requests.try_take_same_governing(proto, &data) else {
+                        break None;
+                    };
+                    let Some(next) = pending.cancellation_authority() else {
+                        break None;
+                    };
+                    *slot = Some(pending);
+                    live_waiter = next;
+                    #[cfg(test)]
+                    if let Some(probe) = batch_probe {
+                        probe.continued.notify_one();
+                    }
+                }
+                local = &mut row_turn => break local,
+            }
         };
         let Some(local) = local else {
             #[cfg(test)]
-            governing_trace(source, "founder row wait", started, "row retired");
+            governing_trace(
+                source,
+                "founder row wait",
+                started,
+                (_requester, "request or row retired"),
+            );
             continue;
         };
         // The warm runtime may have been loaned out when the request was
@@ -2054,21 +2103,7 @@ async fn serve_governing<R: tauri::Runtime>(
         }
         #[cfg(test)]
         governing_trace(source, "founder permit", started, "admitted");
-        #[cfg(test)]
-        let batch_probe = probe.as_ref().and_then(|probe| probe.batch.as_ref());
-        #[cfg(test)]
-        if let Some((expected, _)) = batch_probe {
-            tokio::select! {
-                _ = waiting.revoked() => continue,
-                _ = async {
-                    while requests.pending_count_for_test() < *expected {
-                        SystemClock.sleep(std::time::Duration::from_millis(5)).await;
-                    }
-                } => {}
-            }
-        }
-        let mut extra = [const { None }; catcoms_net::NATIVE_CHAT_GOVERNING_BATCH - 1];
-        for slot in &mut extra {
+        for slot in extra.iter_mut().filter(|slot| slot.is_none()) {
             let Some(pending) = requests.try_take_same_governing(proto, &data) else {
                 break;
             };
@@ -2085,16 +2120,9 @@ async fn serve_governing<R: tauri::Runtime>(
             }
         };
         #[cfg(test)]
-        if let Some((expected, probe)) = batch_probe {
-            assert_eq!(extra_wait.iter().flatten().count(), *expected);
-            // Retire the first socket after matching the other paid requests,
-            // before entering the original App proof.
-            probe.wait_once().await;
-            tokio::select! {
-                biased;
-                _ = retire_extras() => continue,
-                _ = waiting.revoked() => {}
-            }
+        if let Some(probe) = batch_probe {
+            assert_eq!(extra_wait.iter().flatten().count(), probe.expected);
+            probe.admitted.wait_once().await;
         }
         let all_retired = async {
             tokio::join!(waiting.revoked(), retire_extras());

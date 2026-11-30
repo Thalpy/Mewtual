@@ -43,9 +43,11 @@ and verified the signed history on candidate reopen.
 See [the evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md) and
 [Handover](../HANDOVER.md) for the pinned runs and the remaining failures.
 
-The default ActionV1 archive still needs scale, mixed-version TCP and
-whole-suite validation. Voluntary Leave still needs a native command that
-durably closes the original local admission before reporting success.
+The candidate's native Leave durably closes the original local admission.
+Its focused TCP case checked lock ordering, a lost reply and the retained
+eviction and founder audit. The pinned mixed-version TCP run passed on
+Linux and Windows. Current cross-platform scale and whole-suite validation
+remain open.
 The independent two-device run needs a second desktop. An ambiguous SDK
 entry before a covered signed outcome still holds the original journal
 for recovery. The opt-in RangesV2 archive and populated archive migration
@@ -67,29 +69,23 @@ activation still returns `UNAVAILABLE`.
 
 ### Remaining work in dependency order
 
-1. Resolve the mounted joined-source failures and validate the original Welcome,
-   founder restart and exact debt checkpoint through both hosted platforms.
-   Preserve current authority checks and deadlines.
-2. Extend automatic received-history recovery across restarts, independent
-   activity in both directions, cross-author ancestry and relay. The
-   focused Windows desktop test selected a missed reply and deletion with
-   live gossip parked. The regular view reads a guarded first page and the
-   mounted App test resumes a nested reply across bounded local turns.
-   Require exact ancestry across archive restart and larger partitions,
-   and keep original records available to the authorized admin audit.
-   The stacked archive work now supports exact relay and unknown-ID discovery
-   through another approved joined member. Focused Windows App coverage includes
-   an offline original author, a holder and a distinct recipient on real TCP.
-   Targeted missing-parent fetches, cold approval reconnect and native offline
-   revision acceptance remain open.
-   [Missed-history evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#recovery-of-missed-own-outbox-originals-26-november-2026).
-3. Complete cold governing work and Leave/rejoin. Preserve verified history and
-   keep unproven late actions from removed members out of the ordinary view
-   while retaining them for authorized review.
-4. Run the 20–50-member, epoch/removal, partition, restart, load, compatibility
+1. Recheck the original Welcome, cold governing, Leave/rejoin and exact
+   debt paths on the integrated candidate. Keep ambiguous entries for
+   recovery and unproven late actions from removed members in authorized
+   review until the applicable decision is covered.
+2. Verify the automatic history path on both hosted platforms under
+   concurrent partitions. It already supports exact missing-parent fetches,
+   unknown-ID discovery through another approved member, cold contact
+   reconnect, and guarded archive reads. The authorized founder audit
+   retains the selected originals, edits, deletions and held posts.
+   A focused local Windows run selected all four expected signed originals
+   with live gossip parked. The earlier hosted Windows run missed the
+   deepest reply. Require exact signed coverage after archive restart.
+   [Native history evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#native-text-chat-v2-membership-and-history-integration).
+3. Run the 20–50-member, epoch/removal, partition, restart, load, compatibility
    and missing/corrupt-archive matrix. Run the deferred 10,000-operation catch-up
    cost case at final acceptance. Record exact source and test scope for each run.
-5. Complete voice's separate admission/round, audio/lifecycle and member-relay
+4. Complete voice's separate admission/round, audio/lifecycle and member-relay
    work, then combined and physical multi-device acceptance. Controlled RTC
    fixtures do not prove audible WebView/ICE behavior. Use
    [the multi-peer requirements](VOICE-MULTIPEER-ADMISSION-NEXT.md) and

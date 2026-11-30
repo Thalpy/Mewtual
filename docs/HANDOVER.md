@@ -8,6 +8,12 @@ The founder's four-position ingress queue rejected both later polls
 before App verification. Governing batches now skip retired positions
 within the existing scan bound and keep the first different live request
 in its original position. Each live response still owns its own credit.
+If the lead requester disconnects while waiting for the row, an already
+queued byte-identical request can use the original FIFO turn. The same
+turn can take at most three additional responders. A focused Windows TCP
+test closed the lead while holding the row and proved that the original
+batch kept its place ahead of a later local waiter. Both survivors obtained
+their own replies and selected the exact signed Add.
 [Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46436101153).
 
 The Windows 20-member run at `b52874ce` verified the common signed parent
@@ -28,8 +34,10 @@ CI the nested case selected three signed originals within 45 seconds.
 The carried Delete was selected 2.3 seconds before cutoff, and the next
 earlier outbox entry was still being prepared when the deadline arrived.
 The deepest reply was never requested in that observation window.
-The same native case passed locally on Windows. Scale acceptance and
-the hosted nested-history rerun remain open.
+The Windows run at `54bcd2b6` passed all 14 focused history checks
+locally. The deepest signed reply was selected 4.1 seconds before the
+same cutoff. Scale acceptance and the hosted nested-history rerun remain
+open.
 [Focused native history](https://github.com/Thalpy/Mewtual/actions/runs/46437329484).
 
 The `d01e3622` Windows native compile, strict root Clippy, formatting,

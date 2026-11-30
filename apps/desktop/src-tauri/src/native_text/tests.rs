@@ -185,8 +185,15 @@ pub(super) struct FounderJoinContinuationProbe {
 pub(super) struct FounderGoverningReplyProbe {
     pub(super) peer: catcoms_rt::PeerId,
     pub(super) hold: Arc<AdmissionBarrier>,
-    pub(super) batch: Option<(usize, Arc<AdmissionBarrier>)>,
+    pub(super) batch: Option<FounderGoverningBatchProbe>,
     pub(super) requests: std::sync::atomic::AtomicUsize,
+}
+
+pub(super) struct FounderGoverningBatchProbe {
+    pub(super) expected: usize,
+    pub(super) queued: Notify,
+    pub(super) continued: Notify,
+    pub(super) admitted: Arc<AdmissionBarrier>,
 }
 
 pub(super) struct PublicationTurnProbe {

@@ -78,6 +78,9 @@ original connection and delivery budget. A disconnected requester
 cannot retire another responder in the batch. The batch scan can skip a
 retired position within the four-position bound. The first live unmatched
 poll keeps its original queue position for a separate check.
+If the lead disconnects while waiting for the local row, an already queued
+matching responder can keep that exact FIFO position. Its own connection,
+payment and deadline still apply.
 The founder's connected listener can omit an exact poll at its current
 tip before reserving a pending position. It uses the same bounded
 in-memory check as the worker after dequeue. When that check is
