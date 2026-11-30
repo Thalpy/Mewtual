@@ -213,7 +213,11 @@ fn prefer_loss_discovery(
     let Some((publisher, observed)) = *hint else {
         return ordinary;
     };
-    if now.saturating_sub(observed) >= RESCAN_MS {
+    // A busy inventory or an exact replay can outlast one rescan interval.
+    // Keep the single hint for a current candidate until it has a normally
+    // eligible discovery turn. This turn drops an aged hint when its
+    // publisher is absent from the current candidates.
+    if now.saturating_sub(observed) >= RESCAN_MS && !candidates.contains(&publisher) {
         *hint = None;
         return ordinary;
     }
@@ -908,10 +912,10 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                         eprintln!(
                             "chat history row {:p} loss hint for {peer:?} at age {age} ms was {}",
                             Arc::as_ptr(source.member_work()),
-                            if age >= RESCAN_MS {
-                                "expired"
-                            } else {
+                            if candidates.contains(&peer) {
                                 "selected"
+                            } else {
+                                "expired without current approval"
                             },
                         );
                     }
@@ -2465,16 +2469,51 @@ mod tests {
             0
         );
         assert_eq!(peers.len(), 3);
+    }
+
+    #[test]
+    fn aged_loss_waits_for_one_due_approved_turn_while_unknown_publishers_expire() {
+        let peer = catcoms_rt::PeerId::from_u64;
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+        ]);
+        let at = RESCAN_MS + 12_000;
+        let approved = [peer(1), peer(2)];
+        let observed = Some((peer(2), 0));
+        let mut hint = observed;
+        let mut owe = false;
+        // A live candidate keeps its hint through page pressure and backoff.
         assert_eq!(
-            prefer_loss_discovery(
-                0,
-                &peers,
-                now + RESCAN_MS,
-                true,
-                &candidates,
-                &mut hint,
-                &mut owe
-            ),
+            prefer_loss_discovery(0, &peers, at, false, &approved, &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(hint, observed);
+        peers[1].due = at + 1;
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, at, true, &approved, &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(hint, observed);
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, at + 1, true, &approved, &mut hint, &mut owe),
+            1
+        );
+        assert_eq!(peers[1].due, at + 1);
+        assert_eq!(hint, None);
+        assert!(owe);
+
+        // Another aged hint cannot displace the owed turn. If the publisher
+        // then loses approval, it cannot take any priority from its old hint.
+        hint = observed;
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, at + 1, true, &approved, &mut hint, &mut owe),
+            0
+        );
+        assert_eq!(hint, observed);
+        assert!(!owe);
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, at + 1, true, &[peer(1)], &mut hint, &mut owe),
             0
         );
         assert_eq!(hint, None);

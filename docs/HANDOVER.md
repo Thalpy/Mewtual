@@ -1,5 +1,47 @@
 # Mewtual; Handover
 
+## Native Text Chat V2 recovery under contention
+
+The Windows 50-member run at `11c6fcf2` enrolled 26 members before
+the oldest member stayed at epoch 25. Its first catch-up wait elapsed.
+The founder's four-position ingress queue rejected both later polls
+before App verification. Governing batches now skip retired positions
+within the existing scan bound and keep the first different live request
+in its original position. Each live response still owns its own credit.
+[Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46436101153).
+
+The Windows 20-member run at `b52874ce` verified the common signed parent
+on every member and missed one offline reply inside a partition. The
+holder's recovery hint expired before it took a discovery turn. Its
+membership polls repeatedly waited on the same row and then found no
+route. A weak observation of the original joined row now suppresses
+these idle polls before the row queue when the founder is disconnected
+and no helper is approved. A pending loss for a current candidate can
+take one otherwise eligible ordinary discovery turn even after the
+rescan interval. The early bypass of catalogue and review work still
+requires a fresh hint. These changes preserve the original wire and
+scenario deadlines.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46432020818).
+
+At `e8f31e9e`, Linux passed the focused native history lane. In Windows
+CI the nested case selected three signed originals within 45 seconds.
+The carried Delete was selected 2.3 seconds before cutoff, and the next
+earlier outbox entry was still being prepared when the deadline arrived.
+The deepest reply was never requested in that observation window.
+The same native case passed locally on Windows. Scale acceptance and
+the hosted nested-history rerun remain open.
+[Focused native history](https://github.com/Thalpy/Mewtual/actions/runs/46437329484).
+
+The `d01e3622` Windows native compile, strict root Clippy, formatting,
+offline dependency checks, and 38 focused frontend cases passed locally.
+The built application passed the Windows startup gate with a fresh
+WebView2 profile after the normal profile reported a resource in use.
+The full desktop and frontend CI lane is running at that revision. The
+earlier full Linux root suite passed with the slow case deferred. The slow
+case and independent two-desktop acceptance remain open.
+[Full desktop CI](https://github.com/Thalpy/Mewtual/actions/runs/46442425806)
+· [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46419949801).
+
 ## Full Rust validation
 
 The Linux root run at `31d256a1` aborted in the Studio test for discovery

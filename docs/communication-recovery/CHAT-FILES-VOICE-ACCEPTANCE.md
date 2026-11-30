@@ -204,11 +204,25 @@ the founder's idle outbox scheduling change.
   Both cases are in the focused root lane. The full root gate remains open.
   [Linux root run](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378457).
 
-The native text switch is off. The remaining cross-platform scale evidence,
-whole-suite gates, mixed-version deployment testing, durable voluntary Leave and independent two-device
-testing are open. Ambiguous SDK entry without a covered signed outcome
-still holds the original journal for recovery. Populated opt-in archive
-migration remains broader rollout work.
+The native text switch is off. Durable voluntary Leave has a focused
+TCP regression covering lock ordering, a lost reply, the retained signed
+eviction and read-only founder audit. At `e8f31e9e`, Linux passed the
+focused native history lane. Windows passed the smaller native scenarios
+before missing the deepest signed reply in the nested case. Its final
+45-second observation recorded the other three signed originals.
+The same case passed locally on Windows. The newer Windows scale runs
+ended while the oldest member was catching up to epoch 26 in the 50-member
+case and while a partition lacked one signed reply in the 20-member case.
+See the current handover for
+the queue evidence and corrections.
+[Focused native history](https://github.com/Thalpy/Mewtual/actions/runs/46437329484)
+· [Handover](../HANDOVER.md#native-text-chat-v2-recovery-under-contention).
+
+Cross-platform scale evidence, whole-suite gates, mixed-version
+deployment testing and independent two-device testing remain open.
+Ambiguous SDK entry without a covered signed outcome still holds the
+original journal for recovery. Populated opt-in archive migration remains
+broader rollout work.
 
 
 ## Automatic received history on the desktop (26 November 2026)
