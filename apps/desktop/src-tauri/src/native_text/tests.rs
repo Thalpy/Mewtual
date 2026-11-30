@@ -5454,7 +5454,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
     let torn = &original[..original.len() - 1];
     std::fs::write(&raw, torn).unwrap();
 
-    let (reopened, main, queue) = app(founder_path, None, true);
+    let (reopened, main, queue) = app(founder_path.clone(), None, true);
     unlock_current(&reopened, &main, &queue).await;
     let invalid = command_after_busy(
         &main,
@@ -5476,6 +5476,99 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         ],
         snapshot
     );
+
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(history) = retained_history {
+        // Undo the invite fault above. The selected history was built from
+        // real member signatures over TCP, including Edit and Delete.
+        std::fs::write(&raw, &original).unwrap();
+        let audit = command_value_after_busy(
+            &main,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            removal_history_args(
+                &found,
+                serde_json::json!({"auditAction":history.visible,"auditAfter":null,"limit":8}),
+            ),
+        )
+        .await;
+        let original_and_edit = audit["items"].as_array().unwrap();
+        assert_eq!(original_and_edit.len(), 2);
+        for action in [&history.visible, &history.selected_edit] {
+            assert!(original_and_edit.iter().any(|row| &row["action"] == action));
+        }
+        let left = command_after_busy(
+            &main,
+            &queue,
+            departure::COMMAND,
+            departure::BUSY,
+            serde_json::json!({
+                "server": found["server"], "expectedContext": found["context"],
+            }),
+        )
+        .await;
+        assert!(matches!(left, tauri::ipc::InvokeResponse::Ok(_)));
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, reopened));
+
+        let archive_directory = founder_path.join("chat-v2-received-history");
+        let archive_bytes = || {
+            std::fs::read_dir(&archive_directory)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    assert!(entry.file_type().unwrap().is_file());
+                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = archive_bytes();
+        let (archive, window, queue) = app(founder_path.clone(), None, true);
+        let state = archive.state::<AppState>();
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let open = invite_command(
+            &window,
+            archive::COMMANDS[0],
+            serde_json::json!({
+                "passphrase": SECRET, "expectedUiGeneration": generation,
+            }),
+        );
+        run(&queue).await;
+        assert_eq!(found_value(open.await.unwrap())["canAudit"], true);
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+        for (target, records) in [
+            (history.visible, audit["items"].clone()),
+            (history.deleted, history.deleted_audit),
+        ] {
+            let read = invite_command(
+                &window,
+                archive::COMMANDS[1],
+                serde_json::json!({
+                    "target": target, "after":null, "expectedUiGeneration": generation,
+                }),
+            );
+            run(&queue).await;
+            let page = found_value(read.await.unwrap());
+            assert_eq!(page["target"], target);
+            assert_eq!(page["items"], records);
+        }
+        assert!(lock_session_outcome_inner(&state, None)
+            .await
+            .continuity_error
+            .is_none());
+        catcoms_storage::acquire_vault_session(&founder_path).unwrap();
+        assert_eq!(archive_bytes(), before);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8064,12 +8157,29 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     assert_eq!(preview["expires_at_ms"], expires);
     assert_eq!(preview["approved_host_required"], true);
     let recovered_publication = assert_joined_connected_workers(&state, id).await;
-    let retry = native_send_request(&window, &restored[0], 9, "Joined message");
-    run(&queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), saved);
-    let page = native_history_request(&window, &restored[0], "0", Some("2"), 8);
-    run(&queue).await;
-    assert_eq!(found_value(page.await.unwrap()), history);
+    // A reopened row can already be recovering in the background. A
+    // synchronous Busy schedules no task and preserves the original token.
+    let retry = command_value_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&restored[0], 9, "Joined message"),
+    )
+    .await;
+    assert_eq!(retry, saved);
+    let page = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        archive_request(
+            &restored[0],
+            serde_json::json!({"start":"0","endExclusive":"2","limit":8}),
+        ),
+    )
+    .await;
+    assert_eq!(page, history);
     let changed = command_after_busy(
         &window,
         &queue,

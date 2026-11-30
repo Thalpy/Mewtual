@@ -27,6 +27,14 @@ bounded refetch path. A stale or expired stage is dropped, and pressure
 releases the stage so the parent can proceed. Rereading an expired stage
 requires a fresh request within the existing ancestry limits.
 
+Once its missing parent is selected, the original paid stage can take
+one Exact turn ahead of a fresh request. The original stage deadline and
+discovery schedule still apply. The next eligible Exact turn uses the
+normal queue. A stage that loses authority before replay sends no new
+request on the preferred turn. This addresses a Linux run in which the
+carried Edit was fetched again after waiting behind an unrelated fetch,
+leaving no time to select the carried Delete.
+
 The Windows App test refused the original Edit before the Create was
 available, selected the Create over TCP and then selected the same signed
 Edit from its original stage. The Windows native test recovered all four

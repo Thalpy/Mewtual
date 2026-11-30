@@ -171,6 +171,25 @@ fn select_due_turn(
     }
 }
 
+/// An already paid continuation may take one ordinary exact turn's place.
+/// Discovery keeps its existing turn count, and an overtake owes the next
+/// available exact turn to its original queue order.
+fn prefer_paid_archive_resume(
+    ordinary: usize,
+    ready: Option<usize>,
+    owe_exact: &mut bool,
+) -> usize {
+    if std::mem::take(owe_exact) {
+        return ordinary;
+    }
+    if let Some(ready) = ready.filter(|ready| *ready != ordinary) {
+        *owe_exact = true;
+        ready
+    } else {
+        ordinary
+    }
+}
+
 /// One hinted own-outbox turn may overtake the ordinary discovery queue.
 /// A normal Discovery turn is then owed even if losses keep arriving.
 fn prefer_loss_discovery(
@@ -246,6 +265,44 @@ impl SuspendedRoot {
                 .upgrade()
                 .is_some_and(|page| page.is_current_cached())
             && matches!(&self.work.work, ParkedWork::Replay(replay) if replay.is_current_cached())
+    }
+
+    fn can_resume(
+        &self,
+        page: &Arc<NativeTextJoinedHistoryPage>,
+        entry: usize,
+        planned: &PlannedOriginal,
+        now: u64,
+    ) -> bool {
+        self.belongs_to(page, entry)
+            && self.work.action == planned.request.action()
+            && self.is_current(now)
+            && matches!(
+                &self.work.work,
+                ParkedWork::Replay(replay)
+                    if planned.expected.as_ref().is_some_and(|proof| proof.matches_child(replay))
+            )
+    }
+
+    fn is_ready_in(&self, sweep: &PeerSweep, now: u64) -> bool {
+        sweep.due_turn(now, false, false) == Some(HistoryTurn::Exact)
+            && sweep.exact_deadline.is_none_or(|deadline| now < deadline)
+            && sweep.ancestry.as_ref().is_some_and(|ancestry| {
+                now < ancestry.deadline
+                    && ancestry.stack.last().is_some_and(|planned| {
+                        let page = sweep
+                            .page
+                            .as_ref()
+                            .expect("due exact sweep retains its page");
+                        // Scheduling needs only the cached route and correct
+                        // next action. The worker rechecks the signed child
+                        // and its digest before trying to consume the stage.
+                        self.belongs_to(page, sweep.next_entry)
+                            && self.work.action == planned.request.action()
+                            && planned.expected.is_some()
+                            && self.is_current(now)
+                    })
+            })
     }
 }
 
@@ -513,6 +570,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut catalogue_due = 0;
     let mut peer_due = 0;
     let mut exact_turns = 0;
+    let mut owe_ordinary_exact = false;
     let mut owe_ordinary_discovery = false;
     // A single owned inventory await can overlap exact fetch/replay. Each
     // lane has its own paid lower slot and retains the original route.
@@ -625,8 +683,14 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         }
         // A due catalogue or review check keeps its place while an
         // exact exchange or its paid local replay needs this row.
-        let maintenance_available =
-            may_start_history_maintenance(exact_peer.is_some(), replay.is_some());
+        let paid_resume = suspended
+            .as_ref()
+            .filter(|_| exact_peer.is_none() && !owe_ordinary_exact)
+            .and_then(|root| peers.iter().position(|sweep| root.is_ready_in(sweep, now)));
+        let maintenance_available = may_start_history_maintenance(
+            exact_peer.is_some(),
+            replay.is_some() || paid_resume.is_some(),
+        );
         if maintenance_available && !candidates.is_empty() && catalogue_due <= now {
             let channel = source.channel();
             let updated = with_row_until(
@@ -729,6 +793,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         ) else {
             continue;
         };
+        let mut resume_only = false;
         if kind == HistoryTurn::Discovery {
             if let Ok(mut hint) = source.history_loss.lock() {
                 index = prefer_loss_discovery(
@@ -741,6 +806,10 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                     &mut owe_ordinary_discovery,
                 );
             }
+        } else {
+            let next = prefer_paid_archive_resume(index, paid_resume, &mut owe_ordinary_exact);
+            resume_only = next != index;
+            index = next;
         }
         approvals.owe_ordinary = false;
         // Local replay can wake early without increasing peer request cadence.
@@ -758,9 +827,11 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             continue;
         }
         exact_peer = Some((sweep.peer, sweep.archive));
-        sweep
-            .exact_deadline
-            .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
+        if !resume_only {
+            sweep
+                .exact_deadline
+                .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
+        }
         let app = app.clone();
         let source = source.clone();
         let mut retained = suspended.take();
@@ -773,6 +844,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 &mut sweep,
                 &mut parked,
                 &mut retained,
+                resume_only,
             )
             .await;
             retire_consumed_root(&sweep, entry, &mut retained);
@@ -967,6 +1039,7 @@ async fn turn_exact(
     sweep: &mut PeerSweep,
     parked: &mut Option<ParkedOriginal>,
     suspended: &mut Suspended,
+    resume_only: bool,
 ) -> Option<ActionId> {
     let page = sweep.page.clone()?;
     let Some(action) = page.action_at(sweep.next_entry) else {
@@ -975,9 +1048,22 @@ async fn turn_exact(
         return None;
     };
     let now = SystemClock.monotonic_ms();
-    let mut deadline = *sweep
-        .exact_deadline
-        .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
+    if resume_only
+        && !suspended
+            .as_ref()
+            .is_some_and(|root| root.is_ready_in(sweep, now))
+    {
+        return None;
+    }
+    let mut deadline = if resume_only {
+        // This turn uses the original stage deadline. Skipping a revoked
+        // continuation must not start the later ordinary wire deadline.
+        sweep.exact_deadline.unwrap_or(u64::MAX)
+    } else {
+        *sweep
+            .exact_deadline
+            .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS))
+    };
     if now >= deadline {
         sweep.finish_original(false);
         return None;
@@ -998,12 +1084,7 @@ async fn turn_exact(
     if let Some(root) = suspended.as_ref().filter(|root| {
         root.belongs_to(&page, sweep.next_entry) && root.work.action == planned.request.action()
     }) {
-        let reusable = root.is_current(now)
-            && matches!(
-                &root.work.work,
-                ParkedWork::Replay(replay)
-                    if planned.expected.as_ref().is_some_and(|proof| proof.matches_child(replay))
-            );
+        let reusable = root.can_resume(&page, sweep.next_entry, &planned, now);
         let mut root = suspended.take().expect("matched suspended root");
         if reusable {
             root.work.deadline = root.work.deadline.min(deadline);
@@ -1018,6 +1099,11 @@ async fn turn_exact(
                 .await
                 .and_then(|outcome| finish_replay(sweep, parked.take(), suspended, outcome));
         }
+    }
+    if resume_only {
+        // Cancellation between scheduling and local replay must not turn
+        // a one-time preference into an early new network request.
+        return None;
     }
     if let Some(ancestry) = &mut sweep.ancestry {
         if ancestry.requests == MAX_ARCHIVE_ANCESTRY_REQUESTS {
@@ -1914,7 +2000,7 @@ async fn resume_entry(
             drop(_permit);
             drop(original);
             eprintln!(
-                "chat history row {:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, result {:?}",
+                "chat history row {:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, expired before admission {expired_before_admission}, result {:?}",
                 Arc::as_ptr(local),
                 checked_at.saturating_sub(selection_started),
                 selected.as_ref().map(Option::is_some),
@@ -2318,5 +2404,34 @@ mod tests {
             Some((1, Discovery))
         );
         assert_eq!(select_due_turn([None].into_iter(), &mut consecutive), None);
+    }
+
+    #[test]
+    fn ready_paid_history_resume_overtakes_only_one_exact_turn() {
+        use HistoryTurn::{Discovery, Exact};
+        let turns = [Some(Exact), Some(Discovery), Some(Exact)];
+        let mut consecutive = 0;
+        let mut owe_exact = false;
+        let (index, kind) = select_due_turn(turns.into_iter(), &mut consecutive).unwrap();
+        assert_eq!(kind, Exact);
+        assert_eq!(
+            prefer_paid_archive_resume(index, Some(2), &mut owe_exact),
+            2
+        );
+        assert!(owe_exact);
+        let (index, kind) = select_due_turn(turns.into_iter(), &mut consecutive).unwrap();
+        assert_eq!(kind, Exact);
+        assert_eq!(
+            prefer_paid_archive_resume(index, Some(2), &mut owe_exact),
+            0
+        );
+        assert!(!owe_exact);
+        assert_eq!(
+            select_due_turn(turns.into_iter(), &mut consecutive),
+            Some((1, Discovery))
+        );
+        assert_eq!(prefer_paid_archive_resume(0, None, &mut owe_exact), 0);
+        assert_eq!(prefer_paid_archive_resume(0, Some(0), &mut owe_exact), 0);
+        assert!(!owe_exact);
     }
 }

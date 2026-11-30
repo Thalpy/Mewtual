@@ -7,7 +7,7 @@ use catcoms_app::store::{
 
 pub(super) const COMMANDS: &[&str] = &["leave_native_chat_server"];
 pub(super) const COMMAND: &str = COMMANDS[0];
-const BUSY: &str = "Leaving this conversation is already in progress.";
+pub(super) const BUSY: &str = "Leaving this conversation is already in progress.";
 const FAILED: &str =
     "Could not verify that this conversation was closed. Reopen the vault to check.";
 const REFUSED: &str = "This conversation could not be closed. Its history is still on this device.";

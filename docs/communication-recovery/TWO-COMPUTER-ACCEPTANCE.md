@@ -57,6 +57,12 @@ Keep the voice and media entry conditions for their own cases.
    membership can send and that selected historical replies still
    display after a solo reopen.
 
+5. At the end, locally leave the conversation on the founder. Close and
+   reopen the app, unlock the departed vault and choose **Open saved
+   history**. Compare the original, edit and deletion to the earlier
+   founder audit. Lock the view, confirm the records clear and reopen
+   it using the passphrase again.
+
 Record which passes used a restored route and which required an explicit
 connection, along with disconnect and recovery times. Use additional
 isolated peers for the alternate-helper and 20- and 50-member scenarios.
