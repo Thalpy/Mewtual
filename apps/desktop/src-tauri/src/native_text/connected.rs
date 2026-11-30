@@ -2166,12 +2166,7 @@ async fn serve_governing<R: tauri::Runtime>(
         }
         #[cfg(test)]
         governing_trace(source, "founder permit", started, "admitted");
-        for slot in extra.iter_mut().filter(|slot| slot.is_none()) {
-            let Some(pending) = requests.try_take_same_governing(proto, &data) else {
-                break;
-            };
-            *slot = Some(pending);
-        }
+        requests.collect_same_governing(proto, &data, &mut extra);
         let extra_wait = extra.each_ref().map(|request| {
             request
                 .as_ref()

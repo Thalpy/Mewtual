@@ -107,6 +107,14 @@ The separate outbound governing slot leaves incoming per-peer and process
 limits shared with ordinary requests. The responder still checks the
 original request, governing proof and selected parent.
 
+Once the governing worker owns its original row turn, it can share a
+single checked proof among byte-identical requests in one scan of the
+original four admitted queue positions. A live different request keeps
+its permit and stays ahead of later arrivals. Each peer may hold one live
+governing credit, and every responder still has its own authenticated
+scope, deadlines and lower credit. While the row is still queued, only
+the first live queued request can keep a retired responder's turn.
+
 After a warm Join's lower responder retires, the founder can give one
 already paid retry the same local row turn if the original host retained
 the exact paid request after checking the signed invite and KeyPackage.
@@ -585,14 +593,17 @@ parent/source for every new command. Its real cleanup/covering consumers are
 still absent. [Exact boundary](communication-recovery/CHAT-V2-FOUNDER-GOVERNED-RUNTIME.md).
 
 The connected Text V2 founder can hold four pending governing requests and
-perform one fresh archive proof for up to four adjacent byte-identical
-requests. Noise transport identity limits each peer to one governing
-request within the ordinary budget. The request token still authorizes the
-governing successor. Every extra request holds its own pending position
-through App handoff, pays separately for its response, and rechecks its own
-lower responder lifetime before queueing the bytes. A different request
-keeps its FIFO position. Full admission can still omit a response and the
-caller retries within its existing bounded cadence.
+perform one fresh archive proof for up to four byte-identical requests.
+The worker gathers them from one bounded queue snapshot after row admission.
+While waiting for the row, only the first live queued request may continue
+the turn of a retired identical responder. Noise transport identity limits
+each peer to one governing request within the ordinary budget. The request
+token still authorizes the governing successor. Every extra request holds
+its own pending position through App handoff, pays separately for its
+response, and rechecks its own lower responder lifetime before queueing
+the bytes. Remaining requests keep their relative order ahead of later
+arrivals. Full admission can still omit a response and the caller retries
+within its existing bounded cadence.
 
 The disabled governed Add library now freezes both authenticated signed join
 inputs and bounded exact package bytes before native SDK entry. The actual

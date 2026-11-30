@@ -28,6 +28,20 @@ the original build and test deadlines. The existing profiles stay
 available for comparison.
 [Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46483323644).
 
+The selective `a8b84633` Windows 50-member diagnostic built and reached
+the oldest member's epoch 14 check. Its three governing submissions hit
+the four-position ingress limit, and no paid reply reached that member
+before cutoff. On `7baaeaca`, Windows 20 received the signed epoch 19
+reply. It then waited 6.4 seconds for the original row and spent 5.4
+seconds applying the reply. Selection finished 3.2 seconds after cutoff.
+Once the founder has its row permit, it now scans a snapshot of at most
+the existing four pending positions for exact matches. The other live
+requests keep their credits and their relative order ahead of new
+arrivals. Waiting for the row still requires the oldest live match to
+continue a retired responder's turn.
+[Windows 50-member diagnostic](https://github.com/Thalpy/Mewtual/actions/runs/46491154013)
+· [Windows 20-member result](https://github.com/Thalpy/Mewtual/actions/runs/46483331398).
+
 At `9fca9fee` the focused governing and populated-vault rollback lanes
 passed on Windows and Linux. The Windows application built at that
 commit passed the native startup check with a fresh WebView2 profile.
