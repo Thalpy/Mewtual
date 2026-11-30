@@ -170,6 +170,14 @@ jobs:
             studio_exchange::tests::scheduling::studio_actor_owner_return_installs_both_classes_with_cancelled_preview_parser \
             | tee root-chat-gates.log
           grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' root-chat-gates.log
+      - name: Check native local departure recovery against the original App vault
+        if: inputs.scope == 'root-chat-gates'
+        shell: bash
+        run: |
+          cargo test --locked -p catcoms-app --all-features --lib -- --color never --test-threads=1 \
+            local_departure mounted_join_review_selected_cut_reopens_same_original_without_a_live_row \
+            | tee root-local-departure.log
+          grep -F 'test result: ok. 13 passed; 0 failed; 0 ignored;' root-local-departure.log
       - name: Check original route custody and collection regressions
         if: inputs.scope != 'root-chat-gates'
         run: >-

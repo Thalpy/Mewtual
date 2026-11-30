@@ -11,6 +11,13 @@ discovery turn follows every jump in the queue. The real TCP regression
 filled the native inbox, observed the publisher hint and then read the
 unchanged queued frame. The 20-member recovery result remains open.
 
+The own-outbox provider now holds and rechecks the same physical first-join
+registry while preparing a read-only reply. A real TCP App test replaced
+that catalog with equal bytes on a different file and verified the reply
+was refused. Restoring the original file let the requester recover the
+expected signed history. The test passed on Windows. Native scale traces
+now record the local queue, request and reply-open times separately.
+
 ## Nested signed history through another member
 
 The worker can hold one already staged archive original while it retrieves

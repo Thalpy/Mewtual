@@ -5237,6 +5237,37 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .collect::<Vec<_>>()
                         .len()
                 };
+                {
+                    use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+
+                    let current = dir.path().join("chat-critical-namespaces.bin");
+                    let parked = dir.path().join("original-outbox-provider-catalog-for-test");
+                    let bytes = std::fs::read(&current).unwrap();
+                    let (file, held) = (current.clone(), parked.clone());
+                    let exchange = first(&mut third_rng).unwrap();
+                    let refuse_replacement = async {
+                        let mut incoming = Some(service.next().await.expect("original inventory request"));
+                        let (result, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                            Box::new(move || {
+                                std::fs::rename(&file, held).unwrap();
+                                std::fs::write(file, bytes).unwrap();
+                            }),
+                            || recovered_row().serve_retained_dependency_request(
+                                &selection, channel, &mut incoming, fresh.clone(), &mut history_rng,
+                            ),
+                        );
+                        std::fs::remove_file(&current).unwrap();
+                        std::fs::rename(&parked, &current).unwrap();
+                        assert!(reached, "the own-outbox reply reached its final provider inventory proof");
+                        assert_eq!(result, Err(V2MemberSaveRefusal::Unavailable));
+                        assert!(incoming.is_none(), "a later refusal retires the request");
+                    };
+                    let (reply, ()) = tokio::time::timeout(
+                        catcoms_rt::REQUEST_TIMEOUT + Duration::from_secs(2),
+                        async { tokio::join!(exchange.receive(), refuse_replacement) },
+                    ).await.unwrap();
+                    assert!(reply.is_err(), "an equal-byte replacement cannot release the original inventory reply");
+                }
                 let before_page = available_ui_captures();
                 assert!(before_page > 0);
                 let exchange = first(&mut third_rng).unwrap();

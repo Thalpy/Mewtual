@@ -926,8 +926,11 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         use V2MemberSaveRefusal as Refusal;
         let request = retained.as_ref().ok_or(Refusal::Cancelled)?;
         let waiting = request.cancellation_authority();
+        // This turn only reads a selected outbox page. Recheck the same
+        // held A1 registry after preparing the reply, before taking the
+        // original responder. A2 takes the full replacement proof path.
         let (reply, approval, observed, auth, fee) =
-            self.try_member_receiver(selection, &caller, |source| {
+            self.try_member_receiver_with_registry(selection, &caller, true, |source| {
                 let (requester, wire) = request.current_data().ok_or(Refusal::Cancelled)?;
                 let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
                 let (_, approval) =

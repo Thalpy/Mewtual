@@ -1176,9 +1176,8 @@ async fn scan_inventory(
     // Only this row's single inventory task queues. Keep its original
     // FIFO position through a busy period instead of repeatedly dropping
     // it after a short turn. Admission, capture and wire work stay bounded.
-    let queued_until = SystemClock
-        .monotonic_ms()
-        .saturating_add(INVENTORY_ADMISSION_MS);
+    let queued_at = SystemClock.monotonic_ms();
+    let queued_until = queued_at.saturating_add(INVENTORY_ADMISSION_MS);
     let observed_page = page.clone();
     let prepared = with_row_until(
         state,
@@ -1224,7 +1223,11 @@ async fn scan_inventory(
             return None;
         }
     };
+    #[cfg(test)]
+    let request_at = SystemClock.monotonic_ms();
     let requested = receive_history_inventory(exchange).await;
+    #[cfg(test)]
+    let received_at = SystemClock.monotonic_ms();
     if matches!(&requested, Ok(Err(TransportError::Busy))) {
         sweep.due = SystemClock
             .monotonic_ms()
@@ -1234,7 +1237,7 @@ async fn scan_inventory(
     let Ok(Ok(reply)) = requested else {
         #[cfg(test)]
         eprintln!(
-            "chat history worker row {:p} page request stopped for {peer:?}, archive {archive}: {requested:?}",
+            "chat history worker row {:p} page request stopped for {peer:?}, archive {archive}, queued {queued_at} ms, request started {request_at} ms, ended {received_at} ms: {requested:?}",
             Arc::as_ptr(source.member_work())
         );
         // Retain the exact earlier cursor on refused or lost replies. Slow
@@ -1310,7 +1313,7 @@ async fn scan_inventory(
         Ok(page) => {
             #[cfg(test)]
             eprintln!(
-                "chat history worker opened {} page with {} entries from {:?} on row {:p}",
+                "chat history worker opened {} page with {} entries from {:?} on row {:p}, queued {queued_at} ms, request started {request_at} ms, received {received_at} ms, opened {} ms",
                 if sweep.archive {
                     "an archive"
                 } else {
@@ -1320,7 +1323,8 @@ async fn scan_inventory(
                     .filter(|index| page.action_at(*index).is_some())
                     .count(),
                 sweep.peer,
-                Arc::as_ptr(source.member_work())
+                Arc::as_ptr(source.member_work()),
+                SystemClock.monotonic_ms()
             );
             sweep.page = Some(Arc::new(page));
             sweep.next_entry = 0;
