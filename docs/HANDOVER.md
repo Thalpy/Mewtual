@@ -16,6 +16,16 @@ batch kept its place ahead of a later local waiter. Both survivors obtained
 their own replies and selected the exact signed Add.
 [Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46436101153).
 
+The Windows rerun at `54bcd2b6` selected epoch 21 on the oldest member
+2.6 seconds after its cutoff. Two connected poll waits each occupied
+about ten seconds. After the second, the additional fifteen-second
+cooldown plus queue and proof work delayed the successful third poll.
+On the two increases of its backoff tier, the worker now counts the
+completed connected-request wait once toward the next interval. It
+still cools down for at least five seconds. A peer that stays silent at
+the highest tier still waits fifteen seconds after each result.
+[Windows scale rerun](https://github.com/Thalpy/Mewtual/actions/runs/46449199361).
+
 The Windows 20-member run at `b52874ce` verified the common signed parent
 on every member and missed one offline reply inside a partition. The
 holder's recovery hint expired before it took a discovery turn. Its
@@ -34,11 +44,12 @@ CI the nested case selected three signed originals within 45 seconds.
 The carried Delete was selected 2.3 seconds before cutoff, and the next
 earlier outbox entry was still being prepared when the deadline arrived.
 The deepest reply was never requested in that observation window.
-The Windows run at `54bcd2b6` passed all 14 focused history checks
-locally. The deepest signed reply was selected 4.1 seconds before the
-same cutoff. Scale acceptance and the hosted nested-history rerun remain
-open.
-[Focused native history](https://github.com/Thalpy/Mewtual/actions/runs/46437329484).
+The Windows run at `54bcd2b6` passed all 14 focused history checks locally.
+The five hosted native history cases at that revision passed on Linux and
+Windows. The Windows test selected the deepest signed reply 4.0 seconds
+before the same cutoff. Scale acceptance remains open.
+[Earlier history results](https://github.com/Thalpy/Mewtual/actions/runs/46437329484)
+· [Passing history reruns](https://github.com/Thalpy/Mewtual/actions/runs/46449186620).
 
 The `d01e3622` Windows native compile, strict root Clippy, formatting,
 offline dependency checks, and 38 focused frontend cases passed locally.

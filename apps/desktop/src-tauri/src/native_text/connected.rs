@@ -634,28 +634,39 @@ const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_mil
 #[derive(Default)]
 struct GoverningPollSchedule {
     omissions: u8,
+    completed_wait: std::time::Duration,
 }
 
 impl GoverningPollSchedule {
-    fn delay(&self) -> std::time::Duration {
-        GOVERNING_RETRY * (u32::from(self.omissions) + 1)
+    fn next_delay(&mut self) -> std::time::Duration {
+        // Count a connected wait once when it advances the backoff tier.
+        // Keep the ordinary cooldown and the full saturated-tier spacing.
+        let interval = GOVERNING_RETRY * (u32::from(self.omissions) + 1);
+        interval
+            .saturating_sub(std::mem::take(&mut self.completed_wait))
+            .max(GOVERNING_RETRY)
     }
 
     fn note_receive<T>(
         &mut self,
         received: &Result<Result<T, catcoms_rt::TransportError>, tokio::time::error::Elapsed>,
+        wait: std::time::Duration,
     ) {
         use catcoms_rt::TransportError;
-        if matches!(
-            received,
-            Err(_) | Ok(Err(TransportError::NoResponse | TransportError::Timeout(_)))
-        ) {
-            self.omissions = (self.omissions + 1).min(2);
+        self.completed_wait = std::time::Duration::ZERO;
+        if self.omissions < 2
+            && matches!(
+                received,
+                Err(_) | Ok(Err(TransportError::NoResponse | TransportError::Timeout(_)))
+            )
+        {
+            self.omissions += 1;
+            self.completed_wait = wait.min(catcoms_rt::REQUEST_TIMEOUT);
         }
     }
 
     fn reset(&mut self) {
-        self.omissions = 0;
+        *self = Self::default();
     }
 }
 
@@ -668,27 +679,55 @@ mod governing_poll_schedule_tests {
     #[tokio::test]
     async fn governing_poll_omissions_back_off_only_the_original_row() {
         let mut schedule = GoverningPollSchedule::default();
-        let other = GoverningPollSchedule::default();
-        assert_eq!(schedule.delay(), Duration::from_secs(5));
-        schedule.note_receive::<()>(&Ok(Err(TransportError::Busy)));
-        assert_eq!(schedule.delay(), Duration::from_secs(5));
+        let mut other = GoverningPollSchedule::default();
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::Busy)), Duration::from_secs(8));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::NoResponse)), Duration::ZERO);
+        assert_eq!(schedule.next_delay(), Duration::from_secs(10));
         let elapsed = tokio::time::timeout(
             Duration::ZERO,
             std::future::pending::<Result<(), TransportError>>(),
         )
         .await;
         assert!(elapsed.is_err());
-        schedule.note_receive(&elapsed);
-        assert_eq!(schedule.delay(), Duration::from_secs(10));
-        schedule.note_receive::<()>(&Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))));
-        schedule.note_receive::<()>(&Ok(Err(TransportError::NoResponse)));
-        assert_eq!(schedule.delay(), Duration::from_secs(15));
-        assert_eq!(other.delay(), Duration::from_secs(5));
-        schedule.note_receive::<()>(&Ok(Err(TransportError::Cancelled)));
-        schedule.note_receive(&Ok(Ok(())));
-        assert_eq!(schedule.delay(), Duration::from_secs(15));
+        schedule.note_receive(&elapsed, Duration::from_secs(10));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        // A busy local preparation cannot spend that wire wait again.
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
+            Duration::from_secs(7),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::NoResponse)), Duration::ZERO);
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        assert_eq!(other.next_delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::Cancelled)), Duration::from_secs(5));
+        schedule.note_receive(&Ok(Ok(())), Duration::from_secs(5));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
         schedule.reset();
-        assert_eq!(schedule.delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
+            Duration::from_secs(3),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_secs(7));
+        schedule.note_receive(&elapsed, Duration::from_secs(10));
+        assert_eq!(schedule.completed_wait, Duration::from_secs(10));
+        schedule.reset();
+        assert_eq!(schedule.completed_wait, Duration::ZERO);
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        for outcome in [
+            Ok(Err(TransportError::Busy)),
+            Ok(Err(TransportError::Cancelled)),
+            Ok(Ok(())),
+        ] {
+            schedule.note_receive(&elapsed, Duration::MAX);
+            assert_eq!(schedule.completed_wait, catcoms_rt::REQUEST_TIMEOUT);
+            schedule.note_receive(&outcome, Duration::MAX);
+            assert_eq!(schedule.next_delay(), Duration::from_secs(10));
+            schedule.reset();
+        }
     }
 }
 
@@ -909,7 +948,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         } else if waiting.is_some() {
             GOVERNING_RETRY
         } else {
-            poll_schedule.delay()
+            poll_schedule.next_delay()
         };
         let idle_route = previous_route.clone().filter(|_| waiting.is_none());
         let retired_route = async move {
@@ -986,8 +1025,6 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             #[cfg(test)]
             governing_trace(source, "prepare", prepare_start, "exchange");
             #[cfg(test)]
-            let sent = SystemClock.monotonic_ms();
-            #[cfg(test)]
             if let Some(probe) = state
                 .native_text
                 .join_governing_apply_probe
@@ -1001,12 +1038,14 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             // still serve it after this waiter goes away. Stay interested
             // for the existing transport window. The outer deadline also
             // bounds a request that has yet to enter the driver.
+            let sent = SystemClock.monotonic_ms();
             let received =
                 tokio::time::timeout(catcoms_rt::REQUEST_TIMEOUT, exchange.receive()).await;
             let Ok(Ok(response)) = received else {
                 // An omission or elapsed wait changes cadence only. No
                 // received bytes mean no new governing proof or absence claim.
-                poll_schedule.note_receive(&received);
+                let wait = Duration::from_millis(SystemClock.monotonic_ms().saturating_sub(sent));
+                poll_schedule.note_receive(&received, wait);
                 #[cfg(test)]
                 governing_trace(source, "receive", sent, received);
                 continue;

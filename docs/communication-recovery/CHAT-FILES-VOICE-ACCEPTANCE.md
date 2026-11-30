@@ -213,9 +213,12 @@ before missing the deepest signed reply in the nested case. Its final
 The same case passed locally on Windows. The newer Windows scale runs
 ended while the oldest member was catching up to epoch 26 in the 50-member
 case and while a partition lacked one signed reply in the 20-member case.
-See the current handover for
-the queue evidence and corrections.
+At `54bcd2b6` the five focused native history cases passed on both hosted
+platforms. Windows selected the deepest reply with 4.0 seconds left of
+the original observation window. See the current handover for the scale
+queue evidence and corrections.
 [Focused native history](https://github.com/Thalpy/Mewtual/actions/runs/46437329484)
+· [Passing history reruns](https://github.com/Thalpy/Mewtual/actions/runs/46449186620)
 · [Handover](../HANDOVER.md#native-text-chat-v2-recovery-under-contention).
 
 Cross-platform scale evidence, whole-suite gates, mixed-version

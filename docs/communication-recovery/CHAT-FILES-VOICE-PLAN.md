@@ -78,9 +78,9 @@ activation still returns `UNAVAILABLE`.
    unknown-ID discovery through another approved member, cold contact
    reconnect, and guarded archive reads. The authorized founder audit
    retains the selected originals, edits, deletions and held posts.
-   A focused local Windows run selected all four expected signed originals
-   with live gossip parked. The earlier hosted Windows run missed the
-   deepest reply. Require exact signed coverage after archive restart.
+   At `54bcd2b6`, the hosted Linux and Windows native cases selected all
+   four expected signed originals with live gossip parked. Require the
+   same exact signed coverage after archive restart at scale.
    [Native history evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#native-text-chat-v2-membership-and-history-integration).
 3. Run the 20–50-member, epoch/removal, partition, restart, load, compatibility
    and missing/corrupt-archive matrix. Run the deferred 10,000-operation catch-up

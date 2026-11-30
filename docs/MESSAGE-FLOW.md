@@ -87,10 +87,14 @@ in-memory check as the worker after dequeue. When that check is
 unavailable, the original queue limit and checked response path apply.
 An idle joined row waits five seconds before polling. A transport
 omission or expired local wait increases the interval to ten and then
-fifteen seconds. This applies only if there is no received reply
-awaiting local verification. Applying a signed successor or replacing
-the observed connection restores the five-second interval. An omission
-does not prove that the requested successor is absent.
+fifteen seconds. On either increase, the completed connected-request wait
+counts once toward the new interval, up to the original request timeout.
+The idle cooldown still takes at least five seconds after completion.
+Further omissions at the highest tier wait the full fifteen seconds.
+This applies only if there is no received reply awaiting local verification.
+Applying a signed successor or replacing the observed connection restores
+the five-second interval. An omission does not prove that the requested
+successor is absent.
 After its first checked capture, the same worker can defer a periodic
 poll before the row queue when its original founder is disconnected and
 no helper is approved. A connected or uncertain route still takes the
