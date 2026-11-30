@@ -1228,19 +1228,31 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
     left.close().await;
     let left = Desktop::reopen(&left_path, None, &old_row).await;
 
+    let requester = left.share().await.peer;
     let state = left.app.state::<AppState>();
+    let responder = right.app.state::<AppState>();
     let generation = state.ui_session_generation.load(Ordering::SeqCst);
     let work = joined_work(&state, left.row["server"].as_u64().unwrap()).await;
     let scope = keep_session::current(&state, generation).unwrap();
     let (refreshed, release) = BlockingIoBarrier::new();
     let probe = Arc::new(DiscoveryTurnProbe {
         peer: expected.peer,
+        requester,
+        received: AdmissionBarrier::new(),
         refreshed,
         prepared: AtomicBool::new(false),
         refreshes: std::sync::atomic::AtomicUsize::new(0),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        held_attempt: std::sync::OnceLock::new(),
+        first_verified: std::sync::OnceLock::new(),
         verified: Notify::new(),
     });
     *state.native_text.join_discovery_turn_probe.lock().unwrap() = Some(probe.clone());
+    *responder
+        .native_text
+        .join_discovery_turn_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
     left.open_bridge_route(&expected).await;
     timeout(LOCAL_SELECTION, probe.refreshed.arrived.notified())
         .await
@@ -1255,9 +1267,19 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
         "the already queued row operation enters before any discovery probe is prepared"
     );
     drop(permit);
+    timeout(LOCAL_SELECTION, probe.received.arrived.notified())
+        .await
+        .expect("the first original probe reached the actual TCP responder");
+    let held_attempt = *probe.held_attempt.get().unwrap();
+    assert!(held_attempt > 0);
+    // Cross the former observer timeout while the same paid request still
+    // has time to receive and verify its original response.
+    SystemClock.sleep(Duration::from_millis(2_250)).await;
+    probe.received.release.notify_one();
     timeout(LOCAL_SELECTION, probe.verified.notified())
         .await
         .expect("normal signed discovery finished on the permitted TCP link");
+    assert_eq!(probe.first_verified.get(), Some(&held_attempt));
     let refreshes = probe.refreshes.load(Ordering::SeqCst);
     assert!(refreshes > 0);
     timeout(LOCAL_SELECTION, probe.verified.notified())
@@ -1274,8 +1296,14 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
         .lock()
         .unwrap()
         .take();
+    responder
+        .native_text
+        .join_discovery_turn_probe
+        .lock()
+        .unwrap()
+        .take();
     assert!(probe.prepared.load(Ordering::SeqCst));
-    drop(state);
+    drop((state, responder));
     left.close().await;
     right.close().await;
 }

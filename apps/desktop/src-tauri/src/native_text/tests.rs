@@ -143,9 +143,14 @@ fn history_readback_keeps_the_first_exact_completion() {
 
 pub(super) struct DiscoveryTurnProbe {
     pub(super) peer: catcoms_rt::PeerId,
+    pub(super) requester: catcoms_rt::PeerId,
+    pub(super) received: Arc<AdmissionBarrier>,
     pub(super) refreshed: Arc<BlockingIoBarrier>,
     pub(super) prepared: AtomicBool,
     pub(super) refreshes: std::sync::atomic::AtomicUsize,
+    pub(super) attempts: std::sync::atomic::AtomicUsize,
+    pub(super) held_attempt: std::sync::OnceLock<usize>,
+    pub(super) first_verified: std::sync::OnceLock<usize>,
     pub(super) verified: Notify,
 }
 

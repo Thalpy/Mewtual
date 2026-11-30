@@ -2,6 +2,37 @@
 
 ## Native Text Chat V2 recovery under contention
 
+At `856cbb70`, the Linux and Windows focused Join, governing, history
+and populated-vault rollback lanes passed. The Windows application
+built and started with a fresh WebView2 profile. All ten browser flow
+checks also passed.
+[Join](https://github.com/Thalpy/Mewtual/actions/runs/46525491756)
+· [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46525491547)
+· [History](https://github.com/Thalpy/Mewtual/actions/runs/46525491733)
+· [Rollback](https://github.com/Thalpy/Mewtual/actions/runs/46525949183).
+
+The Windows 50-member run stalled on the next Join after the oldest
+member verified epoch 21. More than nine seconds elapsed between
+connection approval and first admission, including a 4.6-second
+founder publication scan that returned no work. An original idle warm
+founder whose member lane has never been bound to an outbox can now
+skip publication preparation on its regular row turn. The initial
+test holds registry metadata immediately before and after the first
+save and verifies delivery of the same signed original over TCP.
+
+The Windows 20-member run enrolled all 19 joiners and verified their
+common parent. One holder lost a reply in live gossip, and its hint
+expired without a current Discovery grant for the author. Other
+members archived the exact reply. The holder opened an eight-entry
+archive page about 11 seconds before cutoff and did not reach that reply.
+The native Discovery worker now keeps its original paid reply observer
+for the shared ten-second transport window. The focused regression
+delays a real authenticated TCP reply past the former two-second
+cutoff and checks that the original attempt installs the grant.
+The specific cause of the missed Windows grant remains unconfirmed.
+[Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46525491919)
+· [Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46525492072).
+
 The complete root workspace passed on Linux and Windows at `c905657e`,
 with the single slow catch-up case deferred. The complete native run at
 `7baaeaca` passed 1,374 library tests on each platform, including the

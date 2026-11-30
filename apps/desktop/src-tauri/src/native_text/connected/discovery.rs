@@ -9,7 +9,6 @@ use std::time::Duration;
 
 const TURN: Duration = Duration::from_millis(750);
 const INGRESS_TURN: Duration = Duration::from_millis(100);
-const REQUEST: Duration = Duration::from_secs(2);
 
 pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
     let state = app.state::<AppState>();
@@ -72,6 +71,30 @@ async fn serve(
         // One authenticated probe can wait behind local work. Keep the
         // original network waiter in both waits before entering App.
         let waiting = incoming.cancellation_authority();
+        #[cfg(test)]
+        {
+            let probe = state
+                .native_text
+                .join_discovery_turn_probe
+                .lock()
+                .unwrap()
+                .clone()
+                .filter(|probe| {
+                    incoming
+                        .current_data()
+                        .is_some_and(|(peer, _)| peer == probe.requester)
+                });
+            if let Some(probe) = probe {
+                tokio::select! {
+                    biased;
+                    _ = waiting.revoked() => continue,
+                    _ = async {
+                        let _ = probe.held_attempt.set(probe.attempts.load(Ordering::SeqCst));
+                        probe.received.wait_once().await;
+                    } => {},
+                }
+            }
+        }
         let caller = source.negative();
         let local = tokio::select! {
             biased;
@@ -195,13 +218,17 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         let Some(probe) = probe else {
             continue;
         };
-        // No native row permit or metadata guard crosses the wait. Net keeps
-        // its lower permit through an eventual response or actual failure.
+        // No native row permit or metadata guard crosses the wait. Keep the
+        // observer through the original transport bound. An earlier drop
+        // loses a valid delayed reply while Net still owns the only slot.
+        #[cfg(test)]
+        let attempt = probe_observer
+            .as_ref()
+            .map(|observer| observer.attempts.fetch_add(1, Ordering::SeqCst) + 1);
         let started = SystemClock.monotonic_ms();
-        let reply = tokio::select! {
-            _ = SystemClock.sleep(REQUEST) => Err(TransportError::Timeout(peer)),
-            reply = probe.receive() => reply,
-        };
+        let reply = tokio::time::timeout(catcoms_rt::REQUEST_TIMEOUT, probe.receive())
+            .await
+            .unwrap_or(Err(TransportError::Timeout(peer)));
         cursor.on_transport(&reply, started);
         let Ok(reply) = reply else {
             continue;
@@ -228,7 +255,11 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         })
         .await;
         #[cfg(test)]
-        if let Some(observer) = probe_observer.filter(|_| matches!(_accepted, Ok(Ok(())))) {
+        if let Some((observer, attempt)) = probe_observer
+            .zip(attempt)
+            .filter(|_| matches!(_accepted, Ok(Ok(()))))
+        {
+            let _ = observer.first_verified.set(attempt);
             observer.verified.notify_one();
         }
     }
@@ -272,9 +303,8 @@ impl ProbeCursor {
             reply,
             Err(TransportError::Timeout(_) | TransportError::NoResponse)
         ) {
-            // The two-second observer may have left an original lower
-            // request running. Avoid repeating proof work for this peer
-            // during that request's window. Let other peers take turns.
+            // A timeout can race lower retirement. Keep any remaining
+            // cooldown specific to this peer and let other peers take turns.
             self.retry = self
                 .pending
                 .map(|peer| (peer, started.saturating_add(catcoms_rt::REQUEST_TIMEOUT_MS)));
@@ -294,13 +324,15 @@ mod tests {
         let arriving = PeerId::from_u64(2);
         let mut cursor = ProbeCursor::default();
         assert_eq!(cursor.pick(|_| Some(silent)), Some(silent));
-        cursor.on_transport::<()>(&Err(TransportError::Timeout(silent)), 0);
+        let started = 0;
+        let still_busy_at = catcoms_rt::REQUEST_TIMEOUT_MS - 1;
+        cursor.on_transport::<()>(&Err(TransportError::Timeout(silent)), started);
         assert_eq!(cursor.pick(|_| Some(healthy)), Some(healthy));
         for _ in 0..50 {
-            cursor.on_transport::<()>(&Err(TransportError::Busy), 2_000);
+            cursor.on_transport::<()>(&Err(TransportError::Busy), still_busy_at);
             assert_eq!(cursor.pick(|_| Some(arriving)), Some(healthy));
         }
-        cursor.on_transport(&Ok(()), 2_000);
+        cursor.on_transport(&Ok(()), still_busy_at);
         assert_eq!(
             cursor.pick(|previous| {
                 assert_eq!(previous, Some(healthy));
