@@ -15,9 +15,9 @@ on:
   workflow_dispatch:
     inputs:
       scope:
-        description: Select a focused lane or request the complete workspace tests. The opt1 scale lanes compare runtime throughput.
+        description: Select a focused lane or request the complete workspace tests. Use root-final-catchup for the deferred test after the other gates pass.
         type: choice
-        options: [all, root, root-chat-gates, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -143,8 +143,8 @@ jobs:
           path: logs/chat-v2-archive-ranges
 
   root:
-    name: ${{ inputs.scope == 'root-chat-gates' && 'Focused App Chat V2 gates' || 'Root tests, slow case deferred' }} (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'all' || inputs.scope == 'root' || inputs.scope == 'root-chat-gates')
+    name: ${{ inputs.scope == 'root-final-catchup' && 'Final Chat V2 catch-up cost test' || inputs.scope == 'root-chat-gates' && 'Focused App Chat V2 gates' || 'Root tests, slow case deferred' }} (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'all' || inputs.scope == 'root' || inputs.scope == 'root-chat-gates' || inputs.scope == 'root-final-catchup')
     runs-on: ${{ matrix.os }}
     # Both OSes have reached the old aggregate120-minute CI bound while
     # individual tests still reported progress (Linux run43547127334 included).
@@ -154,7 +154,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON(inputs.scope == 'root-final-catchup' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
@@ -204,7 +204,7 @@ jobs:
             | tee root-studio-succession-stack.log
           grep -F 'test result: ok. 21 passed; 0 failed; 0 ignored;' root-studio-succession-stack.log
       - name: Check original route custody and collection regressions
-        if: inputs.scope != 'root-chat-gates'
+        if: inputs.scope == 'all' || inputs.scope == 'root'
         run: >-
           cargo test --locked -p catcoms-sync --all-features --lib -- --exact --test-threads=1
           voice_endpoint::ingress::tests::protected::protected_root_hello_returns_signed_admission_and_exact_lost_ack_without_new_work
@@ -219,16 +219,19 @@ jobs:
       # acceptance. Keep the test intact and make the execution exception visible. This
       # intermediate run cannot claim complete root sign-off until that case also passes.
       - name: Run root workspace except the explicitly deferred cost case
-        if: ${{ !cancelled() && inputs.scope != 'root-chat-gates' }}
+        if: ${{ !cancelled() && (inputs.scope == 'all' || inputs.scope == 'root') }}
         run: >-
           cargo test --locked --all --all-features --no-fail-fast --
           --exact --skip cold_provider_transfers_only_one_missing_change_after_ten_thousand_operations
       - uses: actions/setup-python@v5
-        if: inputs.scope != 'root-chat-gates' && inputs.run_deferred_catchup && runner.os == 'Linux'
+        if: runner.os == 'Linux' && (inputs.scope == 'root-final-catchup' || (inputs.scope != 'root-chat-gates' && inputs.run_deferred_catchup))
         with:
           python-version: '3.12'
+      - name: Build the exact deferred catch-up test binary
+        if: inputs.scope == 'root-final-catchup'
+        run: cargo test --locked -p catcoms-replication --all-features --test catchup_cost --no-run
       - name: Run exactly one deferred cost case at final acceptance
-        if: inputs.scope != 'root-chat-gates' && inputs.run_deferred_catchup && runner.os == 'Linux'
+        if: runner.os == 'Linux' && (inputs.scope == 'root-final-catchup' || (inputs.scope != 'root-chat-gates' && inputs.run_deferred_catchup))
         shell: bash
         run: |
           python - <<'PY'
@@ -280,7 +283,7 @@ jobs:
 
   native:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
-    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'root-final-catchup' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
     runs-on: ${{ matrix.os }}
     # Full native runs start many real TCP and browser fixtures. Reserve
     # enough runner time for the isolated suite and its failure summary.

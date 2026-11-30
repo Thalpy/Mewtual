@@ -65,7 +65,9 @@ The built application passed the Windows startup gate with a fresh
 WebView2 profile after the normal profile reported a resource in use.
 The full desktop and frontend CI lane is running at that revision. The
 earlier full Linux root suite passed with the slow case deferred. The slow
-case and independent two-desktop acceptance remain open.
+case and independent two-desktop acceptance remain open. At final acceptance,
+the `root-final-catchup` CI scope builds and runs just the deferred Linux
+case after the other gates pass.
 [Full desktop CI](https://github.com/Thalpy/Mewtual/actions/runs/46442425806)
 · [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46419949801).
 
