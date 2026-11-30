@@ -270,6 +270,14 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedFreshV2TextFounder<T, R> {
                 .is_some_and(|host| host.is_at_cached_governing_tip(request))
     }
 
+    pub(in crate::store) fn lacks_installed_governing_head(&self) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.lacks_installed_governing_head())
+    }
+
     pub(in crate::store) fn encode_selected_member_add(
         &mut self,
         layout: &V2CurrentLayoutStore,

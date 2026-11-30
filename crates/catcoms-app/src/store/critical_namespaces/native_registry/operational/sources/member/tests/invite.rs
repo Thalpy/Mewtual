@@ -3377,7 +3377,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 crate::store::PreparedV2TextHost::<
                     catcoms_net::MeshService,
                     rand_chacha::ChaCha20Rng,
-                >::after_governed_remove_selection_for_test(Box::new(move || {
+                >::after_governed_head_selection_for_test(Box::new(move || {
                     cancel.send_replace(true);
                 }));
                 assert_eq!(
@@ -7819,6 +7819,57 @@ async fn native_governed_add_fixture(case: JoinCase) {
         assert_eq!(named_governed_archives(founder_directory), first_archives);
         assert_eq!(later_stages(), stages_before);
 
+        use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
+        use catcoms_rt::MeshTransport as _;
+        let mut governing = capture()
+            .open_connected_governing_requests(negative.clone())
+            .unwrap();
+        assert!(matches!(
+            capture().open_connected_governing_requests(negative.clone()),
+            Err(V2MemberSaveRefusal::Busy)
+        ));
+        let peer = invite.connected_peer_data();
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        WarmHost::after_governed_head_selection_for_test(Box::new(move || {
+            cancel.send_replace(true);
+        }));
+        let late = RequestCancellation::new(cancelled, None);
+        assert!(capture().accept_join_request(&next_wire, &late).is_err());
+        assert!(late.is_cancelled(), "the later Add reached Head selection");
+        assert!(row.lacks_installed_governing_head());
+
+        let no_reply = client.request_connected(peer, JOIN_PROTOCOL, governing_wire.clone());
+        let serve_before_install = async {
+            let Some(TransportEvent::Request {
+                proto,
+                data,
+                responder,
+                ..
+            }) = governing.next().await
+            else {
+                panic!("the original predecessor poll reached the founder");
+            };
+            let prepared = capture();
+            // The normal issuer proof would report Busy if it were entered.
+            // A known absent installed Head needs no registry slot.
+            let held_metadata = prepared.work.as_ref().unwrap().metadata().unwrap();
+            let result = prepared.serve_connected_governing_request(
+                proto,
+                &data,
+                responder,
+                negative.clone(),
+            );
+            drop(held_metadata);
+            result
+        };
+        let (reply, served) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+            tokio::join!(no_reply, serve_before_install)
+        })
+        .await
+        .unwrap();
+        assert_eq!(served, Err(V2MemberSaveRefusal::Failed));
+        assert!(matches!(reply, Err(catcoms_rt::TransportError::NoResponse)));
+
         let next_join = accept(&next_wire).unwrap_or_else(|error| {
             let stages: Vec<_> = std::fs::read_dir(head.parent().unwrap())
                 .unwrap()
@@ -7866,16 +7917,6 @@ async fn native_governed_add_fixture(case: JoinCase) {
             exact.governing_proof_bytes_data().as_ptr(),
             next_join.governing_proof_bytes_data().as_ptr()
         );
-        use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
-        use catcoms_rt::MeshTransport as _;
-        let mut governing = capture()
-            .open_connected_governing_requests(negative.clone())
-            .unwrap();
-        assert!(matches!(
-            capture().open_connected_governing_requests(negative.clone()),
-            Err(V2MemberSaveRefusal::Busy)
-        ));
-        let peer = invite.connected_peer_data();
         let warm_frame = tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let mut selected = None;
             for (wire, valid, replace_head, replace_marker_late) in [

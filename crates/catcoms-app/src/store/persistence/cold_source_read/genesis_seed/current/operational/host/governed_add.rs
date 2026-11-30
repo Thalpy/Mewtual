@@ -222,6 +222,21 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
                 .is_some_and(|expected| request.matches_verifier_data(expected))
     }
 
+    /// The warm governing producer requires an installed Head even for a
+    /// historical reply. No disk read can satisfy that missing runtime input.
+    pub(in crate::store) fn lacks_installed_governing_head(&self) -> bool {
+        self.governed_add
+            .as_ref()
+            .is_none_or(|add| add.installed.is_none())
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store) fn after_governed_head_selection_for_test(hook: Box<dyn FnOnce()>) {
+        AFTER_GOVERNED_HEAD_SAVE.with(|slot| {
+            assert!(slot.replace(Some(hook)).is_none());
+        });
+    }
+
     pub(in crate::store) fn encode_selected_member_add(
         &mut self,
         layout: &V2CurrentLayoutStore,

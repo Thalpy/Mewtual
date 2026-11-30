@@ -54,6 +54,14 @@ still proves the selected Head and checks cancellation before release
 and before reservation. Scale acceptance is pending.
 [Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46409242827)
 
+An admitted governing poll can decline before rereading the registry
+when its idle warm founder has no installed Head to serve. Ingress
+still uses the same authenticated tip check. The Windows regression
+cancels a real Add at Head selection, holds the exact registry slot, and
+verifies that the predecessor's original TCP request gets no response
+before installation. After exact Join recovery it verifies the same
+request gets the signed successor.
+
 ## Native Text V2 recovery after gossip loss
 
 A joined worker can use the latest signed gossip publisher from a dropped

@@ -293,6 +293,14 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             return Err(Error::Cancelled);
         }
         let request = V2MemberAddRequestData::decode(body).map_err(|_| Error::Failed)?;
+        self.require_current()?;
+        if self.row.lacks_installed_governing_head() {
+            // The admitted warm producer cannot answer until its original
+            // Join installs. Return the existing silent failure before IO.
+            #[cfg(feature = "native-chat-test-hooks")]
+            eprintln!("native warm governing reply skipped before proof: no installed Head");
+            return Err(Error::Failed);
+        }
         let paid = responders.map(|responder| {
             let responder = responder.filter(Responder::is_current)?;
             let fee = self

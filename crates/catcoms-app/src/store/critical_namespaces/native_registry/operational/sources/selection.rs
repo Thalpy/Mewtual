@@ -107,8 +107,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
         use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
         use catcoms_rt::{CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES};
 
-        let live = || self.original.scope.is_open() && self.original.source_close.is_open();
-        if proto != JOIN_PROTOCOL || wire.len() > CHAT_V2_GOVERNING_REQUEST_MAX_BYTES || !live() {
+        if proto != JOIN_PROTOCOL
+            || wire.len() > CHAT_V2_GOVERNING_REQUEST_MAX_BYTES
+            || !self.governing_observation_is_live()
+        {
             return false;
         }
         let Some(payload) = wire.strip_prefix(&[CHAT_V2_GOVERNING_KIND]) else {
@@ -117,6 +119,23 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
         let Ok(request) = catcoms_sync::V2MemberAddRequestData::decode(payload) else {
             return false;
         };
+        self.observe_idle_warm(|driver| driver.is_at_cached_governing_tip(&request))
+    }
+
+    /// Use only from the admitted governing turn. A request waiting at
+    /// ingress could still be answered after a concurrent Add installs.
+    pub(super) fn lacks_installed_governing_head(&self) -> bool {
+        !self.original.recovered_founder
+            && self.observe_idle_warm(|driver| driver.lacks_installed_governing_head())
+    }
+
+    fn observe_idle_warm(
+        &self,
+        inspect: impl FnOnce(&crate::store::PreparedFreshV2TextFounder<T, R>) -> bool,
+    ) -> bool {
+        if !self.governing_observation_is_live() {
+            return false;
+        }
         let Some(runtime) = self.original.runtime.upgrade() else {
             return false;
         };
@@ -129,8 +148,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
         slot.body
             .as_ref()
             .and_then(|body| body.driver.as_ref())
-            .is_some_and(|driver| driver.is_at_cached_governing_tip(&request))
-            && live()
+            .is_some_and(inspect)
+            && self.governing_observation_is_live()
+    }
+
+    fn governing_observation_is_live(&self) -> bool {
+        self.original.scope.is_open() && self.original.source_close.is_open()
     }
 
     /// Check whether a frozen retry names the original invocation and settings.

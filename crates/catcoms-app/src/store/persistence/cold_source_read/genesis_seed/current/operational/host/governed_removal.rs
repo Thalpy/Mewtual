@@ -73,13 +73,6 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         })
     }
 
-    #[cfg(all(test, any(windows, target_os = "linux")))]
-    pub(in crate::store) fn after_governed_remove_selection_for_test(hook: Box<dyn FnOnce()>) {
-        super::governed_add::AFTER_GOVERNED_HEAD_SAVE.with(|slot| {
-            assert!(slot.replace(Some(hook)).is_none());
-        });
-    }
-
     pub(in crate::store) fn remove_governed_member_native(
         &mut self,
         layout: &V2CurrentLayoutStore,
