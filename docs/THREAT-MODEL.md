@@ -442,14 +442,21 @@ no authority. Recovery reuses the existing MLS result, signed Header
 and Welcome. Fresh randomness is limited to storage nonces.
 
 The connected founder may use one fresh checked archive read for its
-active governing request and one already queued request with identical
-canonical bytes. The second keeps its original pending position until
-the App hands off or refuses both replies. Each responder keeps its own
+active governing request and up to three queued requests with identical
+canonical bytes. Each queued responder keeps its original pending position
+until the App hands off or refuses the replies. Each responder keeps its own
 authenticated connection, cancellation and lower reply credit. The
-founder holds its original row and runtime through both submissions,
-and stops proof work when neither responder remains live. An unequal
-request stays first in its original queue. The proof expires with the
-current turn and is never reused for later requests.
+founder holds its original row and runtime through the submissions and
+stops proof work when no responder remains live. A bounded scan discards
+retired positions and keeps the first live unequal request in its original
+queue. The proof expires with the current turn and is never reused for
+later requests.
+The joined worker's pre-queue route observation holds weak references to
+the original row, mount and TCP owner. It can suppress one periodic poll
+only after checking the original cancellation, the absence of the founder
+route and the absence of approved helpers. It cannot issue a route,
+read a proof or authorize sending. Unknown or contended state goes through
+the ordinary checked poll.
 An authenticated cold startup may also retire an unentered Add
 reservation. It verifies the original selected genesis or governing
 archive, the exact parent-bound Fence and any Request, and no SDK Entry,

@@ -10,9 +10,10 @@ use super::*;
 use catcoms_app::store::{
     NativeTextFounderMemberPublication, NativeTextFounderMemberPublicationReceipt,
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyProvider,
-    NativeTextJoinedMemberPublication, NativeTextJoinedMemberPublicationReceipt,
-    NativeTextJoinedRowSelection, NativeTextJoinedSelectionPreparation,
-    NativeTextMemberPreparation, NativeUiInvocationMetadata, V2MemberSaveRefusal,
+    NativeTextJoinedGoverningPollObservation, NativeTextJoinedMemberPublication,
+    NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedRowSelection,
+    NativeTextJoinedSelectionPreparation, NativeTextMemberPreparation, NativeUiInvocationMetadata,
+    V2MemberSaveRefusal,
 };
 use catcoms_net::{NativeChatIngressAttachRefusal as AttachFounder, NativeChatJoinRequests};
 use catcoms_rt::{NativeChatKeyPurpose, RequestCancellation, TransportEvent};
@@ -781,8 +782,24 @@ impl GoverningPollTiming {
 
 /// A poll refused at capture has no route or request yet. Release its local
 /// permit and give the same original row one short chance to prepare.
-async fn capture_governing_poll(state: &AppState, source: &Source) -> Option<GoverningPollCapture> {
+async fn capture_governing_poll(
+    state: &AppState,
+    source: &Source,
+    route: &mut Option<NativeTextJoinedGoverningPollObservation<OsCryptoRng>>,
+) -> Option<GoverningPollCapture> {
     let mut scope = source.negative();
+    // These negative observations keep no preparation or permit between
+    // polls. A connected or unknown route still takes the original FIFO.
+    if route.as_ref().is_some_and(|route| route.can_defer(&scope)) {
+        #[cfg(test)]
+        governing_trace(
+            source,
+            "poll preflight",
+            SystemClock.monotonic_ms(),
+            "no governing route",
+        );
+        return None;
+    }
     let mut retried = false;
     loop {
         #[cfg(test)]
@@ -799,6 +816,14 @@ async fn capture_governing_poll(state: &AppState, source: &Source) -> Option<Gov
         };
         match prepared {
             Ok(prepared) if !prepared.0.is_capture_busy_cached() => {
+                let (selection, row) = &prepared;
+                let route = route.get_or_insert_with(|| selection.observe_governing_poll(row));
+                if route.can_defer(&scope) {
+                    drop(local);
+                    #[cfg(test)]
+                    timing.report(source, "no governing route", None);
+                    return None;
+                }
                 return Some(GoverningPollCapture {
                     local,
                     prepared,
@@ -846,6 +871,15 @@ async fn capture_governing_poll(state: &AppState, source: &Source) -> Option<Gov
     }
 }
 
+#[cfg(test)]
+pub(super) async fn governing_poll_needs_fifo_for_test(
+    state: &AppState,
+    source: &Source,
+    route: &mut Option<NativeTextJoinedGoverningPollObservation<OsCryptoRng>>,
+) -> bool {
+    capture_governing_poll(state, source, route).await.is_some()
+}
+
 async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Source) {
     #[cfg(test)]
     {
@@ -864,6 +898,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut waiting = None;
     let mut retry_paid = false;
     let mut poll_schedule = GoverningPollSchedule::default();
+    let mut poll_route = None;
     let mut previous_route: Option<catcoms_net::NativeChatMemberDependencyObservation> = None;
     #[cfg(test)]
     let mut probe: Option<Arc<super::tests::GoverningApplyProbe>> = None;
@@ -909,7 +944,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 prepared: (prepared, row),
                 #[cfg(test)]
                 timing,
-            }) = capture_governing_poll(&state, source).await
+            }) = capture_governing_poll(&state, source, &mut poll_route).await
             else {
                 #[cfg(test)]
                 governing_trace(source, "poll", started, "unavailable");
@@ -918,15 +953,6 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             let caller = source.negative();
             #[cfg(test)]
             let prepare_start = SystemClock.monotonic_ms();
-            if prepared.can_defer_governing_poll(&row, &caller) {
-                drop(local);
-                #[cfg(test)]
-                {
-                    timing.report(source, "no governing route", None);
-                    governing_trace(source, "prepare", prepare_start, "no governing route");
-                }
-                continue;
-            }
             let prepared = tauri::async_runtime::spawn_blocking(move || {
                 let _local = local;
                 #[cfg(test)]

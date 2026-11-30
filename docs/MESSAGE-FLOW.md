@@ -72,11 +72,12 @@ Ordinary inventory and work already in progress keep their own turns.
 
 Before requesting history under a newer governing epoch, a joined
 member can request the signed successor to its selected parent. A
-connected founder can answer two already admitted polls with identical
-request bytes from one fresh archive check. Each reply uses its own
+connected founder can answer up to four already admitted polls with
+identical request bytes from one fresh archive check. Each reply uses its own
 original connection and delivery budget. A disconnected requester
-does not take the other request with it. An unmatched poll keeps its
-original queue position for a separate check.
+cannot retire another responder in the batch. The batch scan can skip a
+retired position within the four-position bound. The first live unmatched
+poll keeps its original queue position for a separate check.
 The founder's connected listener can omit an exact poll at its current
 tip before reserving a pending position. It uses the same bounded
 in-memory check as the worker after dequeue. When that check is
@@ -87,6 +88,10 @@ fifteen seconds. This applies only if there is no received reply
 awaiting local verification. Applying a signed successor or replacing
 the observed connection restores the five-second interval. An omission
 does not prove that the requested successor is absent.
+After its first checked capture, the same worker can defer a periodic
+poll before the row queue when its original founder is disconnected and
+no helper is approved. A connected or uncertain route still takes the
+row queue and prepares a fresh authenticated request.
 
 After same-device rejoin, A2 can render a selected A1 reply while offline
 if its parent is only in the original device's outbox. The archive verifies

@@ -29,6 +29,65 @@ pub struct NativeTextJoinedGoverningExchange {
     end: retirement::PreparationEnd,
 }
 
+/// Nonwaiting route observation for one original joined row. It cannot keep
+/// a row, node or mesh alive and never establishes authority to send.
+pub struct NativeTextJoinedGoverningPollObservation<R: CryptoRngCore> {
+    row: Weak<JoinedRowSelection>,
+    mounted: Weak<MountedJoin<R>>,
+    tcp: Weak<join_tcp::Transport>,
+}
+
+impl<R: CryptoRngCore> std::fmt::Debug for NativeTextJoinedGoverningPollObservation<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeTextJoinedGoverningPollObservation")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: CryptoRngCore> NativeTextJoinedGoverningPollObservation<R> {
+    /// Defer one autonomous poll when there is no approved helper and the
+    /// original founder route is absent. Supply the original installed
+    /// worker's cancellation. A busy or replaced owner is unknown.
+    pub fn can_defer(&self, caller: &RequestCancellation) -> bool {
+        let Some(original) = self.row.upgrade() else {
+            return false;
+        };
+        let row = NativeTextJoinedRowSelection { original };
+        let current = || !caller.is_cancelled() && row.is_current_cached();
+        if !current() {
+            return false;
+        }
+        let absent = match cached_founder_contact(&self.mounted, &row) {
+            Some(None) => true,
+            Some(Some(peer)) => self
+                .tcp
+                .upgrade()
+                .and_then(|tcp| tcp.capture_member_dependencies().ok())
+                .is_some_and(|lane| lane.knows_peer_disconnected(peer)),
+            None => false,
+        };
+        absent
+            && row
+                .original
+                .governing_peers
+                .try_lock()
+                .is_ok_and(|peers| peers.iter().all(Option::is_none))
+            && current()
+    }
+}
+
+fn cached_founder_contact<R: CryptoRngCore>(
+    mounted: &Weak<MountedJoin<R>>,
+    selection: &NativeTextJoinedRowSelection,
+) -> Option<Option<PeerId>> {
+    let mounted = mounted.upgrade()?;
+    let slot = mounted.try_lock().ok()?;
+    let runtime = slot
+        .as_ref()
+        .filter(|runtime| runtime.matches_selection(selection))?;
+    Some(runtime.founder_contact.get().copied())
+}
+
 pub struct NativeTextJoinedGoverningResponse {
     frame: bytes::Bytes,
     parent: (OwnerHeaderId, u64),
@@ -243,22 +302,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     /// Skip one autonomous poll when the exact mounted row has no approved
     /// governing helper and no original founder connection. Passive history
     /// grants are independent. Unknown state takes the usual checked path.
-    pub fn can_defer_governing_poll(
+    pub fn observe_governing_poll(
         &self,
         selection: &NativeTextJoinedRowSelection,
-        caller: &RequestCancellation,
-    ) -> bool {
-        let no_approved_helper = selection
-            .original
-            .governing_peers
-            .try_lock()
-            .is_ok_and(|peers| peers.iter().all(Option::is_none));
-        no_approved_helper
-            && self.knows_founder_route_is_absent(
-                selection,
-                caller,
-                self.dependency_lane().ok().as_ref(),
-            )
+    ) -> NativeTextJoinedGoverningPollObservation<R> {
+        NativeTextJoinedGoverningPollObservation {
+            row: Arc::downgrade(&selection.original),
+            mounted: self.mounted.clone(),
+            tcp: self.original.tcp.clone(),
+        }
     }
 
     /// Negative-only observation for work that can only use the original
@@ -275,20 +327,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if !live() {
             return false;
         }
-        let Some(mounted) = self.mounted.upgrade() else {
+        let Some(founder) = cached_founder_contact(&self.mounted, selection) else {
             return false;
-        };
-        let founder = {
-            let Ok(slot) = mounted.try_lock() else {
-                return false;
-            };
-            let Some(runtime) = slot
-                .as_ref()
-                .filter(|runtime| runtime.matches_selection(selection))
-            else {
-                return false;
-            };
-            runtime.founder_contact.get().copied()
         };
         founder.is_none_or(|peer| lane.is_some_and(|lane| lane.knows_peer_disconnected(peer)))
             && live()

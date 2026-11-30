@@ -1271,7 +1271,9 @@ async fn exchange(
 
 async fn no_governing_route(desktop: &Desktop) -> bool {
     desktop
-        .inspect_joined(|prepared, row, _, scope| prepared.can_defer_governing_poll(&row, &scope))
+        .inspect_joined(|prepared, row, _, scope| {
+            prepared.observe_governing_poll(&row).can_defer(&scope)
+        })
         .await
 }
 
@@ -1514,11 +1516,53 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     })
     .await
     .expect("founder is offline without an approved helper");
+    let recipient_state = recipient.app.state::<AppState>();
+    let generation = recipient_state.ui_session_generation.load(Ordering::SeqCst);
+    let recipient_source = recipient
+        .installed_source(&recipient_state, generation)
+        .await;
+    let mut observed = Some(
+        recipient
+            .inspect_joined(|prepared, row, _, _| prepared.observe_governing_poll(&row))
+            .await,
+    );
+    let held = recipient_source
+        .member_work()
+        .foreground(recipient_source.negative())
+        .await
+        .unwrap();
+    assert!(!timeout(
+        LOCAL_SELECTION,
+        connected::governing_poll_needs_fifo_for_test(
+            &recipient_state,
+            &recipient_source,
+            &mut observed
+        ),
+    )
+    .await
+    .expect("a no-route poll does not queue behind the held row"));
+    drop(held);
     recipient.connect_once(&bridge_contact).await;
     assert!(
         !no_governing_route(&recipient).await,
         "the original bridge is now approved"
     );
+    let held = recipient_source
+        .member_work()
+        .foreground(recipient_source.negative())
+        .await
+        .unwrap();
+    let mut poll = Box::pin(connected::governing_poll_needs_fifo_for_test(
+        &recipient_state,
+        &recipient_source,
+        &mut observed,
+    ));
+    pending_once(poll.as_mut()).await;
+    drop(held);
+    assert!(timeout(LOCAL_SELECTION, poll)
+        .await
+        .expect("the same observer sees the approved helper and enters the regular FIFO"));
+    drop((recipient_source, recipient_state));
 
     // Wait for the surviving provider's real post-Add attachment. A probe
     // does not apply the returned data or advance the recipient's prefix.

@@ -64,7 +64,8 @@ pub use founder_consent::{
 };
 pub use governing::{
     NativeTextJoinedGoverningExchange, NativeTextJoinedGoverningIncoming,
-    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
+    NativeTextJoinedGoverningPollObservation, NativeTextJoinedGoverningProvider,
+    NativeTextJoinedGoverningResponse,
 };
 pub use history_discovery::{
     NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
