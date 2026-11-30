@@ -1037,7 +1037,10 @@ async fn scan_inventory(
     }
     let Ok(Ok(reply)) = requested else {
         #[cfg(test)]
-        eprintln!("chat history worker page request stopped: {requested:?}");
+        eprintln!(
+            "chat history worker row {:p} page request stopped for {peer:?}, archive {archive}: {requested:?}",
+            Arc::as_ptr(source.member_work())
+        );
         // Retain the exact earlier cursor on refused or lost replies. Slow
         // peers still yield their turn after each bounded network wait.
         if sweep.archive && sweep.page.is_some() {
@@ -1771,7 +1774,11 @@ async fn with_row_until<T: Send + 'static>(
     let admitted = tokio::time::timeout(wait, admit).await;
     #[cfg(test)]
     if admitted.is_err() {
-        eprintln!("chat history reached its local wait limit while {admission_step}");
+        eprintln!(
+            "chat history row {:p} reached its {} ms local wait limit while {admission_step}",
+            Arc::as_ptr(source.member_work()),
+            wait.as_millis()
+        );
     }
     let (permit, original, row) = admitted.ok()??;
     let source = source.clone();

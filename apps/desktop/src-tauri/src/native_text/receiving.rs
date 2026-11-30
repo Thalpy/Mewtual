@@ -471,7 +471,13 @@ pub(super) async fn run<R: tauri::Runtime>(
                     source.notify_received(app, &state, Some(action)).await;
                 }
             }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded) => {}
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded) => {
+                #[cfg(test)]
+                eprintln!(
+                    "chat live receiver row {:p} needs recovery",
+                    Arc::as_ptr(local)
+                );
+            }
             None => {
                 receiver = None;
                 let retired = local
@@ -498,15 +504,27 @@ async fn receive<R: tauri::Runtime>(
     source: &Arc<Source>,
     frame: NativeChatMemberFrame,
 ) -> Option<ActionId> {
+    #[cfg(test)]
+    let incoming = frame.current_data().map(|(_, origin, _)| origin);
     if !prepare_ledger(state, source).await {
+        #[cfg(test)]
+        eprintln!(
+            "chat live receiver row {:p} could not prepare ledger for {incoming:?}",
+            Arc::as_ptr(source.member_work())
+        );
         return None;
     }
     let channel = source.channel();
     let Some((original, status)) = with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
-        let original = selected
-            .open_member_frame(&row, channel, &frame, &scope)
-            .ok()?;
+        let opened = selected.open_member_frame(&row, channel, &frame, &scope);
+        #[cfg(test)]
+        if let Err(error) = &opened {
+            eprintln!(
+                "chat live receiver row {local:p} refused frame from {incoming:?}: {error:?}"
+            );
+        }
+        let original = opened.ok()?;
         let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true)?;
         Some((original, status))
     })
@@ -766,6 +784,10 @@ fn apply_original(
     let newly_reserved = local.reserve_archive_change(action, target)?;
     let status =
         selected.stage_received_member_with_history(ledger, original, scope, &mut OsCryptoRng);
+    #[cfg(test)]
+    let action_hex = hex::encode(action.as_bytes());
+    #[cfg(test)]
+    eprintln!("chat live receiver row {local:p} staged {action_hex}: {status:?}");
     if status != Ok(V2OrdinaryReceiveStatus::Retained(ActionState::Valid)) {
         if newly_reserved {
             local.settle_archive_change(action, target);
@@ -781,7 +803,13 @@ fn apply_original(
         }
         return status.ok().map(JoinedApply::Ordinary);
     }
-    match selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng) {
+    let archived = selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng);
+    #[cfg(test)]
+    eprintln!(
+        "chat live receiver row {local:p} archive result for {action_hex}: {:?}",
+        archived.as_ref().map(Option::is_some)
+    );
+    match archived {
         Ok(None) => {
             // Only a layout with no archive can publish from its live ledger.
             local.settle_archive_change(action, target);

@@ -443,6 +443,37 @@ Welcome window expired 4 seconds into the retry. The test ended during
 enrollment before exercising the larger partition and history scenario.
 [Windows diagnostic](https://github.com/Thalpy/Mewtual/actions/runs/46324584273)
 
+At `0e55da51`, Linux again used both attempts for a Join and exhausted
+the same 20-second Welcome window. Dependency work, a governing
+reply, and a periodic outbox check occupied the founder's row
+between the attempts. Windows enrolled all 19 members, then missed
+one saved reply within a partition before opening the bridge. Its
+last completed archive read found no reply. The diagnostic for the
+holder's grant waited behind other local work and timed out.
+[20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46329246963)
+
+The Windows Add regression now checks covered Entry and Outcome
+read-only retries by replacing each file with equal bytes. Both
+replacements were refused. Restoring the original files let the
+request continue through its existing signed stages.
+
+After a checked idle outbox turn, the timer takes the row only if it is
+free. A busy row makes this timer yield once. The next retry queues
+behind existing work after the normal retry interval and cooldown.
+A save or Join notification queues through the same original row.
+The exact receipt still uses the existing checkpoint path. The new
+native test checks both idle roles and cancellation at a ready permit.
+
+Both root jobs at `c6d861f3` hit a stale fixture assertion in the UI
+candidate budget test. Both later stopped the App test binary when
+the governed Add retry fixture overflowed its stack. The old budget
+fixture reproduced locally with 65 candidates against its expected 64.
+The regression now holds the real retired-source charge
+through exhaustion and verifies its release. The five Add cases use
+their existing bounded multi-vault fixture stack. The focused root
+CI lane checks that all six cases ran with the default global stack.
+[Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46327600775)
+
 Exact history offers for an original A1 row now reuse its paid registry
 inventory across local coverage and request preparation. The final
 check still proves the same named files. Direct requests, explicit

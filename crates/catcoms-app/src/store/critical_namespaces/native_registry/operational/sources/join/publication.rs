@@ -64,6 +64,17 @@ pub struct NativeTextJoinedMemberPublicationReceipt {
 }
 
 impl NativeTextJoinedMemberPublication {
+    /// Test evidence for the selected original and whether it can be sent.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub fn item_for_test(&self) -> Option<(catcoms_replication::chat::ActionId, bool)> {
+        self.receipt.batch.items().first().map(|item| {
+            (
+                item.action().id(),
+                matches!(self.operation, Operation::Send(_)),
+            )
+        })
+    }
+
     pub async fn submit(
         self,
     ) -> Result<Option<NativeTextJoinedMemberPublicationReceipt>, catcoms_sync::SyncError> {

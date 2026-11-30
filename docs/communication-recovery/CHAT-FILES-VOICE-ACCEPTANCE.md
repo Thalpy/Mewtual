@@ -79,6 +79,14 @@ the founder's idle outbox scheduling change.
   review and lock tests.
   [Native review](https://github.com/Thalpy/Mewtual/actions/runs/46324586751)
   · [Remove recovery](https://github.com/Thalpy/Mewtual/actions/runs/46324584633).
+- At `0e55da51`, native governing and default indexed archive
+  predecessor checks passed on Linux and Windows. The Linux 20-member
+  run exhausted the original Welcome window during enrollment.
+  The Windows run finished enrollment and missed one reply inside
+  a partition before relinking its bridge. Both scale results remain
+  open. [Governing checks](https://github.com/Thalpy/Mewtual/actions/runs/46329245726)
+  · [Archive predecessor](https://github.com/Thalpy/Mewtual/actions/runs/46329245503)
+  · [20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46329246963).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, rollback compatibility and independent two-device

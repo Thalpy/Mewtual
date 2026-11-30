@@ -1128,15 +1128,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
         } else {
             false
         };
-        #[cfg(not(test))]
-        let _ = woke;
         let state = app.state::<AppState>();
-        #[cfg(test)]
-        let woke_from_idle = woke
-            && matches!(
-                turn,
-                PublicationTurn::JoinedIdle | PublicationTurn::FounderIdle
-            );
         source.publication_idle.store(false, Ordering::SeqCst);
         turn = tokio::select! {
             biased;
@@ -1145,8 +1137,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
                 &state,
                 source,
                 local,
-                #[cfg(test)]
-                woke_from_idle,
+                (turn, woke),
             ) => advanced,
         };
         source
@@ -1197,6 +1188,29 @@ enum PublicationTurn {
 }
 
 impl PublicationTurn {
+    fn is_idle(self) -> bool {
+        matches!(self, Self::JoinedIdle | Self::FounderIdle)
+    }
+
+    async fn take_permit(
+        self,
+        local: &server_table::NativeMemberWork,
+        scope: RequestCancellation,
+        woke: bool,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        // After an idle timer expires, use the row only if it is free.
+        // A contended probe returns Retry, whose next turn joins FIFO.
+        // A save or Join notification always joins FIFO.
+        if self.is_idle() && !woke {
+            if scope.is_cancelled() {
+                return None;
+            }
+            local.try_background()
+        } else {
+            local.foreground(scope).await
+        }
+    }
+
     fn retry_interval(self) -> Option<std::time::Duration> {
         match self {
             Self::Checkpointed => None,
@@ -1210,6 +1224,53 @@ impl PublicationTurn {
             Self::FounderIdle => Some(OUTBOX_IDLE_SCAN),
             Self::Retry => Some(OUTBOX_RETRY),
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_publication_timer_yields_only_before_the_retry() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    for turn in [PublicationTurn::JoinedIdle, PublicationTurn::FounderIdle] {
+        assert_eq!(turn.retry_interval(), Some(OUTBOX_IDLE_SCAN));
+        assert_eq!(PublicationTurn::Retry.retry_interval(), Some(OUTBOX_RETRY));
+        let work = server_table::NativeMemberWork::new();
+        let (cancel, signal) = tokio::sync::watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+
+        let held = work.try_background().unwrap();
+        assert!(turn
+            .take_permit(&work, scope.clone(), false)
+            .await
+            .is_none());
+        let mut retry =
+            std::pin::pin!(PublicationTurn::Retry.take_permit(&work, scope.clone(), false,));
+        work.publication_wake.notify_one();
+        let mut notified = std::pin::pin!(work.publication_wake.notified());
+        poll_fn(|cx| {
+            assert!(retry.as_mut().poll(cx).is_pending());
+            assert!(notified.as_mut().poll(cx).is_ready());
+            Poll::Ready(())
+        })
+        .await;
+        let mut woken = std::pin::pin!(turn.take_permit(&work, scope.clone(), true));
+        poll_fn(|cx| {
+            assert!(woken.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        let acquired = retry.await.unwrap();
+        poll_fn(|cx| {
+            assert!(woken.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        cancel.send_replace(true);
+        drop(acquired);
+        assert!(woken.await.is_none(), "shutdown wins over the ready row");
     }
 }
 
@@ -1247,14 +1308,10 @@ async fn publish_debt(
     state: &AppState,
     source: &Arc<Source>,
     local: &server_table::NativeMemberWork,
-    #[cfg(test)] woke_from_idle: bool,
+    (previous, woke): (PublicationTurn, bool),
 ) -> PublicationTurn {
-    // A ready outbox turn must be able to queue behind local work. A
-    // background discovery pass can otherwise consume the try-lock edge
-    // and postpone a committed message until the next periodic retry.
-    // The waiter holds no UI or Store guard and the permit ends before IO
-    // on the transport.
-    let permit = local.foreground(source.negative());
+    // No App work or UI guard is captured until the permit is held.
+    let permit = previous.take_permit(local, source.negative(), woke);
     #[cfg(test)]
     let permit = async {
         let probe = state
@@ -1264,7 +1321,9 @@ async fn publish_debt(
             .unwrap()
             .take();
         if let Some(probe) = probe {
-            probe.woke_from_idle.store(woke_from_idle, Ordering::SeqCst);
+            probe
+                .woke_from_idle
+                .store(woke && previous.is_idle(), Ordering::SeqCst);
             probe.before.wait_once().await;
             let mut permit = std::pin::pin!(permit);
             std::future::poll_fn(|context| {
@@ -1321,6 +1380,17 @@ async fn publish_debt(
         }
         _ => return PublicationTurn::Retry,
     };
+    #[cfg(test)]
+    let traced = match &prepared {
+        Publication::Founder(_) => None,
+        Publication::Joined(prepared) => prepared
+            .item_for_test()
+            .map(|(action, send)| (hex::encode(action.as_bytes()), send)),
+    };
+    #[cfg(test)]
+    if let Some((action, send)) = &traced {
+        eprintln!("chat publication row {local:p} prepared {action}, send {send}");
+    }
     let submitted = match prepared {
         Publication::Founder(prepared) => prepared
             .submit()
@@ -1331,6 +1401,13 @@ async fn publish_debt(
             .await
             .map(|receipt| receipt.map(PublicationReceipt::Joined)),
     };
+    #[cfg(test)]
+    if let Some((action, _)) = &traced {
+        eprintln!(
+            "chat publication row {local:p} submitted {action}: {:?}",
+            submitted.as_ref().map(Option::is_some)
+        );
+    }
     let Ok(Some(receipt)) = submitted else {
         return PublicationTurn::Retry;
     };
@@ -1343,7 +1420,7 @@ async fn publish_debt(
         return PublicationTurn::Retry;
     };
     let work = source.clone();
-    if matches!(
+    let checkpointed = matches!(
         tauri::async_runtime::spawn_blocking(move || {
             let _local = checkpoint_guard;
             match (original, receipt) {
@@ -1358,7 +1435,12 @@ async fn publish_debt(
         })
         .await,
         Ok(Ok(_))
-    ) {
+    );
+    #[cfg(test)]
+    if let Some((action, _)) = &traced {
+        eprintln!("chat publication row {local:p} checkpointed {action}: {checkpointed}");
+    }
+    if checkpointed {
         PublicationTurn::Checkpointed
     } else {
         PublicationTurn::Retry

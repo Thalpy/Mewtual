@@ -145,7 +145,7 @@ pub(super) struct ArchiveChange {
 }
 
 impl NativeMemberWork {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             publication_wake: tokio::sync::Notify::new(),
             worker_generation: AtomicU64::new(0),

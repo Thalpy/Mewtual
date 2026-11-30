@@ -285,6 +285,10 @@ async fn write_replies(
                 json!({"text":label,"replyTo":id_hex(base)}),
             )
             .await;
+        eprintln!(
+            "native scale bubble {holder_label}: {label} saved reply {}",
+            id_hex(id)
+        );
         replies.push(id);
     }
     let mut originals = BTreeMap::new();
@@ -295,24 +299,31 @@ async fn write_replies(
         let original = match holder.wait_for_original(id).await {
             Ok(original) => original,
             Err(last) => {
-                // Collect the author's grant status on the original holder
-                // only after the selection deadline has failed.
+                // Inspect only cached grants after a failed selection.
+                // A fresh disk proof would queue behind the work being
+                // diagnosed and could hide a live grant in the report.
                 let peer = author.peer;
                 let details = timeout(Duration::from_secs(5), async {
                     let state = holder.app.state::<AppState>();
-                    let work = joined_work(&state, holder.row["server"].as_u64().unwrap()).await;
-                    let offers = holder
-                        .inspect_joined(move |_, row, _, _| {
-                            row.history_peer_candidates()
-                                .map(|peers| (peers.contains(&peer), peers.len()))
-                        })
-                        .await;
-                    (format!("{:p}", Arc::as_ptr(&work)), offers)
+                    let (selection, work) = {
+                        let table = state.servers.lock().await;
+                        let row = table.native(&holder.row["server"].as_u64()?)?.data();
+                        let server_table::NativeSelection::Joined(selection) = &row.selection
+                        else {
+                            return None;
+                        };
+                        (selection.clone(), row.member_work.clone())
+                    };
+                    let offers = selection
+                        .history_peer_candidates()
+                        .map(|peers| (peers.contains(&peer), peers.len()));
+                    Some((format!("{:p}", Arc::as_ptr(&work)), offers))
                 })
                 .await
-                .ok();
+                .ok()
+                .flatten();
                 panic!(
-                    "{holder_label} missed {label}'s offline reply {} from {peer:?}. Last archive read {last:?}. Holder row and (author candidate, candidate count) {details:?}",
+                    "{holder_label} missed {label}'s offline reply {} from {peer:?}. Last archive read {last:?}. Holder row and cached (author candidate, candidate count) {details:?}",
                     id_hex(id),
                 );
             }
