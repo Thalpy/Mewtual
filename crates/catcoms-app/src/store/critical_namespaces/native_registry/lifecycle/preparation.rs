@@ -315,6 +315,8 @@ pub(super) fn decode_selected_data(
     ))
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) mod local_departure;
 mod review_declaration;
 pub(in crate::store) use review_declaration::{
     VerifiedFounderReviewParent, VerifiedRecipientReviewParent,

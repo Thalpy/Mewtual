@@ -32,9 +32,21 @@ archive root. The hosted Linux check is pending.
 On a mounted native Text V2 row, the legacy Leave command now refuses.
 An empty success would hide a row that cold startup can still reopen.
 The Windows regression kept the original row, saved a message on it, and
-closed the vault through the normal sealed path. Voluntary Leave still
-needs a durable local admission closure. The authenticated founder Remove
-and rejoin paths continue to use their original signed governing records.
+closed the vault through the normal sealed path.
+
+The default App startup can now finish a complete authenticated local
+departure claim for the original founder or first joined membership. It
+retains the original encrypted catalog and stored history. A partial private
+claim stays on disk for diagnosis. The actual joined-vault Windows test
+checks that the optional Ranges startup refuses, that a truncated claim
+survives, and that the default startup completes the restored exact claim.
+Fourteen focused Windows App cases passed.
+
+The native Leave command still needs the live admission, writer drain and
+durable completion path. Cold startup reports the selected departure in
+App. The renderer still needs a departure outcome and an authorized
+read-only history route. The founder-signed Remove and rejoin paths
+continue to use their original governing records.
 
 ## Cold founder ordinary saves before the first Add
 

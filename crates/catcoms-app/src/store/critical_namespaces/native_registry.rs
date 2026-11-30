@@ -26,6 +26,8 @@ pub(in crate::store) use operational::founder_review_intake;
 pub(in crate::store) mod preparation;
 
 pub use lifecycle::joined::NativeTextJoinedRegistryRowData;
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) use lifecycle::preparation::local_departure::OriginalDepartureRegistry;
 pub use operational::NativeTextFounderDependencyProvider;
 pub use operational::NativeTextInvitePublication;
 pub use operational::NativeTextJoinedRequestPreparation;

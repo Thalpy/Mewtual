@@ -194,6 +194,10 @@ pub enum AppError {
     /// Admission. This terminal result grants no new runtime or join authority.
     #[error("This device was removed from this Chat V2 server.")]
     ChatV2MembershipRemoved,
+    /// The original local row was durably closed. This state carries no
+    /// founder Remove and cannot open a replacement membership.
+    #[error("This device left the Chat V2 server.")]
+    ChatV2LocalDeparture,
     /// Current may have moved. Only the original vault's cold proof can
     /// confirm the result or acquire the selected rejoin catalog.
     #[error("Reopen the vault to confirm the saved rejoin.")]

@@ -37,6 +37,8 @@ pub(in crate::store) mod joined_pin;
 // Namespace5: the ordinary-member outbox layout. Its descriptor codec is DATA only; the
 // configured handler in `member_outbox_layout` is the only physical interpreter.
 pub(in crate::store) mod indexed_shared_history_namespace;
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) mod local_departure_namespace;
 pub(in crate::store) mod member_outbox_layout;
 pub(in crate::store) mod member_outbox_namespace_codec;
 // Independent native registry: non-writing preparation plus its private physical handler.

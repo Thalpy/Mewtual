@@ -1092,6 +1092,10 @@ impl Store {
             ColdOpening::RangesReviewStartup => handler = handler.with_ranges_review(),
             _ => {}
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        if matches!(opening, ColdOpening::NativeStartup) {
+            handler = handler.with_local_departure_startup();
+        }
         let linked = handler.accepts_linked_review_replay();
         let physical = physical::Physical::allocate(handler.clone());
         current.native_registry = Some(NativeRegistryHandler::GovernanceOpening(handler.clone()));

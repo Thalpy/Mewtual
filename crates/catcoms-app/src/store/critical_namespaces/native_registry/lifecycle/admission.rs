@@ -42,6 +42,8 @@ pub(in crate::store) struct Handler {
         crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
     >,
     rejoin_startup: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    local_departure_startup: bool,
     linked_review_replay: bool,
     ranges_review: bool,
 }
@@ -87,6 +89,8 @@ impl Handler {
             warm_review_layout: false,
             indexed_history: None,
             rejoin_startup: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            local_departure_startup: false,
             linked_review_replay: false,
             ranges_review: false,
         })
@@ -138,6 +142,22 @@ impl Handler {
 
     pub(in crate::store) fn accepts_rejoin_startup(&self) -> bool {
         self.rejoin_startup
+    }
+
+    /// Only the default native startup may recover its local departure.
+    /// An explicit alternative archive or passive opener retains its own
+    /// refusal before it can modify the default profile's selected files.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn with_local_departure_startup(
+        mut self,
+    ) -> Self {
+        self.local_departure_startup = true;
+        self
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) fn accepts_local_departure_startup(&self) -> bool {
+        self.local_departure_startup
     }
 
     /// Select only the linked recovery profile. It owns its exact shared

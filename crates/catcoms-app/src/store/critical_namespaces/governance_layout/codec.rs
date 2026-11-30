@@ -350,6 +350,19 @@ pub(in crate::store) fn open_native_seed(
     Ok(Zeroizing::new(plain))
 }
 
+/// The shared first-claim filename must authenticate to pre-Leave native
+/// openers. Use the exact old carrier key with a distinct authenticated
+/// kind so those openers preserve the claim instead of treating it as a
+/// torn first declaration. The Leave parser checks the entire inner pair.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store::critical_namespaces) fn seal_local_departure_carrier(
+    key: &[u8; 32],
+    plain: &[u8],
+    rng: &mut impl CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    seal_data(key, NATIVE_SEED_KEY, plain, MAX_SEED_PLAIN, rng)
+}
+
 /// Put a complete linked receiver seed in an authenticated native envelope.
 /// A prior reader must classify the shared claim as authenticated with an
 /// unknown kind, so it cannot clean it up as a torn first governance write.

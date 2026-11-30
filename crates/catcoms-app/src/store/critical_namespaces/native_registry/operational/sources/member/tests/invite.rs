@@ -1274,6 +1274,28 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .unwrap()
             .has_mounted_review_receiver()
             .unwrap());
+        #[cfg(any(windows, target_os = "linux"))]
+        if !ranges_review_warm {
+            use crate::store::critical_namespaces::{
+                local_departure_namespace::Role,
+                native_registry::lifecycle::preparation::local_departure::OriginalDepartureRegistry,
+            };
+            let store = cold.actual_store_for_test().unwrap();
+            let original = OriginalDepartureRegistry::capture(store).unwrap();
+            let data = original.departure();
+            assert_eq!(data.role, Role::Joined);
+            assert_eq!(data.row, 1);
+            assert_eq!(data.context, registration.request);
+            let (catalog, _) = original.original_catalog();
+            assert_eq!(catalog, std::fs::read(&current).unwrap());
+            assert_eq!(data.catalog_frame, *blake3::hash(catalog).as_bytes());
+            let recovered = OriginalDepartureRegistry::recover(store, catalog).unwrap();
+            recovered.require_preserved(store, data).unwrap();
+            let mut foreign = data;
+            foreign.context[0] ^= 1;
+            assert!(recovered.require_preserved(store, foreign).is_err());
+            assert_eq!(original.departure(), recovered.departure());
+        }
         assert!(!cold
             .select_review_storage_before_joined_startup(&mut rng)
             .unwrap());
@@ -1282,6 +1304,89 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .map(|path| std::fs::read(path).unwrap()),
             originals
         );
+        #[cfg(any(windows, target_os = "linux"))]
+        if matches!(successor, Some(MountedSuccessor::WarmReviewCut)) {
+            use crate::store::critical_namespaces::{
+                governance_layout::GOVERNANCE_SEED, native_registry::OriginalDepartureRegistry,
+            };
+            let store = cold.actual_store_for_test().unwrap();
+            let authority = OriginalDepartureRegistry::capture(store).unwrap();
+            let mut foreign = authority.departure();
+            foreign.context[0] ^= 1;
+            let parent = std::fs::read(&current).unwrap();
+            assert!(store
+                .claim_retired_local_departure_for_test(&authority, foreign, &mut rng)
+                .is_err());
+            assert_eq!(std::fs::read(&current).unwrap(), parent);
+            let shared = dir.path().join(GOVERNANCE_SEED);
+            assert!(!shared.exists());
+            store
+                .claim_retired_local_departure_for_test(&authority, authority.departure(), &mut rng)
+                .unwrap();
+            assert_eq!(std::fs::read(&current).unwrap(), parent);
+            assert!(shared.is_file());
+            drop((authority, cold));
+            let shared_original = std::fs::read(&shared).unwrap();
+            assert!(NativeTextJoinedStorage::open_for_ranges_native_startup(
+                dir.path(),
+                SECRET,
+                &mut rng,
+                current_policy(),
+            )
+            .is_err());
+            assert_eq!(std::fs::read(&current).unwrap(), parent);
+            assert_eq!(std::fs::read(&shared).unwrap(), shared_original);
+            let fixed_stage = dir
+                .path()
+                .join(crate::store::critical_namespaces::Slot::Stage.name());
+            assert!(!fixed_stage.exists());
+            let private = dir.path().join("chat-critical-namespaces.leave-claim.tmp");
+            let saved = dir.path().join("complete-leave-claim-for-test");
+            std::fs::rename(&shared, &saved).unwrap();
+            let reopen = |rng: &mut rand_chacha::ChaCha20Rng| {
+                NativeTextJoinedStorage::open_for_native_startup(
+                    dir.path(),
+                    SECRET,
+                    rng,
+                    current_policy(),
+                )
+            };
+            let torn = &shared_original[..shared_original.len() / 2];
+            std::fs::write(&private, torn).unwrap();
+            assert!(matches!(reopen(&mut rng), Err(error) if
+                !matches!(error, AppError::ChatV2LocalDeparture)));
+            assert_eq!(std::fs::read(&current).unwrap(), parent);
+            assert_eq!(std::fs::read(&private).unwrap(), torn);
+            assert!(!shared.exists());
+            assert!(!fixed_stage.exists());
+            std::fs::remove_file(&private).unwrap();
+            // Recreate the preceding crash cut with the same covered
+            // ciphertext present only under the original private name.
+            std::fs::rename(saved, &private).unwrap();
+            // Recover the genuine original claim before startup can restore
+            // an active source or manufacture governing removal authority.
+            assert!(matches!(
+                reopen(&mut rng),
+                Err(AppError::ChatV2LocalDeparture)
+            ));
+            let selected = std::fs::read(&current).unwrap();
+            assert_ne!(selected, parent);
+            assert!(!shared.exists());
+            assert_eq!(
+                std::fs::read(dir.path().join("chat-critical-namespaces.leave-parent.v1")).unwrap(),
+                parent
+            );
+            assert!(matches!(
+                reopen(&mut rng),
+                Err(AppError::ChatV2LocalDeparture)
+            ));
+            assert_eq!(std::fs::read(&current).unwrap(), selected);
+            assert_eq!(
+                [&pins, &path, &welcome, &outcome_path, &index]
+                    .map(|path| std::fs::read(path).unwrap()),
+                originals
+            );
+        }
         return;
     }
     if matches!(

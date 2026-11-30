@@ -326,6 +326,17 @@ impl ServerStore {
         if actual != VaultFormat::CriticalNamespaces {
             return Err(refused());
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        if self
+            .current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|native| native.lifecycle())
+            .is_some_and(|handler| handler.accepts_local_departure_startup())
+            && self.select_local_departure_on_open()?
+        {
+            return Err(AppError::ChatV2LocalDeparture);
+        }
         let mut joined = if self.uses_joined_pin_layout() {
             Some(self.select_joined_pin_catalog()?)
         } else {

@@ -1,5 +1,14 @@
 # Threat model; client integrity & enforcement boundaries
 
+Default native Text V2 startup can finish a local departure when an
+authenticated claim binds both catalog frames and the original paid
+registry. It selects the closure only for the matching original founder
+or first joined row. It retains the exact encrypted predecessor and
+archive. Ambiguous files are preserved and startup refuses. A local
+departure supplies no governing membership evidence, transport authority,
+or authorization to read the retained history. The live Leave producer
+and departed-vault audit route are still pending.
+
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,
 the live founder Admission, and the native MemberAction key cut for this
