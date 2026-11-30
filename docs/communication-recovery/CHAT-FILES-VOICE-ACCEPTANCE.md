@@ -181,6 +181,21 @@ the founder's idle outbox scheduling change.
   slow root catch-up deferral are unchanged.
   [Linux job](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378571)
   · [Windows job](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378569).
+- The `a0798bf9` Linux 20-member run again completed both partitions,
+  bridge recovery and solo reopen. The Windows run appeared to reject
+  its common parent. The writer log shows all 19 native rows selected
+  that exact signed action before the cutoff. The oldest recipient's
+  last checked read finished before any of those writes.
+  The fixture now accepts a dated successful write for the same exact
+  row and action by the existing cutoff. It still checks the archived
+  signed bytes under the same topology. The Windows five-client bridge
+  test and the focused readback test passed with this change.
+  [20-member comparison](https://github.com/Thalpy/Mewtual/actions/runs/46354647151).
+- Both hosted native review jobs passed at `678dcbee`, including
+  the loss-hint scheduler case and the nested signed history test.
+  The later retained-stage change passed the focused Windows App and
+  native tests. New scale and native review results are pending.
+  [Gossip-loss review](https://github.com/Thalpy/Mewtual/actions/runs/46356905128).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version deployment testing, durable voluntary Leave and independent two-device

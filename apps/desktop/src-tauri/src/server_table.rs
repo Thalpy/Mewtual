@@ -102,6 +102,8 @@ pub(super) struct NativeMemberWork {
     pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
     #[cfg(test)]
     pub(super) governing_readback: StdMutex<Option<GoverningReadback>>,
+    #[cfg(test)]
+    archive_selection_times: StdMutex<std::collections::VecDeque<(ActionId, u64)>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
@@ -153,10 +155,36 @@ impl NativeMemberWork {
             last_governing_selection: tokio::sync::watch::Sender::new(None),
             #[cfg(test)]
             governing_readback: StdMutex::new(None),
+            #[cfg(test)]
+            archive_selection_times: StdMutex::new(std::collections::VecDeque::new()),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Record only the successful archive writer's result, never a staged
+    /// projection or a bookkeeping slot that may settle without a write.
+    #[cfg(test)]
+    pub(super) fn record_archive_selection(&self, action: ActionId, selected_at: u64) {
+        const RETAINED_OBSERVATIONS: usize = 64;
+        let mut times = self.archive_selection_times.lock().unwrap();
+        if times.iter().any(|(original, _)| *original == action) {
+            return;
+        }
+        if times.len() == RETAINED_OBSERVATIONS {
+            times.pop_front();
+        }
+        times.push_back((action, selected_at));
+    }
+
+    #[cfg(test)]
+    pub(super) fn archive_selection_time(&self, action: ActionId) -> Option<u64> {
+        self.archive_selection_times
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(original, time)| (*original == action).then_some(*time))
     }
 
     pub(super) async fn foreground(
@@ -722,6 +750,29 @@ mod tests {
         let fresh = AdmittedRequest(RequestCancellation::new(fresh_signal, None));
         row_live.send_replace(true);
         assert!(work.foreground_for_request(row, &fresh).await.is_none());
+    }
+
+    #[test]
+    fn archive_readback_observes_first_exact_selection_only_on_its_row() {
+        let work = NativeMemberWork::new();
+        let original = ActionId::from_bytes([1; 32]);
+        let target = ActionId::from_bytes([2; 32]);
+        assert_eq!(work.reserve_archive_change(original, target), Some(true));
+        work.settle_archive_change(original, target);
+        assert_eq!(work.archive_selection_time(original), None);
+        work.record_archive_selection(original, 7);
+        work.record_archive_selection(original, 11);
+        assert_eq!(work.archive_selection_time(original), Some(7));
+        assert_eq!(work.archive_selection_time(target), None);
+        assert_eq!(
+            NativeMemberWork::new().archive_selection_time(original),
+            None
+        );
+        for byte in 2..=65 {
+            work.record_archive_selection(ActionId::from_bytes([byte; 32]), 15);
+        }
+        assert_eq!(work.archive_selection_time(original), None);
+        assert_eq!(work.archive_selection_time(target), Some(15));
     }
 
     #[test]

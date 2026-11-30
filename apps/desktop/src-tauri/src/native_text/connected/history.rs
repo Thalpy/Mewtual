@@ -1888,6 +1888,8 @@ async fn resume_entry(
         let checked_at = SystemClock.monotonic_ms();
         let result = match &selected {
             Ok(Some(_)) => {
+                #[cfg(test)]
+                local.record_archive_selection(action, checked_at);
                 local.settle_archive_change(action, target);
                 #[cfg(test)]
                 if let Some(observer) = &selection_readback {

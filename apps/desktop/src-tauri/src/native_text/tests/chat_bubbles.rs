@@ -545,12 +545,17 @@ impl Desktop {
         id: ActionId,
     ) -> Result<Original, Option<OriginalObservation>> {
         let began = SystemClock.monotonic_ms();
+        let cutoff = began.saturating_add(LOCAL_SELECTION.as_millis() as u64);
+        let state = self.app.state::<AppState>();
+        let row_id = self.row["server"].as_u64().unwrap();
+        let mut original_work = None;
         let mut last_observation = None;
         let mut last_completed = None;
         let selected = timeout(LOCAL_SELECTION, async {
+            original_work = Some(joined_work(&state, row_id).await);
             loop {
                 match self.selected(id).await {
-                    Ok(Some(selected)) => return selected,
+                    Ok(Some(selected)) => return (selected, SystemClock.monotonic_ms()),
                     other => last_observation = Some(other),
                 }
                 last_completed = Some(SystemClock.monotonic_ms());
@@ -558,14 +563,50 @@ impl Desktop {
             }
         })
         .await;
-        if selected.is_err() {
-            eprintln!(
-                "archive observation for {} from {began} ms to {} ms, last read completed at {last_completed:?} ms",
-                id_hex(id),
-                SystemClock.monotonic_ms()
-            );
+        let selected = match selected {
+            Ok((original, completed)) if completed < cutoff => return Ok(original),
+            later => later,
+        };
+        let selection_time = original_work
+            .as_ref()
+            .and_then(|work| work.archive_selection_time(id));
+        eprintln!(
+            "archive observation for {} from {began} ms to {} ms, last checked read at {last_completed:?} ms, selected at {selection_time:?} ms",
+            id_hex(id),
+            SystemClock.monotonic_ms()
+        );
+        if let Some(work) =
+            original_work.filter(|_| selection_time.is_some_and(|time| time < cutoff))
+        {
+            // Selection met the original cutoff. A later checked read of
+            // the identical signed bytes can wait behind unrelated row
+            // work while the scenario is still in this same topology.
+            return timeout(LOCAL_SELECTION, async {
+                if !Arc::ptr_eq(&work, &joined_work(&state, row_id).await) {
+                    return Err(last_observation);
+                }
+                if let Ok((original, _)) = selected {
+                    return Ok(original);
+                }
+                loop {
+                    match self.selected(id).await {
+                        Ok(Some(original)) => {
+                            return if Arc::ptr_eq(&work, &joined_work(&state, row_id).await) {
+                                Ok(original)
+                            } else {
+                                Err(last_observation)
+                            };
+                        }
+                        Err(catcoms_app::store::V2MemberSaveRefusal::Busy) => {}
+                        other => return Err(Some(other)),
+                    }
+                    SystemClock.sleep(Duration::from_millis(150)).await;
+                }
+            })
+            .await
+            .unwrap_or(Err(last_observation));
         }
-        selected.map_err(|_| last_observation)
+        Err(last_observation)
     }
 
     async fn save(&self, command: &str, token: u8, mut extra: Value) -> ActionId {
