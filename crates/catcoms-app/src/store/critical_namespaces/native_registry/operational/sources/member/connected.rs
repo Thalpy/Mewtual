@@ -396,7 +396,8 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             .then(|| catcoms_sync::V2JoinRequestPacketData::decode(body))
             .transpose()
             .map_err(|_| Error::Failed)?;
-        let (keys, [add, header, welcome]) = self.prepare_join_keys()?;
+        let (keys, [add, header, welcome]) =
+            observe_join_stage("prepare keys", || self.prepare_join_keys())?;
         let source = Arc::new(welcome.observe_current());
         let mount = self.scope.clone();
         let work = caller.clone().with_authority(Arc::new(JoinAuthority {
@@ -405,14 +406,16 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             caller: caller.clone(),
             waiting: Some(waiting),
         }));
-        let job = self.finish_prepared(keys)?;
+        let job = observe_join_stage("borrow runtime", || self.finish_prepared(keys))?;
         let responder = pending_reply.take().ok_or(Error::Cancelled)?;
-        let delivery = if let Some(packet) = packet {
-            let response = job.run_join_request(&packet, [add, header, welcome], &work)?;
-            response.encode_delivery_data().map_err(|_| Error::Failed)?
-        } else {
-            job.run_recovered_join_response(body, [add, header, welcome], &work)?
-        };
+        let delivery = observe_join_stage("prepare Welcome", || {
+            if let Some(packet) = packet {
+                let response = job.run_join_request(&packet, [add, header, welcome], &work)?;
+                response.encode_delivery_data().map_err(|_| Error::Failed)
+            } else {
+                job.run_recovered_join_response(body, [add, header, welcome], &work)
+            }
+        })?;
         if work.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -433,6 +436,28 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             )
             .map_err(|_| Error::Cancelled)
     }
+}
+
+/// Use the scale fixture's monotonic clock to distinguish work admitted at
+/// the founder from time spent on the native row or transport queue.
+#[inline]
+fn observe_join_stage<T>(
+    _stage: &str,
+    work: impl FnOnce() -> Result<T, V2MemberSaveRefusal>,
+) -> Result<T, V2MemberSaveRefusal> {
+    #[cfg(feature = "native-chat-test-hooks")]
+    let start = catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock);
+    let result = work();
+    #[cfg(feature = "native-chat-test-hooks")]
+    {
+        let end = catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock);
+        eprintln!(
+            "Chat V2 founder Join {_stage} at {start} ms, took {} ms, {:?}",
+            end.saturating_sub(start),
+            result.as_ref().map(|_| ())
+        );
+    }
+    result
 }
 
 impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
