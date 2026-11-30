@@ -13,6 +13,10 @@ use catcoms_rt::{
 use std::sync::{Arc, Mutex, TryLockError, Weak};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
+/// Maximum queued governing requests and maximum matching responders per read.
+/// Every request still holds its own ordinary transport credit.
+pub const NATIVE_CHAT_GOVERNING_BATCH: usize = 4;
+
 pub(super) struct Slot {
     pub(super) subscription: Mutex<Option<Subscription>>,
     pending: usize,
@@ -31,10 +35,10 @@ impl Default for Slot {
 
 impl Slot {
     pub(super) fn governing() -> Self {
-        // Keep a second authenticated peer waiting on this one lane. The
-        // delivery budget still charges every queued and lower-owned request.
+        // Allow several distinct connected peers to wait on the same lane.
+        // The delivery budget charges every queued and lower-owned request.
         Self {
-            pending: 2,
+            pending: NATIVE_CHAT_GOVERNING_BATCH,
             governing: true,
             ..Self::default()
         }
@@ -243,8 +247,8 @@ pub struct NativeChatJoinRequests {
 
 impl NativeChatJoinRequests {
     #[cfg(feature = "native-chat-test-hooks")]
-    pub fn has_pending_for_test(&self) -> bool {
-        self.parked.is_some() || !self.events.is_empty()
+    pub fn pending_count_for_test(&self) -> usize {
+        usize::from(self.parked.is_some()) + self.events.len()
     }
 
     pub async fn next(&mut self) -> Option<TransportEvent> {
@@ -265,7 +269,7 @@ impl NativeChatJoinRequests {
         }
     }
 
-    /// Take at most one extra, already paid governing request for the same
+    /// Take one extra, already paid governing request for the same
     /// exact wire frame. A different request stays at the front without
     /// releasing its ingress position. No connection or reply is merged.
     pub fn try_take_same_governing(
@@ -285,9 +289,7 @@ impl NativeChatJoinRequests {
             return None;
         }
         if matches!(&pending.event, TransportEvent::Request { proto, data, .. }
-            if *proto == protocol
-                && data.len() == wire.len()
-                && blake3::hash(data) == blake3::hash(wire))
+            if *proto == protocol && data.as_ref() == wire)
         {
             return Some(pending);
         }
@@ -329,7 +331,7 @@ pub(super) fn try_reserve(
         return Err(Refusal::Revoked);
     }
     // The original attached epoch owns the check. Do it with no slot
-    // guard and before using any of the two pending request positions.
+    // guard and before using a pending request position.
     // A false or unavailable observation grants no new admission path.
     if slot.governing
         && protocol == ProtocolId(crate::RR_PROTOCOL)
@@ -423,14 +425,15 @@ mod tests {
                 signal, None,
             )))))
             .unwrap();
-        let first = reserve().unwrap();
-        let second = reserve().unwrap();
+        let mut admitted: Vec<_> = (0..NATIVE_CHAT_GOVERNING_BATCH)
+            .map(|_| reserve().unwrap())
+            .collect();
         assert!(matches!(reserve(), Err(ReserveRefusal::Full)));
-        drop(first);
+        drop(admitted.pop().unwrap());
         let replacement = reserve().unwrap();
         cancel.send(true).unwrap();
         assert!(matches!(reserve(), Err(ReserveRefusal::Revoked)));
-        drop((replacement, second, receiver));
+        drop((replacement, admitted, receiver));
         assert!(matches!(reserve(), Err(ReserveRefusal::Retired)));
     }
 
@@ -465,8 +468,9 @@ mod tests {
                 Err(ReserveRefusal::AtTip)
             ));
         }
-        let first = try_reserve(&slot, protocol, &behind).unwrap();
-        let second = try_reserve(&slot, protocol, &behind).unwrap();
+        let paid: Vec<_> = (0..NATIVE_CHAT_GOVERNING_BATCH)
+            .map(|_| try_reserve(&slot, protocol, &behind).unwrap())
+            .collect();
         assert!(matches!(
             try_reserve(&slot, protocol, &behind),
             Err(ReserveRefusal::Full)
@@ -496,7 +500,7 @@ mod tests {
         let replacement = ingress.try_attach(Arc::new(Current(None))).unwrap();
         let admitted = try_reserve(&slot, protocol, &tip).unwrap();
         assert_eq!(checked.load(Ordering::SeqCst), before);
-        drop((admitted, replacement, original, first, second));
+        drop((admitted, replacement, original, paid));
     }
 
     #[tokio::test]
@@ -527,6 +531,8 @@ mod tests {
         let b = connect(120).await;
         let c = connect(121).await;
         let d = connect(122).await;
+        let e = connect(123).await;
+        let f = connect(124).await;
         let omitted = Arc::new(AtomicUsize::new(0));
         let observed_tip = omitted.clone();
         let mut governing = server
@@ -629,9 +635,23 @@ mod tests {
             }
         })
         .await;
-        let reply_c = request(&c, CHAT_V2_GOVERNING_KIND, 3);
+        let reply_c = request(&c, CHAT_V2_GOVERNING_KIND, 1);
         bounded(async {
             while governing.events.len() != 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let reply_d = request(&d, CHAT_V2_GOVERNING_KIND, 3);
+        bounded(async {
+            while governing.events.len() != 3 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        let reply_e = request(&e, CHAT_V2_GOVERNING_KIND, 1);
+        bounded(async {
+            while governing.events.len() != NATIVE_CHAT_GOVERNING_BATCH {
                 tokio::task::yield_now().await;
             }
         })
@@ -647,9 +667,22 @@ mod tests {
             panic!("expected B's original TCP request");
         };
         assert_eq!(from, b.local_peer());
-        assert_eq!(governing.events.len(), 1);
+        let (third, third_credit) = governing
+            .try_take_same_governing(ProtocolId(RR_PROTOCOL), &[CHAT_V2_GOVERNING_KIND, 1])
+            .unwrap()
+            .into_parts();
+        let TransportEvent::Request {
+            from,
+            responder: third,
+            ..
+        } = third
+        else {
+            panic!("expected C's original TCP request");
+        };
+        assert_eq!(from, c.local_peer());
+        assert_eq!(governing.events.len(), 2);
         assert!(matches!(
-            bounded(request(&d, CHAT_V2_GOVERNING_KIND, 9))
+            bounded(request(&f, CHAT_V2_GOVERNING_KIND, 9))
                 .await
                 .unwrap(),
             Err(TransportError::NoResponse)
@@ -659,9 +692,12 @@ mod tests {
         assert!(governing
             .try_take_same_governing(ProtocolId(RR_PROTOCOL), &[CHAT_V2_GOVERNING_KIND, 1])
             .is_none());
-        assert_eq!(governing.events.len(), 0);
+        assert_eq!(governing.events.len(), 1);
+        assert!(governing
+            .try_take_same_governing(ProtocolId(RR_PROTOCOL), &[CHAT_V2_GOVERNING_KIND, 1])
+            .is_none());
         assert!(matches!(
-            bounded(request(&d, CHAT_V2_GOVERNING_KIND, 9))
+            bounded(request(&f, CHAT_V2_GOVERNING_KIND, 9))
                 .await
                 .unwrap(),
             Err(TransportError::NoResponse)
@@ -678,12 +714,6 @@ mod tests {
             server.test_delivery_budget.peer_counts(a.local_peer()),
             [1, 0]
         );
-        assert!(matches!(
-            bounded(request(&a, CHAT_V2_GOVERNING_KIND, 9))
-                .await
-                .unwrap(),
-            Err(TransportError::NoResponse)
-        ));
         // B can use its other ordinary request credit on a different lane.
         let welcome = request(&b, CHAT_V2_JOIN_KIND, 4);
         take(&mut join, b.local_peer(), CHAT_V2_JOIN_KIND, 4)
@@ -696,18 +726,34 @@ mod tests {
         );
         responder.try_respond(Bytes::from_static(b"B")).unwrap();
         drop(pending_credit);
-        let reply_d = request(&d, CHAT_V2_GOVERNING_KIND, 9);
-        take(&mut governing, c.local_peer(), CHAT_V2_GOVERNING_KIND, 3)
-            .await
-            .try_respond(Bytes::from_static(b"C"))
-            .unwrap();
+        // Capacity is now available, but the actual lower writer still
+        // owns A's original charge through transport retirement.
+        assert!(matches!(
+            bounded(request(&a, CHAT_V2_GOVERNING_KIND, 9))
+                .await
+                .unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        let reply_f = request(&f, CHAT_V2_GOVERNING_KIND, 9);
+        third.try_respond(Bytes::from_static(b"C")).unwrap();
+        drop(third_credit);
         assert_eq!(bounded(reply_b).await.unwrap().unwrap().as_ref(), b"B");
         assert_eq!(bounded(reply_c).await.unwrap().unwrap().as_ref(), b"C");
-        take(&mut governing, d.local_peer(), CHAT_V2_GOVERNING_KIND, 9)
+        take(&mut governing, d.local_peer(), CHAT_V2_GOVERNING_KIND, 3)
             .await
             .try_respond(Bytes::from_static(b"D"))
             .unwrap();
+        take(&mut governing, e.local_peer(), CHAT_V2_GOVERNING_KIND, 1)
+            .await
+            .try_respond(Bytes::from_static(b"E"))
+            .unwrap();
+        take(&mut governing, f.local_peer(), CHAT_V2_GOVERNING_KIND, 9)
+            .await
+            .try_respond(Bytes::from_static(b"F"))
+            .unwrap();
         assert_eq!(bounded(reply_d).await.unwrap().unwrap().as_ref(), b"D");
+        assert_eq!(bounded(reply_e).await.unwrap().unwrap().as_ref(), b"E");
+        assert_eq!(bounded(reply_f).await.unwrap().unwrap().as_ref(), b"F");
         bounded(retain_lower(false)).await;
         assert_eq!(
             server.test_delivery_budget.peer_counts(a.local_peer()),

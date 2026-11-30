@@ -176,7 +176,7 @@ pub(super) struct FounderJoinCaptureProbe {
 pub(super) struct FounderGoverningReplyProbe {
     pub(super) peer: catcoms_rt::PeerId,
     pub(super) hold: Arc<AdmissionBarrier>,
-    pub(super) paired: Option<Arc<AdmissionBarrier>>,
+    pub(super) batch: Option<(usize, Arc<AdmissionBarrier>)>,
     pub(super) requests: std::sync::atomic::AtomicUsize,
 }
 

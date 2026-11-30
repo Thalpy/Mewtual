@@ -518,6 +518,16 @@ laundered by retry. Root must prove the same saved operation and current
 parent/source for every new command. Its real cleanup/covering consumers are
 still absent. [Exact boundary](communication-recovery/CHAT-V2-FOUNDER-GOVERNED-RUNTIME.md).
 
+The connected Text V2 founder can hold four pending governing requests and
+perform one fresh archive proof for up to four adjacent byte-identical
+requests. Noise transport identity limits each peer to one governing
+request within the ordinary budget. The request token still authorizes the
+governing successor. Every extra request holds its own pending position
+through App handoff, pays separately for its response, and rechecks its own
+lower responder lifetime before queueing the bytes. A different request
+keeps its FIFO position. Full admission can still omit a response and the
+caller retries within its existing bounded cadence.
+
 The disabled governed Add library now freezes both authenticated signed join
 inputs and bounded exact package bytes before native SDK entry. The actual
 retained Clock supplies first-admission time; cached retries cannot substitute

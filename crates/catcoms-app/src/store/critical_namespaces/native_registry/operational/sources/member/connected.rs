@@ -2,6 +2,7 @@
 //! through queued reply admission and pays for the lower transport copies.
 use super::*;
 use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
+use catcoms_net::{NativeChatPendingRequest, NATIVE_CHAT_GOVERNING_BATCH};
 use catcoms_rt::{
     NativeChatKeyCurrentCheck, NativeChatKeyPurpose, ProtocolId, RequestAuthority, Responder,
     TransportEvent, CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
@@ -18,7 +19,7 @@ struct JoinAuthority {
     waiting: Option<Arc<dyn RequestAuthority>>,
 }
 
-struct GoverningReplyWait([Option<Arc<dyn RequestAuthority>>; 2]);
+struct GoverningReplyWait([Option<Arc<dyn RequestAuthority>>; NATIVE_CHAT_GOVERNING_BATCH]);
 
 impl std::fmt::Debug for GoverningReplyWait {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -33,13 +34,11 @@ impl RequestAuthority for GoverningReplyWait {
     }
 
     async fn revoked(&self) {
-        async fn retire(waiter: &Option<Arc<dyn RequestAuthority>>) {
-            if let Some(waiter) = waiter {
-                waiter.revoked().await;
-            }
+        // Each lower responder retires permanently. The batch remains
+        // live while even one original paid responder can still receive.
+        for waiter in self.0.iter().flatten() {
+            waiter.revoked().await;
         }
-        let [first, second] = &self.0;
-        tokio::join!(retire(first), retire(second));
     }
 }
 
@@ -217,20 +216,26 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         responder: Responder,
         caller: RequestCancellation,
     ) -> Result<(), V2MemberSaveRefusal> {
-        self.serve_connected_governing_requests(proto, wire, responder, None, caller)
-            .map(|_| ())
+        self.serve_connected_governing_requests(
+            proto,
+            wire,
+            responder,
+            [const { None }; NATIVE_CHAT_GOVERNING_BATCH - 1],
+            caller,
+        )
+        .map(|_| ())
     }
 
-    /// Share one freshly checked archive read for at most two original
-    /// responders that submitted the identical governing request. The
-    /// extra request keeps its original pending position through both
-    /// admissions. Each reply still pays for its own lower handoff.
+    /// Share one freshly checked archive read for a bounded batch of
+    /// original responders that submitted the identical governing request.
+    /// Each extra request keeps its pending position through admission
+    /// and independently pays for its own lower handoff.
     pub fn serve_connected_governing_requests(
         self,
         proto: ProtocolId,
         wire: &[u8],
         responder: Responder,
-        second: Option<catcoms_net::NativeChatPendingRequest>,
+        extra: [Option<NativeChatPendingRequest>; NATIVE_CHAT_GOVERNING_BATCH - 1],
         caller: RequestCancellation,
     ) -> Result<usize, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
@@ -240,22 +245,24 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let body = wire
             .strip_prefix(&[CHAT_V2_GOVERNING_KIND])
             .ok_or(Error::Failed)?;
-        let (extra, _pending_position) = second.map(|pending| pending.into_parts()).unzip();
-        let second = match extra {
-            Some(TransportEvent::Request {
-                proto: other,
-                data,
-                responder,
-                ..
-            }) if proto == other
-                && wire.len() == data.len()
-                && blake3::hash(wire) == blake3::hash(&data) =>
-            {
-                Some(responder)
+        let mut positions = [const { None }; NATIVE_CHAT_GOVERNING_BATCH - 1];
+        let mut responders = [const { None }; NATIVE_CHAT_GOVERNING_BATCH];
+        responders[0] = Some(responder);
+        for ((slot, position), pending) in responders[1..].iter_mut().zip(&mut positions).zip(extra)
+        {
+            let Some(pending) = pending else { continue };
+            let (event, credit) = pending.into_parts();
+            *position = Some(credit);
+            match event {
+                TransportEvent::Request {
+                    proto: other,
+                    data,
+                    responder,
+                    ..
+                } if proto == other && wire == data.as_ref() => *slot = Some(responder),
+                _ => {}
             }
-            _ => None,
-        };
-        let responders = [Some(responder), second];
+        }
         if caller.is_cancelled() || !responders.iter().flatten().any(Responder::is_current) {
             return Err(Error::Cancelled);
         }
@@ -317,7 +324,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
                 submitted += 1;
             }
         }
-        // Release the proof's bytes and the runtime loan after both
+        // Release the proof's bytes and the runtime loan after all
         // synchronous admissions. The driver owns each accepted copy.
         drop(frame);
         drop(backing_fee);

@@ -126,7 +126,7 @@ mod event_dispatch;
 mod native_chat_join;
 pub use native_chat_join::{
     NativeChatIngressAttachRefusal, NativeChatJoinIngress, NativeChatJoinRequests,
-    NativeChatPendingCredit, NativeChatPendingRequest,
+    NativeChatPendingCredit, NativeChatPendingRequest, NATIVE_CHAT_GOVERNING_BATCH,
 };
 mod native_chat_members;
 pub use native_chat_members::{

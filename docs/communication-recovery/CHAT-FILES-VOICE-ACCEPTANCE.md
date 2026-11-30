@@ -87,9 +87,37 @@ the founder's idle outbox scheduling change.
   open. [Governing checks](https://github.com/Thalpy/Mewtual/actions/runs/46329245726)
   · [Archive predecessor](https://github.com/Thalpy/Mewtual/actions/runs/46329245503)
   · [20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46329246963).
+- At `0e5ee5fc`, both default 20-member jobs exhausted the existing
+  20-second Welcome window during enrollment. Both attempts reached the
+  founder. Their window included waiting behind other work on the same row.
+  The Windows 50-member run with the crypto packages optimized reached
+  Add 17. The oldest member still held epoch 16 at its cutoff. One proof
+  failed before the Welcome was returned, and two later requests could
+  not enter the full governing queue.
+  [20-member results](https://github.com/Thalpy/Mewtual/actions/runs/46337984368)
+  · [Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46337983751).
+- The full native run at `0e55da51` passed 1,362 tests on Linux and 1,361
+  on Windows, with two ignored on each. Both failed the previously
+  recorded three-peer Voice V2 case. Windows also missed one of four
+  signed originals in the nested Text V2 history case. At `0e5ee5fc`
+  that Text case passed a focused Windows rerun with the same cutoff.
+  [Full native results](https://github.com/Thalpy/Mewtual/actions/runs/46329246232).
+- At `a0f3a17e`, all six focused App cases passed on Linux and Windows,
+  including the exact installed Join response and its governing archive.
+  At `9dc53dd0`, the Windows regression also refused an equal-byte
+  replacement of the governance marker at the retained Welcome read.
+  Restoring the file yielded the same original response and signed proof.
+  [Focused App results](https://github.com/Thalpy/Mewtual/actions/runs/46342011644).
+- At `a0f3a17e`, the populated default-archive rollback passed on Linux
+  and Windows. The five-client test closed both history holders after
+  bridging. A probe built from pinned main `95763d15` opened the ordinary
+  control vault, explicitly refused the populated selected vault and
+  verified its files byte for byte. The candidate reopened the same vault
+  alone and verified the exact signed originals and deletion projection.
+  [Populated rollback results](https://github.com/Thalpy/Mewtual/actions/runs/46342010856).
 
 The native text switch is off. The remaining cross-platform scale evidence,
-whole-suite gates, rollback compatibility and independent two-device
+whole-suite gates, mixed-version network evidence and independent two-device
 testing are open. Ambiguous SDK entry without a covered signed outcome
 still holds the original journal for recovery. Populated opt-in archive
 migration remains broader rollout work.

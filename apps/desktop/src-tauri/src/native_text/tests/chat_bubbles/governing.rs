@@ -105,7 +105,7 @@ async fn native_text_governing_accepts_the_original_reply_after_a_short_queue_de
     let probe = Arc::new(FounderGoverningReplyProbe {
         peer: first.share().await.peer,
         hold: AdmissionBarrier::new(),
-        paired: None,
+        batch: None,
         requests: std::sync::atomic::AtomicUsize::new(0),
     });
     *founder
@@ -144,7 +144,7 @@ async fn native_text_governing_accepts_the_original_reply_after_a_short_queue_de
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn native_text_governing_exact_pair_survives_the_first_connection_closing() {
+async fn native_text_governing_exact_batch_survives_the_first_connection_closing() {
     async fn join_parked(founder: &Desktop, path: &Path, group: &str) -> Desktop {
         let invite = founder
             .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
@@ -178,7 +178,7 @@ async fn native_text_governing_exact_pair_survives_the_first_connection_closing(
     }
 
     let root = tempfile::tempdir().unwrap();
-    let group = "Two identical governing polls";
+    let group = "Three identical governing polls";
     let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
     let found = found_request(&founder.window, 1, group);
     run(&founder.queue).await;
@@ -188,20 +188,27 @@ async fn native_text_governing_exact_pair_survives_the_first_connection_closing(
     let at_two = survivor.await_epoch("second admission", 2).await;
     let successor = exchange(&first).await.unwrap().receive().await.unwrap();
     assert_eq!(select(&first, successor).await, (at_two, 2));
-    assert_eq!(
-        request_at_selected_head(&first).await.as_slice(),
-        request_at_selected_head(&survivor).await.as_slice()
-    );
-    let third = join_parked(&founder, &root.path().join("third"), group).await;
-    let at_three = third.await_epoch("third admission", 3).await;
+    let other = join_parked(&founder, &root.path().join("other"), group).await;
+    let at_three = other.await_epoch("third admission", 3).await;
+    for member in [&first, &survivor] {
+        let successor = exchange(member).await.unwrap().receive().await.unwrap();
+        assert_eq!(select(member, successor).await, (at_three, 3));
+        assert_eq!(
+            request_at_selected_head(member).await.as_slice(),
+            request_at_selected_head(&other).await.as_slice()
+        );
+    }
+    let newest = join_parked(&founder, &root.path().join("newest"), group).await;
+    let at_four = newest.await_epoch("fourth admission", 4).await;
     let first_exchange = exchange(&first).await.unwrap();
     let survivor_exchange = exchange(&survivor).await.unwrap();
+    let other_exchange = exchange(&other).await.unwrap();
 
-    let paired = AdmissionBarrier::new();
+    let batch = AdmissionBarrier::new();
     let probe = Arc::new(FounderGoverningReplyProbe {
         peer: first.share().await.peer,
         hold: AdmissionBarrier::new(),
-        paired: Some(paired.clone()),
+        batch: Some((2, batch.clone())),
         requests: std::sync::atomic::AtomicUsize::new(0),
     });
     *founder
@@ -216,29 +223,34 @@ async fn native_text_governing_exact_pair_survives_the_first_connection_closing(
         .await
         .expect("founder received the first original TCP request");
     let survivor_wait = tokio::spawn(survivor_exchange.receive());
+    let other_wait = tokio::spawn(other_exchange.receive());
     probe.hold.release.notify_one();
-    timeout(catcoms_rt::REQUEST_TIMEOUT, paired.arrived.notified())
+    timeout(catcoms_rt::REQUEST_TIMEOUT, batch.arrived.notified())
         .await
-        .expect("founder took both identical paid requests on the same row turn");
+        .expect("founder took all three identical paid requests on the same row turn");
     first_wait.abort();
     assert!(first_wait.await.unwrap_err().is_cancelled());
-    let ((), reply) = tokio::join!(first.close(), async {
+    let ((), (survivor_reply, other_reply)) = tokio::join!(first.close(), async {
         // The founder checks retirement of the actual responder. The
         // survivor need not wait for the rest of the closing vault.
-        paired.release.notify_one();
-        timeout(catcoms_rt::REQUEST_TIMEOUT, survivor_wait)
-            .await
-            .expect("the surviving original request can receive on its own connection")
-            .unwrap()
-            .unwrap()
+        batch.release.notify_one();
+        let (survivor_reply, other_reply) = timeout(catcoms_rt::REQUEST_TIMEOUT, async {
+            tokio::join!(survivor_wait, other_wait)
+        })
+        .await
+        .expect("both surviving original requests receive on their own connections");
+        (
+            survivor_reply.unwrap().unwrap(),
+            other_reply.unwrap().unwrap(),
+        )
     });
-    assert_eq!(select(&survivor, reply).await, (at_three, 3));
-    assert_eq!(
-        survivor.await_epoch("surviving original", 3).await,
-        at_three
-    );
+    for (member, reply) in [(&survivor, survivor_reply), (&other, other_reply)] {
+        assert_eq!(select(member, reply).await, (at_four, 4));
+        assert_eq!(member.await_epoch("surviving original", 4).await, at_four);
+    }
     assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
-    third.close().await;
+    newest.close().await;
+    other.close().await;
     survivor.close().await;
     founder.close().await;
 }

@@ -1899,39 +1899,49 @@ async fn serve_governing<R: tauri::Runtime>(
         #[cfg(test)]
         governing_trace(source, "founder permit", started, "admitted");
         #[cfg(test)]
-        let pair_probe = probe.as_ref().and_then(|probe| probe.paired.as_ref());
+        let batch_probe = probe.as_ref().and_then(|probe| probe.batch.as_ref());
         #[cfg(test)]
-        if pair_probe.is_some() {
+        if let Some((expected, _)) = batch_probe {
             tokio::select! {
                 _ = waiting.revoked() => continue,
                 _ = async {
-                    while !requests.has_pending_for_test() {
+                    while requests.pending_count_for_test() < *expected {
                         SystemClock.sleep(std::time::Duration::from_millis(5)).await;
                     }
                 } => {}
             }
         }
-        let extra = requests.try_take_same_governing(proto, &data);
-        let extra_wait = extra
-            .as_ref()
-            .and_then(|pending| pending.cancellation_authority());
+        let mut extra = [const { None }; catcoms_net::NATIVE_CHAT_GOVERNING_BATCH - 1];
+        for slot in &mut extra {
+            let Some(pending) = requests.try_take_same_governing(proto, &data) else {
+                break;
+            };
+            *slot = Some(pending);
+        }
+        let extra_wait = extra.each_ref().map(|request| {
+            request
+                .as_ref()
+                .and_then(|pending| pending.cancellation_authority())
+        });
+        let retire_extras = || async {
+            for waiting in extra_wait.iter().flatten() {
+                waiting.revoked().await;
+            }
+        };
         #[cfg(test)]
-        if let (Some(probe), Some(extra_wait)) = (pair_probe, extra_wait.as_ref()) {
-            // The test retires the first socket after matching the second
-            // paid request, before entering the original App proof.
+        if let Some((expected, probe)) = batch_probe {
+            assert_eq!(extra_wait.iter().flatten().count(), *expected);
+            // Retire the first socket after matching the other paid requests,
+            // before entering the original App proof.
             probe.wait_once().await;
             tokio::select! {
                 biased;
-                _ = extra_wait.revoked() => continue,
+                _ = retire_extras() => continue,
                 _ = waiting.revoked() => {}
             }
         }
         let all_retired = async {
-            if let Some(extra_wait) = extra_wait {
-                tokio::join!(waiting.revoked(), extra_wait.revoked());
-            } else {
-                waiting.revoked().await;
-            }
+            tokio::join!(waiting.revoked(), retire_extras());
         };
         #[cfg(test)]
         let capture_start = SystemClock.monotonic_ms();
