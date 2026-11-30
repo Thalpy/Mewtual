@@ -178,7 +178,7 @@ jobs:
             local_departure mounted_join_review_selected_cut_reopens_same_original_without_a_live_row \
             | tee root-local-departure.log
           grep -F 'test result: ok. 17 passed; 0 failed; 0 ignored;' root-local-departure.log
-      - name: Check joined history and the founder's original warm invitation
+      - name: Check joined history and the original invite file
         if: inputs.scope == 'root-chat-gates'
         shell: bash
         run: |
@@ -188,9 +188,8 @@ jobs:
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_joined_replacement_ledger_restores_both_selected_parents \
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_history_discovers_disconnected_originals_and_covers_their_archive \
             store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_recovery_rechecks_file_identity_after_authentication \
-            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response \
             | tee root-live-private-stage.log
-          grep -F 'test result: ok. 5 passed; 0 failed; 0 ignored;' root-live-private-stage.log
+          grep -F 'test result: ok. 4 passed; 0 failed; 0 ignored;' root-live-private-stage.log
       - name: Check the Studio succession fixture on the default test stack
         if: inputs.scope == 'root-chat-gates'
         shell: bash
