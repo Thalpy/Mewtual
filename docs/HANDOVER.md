@@ -9,7 +9,18 @@ expires after 30 seconds and cannot advance a retry, interrupt a paid page,
 change exact replay priority or make a new route eligible. A normal
 discovery turn follows every jump in the queue. The real TCP regression
 filled the native inbox, observed the publisher hint and then read the
-unchanged queued frame. The 20-member recovery result remains open.
+unchanged queued frame. The Windows scale run at `a8adc3b8` enrolled all
+20 members, then one member archived an offline Edit 3.5 seconds after
+the existing recovery cutoff. Other members archived the same original
+earlier. The late recipient's live gossip path received, validated and
+stored the Edit. This Windows scale gate remains open.
+
+Opening a live A1 gossip frame now uses the already authenticated,
+held registry through decryption and rechecks the original files
+before releasing the frame. The later ledger and archive writer still
+use their full checks. The Windows TCP fixture rejected an equal-byte
+registry replacement at the final proof, then restored the original
+file and archived the same signed frame.
 
 The own-outbox provider now holds and rechecks the same physical first-join
 registry while preparing a read-only reply. A real TCP App test replaced

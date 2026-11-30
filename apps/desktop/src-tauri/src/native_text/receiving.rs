@@ -520,6 +520,8 @@ async fn receive<R: tauri::Runtime>(
     let channel = source.channel();
     let Some((original, status)) = with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
+        #[cfg(test)]
+        let open_started = SystemClock.monotonic_ms();
         let opened = selected.open_member_frame(&row, channel, &frame, &scope);
         #[cfg(test)]
         if let Err(error) = &opened {
@@ -528,6 +530,16 @@ async fn receive<R: tauri::Runtime>(
             );
         }
         let original = opened.ok()?;
+        #[cfg(test)]
+        {
+            let elapsed = SystemClock.monotonic_ms().saturating_sub(open_started);
+            if elapsed >= 100 {
+                eprintln!(
+                    "chat live receiver row {local:p} authenticated {:?} in {elapsed} ms",
+                    original.action_id_data(),
+                );
+            }
+        }
         let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true)?;
         Some((original, status))
     })

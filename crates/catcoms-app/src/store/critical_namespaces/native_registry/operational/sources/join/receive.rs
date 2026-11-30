@@ -599,7 +599,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if !ingress.owns_frame(frame) {
             return Err(Refusal::Stale);
         }
-        self.with_member_receiver(selection, caller, |source| {
+        // Opening does not select a history record or mutate the ledger.
+        // Keep the same authenticated A1 registry held through decryption;
+        // its physical names and link are checked before the original leaves.
+        self.with_held_registry_receiver(selection, caller, |source| {
             let ReceiverSource {
                 metadata,
                 node,
