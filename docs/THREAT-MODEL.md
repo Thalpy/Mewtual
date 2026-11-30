@@ -2242,6 +2242,17 @@ take room in an older peer's log. No wire or storage format change.
 
 Plan of record and evidence: `docs/design-crypto-bigint-upgrade.md`.
 
+**Curve25519 backend (RUSTSEC-2026-0620).** Both workspaces lock the 5.x
+line to the upstream fix in 5.1.0. The Ed25519 2.2 dependency still
+requires Curve25519-Dalek 4.1.3. That version compiles the affected
+AVX-512 backend only under `cfg(nightly)`. The build script emits that
+configuration only on nightly, and the supported toolchain and release
+jobs pin stable Rust 1.94.0. The dependency audit exception relies on that
+stable build. Its bans reject other affected stable releases and the
+published prerelease families. Revisit the exception on compiler or
+backend-flag changes, a new prerelease family, or removal of the 4.x
+dependency. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
+
 **Native local-channel ECDH (RUSTSEC-2026-0387).** The voice bootstrap is the only place a secret
 P-256 scalar exists in native code. It is reachable through the main-window `setup_voice_channel`
 command, although no UI flow calls it yet. It now uses p256 0.14.0, whose arithmetic runs on

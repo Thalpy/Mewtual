@@ -67,6 +67,16 @@ reason = "webpki-roots 0.26.11 only re-exports patched parent 1.0.10; mandatory 
 id = "RUSTSEC-2026-0387"
 reason = "crypto-bigint 0.5.5 survives only in openmls's p256/p384/k256 0.13 code, which no secret reaches under the pinned X25519/Ed25519 suite; the native secret ECDH is on 0.7.x; bans below fence it"
 
+# The 5.x consumers resolve to the upstream fix in both lockfiles. Ed25519 2.2
+# still needs 4.x. Version 4.1.3 requires cfg(nightly) for its affected AVX-512
+# dispatch, which its build script emits only for a nightly compiler. Supported
+# release builds pin stable Rust 1.94.0. The upstream advisory recommends stable
+# as a workaround for 4.x. Revisit when removing 4.x or changing the toolchain,
+# backend cfg flags, or the resolved prerelease families.
+[[advisories.ignore]]
+id = "RUSTSEC-2026-0620"
+reason = "4.1.3's affected AVX-512 backend is absent with the pinned stable compiler and supported build flags; 5.x requires the upstream fix in 5.1.0 or later"
+
 [bans]
 # Flag duplicate versions of the same crate; tighten to "deny" as the tree stabilises.
 multiple-versions = "warn"
@@ -99,6 +109,16 @@ deny = [
     # Ordinary semver ranges exclude prereleases. Explicitly cover the published alpha.0/.1/.2
     # family; review this exception if another prerelease release-tuple is introduced upstream.
     { name = "webpki-roots", version = ">=0.26.0-alpha.0, <0.26.0", reason = "RUSTSEC-2026-0381: published prerelease root bundles must not bypass stable-version bans" },
+
+    # Only the stable 4.1.3 workaround and fixed stable versions are admitted.
+    # Semver ranges skip prereleases, so fence the published families separately.
+    { name = "curve25519-dalek", version = "<4.1.3", reason = "RUSTSEC-2026-0620: only 4.1.3 was reviewed for the stable workaround" },
+    { name = "curve25519-dalek", version = ">4.1.3, <5.1.0", reason = "RUSTSEC-2026-0620: require upstream fix in 5.1.0 or later" },
+    { name = "curve25519-dalek", version = ">=1.0.0-0, <1.0.0", reason = "RUSTSEC-2026-0620: reject unreviewed prereleases" },
+    { name = "curve25519-dalek", version = ">=1.1.0-0, <1.1.0", reason = "RUSTSEC-2026-0620: reject unreviewed prereleases" },
+    { name = "curve25519-dalek", version = ">=2.0.0-0, <2.0.0", reason = "RUSTSEC-2026-0620: reject unreviewed prereleases" },
+    { name = "curve25519-dalek", version = ">=4.0.0-0, <4.0.0", reason = "RUSTSEC-2026-0620: reject unreviewed prereleases" },
+    { name = "curve25519-dalek", version = ">=5.0.0-0, <5.0.0", reason = "RUSTSEC-2026-0620: reject unreviewed prereleases" },
 
     # RUSTSEC-2026-0387 fence (see the ignore above). Use the name/version form: `crate =
     # "name@<req>"` treats the part after `@` as an exact version and silently matches nothing.

@@ -371,7 +371,7 @@ jobs:
               # Keep the default profile's existing crypto overrides. The
               # native test binary and App crate keep their ordinary profile.
               packages = [
-                  'curve25519-dalek:5.0.0', 'ed25519-dalek:2.2.0', 'ed25519-dalek:3.0.0',
+                  'curve25519-dalek:5.1.0', 'ed25519-dalek:2.2.0', 'ed25519-dalek:3.0.0',
                   'openmls:0.9.2', 'openmls_rust_crypto:0.6.0',
                   'catcoms-crypto:0.0.0', 'catcoms-mls:0.0.0',
               ]

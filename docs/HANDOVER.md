@@ -434,6 +434,15 @@ crate on their ordinary profile. The lane retains the same ignored test,
 runtime deadlines and assertions. It reports its profile alongside the
 build and test logs.
 
+At `c6d861f3`, that diagnostic built on Windows in 11 minutes 24 seconds
+and enrolled 15 members. Both attempts for the next Join reached the
+founder. The first request waited about 2.2 seconds in the founder's row
+and ran for 7.9 seconds before its attempt expired. The retry waited
+about 6.3 seconds behind work on the same row. The original 20-second
+Welcome window expired 4 seconds into the retry. The test ended during
+enrollment before exercising the larger partition and history scenario.
+[Windows diagnostic](https://github.com/Thalpy/Mewtual/actions/runs/46324584273)
+
 Exact history offers for an original A1 row now reuse its paid registry
 inventory across local coverage and request preparation. The final
 check still proves the same named files. Direct requests, explicit
