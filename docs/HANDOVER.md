@@ -34,6 +34,25 @@ The exact TCP regression passed on Linux and Windows at `592f15fc`. It
 expired the first reply, queued an older row waiter, and admitted the
 byte-identical Welcome before yielding the row to that waiter.
 
+## Native Text V2 scale validation
+
+The Windows 20-member run at `592f15fc` enrolled every new member and
+completed both bubbles' local writes. Its watchdog included a second
+353-second Cargo build after the prebuild. The scale runner now selects
+the exact native test executable from Cargo's artifact stream. It gives
+the original test watchdog to the executable and logs the phase before
+and after cold reopen, bridge recovery and solo archive verification.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46404542578)
+
+The next Windows 50-member run at `7aa45780` reached the founder over TCP
+on both attempts for the seventeenth joining member. The first expired
+before an SDK outcome was retained. Two other row turns completed before
+the exact retry, which reached Welcome coverage as its original receive
+window expired. Later warm invite inspection now uses one held Current
+guard to validate both the signed invite and its original files. It
+still proves the selected Head and checks cancellation before release
+and before reservation. Scale acceptance is pending.
+[Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46409242827)
 
 ## Native Text V2 recovery after gossip loss
 

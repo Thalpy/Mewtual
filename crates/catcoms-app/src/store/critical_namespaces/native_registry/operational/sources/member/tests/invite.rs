@@ -7755,6 +7755,70 @@ async fn native_governed_add_fixture(case: JoinCase) {
             prepare(&owner, &row, &vault, &budget).prepare_member_save(request(), &negative),
             Ok(V2MemberSaveOutcome::Saved { .. })
         ));
+        let mut later_raws = std::fs::read_dir(invite_pages)
+            .unwrap()
+            .map(|entry| entry.unwrap())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("invite.raw.v2.")
+            });
+        let later_raw = later_raws.next().expect("the later signed invite").path();
+        assert!(later_raws.next().is_none());
+        let held_raw = directory.path().join("original-join-invite");
+        type WarmHost = crate::store::PreparedV2TextHost<MeshService, ChaCha20Rng>;
+        let selected_before = std::fs::read(&head).unwrap();
+        let later_stages = || {
+            std::fs::read_dir(founder_directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| name.to_string_lossy().contains(".next."))
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let stages_before = later_stages();
+        for check_only in [true, false] {
+            WarmHost::after_invite_read_for_test(Box::new({
+                let later_raw = later_raw.clone();
+                let held_raw = held_raw.clone();
+                move || {
+                    std::fs::rename(&later_raw, &held_raw).unwrap();
+                    std::fs::copy(&held_raw, &later_raw).unwrap();
+                }
+            }));
+            let refused = if check_only {
+                prepare(&owner, &row, &vault, &budget)
+                    .check_received_join_request(&next_wire, &negative)
+                    .is_err()
+            } else {
+                accept(&next_wire).is_err()
+            };
+            assert!(
+                held_raw.is_file(),
+                "the later invite was actually inspected"
+            );
+            std::fs::remove_file(&later_raw).unwrap();
+            std::fs::rename(&held_raw, &later_raw).unwrap();
+            assert!(refused, "an equal-byte replacement is not the held invite");
+            assert_eq!(std::fs::read(&head).unwrap(), selected_before);
+            assert_eq!(named_governed_archives(founder_directory), first_archives);
+            assert_eq!(later_stages(), stages_before);
+        }
+
+        let (cancel, cancelled) = tokio::sync::watch::channel(false);
+        WarmHost::after_invite_read_for_test(Box::new(move || {
+            cancel.send_replace(true);
+        }));
+        let late = RequestCancellation::new(cancelled, None);
+        assert!(capture().accept_join_request(&next_wire, &late).is_err());
+        assert!(
+            late.is_cancelled(),
+            "the same invite read revoked the caller"
+        );
+        assert_eq!(std::fs::read(&head).unwrap(), selected_before);
+        assert_eq!(named_governed_archives(founder_directory), first_archives);
+        assert_eq!(later_stages(), stages_before);
+
         let next_join = accept(&next_wire).unwrap_or_else(|error| {
             let stages: Vec<_> = std::fs::read_dir(head.parent().unwrap())
                 .unwrap()

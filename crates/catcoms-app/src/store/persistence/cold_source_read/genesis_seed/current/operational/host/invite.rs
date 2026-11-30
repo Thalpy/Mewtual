@@ -446,18 +446,20 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             let parent = governed.installed.ok_or_else(refused)?.0;
             let mut read = InviteRecoveryRead::prepare(store, Some(parent))?;
             let member = self.member.as_mut().ok_or_else(refused)?;
-            member.with_invite_parent(store, &owner, Some(&mut *governed), |guard, _| {
+            // Inspect only the paid bytes captured under this exact selected
+            // parent. One Current guard covers both reads of the original
+            // files, and the wrapper rechecks the selected Head at return.
+            let status = member.with_invite_parent(store, &owner, Some(governed), |guard, _| {
                 require_live()?;
-                read.capture(guard)
-            })?;
-            let status = inspect(&read, owner.source().data())?;
-            #[cfg(test)]
-            if let Some(hook) = AFTER_INVITE_READ.with(|slot| slot.borrow_mut().take()) {
-                hook();
-            }
-            member.with_invite_parent(store, &owner, Some(governed), |guard, _| {
+                read.capture(guard)?;
+                let status = inspect(&read, owner.source().data())?;
+                #[cfg(test)]
+                if let Some(hook) = AFTER_INVITE_READ.with(|slot| slot.borrow_mut().take()) {
+                    hook();
+                }
                 read.require_current(guard)?;
-                require_live()
+                require_live()?;
+                Ok(status)
             })?;
             require_live()?;
             return Ok((read, status));
