@@ -267,7 +267,6 @@ impl NativeTextJoinedStorage {
     pub fn open_departed_archive(
         directory: &std::path::Path,
         secret: &[u8],
-        rng: &mut impl CryptoRngCore,
         mut current: crate::store::V2CurrentLayoutPolicy,
     ) -> Result<crate::store::NativeTextDepartedArchive, AppError> {
         use super::super::lifecycle::admission::Handler;
@@ -290,7 +289,6 @@ impl NativeTextJoinedStorage {
         crate::store::ServerStore::open_departed_chat_archive(
             directory,
             secret,
-            rng,
             crate::store::V2GovernanceLayoutPolicy::for_native(current)?,
         )
     }

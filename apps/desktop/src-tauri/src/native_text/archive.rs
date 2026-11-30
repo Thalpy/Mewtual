@@ -298,7 +298,6 @@ async fn open(
         let archive = NativeTextJoinedStorage::open_departed_archive(
             &directory,
             &secret,
-            &mut OsCryptoRng,
             boot::current_policy().map_err(|_| UNAVAILABLE)?,
         )
         .map_err(|_| UNAVAILABLE)?;

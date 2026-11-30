@@ -237,17 +237,12 @@ async fn local_departure_waits_for_the_original_live_founder_source() {
     assert!(NativeTextJoinedStorage::open_departed_archive(
         directory.path(),
         b"wrong secret",
-        &mut rng,
         current_policy(),
     )
     .is_err());
-    let archive = NativeTextJoinedStorage::open_departed_archive(
-        directory.path(),
-        SECRET,
-        &mut rng,
-        current_policy(),
-    )
-    .unwrap();
+    let archive =
+        NativeTextJoinedStorage::open_departed_archive(directory.path(), SECRET, current_policy())
+            .unwrap();
     assert!(archive.can_audit());
     let (cancel, observed) = tokio::sync::watch::channel(false);
     let caller = catcoms_rt::RequestCancellation::new(observed, None);
@@ -282,6 +277,21 @@ async fn local_departure_waits_for_the_original_live_founder_source() {
     assert!(page
         .with_records(|_, _| panic!("page outlived the original archive"))
         .is_err());
+
+    // An authenticated archived vault still needs its existing directory.
+    // The viewer cannot repair a stopped or incomplete vault.
+    drop(page);
+    let servers = directory.path().join("servers");
+    let absent = directory.path().join("servers.original");
+    std::fs::rename(&servers, &absent).unwrap();
+    assert!(NativeTextJoinedStorage::open_departed_archive(
+        directory.path(),
+        SECRET,
+        current_policy(),
+    )
+    .is_err());
+    assert!(!servers.exists());
+    assert!(absent.is_dir());
 }
 
 #[tokio::test]

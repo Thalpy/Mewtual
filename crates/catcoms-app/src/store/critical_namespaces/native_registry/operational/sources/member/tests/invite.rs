@@ -1171,7 +1171,6 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             let joined_archive = NativeTextJoinedStorage::open_departed_archive(
                 dir.path(),
                 SECRET,
-                &mut rng,
                 current_policy(),
             )
             .unwrap();
@@ -1435,7 +1434,6 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert!(NativeTextJoinedStorage::open_departed_archive(
                 dir.path(),
                 SECRET,
-                &mut rng,
                 current_policy(),
             )
             .is_err());

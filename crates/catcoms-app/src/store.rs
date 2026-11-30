@@ -6074,8 +6074,16 @@ impl ServerStore {
         policies: governance_open::CatalogPolicies,
         session: VaultSessionGuard,
     ) -> Result<Self, AppError> {
-        let (store, format) =
-            Self::authenticate_catalog_wrapper(dir, passphrase, rng, policies, session)?;
+        Self::refuse_orphaned_catalog(&dir, &policies)?;
+        let (keys, format) = if policies.requires_existing_joined_vault() {
+            Self::read_existing_catalog_wrapper(&dir, passphrase, &session)?
+        } else {
+            let keys_and_format =
+                open_or_create_vault_classified(&dir, passphrase, rng)?.into_parts();
+            fs::create_dir_all(dir.join("servers")).map_err(|e| AppError::Io(e.to_string()))?;
+            keys_and_format
+        };
+        let store = Self::from_authenticated_catalog(dir, keys, policies, session);
         // Classify from the SAME authenticated wrapper bytes, then validate mandatory lineage
         // before returning any usable mount. A later public-header read cannot replace this
         // evidence. Even legacy wrappers cannot ignore a nonempty prior managed inventory.
@@ -6087,16 +6095,45 @@ impl ServerStore {
         Ok(store)
     }
 
+    fn refuse_orphaned_catalog(
+        dir: &Path,
+        policies: &governance_open::CatalogPolicies,
+    ) -> Result<(), AppError> {
+        critical_namespaces::refuse_orphan_before_vault_creation(
+            dir,
+            policies
+                .current_layout_policy
+                .as_ref()
+                .is_some_and(|policy| policy.native_registry.is_some()),
+        )?;
+        owner_evidence::operations::refuse_orphaned_intent_before_vault_creation(dir)
+    }
+
+    /// Authenticate an existing vault. This path cannot create a wrapper or
+    /// any of the directories required by the selected catalog.
+    fn read_existing_catalog_wrapper(
+        dir: &Path,
+        passphrase: &[u8],
+        session: &VaultSessionGuard,
+    ) -> Result<(KeyHierarchy, catcoms_storage::VaultFormat), AppError> {
+        let servers =
+            fs::symlink_metadata(dir.join("servers")).map_err(|e| AppError::Io(e.to_string()))?;
+        if !servers.is_dir() {
+            return Err(critical_namespaces::refused());
+        }
+        Ok(session
+            .open_existing_critical(dir, passphrase)?
+            .into_parts())
+    }
+
     /// Internal constructor state. The normal gate or the dedicated terminal
     /// archive proof must select the catalog before this can be consumed.
-    fn authenticate_catalog_wrapper(
+    fn from_authenticated_catalog(
         dir: PathBuf,
-        passphrase: &[u8],
-        rng: &mut impl CryptoRngCore,
+        keys: KeyHierarchy,
         policies: governance_open::CatalogPolicies,
         session: VaultSessionGuard,
-    ) -> Result<(Self, catcoms_storage::VaultFormat), AppError> {
-        let joined = policies.requires_existing_joined_vault();
+    ) -> Self {
         let governance_open::CatalogPolicies {
             catalog_read_pool,
             pending_join_policy,
@@ -6104,29 +6141,7 @@ impl ServerStore {
             current_layout_policy,
             governance_layout_policy,
         } = policies;
-        critical_namespaces::refuse_orphan_before_vault_creation(
-            &dir,
-            current_layout_policy
-                .as_ref()
-                .is_some_and(|policy| policy.native_registry.is_some()),
-        )?;
-        owner_evidence::operations::refuse_orphaned_intent_before_vault_creation(&dir)?;
-        let (keys, format) = if joined {
-            let servers = fs::symlink_metadata(dir.join("servers"))
-                .map_err(|e| AppError::Io(e.to_string()))?;
-            if !servers.is_dir() {
-                return Err(critical_namespaces::refused());
-            }
-            session
-                .open_existing_critical(&dir, passphrase)?
-                .into_parts()
-        } else {
-            let keys_and_format =
-                open_or_create_vault_classified(&dir, passphrase, rng)?.into_parts();
-            fs::create_dir_all(dir.join("servers")).map_err(|e| AppError::Io(e.to_string()))?;
-            keys_and_format
-        };
-        let store = Self {
+        Self {
             catalog_read_pool,
             pending_join_policy,
             archive_bootstrap_policy,
@@ -6186,8 +6201,7 @@ impl ServerStore {
             critical_namespace_fault: std::sync::atomic::AtomicU8::new(0),
             replay_mount: std::sync::Arc::new(()),
             _session: session,
-        };
-        Ok((store, format))
+        }
     }
 
     /// Authenticate a secret against the already-mounted vault without trying to acquire a
