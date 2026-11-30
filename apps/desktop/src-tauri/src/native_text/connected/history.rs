@@ -76,6 +76,12 @@ fn may_start_history_maintenance(exact_active: bool, replay_pending: bool) -> bo
     !exact_active && !replay_pending
 }
 
+fn loss_may_precede_maintenance(available: bool, owe_maintenance: &mut bool) -> bool {
+    // An ordinary inventory can overlap exact work. Review needs a free
+    // inventory slot and an idle exact lane before repaying this debt.
+    available && !std::mem::take(owe_maintenance)
+}
+
 struct ReviewContact {
     membership: ([u8; 32], u64),
     card: [u8; V2_MEMBER_CONTACT_BYTES],
@@ -211,20 +217,64 @@ fn prefer_loss_discovery(
         *hint = None;
         return ordinary;
     }
-    if !candidates.contains(&publisher) {
-        return ordinary;
-    }
-    let Some(hinted) = peers.iter().position(|sweep| {
-        !sweep.archive
-            && sweep.peer == publisher
-            && sweep.page.is_none()
-            && sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
-    }) else {
+    let Some(hinted) = eligible_loss_discovery(peers, now, can_open_page, candidates, publisher)
+    else {
         return ordinary;
     };
     *hint = None;
     *owe_ordinary = hinted != ordinary;
     hinted
+}
+
+fn eligible_loss_discovery(
+    peers: &VecDeque<PeerSweep>,
+    now: u64,
+    can_open_page: bool,
+    candidates: &[catcoms_rt::PeerId],
+    publisher: catcoms_rt::PeerId,
+) -> Option<usize> {
+    if !candidates.contains(&publisher) {
+        return None;
+    }
+    peers.iter().position(|sweep| {
+        !sweep.archive
+            && sweep.peer == publisher
+            && sweep.page.is_none()
+            && sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
+    })
+}
+
+/// A free inventory slot can check one current contact's fresh loss hint
+/// before optional maintenance. An otherwise due Exact turn keeps its place.
+/// Even a hint for the first peer owes a normal Discovery after maintenance yields.
+fn take_loss_before_maintenance(
+    peers: &VecDeque<PeerSweep>,
+    now: u64,
+    can_open_page: bool,
+    candidates: &[catcoms_rt::PeerId],
+    hint: &mut Option<(catcoms_rt::PeerId, u64)>,
+    owe_ordinary: &mut bool,
+    exact_turns: &mut u8,
+) -> Option<usize> {
+    let (publisher, observed) = (*hint)?;
+    if *owe_ordinary || now.saturating_sub(observed) >= RESCAN_MS {
+        return None;
+    }
+    let hinted = eligible_loss_discovery(peers, now, can_open_page, candidates, publisher)?;
+    let mut next_exact_turns = *exact_turns;
+    let (_, kind) = select_due_turn(
+        peers
+            .iter()
+            .map(|sweep| sweep.due_turn(now, true, can_open_page)),
+        &mut next_exact_turns,
+    )?;
+    if kind != HistoryTurn::Discovery {
+        return None;
+    }
+    *hint = None;
+    *owe_ordinary = true;
+    *exact_turns = next_exact_turns;
+    Some(hinted)
 }
 
 struct ParkedOriginal {
@@ -572,6 +622,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut exact_turns = 0;
     let mut owe_ordinary_exact = false;
     let mut owe_ordinary_discovery = false;
+    let mut owe_maintenance_after_loss = false;
     // A single owned inventory await can overlap exact fetch/replay. Each
     // lane has its own paid lower slot and retains the original route.
     let mut inventory = JoinSet::new();
@@ -681,6 +732,24 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         if now < peer_due {
             continue;
         }
+        for (peer, archive) in candidates
+            .iter()
+            .copied()
+            .flat_map(|peer| [(peer, false), (peer, true)])
+            .chain(founder_outbox.map(|founder| (founder, false)))
+        {
+            if inventory_peer != Some((peer, archive))
+                && exact_peer != Some((peer, archive))
+                && !peers
+                    .iter()
+                    .any(|sweep| sweep.peer == peer && sweep.archive == archive)
+            {
+                peers.push_back(PeerSweep::new(peer, archive));
+            }
+        }
+        let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
+            + usize::from(exact_peer.is_some())
+            < MAX_RETAINED_PEER_PAGES;
         // A due catalogue or review check keeps its place while an
         // exact exchange or its paid local replay needs this row.
         let paid_resume = suspended
@@ -691,7 +760,42 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             exact_peer.is_some(),
             replay.is_some() || paid_resume.is_some(),
         );
-        if maintenance_available && !candidates.is_empty() && catalogue_due <= now {
+        let early_discovery = if loss_may_precede_maintenance(
+            maintenance_available && inventory.is_empty(),
+            &mut owe_maintenance_after_loss,
+        ) {
+            source.history_loss.lock().ok().and_then(|mut hint| {
+                #[cfg(test)]
+                let noted = *hint;
+                let selected = take_loss_before_maintenance(
+                    &peers,
+                    now,
+                    can_open_page,
+                    &candidates,
+                    &mut hint,
+                    &mut owe_ordinary_discovery,
+                    &mut exact_turns,
+                );
+                drop(hint);
+                #[cfg(test)]
+                if let (Some(_), Some((peer, observed))) = (selected, noted) {
+                    eprintln!(
+                        "chat history row {:p} took a loss hint for {peer:?} before maintenance at age {} ms",
+                        Arc::as_ptr(source.member_work()),
+                        now.saturating_sub(observed),
+                    );
+                }
+                selected
+            })
+        } else {
+            None
+        };
+        owe_maintenance_after_loss |= early_discovery.is_some();
+        if early_discovery.is_none()
+            && maintenance_available
+            && !candidates.is_empty()
+            && catalogue_due <= now
+        {
             let channel = source.channel();
             let updated = with_row_until(
                 &state,
@@ -712,29 +816,11 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             };
             catalogue_due = SystemClock.monotonic_ms().saturating_add(delay);
         }
-        for (peer, archive) in candidates
-            .iter()
-            .copied()
-            .flat_map(|peer| [(peer, false), (peer, true)])
-            .chain(founder_outbox.map(|founder| (founder, false)))
-        {
-            if inventory_peer != Some((peer, archive))
-                && exact_peer != Some((peer, archive))
-                && !peers
-                    .iter()
-                    .any(|sweep| sweep.peer == peer && sweep.archive == archive)
-            {
-                peers.push_back(PeerSweep::new(peer, archive));
-            }
-        }
         let now = SystemClock.monotonic_ms();
-        let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
-            + usize::from(exact_peer.is_some())
-            < MAX_RETAINED_PEER_PAGES;
         // Keep the row available to the active exact exchange and any
         // paid reply it leaves for replay. Already running work keeps its
         // custody. A due review can start before we launch the next exact.
-        let review_available = maintenance_available && !review_frozen;
+        let review_available = early_discovery.is_none() && maintenance_available && !review_frozen;
         if inventory.is_empty() && review_available {
             let ordinary_due = peers.iter().any(|sweep| {
                 sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
@@ -783,28 +869,53 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             }
             continue;
         }
-        let Some((mut index, kind)) = select_due_turn(
-            peers.iter().map(|sweep| {
-                sweep
-                    .due_turn(now, inventory.is_empty(), can_open_page)
-                    .filter(|turn| *turn != HistoryTurn::Exact || exact_peer.is_none())
-            }),
-            &mut exact_turns,
-        ) else {
+        let choice = early_discovery
+            .map(|index| (index, HistoryTurn::Discovery))
+            .or_else(|| {
+                select_due_turn(
+                    peers.iter().map(|sweep| {
+                        sweep
+                            .due_turn(now, inventory.is_empty(), can_open_page)
+                            .filter(|turn| *turn != HistoryTurn::Exact || exact_peer.is_none())
+                    }),
+                    &mut exact_turns,
+                )
+            });
+        let Some((mut index, kind)) = choice else {
             continue;
         };
         let mut resume_only = false;
         if kind == HistoryTurn::Discovery {
-            if let Ok(mut hint) = source.history_loss.lock() {
-                index = prefer_loss_discovery(
-                    index,
-                    &peers,
-                    now,
-                    can_open_page,
-                    &candidates,
-                    &mut hint,
-                    &mut owe_ordinary_discovery,
-                );
+            if early_discovery.is_none() {
+                if let Ok(mut hint) = source.history_loss.lock() {
+                    #[cfg(test)]
+                    let noted = *hint;
+                    index = prefer_loss_discovery(
+                        index,
+                        &peers,
+                        now,
+                        can_open_page,
+                        &candidates,
+                        &mut hint,
+                        &mut owe_ordinary_discovery,
+                    );
+                    #[cfg(test)]
+                    let resolved = noted.filter(|_| hint.is_none());
+                    drop(hint);
+                    #[cfg(test)]
+                    if let Some((peer, observed)) = resolved {
+                        let age = now.saturating_sub(observed);
+                        eprintln!(
+                            "chat history row {:p} loss hint for {peer:?} at age {age} ms was {}",
+                            Arc::as_ptr(source.member_work()),
+                            if age >= RESCAN_MS {
+                                "expired"
+                            } else {
+                                "selected"
+                            },
+                        );
+                    }
+                }
             }
         } else {
             let next = prefer_paid_archive_resume(index, paid_resume, &mut owe_ordinary_exact);
@@ -2155,6 +2266,133 @@ async fn with_row_until<T: Send + 'static>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fresh_loss_uses_the_free_inventory_slot_before_maintenance_once() {
+        let peer = PeerId::from_u64;
+        let peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+        ]);
+        let candidates = [peer(1), peer(2)];
+        // The earlier inventory just finished. One additional maintenance
+        // wait would make the original hint expire.
+        let now = RESCAN_MS - 1;
+        for (publisher, position) in [(peer(1), 0), (peer(2), 1)] {
+            let mut hint = Some((publisher, 0));
+            let mut owe = false;
+            let mut exact_turns = MAX_EXACT_TURNS_BEFORE_DISCOVERY;
+            assert_eq!(
+                take_loss_before_maintenance(
+                    &peers,
+                    now,
+                    true,
+                    &candidates,
+                    &mut hint,
+                    &mut owe,
+                    &mut exact_turns,
+                ),
+                Some(position)
+            );
+            assert_eq!(hint, None);
+            assert_eq!(exact_turns, 0);
+            assert!(owe);
+
+            hint = Some((peer(2), now));
+            assert_eq!(
+                take_loss_before_maintenance(
+                    &peers,
+                    now,
+                    true,
+                    &candidates,
+                    &mut hint,
+                    &mut owe,
+                    &mut exact_turns,
+                ),
+                None
+            );
+            assert_eq!(
+                prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
+                0
+            );
+            assert_eq!(hint, Some((peer(2), now)));
+            assert!(!owe);
+        }
+    }
+
+    #[test]
+    fn loss_before_maintenance_preserves_retry_and_capacity_refusals() {
+        let peer = PeerId::from_u64;
+        let mut peers = VecDeque::from([PeerSweep::new(peer(1), false)]);
+        peers[0].due = 50;
+        let candidates = [peer(1)];
+        let mut hint = Some((peer(1), 0));
+        let mut owe = false;
+        let mut exact_turns = 1;
+        for (now, can_open, approved) in [
+            (49, true, candidates.as_slice()),
+            (50, false, candidates.as_slice()),
+            (50, true, [].as_slice()),
+            (RESCAN_MS, true, candidates.as_slice()),
+        ] {
+            assert_eq!(
+                take_loss_before_maintenance(
+                    &peers,
+                    now,
+                    can_open,
+                    approved,
+                    &mut hint,
+                    &mut owe,
+                    &mut exact_turns,
+                ),
+                None
+            );
+            assert_eq!(hint, Some((peer(1), 0)));
+            assert_eq!(exact_turns, 1);
+            assert!(!owe);
+            assert_eq!(peers[0].due, 50);
+        }
+    }
+
+    #[test]
+    fn a_discovery_overlapping_exact_work_keeps_the_owed_maintenance_slot() {
+        let peer = PeerId::from_u64;
+        let peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+        ]);
+        let candidates = [peer(1), peer(2)];
+        let mut hint = Some((peer(2), 0));
+        let mut owe_ordinary = true;
+        let mut owe_maintenance = true;
+        let now = 1;
+        let available_during_exact = may_start_history_maintenance(true, false);
+        assert!(!loss_may_precede_maintenance(
+            available_during_exact,
+            &mut owe_maintenance
+        ));
+        assert_eq!(
+            prefer_loss_discovery(
+                0,
+                &peers,
+                now,
+                true,
+                &candidates,
+                &mut hint,
+                &mut owe_ordinary,
+            ),
+            0
+        );
+        assert!(!owe_ordinary);
+        assert!(owe_maintenance);
+        assert_eq!(hint, Some((peer(2), 0)));
+
+        let idle = may_start_history_maintenance(false, false);
+        assert!(!loss_may_precede_maintenance(idle, &mut owe_maintenance));
+        let mut review = ReviewPollSchedule::new(now);
+        assert_eq!(review.start(now, true), Some(false));
+        assert!(!owe_maintenance);
+    }
 
     #[test]
     fn one_loss_hint_advances_an_approved_outbox_without_resetting_fairness() {

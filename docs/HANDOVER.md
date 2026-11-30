@@ -97,6 +97,23 @@ the existing recovery cutoff. Other members archived the same original
 earlier. The late recipient's live gossip path received, validated and
 stored the Edit. This Windows scale gate remains open.
 
+The split-timer Windows run at `53a23c57` enrolled all 20 members and
+verified the common parent. During the partition, one holder saw the
+publisher's loss hint before its own inventory lane was free. Another
+member archived the reply. The holder's only logged request to the
+author arrived late in its original 45-second observation window.
+The trace does not prove that the author was eligible during the
+earlier hint window.
+
+Once a free inventory lane would choose Discovery, it can take one
+still-fresh hint for an eligible own-outbox page before optional
+catalogue or review work. The next Discovery keeps ordinary order and
+the next free maintenance turn keeps its place even if ordinary
+Discovery overlaps Exact work. Paid exact replay, archive-change
+reconciliation, approval checks and existing deadlines all keep their
+prior boundaries. The trace records when a hint is used or expires.
+[Windows 20-member test](https://github.com/Thalpy/Mewtual/actions/runs/46418325732)
+
 Opening a live A1 gossip frame now uses the already authenticated,
 held registry through decryption and rechecks the original files
 before releasing the frame. The later ledger and archive writer still
