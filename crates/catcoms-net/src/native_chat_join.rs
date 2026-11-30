@@ -303,30 +303,38 @@ impl NativeChatJoinRequests {
     }
 
     /// Take one extra, already paid governing request for the same
-    /// exact wire frame. A different request stays at the front without
-    /// releasing its ingress position. No connection or reply is merged.
+    /// exact wire frame. A different live request stays at the front without
+    /// releasing its ingress position. Skip retired positions within one queue's
+    /// worth of work, even if the transport refills the queue while we scan.
     pub fn try_take_same_governing(
         &mut self,
         protocol: ProtocolId,
         wire: &[u8],
     ) -> Option<NativeChatPendingRequest> {
-        if self.parked.is_some()
-            || wire.first() != Some(&CHAT_V2_GOVERNING_KIND)
+        if wire.first() != Some(&CHAT_V2_GOVERNING_KIND)
             || wire.len() > CHAT_V2_GOVERNING_REQUEST_MAX_BYTES
             || !self.epoch.authorized()
+            || self
+                .parked
+                .as_ref()
+                .is_some_and(NativeChatPendingRequest::is_current)
         {
             return None;
         }
-        let pending = self.events.try_recv().ok()?;
-        if !pending.is_current() {
-            return None;
+        let retired_parked = usize::from(self.parked.take().is_some());
+        for _ in retired_parked..NATIVE_CHAT_GOVERNING_BATCH {
+            let pending = self.events.try_recv().ok()?;
+            if !pending.is_current() {
+                continue;
+            }
+            if matches!(&pending.event, TransportEvent::Request { proto, data, .. }
+                if *proto == protocol && data.as_ref() == wire)
+            {
+                return Some(pending);
+            }
+            self.parked = Some(pending);
+            break;
         }
-        if matches!(&pending.event, TransportEvent::Request { proto, data, .. }
-            if *proto == protocol && data.as_ref() == wire)
-        {
-            return Some(pending);
-        }
-        self.parked = Some(pending);
         None
     }
 }
@@ -468,6 +476,61 @@ mod tests {
         assert!(matches!(reserve(), Err(ReserveRefusal::Revoked)));
         drop((replacement, admitted, receiver));
         assert!(matches!(reserve(), Err(ReserveRefusal::Retired)));
+    }
+
+    #[test]
+    fn governing_batch_skips_retired_positions_without_passing_a_live_request() {
+        let slot = Arc::new(Slot::governing());
+        let mut requests = NativeChatJoinIngress(Arc::downgrade(&slot))
+            .try_attach(Arc::new(Current(None)))
+            .unwrap();
+        let proto = ProtocolId(RR_PROTOCOL);
+        let wire = [CHAT_V2_GOVERNING_KIND, 1];
+        let enqueue = |peer, marker| {
+            let data = Bytes::copy_from_slice(&[CHAT_V2_GOVERNING_KIND, marker]);
+            let (permit, _) = try_reserve(&slot, proto, &data).unwrap();
+            let (responder, reply) = catcoms_rt::Responder::channel();
+            permit.send(TransportEvent::Request {
+                from: PeerId::from_u64(peer),
+                proto,
+                data,
+                responder,
+            });
+            reply
+        };
+        let expired = enqueue(1, 1);
+        let _second = enqueue(2, 1);
+        let different = enqueue(3, 2);
+        let _fourth = enqueue(4, 1);
+        assert!(matches!(
+            try_reserve(&slot, proto, &wire),
+            Err(ReserveRefusal::Full)
+        ));
+        drop(expired);
+
+        let second = requests.try_take_same_governing(proto, &wire).unwrap();
+        assert!(
+            matches!(second.event, TransportEvent::Request { from, .. } if from == PeerId::from_u64(2))
+        );
+        let (released_position, _) = try_reserve(&slot, proto, &wire).unwrap();
+        assert!(requests.try_take_same_governing(proto, &wire).is_none());
+        assert!(requests.try_take_same_governing(proto, &wire).is_none());
+        assert!(matches!(
+            try_reserve(&slot, proto, &wire),
+            Err(ReserveRefusal::Full)
+        ));
+
+        drop(different);
+        let fourth = requests.try_take_same_governing(proto, &wire).unwrap();
+        assert!(
+            matches!(fourth.event, TransportEvent::Request { from, .. } if from == PeerId::from_u64(4))
+        );
+        let (released_parked, _) = try_reserve(&slot, proto, &wire).unwrap();
+        assert!(matches!(
+            try_reserve(&slot, proto, &wire),
+            Err(ReserveRefusal::Full)
+        ));
+        drop((second, fourth, released_position, released_parked));
     }
 
     #[test]
