@@ -866,7 +866,8 @@ impl V2CurrentLayoutStore {
     /// admission under the native commit guard): the physical chat mount is not revoked. Work
     /// that may do IO uses [`Self::checked_store`], which re-proves the marker files; the edge's
     /// own consumers check their cached mount identities separately. The typed latest
-    /// governing Add reader instead validates these files under its final held Root.
+    /// governing Add and current Welcome readers validate these files under their
+    /// final held Root.
     pub(in crate::store) fn cached_store(&self) -> Result<&ServerStore, AppError> {
         if !self.physical_mount_is_live_cached() {
             return Err(refused());

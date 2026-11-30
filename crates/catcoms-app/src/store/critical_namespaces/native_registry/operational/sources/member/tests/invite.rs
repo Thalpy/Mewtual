@@ -7436,6 +7436,27 @@ async fn native_governed_add_fixture(case: JoinCase) {
             .finish_pinned_join_delivery(&next_delivery, None, None)
             .unwrap();
         assert_eq!(next_candidate.facts_data().join_epoch_data(), 2);
+        let marker = directory
+            .path()
+            .join(ARCHIVE_BOOTSTRAP_ROOT)
+            .join(GOVERNANCE_MARKER);
+        let held_marker = marker.with_extension("original-governing-marker");
+        set_after_original_source_hook_for_test(Box::new({
+            let marker = marker.clone();
+            let held_marker = held_marker.clone();
+            move || {
+                std::fs::rename(&marker, &held_marker).unwrap();
+                std::fs::copy(&held_marker, &marker).unwrap();
+            }
+        }));
+        let refused = accept(&next_wire);
+        assert!(held_marker.is_file(), "reached the final held-source proof");
+        std::fs::remove_file(&marker).unwrap();
+        std::fs::rename(&held_marker, &marker).unwrap();
+        assert!(
+            refused.is_err(),
+            "an equal-byte marker cannot release the Welcome"
+        );
         let exact = accept(&next_wire).unwrap();
         assert_eq!(
             exact.packet_bytes_data().as_ptr(),
@@ -7457,11 +7478,6 @@ async fn native_governed_add_fixture(case: JoinCase) {
         let peer = invite.connected_peer_data();
         let warm_frame = tokio::time::timeout(std::time::Duration::from_secs(8), async {
             let mut selected = None;
-            let marker = directory
-                .path()
-                .join(ARCHIVE_BOOTSTRAP_ROOT)
-                .join(GOVERNANCE_MARKER);
-            let held_marker = marker.with_extension("original-governing-marker");
             for (wire, valid, replace_head, replace_marker_late) in [
                 (bytes::Bytes::from(forged), false, false, false),
                 (governing_wire.clone(), false, true, false),

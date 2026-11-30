@@ -295,8 +295,15 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         keys: &NativeFounderKeys,
         negative: &catcoms_rt::RequestCancellation,
     ) -> Result<crate::store::NativeTextSavedJoinResponse, AppError> {
-        let store = layout.checked_store()?;
         let p = self.governed_add.as_mut().ok_or_else(refused)?;
+        // Checking the exact request needs only the retained payment. The
+        // current Welcome reader re-proves both namespaces under its held
+        // Root before releasing bytes. Historical Remove has its own reader.
+        let store = if p.removal.is_some() {
+            layout.checked_store()?
+        } else {
+            layout.cached_store()?
+        };
         p.require_request(store, packet)?;
         let installed = p.installed.ok_or_else(refused)?;
         let owner = self.owner.borrow_current()?;
