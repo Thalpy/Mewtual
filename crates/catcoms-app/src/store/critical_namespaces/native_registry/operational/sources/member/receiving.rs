@@ -257,6 +257,15 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
                 return Err(Refusal::Stale);
             }
             let state = &discovery.ok_or(Refusal::Stale)?.state;
+            self.require_current()?;
+            if provider.signal.is_cancelled() {
+                return Err(Refusal::Cancelled);
+            }
+            if self.row.lacks_installed_governing_head() {
+                // Discovery needs the installed governing verifier. An
+                // already admitted probe cannot find one by rereading files.
+                return Err(Refusal::Unavailable);
+            }
             let (cell, (keys, mut contact)) = self.prepare_using_issuer(|source, command| {
                 let keys = NativeFounderKeys::prepare(source, command)?;
                 let contact = source

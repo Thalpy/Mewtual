@@ -122,8 +122,9 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
         self.observe_idle_warm(|driver| driver.is_at_cached_governing_tip(&request))
     }
 
-    /// Use only from the admitted governing turn. A request waiting at
-    /// ingress could still be answered after a concurrent Add installs.
+    /// Use only after admitting the original row turn, for an operation that
+    /// needs an installed Head. Work at ingress could still be answered after
+    /// a concurrent Add installs.
     pub(super) fn lacks_installed_governing_head(&self) -> bool {
         !self.original.recovered_founder
             && self.observe_idle_warm(|driver| driver.lacks_installed_governing_head())

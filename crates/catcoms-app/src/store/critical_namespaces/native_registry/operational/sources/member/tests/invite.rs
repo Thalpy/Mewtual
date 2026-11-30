@@ -2981,6 +2981,90 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         let mut joins = capture()
             .open_connected_join_requests(fresh.clone())
             .unwrap();
+        let channel = request().channel;
+        let third_exchange = if successor == MountedSuccessor::OfflineDelivery {
+            recovered_row()
+                .prepare_reconnect(
+                    &selection,
+                    &invite,
+                    token,
+                    std::net::Ipv4Addr::LOCALHOST.into(),
+                    fresh.clone(),
+                )
+                .unwrap()
+                .connect(&scheduler)
+                .await
+                .unwrap();
+            let (discovery, _requests) = recovered_row()
+                .open_member_discovery(&selection, &fresh)
+                .unwrap();
+            recovered_row()
+                .refresh_discovery_card(&selection, &discovery, &fresh)
+                .unwrap();
+            let probe = recovered_row()
+                .prepare_discovery_probe(
+                    &selection,
+                    &discovery,
+                    invite.connected_peer_data(),
+                    fresh.clone(),
+                    &mut history_rng,
+                )
+                .unwrap();
+            let mut provider = capture()
+                .attach_founder_dependency_provider(channel, fresh.clone())
+                .unwrap();
+            let interrupt_join = async {
+                let Some(TransportEvent::Request {
+                    data, responder, ..
+                }) = joins.next().await
+                else {
+                    panic!("the third vault's original JoinRequest");
+                };
+                let (cancel, signal) = tokio::sync::watch::channel(false);
+                let interrupted = RequestCancellation::new(signal, None);
+                crate::store::PreparedV2TextHost::<MeshService, ChaCha20Rng>::
+                    after_governed_head_selection_for_test(Box::new(move || {
+                        cancel.send_replace(true);
+                    }));
+                let packet = data.strip_prefix(&[catcoms_rt::CHAT_V2_JOIN_KIND]).unwrap();
+                assert!(capture().accept_join_request(packet, &interrupted).is_err());
+                assert!(interrupted.is_cancelled());
+                assert!(row.lacks_installed_governing_head());
+                drop(responder);
+            };
+            let (delivery, ()) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                tokio::join!(third_exchange.receive(), interrupt_join)
+            })
+            .await
+            .unwrap();
+            assert!(delivery.is_err());
+            let omit_discovery = async {
+                let incoming = provider.next().await.expect("the original signed probe");
+                let preparation = capture();
+                // The original founder still owns this probe. Its full
+                // proof would be Busy while this metadata permit is held.
+                let held = preparation.work.as_ref().unwrap().metadata().unwrap();
+                assert_eq!(
+                    preparation.serve_founder_dependency_request(&provider, incoming),
+                    Err(V2MemberSaveRefusal::Unavailable)
+                );
+                drop(held);
+            };
+            let ((), result) = tokio::time::timeout(std::time::Duration::from_secs(8), async {
+                tokio::join!(biased; omit_discovery, probe.receive())
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                result,
+                Err(catcoms_rt::TransportError::NoResponse)
+            ));
+            capture_third()
+                .prepare_exchange(&invite_two, fresh.clone())
+                .unwrap()
+        } else {
+            third_exchange
+        };
         let serve = async {
             let Some(TransportEvent::Request {
                 proto,
@@ -3044,7 +3128,6 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .connect(&scheduler)
             .await
             .unwrap();
-        let channel = request().channel;
         let ingress = recovered_row()
             .prepare_member_ingress(&selection, channel, fresh.clone())
             .unwrap();
@@ -3164,6 +3247,49 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap()
                 .topic_for_test()
         );
+        if successor == MountedSuccessor::OfflineDelivery {
+            let (discovery, _requests) = recovered_row()
+                .open_member_discovery(&selection, &fresh)
+                .unwrap();
+            recovered_row()
+                .refresh_discovery_card(&selection, &discovery, &fresh)
+                .unwrap();
+            let probe = recovered_row()
+                .prepare_discovery_probe(
+                    &selection,
+                    &discovery,
+                    invite.connected_peer_data(),
+                    fresh.clone(),
+                    &mut history_rng,
+                )
+                .unwrap();
+            let mut provider = capture()
+                .attach_founder_dependency_provider(channel, fresh.clone())
+                .unwrap();
+            let serve = async {
+                let incoming = provider
+                    .next()
+                    .await
+                    .expect("a probe at the installed Head");
+                capture()
+                    .serve_founder_dependency_request(&provider, incoming)
+                    .unwrap();
+            };
+            let ((), reply) = tokio::time::timeout(Duration::from_secs(8), async {
+                tokio::join!(biased; serve, probe.receive())
+            })
+            .await
+            .unwrap();
+            recovered_row()
+                .accept_discovery_reply(
+                    &selection,
+                    &discovery,
+                    reply.unwrap(),
+                    &fresh,
+                    SystemClock.monotonic_ms(),
+                )
+                .unwrap();
+        }
         assert!(selection.same_original(&recovered_row().select_registered(&fresh).unwrap()));
         assert_eq!(
             selection.member_outbox_context_id_data(),
@@ -4764,6 +4890,30 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert!((0..=256).any(|_| recovered_row()
                         .maintain_archive_relay_catalogue(&selection, channel, &fresh).unwrap()));
                     let mut holder = recovered_row().attach_dependency_provider(&selection, fresh.clone()).unwrap();
+                    if successor == MountedSuccessor::PassiveRelay {
+                        use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                        let current = third_dir.path().join("chat-critical-namespaces.bin");
+                        let parked = third_dir.path().join("original-history-inventory-for-test");
+                        let bytes = std::fs::read(&current).unwrap();
+                        let substitute = Box::new({
+                            let current = current.clone();
+                            let parked = parked.clone();
+                            move || {
+                                std::fs::rename(&current, &parked).unwrap();
+                                std::fs::write(&current, bytes).unwrap();
+                            }
+                        });
+                        let (refused, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                            substitute,
+                            || third_row().prepare_archive_history_exchange(
+                                &third_selection, channel, peer, fresh.clone(), &mut third_rng,
+                            ),
+                        );
+                        assert!(reached, "the original requester reached its final inventory check");
+                        std::fs::remove_file(&current).unwrap();
+                        std::fs::rename(parked, &current).unwrap();
+                        assert!(matches!(refused, Err(V2MemberSaveRefusal::Unavailable)));
+                    }
                     let inventory = third_row().prepare_archive_history_exchange(
                         &third_selection, channel, peer, fresh.clone(), &mut third_rng,
                     ).unwrap();
@@ -7849,6 +7999,14 @@ async fn native_governed_add_fixture(case: JoinCase) {
         assert!(late.is_cancelled(), "the later Add reached Head selection");
         assert!(row.lacks_installed_governing_head());
 
+        let publication = capture();
+        let held_metadata = publication.work.as_ref().unwrap().metadata().unwrap();
+        assert!(matches!(
+            publication.prepare_founder_member_publication(negative.clone()),
+            Ok(None)
+        ));
+        drop(held_metadata);
+
         let no_reply = client.request_connected(peer, JOIN_PROTOCOL, governing_wire.clone());
         let serve_before_install = async {
             let Some(TransportEvent::Request {
@@ -7890,6 +8048,13 @@ async fn native_governed_add_fixture(case: JoinCase) {
             panic!("install and release the later Add: {error:?}, covered stages: {stages:?}");
         });
         let next_delivery = next_join.encode_delivery_data().unwrap();
+        let publication = capture();
+        let held_metadata = publication.work.as_ref().unwrap().metadata().unwrap();
+        assert!(matches!(
+            publication.prepare_founder_member_publication(negative.clone()),
+            Err(V2MemberSaveRefusal::Busy)
+        ));
+        drop(held_metadata);
         assert!(catcoms_sync::V2FirstJoinDeliveryData::decode(&next_delivery).is_err());
         let later = catcoms_sync::V2JoinDeliveryData::decode(&next_delivery).unwrap();
         let ((parent, later_head), _) = later.proof_data().unwrap();

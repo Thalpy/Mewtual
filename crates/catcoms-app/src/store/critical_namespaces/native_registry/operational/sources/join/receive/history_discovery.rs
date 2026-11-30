@@ -511,8 +511,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .ok_or(Refusal::Unavailable)?;
         let observation = transport.observe_route();
         let connection = transport.observe_connection();
+        // Preparing a page reads the selected row and creates only an
+        // outbound request. Hold the original A1 inventory through that
+        // proof, then recheck its named files before the request can escape.
+        // Rejoined rows keep the full registered-member proof.
         let (request, admission, approval, observed, parked, auth, wire_fee, page_fee) = self
-            .with_member_receiver(selection, &caller, |source| {
+            .with_held_registry_receiver(selection, &caller, |source| {
                 if !observation.is_current_cached() {
                     return Err(Refusal::Stale);
                 }

@@ -91,6 +91,15 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         caller: RequestCancellation,
     ) -> Result<Option<NativeTextFounderMemberPublication<T, R>>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        self.require_current()?;
+        if caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        if self.row.lacks_installed_governing_head() {
+            // The warm host reports Idle until the Add installs. Its outbox
+            // remains in place for the next ordinary publication turn.
+            return Ok(None);
+        }
         let (cell, mut keys) = self.prepare_keys()?;
         let source = keys.member_entry().1.observe_current();
         let signal =
