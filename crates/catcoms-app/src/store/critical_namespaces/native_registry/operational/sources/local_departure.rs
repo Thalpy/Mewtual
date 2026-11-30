@@ -68,7 +68,7 @@ impl<T: MeshTransport, R: CryptoRngCore> std::fmt::Debug
 
 enum DepartureRetirement<T: MeshTransport, R: CryptoRngCore> {
     Captured(NativeTextSourceRetirementPreparation<T, R>),
-    Draining(NativeTextSourceRetirement<T, R>),
+    Draining(Box<NativeTextSourceRetirement<T, R>>),
 }
 
 /// The original source drain completed and storage verified its durable
@@ -129,7 +129,11 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextAdmittedLocalDeparture<T, R> 
     pub fn try_finish(&mut self) -> Result<Option<NativeTextLocalDepartureReceipt>, AppError> {
         if let DepartureRetirement::Captured(capture) = &mut self.retirement {
             match capture.finish_retained() {
-                Ok(draining) => self.retirement = DepartureRetirement::Draining(draining),
+                Ok(draining) => {
+                    // This is outside native guards. The original capture
+                    // control pays for the same bounded collection and rows.
+                    self.retirement = DepartureRetirement::Draining(Box::new(draining));
+                }
                 Err(NativeTextSourceRetirementRefusal::Busy) => return Ok(None),
                 Err(NativeTextSourceRetirementRefusal::Unknown) => return Err(refused()),
             }

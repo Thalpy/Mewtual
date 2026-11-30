@@ -424,7 +424,7 @@ impl ServerStore {
                 &root,
                 (&key, &domain),
                 &current,
-                &require_no_conflicts,
+                require_no_conflicts,
             )?),
         };
         if let Some((held, authority)) = recovery {
