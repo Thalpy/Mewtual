@@ -5503,10 +5503,6 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     tokio::join!(exchange.receive(), serve(&mut service, &mut history_rng))
                 }).await.unwrap();
                 served.unwrap();
-                let page = third_row()
-                    .open_history_response(&third_selection, reply.unwrap(), &fresh)
-                    .unwrap();
-                assert_eq!(available_ui_captures(), before_page, "a parked page retains no native invocation");
                 let refuse_late_history_replacement = |read: &mut dyn FnMut() -> Result<(), V2MemberSaveRefusal>| {
                     use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
                     let current = third_dir.path().join("chat-critical-namespaces.bin");
@@ -5525,6 +5521,16 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     std::fs::rename(&parked, &current).unwrap();
                     assert!(matches!(result, Err(V2MemberSaveRefusal::Unavailable)));
                 };
+                let mut paid = Some(reply.unwrap());
+                refuse_late_history_replacement(&mut || third_row()
+                    .open_retained_history_response(&third_selection, &mut paid, &fresh)
+                    .map(|_| ()));
+                assert!(paid.as_ref().unwrap().is_current_cached());
+                let page = third_row()
+                    .open_retained_history_response(&third_selection, &mut paid, &fresh)
+                    .unwrap();
+                assert!(paid.is_none(), "only the checked page consumes the original reply");
+                assert_eq!(available_ui_captures(), before_page, "a parked page retains no native invocation");
                 let refuse_late_request = |rng: &mut rand_chacha::ChaCha20Rng| {
                     refuse_late_history_replacement(&mut || third_row()
                         .prepare_uncovered_discovered_prefix(&third_selection, &page, 0, fresh.clone(), rng)

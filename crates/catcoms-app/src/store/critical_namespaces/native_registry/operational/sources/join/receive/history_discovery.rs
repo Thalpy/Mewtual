@@ -858,7 +858,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if response.wire_scope.signal.is_cancelled() || !query.is_current(selection) {
             return Err(Refusal::Stale);
         }
-        let page = self.with_member_receiver(selection, caller, |source| {
+        // Opening the paid reply only reads the original registered row.
+        // Check the same held A1 files before releasing the decoded page.
+        // Rejoined rows still perform their full registration proof.
+        let page = self.with_held_registry_receiver(selection, caller, |source| {
             let (admission, _) = if matches!(&response.request, HistoryRequest::Own(_)) {
                 source.require_own_history_peer(selection, query.peer, &query.connection)?
             } else {
