@@ -141,6 +141,16 @@ the founder's idle outbox scheduling change.
   crypto crates, with debug checks and the same scenario deadlines.
   [50-member results](https://github.com/Thalpy/Mewtual/actions/runs/46345146585)
   · [Whole-harness optimization results](https://github.com/Thalpy/Mewtual/actions/runs/46343617956).
+- The Linux native review at `44fb7a7b` passed the mounted Leave refusal
+  case. The joined-provider history case fetched from the correct holder,
+  then ran out of its original 45-second window before selecting two
+  records. The deepest reply was still queued. The carried Delete had
+  been fetched again after its signed ancestors arrived. The Windows
+  native review passed the same case. The focused Windows App regression
+  for the new held registry read refused a late equal-byte replacement,
+  then staged the same paid TCP reply after restoring the original file.
+  The last archive write still uses its full proof.
+  [Native review results](https://github.com/Thalpy/Mewtual/actions/runs/46348480193).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version network evidence and independent two-device

@@ -453,7 +453,11 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .prepare_member_ledger_with(
                 selection,
                 channel,
-                (caller.clone(), ReceiverView::LocalArchive),
+                (
+                    caller.clone(),
+                    ReceiverView::LocalArchive,
+                    LedgerRegistryProof::Full,
+                ),
                 |_| Ok(Some(())),
                 |source, ledger, view, ()| match source.replay_archived_target(
                     ledger,
@@ -630,7 +634,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self.prepare_member_ledger_with(
             selection,
             channel,
-            (caller, ReceiverView::Live),
+            (caller, ReceiverView::Live, LedgerRegistryProof::Full),
             |_| Ok(Some(())),
             |_, _, _, ()| Ok(()),
         )?
@@ -642,7 +646,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self,
         selection: &NativeTextJoinedRowSelection,
         channel: u128,
-        (caller, mode): (RequestCancellation, ReceiverView),
+        (caller, mode, proof): (RequestCancellation, ReceiverView, LedgerRegistryProof),
         prepare: impl FnOnce(&ReceiverSource<'_, R>) -> Result<Option<T>, V2MemberSaveRefusal>,
         populate: impl FnOnce(
             &ReceiverSource<'_, R>,
@@ -652,8 +656,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         ) -> Result<U, V2MemberSaveRefusal>,
     ) -> Result<Option<(NativeTextJoinedMemberLedger, U)>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        let hold_registry = matches!(proof, LedgerRegistryProof::Held);
         let Some((view, ledger, observed, authentication, result, fee)) = self
-            .with_member_receiver(selection, &caller, |source| {
+            .try_member_receiver_with_registry(selection, &caller, hold_registry, |source| {
                 // Authenticate the wire reply before allocating a ledger.
                 // Both phases use this same checked physical receiver and
                 // its selected prefix, including after a cold reopen.
@@ -672,7 +677,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 let result = populate(&source, &mut paid.ledger, &paid.view, original)?;
                 let PaidReceiverLedger { view, ledger, fee } = paid;
                 Ok(Some((view, ledger, observed, authentication, result, fee)))
-            })?
+            })
+            .map_err(MemberReceiverRefusal::into_member)?
         else {
             return Ok(None);
         };
@@ -1239,6 +1245,13 @@ impl From<V2MemberSaveRefusal> for MemberReceiverRefusal {
 enum ReceiverView {
     Live,
     LocalArchive,
+}
+
+enum LedgerRegistryProof {
+    Full,
+    /// A paid exact reply is staged only into private memory. A1 can
+    /// reuse its held registry read while this proof owns the original.
+    Held,
 }
 
 impl<R: CryptoRngCore> ReceiverSource<'_, R> {

@@ -4718,9 +4718,31 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     tokio::join!(relay.receive(), serve_relay(&mut provider, &mut history_rng))
                 }).await.unwrap();
                 served.unwrap();
-                let mut replay = third_row().prepare_discovered_archive(
-                    &third_selection, response.unwrap(), fresh.clone(),
+                let response = response.unwrap();
+                if matches!(successor, MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action)) {
+                    use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                    let current = third_dir.path().join("chat-critical-namespaces.bin");
+                    let parked = third_dir.path().join("original-exact-stage-inventory-for-test");
+                    let bytes = std::fs::read(&current).unwrap();
+                    let (file, held) = (current.clone(), parked.clone());
+                    let (result, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                        Box::new(move || {
+                            std::fs::rename(&file, held).unwrap();
+                            std::fs::write(file, bytes).unwrap();
+                        }),
+                        || third_row().prepare_parked_discovered_archive(
+                            &third_selection, &response, fresh.clone(),
+                        ),
+                    );
+                    assert!(reached, "the paid reply reached its final requester inventory proof");
+                    std::fs::remove_file(&current).unwrap();
+                    std::fs::rename(&parked, &current).unwrap();
+                    assert!(matches!(result, Err(V2MemberSaveRefusal::Unavailable)));
+                }
+                let mut replay = third_row().prepare_parked_discovered_archive(
+                    &third_selection, &response, fresh.clone(),
                 ).unwrap().unwrap();
+                drop(response);
                 assert_eq!(replay.original_digest_for_test(), edit_digest);
                 assert_eq!(
                     third_row().advance_discovered_archive(&mut replay, &fresh, &mut third_rng),

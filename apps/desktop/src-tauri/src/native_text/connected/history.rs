@@ -1541,7 +1541,16 @@ async fn resume_entry(
         // Staging consumes its own App preparation. Keep the native row
         // across that blocking work, including if the async observer leaves.
         let staged = tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(test)]
+            let started = SystemClock.monotonic_ms();
             let outcome = stage_parked_reply(&mut work, original, &row, scope);
+            #[cfg(test)]
+            eprintln!(
+                "chat history stage for {:?} took {} ms, staged {}",
+                work.action,
+                SystemClock.monotonic_ms().saturating_sub(started),
+                matches!(&work.work, ParkedWork::Replay(_))
+            );
             #[cfg(test)]
             if let Some(probe) = stage_probe.filter(|_| matches!(&work.work, ParkedWork::Replay(_)))
             {
