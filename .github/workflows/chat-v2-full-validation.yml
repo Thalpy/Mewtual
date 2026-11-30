@@ -247,7 +247,9 @@ jobs:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
     if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Full native runs start many real TCP and browser fixtures. Reserve
+    # enough runner time for the isolated suite and its failure summary.
+    timeout-minutes: ${{ (inputs.scope == 'all' || inputs.scope == 'native') && 300 || 120 }}
     strategy:
       fail-fast: false
       matrix:
@@ -296,6 +298,10 @@ jobs:
           voice_handoff::commands::tests::ready_and_closed_share_one_guard_and_delayed_closed_body_remains_paid_after_collection
       - name: Run the complete native workspace
         if: ${{ !cancelled() && (inputs.scope == 'all' || inputs.scope == 'native') }}
+        env:
+          # Keep one fixture at a time. The scale cases still run all
+          # their actual actors and enforce the original scenario limits.
+          RUST_TEST_THREADS: 1
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-fail-fast
       - uses: actions/setup-python@v5
         if: github.event_name == 'pull_request' || (inputs.scope != 'all' && inputs.scope != 'native')

@@ -166,6 +166,21 @@ the founder's idle outbox scheduling change.
   last fetch again when the cutoff expired. Both platforms exercised the
   same authorized archive path.
   [Held archive review results](https://github.com/Thalpy/Mewtual/actions/runs/46352858608).
+- At `4c92085a`, the Windows 50-member diagnostic optimized the App and
+  crypto crates. It enrolled 24 joiners and stopped while checking the
+  oldest member for epoch 25. The received signed successor spent 4.0
+  seconds waiting for its row and 3.7 seconds in the final apply. It
+  selected 286 ms after the scenario cutoff. The job ended before the
+  partition cases. [Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46352557000).
+- The older full native jobs at `fd283d70` reached the two-hour workflow
+  limit before printing their failure summaries. Four Text V2 cases
+  had failed on Linux and five had failed on Windows, including the
+  joined-provider history case on both. Linux also reported Voice
+  failures. The new full native lane isolates one test at a time and
+  allows the runner to reach its summary. The test deadlines and
+  slow root catch-up deferral are unchanged.
+  [Linux job](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378571)
+  · [Windows job](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378569).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version deployment testing, durable voluntary Leave and independent two-device
