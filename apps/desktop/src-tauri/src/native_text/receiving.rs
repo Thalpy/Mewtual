@@ -806,7 +806,8 @@ fn apply_original(
     let archived = selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng);
     #[cfg(test)]
     eprintln!(
-        "chat live receiver row {local:p} archive result for {action_hex}: {:?}",
+        "chat live receiver row {local:p} archive result for {action_hex} at {} ms: {:?}",
+        SystemClock.monotonic_ms(),
         archived.as_ref().map(Option::is_some)
     );
     match archived {

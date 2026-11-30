@@ -121,6 +121,20 @@ the founder's idle outbox scheduling change.
   through their own replies. The Windows Net test also held four queue
   positions and verified that a different request kept its FIFO place.
   [Native governing results](https://github.com/Thalpy/Mewtual/actions/runs/46345148299).
+- At `fd283d70`, the default Linux 20-member test completed enrollment,
+  both partitions, bridge convergence and solo reopen. Windows enrolled
+  all 19 joiners. Its cutoff expired while observing a partition Edit on
+  the oldest holder. That holder logged an archive result for the same
+  signed Edit. The log lacks monotonic times for that result and its last
+  completed read, so it cannot determine which crossed the cutoff.
+  [20-member results](https://github.com/Thalpy/Mewtual/actions/runs/46345148454).
+- At `c98fc730`, the two-process Linux TCP test passed. The pinned main
+  actor omitted the three reserved request tags and returned an empty
+  reply for the later discovery tag. Its local mode, roster and history
+  held through those requests. The candidate then joined the same legacy
+  group normally, and the pinned actor selected its actual message.
+  The Windows replay is still pending.
+  [Mixed-version TCP results](https://github.com/Thalpy/Mewtual/actions/runs/46347070166).
 
 The native text switch is off. The remaining cross-platform scale evidence,
 whole-suite gates, mixed-version network evidence and independent two-device

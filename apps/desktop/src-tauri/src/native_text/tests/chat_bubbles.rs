@@ -544,18 +544,28 @@ impl Desktop {
         &self,
         id: ActionId,
     ) -> Result<Original, Option<OriginalObservation>> {
+        let began = SystemClock.monotonic_ms();
         let mut last_observation = None;
-        timeout(LOCAL_SELECTION, async {
+        let mut last_completed = None;
+        let selected = timeout(LOCAL_SELECTION, async {
             loop {
                 match self.selected(id).await {
                     Ok(Some(selected)) => return selected,
                     other => last_observation = Some(other),
                 }
+                last_completed = Some(SystemClock.monotonic_ms());
                 SystemClock.sleep(Duration::from_millis(150)).await;
             }
         })
-        .await
-        .map_err(|_| last_observation)
+        .await;
+        if selected.is_err() {
+            eprintln!(
+                "archive observation for {} from {began} ms to {} ms, last read completed at {last_completed:?} ms",
+                id_hex(id),
+                SystemClock.monotonic_ms()
+            );
+        }
+        selected.map_err(|_| last_observation)
     }
 
     async fn save(&self, command: &str, token: u8, mut extra: Value) -> ActionId {
