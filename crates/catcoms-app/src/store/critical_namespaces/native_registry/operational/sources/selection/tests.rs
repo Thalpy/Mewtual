@@ -134,27 +134,35 @@ async fn native_runtime_selection_close_fences_only_the_original_row_with_its_wh
         .unwrap()
         .select_stored_runtime()
         .unwrap();
-    let next = || {
+    let second_on_original_vault = || {
         owner
+            .prepare_creation(command(&vault, &budget), request(2, "Other"), inputs())
+            .unwrap()
+    };
+    second_on_original_vault().prepare_device().unwrap();
+    second_on_original_vault().prepare_network().unwrap();
+    assert!(matches!(
+        second_on_original_vault().cover_pending_network(),
+        Err(crate::store::NativeTextCreationRefusal::FounderAlreadyExists)
+    ));
+    // Keep the independent runtime on a second supported vault. Matching
+    // numeric row IDs must not couple the two native close owners.
+    let other_directory = tempfile::tempdir().unwrap();
+    let (other_vault, other_budget) = selected(other_directory.path());
+    let other_owner = prepared_mesh_founder(&other_vault, &other_budget, 0xeb11);
+    let next = || {
+        other_owner
             .prepare_creation(
-                command(&vault, &budget),
-                request(2, "Other"),
-                NativeTextCreationInputs::new(
-                    ChaCha20Rng::seed_from_u64(0xeb11),
-                    ChaCha20Rng::seed_from_u64(0xeb12),
-                    Box::new(catcoms_rt::ManualClock::new(100)),
-                ),
+                command(&other_vault, &other_budget),
+                request(1, "Original"),
+                inputs(),
             )
             .unwrap()
     };
-    next().prepare_device().unwrap();
-    next().prepare_network().unwrap();
-    next().cover_pending_network().unwrap();
-    next().prepare_transport().unwrap();
-    next().prepare_founder().unwrap();
     next().cover_founder_activation().unwrap();
     let other = next().select_stored_runtime().unwrap();
-    assert_ne!(first.id_data(), other.id_data());
+    assert_eq!(first.id_data(), other.id_data());
+    assert!(!first.same_original(&other));
     let old = owner
         .capture_member(
             &first,
@@ -189,11 +197,11 @@ async fn native_runtime_selection_close_fences_only_the_original_row_with_its_wh
         old.prepare_member_save(request, &session),
         Err(crate::store::V2MemberSaveRefusal::Unavailable)
     );
-    let current = owner
+    let current = other_owner
         .capture_member(
             &other,
-            command(&vault, &budget),
-            owner.policy.prepare_member().unwrap(),
+            command(&other_vault, &other_budget),
+            other_owner.policy.prepare_member().unwrap(),
         )
         .finish()
         .unwrap();
