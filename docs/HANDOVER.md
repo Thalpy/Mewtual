@@ -39,6 +39,14 @@ requires a fresh hint. These changes preserve the original wire and
 scenario deadlines.
 [Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46432020818).
 
+At `54bcd2b6`, the Windows 20-member rerun passed in 1,817.13 seconds.
+Both isolated bubbles selected their own writes. After the two holders
+reopened with live gossip parked, the remaining bridge filled both signed
+archives. Each holder then verified its complete archive after reopening
+alone. The optional Linux-only scale dispatch uses the same test profiles
+and deadlines and can run alongside the separate Windows lane.
+[Passing 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46449192954).
+
 At `e8f31e9e`, Linux passed the focused native history lane. In Windows
 CI the nested case selected three signed originals within 45 seconds.
 The carried Delete was selected 2.3 seconds before cutoff, and the next

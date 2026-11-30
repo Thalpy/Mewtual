@@ -23,12 +23,16 @@ on:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
         type: boolean
         default: false
+      scale_linux_only:
+        description: Run the selected native scale lane on Linux only, using the same scenario and profile.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: chat-v2-validation-${{ github.ref }}-${{ inputs.scope || 'native-membership' }}
+  group: chat-v2-validation-${{ github.ref }}-${{ inputs.scope || 'native-membership' }}${{ (inputs.scale_linux_only && startsWith(inputs.scope, 'native-scale')) && '-linux' || '' }}
   cancel-in-progress: true
 
 env:
@@ -285,7 +289,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON((inputs.scope == 'native-scale-50-crypto' || endsWith(inputs.scope, '-app-opt1')) && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+        os: ${{ fromJSON((inputs.scale_linux_only && startsWith(inputs.scope, 'native-scale')) && '["ubuntu-latest"]' || (inputs.scope == 'native-scale-50-crypto' || endsWith(inputs.scope, '-app-opt1')) && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
