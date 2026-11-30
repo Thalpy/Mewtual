@@ -18,6 +18,7 @@ pub(super) const BUSY: &str = "Chat membership is busy. Retry the request.";
 const FAILED: &str = "Chat membership is unavailable for this conversation.";
 const CONTACT_REPLY_WAIT: Duration = Duration::from_secs(2);
 const CONTACT_REPLY_EXPIRED: &str = "Couldn't return the contact. Try sharing it again.";
+const CONNECT_REPLY_EXPIRED: &str = "The contact connected. The app couldn't show the result.";
 pub(super) const COMMANDS: &[&str] = &[
     "get_native_chat_members",
     "remove_native_chat_member",
@@ -165,8 +166,8 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Ok(value) => value,
             Err(error) => {
                 #[cfg(test)]
-                if error == BUSY && invoke.message.command() == SHARE {
-                    eprintln!("share contact was busy at native admission");
+                if error == BUSY && matches!(invoke.message.command(), SHARE | CONNECT) {
+                    eprintln!("{} was busy at native admission", invoke.message.command());
                 }
                 invoke.resolver.reject(error);
                 return true;
@@ -178,7 +179,22 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let _permit = permit;
         let _founder_packet_payment = founder_packet_payment;
         let state = app.state::<AppState>();
-        let share = matches!(&operation, Operation::Share);
+        let reply_expiry = match &operation {
+            Operation::Share => Some(CONTACT_REPLY_EXPIRED),
+            Operation::Connect(..) => Some(CONNECT_REPLY_EXPIRED),
+            _ => None,
+        };
+        #[cfg(test)]
+        let probe = match &operation {
+            Operation::Share => state.native_text.share_reply_probe.lock().unwrap().clone(),
+            Operation::Connect(..) => state
+                .native_text
+                .connect_reply_probe
+                .lock()
+                .unwrap()
+                .clone(),
+            _ => None,
+        };
         let result = perform(
             &state,
             &source,
@@ -189,26 +205,26 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         )
         .await;
         #[cfg(test)]
-        if share && matches!(&result, Err(error) if *error == BUSY) {
+        if reply_expiry == Some(CONTACT_REPLY_EXPIRED)
+            && matches!(&result, Err(error) if *error == BUSY)
+        {
             eprintln!("share contact was busy before preparing a reply");
         }
-        let result = match result {
-            Ok(body) if share => {
-                #[cfg(test)]
-                let probe = state.native_text.share_reply_probe.lock().unwrap().clone();
+        let result = match (result, reply_expiry) {
+            (Ok(body), Some(expired)) => {
                 #[cfg(test)]
                 if let Some(probe) = &probe {
-                    probe.record_signed_body(body.0.as_bytes());
-                    probe.signed.wait_once().await;
+                    probe.record_body(body.0.as_bytes());
+                    probe.ready.wait_once().await;
                 }
-                // Only the signed snapshot and original invocation remain.
-                // Wait in UI order with no row, metadata or key guard held.
-                // The peer still verifies the contact's signed membership.
+                // Share retains its signed snapshot. Connect has already
+                // finished, including any requested durable approval. Wait
+                // for the original UI with no row, metadata or key guard.
                 let mut stop = source.negative();
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => Err(listing::STALE),
-                    _ = SystemClock.sleep(CONTACT_REPLY_WAIT) => Err(CONTACT_REPLY_EXPIRED),
+                    _ = SystemClock.sleep(CONTACT_REPLY_WAIT) => Err(expired),
                     result = async {
                         let commit = state.ui_session_commit.lock().await;
                         let store = state.store.lock().await;
@@ -224,7 +240,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     } => result,
                 }
             }
-            result => result.and_then(|body| {
+            (result, _) => result.and_then(|body| {
                 let commit = state.ui_session_commit.try_lock().map_err(|_| BUSY)?;
                 let store = state.store.try_lock().map_err(|_| BUSY)?;
                 let table = state.servers.try_lock().map_err(|_| BUSY)?;
@@ -291,7 +307,14 @@ async fn perform(
         .await
         .map_err(|_| FAILED)?;
     }
-    let (prepared, selection) = capture_joined_command(state, source).await?;
+    let (prepared, selection) =
+        capture_joined_command(state, source)
+            .await
+            .inspect_err(|error| {
+                if matches!(&operation, Operation::Connect(..)) {
+                    note_connect_busy("capturing the row for the dial", error);
+                }
+            })?;
     if let Operation::RememberFounder(raw, host) = operation {
         let gesture = founder_gesture.ok_or(listing::STALE)?;
         let attempt = tauri::async_runtime::spawn_blocking(move || {
@@ -352,7 +375,8 @@ async fn perform(
                 .map_err(refusal)
         })
         .await
-        .map_err(|_| FAILED)??;
+        .map_err(|_| FAILED)?
+        .inspect_err(|error| note_connect_busy("checking the contact for the dial", error))?;
         if remember {
             let proof = attempt
                 .connect_for_contact_approval(&state.endpoint_dials, consent.ok_or(listing::STALE)?)
@@ -364,8 +388,14 @@ async fn perform(
                 .foreground(caller.clone())
                 .await
                 .ok_or(listing::STALE)?;
-            let (prepared, selection) = capture_joined_command(state, source).await?;
-            let commit = contact_commit(state, source, &caller)?;
+            let (prepared, selection) =
+                capture_joined_command(state, source)
+                    .await
+                    .inspect_err(|error| {
+                        note_connect_busy("capturing the row after the dial", error)
+                    })?;
+            let commit = contact_commit(state, source, &caller)
+                .inspect_err(|error| note_connect_busy("starting the approval save", error))?;
             tauri::async_runtime::spawn_blocking(move || {
                 let (_local, _commit) = (local, commit);
                 prepared
@@ -373,7 +403,8 @@ async fn perform(
                     .map_err(refusal)
             })
             .await
-            .map_err(|_| FAILED)??;
+            .map_err(|_| FAILED)?
+            .inspect_err(|error| note_connect_busy("preparing the approval write", error))?;
         } else {
             attempt
                 .connect(&state.endpoint_dials)
@@ -416,6 +447,13 @@ async fn perform(
     })
     .await
     .map_err(|_| FAILED)?
+}
+
+fn note_connect_busy(_phase: &str, _error: &str) {
+    #[cfg(test)]
+    if _error == BUSY {
+        eprintln!("connect contact was busy while {_phase}");
+    }
 }
 
 fn contact_commit(

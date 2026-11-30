@@ -675,7 +675,7 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
         })
     };
     let mut tasks = tokio::task::JoinSet::new();
-    let probe = ContactShareReplyProbe::new();
+    let probe = ContactReplyProbe::new();
     *state.native_text.share_reply_probe.lock().unwrap() = Some(probe.clone());
     let share = command_after_busy_at(
         &member.window,
@@ -686,9 +686,9 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
         CommandCompletion::Reply(&mut tasks),
     );
     let contend = async {
-        probe.signed.arrived.notified().await;
+        probe.ready.arrived.notified().await;
         let table = state.servers.lock().await;
-        probe.signed.release.notify_one();
+        probe.ready.release.notify_one();
         probe.waiting_for_table.notified().await;
         drop(table);
     };
@@ -703,7 +703,7 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
     let published = blake3::hash(body.to_string().as_bytes());
     assert_eq!(Some(published), *probe.body.lock().unwrap());
 
-    let probe = ContactShareReplyProbe::new();
+    let probe = ContactReplyProbe::new();
     *state.native_text.share_reply_probe.lock().unwrap() = Some(probe.clone());
     let share = command_after_busy_at(
         &member.window,
@@ -718,9 +718,9 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
         let table = tokio::select! {
             _ = share.as_mut() => panic!("the reply escaped before its final lock wait"),
             table = async {
-                probe.signed.arrived.notified().await;
+                probe.ready.arrived.notified().await;
                 let table = state.servers.lock().await;
-                probe.signed.release.notify_one();
+                probe.ready.release.notify_one();
                 probe.waiting_for_table.notified().await;
                 table
             } => table,

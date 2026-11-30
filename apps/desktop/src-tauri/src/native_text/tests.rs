@@ -33,24 +33,27 @@ impl AdmissionBarrier {
     }
 }
 
-pub(super) struct ContactShareReplyProbe {
-    pub(super) signed: Arc<AdmissionBarrier>,
+pub(super) struct ContactReplyProbe {
+    pub(super) ready: Arc<AdmissionBarrier>,
     pub(super) waiting_for_table: Notify,
     pub(super) body: StdMutex<Option<blake3::Hash>>,
 }
 
-impl ContactShareReplyProbe {
+impl ContactReplyProbe {
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            signed: AdmissionBarrier::new(),
+            ready: AdmissionBarrier::new(),
             waiting_for_table: Notify::new(),
             body: StdMutex::new(None),
         })
     }
 
-    pub(super) fn record_signed_body(&self, body: &[u8]) {
+    pub(super) fn record_body(&self, body: &[u8]) {
         let mut recorded = self.body.lock().unwrap();
-        assert!(recorded.is_none(), "one Share must produce one signed body");
+        assert!(
+            recorded.is_none(),
+            "one contact command must produce one reply"
+        );
         *recorded = Some(blake3::hash(body));
     }
 
@@ -5873,15 +5876,76 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         serde_json::json!({"server": new_row["server"], "expectedContext": new_row["context"]}),
     )
     .await;
-    command_value_after_busy(
+    let connect_input = |remember| {
+        serde_json::json!({"server": joined["server"], "expectedContext": joined["context"],
+            "contact": reverse_contact, "approvedHost": "127.0.0.1", "remember": remember})
+    };
+    let probe = ContactReplyProbe::new();
+    *member_state.native_text.connect_reply_probe.lock().unwrap() = Some(probe.clone());
+    let reverse = command_value_after_busy(
         &member_window,
         &member_queue,
         "connect_native_chat_contact",
         membership::BUSY,
-        serde_json::json!({"server": joined["server"], "expectedContext": joined["context"],
-            "contact": reverse_contact, "approvedHost": "127.0.0.1", "remember": true}),
-    )
-    .await;
+        connect_input(true),
+    );
+    let contend = async {
+        probe.ready.arrived.notified().await;
+        let table = member_state.servers.lock().await;
+        probe.ready.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (connect_reply, ()) = timeout(Duration::from_secs(45), async {
+        tokio::join!(reverse, contend)
+    })
+    .await
+    .expect("the completed contact approval keeps its original IPC reply");
+    assert!(connect_reply.is_null());
+    assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
+
+    let probe = ContactReplyProbe::new();
+    *member_state.native_text.connect_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut workers = tokio::task::JoinSet::new();
+    let connect_once = command_after_busy_at(
+        &member_window,
+        &member_queue,
+        "connect_native_chat_contact",
+        membership::BUSY,
+        connect_input(false),
+        CommandCompletion::Reply(&mut workers),
+    );
+    let expired = timeout(Duration::from_secs(45), async {
+        let mut connect_once = std::pin::pin!(connect_once);
+        let table = tokio::select! {
+            _ = connect_once.as_mut() => panic!("Connect returned before waiting for its result"),
+            table = async {
+                probe.ready.arrived.notified().await;
+                let table = member_state.servers.lock().await;
+                probe.ready.release.notify_one();
+                probe.waiting_for_table.notified().await;
+                table
+            } => table,
+        };
+        let response = connect_once.await;
+        drop(table);
+        response
+    })
+    .await
+    .expect("the completed Connect reports expiry while the UI table stays busy");
+    let tauri::ipc::InvokeResponse::Err(expired) = expired else {
+        panic!("Connect returned success while its original table was held");
+    };
+    assert_eq!(
+        expired.0,
+        "The contact connected. The app couldn't show the result."
+    );
+    while let Some(worker) = workers.join_next().await {
+        worker.unwrap();
+    }
+    assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
+    *member_state.native_text.connect_reply_probe.lock().unwrap() = None;
+
     let deleted = command_value_after_busy(
         &member_window,
         &member_queue,

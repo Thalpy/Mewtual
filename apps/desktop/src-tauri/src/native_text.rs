@@ -54,7 +54,9 @@ pub(super) struct Registry {
     #[cfg(test)]
     founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
-    share_reply_probe: StdMutex<Option<Arc<tests::ContactShareReplyProbe>>>,
+    share_reply_probe: StdMutex<Option<Arc<tests::ContactReplyProbe>>>,
+    #[cfg(test)]
+    connect_reply_probe: StdMutex<Option<Arc<tests::ContactReplyProbe>>>,
     bootstrap: Arc<StdMutex<Option<boot::Bootstrap>>>,
     retired_authorized: Arc<AtomicU64>,
     retired_lock_requested: Arc<AtomicBool>,
@@ -227,6 +229,8 @@ impl Default for Registry {
             founder_route_edge: StdMutex::new(None),
             #[cfg(test)]
             share_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            connect_reply_probe: StdMutex::new(None),
             bootstrap: Arc::new(StdMutex::new(Some(boot::Bootstrap::Fresh))),
             retired_authorized: Arc::new(AtomicU64::new(0)),
             retired_lock_requested: Arc::new(AtomicBool::new(true)),

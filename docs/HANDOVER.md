@@ -62,6 +62,26 @@ verifies that the predecessor's original TCP request gets no response
 before installation. After exact Join recovery it verifies the same
 request gets the signed successor.
 
+## Native Text V2 contact replies
+
+A successful Connect keeps its original result while the native window
+is briefly busy. Approval is already durable when the user chose to
+remember it. The reply uses the same bounded UI publication wait as
+Share after dropping the row and storage guards. A lock or a replaced
+row still invalidates the reply. Expiry reports that the connection
+finished, so it cannot be mistaken for a new admission refusal.
+The focused Windows run passed the real table-contention and expiry
+checks, then recovered the original signed history through the same
+alternate member. The existing Share release and cancellation checks
+passed in the same run.
+
+The Linux native review at `a37d0243` returned Busy during the
+alternate-member history scenario. That run does not identify which
+part of Connect returned Busy. The focused native trace now identifies
+admission, the initial contact check, and approval preparation
+separately. It records no contact details.
+[Linux native review](https://github.com/Thalpy/Mewtual/actions/runs/46418630448)
+
 ## Native Text V2 recovery after gossip loss
 
 A joined worker can use the latest signed gossip publisher from a dropped
