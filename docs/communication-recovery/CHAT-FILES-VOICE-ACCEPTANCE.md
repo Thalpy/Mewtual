@@ -23,6 +23,13 @@ case is queued separately on Linux while the other checks run.
 · [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46729674249)
 · [Catch-up cost CI](https://github.com/Thalpy/Mewtual/actions/runs/46735037562).
 
+The Linux joined-source job at `ac9b6a52` completed 124 of 146 source
+tests before the 1,800-second cohort limit. The source inventory is now
+split into 47 invite tests and 99 other source tests. The partition
+guard accepts all 461 ordinary registry tests and the ten exact fixture
+exclusions from the compiled Linux inventory. The existing limit
+applies to each cohort. [Linux joined-source log](https://github.com/Thalpy/Mewtual/actions/runs/46719513989/job/142900948919)
+
 The optimized Linux comparison at `459450a1` passed the same 50-member
 TCP test in 265.63 seconds. Both partitions recovered every missing
 signed action through the bridge and verified the full archives after
@@ -34,11 +41,25 @@ revision stopped after 22 successful joins. The comparison at
 · [Standard Linux test](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
 · [Current comparison](https://github.com/Thalpy/Mewtual/actions/runs/46734380984).
 
+The standard Windows run at `ac9b6a52` stopped after 23 successful joins.
+The next member received its original Welcome about 30 seconds after
+the Join started. Review catalogue cover finished 3.792 seconds after
+the 45-second cutoff. Neither partition ran.
+[Current Windows scale trace](https://github.com/Thalpy/Mewtual/actions/runs/46728429517/job/142932802166).
+
 Alpha 21 was published from `6c1fd60b` as the separate Chat V2 Preview
 app. The Windows and Linux builds passed, including startup of the built
 Windows preview executable. Independent two-desktop acceptance remains open.
 [Alpha 21 preview](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
 · [Release build CI](https://github.com/Thalpy/Mewtual/actions/runs/46692933198).
+
+The hosted dependency audit at `ac9b6a52` flagged `snow` 0.10.0 via
+`libp2p-noise`. Alpha 21 also shipped with this version. The integration
+now resolves the patched `snow` 0.10.2 in both workspaces, and both
+locked dependency audits passed locally. The patched runtime needs
+its own networking checks and preview build.
+[Upstream advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797)
+· [Hosted audit](https://github.com/Thalpy/Mewtual/actions/runs/46719513854/job/142900955009).
 
 The hosted Windows scale run at `ef21a902` received the
 next Welcome before the connected deadline. It registered the membership

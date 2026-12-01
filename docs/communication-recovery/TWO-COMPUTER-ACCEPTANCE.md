@@ -39,11 +39,13 @@ Use a reviewed Chat V2 acceptance build after the text gates pass. Start
 with a founder and one member on separate networks and independent vaults.
 Keep the voice and media entry conditions for their own cases.
 
-For early live testing, Alpha 21 enables text Chat V2 in the separate
-Mewtual Chat V2 Preview app with a vault separate from the regular app.
-Record observations from source `6c1fd60b` as preview evidence. Run final
+Alpha 21 enabled text Chat V2 in the separate Mewtual Chat V2 Preview
+app with its own vault. That build, from source `6c1fd60b`, shipped
+with the Snow version affected by the 1 December security advisory.
+Use a patched preview for early live network testing. Run final
 acceptance on the exact candidate after the entry conditions pass.
 [Alpha 21 preview](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
+· [Snow advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797).
 
 1. Create the group on the founder and join from the member using the
    approved founder address. On the member, use **Connect and remember**
