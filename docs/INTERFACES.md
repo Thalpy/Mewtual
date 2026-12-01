@@ -63,6 +63,9 @@ For a history inventory page the desktop also waits for the original
 exchange up to the existing ten-second transport bound.
 Passive discovery waits for its original exchange within that same
 transport bound. Its row is available to other work during the wait.
+An exact history request also observes that bound within its entry
+deadline. A timely paid reply keeps one fixed local replay deadline
+from receipt, capped by the existing deadline of any active ancestry walk.
 Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
 The original founder uses these same pages once the requester proves its
 current Admission and actual Noise peer in the signed Discovery exchange.

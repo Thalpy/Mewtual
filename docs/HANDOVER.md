@@ -2,6 +2,25 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The `aeeb01f0` Windows 20-member repeat exercised the actual founder
+Discovery yield and completed enrollment. In a later partition, a
+holder missed a live reply from an approved author. The alternate
+holder returned the exact paid archive reply after 8.2 seconds of
+preparation and 1.1 seconds on the wire. Its local replay expired
+while waiting for the original row. A timely live reply now gets one
+15-second local replay window from receipt. The fetch still has its
+original entry deadline, and an active ancestry walk caps both phases.
+[Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46541317014).
+
+The same revision passed focused Join and governing on both platforms.
+Windows 50 progressed past an observed Discovery yield, then stalled
+on member 23. A different Discovery had already begun when that member
+connected. The exact retry covered the Welcome, and the connected
+window expired before the new governing Head could install.
+[Join](https://github.com/Thalpy/Mewtual/actions/runs/46541317393)
+· [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46541315960)
+· [Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46541317609).
+
 At `5a0101e7`, the Windows 20-member test passed in 1,590.13 seconds.
 Both isolated groups recovered every expected signed original from the
 remaining bridge while their live receivers were parked. The prior

@@ -70,6 +70,14 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     let invite = founder
         .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
         .await;
+    let wire = AdmissionBarrier::new();
+    *founder
+        .app
+        .state::<AppState>()
+        .native_text
+        .founder_exact_history_request
+        .lock()
+        .unwrap() = Some(wire.clone());
     let live = AdmissionBarrier::new();
     let mut member = Desktop::unlock(&root.path().join("member"), Some(&live)).await;
     let (staged, release_stage) = BlockingIoBarrier::new();
@@ -97,6 +105,11 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     timeout(LOCAL_SELECTION, live.arrived.notified())
         .await
         .unwrap();
+    timeout(LOCAL_SELECTION, wire.arrived.notified())
+        .await
+        .expect("the exact request reached the paid TCP responder");
+    SystemClock.sleep(Duration::from_millis(3_250)).await;
+    wire.release.notify_one();
     timeout(LOCAL_SELECTION, staged.arrived.notified())
         .await
         .expect("the missed signed Create was staged over the real founder connection");

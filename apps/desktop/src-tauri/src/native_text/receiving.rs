@@ -399,6 +399,23 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 }
             });
             let waiting = request.cancellation_authority();
+            #[cfg(test)]
+            if wire_class == Some("other") {
+                let barrier = state
+                    .native_text
+                    .founder_exact_history_request
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(barrier) = barrier {
+                    tokio::select! {
+                        biased;
+                        _ = waiting.revoked() => continue,
+                        _ = scope.cancelled() => return,
+                        _ = barrier.wait_once() => {},
+                    }
+                }
+            }
             let permit = source
                 .take_founder_dependency_turn(waiting.as_ref(), discovery, &mut owes_discovery)
                 .await;

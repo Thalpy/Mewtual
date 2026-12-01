@@ -187,8 +187,12 @@ verified Admission. This keeps a new write from relying on memory-only
 proof or extending an earlier archive with a missing dependency. The walk
 checks at most 63 paid originals separately. A parked page
 releases its old UI invocation and full wire fee. Fresh effects recheck the
-same original row and approval. One paid exact task waits on the row under
-its original entry and ancestry deadlines while inventory work can run.
+same original row and approval. One paid exact task can use up to 15
+seconds to prepare and receive, including the existing transport bound.
+The same live reply can then hold its local staging slot for up to 15
+seconds from receipt. Capture retries do not renew either deadline. An
+active ancestry walk keeps its original deadline across both phases.
+Inventory work can run on its own slot.
 The worker may suspend one already paid archive root while acquiring a
 missing parent. The stage keeps its original approval, connection, row,
 signed digest and earlier deadline. Its weak page reference cannot

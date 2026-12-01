@@ -10,8 +10,10 @@ lookup is busy. It releases the row before retrying under the same request
 expiry, connection and row identity. One paid exact fetch per joined row
 keeps its queue place until the original entry or ancestry deadline.
 Inventory can run while that fetch waits. A retired page cancels the
-wait. Once admitted, native row capture and the wire request keep their
-short limits. The single inventory task also keeps its row queue position
+wait. A fetch uses at most the original ten-second wire window within
+its entry deadline. A timely reply gets one local replay window of up to
+15 seconds from receipt, still bounded by any active ancestry deadline.
+The single inventory task also keeps its row queue position
 until its bounded admission period ends or a continuation page retires.
 On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position

@@ -296,9 +296,12 @@ wire reservation and native invocation. Disk work holds the
 original row permit, which is released before waiting on the network.
 
 Each staged original keeps its verified ledger and exact unfinished ancestor
-traversal across local batches. One row parks at most one paid original,
-including its original reply and staging charges, and gives it up to fifteen
-seconds to start each remaining cut. Work already admitted can finish.
+traversal across local batches. One row parks at most one active paid original
+with its original reply and staging charges. Preparing and receiving an
+exact original has one 15-second entry deadline. After timely receipt,
+local replay has a separate fixed 15-second window from receipt. An active
+ancestor walk caps both windows at its original deadline. Work already
+admitted can finish.
 Other peer sweeps resume when that original settles or expires. The worker
 releases the row permit between batches and
 rechecks the original connection, approval and governing selection whenever
