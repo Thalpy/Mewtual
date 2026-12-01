@@ -173,11 +173,23 @@ responder still pay through lower retirement. The founder still handles
 one request at a time. One later request can wait and enter by the
 ordinary FIFO, within the original transport limits.
 
-The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
-standard test profile. All vaults verified the governing history and
+The local Windows 50-member run at `a5fb5271` passed in 1,452 seconds
+with the standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and
 recovered all missing operations through the two restarted holders.
 Each holder verified the full archive after reopening alone.
+
+The standard hosted Windows run at `a5fb5271` received `member-19`'s
+Welcome within its original receive window. The review catalogue took
+9.083 seconds to cover. Opening the replacement readers took 3
+milliseconds. The receiver selection reached its final timed checkpoint
+181 milliseconds before the 45-second cutoff, and the joined row was
+published 2.440 seconds after the cutoff. The trace does not attribute
+the gap to a particular file operation or scheduler delay. Scale tests
+now write directly to their archived log with the same profile,
+deadline and signed-history assertions, removing live console forwarding
+from the measurement.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642046)
 
 The local Windows 50-member run at `e69c191c` enrolled all members and
 verified epoch 49 on the oldest member. The second member received six
