@@ -132,6 +132,13 @@ including edits and deletions. Check that preparation reads every
 selected original, respects the bundle-read limit, and leaves the
 original files unchanged after cancellation or failure.
 
+The first implementation connects this preparation to the held A1
+App reader and the existing ID8 disk owner. Its focused checks cover
+targetless revisions and a deletion, the eight-record limit, refusal
+of a replacement owner or WAL, and the final physical registry check.
+Hosted execution is pending. The founder adapter, ActionV1 and A2
+sources, durable shadow outputs and successor selection remain open.
+
 ### Initial storage implementation
 
 The development opener selects ID13 explicitly on an empty ID8 vault

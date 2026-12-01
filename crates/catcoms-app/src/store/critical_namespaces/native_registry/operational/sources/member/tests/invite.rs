@@ -6338,7 +6338,65 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 GuardedProjection::Deleted { create, delete, certainty: ProjectionCertainty::Provisional }
                     if *create == created.0 && *delete == deleted.0
             )).unwrap());
-            drop((projection, current));
+            drop(projection);
+            if missed_history {
+                use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                let (_lifetime, signal) = tokio::sync::watch::channel(false);
+                let payer = Arc::new(());
+                let paid_lifetime = Arc::downgrade(&payer);
+                let caller = RequestCancellation::new(signal.clone(), Some(payer))
+                    .with_authority(Arc::new(DependencyTestScope(RequestCancellation::new(signal, None))));
+                let parked = recipient_row()
+                    .begin_archive_migration_census(&current, channel, &caller)
+                    .unwrap();
+                drop(caller);
+                assert!(paid_lifetime.upgrade().is_none());
+                assert!(matches!(
+                    recipient_row().advance_archive_migration_census(&current, parked, &fresh),
+                    Err(crate::store::V2MemberSaveRefusal::Cancelled)
+                ));
+                let (cancel, signal) = tokio::sync::watch::channel(false);
+                let caller = RequestCancellation::new(signal, None);
+                let parked = recipient_row()
+                    .begin_archive_migration_census(&current, channel, &caller)
+                    .unwrap();
+                let (refused, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                    Box::new(move || { cancel.send_replace(true); }),
+                    || recipient_row().advance_archive_migration_census(&current, parked, &fresh),
+                );
+                assert!(reached);
+                assert!(matches!(refused, Err(crate::store::V2MemberSaveRefusal::Cancelled)));
+                let begin = || recipient_row()
+                    .begin_archive_migration_census(&current, channel, &fresh)
+                    .unwrap();
+                let census = begin();
+                assert_eq!(census.progress().0, 0);
+                assert!(census.progress().1 >= 4);
+                let current_path = third_dir.path().join(crate::store::critical_namespaces::Slot::Current.name());
+                let held_path = third_dir.path().join("original-migration-current-for-test");
+                let bytes = std::fs::read(&current_path).unwrap();
+                let substitute = Box::new({
+                    let current_path = current_path.clone();
+                    let held_path = held_path.clone();
+                    move || {
+                        std::fs::rename(&current_path, &held_path).unwrap();
+                        std::fs::write(&current_path, bytes).unwrap();
+                    }
+                });
+                let (refused, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                    substitute,
+                    || recipient_row().advance_archive_migration_census(&current, census, &fresh),
+                );
+                assert!(reached && refused.is_err());
+                std::fs::remove_file(&current_path).unwrap();
+                std::fs::rename(held_path, current_path).unwrap();
+                let mut census = begin();
+                while census.progress().0 < census.progress().1 {
+                    census = recipient_row().advance_archive_migration_census(&current, census, &fresh).unwrap();
+                }
+                assert!(census.completed_digest().is_some());
+            }
+            drop(current);
             if !missed_history {
                 let action = founder_archived.unwrap();
                 let current = recipient_row().select_registered(&fresh).unwrap();

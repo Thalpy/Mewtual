@@ -10,7 +10,7 @@
 use async_trait::async_trait;
 use bytes::Bytes;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use thiserror::Error;
 use tokio::sync::{oneshot, watch};
 
@@ -292,6 +292,35 @@ pub struct RequestCancellation {
     keepalive: Option<SharedRequestKeepalive>,
 }
 
+/// Synchronous cancellation observation for parked, data-only work. It holds
+/// no accounting or effect owner between checks.
+pub struct RequestCancellationObservation {
+    signal: watch::Receiver<bool>,
+    authority: Option<Weak<dyn RequestAuthority>>,
+    keepalive: Option<Weak<dyn RequestKeepalive>>,
+}
+
+impl RequestCancellationObservation {
+    /// Check the original signal and fail closed if a captured owner disappeared.
+    pub fn is_cancelled(&self) -> bool {
+        if *self.signal.borrow() || self.signal.has_changed().is_err() {
+            return true;
+        }
+        // Acquire the payer first. A concurrent request drop must not leave
+        // this synchronous authority check holding the last unpaid owner.
+        let _keepalive = match &self.keepalive {
+            Some(keepalive) => match keepalive.upgrade() {
+                Some(keepalive) => Some(keepalive),
+                None => return true,
+            },
+            None => None,
+        };
+        self.authority
+            .as_ref()
+            .is_some_and(|owner| owner.upgrade().is_none_or(|owner| !owner.authorized()))
+    }
+}
+
 impl fmt::Debug for RequestCancellation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RequestCancellation")
@@ -309,6 +338,15 @@ impl RequestCancellation {
             signal,
             keepalive,
             authority: None,
+        }
+    }
+
+    /// Observe revocation without retaining authority or completion accounting.
+    pub fn observe(&self) -> RequestCancellationObservation {
+        RequestCancellationObservation {
+            signal: self.signal.clone(),
+            authority: self.authority.as_ref().map(Arc::downgrade),
+            keepalive: self.keepalive.as_ref().map(Arc::downgrade),
         }
     }
 
@@ -1475,6 +1513,25 @@ mod authority_tests {
         drop(cancellation);
         assert!(dropped.load(Ordering::Acquire));
         assert!(!live.load(Ordering::Acquire));
+    }
+    #[test]
+    fn parked_cancellation_observation_does_not_retain_request_owners() {
+        let (live, dropped, authority, payer) = drop_order_owners(true);
+        let (signal, receive) = watch::channel(false);
+        let cancellation = RequestCancellation::new(receive, Some(payer)).with_authority(authority);
+        let observation = cancellation.observe();
+        assert!(!observation.is_cancelled());
+        drop(cancellation);
+        assert!(dropped.load(Ordering::Acquire));
+        assert!(!live.load(Ordering::Acquire));
+        assert!(observation.is_cancelled());
+
+        let cancellation = RequestCancellation::new(signal.subscribe(), None);
+        let observation = cancellation.observe();
+        drop(cancellation);
+        assert!(!observation.is_cancelled());
+        signal.send_replace(true);
+        assert!(observation.is_cancelled());
     }
     #[tokio::test]
     async fn responder_reply_success_and_refusal_destroy_authority_before_service_payer() {

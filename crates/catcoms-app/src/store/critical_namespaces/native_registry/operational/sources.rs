@@ -20,9 +20,9 @@ pub use invite::NativeTextInvitePublication;
 mod join;
 pub use join::{
     NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
-    NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
-    NativeTextJoinedArchivedActions, NativeTextJoinedContactApprovalProof,
-    NativeTextJoinedContactConsent, NativeTextJoinedDelivery,
+    NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveMigrationCensus,
+    NativeTextJoinedArchiveReplay, NativeTextJoinedArchivedActions,
+    NativeTextJoinedContactApprovalProof, NativeTextJoinedContactConsent, NativeTextJoinedDelivery,
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyExchange,
     NativeTextJoinedDependencyProvider, NativeTextJoinedDependencyResponse,
     NativeTextJoinedExchange, NativeTextJoinedGoverningExchange, NativeTextJoinedGoverningIncoming,

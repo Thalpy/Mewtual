@@ -38,6 +38,7 @@ use catcoms_sync::owner_v2::{SelectedV2MemberEnvelope, MAX_V2_MEMBER_TRANSPORT_B
 use catcoms_sync::PreparedV2JoinedPrefix;
 
 mod archive_discovery;
+mod archive_migration;
 mod contact;
 mod contact_recovery;
 mod dependencies;
@@ -48,6 +49,7 @@ mod history_discovery;
 mod removed_review;
 mod review_delivery;
 pub(super) use archive_discovery::ArchiveRelayState;
+pub use archive_migration::NativeTextJoinedArchiveMigrationCensus;
 pub use contact_recovery::NativeTextJoinedSavedContactApprovals;
 pub use dependencies::{
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,

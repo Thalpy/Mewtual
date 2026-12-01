@@ -31,7 +31,7 @@ pub(in crate::store) use disk::indexed::{
 mod replay;
 pub(in crate::store) use disk::{
     ArchiveRelayEntry, SelectedSharedHistoryAuditPage, SharedHistoryActionPage,
-    SharedHistoryActionQuery, SharedHistoryTargetSnapshot,
+    SharedHistoryActionQuery, SharedHistoryMigrationCensus, SharedHistoryTargetSnapshot,
 };
 pub(in crate::store) use replay::{
     SharedHistoryProjectionLease, SharedHistoryReplay, SharedHistoryReplayCredit,

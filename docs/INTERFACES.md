@@ -10,6 +10,15 @@ Opening the archive leaves the ordinary vault session locked. Lock and
 window close release the viewer and wait for its older file work. After
 a lost Open reply, a fresh Lock and passphrase can open a new viewer.
 
+The local App API `NativeTextJoinedSelectionPreparation` can begin and
+advance an archive migration census on its exact held A1 row. The
+opaque census reports checked and captured record counts, and a
+historical digest once every recorded bundle has been read. An advance
+consumes the previous census and opens at most eight selected originals.
+An error releases that census and its reservation. Between turns the
+census observes cancellation without holding the caller's work open.
+This API has no desktop command and performs no archive selection or writes.
+
 Native Chat V2 Found reports the one-server limit when the selected
 registry has allocated its founder slot to another request. The slot
 can hold an existing founder or a setup in progress. The original

@@ -13,9 +13,10 @@ use crate::store::persistence::v2_shared_history::{
     disk::{
         PreparedSharedHistorySave, SavedSharedOriginal, SelectedHistoryRecord,
         SelectedSharedHistoryAuditPage, SharedHistoryDisk, SharedHistoryDiskQuota,
-        SharedHistoryRelayIndex, RELAY_INDEX_FEE,
+        SharedHistoryRelayIndex, ARCHIVE_CENSUS_FEE, RELAY_INDEX_FEE,
     },
-    ArchiveRelayEntry, SharedHistoryActionPage, SharedHistoryActionQuery, SharedHistoryScope,
+    ArchiveRelayEntry, SharedHistoryActionPage, SharedHistoryActionQuery,
+    SharedHistoryMigrationCensus, SharedHistoryScope,
 };
 use catcoms_replication::chat::{ActionId, SignedAction};
 use catcoms_rt::RequestCancellation;
@@ -439,6 +440,49 @@ impl ServerStore {
             &CriticalCatalogReadPool,
         ) -> Result<T, AppError>,
     ) -> Result<T, AppError> {
+        self.with_selected_shared_history_disk(scope, local_ancestor, false, perform)
+    }
+
+    /// Give the migration reader the observation from the installed disk.
+    /// A temporary no-recovery reader would drop that observation on return.
+    pub(in crate::store) fn begin_shared_history_migration_census(
+        &self,
+        scope: SharedHistoryScope,
+    ) -> Result<SharedHistoryMigrationCensus, AppError> {
+        self.with_selected_shared_history_disk(scope, None, true, |disk, _, key, pool| {
+            let payment =
+                pool.try_reserve_classified(ARCHIVE_CENSUS_FEE, || AppError::ChatV2ArchiveBusy)?;
+            let scratch =
+                pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
+            disk.begin_migration_census(key, &self._session, payment, &scratch)
+        })
+    }
+
+    pub(in crate::store) fn advance_shared_history_migration_census(
+        &self,
+        scope: SharedHistoryScope,
+        census: SharedHistoryMigrationCensus,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<SharedHistoryMigrationCensus, AppError> {
+        self.with_selected_shared_history_disk(scope, None, true, |disk, _, key, pool| {
+            let scratch =
+                pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
+            disk.advance_migration_census(key, &self._session, census, &scratch, require_current)
+        })
+    }
+
+    fn with_selected_shared_history_disk<T>(
+        &self,
+        scope: SharedHistoryScope,
+        local_ancestor: Option<ActionId>,
+        retained_only: bool,
+        perform: impl FnOnce(
+            &SharedHistoryDisk,
+            Option<&SharedHistoryRelayIndex>,
+            &[u8; 32],
+            &CriticalCatalogReadPool,
+        ) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         if scope.vault != self.chat_vault_domain()? {
             return Err(denied());
         }
@@ -449,7 +493,9 @@ impl ServerStore {
             .map_err(|error| match error {
                 // A local dependency may be retried after this mount's current
                 // turn. Ambiguous or invalid archive state stays a refusal.
-                std::sync::TryLockError::WouldBlock if local_ancestor.is_some() => {
+                std::sync::TryLockError::WouldBlock
+                    if local_ancestor.is_some() || retained_only =>
+                {
                     AppError::ChatV2ArchiveBusy
                 }
                 _ => denied(),
@@ -470,6 +516,9 @@ impl ServerStore {
         let disk = if let Some(disk) = &mounted.disk {
             disk
         } else {
+            if retained_only {
+                return Err(denied());
+            }
             unmounted = mounted.open_disk(scope, pool.clone(), &key)?;
             &unmounted
         };

@@ -19,7 +19,10 @@ use std::fs::File;
 use std::sync::{Arc, Mutex, Weak};
 
 pub(in crate::store::persistence) mod indexed;
+mod migration;
 mod relay_index;
+pub(in crate::store) use migration::SharedHistoryMigrationCensus;
+pub(in crate::store::persistence) use migration::ARCHIVE_CENSUS_FEE;
 pub(in crate::store) use relay_index::ArchiveRelayEntry;
 pub(in crate::store::persistence) use relay_index::{SharedHistoryRelayIndex, RELAY_INDEX_FEE};
 
@@ -669,6 +672,19 @@ impl SharedHistoryDisk {
         key: &[u8; 32],
         selected: &HistorySelector,
     ) -> Result<(OwnerFactId, AssembledActionOriginal), AppError> {
+        self.with_selected_bundle(key, selected, |admission, original, _| {
+            (admission, original)
+        })
+    }
+
+    /// Derive any additional evidence from the same authenticated bytes.
+    /// The physical check precedes the visitor and no buffer leaves by borrow.
+    fn with_selected_bundle<T>(
+        &self,
+        key: &[u8; 32],
+        selected: &HistorySelector,
+        visit: impl FnOnce(OwnerFactId, AssembledActionOriginal, &[u8]) -> T,
+    ) -> Result<T, AppError> {
         let record = selected.record;
         let bundle_path = self.bundle_path(record.manifest);
         let (bundle_file, bundle_id, bytes) =
@@ -677,7 +693,7 @@ impl SharedHistoryDisk {
             open_shared_history_bundle(&self.scope, key, (record.action, record.manifest), &bytes)?;
         selected.require_target(original.action())?;
         require_exact_held(&bundle_path, &mut (bundle_file, bundle_id), &bytes)?;
-        Ok((admission, original))
+        Ok(visit(admission, original, &bytes))
     }
 
     fn selector_path(&self, key: &[u8; 32], action: ActionId) -> std::path::PathBuf {

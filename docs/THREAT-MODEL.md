@@ -21,6 +21,16 @@ incomplete claims and archive WALs untouched. A page loses authority if
 its original mount or the caller's observation is retired. Audit reads
 give the viewer no membership, publication or network authority.
 
+The read-only migration census requires the original live A1 row and
+the established ID8 disk owner. It refuses rejoin evidence, pending saves,
+an on-disk WAL, a replaced row or disk, and a changed original revision.
+Each turn checks the exact physical selector and bundle under the full
+archive scope and pays separately for retained data and scratch. The
+parked census retains neither a vault lease nor the caller's authority
+or work owner. Its digest describes the originals read during the
+census. A new archive selection would require its own fresh
+authorization and physical proof.
+
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,
 the live founder Admission, and the native MemberAction key cut for this

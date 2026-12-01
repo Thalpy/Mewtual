@@ -5,7 +5,7 @@ use catcoms_storage::acquire_vault_session;
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 
-const KEY: [u8; 32] = [90; 32];
+pub(super) const KEY: [u8; 32] = [90; 32];
 
 fn creates(after: Option<ActionId>, limit: usize) -> SharedHistoryActionQuery {
     SharedHistoryActionQuery {
@@ -15,7 +15,7 @@ fn creates(after: Option<ActionId>, limit: usize) -> SharedHistoryActionQuery {
     }
 }
 
-fn original(scope: &SharedHistoryScope, byte: u8) -> SignedAction {
+pub(super) fn original(scope: &SharedHistoryScope, byte: u8) -> SignedAction {
     SignedAction::sign(
         &DeviceKeypair::from_seed(&[1; 32]),
         ActionSpec {
@@ -34,7 +34,7 @@ fn original(scope: &SharedHistoryScope, byte: u8) -> SignedAction {
     .unwrap()
 }
 
-fn encode(
+pub(super) fn encode(
     scope: &SharedHistoryScope,
     action: &SignedAction,
     admission: OwnerFactId,

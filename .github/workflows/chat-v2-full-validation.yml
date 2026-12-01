@@ -117,6 +117,15 @@ jobs:
           guard = runpy.run_path('.github/scripts/check-chat-v2-member-save.py')
           directory = Path('logs/chat-v2-archive-ranges')
           directory.mkdir(parents=True, exist_ok=True)
+          code, summaries, timed_out, _ = guard['run_logged'](
+              'parked-cancellation', [
+                  'cargo', 'test', '--locked', '-p', 'catcoms-rt', '--lib',
+                  'parked_cancellation_observation_does_not_retain_request_owners',
+              ], directory, limit=12 * 60,
+          )
+          if timed_out:
+              raise RuntimeError('parked cancellation check exceeded its deadline')
+          guard['validate'](''.join(summaries), code, 1)
           command = [
               'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
               '--test-threads=1', 'indexed_ranges_v2_', 'ranges_history_physical_',
@@ -128,13 +137,14 @@ jobs:
               'mounted_history_discovers_disconnected_originals_and_covers_their_archive',
               'removed_admission_ranges_',
               'shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticated_wal',
+              'shared_history_migration_census_reads_all_targetless_originals_in_paid_turns',
           ]
           code, summaries, timed_out, _ = guard['run_logged'](
               'range-and-relay', command, directory, limit=75 * 60,
           )
           if timed_out:
               raise RuntimeError('archive range and relay checks exceeded their deadline')
-          guard['validate'](''.join(summaries), code, 28)
+          guard['validate'](''.join(summaries), code, 29)
           PY
       - uses: actions/upload-artifact@v4
         if: always()

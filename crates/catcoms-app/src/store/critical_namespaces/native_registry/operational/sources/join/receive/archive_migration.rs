@@ -1,0 +1,126 @@
+//! Read-only local preparation. The original admission stays selected.
+use super::*;
+use crate::store::persistence::v2_shared_history::SharedHistoryMigrationCensus;
+use catcoms_rt::transport::RequestCancellationObservation;
+use std::sync::Weak;
+
+/// One paid census for the original, installed ID8 archive. It retains
+/// neither the row nor the vault lease and cannot select a successor.
+pub struct NativeTextJoinedArchiveMigrationCensus {
+    row: Weak<JoinedRowSelection>,
+    channel: u128,
+    caller: RequestCancellationObservation,
+    archive: SharedHistoryMigrationCensus,
+}
+
+impl NativeTextJoinedArchiveMigrationCensus {
+    /// Number of checked originals and total selectors found at capture.
+    pub fn progress(&self) -> (usize, usize) {
+        self.archive.progress()
+    }
+
+    /// A completed inventory's historical digest. Promotion still has
+    /// to prove the physical source again under its own selection guard.
+    pub fn completed_digest(&self) -> Option<[u8; 32]> {
+        let original = self.row.upgrade()?;
+        let selection = NativeTextJoinedRowSelection { original };
+        if self.caller.is_cancelled() || !selection.is_current_cached() {
+            return None;
+        }
+        let digest = self.archive.completed_digest()?;
+        (!self.caller.is_cancelled() && selection.is_current_cached()).then_some(digest)
+    }
+}
+
+impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
+    /// Capture the existing ID8 directory on this held A1 row. No bundle is
+    /// opened until the first advance, and no archive file is written.
+    pub fn begin_archive_migration_census(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextJoinedArchiveMigrationCensus, V2MemberSaveRefusal> {
+        self.with_held_registry_receiver(selection, caller, |source| {
+            require_pre_rejoin_archive(source.store)?;
+            let archive = source
+                .store
+                .begin_shared_history_migration_census(source.history_scope(channel))
+                .map_err(migration_refusal)?;
+            require_pre_rejoin_archive(source.store)?;
+            Ok(NativeTextJoinedArchiveMigrationCensus {
+                row: Arc::downgrade(&selection.original),
+                channel,
+                caller: caller.observe(),
+                archive,
+            })
+        })
+    }
+
+    /// Read at most eight exact selector/bundle pairs. Failure consumes the
+    /// census so partial evidence cannot later become a complete result.
+    pub fn advance_archive_migration_census(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        census: NativeTextJoinedArchiveMigrationCensus,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextJoinedArchiveMigrationCensus, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !census.row.ptr_eq(&Arc::downgrade(&selection.original)) {
+            return Err(Refusal::Stale);
+        }
+        let NativeTextJoinedArchiveMigrationCensus {
+            row,
+            channel,
+            caller: original_caller,
+            archive,
+        } = census;
+        // A transient observation may retire the caller's last work owner.
+        // Keep those checks outside the held registry and disk guards.
+        if original_caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        let result = self.with_held_registry_receiver(selection, caller, |source| {
+            require_pre_rejoin_archive(source.store)?;
+            let result = source.store.advance_shared_history_migration_census(
+                source.history_scope(channel),
+                archive,
+                || {
+                    if caller.is_cancelled() || !selection.is_current_cached() {
+                        return Err(crate::store::critical_namespaces::refused());
+                    }
+                    Ok(())
+                },
+            );
+            if caller.is_cancelled() {
+                return Err(Refusal::Cancelled);
+            }
+            let archive = result.map_err(migration_refusal)?;
+            require_pre_rejoin_archive(source.store)?;
+            Ok(archive)
+        });
+        if original_caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        Ok(NativeTextJoinedArchiveMigrationCensus {
+            row,
+            channel,
+            caller: original_caller,
+            archive: result?,
+        })
+    }
+}
+
+fn require_pre_rejoin_archive(store: &ServerStore) -> Result<(), V2MemberSaveRefusal> {
+    if store.has_rejoin_evidence().map_err(migration_refusal)? {
+        return Err(V2MemberSaveRefusal::Unavailable);
+    }
+    Ok(())
+}
+
+fn migration_refusal(error: AppError) -> V2MemberSaveRefusal {
+    match error {
+        AppError::ChatV2ArchiveBusy => V2MemberSaveRefusal::Busy,
+        _ => V2MemberSaveRefusal::Failed,
+    }
+}
