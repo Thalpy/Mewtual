@@ -144,6 +144,21 @@ registration readers by file identity and bytes. One final named read
 verifies the matching copies. Directory, Stage and mount checks still
 run before publication.
 
+The hosted Linux review at `4dc497ac` reached its 45-second recovery
+cutoff before selecting the nested reply and carried Delete. The joiner
+received a valid Delete and traced its missing Edit to a missing Create.
+It fetched the Edit a second time after selecting the Create because the
+one suspended stage still held the older Delete. The older stage had
+expired by the time the Edit was selected.
+[Hosted Linux recovery trace](https://github.com/Thalpy/Mewtual/actions/runs/46646292416/job/142638333821)
+
+The worker can reuse the more recent verified stage for the same page
+and entry. It still owns one suspended stage and preserves the original
+deadlines and signed checks. A replaced original can be fetched again.
+The nested history fixture also records an exact durable reconciliation
+on its original row when the first write's result was uncertain. It
+still requires the same timed selection and independent signed readback.
+
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
 standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and

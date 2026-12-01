@@ -398,15 +398,15 @@ impl ParkedOriginal {
     }
 }
 
-/// At most one worker-wide suspended root preserves its already paid stage.
+/// At most one worker-wide suspended original preserves its paid stage.
 /// The weak page identity cannot keep a retired inventory alive.
-struct SuspendedRoot {
+struct SuspendedOriginal {
     page: std::sync::Weak<NativeTextJoinedHistoryPage>,
     entry: usize,
     work: ParkedOriginal,
 }
 
-impl SuspendedRoot {
+impl SuspendedOriginal {
     fn belongs_to(&self, page: &Arc<NativeTextJoinedHistoryPage>, entry: usize) -> bool {
         self.entry == entry && self.page.ptr_eq(&Arc::downgrade(page))
     }
@@ -459,7 +459,7 @@ impl SuspendedRoot {
     }
 }
 
-type Suspended = Option<Box<SuspendedRoot>>;
+type Suspended = Option<Box<SuspendedOriginal>>;
 
 type ReplayRowWait = Pin<Box<dyn Future<Output = Option<tokio::sync::OwnedMutexGuard<()>>> + Send>>;
 
@@ -505,8 +505,8 @@ struct PlannedOriginal {
     expected: Option<NativeTextJoinedArchiveDependency>,
 }
 
-/// IDs and original digests track every child. A separate single paid
-/// stage may preserve the offered root while its missing parent is fetched.
+/// IDs and original digests track every child. One paid stage can retain
+/// the latest checked original while its missing parent is fetched.
 struct ArchiveAncestry {
     stack: Vec<PlannedOriginal>,
     requests: u8,
@@ -704,7 +704,7 @@ where
     // moves into this slot, retaining the same page and receipt payments.
     const {
         assert!(
-            size_of::<F>() + size_of::<SuspendedRoot>() + 1024 + REPLAY_WAITER_BYTES
+            size_of::<F>() + size_of::<SuspendedOriginal>() + 1024 + REPLAY_WAITER_BYTES
                 <= NATIVE_HISTORY_EXACT_TURN_BYTES
         )
     };
@@ -1112,7 +1112,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 resume_only,
             )
             .await;
-            retire_consumed_root(&sweep, entry, &mut retained);
+            retire_consumed_stage(&sweep, entry, &mut retained);
             (sweep, parked, retained, notice)
         });
     }
@@ -1264,6 +1264,22 @@ async fn poll_review_approval(
     result
 }
 
+#[cfg(test)]
+fn history_selection_readback(
+    state: &AppState,
+    source: &Source,
+) -> Option<Arc<super::super::tests::HistorySelectionReadback>> {
+    state
+        .native_text
+        .join_history_reply_probe
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|probe| probe.selection.as_ref())
+        .filter(|observer| observer.is_for(source.member_work()))
+        .cloned()
+}
+
 async fn reconcile_archive_change(
     state: &AppState,
     source: &Arc<Source>,
@@ -1278,6 +1294,8 @@ async fn reconcile_archive_change(
     *cursor = (index + 1) % pending.len();
     let change = pending[index]?;
     let channel = source.channel();
+    #[cfg(test)]
+    let readback = history_selection_readback(state, source);
     with_row_until(
         state,
         source,
@@ -1295,6 +1313,9 @@ async fn reconcile_archive_change(
                 // Record the checked durable result of an interrupted
                 // write alongside ordinary live and exact-replay success.
                 local.record_archive_selection(change.action, checked_at);
+                if let Some(readback) = &readback {
+                    readback.record(change.action, change.target, checked_at);
+                }
             }
             selected
                 .ok()
@@ -1354,20 +1375,20 @@ async fn turn_exact(
             expected: None,
         }
     };
-    if let Some(root) = suspended.as_ref().filter(|root| {
-        root.belongs_to(&page, sweep.next_entry) && root.work.action == planned.request.action()
+    if let Some(saved) = suspended.as_ref().filter(|saved| {
+        saved.belongs_to(&page, sweep.next_entry) && saved.work.action == planned.request.action()
     }) {
-        let reusable = root.can_resume(&page, sweep.next_entry, &planned, now);
-        let mut root = suspended.take().expect("matched suspended root");
+        let reusable = saved.can_resume(&page, sweep.next_entry, &planned, now);
+        let mut saved = suspended.take().expect("matched suspended original");
         if reusable {
-            root.work.deadline = root.work.deadline.min(deadline);
-            root.work.resumed = true;
+            saved.work.deadline = saved.work.deadline.min(deadline);
+            saved.work.resumed = true;
             #[cfg(test)]
             eprintln!(
-                "chat history resumed exact staged root {:?}",
-                root.work.action
+                "chat history resumed exact staged original {:?}",
+                saved.work.action
             );
-            *parked = Some(root.work);
+            *parked = Some(saved.work);
             return resume_entry(state, source, parked, suspended)
                 .await
                 .and_then(|outcome| finish_replay(sweep, parked.take(), suspended, outcome));
@@ -1465,32 +1486,76 @@ fn finish_replay(
 ) -> Option<ActionId> {
     let missing = matches!(&outcome, ReplayOutcome::Missing(..));
     let prior_entry = sweep.next_entry;
+    let requested = if missing {
+        sweep
+            .ancestry
+            .as_ref()
+            .and_then(|walk| walk.stack.last())
+            .map(|planned| planned.request.action())
+            .or_else(|| sweep.page.as_ref()?.action_at(prior_entry))
+    } else {
+        None
+    };
     let notice = sweep.observe_replay(outcome);
-    retire_consumed_root(sweep, prior_entry, suspended);
-    if !missing || suspended.is_some() || sweep.next_entry != prior_entry {
+    retire_consumed_stage(sweep, prior_entry, suspended);
+    if sweep.next_entry != prior_entry {
         return notice;
     }
-    let (Some(mut work), Some(page), Some(ancestry)) =
-        (work, sweep.page.as_ref(), sweep.ancestry.as_ref())
-    else {
+    let (Some(requested), Some(mut work), Some(page), Some(ancestry)) = (
+        requested,
+        work,
+        sweep.page.as_ref(),
+        sweep.ancestry.as_ref(),
+    ) else {
         return notice;
     };
-    if page.action_at(prior_entry) != Some(work.action) {
+    work.deadline = work.deadline.min(ancestry.deadline);
+    let now = SystemClock.monotonic_ms();
+    if !may_suspend_original(
+        suspended.as_ref().map(|old| (&old.page, old.entry)),
+        page,
+        prior_entry,
+        requested,
+        work.action,
+        work.deadline,
+        now,
+    ) {
         return notice;
     }
-    work.deadline = work.deadline.min(ancestry.deadline);
-    let held = SuspendedRoot {
+    let held = SuspendedOriginal {
         page: Arc::downgrade(page),
         entry: prior_entry,
         work,
     };
-    if held.is_current(SystemClock.monotonic_ms()) {
-        *suspended = Some(Box::new(held));
+    // Reuse the next child on the way back up the walk. This can leave an
+    // older child to refetch. It never adds a second suspended stage or
+    // takes a slot from a different page or offered entry.
+    if held.is_current(now) {
+        match suspended {
+            Some(slot) => **slot = held,
+            None => *suspended = Some(Box::new(held)),
+        }
     }
     notice
 }
 
-fn retire_consumed_root(sweep: &PeerSweep, entry: usize, suspended: &mut Suspended) {
+fn may_suspend_original<P>(
+    previous: Option<(&std::sync::Weak<P>, usize)>,
+    page: &Arc<P>,
+    entry: usize,
+    requested: ActionId,
+    staged: ActionId,
+    stage_deadline: u64,
+    now: u64,
+) -> bool {
+    requested == staged
+        && now < stage_deadline
+        && previous.is_none_or(|(held_page, held_entry)| {
+            held_entry == entry && std::ptr::eq(held_page.as_ptr(), Arc::as_ptr(page))
+        })
+}
+
+fn retire_consumed_stage(sweep: &PeerSweep, entry: usize, suspended: &mut Suspended) {
     if sweep.next_entry != entry
         && suspended
             .as_ref()
@@ -2253,15 +2318,7 @@ async fn resume_entry(
     }
     let source = source.clone();
     #[cfg(test)]
-    let selection_readback = state
-        .native_text
-        .join_history_reply_probe
-        .lock()
-        .unwrap()
-        .as_ref()
-        .and_then(|probe| probe.selection.as_ref())
-        .filter(|observer| observer.is_for(source.member_work()))
-        .cloned();
+    let selection_readback = history_selection_readback(state, &source);
     let processing = tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         if SystemClock.monotonic_ms() >= work.deadline {
@@ -3214,5 +3271,87 @@ mod tests {
         assert_eq!(prefer_paid_archive_resume(0, None, &mut owe_exact), 0);
         assert_eq!(prefer_paid_archive_resume(0, Some(0), &mut owe_exact), 0);
         assert!(!owe_exact);
+    }
+
+    #[test]
+    fn history_retains_a_later_ancestor_stage_only_on_its_original_walk() {
+        use catcoms_rt::ManualClock;
+
+        let clock = ManualClock::new(7_000);
+        let page = Arc::new(());
+        let original_page = Arc::downgrade(&page);
+        let replacement_page = Arc::new(());
+        let entry = 3;
+        let delete = ActionId::from_bytes([1; 32]);
+        let edit = ActionId::from_bytes([2; 32]);
+        let delete_deadline = 15_000;
+        let edit_deadline = 22_000;
+        let retained = Some((&original_page, entry));
+        assert!(may_suspend_original(
+            retained,
+            &page,
+            entry,
+            edit,
+            edit,
+            edit_deadline,
+            clock.monotonic_ms()
+        ));
+        assert!(!may_suspend_original(
+            retained,
+            &replacement_page,
+            entry,
+            edit,
+            edit,
+            edit_deadline,
+            clock.monotonic_ms()
+        ));
+        assert!(!may_suspend_original(
+            retained,
+            &page,
+            entry + 1,
+            edit,
+            edit,
+            edit_deadline,
+            clock.monotonic_ms()
+        ));
+        assert!(!may_suspend_original(
+            retained,
+            &page,
+            entry,
+            delete,
+            edit,
+            edit_deadline,
+            clock.monotonic_ms()
+        ));
+
+        clock.advance_ms(9_000);
+        assert!(!may_suspend_original(
+            retained,
+            &page,
+            entry,
+            delete,
+            delete,
+            delete_deadline,
+            clock.monotonic_ms()
+        ));
+        assert!(may_suspend_original(
+            retained,
+            &page,
+            entry,
+            edit,
+            edit,
+            edit_deadline,
+            clock.monotonic_ms()
+        ));
+        clock.advance_ms(6_000);
+        assert!(!may_suspend_original(
+            retained,
+            &page,
+            entry,
+            edit,
+            edit,
+            edit_deadline,
+            clock.monotonic_ms()
+        ));
     }
 }

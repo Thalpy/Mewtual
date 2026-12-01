@@ -6123,7 +6123,14 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     let page = prepared
         .open_history_response(&selection, response, &scope)
         .unwrap();
-    assert_eq!(page.data().unwrap().entries().len(), 7);
+    let own_outbox_offers: Vec<_> = page
+        .data()
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|entry| (entry.ordinal, entry.action))
+        .collect();
+    assert_eq!(own_outbox_offers.len(), 7);
     drop(page);
 
     let newcomer_work = joined_work(&new_state, id).await;
@@ -6252,8 +6259,19 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     let times = *selected_at.borrow();
     let progress = times.map(|time| time.is_some_and(|at| at < recovery_deadline));
     if !progress.iter().all(|covered| *covered) {
+        let outbox_progress: Vec<_> = own_outbox_offers
+            .iter()
+            .map(|&(ordinal, action)| {
+                (
+                    ordinal,
+                    action,
+                    newcomer_work.archive_selection_time(action),
+                )
+            })
+            .collect();
         eprintln!(
-            "automatic history deadline at {recovery_deadline} ms, signed selections {times:?}"
+            "automatic history row {:p} deadline at {recovery_deadline} ms, signed selections {times:?}, own outbox selections by ordinal {outbox_progress:?}",
+            Arc::as_ptr(&newcomer_work),
         );
         parked_live.release.notify_one();
         for state in [&member_state, &new_state] {

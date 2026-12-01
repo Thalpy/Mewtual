@@ -103,6 +103,10 @@ revalidate their full registration around the read. An archive miss leaves
 the original ancestor pending. Any outbox
 lookup that can settle an earlier WAL runs on the normal checked continuation.
 Selection still requires fresh native admission and a full durable proof.
+The native ancestry walk can retain one suspended staged original. A
+replacement must belong to the same paid inventory page and offered entry.
+Resumption still verifies the exact signed child and its original scope
+and deadline.
 The separate outbound governing slot leaves incoming per-peer and process
 limits shared with ordinary requests. The responder still checks the
 original request, governing proof and selected parent.

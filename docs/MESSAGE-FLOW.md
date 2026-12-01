@@ -55,7 +55,12 @@ the local outbox. The cached slice result is available after the registry
 recheck and remains scoped to the original reply and deadline. The final
 selector independently proves durable ancestry before writing.
 A busy or incomplete slice yields the same paid stage and its original
-deadline for the next turn. Catalogue maintenance backs off when it cannot acquire the row
+deadline for the next turn. When a verified original needs another
+ancestor, the worker can keep that original in its one suspended slot.
+It can replace an older stage from the same inventory page and entry.
+Resuming still requires the original signed bytes, scope and deadline.
+An older original may need a fresh checked fetch after this substitution.
+Catalogue maintenance backs off when it cannot acquire the row
 and continues any partial batch that made progress. The desktop worker
 rotates bounded turns through approved contacts. It reserves an archive
 change only after the durable dependency and exact record checks, just
