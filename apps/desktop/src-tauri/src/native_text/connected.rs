@@ -44,13 +44,14 @@ pub(super) struct Source {
     // Scheduling hint for this original worker pair. Only a checked empty
     // outbox sets it. Saved messages bypass this hint at the native resolver.
     publication_idle: AtomicBool,
-    // A coalesced gossip loss is only an ordering hint for this original
-    // worker. Nothing survives a row replacement or UI generation change.
-    history_loss: std::sync::Mutex<Option<(catcoms_rt::PeerId, u64)>>,
+    // Distinct gossip losses only reorder this original worker. Nothing
+    // survives a row replacement or UI generation change.
+    history_loss: std::sync::Mutex<history::HistoryLossHints>,
     _payment: NativeUiInvocationMetadata,
 }
 const _: () = assert!(
-    size_of::<Source>() + 2 * size_of::<usize>() <= NativeUiInvocationBudget::metadata_bytes()
+    size_of::<Source>() + 2 * size_of::<usize>() + history::LOSS_HINT_QUEUE_BYTES
+        <= NativeUiInvocationBudget::metadata_bytes()
 );
 
 /// Called after authenticated unlock or after publishing a native row.
@@ -266,7 +267,7 @@ impl Source {
             member_work: data.member_work.clone(),
             founder_join: founder_turn::FounderJoinWaiter::default(),
             publication_idle: AtomicBool::new(false),
-            history_loss: std::sync::Mutex::new(None),
+            history_loss: std::sync::Mutex::default(),
             _payment: payment.take()?,
         })
     }
@@ -276,7 +277,7 @@ impl Source {
             return;
         }
         if let Ok(mut loss) = self.history_loss.lock() {
-            *loss = Some((peer, SystemClock.monotonic_ms()));
+            loss.observe(peer, SystemClock.monotonic_ms());
         }
     }
 

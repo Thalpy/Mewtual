@@ -167,9 +167,11 @@ own outbox. Once the lane has been bound, publication and Discovery use
 their full proof paths. Cold recovery and publication checkpointing also
 keep their full storage checks.
 
-On a native gossip drop the receiver can retain one signed transport
-publisher as a short-lived scheduling hint for the original joined
-worker. The publisher may differ from the signed message author.
+On a native gossip drop the original joined worker retains bounded
+scheduling hints for distinct authenticated transport publishers.
+The publisher may differ from the signed message author. Repeated hints
+keep the first arrival time. At capacity the queue preserves pending
+hints, and an unapproved publisher can never take a turn.
 The hint only reorders an already due own-outbox request to a currently
 approved contact and leaves an ordinary discovery turn owed afterward.
 The same original route, proof, payment and retry bounds still apply.

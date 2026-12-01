@@ -198,6 +198,56 @@ fn prefer_paid_archive_resume(
     }
 }
 
+type HistoryLossHint = (PeerId, u64);
+pub(super) const LOSS_HINT_QUEUE_BYTES: usize =
+    MAX_NATIVE_HISTORY_PEERS * size_of::<HistoryLossHint>();
+
+#[derive(Default)]
+pub(super) struct HistoryLossHints {
+    pending: VecDeque<HistoryLossHint>,
+}
+
+impl HistoryLossHints {
+    pub(super) fn observe(&mut self, publisher: PeerId, now: u64) {
+        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS
+            || self.pending.iter().any(|(peer, _)| *peer == publisher)
+        {
+            return;
+        }
+        // One fixed allocation follows the original paid worker. Repeats
+        // keep their first arrival time and cannot displace other peers.
+        if self.pending.capacity() == 0 {
+            self.pending = VecDeque::with_capacity(MAX_NATIVE_HISTORY_PEERS);
+        }
+        self.pending.push_back((publisher, now));
+    }
+
+    fn schedule<T>(
+        &mut self,
+        peers: &VecDeque<PeerSweep>,
+        now: u64,
+        can_open_page: bool,
+        candidates: &[PeerId],
+        schedule: impl FnOnce(&mut Option<HistoryLossHint>) -> T,
+    ) -> (T, Option<HistoryLossHint>) {
+        self.pending.retain(|(peer, observed)| {
+            now.saturating_sub(*observed) < RESCAN_MS || candidates.contains(peer)
+        });
+        let index = self.pending.iter().position(|(publisher, _)| {
+            eligible_loss_discovery(peers, now, can_open_page, candidates, *publisher).is_some()
+        });
+        let mut nominated = index.map(|index| self.pending[index]);
+        // Both early and normal turns see the same oldest eligible hint.
+        // An aged eligible hint can wait for its normal turn without a
+        // newer hint overtaking it before maintenance.
+        let result = schedule(&mut nominated);
+        let consumed = index
+            .filter(|_| nominated.is_none())
+            .and_then(|index| self.pending.remove(index));
+        (result, consumed)
+    }
+}
+
 /// One hinted own-outbox turn may overtake the ordinary discovery queue.
 /// A normal Discovery turn is then owed even if losses keep arriving.
 fn prefer_loss_discovery(
@@ -216,7 +266,7 @@ fn prefer_loss_discovery(
         return (ordinary, false);
     };
     // A busy inventory or an exact replay can outlast one rescan interval.
-    // Keep the single hint for a current candidate until it has a normally
+    // Keep a hint for a current candidate until it has a normally
     // eligible discovery turn. This turn drops an aged hint when its
     // publisher is absent from the current candidates.
     if now.saturating_sub(observed) >= RESCAN_MS && !candidates.contains(&publisher) {
@@ -850,21 +900,17 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             &mut owe_maintenance_after_loss,
         ) && !retry_ready
         {
-            source.history_loss.lock().ok().and_then(|mut hint| {
+            source.history_loss.lock().ok().and_then(|mut hints| {
+                let (selected, _noted) =
+                    hints.schedule(&peers, now, can_open_page, &candidates, |hint| {
+                        take_loss_before_maintenance(
+                            &peers, now, can_open_page, &candidates, hint,
+                            &mut owe_ordinary_discovery, &mut exact_turns,
+                        )
+                    });
+                drop(hints);
                 #[cfg(test)]
-                let noted = *hint;
-                let selected = take_loss_before_maintenance(
-                    &peers,
-                    now,
-                    can_open_page,
-                    &candidates,
-                    &mut hint,
-                    &mut owe_ordinary_discovery,
-                    &mut exact_turns,
-                );
-                drop(hint);
-                #[cfg(test)]
-                if let (Some(_), Some((peer, observed))) = (selected, noted) {
+                if let (Some(_), Some((peer, observed))) = (selected, _noted) {
                     eprintln!(
                         "chat history row {:p} took a loss hint for {peer:?} before maintenance at age {} ms",
                         Arc::as_ptr(source.member_work()),
@@ -989,32 +1035,27 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 }) {
                     owe_ordinary_discovery = retry != index;
                     index = retry;
-                } else if let Ok(mut hint) = source.history_loss.lock() {
+                } else if let Ok(mut hints) = source.history_loss.lock() {
+                    let (next, _resolved) =
+                        hints.schedule(&peers, now, can_open_page, &candidates, |hint| {
+                            prefer_loss_discovery(
+                                index,
+                                &peers,
+                                now,
+                                can_open_page,
+                                &candidates,
+                                hint,
+                                &mut owe_ordinary_discovery,
+                            )
+                        });
+                    (index, nominated_loss) = next;
+                    drop(hints);
                     #[cfg(test)]
-                    let noted = *hint;
-                    (index, nominated_loss) = prefer_loss_discovery(
-                        index,
-                        &peers,
-                        now,
-                        can_open_page,
-                        &candidates,
-                        &mut hint,
-                        &mut owe_ordinary_discovery,
-                    );
-                    #[cfg(test)]
-                    let resolved = noted.filter(|_| hint.is_none());
-                    drop(hint);
-                    #[cfg(test)]
-                    if let Some((peer, observed)) = resolved {
+                    if let Some((peer, observed)) = _resolved {
                         let age = now.saturating_sub(observed);
                         eprintln!(
-                            "chat history row {:p} loss hint for {peer:?} at age {age} ms was {}",
+                            "chat history row {:p} selected loss hint for {peer:?} at age {age} ms",
                             Arc::as_ptr(source.member_work()),
-                            if candidates.contains(&peer) {
-                                "selected"
-                            } else {
-                                "expired without current approval"
-                            },
                         );
                     }
                 }
@@ -2583,6 +2624,76 @@ mod tests {
         let mut review = ReviewPollSchedule::new(now);
         assert_eq!(review.start(now, true), Some(false));
         assert!(!owe_maintenance);
+    }
+
+    #[test]
+    fn distinct_loss_hints_get_their_own_turns_with_an_ordinary_turn_between() {
+        let peer = PeerId::from_u64;
+        let mut hints = HistoryLossHints::default();
+        hints.observe(peer(9), 4); // A publisher without a current contact grant.
+        hints.observe(peer(2), 5);
+        hints.observe(peer(3), 6);
+        hints.observe(peer(2), 7);
+        let peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(3), false),
+            PeerSweep::new(peer(2), true),
+            PeerSweep::new(peer(2), false),
+        ]);
+        let candidates = [peer(1), peer(2), peer(3)];
+        let mut owe = false;
+        let mut select = || {
+            hints.schedule(&peers, 8, true, &candidates, |hint| {
+                prefer_loss_discovery(0, &peers, 8, true, &candidates, hint, &mut owe)
+            })
+        };
+        assert_eq!(select(), ((3, true), Some((peer(2), 5))));
+        assert_eq!(select(), ((0, false), None));
+        assert_eq!(select(), ((1, true), Some((peer(3), 6))));
+        assert_eq!(hints.pending, [(peer(9), 4)]);
+    }
+
+    #[test]
+    fn a_fresh_loss_cannot_overtake_an_aged_eligible_loss_before_maintenance() {
+        let peer = PeerId::from_u64;
+        let now = RESCAN_MS;
+        let mut hints = HistoryLossHints::default();
+        hints.observe(peer(9), 0); // Stale and absent from the complete roster.
+        hints.observe(peer(2), 0);
+        hints.observe(peer(3), now);
+        let peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+            PeerSweep::new(peer(3), false),
+        ]);
+        let candidates = [peer(1), peer(2), peer(3)];
+        let mut owe = false;
+        let mut exact = 0;
+        let early = hints.schedule(&peers, now, true, &candidates, |hint| {
+            take_loss_before_maintenance(&peers, now, true, &candidates, hint, &mut owe, &mut exact)
+        });
+        assert_eq!(early, (None, None));
+        assert_eq!(hints.pending, [(peer(2), 0), (peer(3), now)]);
+        let ordinary = hints.schedule(&peers, now, true, &candidates, |hint| {
+            prefer_loss_discovery(0, &peers, now, true, &candidates, hint, &mut owe)
+        });
+        assert_eq!(ordinary, ((1, true), Some((peer(2), 0))));
+        assert_eq!(hints.pending, [(peer(3), now)]);
+    }
+
+    #[test]
+    fn history_loss_queue_preserves_pending_hints_at_capacity() {
+        let mut hints = HistoryLossHints::default();
+        for seed in 1..=MAX_NATIVE_HISTORY_PEERS as u64 {
+            hints.observe(PeerId::from_u64(seed), seed);
+        }
+        let first = hints.pending.front().copied();
+        let last = hints.pending.back().copied();
+        hints.observe(PeerId::from_u64(1), 1000);
+        hints.observe(PeerId::from_u64(1000), 1000);
+        assert_eq!(hints.pending.len(), MAX_NATIVE_HISTORY_PEERS);
+        assert_eq!(hints.pending.front().copied(), first);
+        assert_eq!(hints.pending.back().copied(), last);
     }
 
     #[test]
