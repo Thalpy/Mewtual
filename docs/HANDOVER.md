@@ -45,7 +45,21 @@ The 49-holder scheduling tests passed with the repository's manual
 clock in an isolated harness. The complete native and scale gates on
 the combined revision are still required. Chat V2 remains disabled.
 
+The focused Windows run at `5c98cf68` passed the founder archive,
+exact removal and replacement rejoin cases. The held-post case had
+already found the selected signed original when a second test read
+for the audit digest returned Cancelled. The two audit fixtures now
+read the Admission and signature-bearing digest together through
+the existing timed archive observer. The corrected held-post and
+founder archive cases passed on Windows in 96 and 156 seconds.
+
 ## Native Text Chat V2 recovery under contention
+
+The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
+standard test profile. All vaults verified the governing history and
+signed common parent. Both partitions selected their own changes and
+recovered all missing operations through the two restarted holders.
+Each holder verified the full archive after reopening alone.
 
 The local Windows 50-member run at `e69c191c` enrolled all members and
 verified epoch 49 on the oldest member. The second member received six

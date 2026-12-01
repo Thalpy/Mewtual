@@ -78,15 +78,10 @@ async fn native_text_founder_checks_a_connected_holder_for_the_selected_removal(
     let action = author
         .save("send_message", 2, json!({"text": message, "replyTo": null}))
         .await;
-    let original = holder.await_original("holder", "unseen post", action).await;
-    assert_eq!(hex::encode(original.0.as_bytes()), admission);
-    let original_digest = holder
-        .inspect_joined(move |prepared, row, channel, scope| {
-            prepared.selected_archive_original_digest_for_test(&row, channel, action, &scope)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let (author_admission, original_digest) = holder
+        .await_original_with_digest("holder", "unseen post", action, OriginalDigestKind::Audit)
+        .await;
+    assert_eq!(hex::encode(author_admission.as_bytes()), admission);
     author.close().await;
     wait_for_first_add_vault_release(&founder_path).await;
 

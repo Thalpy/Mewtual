@@ -221,20 +221,15 @@ async fn edit_then_delete(
 }
 
 async fn original(holder: &Desktop, action: ActionId, admission: OwnerFactId) -> String {
-    assert_eq!(
-        holder
-            .await_original("holder", "exact original", action)
-            .await
-            .0,
-        admission
-    );
-    let digest = holder
-        .inspect_joined(move |prepared, row, channel, scope| {
-            prepared.selected_archive_original_digest_for_test(&row, channel, action, &scope)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+    let (selected_admission, digest) = holder
+        .await_original_with_digest(
+            "holder",
+            "exact original",
+            action,
+            OriginalDigestKind::Audit,
+        )
+        .await;
+    assert_eq!(selected_admission, admission);
     hex::encode(digest)
 }
 

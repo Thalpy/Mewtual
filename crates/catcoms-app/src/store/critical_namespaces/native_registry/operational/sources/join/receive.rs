@@ -1092,22 +1092,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         )
     }
 
-    /// The held-review audit reports the archive format's signature-bearing
-    /// digest rather than the raw-byte hash used by the bridge fixture.
+    /// Read the Admission and signature-bearing digest used by the audit
+    /// from the same checked archive original.
     #[cfg(feature = "native-chat-test-hooks")]
-    pub fn selected_archive_original_digest_for_test(
+    pub fn selected_archive_audit_original_for_test(
         self,
         selection: &NativeTextJoinedRowSelection,
         channel: u128,
         action: ActionId,
         caller: &RequestCancellation,
-    ) -> Result<Option<[u8; 32]>, V2MemberSaveRefusal> {
+    ) -> Result<Option<(OwnerFactId, [u8; 32])>, V2MemberSaveRefusal> {
         self.map_selected_archive_original_for_test(
             selection,
             channel,
             action,
             caller,
-            |_, original| *original.original_digest().as_bytes(),
+            |admission, original| (admission, *original.original_digest().as_bytes()),
         )
     }
 

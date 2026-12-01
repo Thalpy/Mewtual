@@ -17,6 +17,12 @@ mod scale;
 type Original = (OwnerFactId, [u8; 32]);
 type OriginalObservation = Result<Option<Original>, V2MemberSaveRefusal>;
 
+#[derive(Clone, Copy)]
+enum OriginalDigestKind {
+    RawBytes,
+    Audit,
+}
+
 struct ArmedGoverningReadback {
     original: std::sync::Weak<server_table::NativeMemberWork>,
     readback: oneshot::Receiver<server_table::GoverningReadbackProof>,
@@ -534,17 +540,44 @@ impl Desktop {
         &self,
         id: ActionId,
     ) -> Result<Option<Original>, catcoms_app::store::V2MemberSaveRefusal> {
+        self.selected_with_digest(id, OriginalDigestKind::RawBytes)
+            .await
+    }
+
+    async fn selected_with_digest(
+        &self,
+        id: ActionId,
+        digest: OriginalDigestKind,
+    ) -> OriginalObservation {
         self.inspect_joined(move |prepared, row, channel, scope| {
             if prepared.is_capture_busy_cached() {
                 return Err(catcoms_app::store::V2MemberSaveRefusal::Busy);
             }
-            prepared.selected_archive_original_for_test(&row, channel, id, &scope)
+            match digest {
+                OriginalDigestKind::RawBytes => {
+                    prepared.selected_archive_original_for_test(&row, channel, id, &scope)
+                }
+                OriginalDigestKind::Audit => {
+                    prepared.selected_archive_audit_original_for_test(&row, channel, id, &scope)
+                }
+            }
         })
         .await
     }
 
     async fn await_original(&self, recipient: &str, operation: &str, id: ActionId) -> Original {
-        self.wait_for_original(id)
+        self.await_original_with_digest(recipient, operation, id, OriginalDigestKind::RawBytes)
+            .await
+    }
+
+    async fn await_original_with_digest(
+        &self,
+        recipient: &str,
+        operation: &str,
+        id: ActionId,
+        digest: OriginalDigestKind,
+    ) -> Original {
+        self.wait_for_original(id, digest)
             .await
             .unwrap_or_else(|last_observation| {
                 panic!(
@@ -557,6 +590,7 @@ impl Desktop {
     async fn wait_for_original(
         &self,
         id: ActionId,
+        digest: OriginalDigestKind,
     ) -> Result<Original, Option<OriginalObservation>> {
         let began = SystemClock.monotonic_ms();
         let cutoff = began.saturating_add(LOCAL_SELECTION.as_millis() as u64);
@@ -568,7 +602,7 @@ impl Desktop {
         let selected = timeout(LOCAL_SELECTION, async {
             original_work = Some(joined_work(&state, row_id).await);
             loop {
-                match self.selected(id).await {
+                match self.selected_with_digest(id, digest).await {
                     Ok(Some(selected)) => return (selected, SystemClock.monotonic_ms()),
                     other => last_observation = Some(other),
                 }
@@ -603,7 +637,7 @@ impl Desktop {
                     return Ok(original);
                 }
                 loop {
-                    match self.selected(id).await {
+                    match self.selected_with_digest(id, digest).await {
                         Ok(Some(original)) => {
                             return if Arc::ptr_eq(&work, &joined_work(&state, row_id).await) {
                                 Ok(original)
