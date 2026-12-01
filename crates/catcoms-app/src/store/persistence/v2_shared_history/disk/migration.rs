@@ -2,6 +2,7 @@
 //! observation of the original disk, never a write or selection capability.
 use super::*;
 use catcoms_replication::chat::Body;
+use catcoms_storage::kept::CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES;
 use std::collections::BTreeSet;
 
 #[cfg(test)]
@@ -37,6 +38,37 @@ struct MigrationOriginal {
 }
 
 const _: () = assert!(std::mem::size_of::<MigrationOriginal>() <= 256);
+
+const CLAIM_PAYLOAD_BYTES: usize = 64;
+const _: () = assert!(CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES == CLAIM_PAYLOAD_BYTES + 32);
+
+/// Authentication of an earlier complete frame uses the same scope key
+/// even after its registry and census commitments have changed.
+pub(in crate::store::persistence) struct MigrationClaimFrame {
+    bytes: [u8; CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES],
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl MigrationClaimFrame {
+    pub(in crate::store::persistence) fn bytes(&self) -> &[u8; CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES] {
+        &self.bytes
+    }
+
+    pub(in crate::store::persistence) fn authenticates(
+        &self,
+        previous: &[u8; CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES],
+    ) -> bool {
+        // BLAKE3's Hash equality compares a 32-byte tag in constant time.
+        claim_tag(&self.key, &previous[..CLAIM_PAYLOAD_BYTES]).eq(&previous[CLAIM_PAYLOAD_BYTES..])
+    }
+}
+
+fn claim_tag(key: &[u8; 32], payload: &[u8]) -> blake3::Hash {
+    blake3::Hasher::new_keyed(key)
+        .update(b"complete archive migration claim\0")
+        .update(payload)
+        .finalize()
+}
 
 /// One exact, paid ciphertext for a separate archive writer. The bundle
 /// grants neither membership nor authority to select the target archive.
@@ -235,29 +267,38 @@ impl SharedHistoryDisk {
         })
     }
 
-    /// Bind an inert staging claim to the original retained ID8 disk, a
-    /// completed census, and the exact native A1 source frames. Deterministic
-    /// bytes let a restarted owner finish a torn prefix of this same claim.
-    pub(in crate::store::persistence) fn migration_claim_commitment(
+    /// Bind an inert claim to the original retained ID8 disk, a completed
+    /// census and the exact native A1 source frames. Its two fields are keyed
+    /// commitments, so the frame contains no unkeyed registry or census digest.
+    pub(in crate::store::persistence) fn migration_claim_frame(
         &self,
         key: &[u8; 32],
         census: &SharedHistoryMigrationCensus,
         registry: [u8; 32],
-    ) -> Result<[u8; 32], AppError> {
+    ) -> Result<MigrationClaimFrame, AppError> {
         self.require_migration_census(census)?;
         self.require_key(key)?;
         self.require_clean_relay()?;
         let digest = census.completed_digest().ok_or_else(refused)?;
-        let claim_key = Zeroizing::new(blake3::derive_key(
-            "catcoms/chat-v2/archive-migration-claim-key/v1",
-            key,
+        let key = Zeroizing::new(blake3::derive_key(
+            "catcoms/chat-v2/archive-migration-claim-key/v2",
+            &*self.scope.key(key),
         ));
-        let mut hash = blake3::Hasher::new_keyed(&claim_key);
-        hash.update(&self.scope.id());
-        hash.update(&registry);
-        hash.update(&digest);
+        let mut bytes = [0; CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES];
+        for (field, (label, original)) in bytes[..CLAIM_PAYLOAD_BYTES]
+            .chunks_exact_mut(32)
+            .zip([(b"registry\0" as &[u8], registry), (b"census\0", digest)])
+        {
+            let digest = blake3::Hasher::new_keyed(&key)
+                .update(label)
+                .update(&original)
+                .finalize();
+            field.copy_from_slice(digest.as_bytes());
+        }
+        let tag = claim_tag(&key, &bytes[..CLAIM_PAYLOAD_BYTES]);
+        bytes[CLAIM_PAYLOAD_BYTES..].copy_from_slice(tag.as_bytes());
         self.require_clean_relay()?;
-        Ok(*hash.finalize().as_bytes())
+        Ok(MigrationClaimFrame { bytes, key })
     }
 
     fn require_migration_census(

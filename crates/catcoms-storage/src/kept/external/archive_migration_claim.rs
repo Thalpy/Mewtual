@@ -3,10 +3,12 @@
 use super::*;
 use std::io::{Read, Write};
 
-pub const CHAT_ARCHIVE_MIGRATION_CLAIM: &str = "chat-v2-archive-migration-v1.claim";
+pub const CHAT_ARCHIVE_MIGRATION_CLAIM: &str = "chat-v2-archive-migration-v2.claim";
+pub const CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES: usize = 96;
+const ARCHIVE_SHADOW: &str = "chat-v2-archive-migration-v2.shadow";
 #[cfg(target_os = "linux")]
-const RETIRED_PREFIX: &str = "chat-v2-archive-migration-v1.retired";
-const CLAIM_BYTES: usize = 32;
+const RETIRED_CLAIM: &str = "chat-v2-archive-migration-v2.retired";
+const CLAIM_BYTES: usize = CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES;
 
 #[cfg(all(test, any(target_os = "linux", windows)))]
 mod tests;
@@ -21,33 +23,40 @@ struct ClaimFile {
     bytes: Vec<u8>,
 }
 
-/// Cover the exact authenticated commitment in the original held directory.
-/// A torn prefix is inert. Its name may be retired and created anew, but no
-/// bytes are ever written to the existing file. Mismatches are preserved.
+/// Cover the exact commitment in the caller's original held directory.
+/// A matching torn prefix or complete earlier claim authenticated by the
+/// caller can be retired while the shadow role is absent. Existing inodes
+/// are never written. A refused claim stays available for diagnosis.
 pub fn cover_chat_archive_migration_claim(
     vault: &File,
     expected: &[u8; CLAIM_BYTES],
+    authenticate_previous: impl Fn(&[u8; CLAIM_BYTES]) -> bool,
 ) -> io::Result<()> {
     if !vault.metadata()?.is_dir() {
         return Err(bad_claim());
     }
     // Check both names before retiring any old bytes. An unrecognized file
     // at either fixed role stops recovery.
-    let canonical = existing_claim(vault, CHAT_ARCHIVE_MIGRATION_CLAIM, expected)?;
+    let canonical = existing_claim(
+        vault,
+        CHAT_ARCHIVE_MIGRATION_CLAIM,
+        expected,
+        &authenticate_previous,
+    )?;
     #[cfg(target_os = "linux")]
-    settle_retired_prefix(vault, expected)?;
+    settle_retired_claim(vault, expected, &authenticate_previous)?;
     if let Some(canonical) = canonical {
-        if canonical.bytes.len() == CLAIM_BYTES {
+        if canonical.bytes.as_slice() == expected {
             sync_claim_file(&canonical.file)?;
             vault.sync_all()?;
             return require_claim(vault, canonical.identity, expected);
         }
-        // A matching short prefix is never authority. Retire that name
-        // through the same parent and let the fresh proof cover a new file.
-        retire_prefix(vault, canonical.identity, &canonical.bytes, expected)?;
+        require_no_shadow(vault)?;
+        retire_claim(vault, &canonical, expected, &authenticate_previous)?;
         drop(canonical);
         vault.sync_all()?;
     }
+    require_no_shadow(vault)?;
     let mut file = open_claim(vault, CHAT_ARCHIVE_MIGRATION_CLAIM, true)?;
     let identity = plain_single_link(&file)?;
     file.write_all(expected)?;
@@ -67,6 +76,7 @@ fn existing_claim(
     vault: &File,
     role: &str,
     expected: &[u8; CLAIM_BYTES],
+    authenticate_previous: &impl Fn(&[u8; CLAIM_BYTES]) -> bool,
 ) -> io::Result<Option<ClaimFile>> {
     let mut file = match open_claim(vault, role, false) {
         Ok(file) => file,
@@ -74,7 +84,9 @@ fn existing_claim(
         Err(error) => return Err(error),
     };
     let (identity, bytes) = read_claim(&mut file)?;
-    if !expected.starts_with(&bytes) {
+    if !expected.starts_with(&bytes)
+        && !<&[u8; CLAIM_BYTES]>::try_from(bytes.as_slice()).is_ok_and(authenticate_previous)
+    {
         return Err(bad_claim());
     }
     Ok(Some(ClaimFile {
@@ -159,66 +171,97 @@ fn open_claim(_vault: &File, _role: &str, _create: bool) -> io::Result<File> {
     Err(io::ErrorKind::Unsupported.into())
 }
 
+#[cfg(unix)]
+fn require_no_shadow(vault: &File) -> io::Result<()> {
+    match rustix::fs::statat(vault, ARCHIVE_SHADOW, rustix::fs::AtFlags::SYMLINK_NOFOLLOW) {
+        Err(rustix::io::Errno::NOENT) => Ok(()),
+        Ok(_) => Err(bad_claim()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+#[cfg(windows)]
+fn require_no_shadow(vault: &File) -> io::Result<()> {
+    use fs_at::os::windows::OpenOptionsExt;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    match fs_at::OpenOptions::default()
+        .desired_access(FILE_READ_ATTRIBUTES)
+        .open_path_at(vault, ARCHIVE_SHADOW)
+    {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(_) => Err(bad_claim()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn require_no_shadow(_vault: &File) -> io::Result<()> {
+    Err(io::ErrorKind::Unsupported.into())
+}
+
 #[cfg(target_os = "linux")]
-fn retire_prefix(
+fn retire_claim(
     vault: &File,
-    identity: SessionId,
-    bytes: &[u8],
+    canonical: &ClaimFile,
     expected: &[u8; CLAIM_BYTES],
+    authenticate_previous: &impl Fn(&[u8; CLAIM_BYTES]) -> bool,
 ) -> io::Result<()> {
-    require_exact_prefix(vault, CHAT_ARCHIVE_MIGRATION_CLAIM, identity, bytes)?;
+    require_exact_claim(vault, CHAT_ARCHIVE_MIGRATION_CLAIM, canonical)?;
     // No-replace and a fixed second role preserve any file moved by a
     // concurrent name swap and bound restart residue to one named prefix.
     rustix::fs::renameat_with(
         vault,
         CHAT_ARCHIVE_MIGRATION_CLAIM,
         vault,
-        RETIRED_PREFIX,
+        RETIRED_CLAIM,
         rustix::fs::RenameFlags::NOREPLACE,
     )?;
-    require_exact_prefix(vault, RETIRED_PREFIX, identity, bytes)?;
+    require_exact_claim(vault, RETIRED_CLAIM, canonical)?;
     vault.sync_all()?;
-    settle_retired_prefix(vault, expected)
+    settle_retired_claim(vault, expected, authenticate_previous)
 }
 
 #[cfg(target_os = "linux")]
-fn settle_retired_prefix(vault: &File, expected: &[u8; CLAIM_BYTES]) -> io::Result<()> {
-    let Some(retired) = existing_claim(vault, RETIRED_PREFIX, expected)? else {
+fn settle_retired_claim(
+    vault: &File,
+    expected: &[u8; CLAIM_BYTES],
+    authenticate_previous: &impl Fn(&[u8; CLAIM_BYTES]) -> bool,
+) -> io::Result<()> {
+    let Some(retired) = existing_claim(vault, RETIRED_CLAIM, expected, authenticate_previous)?
+    else {
         return Ok(());
     };
-    if retired.bytes.len() == CLAIM_BYTES {
-        return Err(bad_claim());
-    }
-    require_exact_prefix(vault, RETIRED_PREFIX, retired.identity, &retired.bytes)?;
-    rustix::fs::unlinkat(vault, RETIRED_PREFIX, rustix::fs::AtFlags::empty())?;
+    require_no_shadow(vault)?;
+    require_exact_claim(vault, RETIRED_CLAIM, &retired)?;
+    rustix::fs::unlinkat(vault, RETIRED_CLAIM, rustix::fs::AtFlags::empty())?;
     vault.sync_all()?;
-    if existing_claim(vault, RETIRED_PREFIX, expected)?.is_some() {
+    if existing_claim(vault, RETIRED_CLAIM, expected, authenticate_previous)?.is_some() {
         return Err(bad_claim());
     }
     Ok(())
 }
 
 #[cfg(any(windows, target_os = "linux"))]
-fn require_exact_prefix(vault: &File, role: &str, id: SessionId, bytes: &[u8]) -> io::Result<()> {
+fn require_exact_claim(vault: &File, role: &str, original: &ClaimFile) -> io::Result<()> {
     let (found, current) = read_claim(&mut open_claim(vault, role, false)?)?;
-    if found != id || current != bytes {
+    if found != original.identity || current != original.bytes {
         return Err(bad_claim());
     }
     Ok(())
 }
 
 #[cfg(windows)]
-fn retire_prefix(
+fn retire_claim(
     vault: &File,
-    identity: SessionId,
-    bytes: &[u8],
+    canonical: &ClaimFile,
     _expected: &[u8; CLAIM_BYTES],
+    _authenticate_previous: &impl Fn(&[u8; CLAIM_BYTES]) -> bool,
 ) -> io::Result<()> {
-    require_exact_prefix(vault, CHAT_ARCHIVE_MIGRATION_CLAIM, identity, bytes)?;
+    require_exact_claim(vault, CHAT_ARCHIVE_MIGRATION_CLAIM, canonical)?;
     let retired = HeldFolder {
         dir: vault.try_clone()?,
     }
-    .remove_session(CHAT_ARCHIVE_MIGRATION_CLAIM, identity)?;
+    .remove_session(CHAT_ARCHIVE_MIGRATION_CLAIM, canonical.identity)?;
     if !matches!(retired, Verified::Removed { .. }) {
         return Err(bad_claim());
     }
@@ -226,11 +269,11 @@ fn retire_prefix(
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn retire_prefix(
+fn retire_claim(
     _vault: &File,
-    _identity: SessionId,
-    _bytes: &[u8],
+    _canonical: &ClaimFile,
     _expected: &[u8; CLAIM_BYTES],
+    _authenticate_previous: &impl Fn(&[u8; CLAIM_BYTES]) -> bool,
 ) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }

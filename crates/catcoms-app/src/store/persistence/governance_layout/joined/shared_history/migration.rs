@@ -20,12 +20,14 @@ impl ServerStore {
             for frame in [origin.catalog(), origin.index(), origin.marker()] {
                 hash.update(blake3::hash(frame).as_bytes());
             }
-            let claim =
-                disk.migration_claim_commitment(key, census, *hash.finalize().as_bytes())?;
+            let claim = disk.migration_claim_frame(key, census, *hash.finalize().as_bytes())?;
             let _lease = self._session.retain_for_physical_work();
             let vault = origin.held_migration_vault(self)?;
             require_current()?;
-            cover_chat_archive_migration_claim(vault, &claim).map_err(io)?;
+            cover_chat_archive_migration_claim(vault, claim.bytes(), |previous| {
+                claim.authenticates(previous)
+            })
+            .map_err(io)?;
             require_current()
         })
     }

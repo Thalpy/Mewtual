@@ -150,21 +150,28 @@ same bundle bytes and range links after cold recovery. The copying
 worker's placement, physical capacity accounting, and archive selection
 still need their own implementation.
 
-The App can cover `chat-v2-archive-migration-v1.claim` at the root of
-the established A1 vault. Its deterministic 32-byte keyed commitment binds
-the exact held A1 registry frames and completed census. The claim
-affects neither the original catalog nor the ID8 directory. A new
-owner can reauthenticate the A1 row and rebuild the census before
-retiring a matching torn prefix and creating the commitment afresh.
-A mismatched or hard-linked file remains untouched. The held vault
-directory supplies the destination. The claim can remain after
-cancellation or source retirement. Linux uses one fixed
-`chat-v2-archive-migration-v1.retired` leaf to resume an interrupted
-prefix retirement. Windows retires the checked name through its file
-handle. The vault session serializes App writers. Concurrent local
+The App can cover `chat-v2-archive-migration-v2.claim` at the root of
+the established A1 vault. Its 96-byte frame contains two private keyed
+commitments, one to the exact held registry frames and one to the
+completed census. A separate tag authenticates the commitments under
+the archive scope. A fresh owner can recognize an earlier complete
+claim after new messages have changed the census. It can replace that
+claim or a matching torn prefix while the reserved shadow role is
+absent. An unknown short prefix, unknown tag, linked file, or existing
+shadow output prevents replacement. The v1 experimental leaf is
+preserved. The original catalog and all ID8 files stay selected.
+If the census changes after a partial write has reached the old census
+field, the shorter old frame may no longer match the fresh frame.
+That case preserves the shorter file and needs a durable ownership
+proof established before the partial write can occur.
+
+The claim can remain after cancellation or source retirement. Linux
+uses one fixed `chat-v2-archive-migration-v2.retired` leaf to resume an
+interrupted retirement. Windows retires the checked name through its
+file handle. The vault session serializes App writers. Concurrent local
 mutation can still interfere with a reserved name between checks.
 Mounted recovery coverage uses the current binary. Real predecessor
-acceptance, retirement of a stale complete claim, and production
+acceptance, retirement of an actual staged archive, and production
 shadow recovery and selection remain open.
 
 ### Initial storage implementation

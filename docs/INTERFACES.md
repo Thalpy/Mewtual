@@ -28,7 +28,9 @@ migration claim. It requires a completed census and uses the held
 encrypted Current, native Index, and registry marker. Repeating the
 call after opening the vault and rebuilding the census can retire a
 matching torn prefix and create the full commitment in a new file.
-A different claim or a hard-linked file is preserved and refused.
+A freshly verified census can also replace an authenticated older
+claim in the same scope while the shadow directory is absent. Unknown
+or hard-linked files and existing shadow output hold that replacement.
 A cancelled or stale result can leave a covered claim on disk.
 
 Native Chat V2 Found reports the one-server limit when the selected

@@ -3,6 +3,8 @@ use super::*;
 use crate::store::persistence::v2_text::private_index::SharedArchiveIndexValueData;
 use catcoms_crypto::DeviceKeypair;
 use catcoms_storage::acquire_vault_session;
+#[cfg(any(windows, target_os = "linux"))]
+use catcoms_storage::kept::{cover_chat_archive_migration_claim, CHAT_ARCHIVE_MIGRATION_CLAIM};
 use rand_chacha::ChaCha20Rng;
 use rand_core::SeedableRng;
 
@@ -140,20 +142,22 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     }
     assert_eq!(census.completed_digest(), Some(digest));
     let claim = disk
-        .migration_claim_commitment(&KEY, &census, [114; 32])
+        .migration_claim_frame(&KEY, &census, [114; 32])
         .unwrap();
     assert_eq!(
-        disk.migration_claim_commitment(&KEY, &census, [114; 32])
-            .unwrap(),
-        claim
+        disk.migration_claim_frame(&KEY, &census, [114; 32])
+            .unwrap()
+            .bytes(),
+        claim.bytes()
     );
     assert_ne!(
-        disk.migration_claim_commitment(&KEY, &census, [115; 32])
-            .unwrap(),
-        claim
+        disk.migration_claim_frame(&KEY, &census, [115; 32])
+            .unwrap()
+            .bytes(),
+        claim.bytes()
     );
     assert!(other
-        .migration_claim_commitment(&KEY, &census, [114; 32])
+        .migration_claim_frame(&KEY, &census, [114; 32])
         .is_err());
 
     let reopen = |ordinal| {
@@ -284,6 +288,13 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     }
     assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 20);
 
+    #[cfg(any(windows, target_os = "linux"))]
+    let vault = crate::store::persistence::open_archive_directory(directory.path()).unwrap();
+    #[cfg(any(windows, target_os = "linux"))]
+    cover_chat_archive_migration_claim(&vault, claim.bytes(), |previous| {
+        claim.authenticates(previous)
+    })
+    .unwrap();
     let added = original(&scope, 112);
     let (selected, bundle) = encode(&scope, &added, admission, &mut rng);
     disk.prepare_save(
@@ -300,8 +311,74 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     assert!(census.completed_digest().is_none());
     assert!(reopen(0).is_err());
     assert!(disk
-        .migration_claim_commitment(&KEY, &census, [114; 32])
+        .migration_claim_frame(&KEY, &census, [114; 32])
         .is_err());
     assert!(step(&disk, census).is_err());
     assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 22);
+
+    // An actual signed save invalidates the old census. A fresh owner can
+    // authenticate the old complete metadata without replaying its source
+    // or changing either archive. A forged frame cannot be retired.
+    let fresh_disk = owner(SharedHistoryDiskQuota::native());
+    let current = step(&fresh_disk, begin(&fresh_disk).unwrap()).unwrap();
+    let current = step(&fresh_disk, current).unwrap();
+    assert_eq!(current.progress(), (11, 11));
+    assert!(current
+        .records
+        .iter()
+        .any(|record| record.selected == selected));
+    let updated = fresh_disk
+        .migration_claim_frame(&KEY, &current, [114; 32])
+        .unwrap();
+    assert_ne!(updated.bytes(), claim.bytes());
+    assert!(updated.authenticates(claim.bytes()));
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        let metapath = directory.path().join(CHAT_ARCHIVE_MIGRATION_CLAIM);
+        let stale_prefix = &claim.bytes()[..48];
+        assert!(!updated.bytes().starts_with(stale_prefix));
+        std::fs::write(&metapath, stale_prefix).unwrap();
+        assert!(
+            cover_chat_archive_migration_claim(&vault, updated.bytes(), |previous| {
+                updated.authenticates(previous)
+            })
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&metapath).unwrap().as_slice(), stale_prefix);
+        let mut forged = *claim.bytes();
+        forged[CLAIM_PAYLOAD_BYTES - 1] ^= 1;
+        std::fs::write(&metapath, forged).unwrap();
+        assert!(
+            cover_chat_archive_migration_claim(&vault, updated.bytes(), |previous| updated
+                .authenticates(previous))
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&metapath).unwrap(), forged);
+        std::fs::write(&metapath, claim.bytes()).unwrap();
+        cover_chat_archive_migration_claim(&vault, updated.bytes(), |previous| {
+            updated.authenticates(previous)
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(metapath).unwrap().as_slice(), updated.bytes());
+    }
+    drop(current);
+    let different = tempfile::tempdir().unwrap();
+    let different_scope = SharedHistoryScope {
+        channel: scope.channel + 1,
+        ..scope
+    };
+    let other_scope = SharedHistoryDisk::from_held(
+        HeldDirectory::open(different.path().to_path_buf()).unwrap(),
+        different_scope,
+        SharedHistoryDiskQuota::native(),
+        pool.clone(),
+        &KEY,
+    )
+    .unwrap();
+    let other_census = begin(&other_scope).unwrap();
+    let other_claim = other_scope
+        .migration_claim_frame(&KEY, &other_census, [114; 32])
+        .unwrap();
+    assert!(!other_claim.authenticates(claim.bytes()));
+    assert_eq!(std::fs::read_dir(archive).unwrap().count(), 22);
 }

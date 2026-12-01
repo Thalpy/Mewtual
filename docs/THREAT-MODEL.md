@@ -38,11 +38,14 @@ for a separately authorized writer.
 The private archive migration claim is a keyed commitment to the
 verified scope, exact A1 Current, native Index and marker frames, and
 the completed census. Its fixed leaf is outside the selected archive.
-The complete commitment binds the freshly authenticated source. A
-matching shorter prefix is inert. Recovery retires that name and
-creates a new file relative to the original held directory. It leaves
-the old inode's contents untouched and refuses a hard-linked file.
-The claim alone provides no selection, membership, or transport authority.
+The complete frame contains domain-separated keyed digests of the
+registry and census and a tag bound to the original archive scope.
+This lets an authenticated A1 owner recognize an earlier complete
+claim after the source changes. Retirement requires an absent shadow
+role, the held source directory and its checked file. A matching
+shorter prefix is inert. Recovery creates a new file and leaves the
+old inode's contents untouched. A hard-linked file is refused. The
+claim alone provides no selection, membership, or transport authority.
 
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,

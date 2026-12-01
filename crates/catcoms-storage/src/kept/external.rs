@@ -1024,6 +1024,7 @@ pub fn session_id(file: &File) -> io::Result<SessionId> {
 mod archive_migration_claim;
 pub use archive_migration_claim::{
     cover_chat_archive_migration_claim, CHAT_ARCHIVE_MIGRATION_CLAIM,
+    CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES,
 };
 
 /// What a removal must find at the name before it may delete it.

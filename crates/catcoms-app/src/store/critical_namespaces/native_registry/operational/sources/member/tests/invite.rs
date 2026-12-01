@@ -6341,7 +6341,9 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             drop(projection);
             let migration_claim = if missed_history {
                 use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
-                use catcoms_storage::kept::CHAT_ARCHIVE_MIGRATION_CLAIM;
+                use catcoms_storage::kept::{
+                    CHAT_ARCHIVE_MIGRATION_CLAIM, CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES,
+                };
                 let claim_path = third_dir.path().join(CHAT_ARCHIVE_MIGRATION_CLAIM);
                 let (_lifetime, signal) = tokio::sync::watch::channel(false);
                 let payer = Arc::new(());
@@ -6412,7 +6414,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 ).is_err());
                 recipient_row().cover_archive_migration_claim(&current, &census, &fresh).unwrap();
                 let covered = std::fs::read(&claim_path).unwrap();
-                assert_eq!(covered.len(), 32);
+                assert_eq!(covered.len(), CHAT_ARCHIVE_MIGRATION_CLAIM_BYTES);
                 let mut foreign = covered.clone();
                 foreign[0] ^= 1;
                 std::fs::write(&claim_path, &foreign).unwrap();
