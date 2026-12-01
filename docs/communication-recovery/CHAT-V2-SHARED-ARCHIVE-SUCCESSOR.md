@@ -102,7 +102,11 @@ on disk before inventory and record reads. The temporary reader used for
 individual cold reads drops its observation when the call returns. A
 cold migration reader needs its own retained proof. Start with the
 bounded physical inventory and check its complete selector-to-bundle
-relationship. Open at most eight selected originals per paid turn.
+relationship. The existing projection scan with no target returns
+Create IDs and opens legacy targetless bundles during inventory.
+Reuse its physical name and pairing checks and collect every selected
+action and manifest. Defer bundle reads to the paid record turns and
+open at most eight selected originals per turn.
 Authenticate each exact selector and bundle, and retain the original
 action identity, manifest, signed-original digest, encrypted bundle
 digest and length, Admission, target and Create flag. Derive both
@@ -122,6 +126,11 @@ installed A2 need their own source proof, including the original
 encrypted Current commitment for A2. The existing review successor
 witness covers its specific review declaration. An archive successor
 needs a separately authenticated witness.
+
+Exercise a populated source with more than eight targetless selectors,
+including edits and deletions. Check that preparation reads every
+selected original, respects the bundle-read limit, and leaves the
+original files unchanged after cancellation or failure.
 
 ### Initial storage implementation
 
