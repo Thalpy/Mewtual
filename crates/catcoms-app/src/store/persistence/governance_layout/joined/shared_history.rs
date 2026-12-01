@@ -23,6 +23,7 @@ use catcoms_rt::RequestCancellation;
 use catcoms_storage::private_chat_page::PrivateChatPageId;
 
 mod indexed;
+mod migration;
 mod relay;
 mod removed_review;
 pub(in crate::store) use indexed::INDEXED_MARKER_NAME;

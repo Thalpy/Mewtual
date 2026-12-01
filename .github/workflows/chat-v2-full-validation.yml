@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests. Use root-final-catchup for the deferred test after the other gates pass.
         type: choice
-        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, native-scale-50-app-sync-replication-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
+        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, native-scale-50-app-sync-replication-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-claim, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -92,8 +92,8 @@ jobs:
           path: logs/chat-v2-ranges-archive-predecessor
 
   archive-ranges:
-    name: Chat V2 archive range and relay tests (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'archive-ranges'
+    name: Chat V2 archive tests (${{ matrix.os }}, ${{ inputs.scope }})
+    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'archive-ranges' || inputs.scope == 'archive-claim')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -109,14 +109,39 @@ jobs:
           python-version: '3.12'
       - name: Verify exact range selection, compatibility, and live TCP relay
         shell: bash
+        env:
+          CHAT_V2_ARCHIVE_SCOPE: ${{ inputs.scope }}
         run: |
           python - <<'PY'
+          import os
           from pathlib import Path
           import runpy
 
           guard = runpy.run_path('.github/scripts/check-chat-v2-member-save.py')
           directory = Path('logs/chat-v2-archive-ranges')
           directory.mkdir(parents=True, exist_ok=True)
+          code, summaries, timed_out, _ = guard['run_logged'](
+              'archive-claim', [
+                  'cargo', 'test', '--locked', '-p', 'catcoms-storage', '--lib',
+                  'chat_archive_migration_claim_',
+              ], directory, limit=12 * 60,
+          )
+          if timed_out:
+              raise RuntimeError('Archive claim checks exceeded their deadline')
+          guard['validate'](''.join(summaries), code, 3)
+          if os.environ['CHAT_V2_ARCHIVE_SCOPE'] == 'archive-claim':
+              code, summaries, timed_out, _ = guard['run_logged'](
+                  'mounted-archive-claim', [
+                      'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
+                      '--test-threads=1',
+                      'mounted_history_discovers_disconnected_originals_and_covers_their_archive',
+                      'shared_history_migration_census_reads_all_targetless_originals_in_paid_turns',
+                  ], directory, limit=75 * 60,
+              )
+              if timed_out:
+                  raise RuntimeError('Mounted archive claim checks exceeded their deadline')
+              guard['validate'](''.join(summaries), code, 2)
+              raise SystemExit(0)
           code, summaries, timed_out, _ = guard['run_logged'](
               'parked-cancellation', [
                   'cargo', 'test', '--locked', '-p', 'catcoms-rt', '--lib',
@@ -298,7 +323,7 @@ jobs:
 
   native:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
-    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'root-final-catchup' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'root-final-catchup' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-claim' && inputs.scope != 'archive-ranges')
     runs-on: ${{ matrix.os }}
     # Full native runs start many real TCP and browser fixtures. Reserve
     # enough runner time for the isolated suite and its failure summary.

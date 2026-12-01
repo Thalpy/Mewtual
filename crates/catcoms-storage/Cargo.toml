@@ -32,7 +32,9 @@ winapi-util = "0.1.11"
 # only to compare its identity. Never `open_at` with follow off: that path queries the reparse
 # point of every opened name and leaks the handle when the query fails (FAT, exFAT) or finds a
 # link. `FILE_OPEN` succeeds only with `FILE_OPENED`, so the unimplemented information paths are
-# not reached. Never used to create, write or pin. Windows-only, so Unix builds do not compile it.
+# not reached. The separate private archive claimant uses open_path_at only with FILE_CREATE
+# for an exclusive fixed child of its already-held vault directory, where NT returns FILE_CREATED
+# on success. Neither use relies on fs_at's follow-off open_at. Windows-only.
 fs_at = "=0.2.1"
 
 [target.'cfg(unix)'.dependencies]

@@ -139,6 +139,22 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
         );
     }
     assert_eq!(census.completed_digest(), Some(digest));
+    let claim = disk
+        .migration_claim_commitment(&KEY, &census, [114; 32])
+        .unwrap();
+    assert_eq!(
+        disk.migration_claim_commitment(&KEY, &census, [114; 32])
+            .unwrap(),
+        claim
+    );
+    assert_ne!(
+        disk.migration_claim_commitment(&KEY, &census, [115; 32])
+            .unwrap(),
+        claim
+    );
+    assert!(other
+        .migration_claim_commitment(&KEY, &census, [114; 32])
+        .is_err());
 
     let reopen = |ordinal| {
         disk.reopen_migration_bundle(
@@ -283,6 +299,9 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     .unwrap();
     assert!(census.completed_digest().is_none());
     assert!(reopen(0).is_err());
+    assert!(disk
+        .migration_claim_commitment(&KEY, &census, [114; 32])
+        .is_err());
     assert!(step(&disk, census).is_err());
     assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 22);
 }

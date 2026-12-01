@@ -235,6 +235,31 @@ impl SharedHistoryDisk {
         })
     }
 
+    /// Bind an inert staging claim to the original retained ID8 disk, a
+    /// completed census, and the exact native A1 source frames. Deterministic
+    /// bytes let a restarted owner finish a torn prefix of this same claim.
+    pub(in crate::store::persistence) fn migration_claim_commitment(
+        &self,
+        key: &[u8; 32],
+        census: &SharedHistoryMigrationCensus,
+        registry: [u8; 32],
+    ) -> Result<[u8; 32], AppError> {
+        self.require_migration_census(census)?;
+        self.require_key(key)?;
+        self.require_clean_relay()?;
+        let digest = census.completed_digest().ok_or_else(refused)?;
+        let claim_key = Zeroizing::new(blake3::derive_key(
+            "catcoms/chat-v2/archive-migration-claim-key/v1",
+            key,
+        ));
+        let mut hash = blake3::Hasher::new_keyed(&claim_key);
+        hash.update(&self.scope.id());
+        hash.update(&registry);
+        hash.update(&digest);
+        self.require_clean_relay()?;
+        Ok(*hash.finalize().as_bytes())
+    }
+
     fn require_migration_census(
         &self,
         census: &SharedHistoryMigrationCensus,

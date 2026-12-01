@@ -12,6 +12,7 @@ use super::*;
 use crate::store::persistence::governance_layout::joined::review_receive::{
     pinned_founder, SelectedReceivedApproval,
 };
+use crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory;
 use crate::store::persistence::v2_member_outbox::{member_outbox_key, MemberSavedOriginal};
 use crate::store::persistence::v2_member_transport::{
     receive_ledger_refusal, replay_local_member_dependencies,
@@ -215,6 +216,7 @@ struct ReceiverSource<'a, R: CryptoRngCore> {
     prefix: &'a PreparedV2JoinedPrefix,
     view: &'a ProjectionGroupView,
     store: &'a ServerStore,
+    held_a1: Option<&'a UpgradeInventory>,
     warm: Option<&'a JoinedPendingIo>,
     registration: NativeTextJoinedRegistrationData,
     rejoin_predecessor: Option<catcoms_sync::SelectedRejoinRemoval>,
@@ -1244,7 +1246,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             let node = runtime.node.as_ref().ok_or(Refusal::Unavailable)?;
             let use_receiver =
                 |_: &crate::store::critical_namespaces::current_layout::V2CurrentLayoutStore,
-                 store: &ServerStore| {
+                 store: &ServerStore,
+                 held_a1: Option<&UpgradeInventory>| {
                     node.selected_join_data()
                         .map_err(|_| Refusal::Unavailable)?;
                     if node.original_join_data() != data.selected_data() {
@@ -1270,6 +1273,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         prefix,
                         view,
                         store,
+                        held_a1,
                         warm: pending.io.as_ref().filter(|_| runtime.recovered.is_none()),
                         registration: data,
                         rejoin_predecessor: recovered
@@ -1284,7 +1288,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             if hold_registry_for_read {
                 metadata.with_registered_joined_read(data, registration, row, use_receiver)?
             } else {
-                metadata.with_registered_joined_member(data, registration, row, use_receiver)?
+                metadata.with_registered_joined_member(
+                    data,
+                    registration,
+                    row,
+                    |layout, store| use_receiver(layout, store, None),
+                )?
             }
         };
         self.original

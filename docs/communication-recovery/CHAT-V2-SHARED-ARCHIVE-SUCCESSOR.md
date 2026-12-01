@@ -146,9 +146,26 @@ disk revision, both file commitments and the held registry. The
 returned ciphertext retains its read payment. A focused fixture
 passes these original ciphertexts to a separate RangesV2 writer,
 interrupts that writer after its Head becomes durable and checks the
-same bundle bytes and range links after cold recovery. Production
-placement, persistent migration claims, physical capacity accounting,
-and the final archive selection still need their own implementation.
+same bundle bytes and range links after cold recovery. The copying
+worker's placement, physical capacity accounting, and archive selection
+still need their own implementation.
+
+The App can cover `chat-v2-archive-migration-v1.claim` at the root of
+the established A1 vault. Its deterministic 32-byte keyed commitment binds
+the exact held A1 registry frames and completed census. The claim
+affects neither the original catalog nor the ID8 directory. A new
+owner can reauthenticate the A1 row and rebuild the census before
+retiring a matching torn prefix and creating the commitment afresh.
+A mismatched or hard-linked file remains untouched. The held vault
+directory supplies the destination. The claim can remain after
+cancellation or source retirement. Linux uses one fixed
+`chat-v2-archive-migration-v1.retired` leaf to resume an interrupted
+prefix retirement. Windows retires the checked name through its file
+handle. The vault session serializes App writers. Concurrent local
+mutation can still interfere with a reserved name between checks.
+Mounted recovery coverage uses the current binary. Real predecessor
+acceptance, retirement of a stale complete claim, and production
+shadow recovery and selection remain open.
 
 ### Initial storage implementation
 

@@ -35,6 +35,15 @@ bundle lengths and ciphertext digests. The result retains its memory
 payment and carries the original ciphertext. Its scope is source data
 for a separately authorized writer.
 
+The private archive migration claim is a keyed commitment to the
+verified scope, exact A1 Current, native Index and marker frames, and
+the completed census. Its fixed leaf is outside the selected archive.
+The complete commitment binds the freshly authenticated source. A
+matching shorter prefix is inert. Recovery retires that name and
+creates a new file relative to the original held directory. It leaves
+the old inode's contents untouched and refuses a hard-linked file.
+The claim alone provides no selection, membership, or transport authority.
+
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,
 the live founder Admission, and the native MemberAction key cut for this

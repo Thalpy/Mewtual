@@ -1021,6 +1021,11 @@ pub fn session_id(file: &File) -> io::Result<SessionId> {
     session_observe(file).map(|observed| observed.id)
 }
 
+mod archive_migration_claim;
+pub use archive_migration_claim::{
+    cover_chat_archive_migration_claim, CHAT_ARCHIVE_MIGRATION_CLAIM,
+};
+
 /// What a removal must find at the name before it may delete it.
 #[derive(Clone, Copy)]
 pub(super) enum Expected {

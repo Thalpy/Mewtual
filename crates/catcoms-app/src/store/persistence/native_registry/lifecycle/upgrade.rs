@@ -211,6 +211,16 @@ impl UpgradeInventory {
     pub(in crate::store) fn marker(&self) -> &[u8] {
         self.base.marker()
     }
+
+    /// Borrow the exact vault directory already held with the A1 inventory.
+    /// The caller covers the result with the original inventory recheck.
+    pub(in crate::store) fn held_migration_vault(
+        &self,
+        store: &ServerStore,
+    ) -> Result<&File, AppError> {
+        self.base.require_directories(store)?;
+        Ok(&self.base.vault.file)
+    }
     pub(in crate::store) fn seed(&self) -> Option<&[u8]> {
         self.seed.as_ref().map(HeldNativeInput::raw)
     }

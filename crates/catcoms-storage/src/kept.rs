@@ -43,6 +43,7 @@ pub use export::{
     Publication, SavedCandidate, SavedPresence, SessionAt, SessionId, SessionRemoval,
     EXPORT_CHECKPOINT_CHUNKS,
 };
+pub use external::{cover_chat_archive_migration_claim, CHAT_ARCHIVE_MIGRATION_CLAIM};
 pub(crate) use persistence::directory_barrier;
 use persistence::{Transfer, DELETING, FORMAT, FORMAT_CHARGE, TRANSFERS};
 

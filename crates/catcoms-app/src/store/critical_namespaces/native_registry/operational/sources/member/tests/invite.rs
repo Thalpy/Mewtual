@@ -6339,8 +6339,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     if *create == created.0 && *delete == deleted.0
             )).unwrap());
             drop(projection);
-            if missed_history {
+            let migration_claim = if missed_history {
                 use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
+                use catcoms_storage::kept::CHAT_ARCHIVE_MIGRATION_CLAIM;
+                let claim_path = third_dir.path().join(CHAT_ARCHIVE_MIGRATION_CLAIM);
                 let (_lifetime, signal) = tokio::sync::watch::channel(false);
                 let payer = Arc::new(());
                 let paid_lifetime = Arc::downgrade(&payer);
@@ -6372,6 +6374,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 let census = begin();
                 assert_eq!(census.progress().0, 0);
                 assert!(census.progress().1 >= 4);
+                assert!(recipient_row().cover_archive_migration_claim(&current, &census, &fresh).is_err());
+                assert!(!claim_path.exists());
                 let current_path = third_dir.path().join(crate::store::critical_namespaces::Slot::Current.name());
                 let held_path = third_dir.path().join("original-migration-current-for-test");
                 let bytes = std::fs::read(&current_path).unwrap();
@@ -6406,7 +6410,28 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(recipient_row().reopen_archive_migration_bundle(
                     &current, &census, census.progress().1, &fresh,
                 ).is_err());
-            }
+                recipient_row().cover_archive_migration_claim(&current, &census, &fresh).unwrap();
+                let covered = std::fs::read(&claim_path).unwrap();
+                assert_eq!(covered.len(), 32);
+                let mut foreign = covered.clone();
+                foreign[0] ^= 1;
+                std::fs::write(&claim_path, &foreign).unwrap();
+                assert!(recipient_row().cover_archive_migration_claim(&current, &census, &fresh).is_err());
+                assert_eq!(std::fs::read(&claim_path).unwrap(), foreign);
+                std::fs::remove_file(&claim_path).unwrap();
+                let foreign_dir = tempfile::tempdir().unwrap();
+                let foreign_path = foreign_dir.path().join("other-file");
+                std::fs::write(&foreign_path, &covered[..17]).unwrap();
+                std::fs::hard_link(&foreign_path, &claim_path).unwrap();
+                assert!(recipient_row().cover_archive_migration_claim(&current, &census, &fresh).is_err());
+                assert_eq!(std::fs::read(&foreign_path).unwrap().as_slice(), &covered[..17]);
+                std::fs::remove_file(&claim_path).unwrap();
+                // Leave an exact first-write prefix for the next owner.
+                std::fs::write(&claim_path, &covered[..17]).unwrap();
+                Some((claim_path, covered))
+            } else {
+                None
+            };
             drop(current);
             if !missed_history {
                 let action = founder_archived.unwrap();
@@ -6431,6 +6456,40 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 )).unwrap());
             }
             retire(&sources).await;
+            if let Some((path, covered)) = migration_claim {
+                drop((sources, vault));
+                let storage = NativeTextJoinedStorage::open_for_native_startup(
+                    third_dir.path(), SECRET, &mut third_rng, current_policy(),
+                ).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap().as_slice(), &covered[..17]);
+                let mut next = storage
+                    .bind_recovered_native_runtime(third_rng.clone(), Box::new(SystemClock), &fresh)
+                    .ok().unwrap();
+                assert_eq!(next.complete_recovery(&fresh).unwrap(), (third_head, third_own, third_epoch));
+                let (vault, sources) = next.into_recovered_native_sources(
+                    (
+                        Arc::new(AtomicU64::new(7)),
+                        Arc::new(AtomicU64::new(7)),
+                        Arc::new(AtomicBool::new(false)),
+                    ),
+                    third_budget.clone(), &policy(), &fresh,
+                ).unwrap();
+                let capture = || sources.capture_joined_selection(command(&vault, &third_budget));
+                let selected = capture().select_registered(&fresh).unwrap();
+                let projection = capture().archived_message_projection(
+                    &selected, channel, created.0, fresh.clone(), &mut third_rng,
+                ).unwrap().unwrap();
+                assert!(projection.archived_includes(deleted.0));
+                drop(projection);
+                let mut census = capture().begin_archive_migration_census(&selected, channel, &fresh).unwrap();
+                while census.progress().0 < census.progress().1 {
+                    census = capture().advance_archive_migration_census(&selected, census, &fresh).unwrap();
+                }
+                capture().cover_archive_migration_claim(&selected, &census, &fresh).unwrap();
+                assert_eq!(std::fs::read(path).unwrap(), covered);
+                drop((census, selected));
+                retire(&sources).await;
+            }
             retire(&reopened_sources).await;
             drop((reopened_sources, reopened_vault));
         }).await;

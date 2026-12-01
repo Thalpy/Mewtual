@@ -157,6 +157,47 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         }
         result.map(NativeTextJoinedArchiveMigrationBundle)
     }
+
+    /// Make a recoverable staging claim for the exact mounted A1 history.
+    /// This covers only the private claim. The old archive remains live.
+    pub fn cover_archive_migration_claim(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        census: &NativeTextJoinedArchiveMigrationCensus,
+        caller: &RequestCancellation,
+    ) -> Result<(), V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !census.row.ptr_eq(&Arc::downgrade(&selection.original)) {
+            return Err(Refusal::Stale);
+        }
+        if census.caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        let result = self.with_held_registry_receiver(selection, caller, |source| {
+            let origin = source.held_a1.ok_or(Refusal::Unavailable)?;
+            require_pre_rejoin_archive(source.store)?;
+            let covered = source.store.cover_shared_history_migration_claim(
+                source.history_scope(census.channel),
+                &census.archive,
+                origin,
+                || {
+                    if caller.is_cancelled() || !selection.is_current_cached() {
+                        return Err(crate::store::critical_namespaces::refused());
+                    }
+                    Ok(())
+                },
+            );
+            if caller.is_cancelled() {
+                return Err(Refusal::Cancelled);
+            }
+            require_pre_rejoin_archive(source.store)?;
+            covered.map_err(migration_refusal)
+        });
+        if census.caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        result
+    }
 }
 
 fn require_pre_rejoin_archive(store: &ServerStore) -> Result<(), V2MemberSaveRefusal> {

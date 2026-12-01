@@ -23,6 +23,14 @@ It releases a paid copy of the exact encrypted bundle only after checking
 both files against the census and rechecking the physical registry. The
 result carries the ActionId, encrypted manifest address, and ciphertext.
 
+An explicit call from the same mounted A1 source can cover a private
+migration claim. It requires a completed census and uses the held
+encrypted Current, native Index, and registry marker. Repeating the
+call after opening the vault and rebuilding the census can retire a
+matching torn prefix and create the full commitment in a new file.
+A different claim or a hard-linked file is preserved and refused.
+A cancelled or stale result can leave a covered claim on disk.
+
 Native Chat V2 Found reports the one-server limit when the selected
 registry has allocated its founder slot to another request. The slot
 can hold an existing founder or a setup in progress. The original

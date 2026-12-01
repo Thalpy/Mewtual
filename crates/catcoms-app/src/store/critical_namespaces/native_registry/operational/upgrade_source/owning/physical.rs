@@ -2265,7 +2265,9 @@ impl MetadataWork {
             &ServerStore,
         ) -> Result<T, crate::store::V2MemberSaveRefusal>,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
-        self.with_original_joined_member(original, warm, row, false, run)
+        self.with_original_joined_member(original, warm, row, false, |layout, store, _| {
+            run(layout, store)
+        })
     }
 
     /// Read from a continuously held, paid A1 registry
@@ -2281,6 +2283,7 @@ impl MetadataWork {
         run: impl FnOnce(
             &V2CurrentLayoutStore,
             &ServerStore,
+            Option<&UpgradeInventory>,
         ) -> Result<T, crate::store::V2MemberSaveRefusal>,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
         self.with_original_joined_member(original, warm, row, true, run)
@@ -2297,6 +2300,7 @@ impl MetadataWork {
         run: impl FnOnce(
             &V2CurrentLayoutStore,
             &ServerStore,
+            Option<&UpgradeInventory>,
         ) -> Result<T, crate::store::V2MemberSaveRefusal>,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
         use crate::store::V2MemberSaveRefusal as Refusal;
@@ -2312,8 +2316,9 @@ impl MetadataWork {
                 .map_err(|_| Refusal::Unavailable)?
                 .is_none()
         {
-            return self
-                .with_a1_joined_inventory(store, original, warm, row, || run(layout, store));
+            return self.with_a1_joined_inventory(store, original, warm, row, |inventory| {
+                run(layout, store, Some(inventory))
+            });
         }
         let require_original = || {
             if self
@@ -2327,7 +2332,7 @@ impl MetadataWork {
             Ok(())
         };
         require_original()?;
-        let result = run(layout, store)?;
+        let result = run(layout, store, None)?;
         require_original()?;
         Ok(result)
     }
@@ -2340,7 +2345,7 @@ impl MetadataWork {
             &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
         >,
         expected: crate::store::NativeTextJoinedRegistryRowData,
-        run: impl FnOnce() -> Result<T, crate::store::V2MemberSaveRefusal>,
+        run: impl FnOnce(&UpgradeInventory) -> Result<T, crate::store::V2MemberSaveRefusal>,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
         use crate::store::V2MemberSaveRefusal as Refusal;
         let inventory = UpgradeInventory::capture(
@@ -2357,7 +2362,7 @@ impl MetadataWork {
         }
         require_registered_a1_layout(store, data, warm).map_err(|_| Refusal::Unavailable)?;
         inventory.require(store).map_err(|_| Refusal::Unavailable)?;
-        let result = run()?;
+        let result = run(&inventory)?;
         // Authentication above gave a meaning to these original bytes.
         // A re-open here could accept a different physical row with equal
         // data. Require the same held inventory, including absent stages.
