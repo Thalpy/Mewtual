@@ -83,8 +83,14 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
       return result({ canRemove: false, canRememberFounderRoute: joined,
         reviewRemovals: joined ? [] : [{ admission: held.admission, epoch: held.removalEpoch, fingerprint: "dc".repeat(8) }], members: [
         { admission: "b3".repeat(32), identity: "c1".repeat(32), fingerprint: "c1c1c1c1", you: true, founder: !joined },
-        ...(joined ? [{ admission: "b4".repeat(32), identity: "d2".repeat(32), fingerprint: "d2d2d2d2", you: false, founder: true }] : []),
+        { admission: "b4".repeat(32), identity: "d2".repeat(32), fingerprint: "d2d2d2d2", you: false, founder: joined },
       ] });
+    }
+    if (command === "share_native_chat_contact") {
+      if (!servers.length || Object.keys(args).length !== 2 || args.server !== 1 || args.expectedContext !== server.context) {
+        throw new Error("Could not share a contact for this conversation.");
+      }
+      return result("c4".repeat(242));
     }
     if (command === "check_native_chat_removed_posts") {
       if (joined || !servers.length || Object.keys(args).length !== 4 || args.server !== 1

@@ -33,6 +33,12 @@ impl AdmissionBarrier {
     }
 }
 
+pub(super) struct FounderArchiveProbe {
+    pub(super) denied: Notify,
+    pub(super) exact: Arc<AdmissionBarrier>,
+    pub(super) waiting: std::sync::OnceLock<Arc<dyn catcoms_rt::RequestAuthority>>,
+}
+
 pub(super) struct ContactReplyProbe {
     pub(super) ready: Arc<AdmissionBarrier>,
     pub(super) waiting_for_table: Notify,

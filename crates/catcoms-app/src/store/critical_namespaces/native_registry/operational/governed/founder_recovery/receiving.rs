@@ -112,6 +112,75 @@ impl NativeTextColdFounderMemberReceiver {
 }
 
 impl NativeTextColdFounderSource {
+    pub(in crate::store::critical_namespaces::native_registry) fn run_archive_recovery(
+        &mut self,
+        channel: u128,
+        operation: crate::store::persistence::v2_member_transport::founder_history::recovery::FounderArchiveOperation<'_>,
+        (session, lane): (
+            &FounderReceiveSession,
+            &catcoms_net::NativeChatMemberDependencies,
+        ),
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::persistence::v2_member_transport::FounderReceiveOutcome, AppError>
+    {
+        self.restore_first_add(caller)?;
+        let scope = self.history_scope(channel)?;
+        let (mount, fee) = self
+            .work
+            .recovered_founder_resources(operation.work_bytes())?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let sdk = self.sdk.as_ref().ok_or_else(refused)?;
+        let access = sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let result =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    if !store.has_mounted_shared_history()? {
+                        return Err(refused());
+                    }
+                    operation
+                        .run(
+                            (access, verifier),
+                            (session, lane),
+                            |action| {
+                                Ok(store
+                                    .read_selected_shared_history_record(scope, action)
+                                    .is_ok_and(|record| record.is_some()))
+                            },
+                            fee,
+                            rng,
+                        )
+                        .map_err(receive_refusal)
+                })?;
+        self.restore_first_add(caller)?;
+        Ok(result)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn sign_member_contact(
+        &mut self,
+        channel: u128,
+        listener: (&[u8; 38], u16),
+        keys: MemberContactKeys<'_>,
+        caller: &RequestCancellation,
+    ) -> Result<[u8; catcoms_sync::V2_MEMBER_CONTACT_BYTES], AppError> {
+        self.restore_first_add(caller)?;
+        let (peer, port) = self.runtime_member_discovery()?.1;
+        if listener != (&peer, port) {
+            return Err(refused());
+        }
+        let (mount, _fee) = self
+            .work
+            .recovered_founder_resources(FOUNDER_DISCOVERY_REPLY_FEE)?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let sdk = self.sdk.as_mut().ok_or_else(refused)?;
+        sdk.bind_native_member_discovery_source(verifier, self.source.data(), keys.0, keys.1)?;
+        let provider =
+            sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let card = provider.sign_member_contact_native(verifier, listener, keys)?;
+        self.restore_first_add(caller).map_err(|_| refused())?;
+        Ok(card)
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn prepare_discovery_reply(
         &mut self,
         channel: u128,
@@ -394,7 +463,7 @@ impl NativeTextColdFounderSource {
             let access =
                 sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
             let request = prepare_founder_dependency_exchange(
-                access,
+                (access, verifier),
                 carrier,
                 (session, None),
                 &original,
@@ -479,7 +548,10 @@ impl NativeTextColdFounderSource {
         let sdk = self.sdk.as_ref().ok_or_else(refused)?;
         let (mount, _fee) = self.work.recovered_founder_resources(FRAME_FEE)?;
         let access = sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
-        let Some(original) = response.open(access, session).map_err(|_| refused())? else {
+        let Some(original) = response
+            .open(access, verifier, session)
+            .map_err(|_| refused())?
+        else {
             return Ok(NativeTextFounderFrameOutcome::Unresolved);
         };
         let retired = self
@@ -507,6 +579,9 @@ impl NativeTextColdFounderSource {
         )
         .map_err(receive_refusal)?;
         let status = work.with_recovered_founder_store(selection, source, |store| {
+            if response.is_archive_recovery() && !store.has_mounted_shared_history()? {
+                return Err(refused());
+            }
             project_founder_member(
                 &original,
                 (verifier, retired),
@@ -520,7 +595,8 @@ impl NativeTextColdFounderSource {
                 || {
                     require_response().map_err(|_| V2MemberSaveRefusal::Stale)?;
                     work.require_recovered_founder_source(selection, source)
-                        .map_err(|_| V2MemberSaveRefusal::Stale)
+                        .map_err(|_| V2MemberSaveRefusal::Stale)?;
+                    require_response().map_err(|_| V2MemberSaveRefusal::Stale)
                 },
             )
             .map_err(receive_refusal)
@@ -537,7 +613,7 @@ impl NativeTextColdFounderSource {
             let access =
                 sdk.select_member_dependency_access(verifier, channel, self.local.0, mount)?;
             let request = prepare_founder_dependency_exchange(
-                access,
+                (access, verifier),
                 carrier,
                 (session, Some(response)),
                 &original,
@@ -585,7 +661,8 @@ impl NativeTextColdFounderSource {
                             },
                             || {
                                 require_response()?;
-                                require()
+                                require()?;
+                                require_response()
                             },
                         )
                     },

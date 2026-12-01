@@ -31,6 +31,17 @@ request times out, the worker can prioritize that same outbox once
 after an ordinary discovery turn and the usual request backoff. An
 ordinary turn for the same outbox also uses the retry. The next
 attempt prepares a fresh request under the current approval.
+
+The founder can also learn unknown ordinary action IDs from an approved
+holder. The founder shares its signed contact code and the holder
+approves the connection. Current signed Discovery binds the holder to
+the exact Noise connection. The holder independently checks its own
+approval whenever the founder asks for a page or original. Optional
+archive pages and exact replies alternate on one existing outbound
+slot. Live ancestry keeps its own slot. The original receiver checks
+one paid archive response per local turn, validates the signed author
+and dependencies and selects the same durable archive used for audit.
+
 On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
 across replay turns. Once the response is staged, the original row permit

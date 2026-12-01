@@ -125,6 +125,58 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                     .map_err(|_| Refusal::Stale)?;
                 Ok(FounderReceiveOutcome::Dependency(reply))
             }
+            FounderReceiveOperation::ShareContact(listener, keys) => {
+                let _fee = pool
+                    .try_reserve(FOUNDER_DISCOVERY_REPLY_FEE)
+                    .map_err(|_| Refusal::Busy)?;
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let card = provider
+                    .sign_member_contact_native(verifier, listener, keys)
+                    .map_err(|_| Refusal::Failed)?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(FounderReceiveOutcome::Contact(card))
+            }
+            FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => {
+                if !store
+                    .has_mounted_shared_history()
+                    .map_err(|_| Refusal::Busy)?
+                {
+                    return Err(Refusal::Unavailable);
+                }
+                let fee = pool
+                    .try_reserve(operation.work_bytes())
+                    .map_err(|_| Refusal::Busy)?;
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let result = operation.run(
+                    (provider, verifier),
+                    (session, transport),
+                    |action| {
+                        let history = FounderHistory::new(
+                            store,
+                            verifier,
+                            self.owner.borrow_current().map_err(|_| Refusal::Stale)?,
+                            channel,
+                            lane.admission,
+                            lane.outbox_context(),
+                        )?;
+                        Ok(store
+                            .read_selected_shared_history_record(history.scope, action)
+                            .is_ok_and(|record| record.is_some()))
+                    },
+                    fee,
+                    rng,
+                )?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(result)
+            }
             FounderReceiveOperation::OwnHistory(incoming, session) => {
                 let fee = pool
                     .try_reserve(FOUNDER_DISCOVERY_REPLY_FEE)
@@ -296,7 +348,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                         .select_governed_dependency_access(store, verifier, channel)
                         .map_err(|_| Refusal::Unavailable)?;
                     let request = prepare_founder_dependency_exchange(
-                        access,
+                        (access, verifier),
                         carrier,
                         (session, None),
                         &original,
@@ -328,6 +380,13 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             }
             FounderReceiveOperation::Recover(response, session, carrier, admit_mutation) => {
                 response.require_current(session)?;
+                if response.is_archive_recovery()
+                    && !store
+                        .has_mounted_shared_history()
+                        .map_err(|_| Refusal::Busy)?
+                {
+                    return Err(Refusal::Unavailable);
+                }
                 let _fee = pool
                     .try_reserve(FOUNDER_TRANSPORT_FEE)
                     .map_err(|_| Refusal::Busy)?;
@@ -335,7 +394,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                     .owner
                     .select_governed_dependency_access(store, verifier, channel)
                     .map_err(|_| Refusal::Unavailable)?;
-                let Some(original) = response.open(access, session)? else {
+                let Some(original) = response.open(access, verifier, session)? else {
                     return Ok(FounderReceiveOutcome::Recovered(
                         NativeTextFounderFrameOutcome::Unresolved,
                     ));
@@ -400,7 +459,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                         .select_governed_dependency_access(store, verifier, channel)
                         .map_err(|_| Refusal::Unavailable)?;
                     let request = prepare_founder_dependency_exchange(
-                        access,
+                        (access, verifier),
                         carrier,
                         (session, Some(response)),
                         &original,

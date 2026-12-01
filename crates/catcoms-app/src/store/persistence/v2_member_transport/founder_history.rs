@@ -15,9 +15,13 @@ use catcoms_sync::owner_v2::{
 use catcoms_sync::{V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
 use std::{sync::Mutex, time::Duration};
 
+pub(in crate::store) mod recovery;
+
 // Only one proof for a device Admission and a live connected peer.
 const MAX_CONTACTS: usize = 64;
-pub(in crate::store) const FOUNDER_DISCOVERY_STATE_FEE: usize = MAX_CONTACTS * 1024 + 8192;
+// The extra 256 bytes per grant retain the native worker's bounded peer
+// queue and candidate snapshots. A checked page and its cursor pay separately.
+pub(in crate::store) const FOUNDER_DISCOVERY_STATE_FEE: usize = MAX_CONTACTS * (1024 + 256) + 8192;
 pub(in crate::store) const FOUNDER_DISCOVERY_REPLY_FEE: usize = 8 * 1024;
 
 pub(in crate::store) type MemberContactKeys<'a> = (

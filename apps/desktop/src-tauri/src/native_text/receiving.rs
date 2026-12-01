@@ -13,6 +13,8 @@ use catcoms_replication::chat::{ActionId, ActionState, V2OrdinaryReceiveStatus};
 use catcoms_rt::RequestCancellation;
 use std::time::Duration;
 
+mod founder_archive;
+
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
 const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEPENDENCIES_PER_FRAME: usize = 4;
@@ -57,6 +59,7 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
     let mut receiver: Option<FounderReceiver> = None;
     let mut next_archive_check = SystemClock.monotonic_ms();
     let mut archive_cursor = 0;
+    let mut archive_recovery = founder_archive::Recovery::default();
     loop {
         let state = app.state::<AppState>();
         let now = SystemClock.monotonic_ms();
@@ -69,6 +72,8 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
             }
         }
         let Some(mut original) = receiver.take() else {
+            // Any pending archive item belongs to the retired receiver.
+            archive_recovery = founder_archive::Recovery::default();
             tokio::select! {
                 biased;
                 _ = scope.cancelled() => return,
@@ -97,6 +102,13 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
             }
             continue;
         };
+        if source.founder_archive_enabled() && archive_recovery.is_due(now) {
+            let Some(advanced) = archive_recovery.turn(app, &state, source, original).await else {
+                archive_recovery = founder_archive::Recovery::default();
+                continue;
+            };
+            original = advanced;
+        }
         let event = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
@@ -122,6 +134,7 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
             Some(NativeChatMemberGossipEvent::RecoveryNeeded(_)) => receiver = Some(original),
             None => {
                 drop(original);
+                archive_recovery = founder_archive::Recovery::default();
                 source.notify_received(app, &state, None).await;
             }
         }
@@ -437,9 +450,16 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             let started = SystemClock.monotonic_ms();
             #[cfg(test)]
             let omitted = state.native_text.founder_discovery_omitted.clone();
+            let archive_interest = source.founder_archive_enabled();
             let processed = tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
-                let serve = || preparation.serve_founder_dependency_request(&provider, request);
+                let serve = || {
+                    preparation.serve_founder_dependency_request_with_archive_interest(
+                        &provider,
+                        request,
+                        archive_interest,
+                    )
+                };
                 #[cfg(not(test))]
                 let outcome = serve();
                 #[cfg(test)]
@@ -466,9 +486,13 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             };
             if discovery && result.is_ok() {
                 owes_discovery = false;
+                if archive_interest {
+                    source.remember_archive_peers(next.archive_peers());
+                }
             }
             provider = next;
         }
+        source.remember_archive_peers(None);
     }
 }
 

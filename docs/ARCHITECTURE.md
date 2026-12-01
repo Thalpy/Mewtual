@@ -40,6 +40,11 @@ outbox inventory. The joined row retains the verified founder in a separate
 outbound slot and schedules only an own-outbox sweep for it. This slot needs
 the original invite's transport peer and the selected original Founder
 Admission. It adds no authority to inspect either side's archive.
+An original founder can learn missed IDs from an approved holder's
+ordinary archive. The holder independently authorizes the founder's
+contact on their current connection. Page and exact fetches alternate
+on one existing outbound slot. The original founder receiver shares
+the selected archive and durable dependency checks with live receive.
 A separate founder-only read opens exact selected originals from this
 archive without recovering an in-flight archive write. It returns a paid
 page with the original runtime already restored. [Audit interface](INTERFACES.md).

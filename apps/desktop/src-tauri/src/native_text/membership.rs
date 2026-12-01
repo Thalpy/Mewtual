@@ -115,8 +115,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             || (founder
                 && matches!(
                     operation,
-                    Operation::Share
-                        | Operation::Connect(..)
+                    Operation::Connect(..)
                         | Operation::Forget
                         | Operation::RememberFounder(..)
                         | Operation::ForgetFounder
@@ -181,6 +180,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let _permit = permit;
         let _founder_packet_payment = founder_packet_payment;
         let state = app.state::<AppState>();
+        let founder_share = founder && matches!(operation, Operation::Share);
         let reply_expiry = match &operation {
             Operation::Share => Some(CONTACT_REPLY_EXPIRED),
             Operation::Connect(..) => Some(CONNECT_REPLY_EXPIRED),
@@ -247,6 +247,9 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Ok(((body, _roster), _commit, store, table))
                 if source.still_installed(&state, &store, &table) =>
             {
+                if founder_share {
+                    source.mark_founder_archive_interest();
+                }
                 resolver.resolve(InvokeResponseBody::Json(body))
             }
             Ok(_) => resolver.reject(listing::STALE),
@@ -276,7 +279,7 @@ async fn perform(
             .await
             .map(|body| (body, None));
     }
-    if matches!(operation, Operation::Share) {
+    if matches!(operation, Operation::Share) && !founder {
         return share_contact(state, source).await.map(|body| (body, None));
     }
     let negative = source.negative();
@@ -287,10 +290,19 @@ async fn perform(
         .ok_or(listing::STALE)?;
     if founder {
         let prepared = source.capture(state).await.ok_or(listing::STALE)?;
+        let channel = source.channel();
         return tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             match operation {
                 Operation::List => encode(prepared.governed_roster(&negative).map_err(refusal)?),
+                Operation::Share => {
+                    let card = prepared
+                        .sign_founder_contact(channel, &negative)
+                        .map_err(refusal)?;
+                    serde_json::to_string(&hex::encode(card))
+                        .map(|body| (body, None))
+                        .map_err(|_| FAILED)
+                }
                 Operation::Remove(target) => {
                     prepared
                         .remove_governed_admission(target, &negative)

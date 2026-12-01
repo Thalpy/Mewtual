@@ -74,6 +74,7 @@ pub use member_dependencies::removed_review::{
     OpenedV2RemovedReviewRequest, PreparedV2RemovedReviewRequest, V2RemovedReviewOriginal,
     V2RemovedReviewPage, V2RemovedReviewQuery, V2RemovedReviewTarget,
 };
+pub(crate) use member_dependencies::require_live_relay_author;
 pub(crate) use member_dependencies::review_delivery::ReviewEndpoint;
 pub use member_dependencies::review_delivery::{
     OpenedV2ReviewDelivery, PreparedV2ReviewDelivery, V2ReviewDeliveryData, REVIEW_STREAM_CARRIER,

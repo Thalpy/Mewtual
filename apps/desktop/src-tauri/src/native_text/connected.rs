@@ -9,6 +9,7 @@ pub(super) use history::receive_history_inventory;
 
 use super::*;
 use catcoms_app::store::{
+    NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
     NativeTextFounderMemberPublication, NativeTextFounderMemberPublicationReceipt,
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyProvider,
     NativeTextJoinedGoverningPollObservation, NativeTextJoinedMemberPublication,
@@ -47,6 +48,7 @@ pub(super) struct Source {
     // Distinct gossip losses only reorder this original worker. Nothing
     // survives a row replacement or UI generation change.
     history_loss: std::sync::Mutex<history::HistoryLossHints>,
+    founder_archive_peers: std::sync::Mutex<Option<NativeTextFounderArchivePeers>>,
     _payment: NativeUiInvocationMetadata,
 }
 const _: () = assert!(
@@ -268,8 +270,54 @@ impl Source {
             founder_join: founder_turn::FounderJoinWaiter::default(),
             publication_idle: AtomicBool::new(false),
             history_loss: std::sync::Mutex::default(),
+            founder_archive_peers: std::sync::Mutex::new(None),
             _payment: payment.take()?,
         })
+    }
+
+    pub(super) fn mark_founder_archive_interest(&self) {
+        if let Some(mark) = self.generation.checked_add(1) {
+            self.member_work
+                .founder_archive_interest
+                .store(mark, Ordering::Release);
+        }
+    }
+
+    pub(super) fn founder_archive_enabled(&self) -> bool {
+        self.selection.founder().is_some_and(|founder| {
+            founder.is_recovered_founder_data()
+                || self.generation.checked_add(1).is_some_and(|mark| {
+                    self.member_work
+                        .founder_archive_interest
+                        .load(Ordering::Acquire)
+                        == mark
+                })
+        })
+    }
+
+    pub(super) fn remember_archive_peers(&self, peers: Option<NativeTextFounderArchivePeers>) {
+        if let Ok(mut old) = self.founder_archive_peers.lock() {
+            let retired = std::mem::replace(&mut *old, peers);
+            drop(old);
+            drop(retired);
+        }
+    }
+
+    pub(super) fn founder_archive_candidates(&self) -> Option<Vec<NativeTextFounderArchivePeer>> {
+        let mut stored = self.founder_archive_peers.try_lock().ok()?;
+        if stored
+            .as_ref()
+            .is_some_and(|peers| !peers.is_current_cached())
+        {
+            let retired = stored.take();
+            drop(stored);
+            drop(retired);
+            return Some(Vec::new());
+        }
+        match stored.as_ref() {
+            Some(peers) => peers.candidates(),
+            None => Some(Vec::new()),
+        }
     }
 
     pub(super) fn note_history_loss(&self, peer: catcoms_rt::PeerId) {
@@ -1652,6 +1700,27 @@ async fn serve_dependencies<R: tauri::Runtime>(
     loop {
         while let Some(request) = provider.next().await {
             let waiting = request.cancellation_authority();
+            #[cfg(test)]
+            let probe = {
+                let probe = state
+                    .native_text
+                    .founder_archive_probe
+                    .lock()
+                    .unwrap()
+                    .clone();
+                if let Some(probe) = &probe {
+                    let exact = request.current_data().is_some_and(|(_, wire)| {
+                        catcoms_sync::owner_v2::OpenedV2MemberDependencyRequest::recognizes_archive_relay(wire)
+                    });
+                    if exact && probe.waiting.set(waiting.clone()).is_ok() {
+                        tokio::select! {
+                            _ = waiting.revoked() => {}
+                            _ = probe.exact.wait_once() => {}
+                        }
+                    }
+                }
+                probe
+            };
             let mut retained = Some(request);
             for retried in [false, true] {
                 let Some((local, (original, row))) = capture_admitted_joined_request(
@@ -1666,6 +1735,8 @@ async fn serve_dependencies<R: tauri::Runtime>(
                     break;
                 };
                 let work = source.clone();
+                #[cfg(test)]
+                let probe = probe.clone();
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     let _local = local;
                     let mut request = retained;
@@ -1702,6 +1773,13 @@ async fn serve_dependencies<R: tauri::Runtime>(
                     #[cfg(test)]
                     if let Err(ref failure) = result {
                         eprintln!("joined dependency provider refused {purpose:?}: {failure:?}");
+                        if purpose == Some("archive inventory")
+                            && *failure == V2MemberSaveRefusal::Stale
+                        {
+                            if let Some(probe) = probe {
+                                probe.denied.notify_one();
+                            }
+                        }
                     }
                     (result, request)
                 })

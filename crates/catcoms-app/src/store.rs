@@ -159,6 +159,11 @@ pub use persistence::governance_layout::joined::rejoin::{
 pub use persistence::governance_layout::joined::review_receive::{
     NativeTextReviewApprovalStatus, NativeTextReviewHeaderPollStatus, NativeTextReviewHeaderStatus,
 };
+pub use persistence::v2_member_transport::founder_history::recovery::{
+    NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventory,
+    NativeTextFounderArchiveInventoryReply, NativeTextFounderArchivePage,
+    NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
+};
 pub use persistence::v2_member_transport::{
     NativeTextFounderAudit, NativeTextFounderDependencyExchange,
     NativeTextFounderDependencyResponse, NativeTextFounderFrameOutcome, NativeTextFounderReceived,

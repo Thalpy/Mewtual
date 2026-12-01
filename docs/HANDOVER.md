@@ -23,11 +23,27 @@ no ordinary archive peers and avoids waiting for the founder's separate
 outbox discovery. Each incoming review still proves the selected scope
 and the founder's authenticated connection.
 
-Ordinary automatic archive discovery through another member currently
-starts on joined rows. A founder can fetch known parents of a live
-frame. It still needs an ordinary archive requester for missed IDs.
-The existing passive founder route serves only the founder's own
-outbox. It grants neither side access to the other's received archive.
+The founder can also discover missed ordinary messages through a
+connected member. The member uses the founder's signed contact code
+to approve its connection. After approval, the founder automatically
+checks the holder's archive and selects eligible signed originals with
+their dependencies. The original author can be offline. A warm founder
+starts this recovery when it shares its code. A reopened founder can
+resume it as soon as an approved holder reconnects and proves its
+current membership. The separate invite route still serves the
+founder's clean own outbox under its original checks.
+The optional archive worker releases expired cursors and gives aging
+continuations priority. It keeps two open sweeps at most, so full
+archives can delay later holders even when live receive stays active.
+
+The Windows TCP fixture passed in 168 seconds. It refused the unapproved
+inventory request, delivered fresh text while a real exact archive
+reply was parked, and recovered the original Create, Edit and Delete.
+The same signed records were available to the founder alone after a
+restart, while the deleted message stayed hidden in ordinary chat.
+The 49-holder scheduling tests passed with the repository's manual
+clock in an isolated harness. The complete native and scale gates on
+the combined revision are still required. Chat V2 remains disabled.
 
 ## Native Text Chat V2 recovery under contention
 

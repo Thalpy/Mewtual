@@ -167,6 +167,17 @@ own outbox. Once the lane has been bound, publication and Discovery use
 their full proof paths. Cold recovery and publication checkpointing also
 keep their full storage checks.
 
+Sharing the original founder's signed contact starts its ordinary archive
+checks in the current warm UI session. A recovered founder can also
+start those checks after signed Discovery proves an exact connected
+holder. The holder still needs its own ordinary contact approval.
+The original session, exact Noise connection and current governing
+membership fence each page, original and dependency. Optional archive
+requests alternate on the existing inventory slot. Live ancestry keeps
+its own slot. A checked reply's local window starts at wire receipt.
+The founder rechecks the live author Admission and original
+signature and selects durable ancestry before committing the original.
+
 On a native gossip drop the original joined worker retains bounded
 scheduling hints for distinct authenticated transport publishers.
 The publisher may differ from the signed message author. Repeated hints

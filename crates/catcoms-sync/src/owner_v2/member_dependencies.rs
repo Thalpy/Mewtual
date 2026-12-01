@@ -25,6 +25,7 @@ use catcoms_crypto::{seal, unseal, SealedBlob};
 use catcoms_mls::{MlsDevice, ServerGroup};
 use catcoms_replication::chat::{
     owner_facts::OwnerFactId, ActionId, SignedAction, V2AuthenticatedAdmission,
+    V2GeneralPrefixVerifier,
 };
 use catcoms_rt::{CryptoRngCore, PeerId};
 use catcoms_wire::{Decoder, Encoder, WireError};
@@ -149,6 +150,71 @@ impl V2FounderMemberDependencyAccess<'_> {
         }))
     }
 
+    /// Prepare an exact archive request to a discovered current holder.
+    /// The host checks the selected page or missing signed dependency, and
+    /// the holder independently enforces its ordinary contact approval.
+    pub fn prepare_archive_original(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedV2MemberDependencyRequest, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        PreparedV2MemberDependencyRequest::prepare_archive_relay(
+            self.group,
+            self.device,
+            self.scope,
+            route,
+            action,
+            rng,
+        )
+    }
+
+    /// Return the exact signed original only for a verified live author,
+    /// independently of the existing turn's authenticated archive holder.
+    pub fn open_archive_original(
+        self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        request: &PreparedV2MemberDependencyRequest,
+        wire: &[u8],
+    ) -> Result<Option<SelectedV2MemberEnvelope>, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        if !request.is_archive_relay() {
+            return Err(SyncError::JoinRejected);
+        }
+        let opened = request.open_reply(self.group, self.device, &self.scope, route, wire)?;
+        if let Some(original) = &opened {
+            require_live_relay_author(verifier, original.admission_data(), original.action_data())?;
+        }
+        if !self.observation.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(opened.map(|opened| SelectedV2MemberEnvelope {
+            opened,
+            recipient: self.member.clone(),
+            recipient_id: self.member.admission_data().admission_id(),
+            observation: self.observation,
+        }))
+    }
+
+    fn archive_route(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+    ) -> Result<V2MemberDependencyRoute, SyncError> {
+        let founder = self.discovery_founder(verifier)?;
+        holder.require_recipient(verifier, (founder, self.local))?;
+        if holder.admission_data() == founder {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(V2MemberDependencyRoute {
+            requester: self.local,
+            provider: holder.peer_data(),
+        })
+    }
+
     pub fn route_data(&self, requester: PeerId) -> V2MemberDependencyRoute {
         V2MemberDependencyRoute {
             requester,
@@ -203,6 +269,20 @@ impl V2FounderMemberDependencyAccess<'_> {
     pub fn into_observation(self) -> V2MemberPublicationObservation {
         self.observation
     }
+}
+
+pub(crate) fn require_live_relay_author(
+    verifier: &V2GeneralPrefixVerifier,
+    admission: OwnerFactId,
+    action: &SignedAction,
+) -> Result<(), SyncError> {
+    verifier
+        .observe_live_member(admission)
+        .map_err(|_| SyncError::JoinRejected)?;
+    verifier
+        .admission(admission)
+        .and_then(|author| author.admission_data().matches_action_delegation(action))
+        .map_err(|_| SyncError::JoinRejected)
 }
 
 struct RequestBinding {

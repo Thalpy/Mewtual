@@ -64,6 +64,12 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     .find(button => button.textContent.trim() === label);
   const memberList = () => document.querySelector('#native-member-list');
   await wait(() => namedButton(memberList(), 'Chat history'), 'owner audit entry');
+  namedButton(memberList(), 'Create my contact code').click();
+  await wait(() => memberList().querySelector('input[readonly]')?.value === 'c4'.repeat(242), 'founder contact code');
+  const shared = calls.find(call => call.command === 'share_native_chat_contact');
+  const founderContact = Object.keys(shared.args).length === 2 && shared.args.server === send.args.server
+    && shared.args.expectedContext === send.args.expectedContext
+    && !namedButton(memberList(), 'Connect');
   namedButton(memberList(), 'Chat history').click();
   const audit = () => document.querySelector('dialog[open][aria-labelledby="native-audit-title"]');
   await wait(() => namedButton(audit(), 'View changes'), 'saved history index');
@@ -119,7 +125,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
   return { localScope, saved: !!send && /^[a-f0-9]{64}$/.test(send.args.retryToken),
     sealedFirst,
     composerRetired: composer.value === '', noLegacy: !calls.some(call => call.command === 'durable_send_context'),
-    ownerAudit, heldAudit, heldCheck, decisionControl, pendingRemovalControl,
+    founderContact, ownerAudit, heldAudit, heldCheck, decisionControl, pendingRemovalControl,
     noUnavailableControls: !document.querySelector('.dm-circle,.inbox-circle,.orbit-btn,.join-channel,[title="Server settings"]'),
     noOverflow: document.documentElement.scrollWidth <= innerWidth };
 })()`;

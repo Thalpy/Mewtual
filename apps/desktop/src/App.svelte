@@ -30951,11 +30951,16 @@
                   onReview={decideNativeHeldPost} onRetryReview={retryNativeHeldDecision} />
               {/key}
             {/if}
-            {#if snapshot.members.some((member) => member.you && !member.founder)}
+            {#if snapshot.members.some((member) => member.you && (!member.founder || snapshot.members.length > 1))}
               <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("share")}>Create my contact code</button>
               {#if nativeContactCode}
                 <label>My contact code <input type="text" value={nativeContactCode} readonly onfocus={(event) => event.currentTarget.select()} /></label>
               {/if}
+              {#if nativeContactStatus && snapshot.members.some((member) => member.you && member.founder)}
+                <p class="small" role="status">{nativeContactStatus}</p>
+              {/if}
+            {/if}
+            {#if snapshot.members.some((member) => member.you && !member.founder)}
               <form onsubmit={(event) => { event.preventDefault(); void useNativeContact("connect"); }}>
                 <label>Member contact code <input type="text" bind:value={nativeContactInput} maxlength="512" spellcheck="false" /></label>
                 <label>Approved IP address <input type="text" bind:value={nativeContactHost} maxlength="45" spellcheck="false" /></label>

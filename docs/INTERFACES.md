@@ -82,8 +82,9 @@ The original founder uses these same pages once the requester proves its
 current Admission and actual Noise peer in the signed Discovery exchange.
 The founder answers using its original native MemberContact key cut. The
 original warm host can defer Discovery until its governing Head installs
-and its member lane binds an outbox. The grant applies to the founder's
-clean own outbox only. The joined row
+and its member lane binds an outbox or shares a contact in that UI
+session. The invite-route grant applies to the founder's clean own
+outbox. The joined row
 needs the pinned founder peer and Admission and keeps the grant separate
 from its archive, governing and review approvals. After all connections
 to the peer are lost, a new authenticated discovery proof is required.
@@ -111,6 +112,16 @@ Archive pages use separate authenticated request and reply domains. They
 carry sorted ActionIds and an opaque continuation pinned to the original
 approved connection and scope. Page-derived exact requests keep that
 connection and approval. The native worker schedules both sweep types.
+A founder can request ordinary archive pages from a current connected
+holder that it verified through signed Discovery. The holder must
+independently approve the founder's contact. Each request rechecks the
+original grant. The founder uses the same signed-original and durable
+ancestry checks when selecting recovered history. Its optional
+requests use the existing history inventory slot. Each paid reply
+retains its wire-receipt deadline across local turns. The founder
+keeps at most two open sweeps and gives each page bounded local work.
+An aging cursor gets its turn ahead of work that could let it expire.
+Expired cursors release their slots and recovery checks that holder again.
 The opt-in indexed backing drafts the same wire pages directly from its exact
 selected root, retaining only current and previous offers per peer. A sweep
 can advance on a newer Head of the same owner after verifying both of its
@@ -1115,7 +1126,9 @@ the same optional file. Both commands return JSON null on success.
 registration, current membership, source and UI generation.
 
 `share_native_chat_contact` returns the signed contact snapshot from the
-original joined row. Brief contention during reply delivery keeps the
+original joined or founder row. A successful founder share starts
+ordinary archive checks in the original warm UI session. Brief
+contention during reply delivery keeps the
 same signed body within that invocation. A lock request or source
 replacement before the final check revokes the pending reply. The
 recipient checks the contact against its current governing membership.

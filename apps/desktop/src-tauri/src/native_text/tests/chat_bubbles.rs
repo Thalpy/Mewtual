@@ -10,6 +10,7 @@ use tauri::Listener;
 const LOCAL_SELECTION: Duration = Duration::from_secs(45);
 const BRIDGE_SELECTION: Duration = Duration::from_secs(90);
 
+mod founder_archive;
 mod governing;
 mod rollback;
 mod scale;

@@ -117,6 +117,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     join_dependency_reopen_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
+    founder_archive_probe: StdMutex<Option<Arc<tests::FounderArchiveProbe>>>,
+    #[cfg(test)]
     join_dependency_pending: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
     #[cfg(test)]
     join_dependency_table_busy: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -296,6 +298,8 @@ impl Default for Registry {
             join_dependency_transport_busy: tokio::sync::Notify::new(),
             #[cfg(test)]
             join_dependency_reopen_edge: StdMutex::new(None),
+            #[cfg(test)]
+            founder_archive_probe: StdMutex::new(None),
             #[cfg(test)]
             join_dependency_pending: StdMutex::new(None),
             #[cfg(test)]

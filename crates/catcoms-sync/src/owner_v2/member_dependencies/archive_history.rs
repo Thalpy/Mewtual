@@ -210,6 +210,50 @@ impl V2JoinedMemberHistoryAccess<'_> {
     }
 }
 
+impl V2FounderMemberDependencyAccess<'_> {
+    /// The same archive inventory grammar is used for a founder. A current
+    /// Discovery proof binds the holder; it does not grant archive access.
+    pub fn prepare_archive_page(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        cursor: Option<V2ArchiveHistoryCursor>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedV2ArchiveHistoryRequest, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        self.archive_scope()
+            .prepare_archive_page(route.provider, cursor, rng)
+    }
+
+    /// Bind the returned page to the same selected prefix and exact holder.
+    /// Its ActionIds are candidates only until separately authenticated.
+    pub fn open_archive_page_reply(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        request: &PreparedV2ArchiveHistoryRequest,
+        wire: &[u8],
+    ) -> Result<V2ArchiveHistoryPage, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        let page = self
+            .archive_scope()
+            .open_archive_page_reply(route.provider, request, wire)?;
+        if !self.observation.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(page)
+    }
+
+    fn archive_scope(&self) -> V2JoinedMemberHistoryAccess<'_> {
+        V2JoinedMemberHistoryAccess {
+            group: self.group,
+            device: self.device,
+            scope: self.scope,
+            local: self.local,
+        }
+    }
+}
+
 pub(super) fn encode_page(page: &V2ArchiveHistoryPage) -> Result<Zeroizing<Vec<u8>>, SyncError> {
     let mut body = Encoder::with_capacity(MAX_REPLY - OVERHEAD - REPLY_TAG.len());
     body.put_u8(page.actions.len() as u8);

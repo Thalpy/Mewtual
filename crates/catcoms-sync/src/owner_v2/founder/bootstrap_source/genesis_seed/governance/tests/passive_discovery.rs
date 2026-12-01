@@ -4,9 +4,9 @@
 use super::*;
 use crate::{
     owner_v2::{
-        DiscoveryEndpoint, OpenedV2MemberDiscovery, V2JoinedMemberHistoryAccess,
-        V2MemberDependencyRoute, V2MemberEnvelopeScopeData, V2MemberHistoryCursor,
-        V2MemberHistoryEntry, V2MemberHistoryPage,
+        DiscoveryEndpoint, OpenedV2MemberDiscovery, V2ArchiveHistoryPage,
+        V2JoinedMemberHistoryAccess, V2MemberDependencyRoute, V2MemberEnvelopeScopeData,
+        V2MemberHistoryCursor, V2MemberHistoryEntry, V2MemberHistoryPage,
     },
     V2MemberContactData, V2_MEMBER_CONTACT_BYTES,
 };
@@ -273,6 +273,44 @@ fn founder_own_inventory_requires_its_discovered_requester(
         .unwrap();
     let opened = history.open_reply(provider, &request, &reply).unwrap();
     assert_eq!(opened.entries()[0].action, action);
+
+    let request = access
+        .prepare_archive_page(verifier, &requester, None, rng)
+        .unwrap();
+    let held = history
+        .open_archive_page_request(provider, request.wire_data())
+        .unwrap();
+    let page = V2ArchiveHistoryPage::new(vec![action], None).unwrap();
+    let reply = history
+        .seal_archive_page(provider, &held, &page, rng)
+        .unwrap();
+    assert_eq!(
+        access
+            .open_archive_page_reply(verifier, &requester, &request, &reply)
+            .unwrap()
+            .actions(),
+        &[action],
+    );
+    let repeat = access
+        .prepare_archive_page(verifier, &requester, None, rng)
+        .unwrap();
+    assert!(access
+        .open_archive_page_reply(verifier, &requester, &repeat, &reply)
+        .is_err());
+    assert!(access
+        .open_archive_page_reply(identical, &requester, &request, &reply)
+        .is_err());
+    assert!(access
+        .prepare_archive_page(verifier, &reflected, None, rng)
+        .is_err());
+    let exact = access
+        .prepare_archive_original(verifier, &requester, action, rng)
+        .unwrap();
+    assert!(
+        crate::owner_v2::OpenedV2MemberDependencyRequest::recognizes_archive_relay(
+            exact.wire_data()
+        )
+    );
 }
 
 fn founder_card_admission(card: &V2MemberContactData<'_>) -> OwnerFactId {

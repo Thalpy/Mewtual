@@ -24,11 +24,11 @@ pub use contact::{V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
 
 pub type V2JoinedRuntimeInputs<T, R> = (T, R, Box<dyn Clock + Send>);
 use crate::owner_v2::{
-    open_v2_member_envelope_data, seal_v2_member_envelope_data, v2_member_envelope_topic_data,
-    JoinFactsSlot, JoinedFenceNode, MemberTransportFence, OpenedV2MemberDependencyRequest,
-    PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
-    V2JoinedFenceAdmission, V2JoinedMemberHistoryAccess, V2JoinedSourceFence,
-    V2MemberDependencyRoute, V2MemberDraftInputs, V2MemberEnvelopeScopeData,
+    open_v2_member_envelope_data, require_live_relay_author, seal_v2_member_envelope_data,
+    v2_member_envelope_topic_data, JoinFactsSlot, JoinedFenceNode, MemberTransportFence,
+    OpenedV2MemberDependencyRequest, PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission,
+    SelectedV2MemberEnvelope, V2JoinedFenceAdmission, V2JoinedMemberHistoryAccess,
+    V2JoinedSourceFence, V2MemberDependencyRoute, V2MemberDraftInputs, V2MemberEnvelopeScopeData,
     V2MemberPublicationObservation, V2MemberSignRefusal,
 };
 use catcoms_replication::chat::{
@@ -1033,20 +1033,6 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
             native_origin: None,
         })
     }
-}
-
-fn require_live_relay_author(
-    verifier: &V2GeneralPrefixVerifier,
-    admission: OwnerFactId,
-    action: &SignedAction,
-) -> Result<(), SyncError> {
-    verifier
-        .observe_live_member(admission)
-        .map_err(|_| SyncError::JoinRejected)?;
-    verifier
-        .admission(admission)
-        .and_then(|author| author.admission_data().matches_action_delegation(action))
-        .map_err(|_| SyncError::JoinRejected)
 }
 
 fn removal_request<'a>(

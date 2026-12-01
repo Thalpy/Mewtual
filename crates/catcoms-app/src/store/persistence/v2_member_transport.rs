@@ -31,7 +31,7 @@ use catcoms_replication::chat::{
     V2FrozenAdmission, V2GeneralPrefixVerifier, V2LocalArchiveOriginal, V2OrdinaryReceiveStatus,
     MAX_PARENTS,
 };
-use catcoms_rt::{CryptoRngCore, RequestCancellation, Topic, TransportError};
+use catcoms_rt::{Clock, CryptoRngCore, RequestCancellation, SystemClock, Topic, TransportError};
 use catcoms_sync::owner_v2::{
     PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
     V2FounderMemberDependencyAccess, V2MemberDependencyRoute, V2MemberPublicationObservation,
@@ -40,6 +40,10 @@ use catcoms_sync::owner_v2::{
 use std::{collections::BTreeSet, sync::Arc};
 
 pub(in crate::store) mod founder_history;
+use founder_history::recovery::{
+    FounderArchiveOperation, NativeTextFounderArchiveInventory, NativeTextFounderArchivePage,
+    NativeTextFounderArchivePeer,
+};
 mod review;
 pub(in crate::store) use review::{original_review_anchor, prepare_founder_review_delivery_reply};
 
@@ -61,6 +65,7 @@ const MAX_FOUNDER_DEPENDENCY_DEPTH: u8 = 4;
 const FOUNDER_RECOVERY_BREADTH: usize = 4;
 pub(in crate::store) const FOUNDER_DEPENDENCY_REPLY_FEE: usize =
     4 * MAX_V2_MEMBER_TRANSPORT_BYTES + 5 * MAX_V2_DEPENDENCY_REPLY_BYTES + 16 * 1024;
+const FOUNDER_ARCHIVE_LOCAL_MS: u64 = 15_000;
 
 pub(in crate::store) struct FounderDependencyReply {
     pub(in crate::store) wire: bytes::Bytes,
@@ -77,6 +82,7 @@ pub struct NativeTextFounderDependencyExchange {
     session: Arc<()>,
     depth: u8,
     signal: RequestCancellation,
+    archive_holder: Option<NativeTextFounderArchivePeer>,
 }
 
 pub struct NativeTextFounderDependencyResponse {
@@ -87,6 +93,8 @@ pub struct NativeTextFounderDependencyResponse {
     carrier: NativeChatMemberDependencyObservation,
     signal: RequestCancellation,
     wire: bytes::Bytes,
+    archive_holder: Option<NativeTextFounderArchivePeer>,
+    archive_reply_deadline: Option<u64>,
 }
 
 struct DependencyPayment {
@@ -109,6 +117,11 @@ impl NativeTextFounderDependencyExchange {
         if self.signal.is_cancelled() || !carrier.is_current_cached() {
             return Err(TransportError::Cancelled);
         }
+        let archive_reply_deadline = self.archive_holder.as_ref().map(|_| {
+            SystemClock
+                .monotonic_ms()
+                .saturating_add(FOUNDER_ARCHIVE_LOCAL_MS)
+        });
         Ok(NativeTextFounderDependencyResponse {
             route: self.route,
             request: self.request,
@@ -117,17 +130,47 @@ impl NativeTextFounderDependencyExchange {
             carrier,
             signal: self.signal,
             wire,
+            archive_holder: self.archive_holder,
+            archive_reply_deadline,
         })
     }
 }
 
 impl NativeTextFounderDependencyResponse {
+    /// The native worker may further shorten an archive ancestry window.
+    pub fn limit_archive_window(&mut self, deadline: u64) {
+        if let Some(original) = &mut self.archive_reply_deadline {
+            *original = (*original).min(deadline);
+        }
+    }
+
+    /// Whether the checked local processing window on this wire reply
+    /// is still available. A delayed worker never renews that window.
+    pub fn is_current_cached(&self) -> bool {
+        !self.signal.is_cancelled()
+            && self.carrier.is_current_cached()
+            && self
+                .archive_reply_deadline
+                .is_none_or(|until| SystemClock.monotonic_ms() < until)
+    }
+
+    pub(in crate::store) fn is_archive_recovery(&self) -> bool {
+        self.archive_holder.is_some()
+    }
+
     pub(in crate::store) fn capture_followup(
         &self,
         lane: &NativeChatMemberDependencies,
     ) -> Option<NativeChatMemberDependencyExchange> {
-        if self.depth >= MAX_FOUNDER_DEPENDENCY_DEPTH || self.signal.is_cancelled() {
+        if self.depth >= MAX_FOUNDER_DEPENDENCY_DEPTH || !self.is_current_cached() {
             return None;
+        }
+        if let Some(holder) = &self.archive_holder {
+            let exchange = lane.capture_archive_recovery(holder.peer())?;
+            holder
+                .require_connection(&exchange.observe_connection())
+                .ok()?;
+            return Some(exchange);
         }
         lane.capture_frame_followup(&self.carrier)
     }
@@ -137,9 +180,8 @@ impl NativeTextFounderDependencyResponse {
         session: &FounderReceiveSession,
     ) -> Result<(), Refusal> {
         if !Arc::ptr_eq(&self.session, &session.identity)
-            || self.signal.is_cancelled()
             || session.signal.is_cancelled()
-            || !self.carrier.is_current_cached()
+            || !self.is_current_cached()
         {
             return Err(Refusal::Stale);
         }
@@ -149,19 +191,26 @@ impl NativeTextFounderDependencyResponse {
     pub(in crate::store) fn open(
         &self,
         access: V2FounderMemberDependencyAccess<'_>,
+        verifier: &V2GeneralPrefixVerifier,
         session: &FounderReceiveSession,
     ) -> Result<Option<SelectedV2MemberEnvelope>, Refusal> {
         self.require_current(session)?;
-        let opened = access
-            .open_reply(self.route, &self.request, &self.wire)
-            .map_err(|_| Refusal::Failed)?;
+        let opened = if let Some(holder) = &self.archive_holder {
+            access.open_archive_original(verifier, holder.remote(), &self.request, &self.wire)
+        } else {
+            access.open_reply(self.route, &self.request, &self.wire)
+        }
+        .map_err(|_| Refusal::Failed)?;
         self.require_current(session)?;
         Ok(opened)
     }
 }
 
 pub(in crate::store) fn prepare_founder_dependency_exchange(
-    access: V2FounderMemberDependencyAccess<'_>,
+    (access, verifier): (
+        V2FounderMemberDependencyAccess<'_>,
+        &V2GeneralPrefixVerifier,
+    ),
     exchange: NativeChatMemberDependencyExchange,
     (session, parent): (
         &FounderReceiveSession,
@@ -195,9 +244,20 @@ pub(in crate::store) fn prepare_founder_dependency_exchange(
     if parent.is_some_and(|parent| parent.route != route) {
         return Err(Refusal::Stale);
     }
-    let request = access
-        .prepare_request(original, route, action, rng)
-        .map_err(|_| Refusal::Failed)?;
+    let archive_holder = parent
+        .and_then(|parent| parent.archive_holder.as_ref())
+        .cloned();
+    let request = if let Some(holder) = &archive_holder {
+        holder.require_connection(&exchange.observe_connection())?;
+        let spec = original.action_data().spec();
+        if spec.parents.binary_search(&action).is_err() && spec.body.create() != Some(action) {
+            return Err(Refusal::Stale);
+        }
+        access.prepare_archive_original(verifier, holder.remote(), action, rng)
+    } else {
+        access.prepare_request(original, route, action, rng)
+    }
+    .map_err(|_| Refusal::Failed)?;
     let signal = access
         .into_observation()
         .constrain(caller)
@@ -212,6 +272,7 @@ pub(in crate::store) fn prepare_founder_dependency_exchange(
         session: session.identity.clone(),
         depth,
         signal,
+        archive_holder,
     })
 }
 
@@ -1070,6 +1131,12 @@ pub(in crate::store) enum FounderReceiveOperation<'a> {
         &'a founder_history::FounderHistoryProvider,
         founder_history::MemberContactKeys<'a>,
     ),
+    ShareContact((&'a [u8; 38], u16), founder_history::MemberContactKeys<'a>),
+    ArchiveRecovery(
+        FounderArchiveOperation<'a>,
+        &'a FounderReceiveSession,
+        &'a NativeChatMemberDependencies,
+    ),
     OwnHistory(
         &'a NativeChatMemberDependencyIncoming,
         &'a founder_history::FounderHistoryProvider,
@@ -1178,6 +1245,10 @@ pub(in crate::store) struct FounderArchivedMessage {
 
 pub(in crate::store) enum FounderReceiveOutcome {
     Dependency(FounderDependencyReply),
+    Contact([u8; catcoms_sync::V2_MEMBER_CONTACT_BYTES]),
+    ArchiveInventoryRequest(NativeTextFounderArchiveInventory),
+    ArchiveInventoryPage(NativeTextFounderArchivePage),
+    ArchiveOriginalRequest(Option<NativeTextFounderDependencyExchange>),
     Subscription(
         Topic,
         V2MemberPublicationObservation,

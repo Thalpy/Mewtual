@@ -137,6 +137,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
             && self.observe_idle_warm(|driver| driver.founder_publication_is_idle())
     }
 
+    /// A recovered founder may have durable holder approvals from an earlier
+    /// native session. Outgoing requests still use the current holder proof.
+    pub fn is_recovered_founder_data(&self) -> bool {
+        self.original.recovered_founder
+    }
+
     fn observe_idle_warm(
         &self,
         inspect: impl FnOnce(&crate::store::PreparedFreshV2TextFounder<T, R>) -> bool,

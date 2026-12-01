@@ -11,6 +11,9 @@ test("Native Text visual data uses the real decoders and never falls back to Leg
   assert.equal(session?.backend, "text-v2"); if (session?.backend !== "text-v2") return;
   const row = session.servers[0];
   const args = { server: row.server, channel: row.channel, expectedContext: row.context };
+  const contactArgs = { server: row.server, expectedContext: row.context };
+  assert.equal(call("share_native_chat_contact", contactArgs), "c4".repeat(242));
+  assert.throws(() => fixture("share_native_chat_contact", { ...contactArgs, expectedContext: "other" }), /Could not share/);
   const page = decodeNativeOriginalPage(call("get_message_page", { ...args, start: "0", endExclusive: null, limit: 8 }), "0", null, "1");
   assert.equal(page.items.length, 2);
   const archive = await readNativeReceivedArchive(

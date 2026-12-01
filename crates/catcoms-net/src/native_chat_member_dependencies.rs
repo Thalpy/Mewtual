@@ -89,9 +89,20 @@ impl NativeChatMemberDependencies {
     /// The trusted App selects this lane before sealing the inventory. The
     /// received wire still enters the original dependency protocol.
     pub fn capture_inventory(&self, peer: PeerId) -> Option<NativeChatMemberInventoryExchange> {
+        Some(NativeChatMemberInventoryExchange(
+            self.capture_archive_recovery(peer)?,
+        ))
+    }
+
+    /// The optional founder archive worker alternates its inventory and
+    /// exact requests on the same slot, leaving live ancestry independent.
+    pub fn capture_archive_recovery(
+        &self,
+        peer: PeerId,
+    ) -> Option<NativeChatMemberDependencyExchange> {
         let mut exchange = self.capture_request(peer)?;
         exchange.outbound = self.inventory_outbound.clone();
-        Some(NativeChatMemberInventoryExchange(exchange))
+        Some(exchange)
     }
 
     /// A nonwaiting connection negative. A contended, poisoned or retired

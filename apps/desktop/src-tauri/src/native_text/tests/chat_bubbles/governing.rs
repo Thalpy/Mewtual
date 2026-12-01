@@ -2,7 +2,7 @@
 use super::*;
 use catcoms_app::store::NativeTextJoinedGoverningExchange;
 
-async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
+pub(super) async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
     let invite = founder
         .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
         .await;

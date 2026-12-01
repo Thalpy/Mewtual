@@ -98,6 +98,7 @@ pub(super) struct NativeRowData {
 pub(super) struct NativeMemberWork {
     pub(super) publication_wake: tokio::sync::Notify,
     pub(super) worker_generation: AtomicU64,
+    pub(super) founder_archive_interest: AtomicU64,
     #[cfg(test)]
     pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
     #[cfg(test)]
@@ -151,6 +152,7 @@ impl NativeMemberWork {
         Self {
             publication_wake: tokio::sync::Notify::new(),
             worker_generation: AtomicU64::new(0),
+            founder_archive_interest: AtomicU64::new(0),
             #[cfg(test)]
             last_governing_selection: tokio::sync::watch::Sender::new(None),
             #[cfg(test)]

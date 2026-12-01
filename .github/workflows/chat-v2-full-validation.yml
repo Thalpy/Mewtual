@@ -577,6 +577,9 @@ jobs:
           elif scope == 'native-bubbles':
               cases = [
                   ('native-five-node-bubbles', 'native_text::tests::chat_bubbles::native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge', 1),
+                  ('native-founder-holder-archive', 'native_text::tests::chat_bubbles::founder_archive::native_text_cold_founder_recovers_unseen_history_from_an_approved_holder', 1),
+                  ('native-founder-holder-cursor', 'native_text::receiving::founder_archive::founder_archive_continues_each_holder_before_its_cursor_expires', 1),
+                  ('native-founder-holder-cursor-expiry', 'native_text::receiving::founder_archive::founder_archive_leaves_room_for_a_due_continuation_and_discards_expired_claims', 1),
                   ('native-paid-history-row', 'native_text::tests::chat_bubbles::native_text_paid_history_stage_selects_before_the_next_row_waiter', 1),
                   ('native-linked-stage-profile', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
                   ('native-founder-outbox', 'native_text::tests::chat_bubbles::native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_parked', 1),
@@ -600,6 +603,9 @@ jobs:
                   ('native-review-exact-scheduling', 'native_text::connected::history::tests::due_maintenance_waits_for_the_active_exact_turn_and_its_paid_replay', 1),
                   ('native-review-paid-resume-priority', 'native_text::connected::history::tests::ready_paid_history_resume_overtakes_only_one_exact_turn', 1),
                   ('native-gossip-loss-discovery', 'native_text::connected::history::tests::one_loss_hint_advances_an_approved_outbox_without_resetting_fairness', 1),
+                  ('native-distinct-gossip-loss', 'native_text::connected::history::tests::distinct_loss_hints_get_their_own_turns_with_an_ordinary_turn_between', 1),
+                  ('native-aged-gossip-loss', 'native_text::connected::history::tests::a_fresh_loss_cannot_overtake_an_aged_eligible_loss_before_maintenance', 1),
+                  ('native-gossip-loss-cap', 'native_text::connected::history::tests::history_loss_queue_preserves_pending_hints_at_capacity', 1),
                   ('native-join-history-startup', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                   ('native-dependency-after-add', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
                   ('native-snapshot-ack', 'native_text::tests::native_snapshot_foreign_origin_loss_can_be_acknowledged_without_writing_either_vault', 1),

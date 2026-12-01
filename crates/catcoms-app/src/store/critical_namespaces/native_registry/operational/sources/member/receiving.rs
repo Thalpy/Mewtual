@@ -40,6 +40,9 @@ use catcoms_sync::V2_MEMBER_CONTACT_BYTES;
 use std::time::Duration;
 use tokio::sync::watch;
 
+mod archive_recovery;
+use crate::store::NativeTextFounderArchivePeers;
+
 #[cfg(feature = "native-chat-test-hooks")]
 thread_local! {
     static WARM_DISCOVERY_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -125,10 +128,18 @@ struct FounderDiscoveryRequests {
     _owner: watch::Sender<bool>,
     lane: NativeChatDiscovery,
     requests: NativeChatMemberDependencyRequests,
-    state: FounderHistoryProvider,
+    state: Arc<FounderHistoryProvider>,
 }
 
 impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
+    /// Observe this provider's original signed holder grants for ordinary
+    /// archive recovery. The holder independently checks each request.
+    pub fn archive_peers(&self) -> Option<NativeTextFounderArchivePeers> {
+        self.discovery
+            .as_ref()
+            .map(|discovery| NativeTextFounderArchivePeers::observe(&discovery.state))
+    }
+
     /// Identify the current original Discovery responder for native
     /// scheduling. The serving path still validates the exact request.
     pub fn owns_discovery_request(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
@@ -180,7 +191,7 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
             _owner,
             lane: lane.clone(),
             requests,
-            state: FounderHistoryProvider::new(*listener, signal, fee),
+            state: Arc::new(FounderHistoryProvider::new(*listener, signal, fee)),
         })
     }
 }
@@ -213,6 +224,50 @@ impl<R: CryptoRngCore> NativeTextFounderMemberReceiver<R> {
 }
 
 impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> {
+    /// Sign the original governed founder listener. Another member may use
+    /// this card to approve the founder under the ordinary contact policy.
+    /// Neither sharing nor signing installs an approval.
+    pub fn sign_founder_contact(
+        self,
+        channel: u128,
+        caller: &RequestCancellation,
+    ) -> Result<[u8; V2_MEMBER_CONTACT_BYTES], V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let (peer, port) = self
+            .row
+            .original
+            .member_discovery
+            .as_ref()
+            .map(|(_, listener)| *listener)
+            .ok_or(Refusal::Unavailable)?;
+        let (cell, (keys, mut contact)) = self.prepare_using_issuer(|source, command| {
+            let keys = NativeFounderKeys::prepare(source, command)?;
+            let contact = source
+                .prepare_cut(command, NativeChatKeyPurpose::MemberContact)
+                .map_err(|_| refused())?;
+            Ok((keys, contact))
+        })?;
+        let native = keys.original.clone();
+        let mut ends = NativeChatKeyEnds::new();
+        let signal = connected::constrain_founder_transport(
+            self.scope.clone(),
+            contact.observe_current(),
+            caller.clone(),
+            None,
+        );
+        let operation = FounderReceiveOperation::ShareContact(
+            (&peer, port),
+            (&native, &mut contact, &mut ends),
+        );
+        match self
+            .finish_prepared((cell, keys))?
+            .run_founder_member_receive(channel, operation, &signal)?
+        {
+            FounderReceiveOutcome::Contact(card) => Ok(card),
+            _ => Err(Refusal::Failed),
+        }
+    }
+
     /// Observe the early warm-outbox refusal in one native test call.
     #[cfg(feature = "native-chat-test-hooks")]
     #[doc(hidden)]
@@ -269,6 +324,17 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         provider: &NativeTextFounderDependencyProvider<R>,
         incoming: NativeChatMemberDependencyIncoming,
     ) -> Result<(), V2MemberSaveRefusal> {
+        self.serve_founder_dependency_request_with_archive_interest(provider, incoming, false)
+    }
+
+    /// An explicit founder Share can keep discovery awake before the first
+    /// ordinary founder save. This local hint supplies no peer permission.
+    pub fn serve_founder_dependency_request_with_archive_interest(
+        self,
+        provider: &NativeTextFounderDependencyProvider<R>,
+        incoming: NativeChatMemberDependencyIncoming,
+        archive_interest: bool,
+    ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         if !self.row.same_original(&provider.row) {
             return Err(Refusal::Stale);
@@ -284,7 +350,7 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
             if provider.signal.is_cancelled() {
                 return Err(Refusal::Cancelled);
             }
-            if self.row.founder_publication_is_idle() {
+            if !archive_interest && self.row.founder_publication_is_idle() {
                 // This grant serves only the founder's own outbox. The
                 // original warm host can wait until a Head is installed
                 // and the first save binds its lane. Recovery still needs
@@ -812,6 +878,12 @@ fn run_recovered_receive(
                 caller,
                 rng,
             )?)
+        }
+        FounderReceiveOperation::ShareContact(listener, keys) => FounderReceiveOutcome::Contact(
+            founder.sign_member_contact(channel, listener, keys, caller)?,
+        ),
+        FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => {
+            founder.run_archive_recovery(channel, operation, (session, transport), caller, rng)?
         }
         FounderReceiveOperation::OwnHistory(incoming, history) => {
             FounderReceiveOutcome::Dependency(

@@ -1,0 +1,257 @@
+//! The cold founder learns unknown originals from an approved, live holder.
+use super::*;
+use catcoms_discovery::EndpointDialConfig;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_recovers_unseen_history_from_an_approved_holder() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("founder");
+    let group = "Ordinary archive after the author leaves";
+    let mut founder = Desktop::unlock(&path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let original_row = founder.row.clone();
+
+    let author = governing::join_desktop(&founder, &root.path().join("author"), group).await;
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let (mut holder, dial_clock, dial_window) = holder_desktop(&root.path().join("holder")).await;
+    holder.row = holder.join_founder(&invite, group).await;
+    author.await_epoch("author", 2).await;
+    holder.await_epoch("holder", 2).await;
+    let warm_founder = founder.share().await;
+    let author_contact = author.share().await;
+    author.connect_once(&holder.share().await).await;
+    assert!(holder
+        .member_command(
+            "remember_native_chat_founder_route",
+            membership::BUSY,
+            json!({"inviteHex":invite,"approvedHost":"127.0.0.1"}),
+        )
+        .await
+        .is_null());
+
+    founder.close().await;
+    let (target, originals) = edit_then_delete(&author, &holder, author_contact.admission).await;
+    author.close().await;
+    wait_for_first_add_vault_release(&path).await;
+    let founder = Desktop::reopen(&path, None, &original_row).await;
+    let probe = Arc::new(FounderArchiveProbe {
+        denied: Notify::new(),
+        exact: AdmissionBarrier::new(),
+        waiting: std::sync::OnceLock::new(),
+    });
+    *holder
+        .app
+        .state::<AppState>()
+        .native_text
+        .founder_archive_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+    dial_clock.advance_ms(dial_window);
+    timeout(BRIDGE_SELECTION, probe.denied.notified())
+        .await
+        .expect("the TCP holder refuses ordinary inventory without its own approval");
+    assert!(audit(&founder, target).await.is_empty());
+    assert!(founder.visible(target).await.is_null());
+
+    let cold_founder = founder.share().await;
+    assert_eq!(cold_founder.admission, warm_founder.admission);
+    assert_eq!(cold_founder.peer, warm_founder.peer);
+    // The author's desktop stays closed. Recovery has to use this exact
+    // original holder connection, which was insufficient before approval.
+    holder.connect_once(&cold_founder).await;
+    assert_live_while_archive_waits(&founder, &holder, &probe).await;
+    let work = joined_work(
+        &founder.app.state::<AppState>(),
+        founder.row["server"].as_u64().unwrap(),
+    )
+    .await;
+    let selected = timeout(BRIDGE_SELECTION, async {
+        loop {
+            if originals
+                .iter()
+                .all(|(action, _)| work.archive_selection_time(*action).is_some())
+            {
+                return;
+            }
+            SystemClock.sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await;
+    assert!(
+        selected.is_ok(),
+        "The connected holder did not select all exact originals: {:?}",
+        originals
+            .each_ref()
+            .map(|(action, _)| (action, work.archive_selection_time(*action)))
+    );
+    drop(work);
+    assert_originals(
+        &audit(&founder, target).await,
+        &originals,
+        author_contact.admission,
+    );
+    assert!(founder.visible(target).await.is_null());
+    holder.close().await;
+    founder.close().await;
+    wait_for_first_add_vault_release(&path).await;
+    let solo = Desktop::reopen(&path, None, &original_row).await;
+    assert_originals(
+        &audit(&solo, target).await,
+        &originals,
+        author_contact.admission,
+    );
+    assert!(solo.visible(target).await.is_null());
+    solo.close().await;
+}
+
+async fn assert_live_while_archive_waits(
+    founder: &Desktop,
+    holder: &Desktop,
+    probe: &FounderArchiveProbe,
+) {
+    timeout(BRIDGE_SELECTION, probe.exact.arrived.notified())
+        .await
+        .expect("the approved holder receives a real archive original request");
+    let waiting = probe.waiting.get().unwrap();
+    let show_live = async {
+        let live = holder
+            .save(
+                "send_message",
+                11,
+                json!({"text":"Live while recovering","replyTo":null}),
+            )
+            .await;
+        loop {
+            if founder.visible(live).await["text"] == "Live while recovering" {
+                return;
+            }
+            SystemClock.sleep(Duration::from_millis(75)).await;
+        }
+    };
+    tokio::select! {
+        biased;
+        _ = waiting.revoked() => panic!("live delivery waited beyond the held archive request"),
+        _ = show_live => assert!(waiting.authorized()),
+    }
+    probe.exact.release.notify_one();
+}
+
+async fn holder_desktop(path: &Path) -> (Desktop, Arc<catcoms_rt::ManualClock>, u64) {
+    let clock = Arc::new(catcoms_rt::ManualClock::new(0));
+    let dial = EndpointDialConfig::default();
+    let window_ms = dial.window_ms;
+    let (app, window, queue) = app_with_dial_scheduler(
+        path.to_owned(),
+        None,
+        true,
+        Some(EndpointDialScheduler::new_with_clock(dial, clock.clone())),
+    );
+    unlock_current(&app, &window, &queue).await;
+    (
+        Desktop {
+            app,
+            window,
+            queue,
+            row: Value::Null,
+        },
+        clock,
+        window_ms,
+    )
+}
+
+async fn edit_then_delete(
+    author: &Desktop,
+    holder: &Desktop,
+    admission: OwnerFactId,
+) -> (ActionId, [(ActionId, String); 3]) {
+    let create = author
+        .save(
+            "send_message",
+            2,
+            json!({"text":"Original text","replyTo":null}),
+        )
+        .await;
+    let create_digest = original(holder, create, admission).await;
+    let edit = author
+        .save(
+            "edit_message",
+            3,
+            json!({
+                "messageId":id_hex(create),"expectedRevision":id_hex(create),"text":"Edited text",
+            }),
+        )
+        .await;
+    let edit_digest = original(holder, edit, admission).await;
+    assert_eq!(holder.visible(create).await["text"], "Edited text");
+    let delete = author
+        .save(
+            "delete_message",
+            4,
+            json!({
+                "messageId":id_hex(create),"expectedRevision":id_hex(edit),
+            }),
+        )
+        .await;
+    let delete_digest = original(holder, delete, admission).await;
+    assert!(holder.visible(create).await.is_null());
+    (
+        create,
+        [
+            (create, create_digest),
+            (edit, edit_digest),
+            (delete, delete_digest),
+        ],
+    )
+}
+
+async fn original(holder: &Desktop, action: ActionId, admission: OwnerFactId) -> String {
+    assert_eq!(
+        holder
+            .await_original("holder", "exact original", action)
+            .await
+            .0,
+        admission
+    );
+    let digest = holder
+        .inspect_joined(move |prepared, row, channel, scope| {
+            prepared.selected_archive_original_digest_for_test(&row, channel, action, &scope)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    hex::encode(digest)
+}
+
+async fn audit(founder: &Desktop, target: ActionId) -> Vec<Value> {
+    let result = founder
+        .row_command(
+            "get_message_page",
+            history::BUSY,
+            json!({"auditAction":id_hex(target),"auditAfter":null,"limit":8}),
+        )
+        .await;
+    assert_eq!(result["scope"], "selected-shared-history-audit");
+    result["items"]
+        .as_array()
+        .expect("the selected archive is readable")
+        .clone()
+}
+
+fn assert_originals(entries: &[Value], originals: &[(ActionId, String)], author: OwnerFactId) {
+    assert_eq!(entries.len(), originals.len());
+    for (action, digest) in originals {
+        assert!(
+            entries.iter().any(|entry| {
+                entry["action"] == id_hex(*action)
+                    && entry["admission"] == hex::encode(author.as_bytes())
+                    && entry["original_digest"] == *digest
+            }),
+            "selected audit is missing the exact signed original {}",
+            id_hex(*action)
+        );
+    }
+}
