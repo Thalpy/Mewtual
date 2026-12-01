@@ -163,6 +163,13 @@ worker. The publisher may differ from the signed message author.
 The hint only reorders an already due own-outbox request to a currently
 approved contact and leaves an ordinary discovery turn owed afterward.
 The same original route, proof, payment and retry bounds still apply.
+A timed-out nominated request leaves at most one temporary ordering
+opportunity for the same own outbox, after an ordinary discovery turn
+and the existing backoff. Omission from the current candidate snapshot
+discards it, and fresh preparation checks live approval and the
+original row before sending. Any selected turn for that outbox spends
+an unexpired opportunity, and that attempt cannot renew it. The
+worker retains no reply or route authority for the retry.
 Replies authenticate only that request and offer no proof of global absence,
 authorization to write, or remote custody. The receiver verifies signed
 originals and dependencies before selecting an archive write. Archive relay

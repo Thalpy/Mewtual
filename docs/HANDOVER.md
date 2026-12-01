@@ -2,6 +2,18 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The `bcc7649f` Windows 20-member run enrolled all members. Inside a
+partition, the holder took a loss hint for an approved author, but
+that author's own-outbox inventory request timed out. The holder
+later opened an archive page from the same author and never reached
+the missing original during the observation. A timed-out loss
+nomination now gives that same own outbox one bounded retry
+opportunity. An ordinary discovery turn comes first. The retry keeps
+the existing backoff, approval and page limits, and a normal turn for
+that outbox uses the same opportunity. A second timeout does not renew
+it. New loss hints remain independent.
+[Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46547378746).
+
 The `aeeb01f0` Windows 20-member repeat exercised the actual founder
 Discovery yield and completed enrollment. In a later partition, a
 holder missed a live reply from an approved author. The alternate

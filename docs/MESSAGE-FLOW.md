@@ -15,6 +15,11 @@ its entry deadline. A timely reply gets one local replay window of up to
 15 seconds from receipt, still bounded by any active ancestry deadline.
 The single inventory task also keeps its row queue position
 until its bounded admission period ends or a continuation page retires.
+If a live-gossip loss hint selects an own-outbox inventory whose
+request times out, the worker can prioritize that same outbox once
+after an ordinary discovery turn and the usual request backoff. An
+ordinary turn for the same outbox also uses the retry. The next
+attempt prepares a fresh request under the current approval.
 On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
 across replay turns. Once the response is staged, the original row permit

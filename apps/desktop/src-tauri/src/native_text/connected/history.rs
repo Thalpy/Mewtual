@@ -89,12 +89,14 @@ struct ReviewContact {
 }
 
 enum InventoryResult {
-    Ordinary(PeerSweep),
+    Ordinary(PeerSweep, Option<InventoryWireTimeout>),
     Review {
         contact: Option<ReviewContact>,
         frozen: bool,
     },
 }
+
+struct InventoryWireTimeout;
 
 enum ReviewNotice {
     Covered(ActionId),
@@ -206,12 +208,12 @@ fn prefer_loss_discovery(
     candidates: &[catcoms_rt::PeerId],
     hint: &mut Option<(catcoms_rt::PeerId, u64)>,
     owe_ordinary: &mut bool,
-) -> usize {
+) -> (usize, bool) {
     if std::mem::take(owe_ordinary) {
-        return ordinary;
+        return (ordinary, false);
     }
     let Some((publisher, observed)) = *hint else {
-        return ordinary;
+        return (ordinary, false);
     };
     // A busy inventory or an exact replay can outlast one rescan interval.
     // Keep the single hint for a current candidate until it has a normally
@@ -219,15 +221,15 @@ fn prefer_loss_discovery(
     // publisher is absent from the current candidates.
     if now.saturating_sub(observed) >= RESCAN_MS && !candidates.contains(&publisher) {
         *hint = None;
-        return ordinary;
+        return (ordinary, false);
     }
     let Some(hinted) = eligible_loss_discovery(peers, now, can_open_page, candidates, publisher)
     else {
-        return ordinary;
+        return (ordinary, false);
     };
     *hint = None;
     *owe_ordinary = hinted != ordinary;
-    hinted
+    (hinted, true)
 }
 
 fn eligible_loss_discovery(
@@ -246,6 +248,53 @@ fn eligible_loss_discovery(
             && sweep.page.is_none()
             && sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
     })
+}
+
+struct LossInventoryRetry {
+    peer: PeerId,
+    expires: u64,
+}
+
+impl LossInventoryRetry {
+    fn record_timeout(retry: &mut Option<Self>, sweep: &PeerSweep, now: u64) {
+        // Include the existing retry delay and one ordinary inventory turn.
+        // This deadline only limits an ordering hint.
+        if retry.as_ref().is_some_and(|retry| now < retry.expires) {
+            return;
+        }
+        *retry = Some(Self {
+            peer: sweep.peer,
+            expires: sweep
+                .due
+                .saturating_add(INVENTORY_ADMISSION_MS)
+                .saturating_add(catcoms_rt::REQUEST_TIMEOUT_MS)
+                .saturating_add(REPLAY_MS),
+        });
+    }
+
+    fn is_current(&self, now: u64, candidates: &[PeerId]) -> bool {
+        now < self.expires && candidates.contains(&self.peer)
+    }
+
+    fn consume_if_selected(retry: &mut Option<Self>, sweep: &PeerSweep, now: u64) -> bool {
+        retry
+            .take_if(|retry| now < retry.expires && !sweep.archive && retry.peer == sweep.peer)
+            .is_some()
+    }
+
+    fn preferred_index(
+        &self,
+        peers: &VecDeque<PeerSweep>,
+        now: u64,
+        can_open_page: bool,
+        candidates: &[PeerId],
+        owe_ordinary: bool,
+    ) -> Option<usize> {
+        if owe_ordinary || !self.is_current(now, candidates) {
+            return None;
+        }
+        eligible_loss_discovery(peers, now, can_open_page, candidates, self.peer)
+    }
 }
 
 /// A free inventory slot can check one current contact's fresh loss hint
@@ -627,6 +676,9 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut owe_ordinary_exact = false;
     let mut owe_ordinary_discovery = false;
     let mut owe_maintenance_after_loss = false;
+    // A timed-out loss nomination gets one extra ordering opportunity.
+    // Keep it separate from any new gossip loss sampled by the receiver.
+    let mut loss_retry = None::<LossInventoryRetry>;
     // A single owned inventory await can overlap exact fetch/replay. Each
     // lane has its own paid lower slot and retains the original route.
     let mut inventory = JoinSet::new();
@@ -675,7 +727,17 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 review_schedule.finish(SystemClock.monotonic_ms());
             }
             match finished {
-                Ok(InventoryResult::Ordinary(sweep)) => peers.push_back(sweep),
+                Ok(InventoryResult::Ordinary(sweep, timed_out)) => {
+                    if timed_out.is_some() {
+                        LossInventoryRetry::record_timeout(
+                            &mut loss_retry,
+                            &sweep,
+                            SystemClock.monotonic_ms(),
+                        );
+                        owe_ordinary_discovery = true;
+                    }
+                    peers.push_back(sweep);
+                }
                 Ok(InventoryResult::Review { contact, frozen }) if !review_frozen => {
                     if frozen {
                         review_frozen = true;
@@ -733,6 +795,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             approved
         });
         let now = SystemClock.monotonic_ms();
+        if loss_retry
+            .as_ref()
+            .is_some_and(|retry| !retry.is_current(now, &candidates))
+        {
+            loss_retry = None;
+        }
         if now < peer_due {
             continue;
         }
@@ -764,10 +832,24 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             exact_peer.is_some(),
             replay.is_some() || paid_resume.is_some(),
         );
+        let retry_ready = loss_retry.as_ref().is_some_and(|retry| {
+            retry
+                .preferred_index(
+                    &peers,
+                    now,
+                    can_open_page,
+                    &candidates,
+                    owe_ordinary_discovery,
+                )
+                .is_some()
+        });
+        // Repay the existing maintenance debt even when a ready retry
+        // keeps a newer loss hint from passing it in the inventory queue.
         let early_discovery = if loss_may_precede_maintenance(
             maintenance_available && inventory.is_empty(),
             &mut owe_maintenance_after_loss,
-        ) {
+        ) && !retry_ready
+        {
             source.history_loss.lock().ok().and_then(|mut hint| {
                 #[cfg(test)]
                 let noted = *hint;
@@ -889,12 +971,24 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             continue;
         };
         let mut resume_only = false;
+        let mut nominated_loss = early_discovery.is_some();
         if kind == HistoryTurn::Discovery {
             if early_discovery.is_none() {
-                if let Ok(mut hint) = source.history_loss.lock() {
+                if let Some(retry) = loss_retry.as_ref().and_then(|retry| {
+                    retry.preferred_index(
+                        &peers,
+                        now,
+                        can_open_page,
+                        &candidates,
+                        owe_ordinary_discovery,
+                    )
+                }) {
+                    owe_ordinary_discovery = retry != index;
+                    index = retry;
+                } else if let Ok(mut hint) = source.history_loss.lock() {
                     #[cfg(test)]
                     let noted = *hint;
-                    index = prefer_loss_discovery(
+                    (index, nominated_loss) = prefer_loss_discovery(
                         index,
                         &peers,
                         now,
@@ -931,13 +1025,24 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         peer_due = now.saturating_add(TURN.as_millis() as u64);
         let mut sweep = peers.remove(index).expect("selected due history peer");
         if kind == HistoryTurn::Discovery {
+            if LossInventoryRetry::consume_if_selected(&mut loss_retry, &sweep, now) {
+                // A normal turn for this same own outbox also spends the
+                // retry. Neither form can nominate another retry.
+                nominated_loss = false;
+                #[cfg(test)]
+                eprintln!(
+                    "chat history row {:p} retried the timed-out loss inventory for {:?}",
+                    Arc::as_ptr(source.member_work()),
+                    sweep.peer,
+                );
+            }
             review_schedule.owe_ordinary = false;
             inventory_peer = Some((sweep.peer, sweep.archive));
             let app = app.clone();
             let source = source.clone();
             inventory.spawn(async move {
-                let _ = scan_inventory(&app.state::<AppState>(), &source, &mut sweep).await;
-                InventoryResult::Ordinary(sweep)
+                let timed_out = scan_inventory(&app.state::<AppState>(), &source, &mut sweep).await;
+                InventoryResult::Ordinary(sweep, timed_out.filter(|_| nominated_loss))
             });
             continue;
         }
@@ -1351,7 +1456,7 @@ async fn scan_inventory(
     state: &AppState,
     source: &Arc<Source>,
     sweep: &mut PeerSweep,
-) -> Option<()> {
+) -> Option<InventoryWireTimeout> {
     let page = sweep.page.clone();
     if let Some(page) = page.as_ref().filter(|page| !page.is_current_cached()) {
         #[cfg(test)]
@@ -1470,7 +1575,8 @@ async fn scan_inventory(
             RETRY_MS
         };
         sweep.due = SystemClock.monotonic_ms().saturating_add(delay);
-        return None;
+        return matches!(&requested, Err(_) | Ok(Err(TransportError::Timeout(_))))
+            .then_some(InventoryWireTimeout);
     };
     // The exact worker may be selecting a durable record. Retain this
     // paid reply through a bounded wait for the original local permit,
@@ -1544,7 +1650,7 @@ async fn scan_inventory(
             sweep.rescan_after(RETRY_MS);
         }
     }
-    Some(())
+    None
 }
 
 enum Fetch {
@@ -2373,7 +2479,7 @@ mod tests {
             );
             assert_eq!(
                 prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
-                0
+                (0, false)
             );
             assert_eq!(hint, Some((peer(2), now)));
             assert!(!owe);
@@ -2441,7 +2547,7 @@ mod tests {
                 &mut hint,
                 &mut owe_ordinary,
             ),
-            0
+            (0, false)
         );
         assert!(!owe_ordinary);
         assert!(owe_maintenance);
@@ -2470,14 +2576,14 @@ mod tests {
         let mut owe = false;
         assert_eq!(
             prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
-            2
+            (2, true)
         );
         assert_eq!(hint, None);
         assert!(owe);
         hint = Some((peer(9), now));
         assert_eq!(
             prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(hint, Some((peer(9), now)));
         assert!(!owe);
@@ -2485,16 +2591,16 @@ mod tests {
         peers[2].due = now + 1;
         assert_eq!(
             prefer_loss_discovery(0, &peers, now, true, &candidates, &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(peers[2].due, now + 1);
         assert_eq!(
             prefer_loss_discovery(0, &peers, now + 1, false, &candidates, &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(
             prefer_loss_discovery(0, &peers, now + 1, true, &[peer(1)], &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(peers.len(), 3);
     }
@@ -2514,18 +2620,18 @@ mod tests {
         // A live candidate keeps its hint through page pressure and backoff.
         assert_eq!(
             prefer_loss_discovery(0, &peers, at, false, &approved, &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(hint, observed);
         peers[1].due = at + 1;
         assert_eq!(
             prefer_loss_discovery(0, &peers, at, true, &approved, &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(hint, observed);
         assert_eq!(
             prefer_loss_discovery(0, &peers, at + 1, true, &approved, &mut hint, &mut owe),
-            1
+            (1, true)
         );
         assert_eq!(peers[1].due, at + 1);
         assert_eq!(hint, None);
@@ -2536,15 +2642,130 @@ mod tests {
         hint = observed;
         assert_eq!(
             prefer_loss_discovery(0, &peers, at + 1, true, &approved, &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(hint, observed);
         assert!(!owe);
         assert_eq!(
             prefer_loss_discovery(0, &peers, at + 1, true, &[peer(1)], &mut hint, &mut owe),
-            0
+            (0, false)
         );
         assert_eq!(hint, None);
+    }
+
+    #[test]
+    fn loss_for_the_ordinary_peer_still_nominates_its_own_outbox() {
+        let author = PeerId::from_u64(1);
+        let now = 100;
+        let peers = VecDeque::from([PeerSweep::new(author, false)]);
+        let mut hint = Some((author, now));
+        let mut owe = false;
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, now, true, &[author], &mut hint, &mut owe),
+            (0, true)
+        );
+        assert_eq!(hint, None);
+        assert!(!owe);
+    }
+
+    #[test]
+    fn timed_out_loss_waits_for_an_ordinary_turn_then_retries_only_its_own_outbox() {
+        let peer = PeerId::from_u64;
+        let candidates = [peer(1), peer(2), peer(3)];
+        let now = 100;
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), true),
+            PeerSweep::new(peer(2), false),
+            PeerSweep::new(peer(3), false),
+        ]);
+        peers[2].due = now + RETRY_MS;
+        let mut retry = None;
+        LossInventoryRetry::record_timeout(&mut retry, &peers[2], now);
+        let newer_hint = Some((peer(3), now));
+        let mut hint = newer_hint;
+        let mut owe = true;
+        let due = peers[2].due;
+        assert_eq!(
+            retry
+                .as_ref()
+                .unwrap()
+                .preferred_index(&peers, due, true, &candidates, owe),
+            None
+        );
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, due, true, &candidates, &mut hint, &mut owe),
+            (0, false)
+        );
+        assert!(!LossInventoryRetry::consume_if_selected(
+            &mut retry, &peers[0], due
+        ));
+        assert!(!LossInventoryRetry::consume_if_selected(
+            &mut retry, &peers[1], due
+        ));
+        let pending = retry.as_ref().unwrap();
+        assert!(!owe);
+        assert_eq!(hint, newer_hint);
+
+        assert_eq!(
+            pending.preferred_index(&peers, due - 1, true, &candidates, owe),
+            None
+        );
+        assert_eq!(
+            pending.preferred_index(&peers, due, false, &candidates, owe),
+            None
+        );
+        assert_eq!(
+            pending.preferred_index(&peers, due, true, &[peer(1), peer(3)], owe),
+            None
+        );
+        assert_eq!(
+            pending.preferred_index(&peers, pending.expires, true, &candidates, owe),
+            None
+        );
+        assert_eq!(
+            pending.preferred_index(&peers, due, true, &candidates, owe),
+            Some(2)
+        );
+        assert!(LossInventoryRetry::consume_if_selected(
+            &mut retry, &peers[2], due
+        ));
+        assert!(retry.is_none());
+        assert_eq!(hint, newer_hint);
+        assert!(!LossInventoryRetry::consume_if_selected(
+            &mut retry, &peers[2], due
+        ));
+    }
+
+    #[test]
+    fn expired_inventory_retry_cannot_spend_or_displace_a_new_nomination() {
+        let peer = PeerId::from_u64;
+        let candidates = [peer(1), peer(2)];
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+        ]);
+        peers[0].due = RETRY_MS;
+        let mut retry = None;
+        LossInventoryRetry::record_timeout(&mut retry, &peers[0], 0);
+        let expires = retry.as_ref().unwrap().expires;
+        let mut hint = Some((peer(1), expires));
+        let mut owe = false;
+        assert_eq!(
+            prefer_loss_discovery(0, &peers, expires, true, &candidates, &mut hint, &mut owe),
+            (0, true)
+        );
+        assert!(!LossInventoryRetry::consume_if_selected(
+            &mut retry, &peers[0], expires,
+        ));
+
+        peers[1].due = expires + RETRY_MS;
+        LossInventoryRetry::record_timeout(&mut retry, &peers[1], expires - 1);
+        assert_eq!(retry.as_ref().unwrap().peer, peer(1));
+        LossInventoryRetry::record_timeout(&mut retry, &peers[1], expires);
+        let fresh = retry.unwrap();
+        assert_eq!(fresh.peer, peer(2));
+        assert!(fresh.expires > expires);
     }
 
     #[tokio::test]
