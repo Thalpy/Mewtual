@@ -21,6 +21,17 @@ root runs are tracked separately. The slow catch-up test stays deferred.
 · [Native 50-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46728429517)
 · [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46729674249).
 
+The optimized Linux comparison at `459450a1` passed the same 50-member
+TCP test in 265.63 seconds. Both partitions recovered every missing
+signed action through the bridge and verified the full archives after
+solo reopen. The `opt-level=1` test kept debug assertions, overflow
+checks and the original deadlines. The standard Linux run at that
+revision stopped after 22 successful joins. The comparison at
+`ac9b6a52` is queued on Linux and Windows.
+[Optimized Linux test](https://github.com/Thalpy/Mewtual/actions/runs/46714331554/job/142882144894)
+· [Standard Linux test](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
+· [Current comparison](https://github.com/Thalpy/Mewtual/actions/runs/46734380984).
+
 Alpha 21 was published from `6c1fd60b` as the separate Chat V2 Preview
 app. The Windows and Linux builds passed, including startup of the built
 Windows preview executable. Independent two-desktop acceptance remains open.

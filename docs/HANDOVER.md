@@ -246,10 +246,18 @@ native inventory check. The complete first-write proof rechecks those
 same files. Cold and Ranges captures keep their existing checks. The
 warm replacement case checks the current layout marker as well as the
 native Index. The warm replacement case, cold receiver recovery and
-Ranges enrolment all passed on Windows. The existing optimized Linux
-lane compares the same 50-member graph, deadline and signed readback.
+Ranges enrolment all passed on Windows.
 [Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
-· [Optimized Linux comparison](https://github.com/Thalpy/Mewtual/actions/runs/46714331554)
+
+At the same `459450a1` revision, the optimized Linux test completed all
+49 joins and the full 50-member scenario in 265.63 seconds. Both
+holders recovered the exact signed union and verified it after solo
+reopen. Across the first 21 joins the median review catalogue cover was
+5,488 milliseconds on the standard run and 47 milliseconds on the
+optimized run. The comparison keeps debug assertions, overflow checks
+and the same deadlines. The measurements cover the whole catalogue
+operation, so the cost of individual steps is still unknown.
+[Optimized Linux comparison](https://github.com/Thalpy/Mewtual/actions/runs/46714331554)
 
 The standard Windows run at the same revision completed 21 joins. The
 next member received the original Welcome, then its review catalogue
