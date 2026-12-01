@@ -165,8 +165,8 @@ impl NativeMemberWork {
         }
     }
 
-    /// Record only the successful archive writer's result, never a staged
-    /// projection or a bookkeeping slot that may settle without a write.
+    /// Record a successful archive write or checked durable reconciliation.
+    /// A staged projection or an attempted reservation cannot prove it.
     #[cfg(test)]
     pub(super) fn record_archive_selection(&self, action: ActionId, selected_at: u64) {
         const RETAINED_OBSERVATIONS: usize = 64;

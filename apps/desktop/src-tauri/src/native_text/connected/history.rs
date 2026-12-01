@@ -1285,8 +1285,16 @@ async fn reconcile_archive_change(
         move |original, row, local, scope| {
             let selected =
                 original.selected_archive_target_data(&row, channel, change.action, &scope);
+            #[cfg(test)]
+            let checked_at = SystemClock.monotonic_ms();
             if scope.is_cancelled() {
                 return None;
+            }
+            #[cfg(test)]
+            if selected == Ok(Some(change.target)) {
+                // Record the checked durable result of an interrupted
+                // write alongside ordinary live and exact-replay success.
+                local.record_archive_selection(change.action, checked_at);
             }
             selected
                 .ok()

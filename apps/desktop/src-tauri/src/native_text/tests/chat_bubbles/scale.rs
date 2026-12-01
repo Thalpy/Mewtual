@@ -163,15 +163,12 @@ async fn partitioned_members(size: usize) {
             json!({"text":"Before the split","replyTo":null}),
         )
         .await;
-    let parent = peers[0]
-        .2
-        .await_original(&peers[0].0, "common parent", base)
-        .await;
+    let parent = await_fresh_original(&peers[0].2, &peers[0].0, "common parent", base).await;
     assert_eq!(parent.1, founder.founder_outbox_original(base).await);
     assert!(!admissions.contains(&parent.0));
     for (label, _, peer) in peers.iter().skip(1) {
         assert_eq!(
-            peer.await_original(label, "common parent", base).await,
+            await_fresh_original(peer, label, "common parent", base).await,
             parent
         );
     }
@@ -340,7 +337,7 @@ async fn write_replies(
     for (index, (((label, _, writer), author), id)) in
         writers.iter().zip(authors).zip(replies).enumerate()
     {
-        let original = match holder.wait_for_original(id).await {
+        let original = match wait_for_fresh_original(holder, id).await {
             Ok(original) => original,
             Err(last) => {
                 // Inspect only cached grants after a failed selection.
@@ -384,7 +381,7 @@ async fn write_replies(
                 )
                 .await;
             let operation = format!("offline edit from {label}");
-            let revision = holder.await_original(holder_label, &operation, edit).await;
+            let revision = await_fresh_original(holder, holder_label, &operation, edit).await;
             assert_eq!(revision.0, author.admission);
             assert!(originals.insert(edit, revision).is_none());
             let delete = writer
@@ -396,9 +393,7 @@ async fn write_replies(
                 )
                 .await;
             let operation = format!("offline delete from {label}");
-            let tombstone = holder
-                .await_original(holder_label, &operation, delete)
-                .await;
+            let tombstone = await_fresh_original(holder, holder_label, &operation, delete).await;
             assert_eq!(tombstone.0, author.admission);
             assert!(originals.insert(delete, tombstone).is_none());
             removed = Some(id);
@@ -412,6 +407,73 @@ async fn write_replies(
         offline,
         removed: removed.unwrap(),
     }
+}
+
+async fn await_fresh_original(
+    holder: &Desktop,
+    label: &str,
+    operation: &str,
+    action: ActionId,
+) -> Original {
+    wait_for_fresh_original(holder, action)
+        .await
+        .unwrap_or_else(|observation| {
+            panic!(
+                "{label} never checked {operation} ({}). Archive observation: {observation:?}",
+                id_hex(action),
+            )
+        })
+}
+
+/// Observe the scheduled write without putting foreground archive reads
+/// ahead of it. Only a timely write in the original installed row earns
+/// the separate readback turn. Cold reads use their own verified path.
+async fn wait_for_fresh_original(
+    holder: &Desktop,
+    action: ActionId,
+) -> Result<Original, Option<OriginalObservation>> {
+    let began = SystemClock.monotonic_ms();
+    let deadline = began.saturating_add(LOCAL_SELECTION.as_millis() as u64);
+    let state = holder.app.state::<AppState>();
+    let row = holder.row["server"].as_u64().expect("original joined row");
+    let mut work = None;
+    let _ = timeout(LOCAL_SELECTION, async {
+        let original = work.insert(joined_work(&state, row).await);
+        while original.archive_selection_time(action).is_none() {
+            SystemClock.sleep(Duration::from_millis(150)).await;
+        }
+    })
+    .await;
+    let original = work.ok_or(None)?;
+    let selected = original.archive_selection_time(action);
+    if selected.is_none_or(|selected| selected >= deadline) {
+        eprintln!(
+            "archive observation on row {:p} for {} began at {began} ms, cutoff {deadline} ms, selected at {selected:?} ms",
+            Arc::as_ptr(&original),
+            id_hex(action),
+        );
+        return Err(None);
+    }
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            if !Arc::ptr_eq(&original, &joined_work(&state, row).await) {
+                return Err(None);
+            }
+            match holder.selected(action).await {
+                Ok(Some(original_bytes)) => {
+                    return Arc::ptr_eq(&original, &joined_work(&state, row).await)
+                        .then_some(original_bytes)
+                        .ok_or(None);
+                }
+                Err(V2MemberSaveRefusal::Busy) => {
+                    SystemClock.sleep(Duration::from_millis(150)).await;
+                }
+                checked => return Err(Some(checked)),
+            }
+        }
+    })
+    .await
+    .unwrap_or(Err(None))
 }
 
 /// A busy local row cannot prove an entry or establish its absence.

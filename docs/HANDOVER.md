@@ -47,6 +47,17 @@ the combined revision are still required. Chat V2 remains disabled.
 
 ## Native Text Chat V2 recovery under contention
 
+On Windows at `cca6cbda`, 18 joined rows selected the signed common
+parent within the bound. The first member authenticated and stored the
+same original 2.218 seconds after its cutoff. The test reached this
+phase before the partitions formed. The scale observer now waits for
+each new action's checked selection on the original row. It then
+requires the full signed readback. The same selection deadline applies.
+This removes the fixture's repeated foreground archive reads while
+the scheduler is still trying to write. The earlier trace did not
+measure how much those reads contributed to the missed deadline.
+[Windows native 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46581593747)
+
 At `70ceca19` the joined registry reads passed the focused App and
 native history lanes on Linux and Windows. The Windows 20-member run
 verified its common parent on all members and formed both partitions.
