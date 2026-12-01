@@ -464,11 +464,15 @@ async fn complete(
         sources.capture_joined_selection(command)
     })
     .await?;
+    #[cfg(test)]
+    join_progress("captured registered selection");
     let original = invocation.clone();
     #[cfg(test)]
     let before_receiver = *state.native_text.review_layout_fixture.lock().unwrap()
         == ReviewLayoutFixture::BeforeReceiver;
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(test)]
+        join_progress("started blocking registered selection");
         #[cfg(test)]
         if before_receiver {
             return prepared

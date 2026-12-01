@@ -42,6 +42,11 @@ pub(in crate::store) use read::{
 #[cfg(test)]
 mod fault;
 
+#[cfg(test)]
+pub(super) fn before_warm_registration_adoption() -> Result<(), AppError> {
+    fault::cut(ReceiverFault::WarmRegistrationAdoption)
+}
+
 pub(super) const MANIFEST_NAME: &str = "manifest.current";
 
 pub(super) const MARKER_NAME: &str = "chat-critical-namespaces.review-receiver.marker";

@@ -2,6 +2,21 @@
 
 ## Native Text Chat V2 membership and history integration
 
+The 50-member TCP case passed with the standard profile on local Windows
+at `5c98cf68` and `d9ec1dfa`. Hosted Linux passed on both revisions
+and again at `ef21a902` in 261 seconds.
+Both partitions selected their own writes, recovered the complete signed
+union through the two restarted holders, and read both archives after
+solo reopen. [Latest Linux scale result](https://github.com/Thalpy/Mewtual/actions/runs/46632318514)
+
+The latest completed hosted Windows scale run at `ef21a902` received the
+next Welcome before the connected deadline. It registered the membership
+and published the native row 3.487 seconds after the 45-second cutoff.
+The run ended during enrolment, before partition and recovery. The
+candidate keeps the same cutoff and removes one repeated storage check
+during warm selection. Hosted reruns and physical two-desktop acceptance
+are still open. [Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46632312743/job/142589761282)
+
 The five-client TCP test exchanged exact signed originals between independent
 partitions through the only remaining bridge and proved the selected history
 after solo reopen. The focused governing and bubble lanes passed on Linux
@@ -13,7 +28,7 @@ the founder's idle outbox scheduling change.
   remaining bridge and after solo reopen. A prior Windows 20-member run
   passed at `5a0101e7`. At `a0432530`, Windows 50 verified epoch 23,
   then the next Welcome reached its joiner 50 ms after the connected
-  receive deadline. The Windows 50-member case still needs a pass.
+  receive deadline on that revision.
   [Linux 20](https://github.com/Thalpy/Mewtual/actions/runs/46559206403)
   · [Linux 50](https://github.com/Thalpy/Mewtual/actions/runs/46559420042)
   · [Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46534063926)

@@ -110,6 +110,25 @@ initial requests expire after the founder selected the Welcome. The
 final reply matched the two earlier signed payloads exactly. The
 joiner registered at epoch 1 and the founder still had two members.
 
+The hosted Windows 50-member run at `ef21a902` received `member-20`'s
+Welcome inside its first connected window. The joiner stored it and
+registered the original membership. The native selection took 17.196
+seconds from registration to the selected row, and the IPC reply
+arrived 3.487 seconds after the 45-second acceptance cutoff.
+[Hosted Windows selection trace](https://github.com/Thalpy/Mewtual/actions/runs/46632312743/job/142589761282)
+
+The warm review receiver now opens independent readers of the exact
+registration files and verifies their live names once more under the
+catalogue, index and receiver locks. It skips the duplicate verification
+between those steps. The initial row still waits for receiver selection.
+Test traces distinguish the checked row read, receiver declaration,
+selection and blocking dispatch. The regression replaces the original
+Welcome outcome with an equal-byte file at the final verification and
+checks refusal followed by recovery of the original row on cold reopen.
+The replacement, original receiver crash cut and successful warm
+selection passed together on Windows in 94 seconds. Adversarial review
+confirmed the paid readers and final storage locks stay in place.
+
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
 standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and

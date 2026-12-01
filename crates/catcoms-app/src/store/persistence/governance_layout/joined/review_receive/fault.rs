@@ -9,6 +9,7 @@ pub(in crate::store) enum ReceiverFault {
     CatalogClaim,
     CatalogStage,
     CatalogSelected,
+    WarmRegistrationAdoption,
     LinkedScratch,
     LinkedClaimRenamed,
     LinkedClaim,

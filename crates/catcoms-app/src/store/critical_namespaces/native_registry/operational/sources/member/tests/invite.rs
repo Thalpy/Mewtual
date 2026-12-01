@@ -220,6 +220,11 @@ fn mounted_join_review_selected_cut_reopens_same_original_without_a_live_row() {
 }
 
 #[test]
+fn mounted_join_review_adoption_refuses_equal_replacement_of_welcome() {
+    run_mounted_successor(MountedSuccessor::WarmReviewReplacement);
+}
+
+#[test]
 fn mounted_local_departure_finishes_the_exact_joined_runtime() {
     run_mounted_successor(MountedSuccessor::WarmReviewLeave);
 }
@@ -259,6 +264,7 @@ enum MountedSuccessor {
     RemovedReviewRanges,
     WarmReview,
     WarmReviewCut,
+    WarmReviewReplacement,
     WarmReviewLeave,
     WarmReviewMutation,
     UnsettledCreate,
@@ -643,6 +649,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, Some(MountedSuccessor::RemovedReviewRanges)) => 0xe8c0,
         (false, Some(MountedSuccessor::WarmReview)) => 0xe840,
         (false, Some(MountedSuccessor::WarmReviewCut)) => 0xe850,
+        (false, Some(MountedSuccessor::WarmReviewReplacement)) => 0xe900,
         (false, Some(MountedSuccessor::WarmReviewLeave)) => 0xe870,
         (false, Some(MountedSuccessor::WarmReviewMutation)) => 0xe860,
         (false, Some(MountedSuccessor::MissedHistory)) => 0xe7a0,
@@ -813,6 +820,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         Some(
             MountedSuccessor::WarmReview
                 | MountedSuccessor::WarmReviewCut
+                | MountedSuccessor::WarmReviewReplacement
                 | MountedSuccessor::WarmReviewLeave
                 | MountedSuccessor::RangesReviewWarm
         )
@@ -1250,11 +1258,38 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .read_founder_history(None, None, 8, &fresh)
                 .is_err());
             return;
-        } else if successor == Some(MountedSuccessor::WarmReviewCut) {
-            let (interrupted, reached) =
+        } else if matches!(
+            successor,
+            Some(MountedSuccessor::WarmReviewCut | MountedSuccessor::WarmReviewReplacement)
+        ) {
+            let (interrupted, reached) = if successor == Some(MountedSuccessor::WarmReviewCut) {
                 with_receiver_fault(ReceiverFault::CatalogSelected, || {
                     inspect().select_registered_with_review_storage(&fresh, &mut rng)
-                });
+                })
+            } else {
+                // All other warm checks have run. Replace the named object
+                // while the candidate still holds its original reader.
+                let parked = outcome_path.with_extension("held-before-review-adoption");
+                let file = outcome_path.clone();
+                let held = parked.clone();
+                let raw = std::fs::read(&outcome_path).unwrap();
+                let result = with_receiver_hook(
+                    ReceiverFault::WarmRegistrationAdoption,
+                    move || {
+                        std::fs::rename(&file, held).unwrap();
+                        std::fs::write(file, raw).unwrap();
+                    },
+                    || inspect().select_registered_with_review_storage(&fresh, &mut rng),
+                );
+                assert!(result.1);
+                assert_eq!(
+                    std::fs::read(&outcome_path).unwrap(),
+                    std::fs::read(&parked).unwrap()
+                );
+                std::fs::remove_file(&outcome_path).unwrap();
+                std::fs::rename(parked, &outcome_path).unwrap();
+                result
+            };
             assert!(reached && matches!(interrupted, Err(AppError::ChatV2JoinReviewReopen)));
             assert!(matches!(
                 inspect().select_registered(&fresh),

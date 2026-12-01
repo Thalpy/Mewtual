@@ -70,6 +70,23 @@ impl JoinedRegistrationDependency {
         fee: CatalogReadReservation,
         indexed_join: Option<Arc<indexed_join::IndexedJoinStage>>,
     ) -> Result<Arc<Self>, AppError> {
+        let candidate =
+            Self::open_candidate(store, data, expected_directory, original, fee, indexed_join)?;
+        candidate.require(store)?;
+        Ok(Arc::new(candidate))
+    }
+
+    /// Capture independent readers of the expected objects. The caller must
+    /// still check the live names and stage state with `require` before using
+    /// this as a registration dependency.
+    fn open_candidate(
+        store: &ServerStore,
+        data: NativeTextJoinedRegistrationData,
+        expected_directory: &GovernanceDirectoryCapture,
+        original: [BorrowedFile<'_>; FILES],
+        fee: CatalogReadReservation,
+        indexed_join: Option<Arc<indexed_join::IndexedJoinStage>>,
+    ) -> Result<Self, AppError> {
         let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
         let bytes = registration_fee_bytes(original.map(|(_, raw)| raw.len()))?;
         fee.validate(&policy.current.archive.pending.pool, bytes)?;
@@ -87,7 +104,7 @@ impl JoinedRegistrationDependency {
             }
             files.push(held);
         }
-        let result = Arc::new(Self {
+        Ok(Self {
             files: files.try_into().map_err(|_| denied())?,
             directory,
             mount: store.registry_mount(),
@@ -96,9 +113,7 @@ impl JoinedRegistrationDependency {
             reading: std::sync::Mutex::new(()),
             _lease: store._session.retain_for_physical_work(),
             _fee: fee,
-        });
-        result.require(store)?;
-        Ok(result)
+        })
     }
 
     pub(in crate::store) fn data(&self) -> NativeTextJoinedRegistrationData {
@@ -151,13 +166,13 @@ impl JoinedRegistrationDependency {
         self.require(store)
     }
 
-    fn with_review_catalog(
+    fn review_catalog_candidate(
         &self,
         store: &ServerStore,
         original: &OpenedArchiveObject,
         current: &OpenedArchiveObject,
         fee: CatalogReadReservation,
-    ) -> Result<Arc<Self>, AppError> {
+    ) -> Result<Self, AppError> {
         let _reading = self.reading.try_lock().map_err(|_| denied())?;
         if self.indexed_join.is_some() {
             return Err(denied());
@@ -169,7 +184,8 @@ impl JoinedRegistrationDependency {
         }
         // Keep the four exact source objects and their original file
         // identities. Only the typed ID12 writer can provide the new Current.
-        Self::capture_prepaid(
+        // The final check runs under the catalog, index and receiver locks.
+        Self::open_candidate(
             store,
             self.data,
             &self.directory,
@@ -181,6 +197,7 @@ impl JoinedRegistrationDependency {
                 (&outcome.0, &outcome.1),
             ],
             fee,
+            None,
         )
     }
 }
@@ -235,7 +252,9 @@ impl JoinedPendingIo {
         let mut admitted = false;
         let result = (|| {
             let mut funding = None;
-            let Some((current, receiver)) = store.cover_warm_review_receiver(
+            #[cfg(feature = "native-chat-test-hooks")]
+            let cover_start = catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock);
+            let covered = store.cover_warm_review_receiver(
                 &self.catalog,
                 |candidate_bytes| {
                     let catalog = store
@@ -260,8 +279,15 @@ impl JoinedPendingIo {
                     Ok(())
                 },
                 rng,
-            )?
-            else {
+            );
+            #[cfg(feature = "native-chat-test-hooks")]
+            eprintln!(
+                "Chat V2 joined selection cover review catalog at {cover_start} ms, took {} ms, ok={}",
+                catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock)
+                    .saturating_sub(cover_start),
+                covered.is_ok(),
+            );
+            let Some((current, receiver)) = covered? else {
                 return Ok(false);
             };
 
@@ -274,7 +300,8 @@ impl JoinedPendingIo {
             {
                 return Err(denied());
             }
-            let registration = original.with_review_catalog(store, &self.catalog, &current, fee)?;
+            let registration =
+                Arc::new(original.review_catalog_candidate(store, &self.catalog, &current, fee)?);
             let mut catalog_slot = store.pending_join_catalog.lock().map_err(|_| denied())?;
             let catalog = catalog_slot.as_mut().ok_or_else(denied)?;
             let mut index_slot = store.joined_pin_index.lock().map_err(|_| denied())?;
@@ -307,6 +334,8 @@ impl JoinedPendingIo {
             index.require_file(store)?;
             require_pending_names(store, index.pending.as_ref())?;
             opened.validate_original(store)?;
+            #[cfg(test)]
+            review_receive::before_warm_registration_adoption()?;
             registration.require(store)?;
             receiver.require(store)?;
 

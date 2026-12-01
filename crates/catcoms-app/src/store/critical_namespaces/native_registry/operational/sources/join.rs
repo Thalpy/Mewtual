@@ -707,6 +707,25 @@ pub struct NativeTextJoinedSelectionPreparation<R: CryptoRngCore> {
     original: NativeTextJoinedRequestPreparation,
 }
 
+/// Separate the two checked disk phases in native scale traces. Log no
+/// identifiers, raw errors or registration bytes.
+#[inline]
+fn observe_joined_selection_stage<T>(
+    _stage: &'static str,
+    work: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    #[cfg(feature = "native-chat-test-hooks")]
+    let start = SystemClock.monotonic_ms();
+    let result = work();
+    #[cfg(feature = "native-chat-test-hooks")]
+    eprintln!(
+        "Chat V2 joined selection {_stage} at {start} ms, took {} ms, ok={}",
+        SystemClock.monotonic_ms().saturating_sub(start),
+        result.is_ok(),
+    );
+    result
+}
+
 /// One actual joined append coupled to the original counted native Source work.
 pub struct NativeTextJoinedMemberSaveJob<R: CryptoRngCore> {
     job: MemberSaveJob,
@@ -1690,18 +1709,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 .ok_or_else(refused)?
                 .require_warm_review_catalog()?;
         }
-        let (row, name) = runtime.observe_selected(metadata, data)?;
+        let (row, name) = observe_joined_selection_stage("observe registered row", || {
+            runtime.observe_selected(metadata, data)
+        })?;
         if let Some(rng) =
             review_rng.filter(|_| runtime.recovered.is_none() && runtime.selection.is_none())
         {
             let warm = owner.io.as_mut().ok_or_else(refused)?;
             let original = runtime.registration.as_mut().ok_or_else(refused)?;
-            metadata.select_warm_review_receiver(
-                warm,
-                original,
-                || self.original.require_current(negative),
-                rng,
-            )?;
+            observe_joined_selection_stage("select review receiver", || {
+                metadata.select_warm_review_receiver(
+                    warm,
+                    original,
+                    || self.original.require_current(negative),
+                    rng,
+                )
+            })?;
         }
         self.original.require_current(negative)?;
         runtime.select(
