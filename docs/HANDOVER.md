@@ -2,6 +2,16 @@
 
 ## Native Text Chat V2 recovery under contention
 
+At `0c36c62d` the Windows 50-member test selected epoch 27 on the
+oldest peer, then the next Join's exact retry missed the receive
+cutoff. Three intervening governing polls returned the existing
+uninstalled-Head refusal. One held the local row across three seconds
+of blocking dispatch and return. The connected worker now checks the
+same warm-source refusal on its admitted row before sending work to
+the blocking pool. The App responder keeps its own check. The original
+20-second window and the exact retry's fresh proofs still apply.
+[Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46550367649).
+
 The `856cbb70` complete Linux native run stopped the revision test at
 the first history read after the second Edit. The fixture expected a
 queued task. The history router can respond Busy immediately when the

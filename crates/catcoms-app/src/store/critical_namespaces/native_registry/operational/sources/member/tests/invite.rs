@@ -8045,6 +8045,10 @@ async fn native_governed_add_fixture(case: JoinCase) {
             // The normal issuer proof would report Busy if it were entered.
             // A known absent installed Head needs no registry slot.
             let held_metadata = prepared.work.as_ref().unwrap().metadata().unwrap();
+            assert!(
+                prepared.can_omit_governing_reply(),
+                "native can refuse without dispatching the blocking response"
+            );
             let result = prepared.serve_connected_governing_request(
                 proto,
                 &data,
@@ -8071,6 +8075,10 @@ async fn native_governed_add_fixture(case: JoinCase) {
             panic!("install and release the later Add: {error:?}, covered stages: {stages:?}");
         });
         let next_delivery = next_join.encode_delivery_data().unwrap();
+        assert!(
+            !capture().can_omit_governing_reply(),
+            "the same runtime must check governing reads after exact installation"
+        );
         let publication = capture();
         let held_metadata = publication.work.as_ref().unwrap().metadata().unwrap();
         assert!(matches!(

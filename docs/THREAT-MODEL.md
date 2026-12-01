@@ -114,6 +114,10 @@ its permit and stays ahead of later arrivals. Each peer may hold one live
 governing credit, and every responder still has its own authenticated
 scope, deadlines and lower credit. While the row is still queued, only
 the first live queued request can keep a retired responder's turn.
+After taking the row turn, a checked capture can omit the reply when
+its idle original warm runtime has no installed governing Head. This
+observation grants no key, response, or storage authority. The ordinary
+verification still runs when the observation is unavailable.
 
 After a warm Join's lower responder retires, the founder can give one
 already paid retry the same local row turn if the original host retained

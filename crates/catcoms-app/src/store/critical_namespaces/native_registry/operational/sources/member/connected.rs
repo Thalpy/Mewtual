@@ -233,6 +233,14 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         run()
     }
 
+    /// True when the current warm founder cannot answer a governing poll
+    /// because its runtime has no installed Head. Call under the admitted
+    /// row turn. This can only omit a reply. An unavailable observation
+    /// leaves the normal checked response path in charge.
+    pub fn can_omit_governing_reply(&self) -> bool {
+        self.require_current().is_ok() && self.row.lacks_installed_governing_head()
+    }
+
     /// Serve an immediate Add from the mounted founder's warm or recovered
     /// archive on the same native request and with the same row lifetime.
     pub fn serve_connected_governing_request(

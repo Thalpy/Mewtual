@@ -2235,6 +2235,20 @@ async fn serve_governing<R: tauri::Runtime>(
         };
         #[cfg(test)]
         governing_trace(source, "founder capture", capture_start, "ready");
+        // A pending warm Add can leave no installed Head for any reply.
+        // The checked capture can establish this refusal locally. Release
+        // the row without waiting for an unnecessary blocking task.
+        if prepared.can_omit_governing_reply() {
+            drop(local);
+            #[cfg(test)]
+            governing_trace(
+                source,
+                "founder governing omission",
+                started,
+                (_requester, "no installed Head"),
+            );
+            continue;
+        }
         #[cfg(test)]
         let reply_start = SystemClock.monotonic_ms();
         let scope = source.negative();

@@ -92,6 +92,10 @@ The founder's connected listener can omit an exact poll at its current
 tip before reserving a pending position. It uses the same bounded
 in-memory check as the worker after dequeue. When that check is
 unavailable, the original queue limit and checked response path apply.
+After its original row turn and capture, the worker also omits a
+reply when the idle warm founder has no installed governing Head.
+This skips blocking dispatch. An installed or recovered founder
+still checks each reply through the original App path.
 An idle joined row waits five seconds before polling. A transport
 omission or expired local wait increases the interval to ten and then
 fifteen seconds. Each locally selected governing frontier can count a
