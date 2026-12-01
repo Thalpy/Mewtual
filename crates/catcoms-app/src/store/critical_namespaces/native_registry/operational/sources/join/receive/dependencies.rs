@@ -954,11 +954,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         }
         let archive_relay = OpenedV2MemberDependencyRequest::recognizes_archive_relay(wire);
         let waiting = request.cancellation_authority();
-        // Archive relay only reads a selected record. Hold its checked
-        // A1 registry through reply preparation and reprove those same
-        // files before consuming the original responder.
+        // Both exact reads can retain the checked A1 registry through
+        // reply preparation. Recovery of a declared outbox's own WAL
+        // cannot change that inventory. Reprove the same original files
+        // before consuming the responder. A2 still uses the full proof.
         let (reply, approval, observed, auth, fee) =
-            self.try_member_receiver_with_registry(selection, &caller, archive_relay, |source| {
+            self.try_member_receiver_with_registry(selection, &caller, true, |source| {
                 if !waiting.authorized() {
                     return Err(Refusal::Cancelled);
                 }

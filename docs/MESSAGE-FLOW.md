@@ -9,6 +9,9 @@ The joined responder retains an accepted request when a short server table
 lookup is busy. It releases the row before retrying under the same request
 expiry, connection and row identity. One paid exact fetch per joined row
 keeps its queue place until the original entry or ancestry deadline.
+An A1 provider holds its checked registry inventory while preparing an
+exact own-outbox or archive reply and rechecks the same original files
+before handing it to the responder. A2 uses the full rejoin proof.
 Inventory can run while that fetch waits. A retired page cancels the
 wait. A fetch uses at most the original ten-second wire window within
 its entry deadline. A timely reply gets one local replay window of up to

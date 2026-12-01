@@ -5482,34 +5482,35 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         .collect::<Vec<_>>()
                         .len()
                 };
-                {
+                let refuse_replaced_provider = async |service: &mut crate::store::NativeTextJoinedDependencyProvider,
+                                                     rng: &mut catcoms_rt::OsCryptoRng| {
                     use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
 
                     let current = dir.path().join("chat-critical-namespaces.bin");
                     let parked = dir.path().join("original-outbox-provider-catalog-for-test");
                     let bytes = std::fs::read(&current).unwrap();
                     let (file, held) = (current.clone(), parked.clone());
+                    let mut incoming = Some(service.next().await.expect("original own-outbox request"));
+                    let (result, reached) = MetadataWork::after_joined_inventory_read_for_test(
+                        Box::new(move || {
+                            std::fs::rename(&file, held).unwrap();
+                            std::fs::write(file, bytes).unwrap();
+                        }),
+                        || recovered_row().serve_retained_dependency_request(
+                            &selection, channel, &mut incoming, fresh.clone(), rng,
+                        ),
+                    );
+                    assert!(reached, "the own-outbox reply reached its final provider inventory proof");
+                    std::fs::remove_file(&current).unwrap();
+                    std::fs::rename(&parked, &current).unwrap();
+                    assert_eq!(result, Err(V2MemberSaveRefusal::Unavailable));
+                    assert!(incoming.is_none(), "a later refusal retires the request");
+                };
+                {
                     let exchange = first(&mut third_rng).unwrap();
-                    let refuse_replacement = async {
-                        let mut incoming = Some(service.next().await.expect("original inventory request"));
-                        let (result, reached) = MetadataWork::after_joined_inventory_read_for_test(
-                            Box::new(move || {
-                                std::fs::rename(&file, held).unwrap();
-                                std::fs::write(file, bytes).unwrap();
-                            }),
-                            || recovered_row().serve_retained_dependency_request(
-                                &selection, channel, &mut incoming, fresh.clone(), &mut history_rng,
-                            ),
-                        );
-                        std::fs::remove_file(&current).unwrap();
-                        std::fs::rename(&parked, &current).unwrap();
-                        assert!(reached, "the own-outbox reply reached its final provider inventory proof");
-                        assert_eq!(result, Err(V2MemberSaveRefusal::Unavailable));
-                        assert!(incoming.is_none(), "a later refusal retires the request");
-                    };
                     let (reply, ()) = tokio::time::timeout(
                         catcoms_rt::REQUEST_TIMEOUT + Duration::from_secs(2),
-                        async { tokio::join!(exchange.receive(), refuse_replacement) },
+                        async { tokio::join!(exchange.receive(), refuse_replaced_provider(&mut service, &mut history_rng)) },
                     ).await.unwrap();
                     assert!(reply.is_err(), "an equal-byte replacement cannot release the original inventory reply");
                 }
@@ -5548,6 +5549,19 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .unwrap();
                 assert!(paid.is_none(), "only the checked page consumes the original reply");
                 assert_eq!(available_ui_captures(), before_page, "a parked page retains no native invocation");
+                let first_original = page.action_at(0).expect("the own outbox offers a saved original");
+                let exchange = third_row().prepare_uncovered_discovered_original(
+                    &third_selection, &page, first_original, fresh.clone(), &mut third_rng,
+                ).unwrap().expect("the recipient lacks the offered original");
+                let (reply, ()) = tokio::time::timeout(
+                    catcoms_rt::REQUEST_TIMEOUT + Duration::from_secs(2),
+                    async { tokio::join!(exchange.receive(), refuse_replaced_provider(&mut service, &mut history_rng)) },
+                ).await.unwrap();
+                assert!(
+                    matches!(reply, Err(catcoms_rt::TransportError::NoResponse)),
+                    "an equal-byte replacement cannot release the exact original"
+                );
+                assert!(page.is_current_cached(), "the recipient can retry its original offer");
                 let refuse_late_request = |rng: &mut rand_chacha::ChaCha20Rng| {
                     refuse_late_history_replacement(&mut || third_row()
                         .prepare_uncovered_discovered_prefix(&third_selection, &page, 0, fresh.clone(), rng)

@@ -180,6 +180,12 @@ originals and dependencies before selecting an archive write. Archive relay
 also requires an approved holder and the original author's still-open
 Admission matching the original signature and delegation. Exact relay
 requests read selected records without settling a pending archive write.
+Exact own-outbox and archive responses from A1 retain the paid checked
+registry inventory through preparation and recheck its original files
+before consuming the responder. An exact own-outbox lookup may recover
+its previously declared outbox WAL inside that outbox. It cannot
+change the registry inventory or authorize a reply from A2. An installed
+rejoin uses its full original registration checks.
 The opt-in indexed relay draft keeps at most two paid offers per approved
 peer and scans eight raw rows per turn. Under a newer authenticated Head of
 the same owner it point-checks the full original cutoff and last raw locator

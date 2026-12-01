@@ -2,6 +2,15 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The `0c36c62d` Windows focused history lane passed four of five cases.
+In the nested case the receiver selected three required originals and
+began staging the deepest reply 57 ms before cutoff. It reached that
+reply as the seventh own-outbox entry. Exact own-outbox replies now
+retain and recheck the same paid A1 registry inventory, as archive
+relay replies already do. The outbox recovery files are outside the
+held registry. The full installed-rejoin check still applies on A2.
+[Windows focused history](https://github.com/Thalpy/Mewtual/actions/runs/46552086340/job/142317752301).
+
 At `0c36c62d` the Windows 50-member test selected epoch 27 on the
 oldest peer, then the next Join's exact retry missed the receive
 cutoff. Three intervening governing polls returned the existing
