@@ -40,13 +40,14 @@ impl Parent {
         inventory: GovernanceInventory,
         key: &[u8; 32],
         fee: CatalogReadReservation,
+        warm: bool,
     ) -> Result<Self, AppError> {
         review_hold::require_no_scratch(store)?;
         review_hold::require_absent(store)?;
         review_decision::require_absent(store)?;
         let current = inventory.current.ok_or_else(denied)?;
         let governance = inventory.marker.ok_or_else(denied)?;
-        let native = VerifiedRecipientReviewParent::capture(store)?;
+        let native = VerifiedRecipientReviewParent::capture_action(store, warm)?;
         if native.current() != (current.1.as_slice(), session_id(&current.0).map_err(io)?) {
             return Err(denied());
         }
@@ -84,7 +85,7 @@ impl Parent {
         key: &[u8; 32],
         fee: CatalogReadReservation,
     ) -> Result<Self, AppError> {
-        let parent = Self::capture(store, inventory, key, fee)?;
+        let parent = Self::capture(store, inventory, key, fee, false)?;
         parent.require_current(store)?;
         Ok(parent)
     }
@@ -219,7 +220,7 @@ impl ServerStore {
         }
         require_absent(self)?;
         let parent = if warm.is_some() {
-            Parent::capture(self, inventory, &key, fee)?
+            Parent::capture(self, inventory, &key, fee, true)?
         } else {
             Parent::capture_checked(self, inventory, &key, fee)?
         };

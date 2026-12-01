@@ -236,6 +236,28 @@ for the subsequent successful selection.
 All five focused Windows App cases passed, including both Ranges cases
 and the existing selected-catalogue and warm-adoption cuts.
 
+At `459450a1`, the next standard Linux run completed 22 joins. The
+next member received its signed Welcome. Catalogue cover took 11.419
+seconds and finished with 1.747 seconds left. The fixture timed out
+before it observed the joined row. The native reader still checked
+the layout markers more than once while decoding the same held bytes.
+Warm ActionV1 now authenticates those held marker bytes after its original
+native inventory check. The complete first-write proof rechecks those
+same files. Cold and Ranges captures keep their existing checks. The
+warm replacement case checks the current layout marker as well as the
+native Index. The warm replacement case, cold receiver recovery and
+Ranges enrolment all passed on Windows. The existing optimized Linux
+lane compares the same 50-member graph, deadline and signed readback.
+[Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
+· [Optimized Linux comparison](https://github.com/Thalpy/Mewtual/actions/runs/46714331554)
+
+The standard Windows run at the same revision completed 21 joins. The
+next member received the original Welcome, then its review catalogue
+finished 3.738 seconds after the fixture cutoff. A reopen refusal was
+logged after the test had already timed out. The trace leaves its cause
+open. The run ended before partition recovery.
+[Standard Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058290)
+
 The local Windows 50-member run at `e69c191c` enrolled all members and
 verified epoch 49 on the oldest member. The second member received six
 full-queue refusals on its live founder connection during the measured
