@@ -216,7 +216,11 @@ proof or extending an earlier archive with a missing dependency. The walk
 checks at most 63 paid originals separately. A parked page
 releases its old UI invocation and full wire fee. Fresh effects recheck the
 same original row and approval. One paid exact task can use up to 15
-seconds to prepare and receive, including the existing transport bound.
+seconds for preparation, including FIFO wait and checks. Busy and
+retryable failures keep that original preparation cutoff. A timely
+checked request has up to ten seconds for the existing transport
+exchange. A late proof cannot start a request. Each phase checks the
+original page and remains subject to the active ancestry deadline.
 The same live reply can then hold its local staging slot for up to 15
 seconds from receipt. Capture retries do not renew either deadline. An
 active ancestry walk keeps its original deadline across both phases.

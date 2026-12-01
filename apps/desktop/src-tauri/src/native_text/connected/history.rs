@@ -35,7 +35,7 @@ const INITIAL_PAGE_RETRY_LIMIT: u8 = 3;
 const MAX_ARCHIVE_ANCESTORS: usize = 8;
 const MAX_ARCHIVE_ANCESTRY_REQUESTS: u8 = 24;
 const ARCHIVE_ANCESTRY_MS: u64 = 45_000;
-const EXACT_ENTRY_MS: u64 = 15_000;
+const EXACT_PREPARE_MS: u64 = 15_000;
 const MAX_EXACT_TURNS_BEFORE_DISCOVERY: u8 = 2;
 const MAX_RETAINED_PEER_PAGES: usize = 8;
 const REPLAY_WAITER_BYTES: usize = 1024;
@@ -1050,7 +1050,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         if !resume_only {
             sweep
                 .exact_deadline
-                .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS));
+                .get_or_insert_with(|| now.saturating_add(EXACT_PREPARE_MS));
         }
         let app = app.clone();
         let source = source.clone();
@@ -1282,7 +1282,7 @@ async fn turn_exact(
     } else {
         *sweep
             .exact_deadline
-            .get_or_insert_with(|| now.saturating_add(EXACT_ENTRY_MS))
+            .get_or_insert_with(|| now.saturating_add(EXACT_PREPARE_MS))
     };
     if now >= deadline {
         sweep.finish_original(false);
@@ -1351,7 +1351,7 @@ async fn turn_exact(
         page.clone(),
         (planned, covered_prefix),
         ExactFetchDeadline {
-            receive_by: deadline,
+            prepare_by: deadline,
             ancestry_until: sweep.ancestry.as_ref().map(|walk| walk.deadline),
         },
         parked,
@@ -1371,13 +1371,17 @@ async fn turn_exact(
             }
         }
         Some(EntryResult::Deferred) => sweep.finish_original(false),
-        Some(EntryResult::TryAgain) if !sweep.exact_retry => {
-            sweep.exact_retry = true;
-            sweep.due = SystemClock
+        Some(EntryResult::TryAgain) => {
+            let due = SystemClock
                 .monotonic_ms()
                 .saturating_add(TURN.as_millis() as u64);
+            if !sweep.exact_retry && due < deadline {
+                sweep.exact_retry = true;
+                sweep.due = due;
+            } else {
+                sweep.finish_original(false);
+            }
         }
-        Some(EntryResult::TryAgain) => sweep.finish_original(false),
         Some(EntryResult::LocallyBusy) => {
             // Holding the child must not use the last credit its parent
             // needs. Preserve the original ID/digest walk and retry normally.
@@ -1667,19 +1671,31 @@ enum EntryResult {
 }
 
 struct ExactFetchDeadline {
-    receive_by: u64,
+    prepare_by: u64,
     ancestry_until: Option<u64>,
 }
 
 impl ExactFetchDeadline {
-    fn replay_until(&self, received_at: u64) -> Option<u64> {
-        if received_at >= self.receive_by {
+    fn within_ancestry(&self, deadline: u64) -> u64 {
+        self.ancestry_until
+            .map_or(deadline, |end| deadline.min(end))
+    }
+
+    fn receive_by(&self, prepared_at: u64) -> Option<u64> {
+        if prepared_at >= self.prepare_by {
+            return None;
+        }
+        let wire = self.within_ancestry(prepared_at.saturating_add(catcoms_rt::REQUEST_TIMEOUT_MS));
+        (prepared_at < wire).then_some(wire)
+    }
+
+    fn replay_until(&self, receive_by: u64, received_at: u64) -> Option<u64> {
+        if received_at >= receive_by {
             return None;
         }
         // Only a timely reply gets one fixed local turn budget. The
         // existing ancestry deadline still covers every parent and retry.
-        let local = received_at.saturating_add(REPLAY_MS);
-        Some(self.ancestry_until.map_or(local, |end| local.min(end)))
+        Some(self.within_ancestry(received_at.saturating_add(REPLAY_MS)))
     }
 }
 
@@ -1701,8 +1717,8 @@ async fn fetch_entry(
         state,
         source,
         (
-            Some(deadline.receive_by),
-            Duration::from_millis(EXACT_ENTRY_MS),
+            Some(deadline.prepare_by),
+            Duration::from_millis(EXACT_PREPARE_MS),
             Some(TURN),
         ),
         move |original, row, _, scope| {
@@ -1772,18 +1788,17 @@ async fn fetch_entry(
         eprintln!("chat history exact fetch could not use its original row");
         return Some(EntryResult::LocallyBusy);
     };
+    let prepared_at = SystemClock.monotonic_ms();
     #[cfg(test)]
     eprintln!(
         "chat history prepared {action:?} for {} ms",
-        SystemClock
-            .monotonic_ms()
-            .saturating_sub(preparation_started),
+        prepared_at.saturating_sub(preparation_started),
     );
     let exchange = match fetch {
         Ok(Fetch::Covered(count)) => {
             return Some(
                 if observed_page.is_current_cached()
-                    && SystemClock.monotonic_ms() < deadline.receive_by
+                    && SystemClock.monotonic_ms() < deadline.prepare_by
                 {
                     EntryResult::Covered(count)
                 } else {
@@ -1804,9 +1819,15 @@ async fn fetch_entry(
             return Some(EntryResult::Deferred);
         }
     };
-    // A short observer would discard a valid reply while Net still owns
-    // the only exact-request slot. The original entry also limits the wire.
-    let request_time = time_remaining(Some(deadline.receive_by), catcoms_rt::REQUEST_TIMEOUT);
+    // Queueing and proof use the original preparation budget. A timely
+    // checked exchange then gets the existing Net window, bounded by the
+    // original page authority and any active ancestry walk.
+    let Some(receive_by) = deadline.receive_by(prepared_at) else {
+        #[cfg(test)]
+        eprintln!("chat history preparation deadline before requesting {action:?}");
+        return Some(EntryResult::Deferred);
+    };
+    let request_time = time_remaining(Some(receive_by), catcoms_rt::REQUEST_TIMEOUT);
     if request_time.is_zero() {
         #[cfg(test)]
         eprintln!("chat history exact receive deadline before requesting {action:?}");
@@ -1844,7 +1865,7 @@ async fn fetch_entry(
         return Some(EntryResult::TryAgain);
     };
     let Some(replay_until) = deadline
-        .replay_until(received_at)
+        .replay_until(receive_by, received_at)
         .filter(|_| reply.is_current_cached())
     else {
         return Some(EntryResult::Deferred);
@@ -2773,12 +2794,15 @@ mod tests {
         use catcoms_rt::ManualClock;
         use std::task::{Context, Poll, Waker};
 
-        let clock = ManualClock::new(EXACT_ENTRY_MS - 100);
         let deadline = ExactFetchDeadline {
-            receive_by: EXACT_ENTRY_MS,
+            prepare_by: EXACT_PREPARE_MS,
             ancestry_until: None,
         };
-        let replay_until = deadline.replay_until(clock.monotonic_ms()).unwrap();
+        let receive_by = deadline.receive_by(EXACT_PREPARE_MS - 1_000).unwrap();
+        let clock = ManualClock::new(receive_by - 100);
+        let replay_until = deadline
+            .replay_until(receive_by, clock.monotonic_ms())
+            .unwrap();
         let local = Arc::new(tokio::sync::Mutex::new(()));
         let held = local.clone().try_lock_owned().unwrap();
         let mut row_wait = Some(box_replay_row_wait(async move {
@@ -2793,7 +2817,7 @@ mod tests {
         let mut context = Context::from_waker(Waker::noop());
         assert!(waiting.as_mut().poll(&mut context).is_pending());
         clock.advance_ms(200);
-        assert!(clock.monotonic_ms() >= deadline.receive_by);
+        assert!(clock.monotonic_ms() >= receive_by);
         drop(held);
         assert!(matches!(
             waiting.as_mut().poll(&mut context),
@@ -2802,15 +2826,43 @@ mod tests {
     }
 
     #[test]
+    fn timely_preparation_leaves_the_exact_request_its_transport_window() {
+        use catcoms_rt::ManualClock;
+
+        let deadline = ExactFetchDeadline {
+            prepare_by: EXACT_PREPARE_MS,
+            ancestry_until: None,
+        };
+        // The Windows partition needed this much time on the original row
+        // before a valid request for the exact offline reply could leave.
+        let clock = ManualClock::new(8_748);
+        let receive_by = deadline.receive_by(clock.monotonic_ms()).unwrap();
+        assert_eq!(receive_by, 8_748 + catcoms_rt::REQUEST_TIMEOUT_MS);
+        clock.advance_ms(9_000);
+        assert!(clock.monotonic_ms() >= deadline.prepare_by);
+        assert_eq!(
+            deadline.replay_until(receive_by, clock.monotonic_ms()),
+            Some(17_748 + REPLAY_MS),
+        );
+        // The reply may be timely even though the same entry has no more
+        // preparation time for a second attempt.
+        assert_eq!(deadline.receive_by(clock.monotonic_ms()), None);
+        assert_eq!(deadline.receive_by(EXACT_PREPARE_MS), None);
+        assert_eq!(deadline.replay_until(receive_by, receive_by), None);
+    }
+
+    #[test]
     fn exact_reply_keeps_the_original_ancestry_and_rejects_late_receive() {
         let deadline = ExactFetchDeadline {
-            receive_by: 15_000,
+            prepare_by: 15_000,
             ancestry_until: Some(17_000),
         };
-        assert_eq!(deadline.replay_until(1_000), Some(16_000));
-        assert_eq!(deadline.replay_until(14_999), Some(17_000));
-        assert_eq!(deadline.replay_until(15_000), None);
-        assert_eq!(deadline.replay_until(16_999), None);
+        let early_wire = deadline.receive_by(1_000).unwrap();
+        assert_eq!(deadline.replay_until(early_wire, 1_000), Some(16_000));
+        let late_wire = deadline.receive_by(14_999).unwrap();
+        assert_eq!(late_wire, 17_000);
+        assert_eq!(deadline.replay_until(late_wire, 16_999), Some(17_000));
+        assert_eq!(deadline.replay_until(late_wire, 17_000), None);
     }
 
     #[tokio::test]

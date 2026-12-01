@@ -2,6 +2,17 @@
 
 ## Native Text Chat V2 recovery under contention
 
+At `fc51fe23` the Windows 20-member test finished contact sharing
+and verified the shared parent. Inside a partition one holder missed
+a reply. It opened the correct own-outbox page and spent 8.7 seconds
+preparing the exact request. Its remaining receive time expired after
+6.7 seconds, leaving no time for the queued retry. An alternate
+provider's later preparation exceeded 15 seconds before it could send.
+The exact worker now keeps its original preparation deadline across
+all attempts. A timely checked exchange gets up to the existing ten
+seconds on the wire. The page and ancestry still bound its authority.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46560808759).
+
 Both `d79d1538` Windows 50-member profiles stopped during enrollment.
 The App-only profile exercised the new quick refusal, then a later
 Join waited behind a valid governing poll that was already running.
