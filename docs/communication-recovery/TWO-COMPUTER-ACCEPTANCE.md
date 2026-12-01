@@ -38,11 +38,12 @@ Use a reviewed Chat V2 acceptance build after the text gates pass. Start
 with a founder and one member on separate networks and independent vaults.
 Keep the voice and media entry conditions for their own cases.
 
-The Alpha 21 prerelease is for early live testing while the full
-acceptance gates run. Install **Mewtual Chat V2 Preview** on both computers.
-Create a fresh preview vault and a test group. The preview uses the separate
-application identifier `com.catcoms.desktop.chat-v2-preview`. Install updates
-to the preview by hand. A preview pass is evidence for the steps you complete.
+Use the patched **Mewtual Chat V2 Preview** for early live testing.
+Close the previous preview before installing an update. A first
+installation can create a preview vault and test group. The preview
+uses the separate application identifier
+`com.catcoms.desktop.chat-v2-preview` and updates by manual installation.
+Record the exact build for each test.
 
 1. Create the group on the founder and join from the member using the
    approved founder address. On the member, use **Connect and remember**

@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: chat-v2-alpha-21-release
+  group: chat-v2-alpha-22-snow-release
   cancel-in-progress: false
 
 env:
@@ -17,7 +17,7 @@ env:
 jobs:
   windows:
     name: Build Windows Chat V2 preview
-    if: github.ref == 'refs/heads/release/chat-v2-alpha.21'
+    if: github.ref == 'refs/heads/release/chat-v2-alpha.22-snow'
     runs-on: windows-latest
     outputs:
       releaseId: ${{ steps.build.outputs.releaseId }}
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           conf=apps/desktop/src-tauri/tauri.conf.json
-          jq -e '.version == "0.3.0-alpha.21"
+          jq -e '.version == "0.3.0-alpha.22"
             and .productName == "Mewtual Chat V2 Preview"
             and .identifier == "com.catcoms.desktop.chat-v2-preview"
             and .mainBinaryName == "mewtual-chat-v2-preview"
@@ -55,23 +55,33 @@ jobs:
           crate=$(grep -m1 '^version = ' apps/desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
           clock=$(grep -A1 'name = "mewtual-desktop"' apps/desktop/src-tauri/Cargo.lock | grep -m1 '^version = ' | cut -d'"' -f2)
           for got in "$pkg" "$lock" "$npm_root" "$crate" "$clock"; do
-            test "$got" = "0.3.0-alpha.21"
+            test "$got" = "0.3.0-alpha.22"
+          done
+          for lockfile in Cargo.lock apps/desktop/src-tauri/Cargo.lock; do
+            snow=$(grep -A1 '^name = "snow"$' "$lockfile" | grep '^version = ')
+            test "$snow" = 'version = "0.10.2"'
           done
           grep -Fx 'const ENABLED: bool = true;' apps/desktop/src-tauri/src/native_text.rs
           published=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq '.[] | select(.tag_name == "v0.3.0-alpha.21" and .draft == false) | .id')
+            --jq '.[] | select(.tag_name == "v0.3.0-alpha.22" and .draft == false) | .id')
           test -z "$published"
-          tag=$(git ls-remote origin refs/tags/v0.3.0-alpha.21)
+          tag=$(git ls-remote origin refs/tags/v0.3.0-alpha.22)
           test -z "$tag"
       - run: npm --prefix apps/desktop ci
       - run: npm --prefix apps/desktop test
       - run: npm --prefix apps/desktop run check
       - run: npm --prefix apps/desktop run build
 
-      - name: Check the actual preview unlock route and secondary-window refusal
-        run: >-
-          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib
-          -- --exact native_text::tests::native_text_preview_unlocks_and_actual_acl_denies_secondary_window
+      - name: Check the preview unlock, secondary-window refusal and native TCP Join
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/preview-native-tests.log"
+          cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --color never \
+            -- --exact --test-threads=1 \
+            native_text::tests::native_text_preview_unlocks_and_actual_acl_denies_secondary_window \
+            native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row 2>&1 | tee "$log"
+          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
 
       - name: Build installer and create draft prerelease
         id: build
@@ -84,9 +94,12 @@ jobs:
           releaseCommitish: ${{ github.sha }}
           releaseName: Mewtual v__VERSION__ (Text Chat V2 Preview)
           releaseBody: |
-            This preview enables Text Chat V2 for live testing. Install **Mewtual Chat V2 Preview**
-            on each test computer, create a fresh vault, and use a new test group and invitations.
-            The preview has its own installation and vault. Install preview updates by hand.
+            This preview enables Text Chat V2 for live testing and updates Snow to 0.10.2.
+            Close your previous preview before upgrading. **Mewtual Chat V2 Preview** keeps
+            its separate vault and uses manual updates. For a first install, create a preview
+            vault and use a test group with fresh invitations.
+
+            [Snow security advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797)
 
             On Windows, run the `-setup.exe` installer. The installer is unsigned, so SmartScreen
             may show a warning. On Linux, use the `.AppImage` or the `.deb` package.
@@ -155,6 +168,14 @@ jobs:
           sudo apt-get update && sudo apt-get install -y
           libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - run: npm --prefix apps/desktop ci
+      - name: Check exact patched TCP Join transport
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/preview-net-test.log"
+          cargo test --locked -p catcoms-net --all-features --lib --color never \
+            -- --exact native_chat_join::tests::native_join_transport_dispatch_preserves_original_epoch_and_ordinary_stream 2>&1 | tee "$log"
+          grep -E '^test result: ok\. 1 passed; 0 failed; 0 ignored;' "$log"
       - name: Require the Windows job's release id
         env:
           RELEASE_ID: ${{ needs.windows.outputs.releaseId }}
@@ -183,12 +204,12 @@ jobs:
         run: |
           set -euo pipefail
           same_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq '.[] | select(.tag_name == "v0.3.0-alpha.21") | .id')
+            --jq '.[] | select(.tag_name == "v0.3.0-alpha.22") | .id')
           test "$same_tag" = "$RELEASE_ID"
-          tag=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/tags/v0.3.0-alpha.21)
+          tag=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/tags/v0.3.0-alpha.22)
           test -z "$tag"
           gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -e --arg sha "$GITHUB_SHA" '
             def one($suffix): [.assets[] | select(.name | endswith($suffix))] | length == 1;
-            .target_commitish == $sha and .tag_name == "v0.3.0-alpha.21" and .draft and .prerelease
+            .target_commitish == $sha and .tag_name == "v0.3.0-alpha.22" and .draft and .prerelease
               and (.assets | length == 3 and all(.[]; .state == "uploaded" and .size > 0))
               and one("-setup.exe") and one(".AppImage") and one(".deb")'

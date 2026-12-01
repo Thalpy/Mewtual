@@ -1,10 +1,11 @@
 # Releasing Mewtual
 
-On `release/chat-v2-alpha.21`, the release workflow packages the separate
-**Mewtual Chat V2 Preview** for Windows and Linux. Review its draft by release
-ID after the workflow passes. It has three installers and no updater manifest.
-Publish it as a prerelease outside the latest-release feed. Use the checklist
-below for the regular Mewtual release branch.
+On `release/chat-v2-alpha.22-snow`, the release workflow prepares a draft
+of **Mewtual Chat V2 Preview** for Windows and Linux with Snow 0.10.2.
+It retains the Alpha 21 preview's application identity and vault path.
+Review the draft by release ID after the workflow passes. It has three
+installers and uses manual updates. Preview releases belong outside the
+latest-release feed. The checklist below applies to regular Mewtual releases.
 
 Mewtual ships as an unsigned Windows NSIS installer and unsigned Linux `.AppImage` and `.deb`
 bundles, all built by [`.github/workflows/release.yml`](../.github/workflows/release.yml), and

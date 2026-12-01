@@ -71,8 +71,9 @@ The native text switch is still `ENABLED = false`. The existing received archive
 covers a single registered channel with a 2,048-record and 256 MiB limit. Voice
 activation still returns `UNAVAILABLE`.
 
-The isolated `release/chat-v2-alpha.21` branch enables native text for early
-testing in its own vault. The original integration and rollout gates still apply.
+The isolated `release/chat-v2-alpha.22-snow` branch prepares a patched
+preview for early testing in its own vault. The original integration
+and rollout gates still apply.
 
 ### Remaining work in dependency order
 

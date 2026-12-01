@@ -1,4 +1,4 @@
-//! Native text factory entry for the isolated Chat V2 Alpha 21 preview.
+//! Native text factory entry for the isolated Chat V2 preview.
 //! The warm fixture uses this SAME synchronous router and authentication flow;
 //! its trusted Rust policy selects implementation, never grants authority.
 use super::*;
