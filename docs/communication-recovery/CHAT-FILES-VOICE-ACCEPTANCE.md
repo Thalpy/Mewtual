@@ -14,12 +14,14 @@ At `ac9b6a52`, 54 focused App tests passed on each of Linux and Windows.
 The warm review tests refused replaced layout and index files before
 writing and selected the same membership after restoring them. The native
 membership, five-client bridge, standard-profile 50-member, and full
-root runs are tracked separately. The slow catch-up test stays deferred.
+root runs are tracked separately. The exact 10,000-operation catch-up
+case is queued separately on Linux while the other checks run.
 [Focused App CI](https://github.com/Thalpy/Mewtual/actions/runs/46719565131)
 · [Native membership CI](https://github.com/Thalpy/Mewtual/actions/runs/46719513758)
 · [Native bridge CI](https://github.com/Thalpy/Mewtual/actions/runs/46728639911)
 · [Native 50-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46728429517)
-· [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46729674249).
+· [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46729674249)
+· [Catch-up cost CI](https://github.com/Thalpy/Mewtual/actions/runs/46735037562).
 
 The optimized Linux comparison at `459450a1` passed the same 50-member
 TCP test in 265.63 seconds. Both partitions recovered every missing
