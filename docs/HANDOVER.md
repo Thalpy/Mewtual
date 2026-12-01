@@ -212,6 +212,30 @@ The new selection trace distinguishes the replay attempt, capture poll,
 dispatch and blocking start at the same deadline.
 [Windows membership](https://github.com/Thalpy/Mewtual/actions/runs/46669220287/job/142719666012)
 
+With direct artifact logging, hosted Windows completed 26 joins. It
+received the next Welcome on the third exact request. The warm review
+catalogue took 8.579 seconds and completed 1.037 seconds after the
+fixture cutoff. Receiver selection completed 3.748 seconds after it.
+The run ended during enrolment. Removing the console tee did not remove
+the observed catalogue delay.
+[Windows direct-log trace](https://github.com/Thalpy/Mewtual/actions/runs/46686273513/job/142781001949)
+
+The Linux direct-log run also completed 26 joins and received the next
+Welcome on the third exact request. Catalogue cover finished 1.535
+seconds before the cutoff. The full receiver selection finished 582
+milliseconds after it, before any partition checks.
+[Linux direct-log trace](https://github.com/Thalpy/Mewtual/actions/runs/46686273513/job/142781002301)
+
+Warm ActionV1 receiver declaration performs one full parent check
+before the first write after preparing its seed from held authenticated inputs.
+It keeps the original complete first-write check and each post-write
+proof. Cold recovery and RangesV2 keep their checks. The warm fixture
+replaces the original native Index with an equal-byte file at preflight,
+checks refusal before any receiver write, and restores the same Index
+for the subsequent successful selection.
+All five focused Windows App cases passed, including both Ranges cases
+and the existing selected-catalogue and warm-adoption cuts.
+
 The local Windows 50-member run at `e69c191c` enrolled all members and
 verified epoch 49 on the oldest member. The second member received six
 full-queue refusals on its live founder connection during the measured
