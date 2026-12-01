@@ -1194,7 +1194,27 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 Err(AppError::ChatV2JoinReviewReopen)
             ));
         } else {
+            use crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::MetadataWork;
             use crate::store::persistence::governance_layout::joined::BEFORE_WARM_REGISTRATION_PROOF;
+
+            // Exact A1 selection must recheck the file after decoding the
+            // held row and proving its warm registration. Equal bytes in a
+            // replacement must neither publish the row nor provision review.
+            let parked_catalog = current.with_extension("held-before-a1-row-recheck");
+            let (file, held, raw) = (current.clone(), parked_catalog.clone(), previous.clone());
+            let (refused, reached) = MetadataWork::before_a1_joined_row_recheck_for_test(
+                Box::new(move || {
+                    std::fs::rename(&file, held).unwrap();
+                    std::fs::write(file, raw).unwrap();
+                }),
+                || inspect().select_registered_with_review_storage(&fresh, &mut rng),
+            );
+            assert!(reached && refused.is_err());
+            assert!(!review.exists());
+            assert_eq!(std::fs::read(&current).unwrap(), previous);
+            std::fs::remove_file(&current).unwrap();
+            std::fs::rename(parked_catalog, &current).unwrap();
+
             let late_original = outcome_path.with_extension("held-original-at-warm-proof");
             let (file, held) = (outcome_path.clone(), late_original.clone());
             let raw = std::fs::read(&outcome_path).unwrap();

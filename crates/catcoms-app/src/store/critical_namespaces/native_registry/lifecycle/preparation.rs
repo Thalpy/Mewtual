@@ -216,13 +216,39 @@ pub(in crate::store::critical_namespaces::native_registry) fn observe_registered
     store: &crate::store::ServerStore,
     inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
     original: crate::store::NativeTextJoinedRegistrationData,
-) -> Result<
-    (
-        crate::store::NativeTextJoinedRegistryRowData,
-        super::joined::LocalNames,
-    ),
-    AppError,
-> {
+) -> Result<RegisteredJoinObservation, AppError> {
+    let observation = project_registered_join(inventory, original, || {
+        decode_selected_data(store, inventory).map(|(index, _)| index)
+    })?;
+    inventory.require(store)?;
+    Ok(observation)
+}
+
+/// Project only the held selected bytes of the original joined registration.
+/// The caller keeps the original registry cell and paid inventory, and must
+/// prove the original registration and recheck that inventory before using the
+/// row.
+pub(in crate::store::critical_namespaces::native_registry) fn observe_held_registered_native_join(
+    store: &crate::store::ServerStore,
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+    original: crate::store::NativeTextJoinedRegistrationData,
+) -> Result<RegisteredJoinObservation, AppError> {
+    project_registered_join(inventory, original, || {
+        let layout = inventory.authenticate_held_expected(store)?;
+        decode_held_selected_data(store, inventory, layout).map(|(index, _)| index)
+    })
+}
+
+type RegisteredJoinObservation = (
+    crate::store::NativeTextJoinedRegistryRowData,
+    super::joined::LocalNames,
+);
+
+fn project_registered_join(
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+    original: crate::store::NativeTextJoinedRegistrationData,
+    index: impl FnOnce() -> Result<Index, AppError>,
+) -> Result<RegisteredJoinObservation, AppError> {
     if inventory.index_stage().is_some()
         || inventory.catalog_stage().is_some()
         || inventory.seed().is_some()
@@ -230,9 +256,8 @@ pub(in crate::store::critical_namespaces::native_registry) fn observe_registered
     {
         return Err(refused());
     }
-    let (index, _) = decode_selected_data(store, inventory)?;
+    let index = index()?;
     let row = super::joined::require_original(&index, original)?;
-    inventory.require(store)?;
     Ok((super::joined::receipt(row), super::joined::local_names(row)))
 }
 

@@ -2,6 +2,30 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The `a0432530` Windows 50-member run verified epoch 23 on the oldest
+member. The next Join reached the founder 2 ms after connection approval.
+Its first handler was cancelled in Welcome preparation. The original retry
+finished, and the joiner's Net actor observed the reply 50 ms after the
+20-second connected deadline. A separate Windows profile at `8335dd50`
+received its Welcome on time, registered and selected the original row, but
+published the IPC reply after the fixture's 45-second cutoff.
+[Late wire reply](https://github.com/Thalpy/Mewtual/actions/runs/46563740546)
+· [Late IPC reply](https://github.com/Thalpy/Mewtual/actions/runs/46562401419).
+
+The original joined registration and its read-only A1 operations now decode
+the authenticated registry from the paid open files. The physical cell
+still protects selection. The observation checks the original registration
+and exact file identities before returning. A read callback also keeps both
+the before and after checks. Cold inspection and the installed A2 rejoin
+keep their fully checked decoder.
+
+At `c93ef780` the Windows 20-member run finished enrollment and verified
+epoch 19. The oldest member retained the common parent from live gossip
+before the archive read cutoff. Its archive write returned success about
+2.1 seconds after that cutoff. The run stopped before the partitions.
+The result leaves the common-parent deadline open on this revision.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46564978205).
+
 At `fc51fe23` the Windows 20-member test finished contact sharing
 and verified the shared parent. Inside a partition one holder missed
 a reply. It opened the correct own-outbox page and spent 8.7 seconds

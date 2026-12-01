@@ -2167,8 +2167,13 @@ pub(in crate::store::critical_namespaces::native_registry) struct JoinedConnecti
 }
 
 #[cfg(all(test, any(windows, target_os = "linux")))]
+type JoinedRecheckHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
 thread_local! {
-    static BEFORE_JOINED_INVENTORY_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+    static BEFORE_JOINED_INVENTORY_RECHECK: JoinedRecheckHook =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_A1_JOINED_ROW_RECHECK: JoinedRecheckHook =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -2216,21 +2221,34 @@ impl MetadataWork {
         hook: Box<dyn FnOnce()>,
         run: impl FnOnce() -> T,
     ) -> (T, bool) {
-        struct Reset;
+        Self::with_joined_recheck_hook_for_test(&BEFORE_JOINED_INVENTORY_RECHECK, hook, run)
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn before_a1_joined_row_recheck_for_test<
+        T,
+    >(
+        hook: Box<dyn FnOnce()>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        Self::with_joined_recheck_hook_for_test(&BEFORE_A1_JOINED_ROW_RECHECK, hook, run)
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    fn with_joined_recheck_hook_for_test<T>(
+        slot: &'static std::thread::LocalKey<JoinedRecheckHook>,
+        hook: Box<dyn FnOnce()>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        struct Reset(&'static std::thread::LocalKey<JoinedRecheckHook>);
         impl Drop for Reset {
             fn drop(&mut self) {
-                BEFORE_JOINED_INVENTORY_RECHECK.replace(None);
+                self.0.replace(None);
             }
         }
-        assert!(BEFORE_JOINED_INVENTORY_RECHECK
-            .replace(Some(hook))
-            .is_none());
-        let _reset = Reset;
-        let output = run();
-        (
-            output,
-            BEFORE_JOINED_INVENTORY_RECHECK.with(|slot| slot.borrow().is_none()),
-        )
+        assert!(slot.replace(Some(hook)).is_none());
+        let _reset = Reset(slot);
+        (run(), slot.with(|slot| slot.borrow().is_none()))
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn with_registered_joined_member<
@@ -2331,10 +2349,8 @@ impl MetadataWork {
             self.physical.handler.pool(),
         )
         .map_err(|_| Refusal::Unavailable)?;
-        let (row, _) =
-            super::super::super::super::lifecycle::preparation::observe_registered_native_join(
-                store, &inventory, data,
-            )
+        let (row, _) = super::super::super::super::lifecycle::preparation::
+            observe_held_registered_native_join(store, &inventory, data)
             .map_err(|_| Refusal::Unavailable)?;
         if row != expected {
             return Err(Refusal::Stale);
@@ -2449,10 +2465,8 @@ impl MetadataWork {
         if store.has_rejoin_evidence()? {
             return Err(refused());
         }
-        let result =
-            super::super::super::super::lifecycle::preparation::observe_registered_native_join(
-                store, &inventory, data,
-            )?;
+        let result = super::super::super::super::lifecycle::preparation::
+            observe_held_registered_native_join(store, &inventory, data)?;
         if let Some(warm) = warm {
             if warm.data() != data {
                 return Err(refused());
@@ -2460,6 +2474,10 @@ impl MetadataWork {
             warm.require(store)?;
         } else if store.recovered_join_registration_data()? != Some(data) {
             return Err(refused());
+        }
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(hook) = BEFORE_A1_JOINED_ROW_RECHECK.take() {
+            hook();
         }
         inventory.require(store)?;
         Ok(result)

@@ -2,7 +2,7 @@
 
 The main baseline is `95763d15` from 26 November 2026, which includes the
 invitation and joined-member stack from PR #143. The latest branch evidence
-below is from 30 November. Chat V2 remains **disabled pending acceptance**.
+below is from 1 December. Chat V2 remains **disabled pending acceptance**.
 The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
 the earlier integration backlog. See
 [the source-pinned evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md).
@@ -29,14 +29,14 @@ history view includes original messages, revisions, deletions and held
 posts under its existing authorization checks.
 
 The five-client bridge and offline rejoin have passed on Linux and Windows.
-Optimized Linux passed the 50-member native scenario at `70694064`,
-including the signed history union through the remaining TCP bridge and
-solo reopen. Later default-profile 20-member jobs used the original
-Welcome window before finishing enrollment. A Windows 50-member rerun
-reached Add 17, then the oldest member's governing requests met the full
-queue. The new four-position governing lane passed focused Windows TCP
-checks, including two members selecting the same signed successor after
-the first request's connection closed. Scale remains open.
+The Linux 20- and 50-member tests passed at `5312d98c`, with the signed
+history union verified through the remaining TCP bridge and after solo
+reopen. The Windows 20-member test passed at `5a0101e7`. A later Windows
+20-member run missed an isolated reply while preparing its exact request.
+The focused history tests with the resulting fix passed on both platforms
+at `c93ef780`. The Windows 50-member result remains open. At `a0432530`
+the oldest peer verified epoch 23 and the next joiner observed its Welcome
+50 ms after the connected receive deadline.
 The populated default archive passed the pinned-main rollback check on
 Linux and Windows. The test preserved the complete vault through refusal
 and verified the signed history on candidate reopen.
