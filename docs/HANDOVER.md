@@ -1,5 +1,10 @@
 # Mewtual; Handover
 
+The `release/chat-v2-alpha.21` branch enables native text for the separate
+Chat V2 Preview package. It uses a fresh preview vault and manual updates.
+The integration branch and regular Mewtual releases keep Text Chat V2 disabled
+during acceptance. Preview results do not finish the release gates below.
+
 ## Native Text Chat V2 founder audit
 
 The founder's Held posts view can check a connected member by its

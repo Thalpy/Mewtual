@@ -280,9 +280,22 @@ fn app_with_dial_scheduler(
     tauri::WebviewWindow<MockRuntime>,
     Queue,
 ) {
+    app_with_policy(path, edge, Some(enabled), dial_scheduler)
+}
+
+fn app_with_policy(
+    path: PathBuf,
+    edge: Option<Arc<AdmissionBarrier>>,
+    scheduled_policy: Option<bool>,
+    dial_scheduler: Option<catcoms_discovery::EndpointDialScheduler>,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
-    let mut state = initial_state_selected(enabled);
+    let mut state = scheduled_policy.map_or_else(initial_state, initial_state_selected);
     if let Some(dial_scheduler) = dial_scheduler {
         state.endpoint_dials = dial_scheduler;
     }
@@ -290,15 +303,15 @@ fn app_with_dial_scheduler(
     state.native_text.final_edge = edge;
     let queue: Queue = Arc::new(StdMutex::new(Vec::new()));
     let capture = queue.clone();
-    let handler: Box<dyn Fn(tauri::ipc::Invoke<MockRuntime>) -> bool + Send + Sync> = if enabled {
-        Box::new(router(existing_backend, true, move |task| {
-            capture.lock().unwrap().push(task)
-        }))
-    } else {
-        // Exercise the actual production selection wrapper, rather than
-        // asserting a fixture bool or an optimizable constant.
-        Box::new(with_commands(existing_backend))
-    };
+    let handler: Box<dyn Fn(tauri::ipc::Invoke<MockRuntime>) -> bool + Send + Sync> =
+        if let Some(enabled) = scheduled_policy {
+            Box::new(router(existing_backend, enabled, move |task| {
+                capture.lock().unwrap().push(task)
+            }))
+        } else {
+            // Use the same state and command selection as the packaged preview.
+            Box::new(with_commands(existing_backend))
+        };
     let app = tauri::test::mock_builder()
         .manage(state)
         .invoke_handler(handler)
@@ -10008,28 +10021,39 @@ fn native_text_arguments_are_bounded_canonical_and_cannot_select_a_protocol() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_text_production_policy_stays_off_and_actual_acl_denies_secondary_window() {
+async fn native_text_preview_unlocks_and_actual_acl_denies_secondary_window() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("vault");
-    let (app, main, queue) = app(path.clone(), None, false);
+    let disabled_path = root.path().join("disabled");
+    let (disabled, main, queue) = app_with_policy(disabled_path.clone(), None, Some(false), None);
     let tauri::ipc::InvokeResponse::Err(error) = invoke(&main, "0", SECRET).await.unwrap() else {
-        panic!("production route unexpectedly selected the new native backend");
+        panic!("the disabled policy unexpectedly selected the text backend");
     };
     assert_eq!(error.0, serde_json::json!("existing backend"));
     assert!(queue.lock().unwrap().is_empty());
-    assert!(!path.exists());
-    drop(app);
-    let (app, _, queue) = self::app(path.clone(), None, true);
+    assert!(!disabled_path.exists());
+    drop(disabled);
+
+    let path = root.path().join("preview");
+    let (app, main, _) = app_with_policy(path.clone(), None, None, None);
     let other = tauri::WebviewWindowBuilder::new(&app, "security-approval", Default::default())
         .build()
         .unwrap();
-    let response = tauri::test::get_ipc_response(&other, request(&other, "0", SECRET));
+    let response = tauri::test::get_ipc_response(&other, request(&other, "1", SECRET));
     assert!(
         response.is_err(),
         "actual Tauri command ACL must reject before scheduling"
     );
-    assert!(queue.lock().unwrap().is_empty());
     assert!(!path.exists());
+    success(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            invoke(&main, "1", SECRET),
+        )
+        .await
+        .expect("the configured preview router must answer a fresh unlock")
+        .unwrap(),
+    );
+    assert!(path.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

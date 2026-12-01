@@ -1,5 +1,4 @@
-//! Native text factory entry. Production selection stays OFF until authoring,
-//! cold operational restore, joined sources and transport acceptance exist.
+//! Native text factory entry for the isolated Chat V2 Alpha 21 preview.
 //! The warm fixture uses this SAME synchronous router and authentication flow;
 //! its trusted Rust policy selects implementation, never grants authority.
 use super::*;
@@ -33,7 +32,8 @@ pub(super) mod sources;
 mod tests;
 pub(super) mod ui_state;
 
-const ENABLED: bool = false;
+// This branch has its own installer and vault identifier for live testing.
+const ENABLED: bool = true;
 const MAX_SECRET: usize = 4096;
 type Task = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 

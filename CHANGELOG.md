@@ -4,6 +4,12 @@ All notable changes to Mewtual are documented here.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.21] - 2026-12-01
+
+- **Text Chat V2 preview.** Use a fresh test vault to try membership, offline
+  posts and replies, edits, deletions, history recovery and founder audit.
+  The preview installs separately from Mewtual and is updated by hand.
+
 ## [0.3.0-alpha.19] - 2026-09-11
 
 ### Added
