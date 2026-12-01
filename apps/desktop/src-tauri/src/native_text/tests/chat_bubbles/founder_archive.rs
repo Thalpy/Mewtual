@@ -41,6 +41,8 @@ async fn native_text_cold_founder_recovers_unseen_history_from_an_approved_holde
     let probe = Arc::new(FounderArchiveProbe {
         denied: Notify::new(),
         exact: AdmissionBarrier::new(),
+        live_publish: AdmissionBarrier::new(),
+        live_action: std::sync::OnceLock::new(),
         waiting: std::sync::OnceLock::new(),
     });
     *holder
@@ -60,10 +62,21 @@ async fn native_text_cold_founder_recovers_unseen_history_from_an_approved_holde
     let cold_founder = founder.share().await;
     assert_eq!(cold_founder.admission, warm_founder.admission);
     assert_eq!(cold_founder.peer, warm_founder.peer);
+    let live = holder
+        .save(
+            "send_message",
+            11,
+            json!({"text":"Live while recovering","replyTo":null}),
+        )
+        .await;
+    timeout(LOCAL_SELECTION, probe.live_publish.arrived.notified())
+        .await
+        .expect("the holder's live message is prepared on its original TCP lane");
+    assert_eq!(probe.live_action.get(), Some(&live));
     // The author's desktop stays closed. Recovery has to use this exact
     // original holder connection, which was insufficient before approval.
     holder.connect_once(&cold_founder).await;
-    assert_live_while_archive_waits(&founder, &holder, &probe).await;
+    assert_live_while_archive_waits(&founder, live, &probe).await;
     let work = joined_work(
         &founder.app.state::<AppState>(),
         founder.row["server"].as_u64().unwrap(),
@@ -110,34 +123,33 @@ async fn native_text_cold_founder_recovers_unseen_history_from_an_approved_holde
 
 async fn assert_live_while_archive_waits(
     founder: &Desktop,
-    holder: &Desktop,
+    live: ActionId,
     probe: &FounderArchiveProbe,
 ) {
+    let original = joined_work(
+        &founder.app.state::<AppState>(),
+        founder.row["server"].as_u64().unwrap(),
+    )
+    .await;
     timeout(BRIDGE_SELECTION, probe.exact.arrived.notified())
         .await
         .expect("the approved holder receives a real archive original request");
     let waiting = probe.waiting.get().unwrap();
-    let show_live = async {
-        let live = holder
-            .save(
-                "send_message",
-                11,
-                json!({"text":"Live while recovering","replyTo":null}),
-            )
-            .await;
-        loop {
-            if founder.visible(live).await["text"] == "Live while recovering" {
-                return;
-            }
+    assert!(waiting.authorized());
+    assert!(original.archive_selection_time(live).is_none());
+    probe.live_publish.release.notify_one();
+    let receive_live = async {
+        while original.archive_selection_time(live).is_none() {
             SystemClock.sleep(Duration::from_millis(75)).await;
         }
     };
     tokio::select! {
         biased;
         _ = waiting.revoked() => panic!("live delivery waited beyond the held archive request"),
-        _ = show_live => assert!(waiting.authorized()),
+        _ = receive_live => assert!(waiting.authorized()),
     }
     probe.exact.release.notify_one();
+    assert_eq!(founder.visible(live).await["text"], "Live while recovering");
 }
 
 async fn holder_desktop(path: &Path) -> (Desktop, Arc<catcoms_rt::ManualClock>, u64) {

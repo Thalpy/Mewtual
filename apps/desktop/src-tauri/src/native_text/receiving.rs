@@ -351,6 +351,10 @@ fn note_founder_archive_change(
     local: &server_table::NativeMemberWork,
     receipt: &NativeTextFounderReceived,
 ) {
+    #[cfg(test)]
+    if receipt.archived == Some(true) {
+        local.record_archive_selection(receipt.action, SystemClock.monotonic_ms());
+    }
     if receipt.archived != Some(false) {
         local.settle_archive_change(receipt.action, receipt.projection_target);
     }

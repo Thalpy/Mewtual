@@ -1557,11 +1557,30 @@ async fn publish_debt(
         Publication::Founder(_) => None,
         Publication::Joined(prepared) => prepared
             .item_for_test()
-            .map(|(action, send)| (hex::encode(action.as_bytes()), send)),
+            .map(|(action, send)| (action, hex::encode(action.as_bytes()), send)),
     };
     #[cfg(test)]
-    if let Some((action, send)) = &traced {
+    if let Some((_, action, send)) = &traced {
         eprintln!("chat publication row {local:p} prepared {action}, send {send}");
+    }
+    #[cfg(test)]
+    if let Some((action, _, true)) = &traced {
+        let probe = state
+            .native_text
+            .founder_archive_probe
+            .lock()
+            .unwrap()
+            .clone();
+        if let Some(probe) = probe.filter(|probe| probe.live_action.set(*action).is_ok()) {
+            // The original send is fully prepared and holds no local row
+            // or file guard while the fixture waits for the archive request.
+            let mut scope = source.negative();
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return PublicationTurn::Retry,
+                _ = probe.live_publish.wait_once() => {}
+            }
+        }
     }
     let submitted = match prepared {
         Publication::Founder(prepared) => prepared
@@ -1574,7 +1593,7 @@ async fn publish_debt(
             .map(|receipt| receipt.map(PublicationReceipt::Joined)),
     };
     #[cfg(test)]
-    if let Some((action, _)) = &traced {
+    if let Some((_, action, _)) = &traced {
         eprintln!(
             "chat publication row {local:p} submitted {action}: {:?}",
             submitted.as_ref().map(Option::is_some)
@@ -1609,7 +1628,7 @@ async fn publish_debt(
         Ok(Ok(_))
     );
     #[cfg(test)]
-    if let Some((action, _)) = &traced {
+    if let Some((_, action, _)) = &traced {
         eprintln!("chat publication row {local:p} checkpointed {action}: {checkpointed}");
     }
     if checkpointed {

@@ -345,10 +345,6 @@ impl Recovery {
                     .recover_founder_dependency_with_followup(receiver, reply, may_follow, local);
                 if let Ok(NativeTextFounderFrameOutcome::Retained(receipt)) = &result {
                     note_founder_archive_change(local, receipt);
-                    #[cfg(test)]
-                    if receipt.archived == Some(true) {
-                        local.record_archive_selection(receipt.action, SystemClock.monotonic_ms());
-                    }
                 }
                 result
             },

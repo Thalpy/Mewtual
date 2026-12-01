@@ -36,6 +36,8 @@ impl AdmissionBarrier {
 pub(super) struct FounderArchiveProbe {
     pub(super) denied: Notify,
     pub(super) exact: Arc<AdmissionBarrier>,
+    pub(super) live_publish: Arc<AdmissionBarrier>,
+    pub(super) live_action: std::sync::OnceLock<ActionId>,
     pub(super) waiting: std::sync::OnceLock<Arc<dyn catcoms_rt::RequestAuthority>>,
 }
 
