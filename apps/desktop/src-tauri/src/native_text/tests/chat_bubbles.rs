@@ -888,6 +888,23 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
     timeout(LOCAL_SELECTION, idle.arrived.notified())
         .await
         .expect("the founder's real Join wake produced one idle scan");
+    timeout(
+        LOCAL_SELECTION,
+        founder
+            .app
+            .state::<AppState>()
+            .native_text
+            .founder_discovery_omitted
+            .notified(),
+    )
+    .await
+    .expect("the original founder omitted Discovery before its first save");
+    assert_ne!(
+        joined
+            .inspect_joined(|_, row, _, _| row.founder_own_history_peer())
+            .await,
+        Some(founder_peer),
+    );
 
     let turn = Arc::new(PublicationTurnProbe {
         before: AdmissionBarrier::new(),

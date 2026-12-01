@@ -21,6 +21,13 @@ window expired before the new governing Head could install.
 · [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46541315960)
 · [Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46541317609).
 
+That 50-member trace had 76 founder Discovery turns before the first
+local save, including 66 stale refusals. One held the row for 4.1
+seconds immediately before the failed Join. Founder Discovery serves
+only its own outbox. On the original idle warm source it can now
+defer while that lane is unbound. A retry after the first save uses the
+full proof, and cold recovery still serves previously saved debt.
+
 At `5a0101e7`, the Windows 20-member test passed in 1,590.13 seconds.
 Both isolated groups recovered every expected signed original from the
 remaining bridge while their live receivers were parked. The prior

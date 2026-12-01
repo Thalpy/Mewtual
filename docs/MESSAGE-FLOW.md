@@ -107,6 +107,9 @@ The founder can let an already waiting Join pass one Discovery turn at
 row admission. The same Discovery keeps its responder and deadline and
 rejoins the queue. The next live Discovery has its ordinary place even
 if the requeued request expires.
+On the original warm founder, Discovery can also defer until the first
+save binds the outbox. The joined member retries on its usual cadence
+and the grant then covers only that founder's outbox.
 
 After same-device rejoin, A2 can render a selected A1 reply while offline
 if its parent is only in the original device's outbox. The archive verifies

@@ -101,6 +101,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     founder_exact_history_request: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
+    founder_discovery_omitted: Arc<tokio::sync::Notify>,
+    #[cfg(test)]
     join_history_staging_wait: tokio::sync::Notify,
     #[cfg(test)]
     join_startup_busy: tokio::sync::Notify,
@@ -276,6 +278,8 @@ impl Default for Registry {
             join_history_reply_probe: StdMutex::new(None),
             #[cfg(test)]
             founder_exact_history_request: StdMutex::new(None),
+            #[cfg(test)]
+            founder_discovery_omitted: Arc::new(tokio::sync::Notify::new()),
             #[cfg(test)]
             join_history_staging_wait: tokio::sync::Notify::new(),
             #[cfg(test)]

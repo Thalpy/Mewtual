@@ -147,13 +147,15 @@ still recover history from other verified members. A remote inventory
 cannot initialize or settle an outbox. Local publication or authoring
 must open the selected outbox first.
 
-An idle original warm founder can omit publication preparation after
-acquiring its row turn if the governing Head has yet to install, or if
+An idle original warm founder can omit publication and its own-outbox
+Discovery preparation after acquiring its row turn if the governing
+Head has yet to install, or if
 its existing member lane has never been bound to an outbox. Every save
 must bind that lane before final admission, including a save whose
-caller later stops waiting. Once the lane has been bound, each
-publication attempt still proves the selected outbox. Cold recovery and
-publication checkpointing keep their full storage checks.
+caller later stops waiting. The founder's Discovery grant only serves its
+own outbox. Once the lane has been bound, publication and Discovery use
+their full proof paths. Cold recovery and publication checkpointing also
+keep their full storage checks.
 
 On a native gossip drop the receiver can retain one signed transport
 publisher as a short-lived scheduling hint for the original joined

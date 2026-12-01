@@ -435,9 +435,22 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             };
             #[cfg(test)]
             let started = SystemClock.monotonic_ms();
+            #[cfg(test)]
+            let omitted = state.native_text.founder_discovery_omitted.clone();
             let processed = tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
-                let outcome = preparation.serve_founder_dependency_request(&provider, request);
+                let serve = || preparation.serve_founder_dependency_request(&provider, request);
+                #[cfg(not(test))]
+                let outcome = serve();
+                #[cfg(test)]
+                let outcome = {
+                    let (outcome, empty) =
+                        FounderPreparation::with_warm_discovery_observation_for_test(serve);
+                    if empty {
+                        omitted.notify_one();
+                    }
+                    outcome
+                };
                 (provider, outcome)
             })
             .await;

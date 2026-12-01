@@ -40,6 +40,11 @@ use catcoms_sync::V2_MEMBER_CONTACT_BYTES;
 use std::time::Duration;
 use tokio::sync::watch;
 
+#[cfg(feature = "native-chat-test-hooks")]
+thread_local! {
+    static WARM_DISCOVERY_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct IngressPayment {
     _fee: CatalogReadReservation,
 }
@@ -208,6 +213,16 @@ impl<R: CryptoRngCore> NativeTextFounderMemberReceiver<R> {
 }
 
 impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> {
+    /// Observe the early warm-outbox refusal in one native test call.
+    #[cfg(feature = "native-chat-test-hooks")]
+    #[doc(hidden)]
+    pub fn with_warm_discovery_observation_for_test<T>(serve: impl FnOnce() -> T) -> (T, bool) {
+        WARM_DISCOVERY_OMITTED.with(|observed| observed.set(false));
+        let result = serve();
+        let omitted = WARM_DISCOVERY_OMITTED.with(|observed| observed.replace(false));
+        (result, omitted)
+    }
+
     pub fn attach_founder_dependency_provider(
         self,
         channel: u128,
@@ -269,9 +284,13 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
             if provider.signal.is_cancelled() {
                 return Err(Refusal::Cancelled);
             }
-            if self.row.lacks_installed_governing_head() {
-                // Discovery needs the installed governing verifier. An
-                // already admitted probe cannot find one by rereading files.
+            if self.row.founder_publication_is_idle() {
+                // This grant serves only the founder's own outbox. The
+                // original warm host can wait until a Head is installed
+                // and the first save binds its lane. Recovery still needs
+                // the checked path for any previously saved originals.
+                #[cfg(feature = "native-chat-test-hooks")]
+                WARM_DISCOVERY_OMITTED.with(|observed| observed.set(true));
                 return Err(Refusal::Unavailable);
             }
             let (cell, (keys, mut contact)) = self.prepare_using_issuer(|source, command| {

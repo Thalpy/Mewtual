@@ -70,7 +70,9 @@ Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
 The original founder uses these same pages once the requester proves its
 current Admission and actual Noise peer in the signed Discovery exchange.
 The founder answers using its original native MemberContact key cut. The
-new grant applies to the founder's clean own outbox only. The joined row
+original warm host can defer Discovery until its governing Head installs
+and its member lane binds an outbox. The grant applies to the founder's
+clean own outbox only. The joined row
 needs the pinned founder peer and Admission and keeps the grant separate
 from its archive, governing and review approvals. After all connections
 to the peer are lost, a new authenticated discovery proof is required.
