@@ -13,9 +13,12 @@ solo reopen. [Hosted Linux scale pass at `ef21a902`](https://github.com/Thalpy/M
 At `ac9b6a52`, 54 focused App tests passed on each of Linux and Windows.
 The warm review tests refused replaced layout and index files before
 writing and selected the same membership after restoring them. The native
-membership, five-client bridge, standard-profile 50-member, and full
-root runs are tracked separately. The exact 10,000-operation catch-up
-case is queued separately on Linux while the other checks run.
+membership checks passed all 34 cases on each platform, including
+the cold Add, rejoin and nested signed-history cases. The five-client
+bridge, standard-profile 50-member and full root runs are tracked
+separately. The exact Linux catch-up test passed in 505.41 seconds. It restored a
+10,000-operation provider, transferred and admitted only the missing
+operation, and checked that both frontiers matched.
 [Focused App CI](https://github.com/Thalpy/Mewtual/actions/runs/46719565131)
 · [Native membership CI](https://github.com/Thalpy/Mewtual/actions/runs/46719513758)
 · [Native bridge CI](https://github.com/Thalpy/Mewtual/actions/runs/46728639911)
