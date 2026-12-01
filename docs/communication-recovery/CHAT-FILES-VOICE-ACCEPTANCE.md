@@ -14,11 +14,13 @@ At `ac9b6a52`, 54 focused App tests passed on each of Linux and Windows.
 The warm review tests refused replaced layout and index files before
 writing and selected the same membership after restoring them. The native
 membership checks passed all 34 cases on each platform, including
-the cold Add, rejoin and nested signed-history cases. The five-client
-bridge, standard-profile 50-member and full root runs are tracked
-separately. The exact Linux catch-up test passed in 505.41 seconds. It restored a
-10,000-operation provider, transferred and admitted only the missing
-operation, and checked that both frontiers matched.
+the cold Add, rejoin and nested signed-history cases. Both platforms
+also passed all eight focused history and bridge tests, including
+full signed history after the five-client partition and cold founder
+recovery through an approved holder. The exact Linux catch-up test passed in 505.41
+seconds. It restored a 10,000-operation provider, transferred and
+admitted only the missing operation, and checked that both frontiers
+matched.
 [Focused App CI](https://github.com/Thalpy/Mewtual/actions/runs/46719565131)
 · [Native membership CI](https://github.com/Thalpy/Mewtual/actions/runs/46719513758)
 · [Native bridge CI](https://github.com/Thalpy/Mewtual/actions/runs/46728639911)
@@ -26,12 +28,15 @@ operation, and checked that both frontiers matched.
 · [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46729674249)
 · [Catch-up cost CI](https://github.com/Thalpy/Mewtual/actions/runs/46735037562).
 
-The Linux joined-source job at `ac9b6a52` completed 124 of 146 source
-tests before the 1,800-second cohort limit. The source inventory is now
-split into 47 invite tests and 99 other source tests. The partition
-guard accepts all 461 ordinary registry tests and the ten exact fixture
-exclusions from the compiled Linux inventory. The existing limit
-applies to each cohort. [Linux joined-source log](https://github.com/Thalpy/Mewtual/actions/runs/46719513989/job/142900948919)
+The joined-source job at `ac9b6a52` hit the 1,800-second sources limit
+on both platforms. Linux completed 124 of 146 source tests. Windows
+completed 54, including 21 of the 47 invite tests. The source
+inventory now assigns the invite tests to cohorts of 5, 7, 12 and
+23, with 99 other source tests. The partition guard accepts all 461
+ordinary registry tests and the ten exact fixture exclusions from
+the compiled inventory. The existing limit applies to each cohort.
+[Linux joined-source log](https://github.com/Thalpy/Mewtual/actions/runs/46719513989/job/142900948919)
+· [Windows joined-source log](https://github.com/Thalpy/Mewtual/actions/runs/46719513989/job/142900948019).
 
 The optimized Linux comparison at `459450a1` passed the same 50-member
 TCP test in 265.63 seconds. Both partitions recovered every missing
@@ -50,6 +55,12 @@ the Join started. Review catalogue cover finished 3.792 seconds after
 the 45-second cutoff. Neither partition ran.
 [Current Windows scale trace](https://github.com/Thalpy/Mewtual/actions/runs/46728429517/job/142932802166).
 
+The standard Linux run at the same revision stopped after 21 successful
+joins. The next review catalogue cover finished 1.142 seconds before
+the 45-second cutoff, and receiver selection finished 511 milliseconds
+after it. The run stopped before the partitions formed.
+[Current Linux scale trace](https://github.com/Thalpy/Mewtual/actions/runs/46728429517/job/142932803004).
+
 Alpha 21 was published from `6c1fd60b` as the separate Chat V2 Preview
 app. The Windows and Linux builds passed, including startup of the built
 Windows preview executable. Independent two-desktop acceptance remains open.
@@ -59,10 +70,18 @@ Windows preview executable. Independent two-desktop acceptance remains open.
 The hosted dependency audit at `ac9b6a52` flagged `snow` 0.10.0 via
 `libp2p-noise`. Alpha 21 also shipped with this version. The integration
 now resolves the patched `snow` 0.10.2 in both workspaces, and both
-locked dependency audits passed locally. The patched runtime needs
-its own networking checks and preview build.
+locked dependency audits passed locally. Real TCP gossip regressions
+and strict network Clippy passed on Windows and Linux at `434a563c`.
+The exact integration suites are running on the patched revision.
 [Upstream advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797)
-· [Hosted audit](https://github.com/Thalpy/Mewtual/actions/runs/46719513854/job/142900955009).
+· [Hosted audit](https://github.com/Thalpy/Mewtual/actions/runs/46719513854/job/142900955009)
+· [Patched TCP checks](https://github.com/Thalpy/Mewtual/actions/runs/46740791013)
+· [Patched integration suites](https://github.com/Thalpy/Mewtual/actions/runs/46744173373).
+
+The Alpha 22 preview build from `1e7307fd` prepares new draft installers
+with Snow 0.10.2 and the same separate preview vault path. Both of its
+locked dependency audits passed locally. Package and upgrade evidence
+remains open. [Draft build](https://github.com/Thalpy/Mewtual/actions/runs/46743966394).
 
 The hosted Windows scale run at `ef21a902` received the
 next Welcome before the connected deadline. It registered the membership

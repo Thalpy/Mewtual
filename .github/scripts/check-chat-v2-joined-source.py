@@ -83,10 +83,11 @@ INVENTORY_MATCHES = tuple(re.compile(r"^(.*" + re.escape(name) + r".*): test$")
 INVENTORY_COUNT = re.compile(r"^(\d+) tests, (\d+) benchmarks$")
 INVENTORY_NAME = re.compile(r"^([A-Za-z0-9_:]{1,512}): test$")
 REGISTRY_PREFIX = "store::critical_namespaces::native_registry::"
-# Windows exceeded the original batch deadline, and Linux later reached the
-# same limit in the sources partition. Give the slow invite fixtures their
-# own partition. Actual --list sets prove complete, disjoint coverage under
-# the existing 1,800-second bound for each partition.
+INVITE_SOURCE = "operational::sources::member::tests::invite::"
+# The sources partition reached its 1,800-second bound on both platforms.
+# Windows completed only 21 invite tests before that cutoff. Partition the
+# mounted cases by fixture family, then prove the complete, disjoint
+# inventory with actual --list results under the same per-cohort bound.
 REGISTRY_PARTITIONS = (
     ("capability", "capability::", (), 2),
     ("data", "data::", (), 11),
@@ -94,9 +95,12 @@ REGISTRY_PARTITIONS = (
     ("preparation", "preparation::", (), 39),
     ("operational-cell", "operational::cell::", (), 49),
     ("operational-facade", "operational::facade::", (), 50),
-    ("operational-sources-invite", "operational::sources::member::tests::invite::", (), 47),
-    ("operational-sources-rest", "operational::sources::", (
-        "operational::sources::member::tests::invite::",), 99),
+    ("operational-sources-invite-founder", INVITE_SOURCE + "mounted_founder_", (), 5),
+    ("operational-sources-invite-join", INVITE_SOURCE + "mounted_join", (), 7),
+    ("operational-sources-invite-mounted", INVITE_SOURCE + "mounted_", (
+        INVITE_SOURCE + "mounted_founder_", INVITE_SOURCE + "mounted_join"), 12),
+    ("operational-sources-invite-other", INVITE_SOURCE, (INVITE_SOURCE + "mounted_",), 23),
+    ("operational-sources-rest", "operational::sources::", (INVITE_SOURCE,), 99),
     ("operational-rest", "operational::", (
         "operational::cell::", "operational::facade::", "operational::sources::"), 82),
 )
