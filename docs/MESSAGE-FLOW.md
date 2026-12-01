@@ -122,12 +122,15 @@ An idle joined row waits five seconds before polling. A transport
 omission or expired local wait increases the interval to ten and then
 fifteen seconds. Each locally selected governing frontier can count a
 total of one request window of completed connected waits toward its
-cooldowns. Each wait is used once, and the worker always leaves at least
+cooldowns. Each wait is used once, and an ordinary poll leaves at least
 five seconds after completion. An exhausted frontier waits the full
-interval. Selecting a signed successor restores the allowance. A route
-replacement restores the usual five-second cadence and keeps the amount
-already used. A received reply awaiting local verification keeps its
-normal retry and authority. An omission does not prove that the requested
+interval. Durably selecting a signed successor restores the allowance.
+With just the pinned founder as a candidate, that advance also allows
+one poll after a second on the same connection. The next poll uses the
+ordinary delay. A route replacement restores the five-second cadence
+and keeps the amount already used. A received reply awaiting local
+verification keeps its normal retry and authority. An omission does
+not prove that the requested
 successor is absent.
 After its first checked capture, the same worker can defer a periodic
 poll before the row queue when its original founder is disconnected and

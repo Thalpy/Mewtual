@@ -1100,6 +1100,7 @@ impl NativeTextJoinedRowSelection {
     ) -> Option<(
         catcoms_net::NativeChatGoverningExchange,
         Option<RequestCancellation>,
+        bool,
     )> {
         let mut peers = self.original.governing_peers.try_lock().ok()?;
         for slot in peers.iter_mut() {
@@ -1131,6 +1132,7 @@ impl NativeTextJoinedRowSelection {
                     (
                         exchange,
                         watch.map(|watch| RequestCancellation::new(watch.subscribe(), None)),
+                        count == 1 && watch.is_none(),
                     )
                 })
             })

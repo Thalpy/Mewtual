@@ -21,6 +21,7 @@ const FRAME_FEE: usize =
     4 * (CHAT_V2_GOVERNING_REQUEST_MAX_BYTES + CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES) + 4096;
 
 pub struct NativeTextJoinedGoverningExchange {
+    only_founder_route: bool,
     exchange: NativeChatGoverningExchange,
     proof: catcoms_sync::V2MemberAddRequestData,
     selection: NativeTextJoinedRowSelection,
@@ -162,6 +163,13 @@ impl NativeTextJoinedGoverningResponse {
 }
 
 impl NativeTextJoinedGoverningExchange {
+    /// The pinned founder was the only configured route when checked.
+    /// This snapshot is for scheduling. Each poll still checks authority
+    /// and keeps ordinary rotation when a helper is available.
+    pub fn only_founder_route(&self) -> bool {
+        self.only_founder_route
+    }
+
     /// Observe the original connected route to pace later autonomous polls.
     /// The observation owns no request bytes or outbound slot.
     pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
@@ -341,14 +349,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     ) -> Result<NativeTextJoinedGoverningExchange, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let lane = self.dependency_lane()?;
-        let (exchange, approval, proof, observed, authentication, fee) = self
-            .with_held_registry_receiver(selection, &caller, |source| {
+        let (exchange, approval, only_founder_route, proof, observed, authentication, fee) =
+            self.with_held_registry_receiver(selection, &caller, |source| {
                 let replay = source
                     .prefix
                     .selected_member_verifier()
                     .map_err(|_| Refusal::Unavailable)?
                     .replay_data();
-                let (exchange, approval) = selection
+                let (exchange, approval, only_founder_route) = selection
                     .governing_connection(&lane, source.founder, replay)
                     .ok_or(Refusal::Unavailable)?;
                 let fee = source
@@ -367,7 +375,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .metadata
                     .authentication_negative()
                     .map_err(|_| Refusal::Unavailable)?;
-                Ok((exchange, approval, proof, observed, authentication, fee))
+                Ok((
+                    exchange,
+                    approval,
+                    only_founder_route,
+                    proof,
+                    observed,
+                    authentication,
+                    fee,
+                ))
             })?;
         let caller = match approval {
             Some(approval) => HistoryContactScope::constrain(approval, caller),
@@ -389,6 +405,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Err(Refusal::Cancelled);
         }
         Ok(NativeTextJoinedGoverningExchange {
+            only_founder_route,
             exchange,
             proof,
             selection: selection.clone(),

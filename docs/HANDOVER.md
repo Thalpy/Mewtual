@@ -53,6 +53,17 @@ missing operations through the approved holders. Both holders verified
 their full archives after reopening alone.
 [Linux native 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46581594682)
 
+The Linux run at `e8bb4c3a` enrolled all 50 vaults. One joined row
+proved epochs 40 through 46 over its original connection, with five
+seconds between successive requests. Its 45-second catch-up check ended
+three epochs short of 49, before the partitions formed. After a durable
+governing advance, the joined worker now allows one follow-up after a
+second on the same connection when the pinned founder is the only
+candidate. The next poll uses the ordinary delay.
+Every poll still prepares fresh authority and pays through the existing
+limits. The full scale deadline is unchanged.
+[Linux native governing trace](https://github.com/Thalpy/Mewtual/actions/runs/46584304891/job/142426339745)
+
 On Windows at `cca6cbda`, 18 joined rows selected the signed common
 parent within the bound. The first member authenticated and stored the
 same original 2.218 seconds after its cutoff. The test reached this
@@ -63,6 +74,15 @@ This removes the fixture's repeated foreground archive reads while
 the scheduler is still trying to write. The earlier trace did not
 measure how much those reads contributed to the missed deadline.
 [Windows native 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46581593747)
+
+The local Windows 20-member run at `805916a5` first stopped during
+Join exchange preparation for member 15. Its trace establishes that
+the request was saved and the dial had yet to start. The refusal
+reason remains unresolved. A repeat with the same native binary
+enrolled all members, verified the signed common parent and recovered
+every missing operation across the two partitions. Both holders
+verified their full archives after a solo reopen. The case took 481
+seconds with the standard test profile.
 
 At `70ceca19` the joined registry reads passed the focused App and
 native history lanes on Linux and Windows. The Windows 20-member run

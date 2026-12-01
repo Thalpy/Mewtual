@@ -686,6 +686,13 @@ response, and rechecks its own lower responder lifetime before queueing
 the bytes. Remaining requests keep their relative order ahead of later
 arrivals. Full admission can still omit a response and the caller retries
 within its existing bounded cadence.
+After a joined row durably selects the next exact governing record, one
+follow-up can use a one-second delay when the pinned founder is its sole
+candidate. Preparation still checks the original row and current
+connection. A replacement connection or a helper present in that
+checked route selection discards the early turn before sending. The
+next poll waits at least the ordinary five seconds. Omission backoff
+continues to apply.
 
 The disabled governed Add library now freezes both authenticated signed join
 inputs and bounded exact package bytes before native SDK entry. The actual

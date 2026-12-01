@@ -698,10 +698,20 @@ const OUTBOX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(25
 const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const OUTBOX_IDLE_SCAN: std::time::Duration = std::time::Duration::from_secs(15);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const GOVERNING_FOLLOW_UP: std::time::Duration = std::time::Duration::from_secs(1);
 const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Default, PartialEq, Eq)]
+enum GoverningPollCadence {
+    #[default]
+    Ordinary,
+    FollowUpReady,
+    FollowUpStarted,
+}
 
 #[derive(Default)]
 struct GoverningPollSchedule {
+    cadence: GoverningPollCadence,
     omissions: u8,
     completed_wait: std::time::Duration,
     counted_wait: std::time::Duration,
@@ -709,6 +719,11 @@ struct GoverningPollSchedule {
 
 impl GoverningPollSchedule {
     fn next_delay(&mut self) -> std::time::Duration {
+        if self.cadence == GoverningPollCadence::FollowUpReady {
+            self.cadence = GoverningPollCadence::FollowUpStarted;
+            return GOVERNING_FOLLOW_UP;
+        }
+        self.cadence = GoverningPollCadence::Ordinary;
         // One verified local frontier can count at most one request window
         // toward its retries. Quiet omissions consume only their own wait.
         // Keep at least the ordinary cooldown after each request completes.
@@ -737,12 +752,37 @@ impl GoverningPollSchedule {
     }
 
     fn reset_route(&mut self) {
+        self.cadence = GoverningPollCadence::Ordinary;
         self.omissions = 0;
         self.completed_wait = std::time::Duration::ZERO;
     }
 
-    fn selected_successor(&mut self) {
-        *self = Self::default();
+    fn selected_successor(&mut self, only_founder_route: bool) {
+        // The current row has durably selected the exact successor. Allow
+        // one earlier check for another step, then owe an ordinary wait
+        // even if that follow-up also advances the ledger.
+        let cadence = match self.cadence {
+            GoverningPollCadence::Ordinary if only_founder_route => {
+                GoverningPollCadence::FollowUpReady
+            }
+            _ => GoverningPollCadence::Ordinary,
+        };
+        *self = Self {
+            cadence,
+            ..Self::default()
+        };
+    }
+
+    fn started_follow_up(&self) -> bool {
+        self.cadence == GoverningPollCadence::FollowUpStarted
+    }
+
+    fn accept_route(&mut self, same_connection: bool, only_founder_route: bool) -> bool {
+        let allowed = !self.started_follow_up() || (same_connection && only_founder_route);
+        if !same_connection || !allowed {
+            self.reset_route();
+        }
+        allowed
     }
 }
 
@@ -796,7 +836,8 @@ mod governing_poll_schedule_tests {
         schedule.note_receive::<()>(&Ok(Err(TransportError::Cancelled)), Duration::from_secs(5));
         schedule.note_receive(&Ok(Ok(())), Duration::from_secs(5));
         assert_eq!(schedule.next_delay(), Duration::from_secs(15));
-        schedule.selected_successor();
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
         schedule.note_receive::<()>(
             &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
             Duration::from_secs(3),
@@ -805,20 +846,55 @@ mod governing_poll_schedule_tests {
         schedule.note_receive(&elapsed, Duration::from_secs(10));
         assert_eq!(schedule.completed_wait, Duration::from_secs(10));
         assert_eq!(schedule.next_delay(), Duration::from_secs(8));
-        schedule.selected_successor();
+        schedule.selected_successor(true);
         assert_eq!(schedule.completed_wait, Duration::ZERO);
-        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
         for outcome in [
             Ok(Err(TransportError::Busy)),
             Ok(Err(TransportError::Cancelled)),
             Ok(Ok(())),
         ] {
+            let mut schedule = GoverningPollSchedule::default();
             schedule.note_receive(&elapsed, Duration::MAX);
             assert_eq!(schedule.completed_wait, catcoms_rt::REQUEST_TIMEOUT);
             schedule.note_receive(&outcome, Duration::MAX);
             assert_eq!(schedule.next_delay(), Duration::from_secs(10));
-            schedule.selected_successor();
         }
+    }
+
+    #[test]
+    fn governing_progress_allows_one_follow_up_between_ordinary_polls() {
+        let mut schedule = GoverningPollSchedule::default();
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        schedule.selected_successor(false);
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        assert!(schedule.accept_route(true, true));
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        // Local preparation can fail before using the wire. Its spent
+        // opportunity does not change the next ordinary delay.
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        schedule.selected_successor(true);
+        schedule.reset_route();
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        assert!(!schedule.started_follow_up());
+
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        assert!(!schedule.accept_route(false, true));
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        assert!(!schedule.started_follow_up());
+
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        assert!(!schedule.accept_route(true, false));
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        assert!(!schedule.started_follow_up());
     }
 }
 
@@ -1060,8 +1136,8 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         }
         let state = app.state::<AppState>();
         if waiting.is_none() {
-            // A short retry is for a held response only. Never spend an
-            // extra wire attempt or skip the ordinary poll interval.
+            // The short local retry applies held bytes only. It never
+            // spends a wire attempt or changes the next poll interval.
             if fast {
                 continue;
             }
@@ -1107,12 +1183,18 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 continue;
             };
             let route = exchange.observe_route();
-            if previous_route.as_ref().is_some_and(|previous| {
-                !previous.is_current_cached() || !previous.is_same_connection(&route)
-            }) {
-                poll_schedule.reset_route();
-            }
+            let only_founder_route = exchange.only_founder_route();
+            let same_route = previous_route.as_ref().is_some_and(|previous| {
+                previous.is_current_cached() && previous.is_same_connection(&route)
+            });
+            let use_route = poll_schedule.accept_route(same_route, only_founder_route);
             previous_route = Some(route);
+            if !use_route {
+                // A helper can have joined the route rotation, or the
+                // founder can have reconnected during the early timer.
+                // Drop the prepared turn and start with the ordinary wait.
+                continue;
+            }
             #[cfg(test)]
             governing_trace(source, "prepare", prepare_start, "exchange");
             #[cfg(test)]
@@ -1143,7 +1225,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             };
             #[cfg(test)]
             governing_trace(source, "receive", sent, "paid reply");
-            waiting = Some(response);
+            waiting = Some((response, only_founder_route));
             #[cfg(test)]
             {
                 probe = state
@@ -1198,7 +1280,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         governing_trace(source, "apply capture", capture_start, "ready");
         #[cfg(test)]
         let apply_start = SystemClock.monotonic_ms();
-        let Some(response) = waiting.take() else {
+        let Some((response, only_founder_route)) = waiting.take() else {
             continue;
         };
         let caller = source.negative();
@@ -1252,7 +1334,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         governing_trace(source, "apply", apply_start, &result);
         match result {
             Ok((Ok((_selected, removed)), _)) => {
-                poll_schedule.selected_successor();
+                poll_schedule.selected_successor(only_founder_route);
                 source.notify_membership(app, &state, removed).await;
                 if !removed && !source.publication_idle.load(Ordering::SeqCst) {
                     source.member_work.publication_wake.notify_one();
@@ -1267,7 +1349,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 }
             }
             Ok((Err(catcoms_app::store::V2MemberSaveRefusal::Busy), response)) => {
-                waiting = Some(response);
+                waiting = Some((response, only_founder_route));
                 retry_paid = !fast;
             }
             _ => {}
