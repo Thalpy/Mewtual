@@ -367,10 +367,30 @@ impl ServerStore {
         let Some((file, raw)) = self.open_pending_join_catalog_slot(slot, read)? else {
             return Ok(None);
         };
-        let plain = Zeroizing::new(unseal(&self.keys.db_key()?, &unframe(&raw)?)?);
-        let parsed = self.parse_configured_join_catalog(&plain)?;
-        let summary = parsed.summary(*blake3::hash(&raw).as_bytes());
+        let summary = self.decode_pending_join_catalog_summary(&raw)?;
         // All borrowed/plain/raw/cipher input is released on return BEFORE the next source.
         Ok(Some((file, summary)))
+    }
+
+    /// Decode the typed review writer's held Current using the actual mounted
+    /// grammar and an already paid read. This only establishes decoded data.
+    /// The warm adopter must still prove the named file and Stage absence.
+    pub(in crate::store) fn summarize_held_pending_join_current(
+        &self,
+        raw: &[u8],
+        read: &CatalogReadReservation,
+    ) -> Result<codec::Summary, AppError> {
+        let policy = self.pending_join_policy.as_ref().ok_or_else(refused)?;
+        read.validate(&policy.pool, READ_FEE)?;
+        if raw.len() > codec::MAX_CATALOG_FRAMED {
+            return Err(refused());
+        }
+        self.decode_pending_join_catalog_summary(raw)
+    }
+
+    fn decode_pending_join_catalog_summary(&self, raw: &[u8]) -> Result<codec::Summary, AppError> {
+        let plain = Zeroizing::new(unseal(&self.keys.db_key()?, &unframe(raw)?)?);
+        let parsed = self.parse_configured_join_catalog(&plain)?;
+        Ok(parsed.summary(*blake3::hash(raw).as_bytes()))
     }
 }

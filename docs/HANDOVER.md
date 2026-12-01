@@ -129,6 +129,21 @@ The replacement, original receiver crash cut and successful warm
 selection passed together on Windows in 94 seconds. Adversarial review
 confirmed the paid readers and final storage locks stay in place.
 
+The standard hosted Windows 50-member run at `4dc497ac` verified
+`member-22`'s original Welcome on the bounded connected retry. The review
+catalogue was covered 194 milliseconds before the 45-second fixture
+cutoff. The remaining file checks and rebind took about 5.5 seconds.
+The same revision passed the full local Windows 50-member scenario in
+1,435 seconds, with both original archives verified after solo reopen.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46646292319/job/142638323488)
+
+The warm adopter now decodes the typed writer's held Current with the
+mounted catalogue grammar and its prepaid read. Under the original
+storage locks it matches the index's retained objects to the separate
+registration readers by file identity and bytes. One final named read
+verifies the matching copies. Directory, Stage and mount checks still
+run before publication.
+
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
 standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and

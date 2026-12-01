@@ -178,7 +178,7 @@ impl JoinedRegistrationDependency {
             return Err(denied());
         }
         let [previous, index, pending, welcome, outcome] = &self.files;
-        require_original_catalog_copy(previous, original)?;
+        require_same_registration_file(previous, (&original.0, &original.1))?;
         if !Arc::ptr_eq(&self.mount, &store.registry_mount()) {
             return Err(denied());
         }
@@ -200,6 +200,23 @@ impl JoinedRegistrationDependency {
             None,
         )
     }
+
+    /// Under the joined index guard, bind its independently held copies to
+    /// precisely the objects the registration's final named read will check.
+    fn require_index_originals(&self, index: &SelectedPinIndex) -> Result<(), AppError> {
+        let [_, held_index, held_pending, held_entry, held_outcome] = &self.files;
+        let pending = index.pending.as_ref().ok_or_else(denied)?;
+        require_same_registration_file(held_index, (&index.selected.0, &index.selected.1))?;
+        require_same_registration_file(held_pending, (&pending.original.0, &pending.original.1))?;
+        // Fresh warm Welcome custody belongs to JoinedPendingIo. The index
+        // also holds Welcome files when it was opened with a complete pair.
+        if let Some(welcome) = &pending.welcome {
+            let (entry, outcome) = welcome.registration_files()?;
+            require_same_registration_file(held_entry, entry)?;
+            require_same_registration_file(held_outcome, outcome)?;
+        }
+        Ok(())
+    }
 }
 
 fn registration_fee_bytes(lengths: [usize; FILES]) -> Result<usize, AppError> {
@@ -210,12 +227,12 @@ fn registration_fee_bytes(lengths: [usize; FILES]) -> Result<usize, AppError> {
         })
 }
 
-fn require_original_catalog_copy(
+fn require_same_registration_file(
     held: &OpenedArchiveObject,
-    expected: &OpenedArchiveObject,
+    expected: BorrowedFile<'_>,
 ) -> Result<(), AppError> {
-    if held.1 != expected.1
-        || session_id(&held.0).map_err(io)? != session_id(&expected.0).map_err(io)?
+    if held.1.as_slice() != expected.1
+        || session_id(&held.0).map_err(io)? != session_id(expected.0).map_err(io)?
     {
         return Err(denied());
     }
@@ -241,8 +258,6 @@ impl JoinedPendingIo {
         before_write: impl FnOnce() -> Result<(), AppError>,
         rng: &mut dyn catcoms_rt::CryptoRngCore,
     ) -> Result<bool, AppError> {
-        use critical_namespaces::pending_join::Settle;
-
         self.require_warm_review_catalog()?;
         original.require(store)?;
         if self.warm_registration_data(store)? != original.data() || store.has_rejoin_evidence()? {
@@ -292,16 +307,26 @@ impl JoinedPendingIo {
             };
 
             let (fee, inspect) = funding.ok_or_else(denied)?;
-            let opened = store.inspect_prepaid_pending_join_catalog(inspect)?;
-            let actual = opened.current.as_ref().ok_or_else(denied)?;
-            if !matches!(opened.settle, Settle::None)
-                || opened.selected.framed != *blake3::hash(&current.1).as_bytes()
-                || session_id(actual).map_err(io)? != session_id(&current.0).map_err(io)?
-            {
-                return Err(denied());
-            }
+            #[cfg(feature = "native-chat-test-hooks")]
+            let rebind_start = catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock);
+            // The typed writer retains the selected Current. Decode that
+            // exact frame and let the registration prove it at the live name.
+            let selected = store.summarize_held_pending_join_current(&current.1, &inspect)?;
+            absent(&fixed(
+                store,
+                false,
+                critical_namespaces::Slot::Stage.name(),
+            )?)?;
+            let catalog_mount = store.registry_mount();
+            let catalog_negative = store.chat_mount.observer();
             let registration =
                 Arc::new(original.review_catalog_candidate(store, &self.catalog, &current, fee)?);
+            #[cfg(feature = "native-chat-test-hooks")]
+            eprintln!(
+                "Chat V2 joined selection capture replacement readers at {rebind_start} ms, took {} ms",
+                catcoms_rt::Clock::monotonic_ms(&catcoms_rt::SystemClock)
+                    .saturating_sub(rebind_start),
+            );
             let mut catalog_slot = store.pending_join_catalog.lock().map_err(|_| denied())?;
             let catalog = catalog_slot.as_mut().ok_or_else(denied)?;
             let mut index_slot = store.joined_pin_index.lock().map_err(|_| denied())?;
@@ -318,7 +343,10 @@ impl JoinedPendingIo {
                 .cold_catalog
                 .as_ref()
                 .map(|old| {
-                    require_original_catalog_copy(&old.current, &self.catalog)?;
+                    require_same_registration_file(
+                        &old.current,
+                        (&self.catalog.0, &self.catalog.1),
+                    )?;
                     if old.directory.identity != self.directory.identity {
                         return Err(denied());
                     }
@@ -331,9 +359,12 @@ impl JoinedPendingIo {
                     ))
                 })
                 .transpose()?;
-            index.require_file(store)?;
-            require_pending_names(store, index.pending.as_ref())?;
-            opened.validate_original(store)?;
+            registration.require_index_originals(index)?;
+            if catalog_negative.is_cancelled()
+                || !Arc::ptr_eq(&catalog_mount, &store.registry_mount())
+            {
+                return Err(denied());
+            }
             #[cfg(test)]
             review_receive::before_warm_registration_adoption()?;
             registration.require(store)?;
@@ -347,7 +378,7 @@ impl JoinedPendingIo {
                 .as_mut()
                 .zip(replacement)
                 .map(|(old, replacement)| std::mem::replace(&mut old.current, replacement));
-            catalog.current = opened.selected;
+            catalog.current = selected;
             let retired_current = std::mem::replace(&mut self.catalog, current);
             let retired_registration = std::mem::replace(original, registration);
             *review = Some(receiver);
@@ -462,5 +493,27 @@ impl ColdJoinedSelection {
         self.require(store)?;
         proof.require(store)?;
         Ok(proof)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn warm_review_registration_requires_the_same_held_file_and_bytes() {
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let foreign = root.path().join("foreign");
+        let bytes = b"covered registration";
+        std::fs::write(&original, bytes).unwrap();
+        std::fs::write(&foreign, bytes).unwrap();
+        let held = read(&original, bytes.len()).unwrap().unwrap();
+        let same = File::open(original).unwrap();
+        let different = File::open(foreign).unwrap();
+
+        assert!(require_same_registration_file(&held, (&same, bytes)).is_ok());
+        assert!(require_same_registration_file(&held, (&different, bytes)).is_err());
+        assert!(require_same_registration_file(&held, (&same, b"different bytes")).is_err());
     }
 }
