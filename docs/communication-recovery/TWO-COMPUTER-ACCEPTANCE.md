@@ -1,8 +1,9 @@
 # Two-computer communication acceptance
 
-Status: prepared 26 October 2026; not executed. App V2 remains disabled. The native/browser
-fixtures use controlled RTC objects and do not establish audible WebView or physical-network
-behavior. This checklist is a test plan, not a release or activation approval.
+The independent two-computer run remains open. Voice V2 remains disabled.
+The native/browser fixtures use controlled RTC objects. Audible WebView
+and physical-network behavior still need to be checked on independent
+desktops.
 
 ## Record the build and test conditions
 
@@ -37,6 +38,12 @@ diagram, a failed direct dial, or a selected candidate label alone.
 Use a reviewed Chat V2 acceptance build after the text gates pass. Start
 with a founder and one member on separate networks and independent vaults.
 Keep the voice and media entry conditions for their own cases.
+
+For early live testing, Alpha 21 enables text Chat V2 in the separate
+Mewtual Chat V2 Preview app with a vault separate from the regular app.
+Record observations from source `6c1fd60b` as preview evidence. Run final
+acceptance on the exact candidate after the entry conditions pass.
+[Alpha 21 preview](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
 
 1. Create the group on the founder and join from the member using the
    approved founder address. On the member, use **Connect and remember**
@@ -96,4 +103,4 @@ results do not establish production audio, automatic multi-peer progress or memb
 
 External-download and dependency repairs are included in the integrated history. Validate
 the exact binary/source and current audits before recording a new result. Physical audio,
-network and multi-device acceptance remain unrun. Chat V2 remains disabled.
+network and multi-device acceptance remain unrun.

@@ -2,7 +2,9 @@
 
 The main baseline is `95763d15` from 26 November 2026, which includes the
 invitation and joined-member stack from PR #143. The latest branch evidence
-below is from 1 December. Chat V2 remains **disabled pending acceptance**.
+below is from 1 December. Chat V2 remains **disabled in regular builds
+pending acceptance**. [Alpha 21](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
+enables it in an isolated preview app with its own vault.
 The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
 the earlier integration backlog. See
 [the source-pinned evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md).
@@ -28,9 +30,11 @@ parent is still in its retired membership's outbox. The founder's Chat
 history view includes original messages, revisions, deletions and held
 posts under its existing authorization checks. Its Held posts view
 lets the founder check a connected holder for posts from a selected
-removed admission. The founder still needs automatic discovery for
-ordinary originals it missed while offline. The joined-member recovery
-worker can already discover those originals through another holder.
+removed admission. After an approved holder reconnects, a reopened founder
+can also discover and recover signed messages, edits and deletions it
+missed while offline. The native test verifies the originals again after
+the founder reopens alone.
+[Native founder recovery test](https://github.com/Thalpy/Mewtual/blob/ac9b6a52c52047792400cfae7fb79358aa577cff/apps/desktop/src-tauri/src/native_text/tests/chat_bubbles/founder_archive.rs#L10).
 
 The five-client bridge and offline rejoin have passed on Linux and Windows.
 The Linux 20- and 50-member tests passed at `5312d98c`, with the signed
@@ -38,9 +42,9 @@ history union verified through the remaining TCP bridge and after solo
 reopen. The Windows 20-member test passed at `5a0101e7`. A later Windows
 20-member run missed an isolated reply while preparing its exact request.
 The focused history tests with the resulting fix passed on both platforms
-at `c93ef780`. The Windows 50-member result remains open. At `a0432530`
-the oldest peer verified epoch 23 and the next joiner observed its Welcome
-50 ms after the connected receive deadline.
+at `c93ef780`. The standard-profile Windows 50-member test passed locally
+at `a5fb5271` with the full signed union and solo reopen. Matching hosted
+scale evidence for the current code remains open.
 The populated default archive passed the pinned-main rollback check on
 Linux and Windows. The test preserved the complete vault through refusal
 and verified the signed history on candidate reopen.

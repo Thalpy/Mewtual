@@ -3,11 +3,29 @@
 ## Native Text Chat V2 membership and history integration
 
 The 50-member TCP case passed with the standard profile on local Windows
-at `5c98cf68`, `d9ec1dfa` and `4dc497ac`. Hosted Linux passed on the
+at `5c98cf68`, `d9ec1dfa`, `4dc497ac` and `a5fb5271`. The
+`a5fb5271` run took 1,452 seconds. Hosted Linux passed on the
 first two revisions and again at `ef21a902` in 261 seconds.
 Both partitions selected their own writes, recovered the complete signed
 union through the two restarted holders, and read both archives after
-solo reopen. [Latest Linux scale result](https://github.com/Thalpy/Mewtual/actions/runs/46632318514)
+solo reopen. [Hosted Linux scale pass at `ef21a902`](https://github.com/Thalpy/Mewtual/actions/runs/46632318514)
+
+At `ac9b6a52`, 54 focused App tests passed on each of Linux and Windows.
+The warm review tests refused replaced layout and index files before
+writing and selected the same membership after restoring them. The native
+membership, five-client bridge, standard-profile 50-member, and full
+root runs are tracked separately. The slow catch-up test stays deferred.
+[Focused App CI](https://github.com/Thalpy/Mewtual/actions/runs/46719565131)
+· [Native membership CI](https://github.com/Thalpy/Mewtual/actions/runs/46719513758)
+· [Native bridge CI](https://github.com/Thalpy/Mewtual/actions/runs/46728639911)
+· [Native 50-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46728429517)
+· [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46729674249).
+
+Alpha 21 was published from `6c1fd60b` as the separate Chat V2 Preview
+app. The Windows and Linux builds passed, including startup of the built
+Windows preview executable. Independent two-desktop acceptance remains open.
+[Alpha 21 preview](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
+· [Release build CI](https://github.com/Thalpy/Mewtual/actions/runs/46692933198).
 
 The hosted Windows scale run at `ef21a902` received the
 next Welcome before the connected deadline. It registered the membership
