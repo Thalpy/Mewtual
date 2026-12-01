@@ -1,13 +1,143 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeOriginals, readNativeOwnMessage, updateNativeReceived } from "./native-text-history.ts";
+import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
+import { checkNativeRemovedPosts, decodeNativeReviewRemovals, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
 const item={ordinal:"0",action:"01".repeat(32),signer:"02".repeat(32),channel:"9",presented_ms:"18446744073709551615",status:"pending",body:{kind:"create",text:"original",reply_to:null}};
+test("departed audit binds the original native lock generation and discards late history", async () => {
+  const archive = { generation: "18446744073709551615", canAudit: true };
+  const opened = await openNativeDepartedArchive(async (command, args) => {
+    assert.equal(command, "open_departed_chat_archive");
+    assert.deepEqual(args, { passphrase: "secret", expectedUiGeneration: archive.generation });
+    return archive;
+  }, "secret", archive.generation, () => true);
+  assert.deepEqual(opened, archive);
+  await assert.rejects(openNativeDepartedArchive(async () => ({ ...archive, generation: "12" }),
+    "secret", archive.generation, () => true));
+  assert.equal(await readNativeDepartedArchive(async () => assert.fail("former member audit"),
+    { ...archive, canAudit: false }, null, null, () => true), null);
+  const reply = { backend: "text-v2", scope: "selected-shared-history-audit", target: null, next: null, items: [] };
+  assert.deepEqual(await readNativeDepartedArchive(async (command, args) => {
+    assert.equal(command, "get_departed_chat_history");
+    assert.deepEqual(args, { expectedUiGeneration: archive.generation, target: null, after: null });
+    return reply;
+  }, archive, null, null, () => true), { items: [], next: null });
+  let current = true;
+  assert.equal(await readNativeDepartedArchive(async () => { current = false; return reply; },
+    archive, null, null, () => current), null);
+});
+test("the founder audit reader binds each revision and drops replies for a departed view", async () => {
+  const scope = { server: 1, channel: "9", context: "03".repeat(32) };
+  const create = { action: item.action, signer: item.signer, original_digest: "04".repeat(32),
+    admission: "05".repeat(32), presented_ms: item.presented_ms, parents: [], body: item.body };
+  const deletion = { ...create, action: "11".repeat(32), parents: [create.action], body: { kind: "delete", create: create.action } };
+  const reply = { backend: "text-v2", scope: "selected-shared-history-audit", target: create.action,
+    next: null, items: [create, deletion] };
+  const read = await readNativeAudit(async (command, args) => {
+    assert.equal(command, "get_message_page");
+    assert.deepEqual(args, { server: 1, channel: "9", expectedContext: scope.context, auditAction: create.action, auditAfter: null, limit: 8 });
+    return reply;
+  }, scope, create.action, null, () => true);
+  assert.deepEqual(read, { items: [create, deletion], next: null });
+  for (const invalid of [
+    { ...reply, next: deletion.action },
+    { ...reply, items: [deletion, create] },
+    { ...reply, items: [create, { ...deletion, body: { ...deletion.body, create: item.signer } }] },
+    { ...reply, target: item.signer },
+  ]) {
+    await assert.rejects(readNativeAudit(async () => invalid, scope, create.action, null, () => true));
+  }
+  let current = true;
+  assert.equal(await readNativeAudit(async () => { current = false; return reply; }, scope, create.action, null, () => current), null);
+});
 test("native own-history keeps lossless cursors and rejects foreign scope or malformed bodies",()=>{
  const page={backend:"text-v2",scope:"own-saved-originals",next:"1",end_exclusive:"18446744073709551615",items:[item]};
  assert.deepEqual(decodeNativeOriginalPage(page,"0",null,"9"),page);
  for(const patch of [{backend:"legacy"},{scope:"group"},{next:"0"},{next:"01"},{next:"18446744073709551616"},{extra:true}])assert.throws(()=>decodeNativeOriginalPage({...page,...patch},"0",null,"9"));
  for(const patch of [{channel:"8"},{ordinal:"1"},{status:"received"},{body:{kind:"create",text:"",reply_to:null}},{body:{kind:"future"}},{body:{...item.body,text:"\ud800"}}])assert.throws(()=>decodeNativeOriginalPage({...page,items:[{...item,...patch}]},"0",null,"9"));
  assert.throws(()=>decodeNativeOriginalPage(page,"0","2","9"));
+});
+
+test("reviewed history advances a filtered page and reads each exact body independently", async () => {
+  const target = { server: 1, channel: "9", context: "03".repeat(32) };
+  const cursor = "a".repeat(438);
+  const index = { backend: "text-v2", scope: "reviewed-archive-index", status: "current", ids: [], next: cursor };
+  const action = "be".repeat(32);
+  const body = { action, certainty: "proven", replyAllowed: false, text: "Recovered approved post" };
+  const calls: Record<string, unknown>[] = [];
+  const invoke = async (_command: string, args: Record<string, unknown>) => {
+    calls.push(args);
+    if (args.reviewedAfter === null) return index;
+    if (args.reviewedAfter === cursor) return { ...index, ids: [action], next: null };
+    assert.equal(args.archivedAction, action);
+    return { backend: "text-v2", scope: "received-archive", item: body };
+  };
+  const first = await readNativeReviewedArchive(invoke, target, () => true, null);
+  assert.equal(first?.next, cursor);
+  assert.deepEqual(first?.items, []);
+  const next = await readNativeReviewedArchive(invoke, target, () => true, cursor);
+  assert.deepEqual(next?.items, [body]);
+  assert.equal(next?.next, null);
+  assert.equal(calls.length, 3);
+  await assert.rejects(readNativeReviewedArchive(async () => ({ ...index, ids: [action, action] }), target, () => true, null));
+  await assert.rejects(readNativeReviewedArchive(async () => ({ ...index, status: "stale" }), target, () => true, null));
+  const stale = await readNativeReviewedArchive(async () => ({ ...index, status: "stale", next: null }), target, () => true, cursor);
+  assert.equal(stale?.status, "stale");
+});
+
+test("held review pages advance across an unavailable window and reject stale or mixed results", async () => {
+  const target = { server: 1, channel: "9", context: "03".repeat(32) };
+  const cursor = "04".repeat(32);
+  const reply = { backend: "text-v2", scope: "selected-held-posts", next: cursor, items: [], unavailable: 2 };
+  const first = await readNativeHeldPosts(async (command, args) => {
+    assert.equal(command, "get_message_page");
+    assert.deepEqual(args, { server: 1, channel: "9", expectedContext: target.context, heldAfter: null, limit: 2 });
+    return reply;
+  }, target, null, () => true);
+  assert.deepEqual(first, { items: [], next: cursor, unavailable: 2 });
+  await assert.rejects(readNativeHeldPosts(async () => reply, target, cursor, () => true));
+  await assert.rejects(readNativeHeldPosts(async () => ({ ...reply, items: null }), target, null, () => true));
+  const held = { caseId: cursor, action: item.action, signer: item.signer, body: item.body,
+    admission: "05".repeat(32), originalDigest: "06".repeat(32), removalHeader: "07".repeat(32), removalEpoch: "3",
+    decision: { status: "undecided" } };
+  const second = { ...reply, next: null, items: [held], unavailable: 0 };
+  assert.deepEqual(await readNativeHeldPosts(async () => second, target, cursor, () => true),
+    { next: null, items: [held], unavailable: 0 });
+  await assert.rejects(readNativeHeldPosts(async () => ({ ...second, items: [held, held] }), target, cursor, () => true));
+  const selected = { ...held, decision: { status: "selected", choice: "approve",
+    decisionBodyId: "0a".repeat(32), streamEntryId: "0b".repeat(32) } };
+  assert.deepEqual(await readNativeHeldPosts(async () => ({ ...second, items: [selected] }), target, cursor, () => true),
+    { next: null, items: [selected], unavailable: 0 });
+  await assert.rejects(readNativeHeldPosts(async () => ({ ...second, items: [
+    { ...selected, decision: { ...selected.decision, decisionBodyId: "0".repeat(64) } },
+  ] }), target, cursor, () => true));
+  let current = true;
+  assert.equal(await readNativeHeldPosts(async () => {
+    current = false;
+    return second;
+  }, target, cursor, () => current), null);
+});
+test("removed-post device checks accept bounded counts and exact historical membership IDs", async () => {
+  const target = { server: 1, channel: "9", context: "03".repeat(32) };
+  const removal = { admission: "04".repeat(32), epoch: "3", fingerprint: "05".repeat(8) };
+  assert.deepEqual(decodeNativeReviewRemovals([removal]), [removal]);
+  for (const invalid of [[removal, removal], [{ ...removal, epoch: "0" }],
+    [{ ...removal, admission: "00".repeat(32) }], [{ ...removal, fingerprint: "05" }],
+    Array.from({ length: 65 }, () => removal)]) {
+    assert.throws(() => decodeNativeReviewRemovals(invalid));
+  }
+  const contact = "c2".repeat(242);
+  const reply = { complete: true, held: 1, alreadyInHistory: 2, unavailable: 0 };
+  assert.deepEqual(await checkNativeRemovedPosts(async (command, args) => {
+    assert.equal(command, "check_native_chat_removed_posts");
+    assert.deepEqual(args, { server: 1, expectedContext: target.context, expectedAdmission: removal.admission, contact });
+    return reply;
+  }, target, removal.admission, contact, () => true), reply);
+  for (const invalid of [{ ...reply, unavailable: 1 }, { ...reply, held: -1 },
+    { ...reply, held: 2048 }, { ...reply, held: 0.5 }, { ...reply, original: "unsolicited" }]) {
+    await assert.rejects(checkNativeRemovedPosts(async () => invalid, target, removal.admission, contact, () => true));
+  }
+  assert.equal(await checkNativeRemovedPosts(async () => assert.fail("retired view"),
+    target, removal.admission, contact, () => false), null);
 });
 test("empty filtered pages advance the context cursor and reuse the exact first end",async()=>{
  const requests:Record<string,unknown>[]=[];

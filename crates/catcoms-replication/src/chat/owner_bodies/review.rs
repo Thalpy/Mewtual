@@ -13,6 +13,11 @@ pub const MAX_REVIEW_BODY_BYTES: usize =
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ReviewCaseId([u8; 32]);
 impl ReviewCaseId {
+    /// Stable semantic case identity. Exact byte custody is checked separately.
+    pub fn from_target_data(target: &AcceptanceRecord) -> Self {
+        Self(hash(CASE_DOMAIN, &target.encode()))
+    }
+
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -28,20 +33,32 @@ pub enum ReviewDecision {
     Reopen,
 }
 impl ReviewDecision {
-    fn tag(self) -> u8 {
+    pub(super) fn tag(self) -> u8 {
         match self {
             Self::Approve => 1,
             Self::Reject => 2,
             Self::Reopen => 3,
         }
     }
-    fn from_tag(tag: u8) -> Result<Self, ChatError> {
+    pub(super) fn from_tag(tag: u8) -> Result<Self, ChatError> {
         match tag {
             1 => Ok(Self::Approve),
             2 => Ok(Self::Reject),
             3 => Ok(Self::Reopen),
             _ => Err(ChatError::Malformed),
         }
+    }
+
+    pub(super) fn require_transition(self, previous: Option<Self>) -> Result<(), ChatError> {
+        let allowed = match previous {
+            None | Some(Self::Reopen) => matches!(self, Self::Approve | Self::Reject),
+            Some(Self::Reject) => self == Self::Reopen,
+            Some(Self::Approve) => false,
+        };
+        if !allowed {
+            return Err(ChatError::Dependency);
+        }
+        Ok(())
     }
 }
 
@@ -90,7 +107,7 @@ impl ReviewDecisionBody {
         body_id(&self.encode())
     }
     pub fn case_id(&self) -> ReviewCaseId {
-        ReviewCaseId(hash(CASE_DOMAIN, &self.spec.target.encode()))
+        ReviewCaseId::from_target_data(&self.spec.target)
     }
     /// Strict action binding only, with the exact same limitations as AcceptanceRecord:
     /// historical ordinary/dependency rights and original Profile/Admission need verification.
@@ -113,21 +130,21 @@ impl ReviewDecisionBody {
     /// active governor must reject a stale Reject after an approval and any initial rejection
     /// of a known already-finalized action. Approval never has a rejection/reopen successor.
     pub fn verify_new_transition_from(&self, previous: Option<&Self>) -> Result<(), ChatError> {
+        self.verify_transition(previous.map(|previous| (previous, previous.id())))
+    }
+
+    pub(super) fn verify_transition(
+        &self,
+        previous: Option<(&Self, OwnerBodyId)>,
+    ) -> Result<(), ChatError> {
         match (previous, self.spec.previous) {
-            (None, None) if self.spec.decision != ReviewDecision::Reopen => Ok(()),
-            (Some(previous), Some(id))
-                if previous.id() == id
-                    && previous.case_id() == self.case_id()
-                    && matches!(
-                        (previous.spec.decision, self.spec.decision),
-                        (ReviewDecision::Reject, ReviewDecision::Reopen)
-                            | (
-                                ReviewDecision::Reopen,
-                                ReviewDecision::Approve | ReviewDecision::Reject
-                            )
-                    ) =>
+            (None, None) => self.spec.decision.require_transition(None),
+            (Some((previous, selected)), Some(id))
+                if selected == id && previous.case_id() == self.case_id() =>
             {
-                Ok(())
+                self.spec
+                    .decision
+                    .require_transition(Some(previous.spec.decision))
             }
             _ => Err(ChatError::Dependency),
         }

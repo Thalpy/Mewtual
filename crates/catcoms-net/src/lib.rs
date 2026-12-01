@@ -89,10 +89,12 @@ use catcoms_rt::{
     ProtocolId, RendezvousRegistration, RequestCancellation, Responder, SharedRequestKeepalive,
     SystemClock, Topic, TransportError, TransportEvent, CHAT_V2_DEPENDENCY_KIND,
     CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES, CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES,
-    CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
-    CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES, CHAT_V2_JOIN_KIND, CHAT_V2_JOIN_REQUEST_MAX_BYTES,
-    CHAT_V2_JOIN_RESPONSE_MAX_BYTES, FILE_BRIDGE_KIND, FILE_SERVICE_REQUEST_MAX_BYTES,
-    FILE_SERVICE_RESPONSE_MAX_BYTES, FILE_SOURCE_KIND, MAX_PEER_DIAL_BATCH,
+    CHAT_V2_DISCOVERY_KIND, CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES,
+    CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES, CHAT_V2_GOVERNING_KIND,
+    CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES, CHAT_V2_JOIN_KIND,
+    CHAT_V2_JOIN_REQUEST_MAX_BYTES, CHAT_V2_JOIN_RESPONSE_MAX_BYTES, FILE_BRIDGE_KIND,
+    FILE_SERVICE_REQUEST_MAX_BYTES, FILE_SERVICE_RESPONSE_MAX_BYTES, FILE_SOURCE_KIND,
+    MAX_PEER_DIAL_BATCH,
 };
 use futures::stream::FuturesUnordered;
 use futures::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, StreamExt};
@@ -124,6 +126,7 @@ mod event_dispatch;
 mod native_chat_join;
 pub use native_chat_join::{
     NativeChatIngressAttachRefusal, NativeChatJoinIngress, NativeChatJoinRequests,
+    NativeChatPendingCredit, NativeChatPendingRequest, NATIVE_CHAT_GOVERNING_BATCH,
 };
 mod native_chat_members;
 pub use native_chat_members::{
@@ -132,9 +135,10 @@ pub use native_chat_members::{
 };
 mod native_chat_member_dependencies;
 pub use native_chat_member_dependencies::{
+    NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatGoverningExchange,
     NativeChatMemberDependencies, NativeChatMemberDependencyExchange,
     NativeChatMemberDependencyIncoming, NativeChatMemberDependencyObservation,
-    NativeChatMemberDependencyRequests,
+    NativeChatMemberDependencyRequests, NativeChatMemberInventoryExchange,
 };
 mod publication;
 
@@ -464,6 +468,10 @@ impl BytesCodec {
             Some(CHAT_V2_GOVERNING_KIND) => (
                 CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
                 CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
+            ),
+            Some(CHAT_V2_DISCOVERY_KIND) => (
+                CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES,
+                CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,
             ),
             _ => (MAX_FRAME, MAX_FRAME),
         };
@@ -1130,8 +1138,8 @@ fn forget_connection_path(
 }
 
 /// Mirror the path ledger's authoritative final-close healing for address-bearing route state.
-fn forget_authenticated_routes(
-    routes: &mut HashMap<(libp2p::PeerId, ConnectionId), AuthenticatedDialRoute>,
+fn forget_authenticated_routes<T>(
+    routes: &mut HashMap<(libp2p::PeerId, ConnectionId), T>,
     peer: libp2p::PeerId,
     connection: ConnectionId,
     remaining: u32,
@@ -1392,6 +1400,7 @@ enum Command {
         data: Bytes,
         cancellation: Option<RequestCancellation>,
         reply: oneshot::Sender<Result<Bytes, TransportError>>,
+        native_join_timing: Option<oneshot::Sender<Duration>>,
     },
     /// Send a request whose reply nobody is waiting for (see [`catcoms_rt::MeshTransport::notify`]).
     /// No `pending_req` entry is registered, so the outcome is logged here and goes nowhere else.
@@ -1420,6 +1429,16 @@ enum Command {
         /// actor either suppresses the endpoint or commits it at socket submission.
         permit: Option<catcoms_rt::BoxedDialPermit>,
         reply: Option<oneshot::Sender<catcoms_rt::DialSubmission>>,
+    },
+    CheckAuthenticatedDirectRoute {
+        peer: PeerId,
+        address: String,
+        reply: oneshot::Sender<Option<catcoms_rt::ConnectionLease>>,
+    },
+    ObserveAuthenticatedDirectConnection {
+        peer: PeerId,
+        address: String,
+        reply: oneshot::Sender<Option<AuthenticatedDirectConnection>>,
     },
     /// A reciprocal-repair batch whose direct routes must all terminate at `peer`.
     /// Validation happens inside the actor, immediately before the ordinary dial gate, so an
@@ -3667,6 +3686,27 @@ struct PendingRequest {
     /// One opaque number and a length turn that into a reading.
     kind: Option<u8>,
     bytes: usize,
+    native_join_timing: Option<PendingNativeJoinTiming>,
+}
+
+struct PendingNativeJoinTiming {
+    admitted_ms: u64,
+    no_response: oneshot::Sender<Duration>,
+}
+
+impl PendingNativeJoinTiming {
+    fn admitted(no_response: oneshot::Sender<Duration>, clock: &impl Clock) -> Self {
+        Self {
+            admitted_ms: clock.monotonic_ms(),
+            no_response,
+        }
+    }
+
+    fn complete_no_response(self, terminal_ms: u64) {
+        let _ = self.no_response.send(Duration::from_millis(
+            terminal_ms.saturating_sub(self.admitted_ms),
+        ));
+    }
 }
 
 struct Actor {
@@ -3679,6 +3719,7 @@ struct Actor {
     native_chat_join: Option<Arc<native_chat_join::Slot>>,
     native_chat_dependencies: Option<Arc<native_chat_join::Slot>>,
     native_chat_governing: Option<Arc<native_chat_join::Slot>>,
+    native_chat_discovery: Option<(Arc<native_chat_join::Slot>, Arc<event_dispatch::Budget>)>,
     native_member_gossip: Option<native_chat_members::Registration>,
     delivery: event_dispatch::Dispatcher,
     delivery_budget: Arc<event_dispatch::Budget>,
@@ -3801,6 +3842,8 @@ struct Actor {
     /// Exact authenticated dial endpoints, keyed by physical connection so a close removes only
     /// its own route while a simultaneous TCP/QUIC or DCUtR connection survives.
     authenticated_routes: HashMap<(libp2p::PeerId, ConnectionId), AuthenticatedDialRoute>,
+    // Only sockets actually observed by a standing-consent command get an owner.
+    reviewed_direct_connections: HashMap<(libp2p::PeerId, ConnectionId), Arc<()>>,
     /// The newest bounded outbound Noise successes, retained across close edges for this process.
     authenticated_route_evidence: VecDeque<AuthenticatedDialRoute>,
     /// Peers **this node's own configuration** named as infrastructure or as a bootstrap: the
@@ -4483,6 +4526,7 @@ impl Actor {
                                     _keepalive: keepalive,
                                     kind: data.first().copied(),
                                     bytes: data.len(),
+                                    native_join_timing: None,
                                 },
                             );
                         }
@@ -4498,6 +4542,7 @@ impl Actor {
                 data,
                 cancellation,
                 reply,
+                native_join_timing,
             } => {
                 if reply.is_closed()
                     || cancellation
@@ -4520,6 +4565,9 @@ impl Actor {
                 match live {
                     Some(libp2p_peer) => {
                         tracing::debug!(peer = %libp2p_peer, bytes = data.len(), "send connected-only request");
+                        let native_join_timing = native_join_timing.map(|terminal| {
+                            PendingNativeJoinTiming::admitted(terminal, &SystemClock)
+                        });
                         let id = self
                             .swarm
                             .behaviour_mut()
@@ -4532,6 +4580,7 @@ impl Actor {
                                 _keepalive: keepalive,
                                 kind: data.first().copied(),
                                 bytes: data.len(),
+                                native_join_timing,
                             },
                         );
                     }
@@ -4604,6 +4653,7 @@ impl Actor {
                         _keepalive: cancellation.keepalive(),
                         kind: data.first().copied(),
                         bytes: data.len(),
+                        native_join_timing: None,
                     },
                 );
                 let _ = reply.send(Ok(()));
@@ -4627,6 +4677,46 @@ impl Actor {
                 if let Some(reply) = reply {
                     let _ = reply.send(outcome);
                 }
+            }
+            Command::CheckAuthenticatedDirectRoute {
+                peer,
+                address,
+                reply,
+            } => {
+                let connected = self
+                    .authenticated_routes
+                    .values()
+                    .any(|route| route.peer == peer && route.address == address);
+                let lease = connected
+                    .then(|| connection_leases::current(&self.connection_leases.table, peer))
+                    .flatten();
+                let _ = reply.send(lease);
+            }
+            Command::ObserveAuthenticatedDirectConnection {
+                peer,
+                address,
+                reply,
+            } => {
+                if reply.is_closed() {
+                    return;
+                }
+                let connection = self
+                    .authenticated_routes
+                    .iter()
+                    .find(|(_, route)| route.peer == peer && route.address == address)
+                    .map(|(key, _)| *key);
+                let observed = connection.and_then(|connection| {
+                    let peer = connection_leases::current(&self.connection_leases.table, peer)?;
+                    let route = self
+                        .reviewed_direct_connections
+                        .entry(connection)
+                        .or_insert_with(|| Arc::new(()));
+                    Some(AuthenticatedDirectConnection {
+                        peer,
+                        route: Arc::downgrade(route),
+                    })
+                });
+                let _ = reply.send(observed);
             }
             Command::DialPeerBatch {
                 peer,
@@ -5354,6 +5444,12 @@ impl Actor {
                 ..
             } => {
                 let previous_paths = active_connection_paths(&self.connection_paths, peer_id);
+                forget_authenticated_routes(
+                    &mut self.reviewed_direct_connections,
+                    peer_id,
+                    connection_id,
+                    num_established,
+                );
                 forget_and_publish_authenticated_routes(
                     &mut self.authenticated_routes,
                     &self.authenticated_route_tx,
@@ -5397,10 +5493,7 @@ impl Actor {
                 propagation_source,
                 ..
             })) => {
-                let from = message
-                    .source
-                    .map(|s| to_peer(&s))
-                    .unwrap_or_else(|| to_peer(&propagation_source));
+                let publisher = message.source.map(|s| to_peer(&s));
                 let topic = from_topic_hash(&message.topic);
                 tracing::trace!(bytes = message.data.len(), "gossip received");
                 let carrier = to_peer(&propagation_source);
@@ -5412,7 +5505,7 @@ impl Actor {
                     let connection =
                         connection_leases::current(&self.connection_leases.table, carrier)
                             .map(|connection| (carrier, connection));
-                    registered.deliver(from, message.data, connection, &self.delivery_budget);
+                    registered.deliver(publisher, message.data, connection, &self.delivery_budget);
                     return;
                 }
                 if let (Some(ingress), Some(credit)) = (
@@ -5422,7 +5515,7 @@ impl Actor {
                     self.delivery.queue(
                         TransportEvent::Gossip {
                             topic,
-                            from,
+                            from: publisher.unwrap_or(carrier),
                             data: event_dispatch::charged_bytes(Bytes::from(message.data), credit),
                         },
                         carrier,
@@ -5461,33 +5554,75 @@ impl Actor {
                             Some(self.native_chat_dependencies.as_deref())
                         }
                         Some(CHAT_V2_GOVERNING_KIND) => Some(self.native_chat_governing.as_deref()),
+                        Some(CHAT_V2_DISCOVERY_KIND) => Some(
+                            self.native_chat_discovery
+                                .as_ref()
+                                .map(|(slot, _)| slot.as_ref()),
+                        ),
                         _ => None,
                     };
                     let (native_slot, service) = if let Some(dedicated) = dedicated {
-                        let Some((permit, authority)) =
-                            dedicated.and_then(native_chat_join::try_reserve)
-                        else {
-                            return;
+                        let reserved = dedicated
+                            .ok_or(native_chat_join::ReserveRefusal::Unattached)
+                            .and_then(|slot| {
+                                native_chat_join::try_reserve(
+                                    slot,
+                                    ProtocolId(RR_PROTOCOL),
+                                    &request,
+                                )
+                            });
+                        let (permit, authority) = match reserved {
+                            Ok(reserved) => reserved,
+                            Err(_reason) => {
+                                #[cfg(feature = "native-chat-test-hooks")]
+                                if kind == Some(CHAT_V2_GOVERNING_KIND) {
+                                    eprintln!(
+                                        "native governing ingress refused {from:?}: {_reason:?}"
+                                    );
+                                } else if kind == Some(CHAT_V2_JOIN_KIND) {
+                                    eprintln!("native Join ingress refused: {_reason:?}");
+                                }
+                                return;
+                            }
                         };
                         (Some(permit), Some(authority))
                     } else {
                         (None, None)
                     };
-                    let Some(credit) =
-                        self.delivery_budget
-                            .charge_request(request.len(), from, kind)
-                    else {
+                    let budget = if kind == Some(CHAT_V2_DISCOVERY_KIND) {
+                        let Some((_, budget)) = &self.native_chat_discovery else {
+                            return;
+                        };
+                        budget
+                    } else {
+                        &self.delivery_budget
+                    };
+                    let Some(credit) = budget.charge_request(request.len(), from, kind) else {
+                        drop((native_slot, service));
+                        #[cfg(feature = "native-chat-test-hooks")]
+                        if kind == Some(CHAT_V2_GOVERNING_KIND) {
+                            eprintln!(
+                                "native governing ingress lacked delivery credit for {from:?}"
+                            );
+                        } else if kind == Some(CHAT_V2_JOIN_KIND) {
+                            eprintln!("native Join ingress lacked delivery credit");
+                        }
                         tracing::trace!(?from, kind = ?request.first(), bytes = request.len(),
                             "inbound request refused before application delivery");
                         return;
                     };
                     let (authority, terminal) =
                         event_dispatch::IngressAuthority::new(ingress.clone(), service);
-                    let (responder, rx) = Responder::channel_owned(
-                        credit.clone(),
-                        authority.clone(),
-                        self.delivery_budget.clone(),
-                    );
+                    let (responder, rx) =
+                        Responder::channel_owned(credit.clone(), authority.clone(), budget.clone());
+                    let responder = if matches!(
+                        kind,
+                        Some(CHAT_V2_JOIN_KIND | CHAT_V2_DEPENDENCY_KIND | CHAT_V2_DISCOVERY_KIND)
+                    ) {
+                        responder.with_original_connection(ingress.clone())
+                    } else {
+                        responder
+                    };
                     let event = TransportEvent::Request {
                         from,
                         proto: ProtocolId(RR_PROTOCOL),
@@ -5495,7 +5630,7 @@ impl Actor {
                         responder,
                     };
                     if let Some(permit) = native_slot {
-                        drop(permit.send(event));
+                        permit.send(event);
                     } else if !self.delivery.queue(event, from, ingress) {
                         return;
                     }
@@ -5523,8 +5658,19 @@ impl Actor {
                     response,
                 } => {
                     if let Some(pending) = self.pending_req.remove(&request_id) {
+                        #[cfg(feature = "native-chat-test-hooks")]
+                        let observed = pending
+                            .native_join_timing
+                            .as_ref()
+                            .map(|_| SystemClock.monotonic_ms());
                         if let Some(reply) = pending.reply {
                             let _ = reply.send(Ok(Bytes::from(response)));
+                        }
+                        #[cfg(feature = "native-chat-test-hooks")]
+                        if let Some(at) = observed {
+                            eprintln!(
+                                "native Join client actor observed the pending reply at {at} ms"
+                            );
                         }
                     }
                 }
@@ -5562,6 +5708,10 @@ impl Actor {
                 // request failed is as load-bearing as why, and a bare peer+reason line cannot
                 // separate a bulk transfer from a control round on the same connection.
                 let pending = self.pending_req.remove(&request_id);
+                let terminal_ms = pending
+                    .as_ref()
+                    .filter(|entry| entry.native_join_timing.is_some())
+                    .map(|_| SystemClock.monotonic_ms());
                 tracing::warn!(
                     peer = %peer,
                     error = %error,
@@ -5569,8 +5719,10 @@ impl Actor {
                     request_bytes = ?pending.as_ref().map(|entry| entry.bytes),
                     "outbound request failed"
                 );
-                if let Some(reply) = pending.and_then(|pending| pending.reply) {
-                    let _ = reply.send(Err(match error {
+                if let Some((reply, timing)) = pending
+                    .and_then(|entry| entry.reply.map(|reply| (reply, entry.native_join_timing)))
+                {
+                    let error = match error {
                         request_response::OutboundFailure::Timeout => {
                             TransportError::Timeout(to_peer(&peer))
                         }
@@ -5582,7 +5734,13 @@ impl Actor {
                         // "no response" is the honest description, and unlike `Closed` it does not
                         // claim this node's own transport went down.
                         _ => TransportError::NoResponse,
-                    }));
+                    };
+                    if let (TransportError::NoResponse, Some((timing, terminal_ms))) =
+                        (&error, timing.zip(terminal_ms))
+                    {
+                        timing.complete_no_response(terminal_ms);
+                    }
+                    let _ = reply.send(Err(error));
                 }
             }
             // DCUtR hole-punch result. On success the relayed link has been upgraded
@@ -5855,7 +6013,11 @@ pub struct MeshService {
     native_chat_join: Option<NativeChatJoinIngress>,
     native_chat_dependencies: Option<NativeChatJoinIngress>,
     native_chat_governing: Option<NativeChatJoinIngress>,
+    native_chat_discovery: Option<NativeChatJoinIngress>,
     native_chat_dependency_outbound: Option<Arc<Semaphore>>,
+    native_chat_inventory_outbound: Option<Arc<Semaphore>>,
+    native_chat_governing_outbound: Option<Arc<Semaphore>>,
+    native_chat_discovery_outbound: Option<Arc<Semaphore>>,
     native_member_gossip_slot: Option<Arc<Semaphore>>,
     #[cfg(test)]
     test_event_tx: mpsc::Sender<TransportEvent>,
@@ -5892,10 +6054,74 @@ pub struct MeshConnectionDial {
     leases: std::sync::Weak<std::sync::Mutex<HashMap<PeerId, catcoms_rt::ConnectionLease>>>,
 }
 
+/// Non-owning proof of one live, exact authenticated outbound socket.
+/// A sibling inbound or replacement connection cannot keep it live.
+pub struct AuthenticatedDirectConnection {
+    peer: catcoms_rt::ConnectionLease,
+    route: std::sync::Weak<()>,
+}
+
+catcoms_rt::redacted_debug! {
+    AuthenticatedDirectConnection;
+}
+
+impl AuthenticatedDirectConnection {
+    pub fn is_live(&self) -> bool {
+        self.route.strong_count() != 0 && self.peer.is_live()
+    }
+}
+
 impl MeshConnectionDial {
     pub fn connection_lease(&self, peer: PeerId) -> Option<catcoms_rt::ConnectionLease> {
         let leases = self.leases.upgrade()?;
         connection_leases::current(&leases, peer)
+    }
+
+    /// Prove only the requested canonical numeric route. An authenticated
+    /// inbound lease alone cannot prove a reusable address to dial.
+    pub async fn authenticated_direct_route(
+        &self,
+        peer: PeerId,
+        address: &str,
+    ) -> Result<Option<catcoms_rt::ConnectionLease>, TransportError> {
+        if address.len() > 256 {
+            return Err(TransportError::InvalidDialBatch);
+        }
+        let commands = self.commands.upgrade().ok_or(TransportError::Closed)?;
+        let (reply, answer) = oneshot::channel();
+        commands
+            .send(Command::CheckAuthenticatedDirectRoute {
+                peer,
+                address: address.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        drop(commands);
+        answer.await.map_err(|_| TransportError::Closed)
+    }
+
+    /// Observe the exact outbound connection, independently of aggregate peer liveness.
+    pub async fn observe_authenticated_direct_connection(
+        &self,
+        peer: PeerId,
+        address: &str,
+    ) -> Result<Option<AuthenticatedDirectConnection>, TransportError> {
+        if address.len() > 256 {
+            return Err(TransportError::InvalidDialBatch);
+        }
+        let commands = self.commands.upgrade().ok_or(TransportError::Closed)?;
+        let (reply, answer) = oneshot::channel();
+        commands
+            .send(Command::ObserveAuthenticatedDirectConnection {
+                peer,
+                address: address.to_owned(),
+                reply,
+            })
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        drop(commands);
+        answer.await.map_err(|_| TransportError::Closed)
     }
 
     pub async fn dial_permit(
@@ -5963,6 +6189,76 @@ impl std::fmt::Debug for Command {
 }
 
 impl MeshService {
+    /// Send a native Join on the exact connected-only lane. If the actor
+    /// reports NoResponse, also report the time between its admission and
+    /// observing that terminal event. Local command-queue time is excluded.
+    pub async fn request_native_chat_join_connected(
+        &self,
+        peer: PeerId,
+        data: Bytes,
+        cancellation: RequestCancellation,
+    ) -> (Result<Bytes, TransportError>, Option<Duration>) {
+        self.request_native_chat_join_with_observer(peer, data, cancellation.clone(), cancellation)
+            .await
+    }
+
+    /// Send the same native Join with separate admission and observation.
+    /// Expiring admission fences queued sends. The original observer may
+    /// still wait for the actor to remove a request that actually went out.
+    pub async fn request_native_chat_join_with_observer(
+        &self,
+        peer: PeerId,
+        data: Bytes,
+        admission: RequestCancellation,
+        observation: RequestCancellation,
+    ) -> (Result<Bytes, TransportError>, Option<Duration>) {
+        if data.first() != Some(&CHAT_V2_JOIN_KIND)
+            || data.len() > catcoms_rt::CHAT_V2_JOIN_REQUEST_MAX_BYTES
+        {
+            return (Err(TransportError::NoResponse), None);
+        }
+        let (timing, mut terminal_timing) = oneshot::channel();
+        let result = self
+            .request_connected_wait(peer, data, admission, Some(observation), Some(timing))
+            .await;
+        let elapsed = if matches!(&result, Err(TransportError::NoResponse)) {
+            terminal_timing.try_recv().ok()
+        } else {
+            None
+        };
+        (result, elapsed)
+    }
+
+    async fn request_connected_wait(
+        &self,
+        peer: PeerId,
+        data: Bytes,
+        admission: RequestCancellation,
+        observation: Option<RequestCancellation>,
+        native_join_timing: Option<oneshot::Sender<Duration>>,
+    ) -> Result<Bytes, TransportError> {
+        if admission.is_cancelled() {
+            return Err(TransportError::Cancelled);
+        }
+        let mut observation = observation.unwrap_or_else(|| admission.clone());
+        let (reply, rx) = oneshot::channel();
+        self.cmd_tx
+            .send(Command::RequestConnected {
+                peer,
+                data,
+                cancellation: Some(admission),
+                reply,
+                native_join_timing,
+            })
+            .await
+            .map_err(|_| TransportError::Closed)?;
+        tokio::select! {
+            biased;
+            _ = observation.cancelled() => Err(TransportError::Cancelled),
+            result = rx => result.map_err(|_| TransportError::Closed)?,
+        }
+    }
+
     /// Spawn the actor for an already-built (listening/dialing) swarm.
     pub fn spawn(swarm: Swarm<MeshBehaviour>) -> Self {
         Self::spawn_protecting(swarm, Vec::new(), false)
@@ -6001,11 +6297,20 @@ impl MeshService {
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
         let governing_slot = native
             .as_ref()
-            .map(|_| Arc::new(native_chat_join::Slot::default()));
+            .map(|_| Arc::new(native_chat_join::Slot::governing()));
         let native_chat_governing = governing_slot
             .as_ref()
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
+        let discovery_slot = native
+            .as_ref()
+            .map(|_| Arc::new(native_chat_join::Slot::default()));
+        let native_chat_discovery = discovery_slot
+            .as_ref()
+            .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
         let native_chat_dependency_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
+        let native_chat_inventory_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
+        let native_chat_governing_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
+        let native_chat_discovery_outbound = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         let native_member_gossip_slot = native.as_ref().map(|_| Arc::new(Semaphore::new(1)));
         #[cfg(test)]
         let test_event_tx = event_tx.clone();
@@ -6047,6 +6352,8 @@ impl MeshService {
             native_chat_join: join_slot,
             native_chat_dependencies: dependency_slot,
             native_chat_governing: governing_slot,
+            native_chat_discovery: discovery_slot
+                .map(|slot| (slot, event_dispatch::Budget::native_discovery())),
             native_member_gossip: None,
             delivery: event_dispatch::Dispatcher::default(),
             delivery_budget: delivery_budget.clone(),
@@ -6104,6 +6411,7 @@ impl MeshService {
             pending_infra_dials,
             connection_paths: HashMap::new(),
             authenticated_routes: HashMap::new(),
+            reviewed_direct_connections: HashMap::new(),
             authenticated_route_evidence: VecDeque::new(),
             protected,
         };
@@ -6123,7 +6431,11 @@ impl MeshService {
             native_chat_join,
             native_chat_dependencies,
             native_chat_governing,
+            native_chat_discovery,
             native_chat_dependency_outbound,
+            native_chat_inventory_outbound,
+            native_chat_governing_outbound,
+            native_chat_discovery_outbound,
             native_member_gossip_slot,
             #[cfg(test)]
             test_event_tx,
@@ -6165,6 +6477,21 @@ impl MeshService {
             commands: self.cmd_tx.downgrade(),
             connections: Arc::downgrade(&self.connection_leases),
             outbound: Arc::downgrade(self.native_chat_dependency_outbound.as_ref()?),
+            inventory_outbound: Arc::downgrade(self.native_chat_inventory_outbound.as_ref()?),
+            governing_outbound: Arc::downgrade(self.native_chat_governing_outbound.as_ref()?),
+            local: self.local,
+        })
+    }
+
+    /// Capture discovery only from this original native TCP actor. This
+    /// capability cannot dial or authorize a member's history.
+    pub fn native_chat_discovery(&self) -> Option<NativeChatDiscovery> {
+        Some(NativeChatDiscovery {
+            ingress: self.native_chat_discovery.clone()?,
+            commands: self.cmd_tx.downgrade(),
+            connections: Arc::downgrade(&self.connection_leases),
+            snapshots: self.connection_snapshot_rx.clone(),
+            outbound: Arc::downgrade(self.native_chat_discovery_outbound.as_ref()?),
             local: self.local,
         })
     }
@@ -6739,6 +7066,7 @@ impl MeshHandle {
                 data,
                 cancellation: None,
                 reply,
+                native_join_timing: None,
             })
             .await
             .map_err(|_| TransportError::Closed)?;
@@ -6895,6 +7223,7 @@ impl MeshTransport for MeshService {
                 data,
                 cancellation: None,
                 reply,
+                native_join_timing: None,
             })
             .await
             .map_err(|_| TransportError::Closed)?;
@@ -6906,26 +7235,10 @@ impl MeshTransport for MeshService {
         peer: PeerId,
         _proto: ProtocolId,
         data: Bytes,
-        mut cancellation: RequestCancellation,
+        cancellation: RequestCancellation,
     ) -> Result<Bytes, TransportError> {
-        if cancellation.is_cancelled() {
-            return Err(TransportError::Cancelled);
-        }
-        let (reply, rx) = oneshot::channel();
-        self.cmd_tx
-            .send(Command::RequestConnected {
-                peer,
-                data,
-                cancellation: Some(cancellation.clone()),
-                reply,
-            })
+        self.request_connected_wait(peer, data, cancellation, None, None)
             .await
-            .map_err(|_| TransportError::Closed)?;
-        tokio::select! {
-            biased;
-            _ = cancellation.cancelled() => Err(TransportError::Cancelled),
-            result = rx => result.map_err(|_| TransportError::Closed)?,
-        }
     }
 
     /// Queue the send and return; the only wait is for room in the actor's command channel.
@@ -8194,6 +8507,36 @@ mod tests {
     }
 
     #[test]
+    fn observed_direct_connection_retires_even_when_the_peer_lease_survives() {
+        let peer = libp2p_peer();
+        let aggregate = catcoms_rt::ConnectionLease::default();
+        let outgoing = ConnectionId::new_unchecked(1);
+        let alternate = ConnectionId::new_unchecked(2);
+        let mut owners = HashMap::from([
+            ((peer, outgoing), Arc::new(())),
+            ((peer, alternate), Arc::new(())),
+        ]);
+        let observe = |owners: &HashMap<_, _>, connection| AuthenticatedDirectConnection {
+            peer: aggregate.clone(),
+            route: Arc::downgrade(&owners[&(peer, connection)]),
+        };
+        let original = observe(&owners, outgoing);
+        let survivor = observe(&owners, alternate);
+        assert!(original.is_live());
+        forget_authenticated_routes(&mut owners, peer, outgoing, 1);
+        assert!(aggregate.is_live());
+        assert!(survivor.is_live());
+        assert!(!original.is_live());
+        // The replacement may reuse the same endpoint. Its ownership is new.
+        let replacement = ConnectionId::new_unchecked(3);
+        owners.insert((peer, replacement), Arc::new(()));
+        assert!(observe(&owners, replacement).is_live());
+        assert!(!original.is_live());
+        forget_authenticated_routes(&mut owners, peer, replacement, 0);
+        assert!(!survivor.is_live());
+    }
+
+    #[test]
     fn connection_path_ledger_handles_upgrades_duplicates_and_final_close() {
         let peer = libp2p_peer();
         let other = libp2p_peer();
@@ -9423,6 +9766,7 @@ mod tests {
                         RequestCancellation::new(cancelled, None)
                             .with_authority(Arc::new(RequestTestAuthority(native_signal))),
                     ),
+                    native_join_timing: None,
                 })
                 .await
                 .unwrap();

@@ -22,10 +22,20 @@ use catcoms_wire::{Decoder, Encoder, WireError};
 use zeroize::Zeroizing;
 
 pub(in crate::store::persistence) mod disk;
+pub(in crate::store) use disk::indexed::{
+    prepare_empty_indexed_history_head, verify_empty_indexed_history_head,
+    IndexedActionPage as SelectedSharedHistoryRelayPage,
+    IndexedActionPageError as SharedHistoryRelayPageError, INDEXED_HEAD_CAP, INDEXED_HEAD_NAME,
+    INDEXED_RANGES_HEAD_CAP,
+};
 mod replay;
-pub(in crate::store) use disk::{SharedHistoryActionPage, SharedHistoryActionQuery};
+pub(in crate::store) use disk::{
+    ArchiveRelayEntry, SelectedSharedHistoryAuditPage, SharedHistoryActionPage,
+    SharedHistoryActionQuery, SharedHistoryTargetSnapshot,
+};
 pub(in crate::store) use replay::{
-    SharedHistoryMessageSelection, SharedHistoryProjectionLease, SharedHistoryReplay,
+    SharedHistoryProjectionLease, SharedHistoryReplay, SharedHistoryReplayCredit,
+    SharedHistoryTargetSelection, ARCHIVED_LEDGER_LIMITS, ARCHIVED_PROJECTION_WORK,
 };
 
 const TAG: &[u8] = b"catcoms/private-chat-v2-shared-history-record/v1\0";
@@ -51,6 +61,7 @@ pub(in crate::store) const SHARED_HISTORY_RECORD_FEE: usize = 3 * MAX_ACTION_BYT
     + (MAX_ACTION_CHUNKS + 4) * MAX_PRIVATE_CHAT_PAGE_FRAME_BYTES
     + MAX_SHARED_HISTORY_BUNDLE
     + 16 * 1024;
+pub(in crate::store) const MAX_SHARED_HISTORY_RECORDS: usize = 2048;
 
 /// Stable member history address on this vault. The current Header, epoch,
 /// receiver device and sender Admission are outside this namespace identity.
@@ -65,7 +76,7 @@ pub(in crate::store) struct SharedHistoryScope {
 }
 
 impl SharedHistoryScope {
-    fn id(&self) -> [u8; 32] {
+    pub(in crate::store::persistence) fn id(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new_derive_key(SCOPE_DOMAIN);
         hash.update(&self.vault);
         hash.update(&self.group);

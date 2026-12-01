@@ -858,7 +858,9 @@ export function installVisualFixture(name: string): void {
   const transfers = new URLSearchParams(window.location.search).get("transfers") === "1";
   const pendingRecovery = new URLSearchParams(window.location.search).get("pending") === "oversized";
   const nativeMode = new URLSearchParams(window.location.search).get("nativeText");
-  const nativeText = nativeMode ? createVisualNativeTextFixture(nativeMode === "empty") : null;
+  const nativeText = nativeMode ? createVisualNativeTextFixture(
+    nativeMode === "empty", nativeMode === "joined", nativeMode === "departed",
+  ) : null;
   const uploads = studio ? createVisualFileUploads(ME.repeat(2)) : null;
   mockIPC(
     (command, payload) => {
@@ -874,7 +876,10 @@ export function installVisualFixture(name: string): void {
       // fonts and the next task so Svelte can flush its pending microtasks. Do not use
       // requestAnimationFrame here: screenshot browsers intentionally run in the background and
       // Chromium may throttle background frames indefinitely.
-      if (command === "get_moderation" || (nativeText && (command === "get_message_page" || (nativeMode === "empty" && command === "resume_session")))) {
+      const nativeViewLoaded = nativeText && (nativeMode === "empty" || nativeMode === "departed"
+        ? command === "resume_session"
+        : command === "get_message_page" && "archivedAction" in args);
+      if (command === "get_moderation" || nativeViewLoaded) {
         void document.fonts.ready.then(() => {
           setTimeout(() => {
             document.documentElement.dataset.visualReady = name;

@@ -201,53 +201,55 @@ async fn retain_delivery(
     (delivery, seed)
 }
 
-#[tokio::test]
-async fn studio_actor_owner_return_installs_both_classes_with_three_retained_previews() {
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        Box::pin(owner_return(Pressure::Ready)),
-    )
-    .await
-    .unwrap();
+fn run_owner_return(pressure: Pressure) {
+    // The combined debug fixture constructs several full actor and preview
+    // state machines. Give this fixture its own stack so a libtest worker's
+    // default size cannot abort the other tests in the process.
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    tokio::time::timeout(Duration::from_secs(90), Box::pin(owner_return(pressure)))
+                        .await
+                        .unwrap();
+                });
+        })
+        .unwrap()
+        .join()
+        .unwrap();
 }
 
-#[tokio::test]
-async fn studio_actor_owner_return_installs_both_classes_with_cancelled_preview_parser() {
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        Box::pin(owner_return(Pressure::Parser)),
-    )
-    .await
-    .unwrap();
+#[test]
+fn studio_actor_owner_return_installs_both_classes_with_three_retained_previews() {
+    run_owner_return(Pressure::Ready);
 }
 
-#[tokio::test]
-async fn studio_actor_owner_return_installs_both_classes_with_cancelled_preview_transport() {
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        Box::pin(owner_return(Pressure::Transport)),
-    )
-    .await
-    .unwrap();
+#[test]
+fn studio_actor_owner_return_installs_both_classes_with_cancelled_preview_parser() {
+    run_owner_return(Pressure::Parser);
+}
+
+#[test]
+fn studio_actor_owner_return_installs_both_classes_with_cancelled_preview_transport() {
+    run_owner_return(Pressure::Transport);
 }
 
 /// Deliberately drains production's global pools, so execute this diagnostic alone. It must not
 /// run beside other tests that intentionally exercise those pools. With the fixture injection
 /// removed, the ordinary "preview 0 never became ready" assertion detects the old interference.
-#[tokio::test]
+#[test]
 #[ignore = "run alone: intentionally occupies all process-global preparation permits"]
-async fn studio_actor_owner_return_survives_unrelated_process_pool_contention() {
+fn studio_actor_owner_return_survives_unrelated_process_pool_contention() {
     let (shared, preview) = crate::studio::StudioReceiver::default_preparation_pools_for_test();
     let _shared = shared.clone().try_acquire_many_owned(4).unwrap();
     let _preview = preview.clone().try_acquire_many_owned(3).unwrap();
     assert_eq!(shared.available_permits(), 0);
     assert_eq!(preview.available_permits(), 0);
-    tokio::time::timeout(
-        Duration::from_secs(90),
-        Box::pin(owner_return(Pressure::Ready)),
-    )
-    .await
-    .unwrap();
+    run_owner_return(Pressure::Ready);
     assert_eq!(shared.available_permits(), 0);
     assert_eq!(preview.available_permits(), 0);
 }

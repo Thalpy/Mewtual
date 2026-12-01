@@ -27,6 +27,7 @@ const OVERHEAD: usize = 1024;
 pub(super) enum RequestClass {
     Ordinary,
     Maintenance,
+    Governing,
 }
 impl RequestClass {
     fn for_kind(kind: Option<u8>) -> Self {
@@ -34,6 +35,7 @@ impl RequestClass {
             // Released MLS commit catch-up, PEX, role offer and member finalization. All four
             // share one owner: using several tags never multiplies a peer's reserved capacity.
             Some(2 | 4 | 12 | 26) => Self::Maintenance,
+            Some(CHAT_V2_GOVERNING_KIND) => Self::Governing,
             _ => Self::Ordinary,
         }
     }
@@ -41,12 +43,16 @@ impl RequestClass {
         match self {
             Self::Ordinary => 0,
             Self::Maintenance => 1,
+            Self::Governing => 2,
         }
     }
-    fn limit(self) -> usize {
+    fn has_capacity(self, &[ordinary, maintenance, governing]: &[usize; 3]) -> bool {
         match self {
-            Self::Ordinary => 2,
-            Self::Maintenance => 1,
+            Self::Ordinary => ordinary + governing < 2,
+            Self::Maintenance => maintenance == 0,
+            // A governing request still occupies one of the two ordinary
+            // credits. Hold this extra limit through actual lower retirement.
+            Self::Governing => governing == 0 && ordinary < 2,
         }
     }
 }
@@ -56,7 +62,7 @@ struct Counts {
     bytes: usize,
     records: usize,
     requests: usize,
-    peers: HashMap<PeerId, [usize; 2]>,
+    peers: HashMap<PeerId, [usize; 3]>,
 }
 #[derive(Default)]
 struct Pool(StdMutex<Counts>);
@@ -66,7 +72,31 @@ struct Pool(StdMutex<Counts>);
 pub(super) struct Budget {
     pool: Arc<Pool>,
     counts: StdMutex<Counts>,
+    limits: Limits,
 }
+
+/// Discovery retains its own physical request and response credits through
+/// the same lower ownership path as ordinary traffic. Its limits cannot
+/// take a slot, record or byte from the released delivery pool.
+struct Limits {
+    driver_bytes: usize,
+    process_bytes: usize,
+    driver_records: usize,
+    process_records: usize,
+    driver_requests: usize,
+    process_requests: usize,
+    response_max: usize,
+}
+
+const ORDINARY_LIMITS: Limits = Limits {
+    driver_bytes: DRIVER_BYTES,
+    process_bytes: PROCESS_BYTES,
+    driver_records: DRIVER_RECORDS,
+    process_records: PROCESS_RECORDS,
+    driver_requests: DRIVER_REQUESTS,
+    process_requests: PROCESS_REQUESTS,
+    response_max: MAX_FRAME,
+};
 pub(super) struct Credit {
     budget: Arc<Budget>,
     bytes: usize,
@@ -85,13 +115,15 @@ impl std::fmt::Debug for Credit {
 impl Budget {
     #[cfg(test)]
     pub(super) fn peer_counts(&self, peer: PeerId) -> [usize; 2] {
-        self.counts
+        let [ordinary, maintenance, governing] = self
+            .counts
             .lock()
             .unwrap()
             .peers
             .get(&peer)
             .copied()
-            .unwrap_or_default()
+            .unwrap_or_default();
+        [ordinary + governing, maintenance]
     }
     /// The first byte is only a capacity hint. Root still authenticates every request; a
     /// maintenance tag can never grant membership, a response or a protocol effect.
@@ -105,9 +137,30 @@ impl Budget {
     }
     pub(super) fn shared() -> Arc<Self> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        Self::shared_pool(&POOL, ORDINARY_LIMITS)
+    }
+
+    pub(super) fn native_discovery() -> Arc<Self> {
+        static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        Self::shared_pool(
+            &POOL,
+            Limits {
+                driver_bytes: 4 * 1024,
+                process_bytes: 32 * 1024,
+                driver_records: 2,
+                process_records: 16,
+                driver_requests: 1,
+                process_requests: 8,
+                response_max: CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,
+            },
+        )
+    }
+
+    fn shared_pool(pool: &OnceLock<Arc<Pool>>, limits: Limits) -> Arc<Self> {
         Arc::new(Self {
-            pool: POOL.get_or_init(|| Arc::new(Pool::default())).clone(),
+            pool: pool.get_or_init(|| Arc::new(Pool::default())).clone(),
             counts: StdMutex::new(Counts::default()),
+            limits,
         })
     }
     /// Count actual retained bytes and record/stream owners. Admission is atomic and callback-
@@ -121,19 +174,19 @@ impl Budget {
         let bytes = bytes.checked_add(OVERHEAD)?;
         let mut process = self.pool.0.lock().unwrap_or_else(|e| e.into_inner());
         let mut driver = self.counts.lock().unwrap_or_else(|e| e.into_inner());
-        if bytes > DRIVER_BYTES
-            || process.bytes > PROCESS_BYTES - bytes
-            || driver.bytes > DRIVER_BYTES - bytes
-            || driver.records >= DRIVER_RECORDS
-            || process.records >= PROCESS_RECORDS
+        let limits = &self.limits;
+        if bytes > limits.driver_bytes
+            || process.bytes > limits.process_bytes - bytes
+            || driver.bytes > limits.driver_bytes - bytes
+            || driver.records >= limits.driver_records
+            || process.records >= limits.process_records
             || peer.is_some_and(|(peer, class)| {
-                driver.requests >= DRIVER_REQUESTS
-                    || process.requests >= PROCESS_REQUESTS
+                driver.requests >= limits.driver_requests
+                    || process.requests >= limits.process_requests
                     || driver
                         .peers
                         .get(&peer)
-                        .map_or(0, |counts| counts[class.index()])
-                        >= class.limit()
+                        .is_some_and(|counts| !class.has_capacity(counts))
             })
         {
             let held_bytes = driver.bytes;
@@ -181,7 +234,7 @@ impl Budget {
 }
 impl catcoms_rt::ResponseBudget for Budget {
     fn retain(self: Arc<Self>, bytes: usize) -> Result<SharedRequestKeepalive, TransportError> {
-        if bytes > MAX_FRAME {
+        if bytes > self.limits.response_max {
             return Err(TransportError::NoResponse);
         }
         let peak = bytes.checked_mul(2).ok_or(TransportError::NoResponse)?;
@@ -203,7 +256,7 @@ impl Drop for Credit {
             driver.requests -= 1;
             let count = driver.peers.get_mut(&peer).expect("charged inbound peer");
             count[class.index()] -= 1;
-            if *count == [0; 2] {
+            if *count == [0; 3] {
                 driver.peers.remove(&peer);
             }
         }
@@ -498,6 +551,7 @@ mod tests {
         Arc::new(Budget {
             pool: pool.clone(),
             counts: StdMutex::new(Counts::default()),
+            limits: ORDINARY_LIMITS,
         })
     }
     fn counts(budget: &Budget) -> (usize, usize, usize) {
@@ -514,6 +568,70 @@ mod tests {
             transport: ConnectionTransport::Tcp,
             direction: ConnectionDirection::Listener,
         }
+    }
+
+    #[test]
+    fn native_discovery_limits_request_and_response_independently_of_ordinary_delivery() {
+        let ordinary = budget(&Arc::new(Pool::default()));
+        let discovery = Budget::native_discovery();
+        let peer = PeerId::from_u64(58);
+        let _request = discovery
+            .charge_request(191, peer, Some(CHAT_V2_DISCOVERY_KIND))
+            .unwrap();
+        assert!(discovery
+            .charge_request(191, peer, Some(CHAT_V2_DISCOVERY_KIND))
+            .is_none());
+        assert!(matches!(
+            discovery
+                .clone()
+                .retain(CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES + 1),
+            Err(TransportError::NoResponse)
+        ));
+        let _response = discovery.clone().retain(196).unwrap();
+        assert!(matches!(
+            discovery.retain(196),
+            Err(TransportError::NoResponse)
+        ));
+        let _first = ordinary
+            .charge_request(256, peer, Some(CHAT_V2_DEPENDENCY_KIND))
+            .unwrap();
+        let _second = ordinary
+            .charge_request(256, peer, Some(CHAT_V2_DEPENDENCY_KIND))
+            .unwrap();
+        assert!(ordinary
+            .retain(CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES)
+            .is_ok());
+    }
+
+    #[test]
+    fn native_governing_credit_is_included_in_the_existing_ordinary_limit() {
+        let budget = budget(&Arc::new(Pool::default()));
+        let peer = PeerId::from_u64(7);
+        let governing = budget
+            .charge_request(16, peer, Some(CHAT_V2_GOVERNING_KIND))
+            .unwrap();
+        assert!(budget
+            .charge_request(16, peer, Some(CHAT_V2_GOVERNING_KIND))
+            .is_none());
+        let join = budget
+            .charge_request(16, peer, Some(CHAT_V2_JOIN_KIND))
+            .unwrap();
+        assert!(budget.charge_request(16, peer, None).is_none());
+        let maintenance = budget.charge_request(16, peer, Some(2)).unwrap();
+        assert_eq!(budget.peer_counts(peer), [2, 1]);
+        let other = PeerId::from_u64(8);
+        let independent = budget
+            .charge_request(16, other, Some(CHAT_V2_GOVERNING_KIND))
+            .unwrap();
+        assert_eq!(budget.peer_counts(other), [1, 0]);
+        drop(governing);
+        let ordinary = budget.charge_request(16, peer, None).unwrap();
+        assert!(budget
+            .charge_request(16, peer, Some(CHAT_V2_GOVERNING_KIND))
+            .is_none());
+        drop((ordinary, join, independent, maintenance));
+        assert_eq!(counts(&budget), (0, 0, 0));
+        assert!(budget.counts.lock().unwrap().peers.is_empty());
     }
 
     #[test]

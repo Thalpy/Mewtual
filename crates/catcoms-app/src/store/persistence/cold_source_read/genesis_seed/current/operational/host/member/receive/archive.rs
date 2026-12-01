@@ -6,7 +6,9 @@ use crate::store::persistence::v2_member_transport::{
     archive_founder_member, FounderArchivedMessage,
 };
 use crate::store::persistence::v2_shared_history::{
-    SharedHistoryActionPage, SharedHistoryProjectionLease, SharedHistoryReplay, SharedHistoryScope,
+    SharedHistoryActionPage, SharedHistoryProjectionLease, SharedHistoryReplay,
+    SharedHistoryReplayCredit, SharedHistoryScope, ARCHIVED_LEDGER_LIMITS,
+    ARCHIVED_PROJECTION_WORK,
 };
 use catcoms_sync::owner_v2::SelectedV2MemberEnvelope;
 
@@ -76,15 +78,32 @@ impl<'a> FounderHistory<'a> {
     pub(super) fn save(
         &self,
         original: &SelectedV2MemberEnvelope,
+        ledger: &ChatLedger,
         rng: &mut impl CryptoRngCore,
-        require_current: impl FnOnce() -> Result<(), AppError>,
+        require_current: impl FnMut() -> Result<(), AppError>,
     ) -> Result<Option<bool>, AppError> {
-        archive_founder_member(self.store, self.scope, original, rng, require_current)
+        archive_founder_member(
+            (self.store, self.scope),
+            original,
+            (ledger, self.verifier),
+            rng,
+            |dependency, rng| {
+                let mount = self
+                    .store
+                    .member_outbox_mount()
+                    .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
+                let key =
+                    member_outbox_key(self.store).map_err(|_| V2MemberSaveRefusal::Unavailable)?;
+                self.saved(&mount, &key, dependency, rng)
+            },
+            require_current,
+        )
     }
 
     pub(super) fn message(
         &self,
         domain: &V2TextProjectionDomain,
+        retired: &[catcoms_replication::chat::V2FrozenAdmission],
         create: ActionId,
         signal: RequestCancellation,
         rng: &mut impl CryptoRngCore,
@@ -101,16 +120,11 @@ impl<'a> FounderHistory<'a> {
         let fee = pool.try_reserve(LEDGER_FEE).map_err(|_| Refusal::Busy)?;
         let realm =
             Realm::new(&self.scope.group, self.scope.channel).map_err(|_| Refusal::Failed)?;
-        let mut ledger = ChatLedger::new(
-            realm,
-            LedgerLimits {
-                max_actions: ACTION_LIMIT,
-                max_action_bytes: ACTION_BYTES,
-            },
-        )
-        .map_err(|_| Refusal::Failed)?;
+        let mut replay = SharedHistoryReplayCredit::default();
+        let mut ledger =
+            ChatLedger::new(realm, ARCHIVED_LEDGER_LIMITS).map_err(|_| Refusal::Failed)?;
         let mut view = domain
-            .begin_channel_view(&mut ledger)
+            .begin_archive_channel_view(&mut ledger)
             .map_err(|_| Refusal::Unavailable)?;
         if !view.try_ready() {
             return Err(Refusal::Busy);
@@ -126,7 +140,7 @@ impl<'a> FounderHistory<'a> {
             verifier: self.verifier,
             caller: &signal,
         }
-        .replay_message(&mut ledger, &view, create, |action| {
+        .replay_message(&mut ledger, &view, create, retired, &mut replay, |action| {
             self.saved(&mount, &key, action, rng)
         })?;
         let Some(selected) = selected else {
@@ -136,7 +150,7 @@ impl<'a> FounderHistory<'a> {
             .try_reserve(2 * MAX_ACTION_BYTES + 32 * 1024)
             .map_err(|_| Refusal::Busy)?;
         let projection = ledger
-            .guarded_projection(create, WORK_LIMIT)
+            .guarded_projection(create, ARCHIVED_PROJECTION_WORK)
             .map_err(|_| Refusal::Failed)?;
         Ok(Some(FounderArchivedMessage {
             projection,
@@ -145,8 +159,10 @@ impl<'a> FounderHistory<'a> {
                 selected,
                 _view: view,
                 _ledger: ledger,
+                review: None,
                 _invocation: None,
                 _fee: fee,
+                _replay: replay,
             }),
             fee: projection_fee,
         }))
@@ -157,7 +173,7 @@ impl<'a> FounderHistory<'a> {
         mount: &MemberOutboxMount,
         key: &[u8; 32],
         action: ActionId,
-        rng: &mut impl CryptoRngCore,
+        rng: &mut dyn CryptoRngCore,
     ) -> Result<Option<MemberSavedOriginal>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let context = super::super::super::member_save::member_outbox_context(

@@ -167,9 +167,48 @@ pub enum AppError {
     /// go on. Anything rewording it silently downgrades every such boundary to a guess.
     #[error("persistence committed but could not be made durable: {0}")]
     CommittedButNotDurable(String),
+    /// A competing operation holds the native Chat V2 registry cell.
+    /// The caller can retry its exact operation, including any earlier
+    /// journaled result, after this transient read refusal.
+    #[error("Chat V2 registry is busy")]
+    ChatV2RegistryBusy,
+    /// This layout has already reserved its only native founder row.
+    /// The new creation was refused before a journal or network write.
+    #[error("This vault already has a Chat V2 server you created.")]
+    ChatV2FounderAlreadyExists,
+    /// The original joined outbox confirmed that this token selected
+    /// a different request. An uncertain or unreadable lookup never returns it.
+    #[error("This Chat V2 message token already belongs to a different request.")]
+    ChatV2MemberRequestConflict,
+    /// The caller can retry a received action when its bounded pending
+    /// archive change finally has room. No live mutation was admitted.
+    #[error("Chat V2 archive is busy")]
+    ChatV2ArchiveBusy,
+    /// Original mounted receiver released a paid hot ledger at capacity.
+    #[error("Chat V2 receive ledger reached capacity")]
+    ChatV2ReceiveCapacity,
     /// A product-layer validation error (e.g. an over-large avatar).
     #[error("{0}")]
     Invalid(String),
+    /// Cold joined replay proved a covered Remove of this exact original
+    /// Admission. This terminal result grants no new runtime or join authority.
+    #[error("This device was removed from this Chat V2 server.")]
+    ChatV2MembershipRemoved,
+    /// The original local row was durably closed. This state carries no
+    /// founder Remove and cannot open a replacement membership.
+    #[error("This device left the Chat V2 server.")]
+    ChatV2LocalDeparture,
+    /// Current may have moved. Only the original vault's cold proof can
+    /// confirm the result or acquire the selected rejoin catalog.
+    #[error("Reopen the vault to confirm the saved rejoin.")]
+    ChatV2RejoinCatalogReopen,
+    /// The first joined review selection may have moved Current. A cold
+    /// reopen verifies the exact existing join and settles the catalog claim.
+    #[error("Reopen the vault to finish setting up approved chat history.")]
+    ChatV2JoinReviewReopen,
+    /// The retired mount has no covered request for this expired invitation.
+    #[error("This invite expired. Ask for a new invite.")]
+    ChatV2RejoinNeedsFreshInvite,
     /// The join did not finalize before the wall-clock deadline; e.g. an Option-C admin invite
     /// whose owner never came online to serialize the Add. The user can retry.
     #[error("the join timed out before it finalized; try again")]

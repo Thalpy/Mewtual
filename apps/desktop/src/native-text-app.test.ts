@@ -201,6 +201,33 @@ test("received invalidations survive a Busy read and other actions wait for the 
   app.done();
 });
 
+test("a recovered deletion supersedes an older live reply already in flight", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  const previous = { backend: "text-v2", scope: "received-live",
+    item: { action: row.action, text: "Before recovery", certainty: "provisional" } };
+  const deleted = { ...previous, item: null };
+  app.nativeHistory(previous);
+  await app.receiveNotice(notice);
+  assert.equal(app.received().length, 1);
+
+  const delayed = deferred<unknown>();
+  app.nativeHistory(delayed.promise, deleted);
+  const originalRead = app.receiveNotice(notice);
+  await settle();
+  await app.receiveNotice(notice);
+  assert.deepEqual(app.received(), []);
+  delayed.resolve(previous);
+  await originalRead;
+  assert.deepEqual(app.received(), []);
+  app.nativeHistory(deleted);
+  await app.receiveNotice(notice);
+  assert.deepEqual(app.received(), []);
+  app.done();
+});
+
 test("joining with an approved recovery preview starts history after the join releases Busy", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();
@@ -228,35 +255,188 @@ test("real App reads saved received bodies and suppresses them after a live chan
   const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [row.action], more: false };
   const item = { action: row.action, text: "Received before restart", certainty: "provisional" };
   const saved = { backend: "text-v2", scope: "received-archive", item };
-  app.nativeHistory(index, saved);
+  app.nativeArchivePages(index, saved);
   await app.nativeArchiveRefresh();
   assert.deepEqual(app.archive().items, [item]);
-  assert.deepEqual(app.state().nativeHistoryCalls, [
+  assert.deepEqual(app.nativeArchiveCalls(), [
     { server: 7, channel: "9", expectedContext: context, archiveAfter: null, limit: 8 },
     { server: 7, channel: "9", expectedContext: context, archivedAction: row.action },
   ]);
 
   const pending = deferred<unknown>();
-  app.nativeHistory(index, pending.promise, { backend: "text-v2", scope: "received-live", item: null });
+  app.nativeArchivePages(index, pending.promise);
+  app.nativeHistory({ backend: "text-v2", scope: "received-live", item: null });
   const read = app.nativeArchiveRefresh();
   await settle();
   await app.receiveNotice({ server: 7, channel: "9", context, action: row.action });
   pending.resolve(saved);
   await read;
   assert.deepEqual(app.archive().items, []);
-  app.nativeHistory(index, new Error("A received change is waiting to be saved."));
+  app.nativeArchivePages(index, new Error("A received change is waiting to be saved."));
   await app.nativeArchiveRefresh();
   assert.deepEqual(app.archive().items, []);
   assert.match(app.archive().note, /could not be loaded/);
 
   const retired = deferred<unknown>();
-  app.nativeHistory(index, retired.promise);
+  app.nativeArchivePages(index, retired.promise);
   const old = app.nativeArchiveRefresh();
   await settle();
   app.retireFoundUiForReauth();
   retired.resolve(saved);
   await old;
   assert.equal(app.archive(), null);
+  app.done();
+});
+
+test("the requested first archive page waits for an active send to retire", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  app.type("Message in the previous conversation");
+  const submitting = deferred<unknown>();
+  app.answer(async () => submitting.promise);
+  const send = app.send();
+  await settle();
+  assert.equal(app.state().submissions.length, 1);
+  const replacement = "06".repeat(32);
+  const item = { action: row.action, text: "Recovered in the new conversation", certainty: "provisional" };
+  app.nativeConversation(8, "10", replacement);
+  app.nativeArchivePages(
+    { backend: "text-v2", scope: "received-archive-index", available: true, ids: [row.action], more: false },
+    { backend: "text-v2", scope: "received-archive", item },
+  );
+  app.requestNativeArchive();
+  await app.loadRequestedNativeArchive();
+  assert.deepEqual(app.nativeArchiveCalls(), []);
+  submitting.resolve(saved(app.state().submissions[0].args));
+  await send;
+  await app.loadRequestedNativeArchive();
+  assert.deepEqual(app.archive().items, [item]);
+  await app.loadRequestedNativeArchive();
+  assert.equal(app.nativeArchiveCalls().length, 2);
+  assert.ok(app.nativeArchiveCalls().every((args: Record<string, unknown>) => args.server === 8 && args.expectedContext === replacement));
+  app.done();
+});
+
+test("an invalidation requests a fresh archive page and active removal retires its in-flight reply", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const notice = { server: 7, channel: "9", context, action: null };
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [row.action], more: false };
+  const item = { action: row.action, text: "Old saved text", certainty: "provisional" };
+  const saved = { backend: "text-v2", scope: "received-archive", item };
+  const delayed = deferred<unknown>();
+  app.nativeArchivePages(index, delayed.promise);
+  app.requestNativeArchive();
+  const first = app.loadRequestedNativeArchive();
+  await settle();
+  await app.receiveNotice(notice);
+  app.nativeArchivePages(index, { ...saved, item: null });
+  await app.loadRequestedNativeArchive();
+  await app.receiveNotice(notice);
+  await app.loadRequestedNativeArchive();
+  assert.equal(app.nativeArchiveCalls().length, 2, "only the retiring archive read may own IPC");
+  delayed.resolve(saved);
+  await first;
+  await app.loadRequestedNativeArchive();
+  assert.deepEqual(app.archive().items, []);
+
+  const removed = deferred<unknown>();
+  await app.receiveNotice(notice);
+  app.nativeArchivePages(index, removed.promise);
+  const last = app.loadRequestedNativeArchive();
+  await settle();
+  app.receiveMembership({ server: 7, context, removed: true });
+  removed.resolve(saved);
+  await last;
+  assert.equal(app.archive(), null);
+  await app.nativeArchiveRefresh();
+  assert.equal(app.nativeArchiveCalls().length, 6);
+  app.done();
+});
+
+test("a guarded archive deletion retires an older live reply even if a later body stays Busy", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const deleted = row.action;
+  const other = "11".repeat(32);
+  const old = { backend: "text-v2", scope: "received-live", item: { action: deleted, text: "Old live body", certainty: "provisional" } };
+  const keep = { action: other, text: "Different live body", certainty: "provisional" };
+  const notice = { server: 7, channel: "9", context };
+  app.nativeHistory(old, { ...old, item: keep });
+  await app.receiveNotice({ ...notice, action: deleted });
+  await app.receiveNotice({ ...notice, action: other });
+  const delayed = deferred<unknown>();
+  app.nativeHistory(delayed.promise);
+  const stale = app.receiveNotice({ ...notice, action: deleted });
+  await settle();
+  const busy = new Error("Chat history is busy. Try again.");
+  app.nativeArchivePages(
+    { backend: "text-v2", scope: "received-archive-index", available: true, ids: [deleted, other], more: false },
+    { backend: "text-v2", scope: "received-archive", item: null },
+    busy, busy, busy, busy,
+  );
+  await app.nativeArchiveRefresh();
+  delayed.resolve(old);
+  await stale;
+  assert.deepEqual(app.received(), [keep]);
+  assert.deepEqual(app.archive().items, []);
+  assert.equal(app.archive().after, null);
+  app.done();
+});
+
+test("an archive body that stays Busy preserves the cursor for an exact retry", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [row.action], more: false };
+  const busy = new Error("Chat history is busy. Try again.");
+  app.nativeArchivePages(index, busy, busy, busy, busy);
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().after, null);
+  assert.match(app.archive().note, /could not be loaded/);
+  assert.equal(app.nativeArchiveCalls().length, 5);
+  const item = { action: row.action, text: "Retry uses the same cursor", certainty: "provisional" };
+  app.nativeArchivePages(index, { backend: "text-v2", scope: "received-archive", item });
+  await app.nativeArchiveRefresh();
+  assert.equal(app.nativeArchiveCalls()[5].archiveAfter, null);
+  assert.deepEqual(app.archive().items, [item]);
+  app.done();
+});
+
+test("an invalidation that cannot enter the full live queue schedules a fresh guarded page", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const notice = { server: 7, channel: "9", context };
+  const action = "ff".repeat(32);
+  const item = { action, text: "The selected saved body", certainty: "provisional" };
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [action], more: false };
+  const delayed = deferred<unknown>();
+  app.nativeArchivePages(index, delayed.promise);
+  const archive = app.nativeArchiveRefresh();
+  await settle();
+
+  const busy = deferred<unknown>();
+  app.nativeHistory(busy.promise);
+  const live = Array.from({ length: 64 }, (_, index) =>
+    app.receiveNotice({ ...notice, action: index.toString(16).padStart(2, "0").repeat(32) }),
+  );
+  await settle();
+  await app.receiveNotice({ ...notice, action });
+  assert.equal(app.archive(), null);
+  await app.loadRequestedNativeArchive();
+  assert.equal(app.nativeArchiveCalls().length, 2);
+
+  app.nativeArchivePages(index, { backend: "text-v2", scope: "received-archive", item });
+  delayed.resolve({ backend: "text-v2", scope: "received-archive", item: { ...item, text: "Older body" } });
+  busy.resolve({ backend: "text-v2", scope: "received-live", item: null });
+  await archive;
+  await Promise.all(live);
+  await app.loadRequestedNativeArchive();
+  assert.deepEqual(app.archive().items, [item]);
   app.done();
 });
 
@@ -302,4 +482,111 @@ test("a delayed old Found cannot release its replacement generation's busy owner
  const response=(index:number)=>({backend:"text-v2",server:8,context:app.state().submissions[index].args.requestId,channel:"9",is_dm:false});
  oldReply.resolve(response(0));await old;assert.equal(app.state().busy,true,"old finally must preserve the live replacement owner");
  newReply.resolve(response(1));await current;assert.equal(app.state().busy,false);app.done();
+});
+
+
+test("actual App retains ordinary history while a stale reviewed cursor restarts", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const ordinary = { action: row.action, text: "Ordinary history", certainty: "proven" };
+  const approved = { action: "12".repeat(32), text: "Approved after removal", certainty: "proven", replyAllowed: false };
+  const cursor = "17".repeat(219);
+  const index = { backend: "text-v2", scope: "reviewed-archive-index" };
+  const body = { backend: "text-v2", scope: "received-archive" };
+  app.nativeArchivePages(
+    { backend: "text-v2", scope: "received-archive-index", available: true, ids: [ordinary.action], more: false },
+    { ...body, item: ordinary },
+  );
+  app.nativeReviewedPages({ ...index, status: "current", ids: [], next: cursor });
+  await app.nativeArchiveRefresh();
+  assert.deepEqual(app.archive().items, [ordinary]);
+  assert.deepEqual(app.archive().reviewed, []);
+  assert.equal(app.archive().reviewedAfter, cursor);
+
+  app.nativeReviewedPages(
+    { ...index, status: "stale", ids: [], next: null },
+    { ...index, status: "current", ids: [approved.action], next: null },
+  );
+  app.nativeArchivePages({ ...body, item: approved });
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual(app.nativeReviewedCalls().map((args: Record<string, unknown>) => args.reviewedAfter), [null, cursor, null]);
+  assert.equal(app.nativeArchiveCalls().length, 3, "ordinary pagination did not restart");
+  assert.deepEqual(app.archive().items, [ordinary]);
+  assert.deepEqual(app.archive().reviewed, [approved]);
+  assert.equal(app.archive().reviewedAfter, undefined);
+  app.done();
+});
+
+test("actual App review uses the exact native fields and serializes review across navigation", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const original = { server: 7, channel: "9", context };
+  const held = { caseId: "21".repeat(32), action: row.action, originalDigest: "22".repeat(32),
+    removalHeader: "23".repeat(32), removalEpoch: "4", decision: { status: "undecided" } };
+  const reply = deferred<unknown>();
+  app.answer(() => reply.promise);
+  const write = deferred();
+  app.holdSave(write.promise);
+  const first = app.nativeDecide(original, held, "reject");
+  await settle();
+  assert.equal(app.state().submissions.length, 0);
+  write.resolve();
+  await settle();
+  const call = app.state().submissions[0];
+  assert.equal(call.command, "decide_native_chat_held_post");
+  const [intent] = Object.values(call.sealed.nativeTextIntents) as { token: string }[];
+  assert.deepEqual(call.args, {
+    server: 7, channel: "9", expectedContext: context, caseId: held.caseId, action: held.action,
+    originalDigest: held.originalDigest, removalHeader: held.removalHeader, removalEpoch: "4",
+    previousDecision: null, choice: "reject", intent: intent.token.slice(32),
+  });
+  const second = { server: 8, channel: "10", context: "31".repeat(32) };
+  app.nativeConversation(second.server, second.channel, second.context);
+  assert.equal(await app.nativeDecide(second, held, "approve"), null);
+  assert.equal(app.state().submissions.length, 1);
+  reply.resolve({ status: "superseded", intent: call.args.intent, caseId: held.caseId, choice: "reject" });
+  assert.equal(await first, "superseded");
+  assert.deepEqual(app.state().sealed.nativeTextIntents, {});
+  app.answer(async args => ({ status: "saved", intent: args.intent, caseId: args.caseId, choice: args.choice,
+    decisionBodyId: "24".repeat(32), streamEntryId: "25".repeat(32) }));
+  assert.equal(await app.nativeDecide(second, held, "approve"), "saved");
+  assert.equal(app.state().submissions.length, 2);
+  assert.notEqual(app.state().submissions[1].args.intent, call.args.intent);
+  app.done();
+});
+
+
+test("an old-generation founder reply cannot release a new generation's exact decision retry", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const scope = { server: 7, channel: "9", context };
+  const held = { caseId: "21".repeat(32), action: row.action, originalDigest: "22".repeat(32),
+    removalHeader: "23".repeat(32), removalEpoch: "4", decision: { status: "undecided" } };
+  const old = deferred<unknown>(), replacement = deferred<unknown>();
+  let calls = 0;
+  app.answer(() => (++calls === 1 ? old : replacement).promise);
+  const first = app.nativeDecide(scope, held, "reject");
+  await settle();
+  const call = app.state().submissions[0];
+  const [intent] = Object.values(call.sealed.nativeTextIntents);
+  const receipt = { status: "saved", intent: call.args.intent, caseId: held.caseId, choice: "reject",
+    decisionBodyId: "24".repeat(32), streamEntryId: "25".repeat(32) };
+  app.lock();
+  await app.unlock();
+  app.nativeConversation(7, "9", context);
+  const second = app.nativeRetryDecision(intent);
+  await settle();
+  assert.deepEqual(app.state().submissions[1].args, call.args);
+  old.resolve(receipt);
+  assert.equal(await first, null);
+  assert.equal(await app.nativeRetryDecision(intent), null);
+  assert.equal(app.state().submissions.length, 2);
+  assert.deepEqual(Object.values(app.state().sealed.nativeTextIntents), [intent]);
+  replacement.resolve(receipt);
+  assert.equal(await second, "saved");
+  assert.deepEqual(app.state().sealed.nativeTextIntents, {});
+  app.done();
 });

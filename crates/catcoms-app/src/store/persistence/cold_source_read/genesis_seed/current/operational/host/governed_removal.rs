@@ -36,19 +36,21 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let genesis = owner.source().data();
         let own = genesis.admission.id();
         if let Some(current) = self.governed_add.as_mut() {
-            let verifier = self
-                .member
-                .as_ref()
-                .ok_or_else(refused)?
-                .selected_invite_verifier()?;
+            let member = self.member.as_ref().ok_or_else(refused)?;
+            let verifier = member.selected_invite_verifier()?;
             let replay = verifier.replay_data();
             let resources = current.parent.resources().clone();
             return store.with_v2_text_current(&owner, |admission| {
                 let guard = store.lock_v2_text_current_group(admission, &resources)?;
                 current.require_selected_member_head(&guard, replay)?;
                 require()?;
-                let roster =
-                    NativeTextRoster::from_selected(store, replay, own)?.with_founder_removal();
+                let roster = NativeTextRoster::from_selected_founder(
+                    store,
+                    verifier,
+                    own,
+                    &member.retired_history,
+                )?
+                .with_founder_removal();
                 require()?;
                 Ok(roster)
             });
@@ -71,13 +73,6 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
                 }),
             )
         })
-    }
-
-    #[cfg(all(test, any(windows, target_os = "linux")))]
-    pub(in crate::store) fn after_governed_remove_selection_for_test(hook: Box<dyn FnOnce()>) {
-        super::governed_add::AFTER_GOVERNED_HEAD_SAVE.with(|slot| {
-            assert!(slot.replace(Some(hook)).is_none());
-        });
     }
 
     pub(in crate::store) fn remove_governed_member_native(
@@ -104,6 +99,11 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         self.require_member_quiescent_for_add(layout)?;
         let member = self.member.as_mut().ok_or_else(refused)?;
         member.require_quiescent_for_add()?;
+        // Reserve capacity before entering SDK or durable Remove. The paid lane
+        // holds at most one cut per bounded governing membership step.
+        if member.retired_history.len() >= catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS {
+            return Err(refused());
+        }
         let prior = self.governed_add.as_mut().ok_or_else(refused)?;
         let installed = prior.installed.ok_or_else(refused)?;
         let verifier = member.governed_add_verifier()?;
@@ -196,7 +196,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             require_live()?;
             installation
                 .check_host_selection_data(verifier, pending.core.as_ref().ok_or_else(refused)?)?;
-            let head = pending.fence.select(&guard, fingerprint)?;
+            let head = pending.fence.select(&guard, fingerprint, &require_live)?;
             #[cfg(test)]
             super::governed_add::AFTER_GOVERNED_HEAD_SAVE.with(|hook| {
                 let hook = hook.borrow_mut().take();
@@ -215,7 +215,9 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let mut retired = self.owner.take_retired_governed_removal()?;
         let previous = prior.removal.replace(pending.fence);
         prior.installed = Some((head, fingerprint));
-        drop(retired.take_frozen_data());
+        prior.tip_fetch_verifier = self.owner.governed_fetch_verifier(store, verifier).ok();
+        let frozen = retired.take_frozen_data().ok_or_else(refused)?;
+        member.retired_history.push(frozen);
         if let Some(mut close) = retired.take_close_completion() {
             let _ = close.try_complete();
         }

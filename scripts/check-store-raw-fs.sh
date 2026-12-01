@@ -97,6 +97,8 @@ declare -A allowed=(
   ['crates/catcoms-app/src/store/persistence/native_registry/lifecycle/upgrade.rs|advance_upgrade|fs::rename(&stage, &current).map_err(io)?;']=1
   ['crates/catcoms-app/src/store/persistence/native_registry/lifecycle/upgrade.rs|advance_upgrade|selected.file.sync_all().map_err(io)?;']=1
   ['crates/catcoms-app/src/store/persistence/native_registry/lifecycle/upgrade.rs|advance_upgrade|fs::remove_file(&seed).map_err(io)?;']=1
+  # The rejoin writer covers the original hold on the vault parent after renaming Current.
+  ['crates/catcoms-app/src/store/persistence/native_registry/lifecycle/upgrade.rs|sync_rejoin_catalog_parent|self.base.vault.file.sync_all().map_err(io)?;']=1
   # First-torn3 requires an affine proof for THIS inventory, mutually valid old2
   # outputs and independently authenticated Current. Empty fence is covered
   # before seed unlink; an authenticated ordinary JOIN Stage is left untouched.
@@ -199,7 +201,12 @@ declare -A allowed=(
   ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/held/writer.rs|ensure_original|let file = OpenOptions::new()']=1
   ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/held/writer.rs|ensure_original|.create_new(true)']=1
   ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/held/writer.rs|fill_original|original.file.sync_all().map_err(io)?;']=1
-  ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/held/writer.rs|select_governed_head|fs::rename(stage, head_path).map_err(io)']=1
+  ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/held/writer.rs|select_named_head|fs::rename(stage, head_path).map_err(io)']=1
+
+  # Completion-only cold recovery flushes the original full archive and
+  # journal files. It cannot create or fill an incomplete stage.
+  ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/archive/recovery/cold/repair.rs|sync_existing|let file = OpenOptions::new().write(true).open(path).map_err(io)?;']=1
+  ['crates/catcoms-app/src/store/persistence/v2_text/control/governed_add/archive/recovery/cold/repair.rs|sync_existing|file.sync_all().map_err(io)?;']=1
   ['crates/catcoms-app/src/store/persistence/v2_text/transaction/recovery/effect.rs|scratch_inner|fs::remove_file(&p.wal_stage_path).map_err(io::io)?;']=1
   ['crates/catcoms-app/src/store/persistence/v2_text/transaction/recovery/effect.rs|complete_authenticated_output|OpenOptions::new()']=1
   ['crates/catcoms-app/src/store/persistence/v2_text/transaction/recovery/effect.rs|complete_authenticated_output|Err(error) if error.kind() == std::io::ErrorKind::NotFound => OpenOptions::new()']=1
@@ -398,7 +405,7 @@ declare -A allowed=(
   # never truncate, never adopt other content.
   ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|open_exact_write|OpenOptions::new()']=2
   ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|open_exact_write|.create_new(true)']=1
-  ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|finish_exact_write|file.sync_all().map_err(io)?;']=1
+  ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|finish_exact_write_on|file.sync_all().map_err(io)?;']=1
   # rename_fixed: WAL stage -> WAL MAIN, and head stage -> head.bin (the selector CAS), each
   # after re-verifying the source's exact bytes and the parent still selected.
   ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|rename_fixed|fs::rename(from, to).map_err(io)']=1
@@ -413,13 +420,15 @@ declare -A allowed=(
   # flush; create_new once, append only its own exact prefix, never replace or
   # delete. Independent quotas bound the one 8KiB intent and two 512-byte signing
   # files. The attempt/raw paths never adopt an existing file.
-  ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal.rs|lookup|let file = OpenOptions::new()']=1
+  ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal.rs|lookup_bound|let file = OpenOptions::new()']=1
   ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal.rs|write_same|let file = OpenOptions::new()']=1
   ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal.rs|write_same|.create_new(true)']=1
   ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal.rs|sync|.sync_all()']=1
   # Read-only Windows journal probe. OPEN_REPARSE_POINT inspects the actual
   # name without following a link. Linux uses RDONLY/NOFOLLOW/NONBLOCK.
-  ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal/recovery.rs|open_readonly|OpenOptions::new()']=1
+  # Cold publication syncs only the three authenticated held journal files.
+  ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal/recovery.rs|cover_current_cold|.sync_all()']=1
+  ['crates/catcoms-app/src/store/persistence/cold_source_read/genesis_seed/current/operational/host/invite/journal/recovery.rs|open_held|OpenOptions::new()']=1
   ['crates/catcoms-app/src/store/persistence/cold_source_read/v2_genesis_activation/settlement.rs|settle|files.directory.1.sync_all().map_err(io)?;']=1
 )
 

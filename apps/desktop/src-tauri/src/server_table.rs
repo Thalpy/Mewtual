@@ -9,6 +9,7 @@ use catcoms_app::store::{
     NativeUiInvocationMetadata,
 };
 use catcoms_replication::chat::ActionId;
+use catcoms_rt::RequestAuthority;
 use tokio::sync::OwnedMutexGuard;
 
 pub(super) const NATIVE_ROWS: usize = 2;
@@ -96,10 +97,39 @@ pub(super) struct NativeRowData {
 /// no UI guard or Core loan, and network effects never retain this permit.
 pub(super) struct NativeMemberWork {
     pub(super) publication_wake: tokio::sync::Notify,
-    pub(super) joined_worker_generation: AtomicU64,
+    pub(super) worker_generation: AtomicU64,
+    pub(super) founder_archive_interest: AtomicU64,
+    #[cfg(test)]
+    pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
+    #[cfg(test)]
+    pub(super) governing_readback: StdMutex<Option<GoverningReadback>>,
+    #[cfg(test)]
+    archive_selection_times: StdMutex<std::collections::VecDeque<(ActionId, u64)>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GoverningSelection {
+    pub(super) generation: u64,
+    pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    pub(super) selected_at: u64,
+}
+
+#[cfg(test)]
+pub(super) struct GoverningReadback {
+    pub(super) generation: u64,
+    pub(super) epoch: u64,
+    pub(super) answer: tokio::sync::oneshot::Sender<GoverningReadbackProof>,
+}
+
+#[cfg(test)]
+pub(super) struct GoverningReadbackProof {
+    pub(super) generation: u64,
+    pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    pub(super) checked_at: u64,
 }
 
 const MAX_UNSETTLED_ARCHIVE_CHANGES: usize = 8;
@@ -107,19 +137,56 @@ const MAX_NATIVE_NAME_BYTES: usize = 256;
 
 #[derive(Default)]
 struct ArchiveChanges {
-    unsettled: [Option<(ActionId, ActionId)>; MAX_UNSETTLED_ARCHIVE_CHANGES],
-    overflow: bool,
+    unsettled: [Option<ArchiveChange>; MAX_UNSETTLED_ARCHIVE_CHANGES],
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ArchiveChange {
+    pub(super) action: ActionId,
+    pub(super) target: ActionId,
+    invalidated: bool,
 }
 
 impl NativeMemberWork {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             publication_wake: tokio::sync::Notify::new(),
-            joined_worker_generation: AtomicU64::new(0),
+            worker_generation: AtomicU64::new(0),
+            founder_archive_interest: AtomicU64::new(0),
+            #[cfg(test)]
+            last_governing_selection: tokio::sync::watch::Sender::new(None),
+            #[cfg(test)]
+            governing_readback: StdMutex::new(None),
+            #[cfg(test)]
+            archive_selection_times: StdMutex::new(std::collections::VecDeque::new()),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Record a successful archive write or checked durable reconciliation.
+    /// A staged projection or an attempted reservation cannot prove it.
+    #[cfg(test)]
+    pub(super) fn record_archive_selection(&self, action: ActionId, selected_at: u64) {
+        const RETAINED_OBSERVATIONS: usize = 64;
+        let mut times = self.archive_selection_times.lock().unwrap();
+        if times.iter().any(|(original, _)| *original == action) {
+            return;
+        }
+        if times.len() == RETAINED_OBSERVATIONS {
+            times.pop_front();
+        }
+        times.push_back((action, selected_at));
+    }
+
+    #[cfg(test)]
+    pub(super) fn archive_selection_time(&self, action: ActionId) -> Option<u64> {
+        self.archive_selection_times
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|(original, time)| (*original == action).then_some(*time))
     }
 
     pub(super) async fn foreground(
@@ -133,31 +200,105 @@ impl NativeMemberWork {
         }
     }
 
+    /// An already admitted request may keep its place while the row is
+    /// busy. Either original retirement wins before it can borrow the row.
+    pub(super) async fn foreground_for_request(
+        &self,
+        row: RequestCancellation,
+        request: &dyn RequestAuthority,
+    ) -> Option<OwnedMutexGuard<()>> {
+        tokio::select! {
+            biased;
+            _ = request.revoked() => None,
+            permit = self.foreground(row) => permit,
+        }
+    }
+
     pub(super) fn try_background(&self) -> Option<OwnedMutexGuard<()>> {
         self.local.clone().try_lock_owned().ok()
     }
 
-    /// The same local permit covers applying the live change, attempting the
-    /// archive write, and publishing any visible archive body.
-    pub(super) fn note_archive_change(&self, action: ActionId, target: ActionId, selected: bool) {
-        let Ok(mut changes) = self.archive_changes.lock() else {
-            return;
-        };
-        if let Some(existing) = changes
+    /// Admit an exact archive write before refreshing any affected message.
+    /// The caller holds the original row's local work permit.
+    pub(super) fn reserve_archive_change(
+        &self,
+        action: ActionId,
+        target: ActionId,
+    ) -> Option<bool> {
+        let mut changes = self.archive_changes.lock().ok()?;
+        if let Some(change) = changes
             .unsettled
-            .iter_mut()
-            .find(|item| item.as_ref().is_some_and(|(pending, _)| *pending == action))
+            .iter()
+            .flatten()
+            .find(|change| change.action == action)
         {
-            if selected {
-                *existing = None;
-            }
-        } else if !selected {
-            if let Some(empty) = changes.unsettled.iter_mut().find(|item| item.is_none()) {
-                *empty = Some((action, target));
-            } else {
-                changes.overflow = true;
-            }
+            return (change.target == target).then_some(false);
         }
+        let slot = changes.unsettled.iter_mut().find(|item| item.is_none())?;
+        *slot = Some(ArchiveChange {
+            action,
+            target,
+            invalidated: false,
+        });
+        Some(true)
+    }
+
+    pub(super) fn pending_archive_changes(
+        &self,
+    ) -> [Option<ArchiveChange>; MAX_UNSETTLED_ARCHIVE_CHANGES] {
+        self.archive_changes
+            .lock()
+            .map_or([None; MAX_UNSETTLED_ARCHIVE_CHANGES], |changes| {
+                changes.unsettled
+            })
+    }
+
+    /// Retire only the exact outstanding entry. A confirmed absence is safe
+    /// because a mounted row stages actions without a live effect.
+    pub(super) fn reconcile_archive_change(
+        &self,
+        attempted: ArchiveChange,
+        selected_target: Option<ActionId>,
+    ) -> Option<ActionId> {
+        let mut changes = self.archive_changes.lock().ok()?;
+        let slot = changes.unsettled.iter_mut().find(|item| {
+            item.as_ref().is_some_and(|entry| {
+                entry.action == attempted.action && entry.target == attempted.target
+            })
+        })?;
+        let current = slot.as_ref()?;
+        if selected_target.is_none_or(|target| target == current.target) {
+            let target = current.target;
+            *slot = None;
+            return Some(target);
+        }
+        None
+    }
+
+    /// Mark one outstanding target dirty even if its original carrier
+    /// retired before dispatching a notice. The row permit serializes this
+    /// with admission and settlement. A later settlement still refreshes.
+    pub(super) fn take_archive_invalidation(&self, attempted: ArchiveChange) -> Option<ActionId> {
+        let mut changes = self.archive_changes.lock().ok()?;
+        let entry =
+            changes.unsettled.iter_mut().flatten().find(|entry| {
+                entry.action == attempted.action && entry.target == attempted.target
+            })?;
+        if std::mem::replace(&mut entry.invalidated, true) {
+            return None;
+        }
+        Some(entry.target)
+    }
+
+    pub(super) fn settle_archive_change(&self, action: ActionId, target: ActionId) {
+        let _ = self.reconcile_archive_change(
+            ArchiveChange {
+                action,
+                target,
+                invalidated: false,
+            },
+            Some(target),
+        );
     }
 
     pub(super) fn unsettled_archive_changes(
@@ -165,14 +306,21 @@ impl NativeMemberWork {
         target: ActionId,
     ) -> Option<[Option<ActionId>; MAX_UNSETTLED_ARCHIVE_CHANGES]> {
         let changes = self.archive_changes.lock().ok()?;
-        if changes.overflow {
-            return None;
-        }
         Some(changes.unsettled.map(|entry| {
             entry
-                .filter(|(_, pending_target)| *pending_target == target)
-                .map(|(action, _)| action)
+                .filter(|change| change.target == target)
+                .map(|change| change.action)
         }))
+    }
+}
+
+impl catcoms_app::store::FounderArchiveAdmission for NativeMemberWork {
+    fn reserve(&self, action: ActionId, target: ActionId) -> Option<bool> {
+        self.reserve_archive_change(action, target)
+    }
+
+    fn release_unstarted(&self, action: ActionId, target: ActionId) {
+        self.settle_archive_change(action, target);
     }
 }
 
@@ -339,7 +487,6 @@ impl ServerTable {
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -371,6 +518,40 @@ impl ServerTable {
         match self.rows.get(id) {
             Some(Row::TextV2(row)) => Some(row),
             _ => None,
+        }
+    }
+
+    /// Called in the same short exact-row guard as admitted departure.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn fence_native_departure(&mut self, id: u64) {
+        match self.rows.get_mut(&id) {
+            Some(Row::TextV2(row)) => row.fence(),
+            _ => unreachable!("checked original native row"),
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn matches_native_departure(
+        &self,
+        id: u64,
+        selection: &NativeSelection,
+        instance: u64,
+        target: &NativeTextVaultAuthenticationCheck,
+    ) -> bool {
+        self.native(&id).is_some_and(|row| {
+            row.data.retiring
+                && row.data.instance == instance
+                && row.data.selection.same_original(selection)
+                && row.data.target.same_original(target)
+        })
+    }
+
+    /// Extract the already checked original after a physical durability receipt.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn take_native_departure(&mut self, id: u64) -> NativeRow {
+        match self.rows.remove(&id) {
+            Some(Row::TextV2(row)) => row,
+            _ => unreachable!("the same table guard retained the retiring row"),
         }
     }
     pub(super) fn native_iter(&self) -> impl Iterator<Item = (&u64, &NativeRow)> {
@@ -545,6 +726,141 @@ impl ServerTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct AdmittedRequest(RequestCancellation);
+
+    #[async_trait::async_trait]
+    impl RequestAuthority for AdmittedRequest {
+        fn authorized(&self) -> bool {
+            !self.0.is_cancelled()
+        }
+
+        async fn revoked(&self) {
+            self.0.clone().cancelled().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn joined_governing_request_keeps_its_queue_position_or_retires() {
+        let work = NativeMemberWork::new();
+        let (row_live, row_signal) = watch::channel(false);
+        let row = RequestCancellation::new(row_signal, None);
+        let (request_live, request_signal) = watch::channel(false);
+        let request = AdmittedRequest(RequestCancellation::new(request_signal, None));
+
+        let held = work.try_background().unwrap();
+        let mut admitted = Box::pin(work.foreground_for_request(row.clone(), &request));
+        let mut later = Box::pin(work.foreground(row.clone()));
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(admitted.as_mut(), ctx).is_pending());
+            assert!(std::future::Future::poll(later.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(later.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(admitted.await.unwrap());
+        drop(later.await.unwrap());
+
+        let held = work.try_background().unwrap();
+        let mut admitted = Box::pin(work.foreground_for_request(row.clone(), &request));
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(admitted.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        request_live.send_replace(true);
+        drop(held);
+        assert!(
+            admitted.await.is_none(),
+            "revocation wins over a ready permit"
+        );
+        assert!(work.try_background().is_some());
+
+        let (_fresh_live, fresh_signal) = watch::channel(false);
+        let fresh = AdmittedRequest(RequestCancellation::new(fresh_signal, None));
+        row_live.send_replace(true);
+        assert!(work.foreground_for_request(row, &fresh).await.is_none());
+    }
+
+    #[test]
+    fn archive_readback_observes_first_exact_selection_only_on_its_row() {
+        let work = NativeMemberWork::new();
+        let original = ActionId::from_bytes([1; 32]);
+        let target = ActionId::from_bytes([2; 32]);
+        assert_eq!(work.reserve_archive_change(original, target), Some(true));
+        work.settle_archive_change(original, target);
+        assert_eq!(work.archive_selection_time(original), None);
+        work.record_archive_selection(original, 7);
+        work.record_archive_selection(original, 11);
+        assert_eq!(work.archive_selection_time(original), Some(7));
+        assert_eq!(work.archive_selection_time(target), None);
+        assert_eq!(
+            NativeMemberWork::new().archive_selection_time(original),
+            None
+        );
+        for byte in 2..=65 {
+            work.record_archive_selection(ActionId::from_bytes([byte; 32]), 15);
+        }
+        assert_eq!(work.archive_selection_time(original), None);
+        assert_eq!(work.archive_selection_time(target), Some(15));
+    }
+
+    #[test]
+    fn joined_archive_debt_stays_targeted_and_recovers_exactly() {
+        let work = NativeMemberWork::new();
+        let _permit = work.try_background().unwrap();
+        let target = ActionId::from_bytes([100; 32]);
+        let other = ActionId::from_bytes([101; 32]);
+        // One uncertain Create and enough independent mutations to fill the
+        // table. A ninth write must be refused before touching the archive.
+        assert_eq!(work.reserve_archive_change(target, target), Some(true));
+        for index in 1..MAX_UNSETTLED_ARCHIVE_CHANGES {
+            let action = ActionId::from_bytes([index as u8; 32]);
+            let affected = ActionId::from_bytes([120 + index as u8; 32]);
+            assert_eq!(work.reserve_archive_change(action, affected), Some(true));
+        }
+        assert_eq!(work.reserve_archive_change(other, other), None);
+        assert!(work
+            .unsettled_archive_changes(other)
+            .unwrap()
+            .iter()
+            .all(Option::is_none));
+        assert_eq!(work.reserve_archive_change(target, target), Some(false));
+        assert_eq!(work.reserve_archive_change(target, other), None);
+
+        let [Some(create), Some(mutation), ..] = work.pending_archive_changes() else {
+            panic!("the exact pending actions must survive");
+        };
+        assert_eq!(work.reconcile_archive_change(create, Some(other)), None);
+        assert_eq!(work.take_archive_invalidation(create), Some(target));
+        assert_eq!(work.take_archive_invalidation(create), None);
+        assert!(work
+            .unsettled_archive_changes(target)
+            .unwrap()
+            .contains(&Some(target)));
+        // Selection can appear after the original wire lease has ended.
+        assert_eq!(
+            work.reconcile_archive_change(create, Some(target)),
+            Some(target)
+        );
+        assert_eq!(work.reconcile_archive_change(create, Some(target)), None);
+        assert_eq!(work.reserve_archive_change(other, other), Some(true));
+        let [Some(unselected), ..] = work.pending_archive_changes() else {
+            panic!("the freed slot must accept a new attempt");
+        };
+        assert_eq!(work.reconcile_archive_change(unselected, None), Some(other));
+        assert_eq!(
+            work.reconcile_archive_change(mutation, None),
+            Some(mutation.target)
+        );
+    }
+
     #[test]
     fn native_names_copy_length_without_retaining_unbounded_input_capacity() {
         let mut inflated = String::with_capacity(1024 * 1024);

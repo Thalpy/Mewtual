@@ -38,6 +38,11 @@ pub const CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES: usize = 512 * 1024;
 pub const CHAT_V2_GOVERNING_KIND: u8 = 33;
 pub const CHAT_V2_GOVERNING_REQUEST_MAX_BYTES: usize = 256;
 pub const CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+/// Passive proof exchange on an already authenticated native connection.
+/// This transport class has no authority to dial or return group data.
+pub const CHAT_V2_DISCOVERY_KIND: u8 = 34;
+pub const CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES: usize = 256;
+pub const CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES: usize = 256;
 
 /// A stable peer identifier. In production this is derived from a libp2p public
 /// key; here it is an opaque 32-byte value so tests need no real keys.
@@ -112,6 +117,9 @@ pub enum TransportError {
     /// The transport has shut down.
     #[error("transport closed")]
     Closed,
+    /// The request could not obtain local capacity before entering the driver.
+    #[error("local request capacity is busy")]
+    Busy,
     /// The caller explicitly retired this request before a response arrived.
     #[error("request cancelled")]
     Cancelled,
@@ -544,6 +552,7 @@ pub struct Responder {
     pub(crate) _keepalive: Option<SharedRequestKeepalive>,
     lifetime: Arc<ReplyLifetime>,
     response_budget: Option<Arc<dyn ResponseBudget>>,
+    original_connection: Option<ConnectionLease>,
 }
 
 impl Responder {
@@ -664,6 +673,22 @@ impl Responder {
         !self.reply.is_closed() && self.lifetime.authorized()
     }
 
+    /// Attach the same transport lease that owns this request's ingress.
+    /// Dedicated native services can then bind continuations to that exact
+    /// connection. This lease grants no application authority by itself.
+    pub fn with_original_connection(mut self, connection: ConnectionLease) -> Self {
+        debug_assert!(self.original_connection.is_none());
+        self.original_connection = Some(connection);
+        self
+    }
+
+    pub fn original_connection(&self) -> Option<ConnectionLease> {
+        self.original_connection
+            .as_ref()
+            .filter(|connection| connection.is_live() && self.is_current())
+            .cloned()
+    }
+
     /// A bounded native lifetime for deferred reply-bearing work. A receiver drop revokes it
     /// synchronously, so a queued lower driver can refuse work without waiting for a forwarding
     /// task to propagate cancellation. It also follows the original ingress revocation.
@@ -696,6 +721,7 @@ impl Responder {
                 _keepalive: None,
                 lifetime: lifetime.clone(),
                 response_budget: None,
+                original_connection: None,
             },
             ResponderRx {
                 reply: rx,
@@ -721,6 +747,7 @@ impl Responder {
                 _keepalive: Some(keepalive.clone()),
                 lifetime: lifetime.clone(),
                 response_budget: Some(response_budget),
+                original_connection: None,
             },
             ResponderRx {
                 reply: receiver,

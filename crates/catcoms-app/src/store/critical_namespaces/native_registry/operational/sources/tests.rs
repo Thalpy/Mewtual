@@ -114,9 +114,71 @@ pub(super) fn selected_joined(
     selected_governed_or_joined(path, true)
 }
 
+/// The same unexposed warm constructor, with its archive companion selected
+/// before a Source or A1 Pending can exist. This is a fixture configuration,
+/// never a live-owner policy upgrade or an admission manufactured from DATA.
+#[cfg(any(windows, target_os = "linux"))]
+pub(super) fn selected_indexed_joined(
+    path: &std::path::Path,
+    ranges: bool,
+) -> (NativeTextVault, NativeUiInvocationBudget) {
+    selected_with_archive(
+        path,
+        true,
+        (
+            Arc::new(AtomicU64::new(7)),
+            Arc::new(AtomicU64::new(7)),
+            Arc::new(AtomicBool::new(false)),
+        ),
+        if ranges {
+            TestArchive::IndexedRanges
+        } else {
+            TestArchive::Indexed
+        },
+    )
+}
+
+enum TestArchive {
+    Original,
+    #[cfg(any(windows, target_os = "linux"))]
+    Indexed,
+    #[cfg(any(windows, target_os = "linux"))]
+    IndexedRanges,
+}
+
 fn selected_governed_or_joined(
     path: &std::path::Path,
     joined: bool,
+) -> (NativeTextVault, NativeUiInvocationBudget) {
+    selected_with_ui(
+        path,
+        joined,
+        (
+            Arc::new(AtomicU64::new(7)),
+            Arc::new(AtomicU64::new(7)),
+            Arc::new(AtomicBool::new(false)),
+        ),
+    )
+}
+
+pub(super) fn selected_with_ui(
+    path: &std::path::Path,
+    joined: bool,
+    (generation, authorized, locked): (Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>),
+) -> (NativeTextVault, NativeUiInvocationBudget) {
+    selected_with_archive(
+        path,
+        joined,
+        (generation, authorized, locked),
+        TestArchive::Original,
+    )
+}
+
+fn selected_with_archive(
+    path: &std::path::Path,
+    joined: bool,
+    (generation, authorized, locked): (Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>),
+    archive: TestArchive,
 ) -> (NativeTextVault, NativeUiInvocationBudget) {
     use crate::store::critical_namespaces::native_registry::preparation::tests::{
         current_policy, SECRET,
@@ -157,9 +219,9 @@ fn selected_governed_or_joined(
     .unwrap();
     let mut upgrade = crate::store::NativeTextVaultUpgrade::prepare(
         index.into_index_store().unwrap(),
-        Arc::new(AtomicU64::new(7)),
-        Arc::new(AtomicU64::new(7)),
-        Arc::new(AtomicBool::new(false)),
+        generation,
+        authorized,
+        locked,
         budget.clone(),
     )
     .unwrap();
@@ -168,7 +230,13 @@ fn selected_governed_or_joined(
     governance.retry(&mut rng).unwrap();
     let vault = if joined {
         let mut joined = governance.prepare_joined_vault().unwrap();
-        joined.retry_with_shared_history(&mut rng).unwrap();
+        match archive {
+            TestArchive::Original => joined.retry_with_shared_history(&mut rng).unwrap(),
+            #[cfg(any(windows, target_os = "linux"))]
+            TestArchive::Indexed => joined.retry_with_indexed_history(&mut rng).unwrap(),
+            #[cfg(any(windows, target_os = "linux"))]
+            TestArchive::IndexedRanges => joined.retry_with_indexed_ranges(&mut rng).unwrap(),
+        }
         joined.into_vault().ok().unwrap()
     } else {
         governance.into_vault().unwrap()

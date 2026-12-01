@@ -22,23 +22,41 @@ pub(super) struct OriginalResponse<'a> {
 }
 
 impl OriginalResponse<'_> {
-    pub(super) fn require_packet(&self, actual: &V2JoinResponseData<'_>) -> Result<(), AppError> {
+    fn require_binding(&self) -> Result<SignedWelcomeBindingData, AppError> {
         let spec = WelcomeBindingSpecData::decode_signing_bytes_data(self.preimage)
             .map_err(|_| refused())?;
-        let binding = SignedWelcomeBindingData::sign_using(spec, |preimage| {
+        // The signer here can only return the original covered signature.
+        SignedWelcomeBindingData::sign_using(spec, |preimage| {
             if preimage == self.preimage {
                 Ok(*self.signature)
             } else {
                 Err(catcoms_replication::chat::ChatError::Dependency)
             }
         })
-        .map_err(|_| refused())?;
+        .map_err(|_| refused())
+    }
+
+    pub(super) fn require_packet(&self, actual: &V2JoinResponseData<'_>) -> Result<(), AppError> {
+        let binding = self.require_binding()?;
         if [actual.welcome, actual.sealed_routing] != self.payloads
             || actual.binding.encode() != binding.encode()
         {
             return Err(refused());
         }
         Ok(())
+    }
+
+    pub(super) fn reconstruct_packet(&self) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        let binding = self.require_binding()?;
+        let [welcome, sealed_routing] = self.payloads;
+        Ok(Zeroizing::new(
+            V2JoinResponseData {
+                binding: &binding,
+                welcome,
+                sealed_routing,
+            }
+            .encode_packet_data()?,
+        ))
     }
 }
 

@@ -5,13 +5,17 @@ use catcoms_app::store::{
     NativeTextJoinedRowSelection, NativeTextJoinedSelectionPreparation, NativeTextSourceCommand,
     NativeUiInvocationMetadata, MAX_NATIVE_TEXT_INVITE_PACKET_BYTES,
 };
+use catcoms_app::AppError;
 use catcoms_rt::RequestCancellation;
 use std::net::IpAddr;
 use tauri::ipc::InvokeResponseBody;
 
 const INPUT: &str = "Enter a valid Chat V2 invite and an approved host IP address.";
-const BUSY: &str = "Chat is busy. Retry the same invitation.";
+pub(super) const BUSY: &str = "Chat is busy. Retry the same invitation.";
+pub(super) const FOUNDER_EXISTS: &str =
+    "This vault already has a Chat V2 server you created. Use a different vault to join this server.";
 const FAILED: &str = "Joining did not finish. Retry the same Chat V2 invitation.";
+const REOPEN: &str = "Reopen the vault to finish setting up approved chat history.";
 const CREDITS: usize = 8;
 
 type SelectionPreparation = NativeTextJoinedSelectionPreparation<OsCryptoRng>;
@@ -79,12 +83,17 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     drop(invoke.message);
     spawn(Box::pin(async move {
         let state = app.state::<AppState>();
+        #[cfg(test)]
+        join_progress("started");
         let result = complete(&state, &invocation).await;
         match result {
             Ok((selection, parked)) => {
+                #[cfg(test)]
+                join_progress("selected the original joined row");
                 if publish(&state, &invocation, selection.clone(), permit, resolver).await {
                     #[cfg(test)]
                     {
+                        join_progress("published the joined row");
                         let edge = state.native_text.join_startup_edge.lock().unwrap().clone();
                         if let Some(edge) = edge {
                             edge.wait_once().await;
@@ -97,6 +106,8 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                         &invocation.target,
                     )
                     .await;
+                    #[cfg(test)]
+                    join_progress("returned from connected worker startup");
                     if parked {
                         let Some(attempt) = prepare_reconnect(&state, &invocation, selection).await
                         else {
@@ -108,6 +119,31 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                             let _ = attempt.connect(&state.endpoint_dials).await;
                         }));
                     }
+                }
+            }
+            Err(error) if error == FOUNDER_EXISTS => {
+                // This refusal reports a fact about the authenticated vault.
+                // Keep its original generation live through IPC publication.
+                let Ok(_commit) =
+                    require_ui_session_generation(&state, invocation.generation).await
+                else {
+                    resolver.reject(listing::STALE);
+                    return;
+                };
+                let store = state.store.lock().await;
+                let original = store
+                    .as_ref()
+                    .and_then(MountedVault::as_text_v2)
+                    .is_some_and(|vault| invocation.target.is_for_original_vault(vault));
+                if original
+                    && !ui_session_closed(&state)
+                    && state.ui_session_generation.load(Ordering::SeqCst) == invocation.generation
+                    && !invocation.account.is_cancelled()
+                    && !state.native_text.sources.is_closing_cached()
+                {
+                    resolver.reject(error);
+                } else {
+                    resolver.reject(listing::STALE);
                 }
             }
             Err(error) => resolver.reject(error),
@@ -236,11 +272,12 @@ pub(super) async fn capture_with_retry<T: JoinCapture>(
         if account.is_cancelled() {
             return Err(listing::STALE.to_owned());
         }
-        let original = capture_once(state, generation, target, &capture).await?;
-        if !original.is_capture_busy() {
-            return Ok(original);
+        match capture_once(state, generation, target, &capture).await {
+            Ok(original) if !original.is_capture_busy() => return Ok(original),
+            Ok(_) => {}
+            Err(error) if [BUSY, founding::BUSY].contains(&error.as_str()) => {}
+            Err(error) => return Err(error),
         }
-        drop(original);
         if SystemClock.monotonic_ms() >= deadline {
             return Err(busy.to_owned());
         }
@@ -263,10 +300,14 @@ pub(super) async fn capture_once<T>(
         state
             .native_text
             .sources
-            .capture_join(store, |sources, vault| {
-                let command = vault
-                    .bind_native_source_command(&mut ui)
-                    .map_err(|_| listing::STALE)?;
+            .capture_join(store, BUSY, |sources, vault| {
+                let command =
+                    vault
+                        .bind_native_source_command(&mut ui)
+                        .map_err(|error| match error {
+                            AppError::ChatV2RegistryBusy => BUSY,
+                            _ => listing::STALE,
+                        })?;
                 output = Some(capture(sources, command));
                 Ok(())
             })
@@ -289,10 +330,10 @@ async fn complete(
         original.invite()?;
         prepared
             .has_parked_runtime(&original.account)
-            .map_err(|_| FAILED)
+            .map_err(|_| join_phase_failed("checking for a parked runtime"))
     })
     .await
-    .map_err(|_| FAILED)??;
+    .map_err(|_| join_phase_failed("running the parked-runtime check"))??;
     if !parked {
         let prepared: NativeTextJoinedRequestPreparation =
             capture_active(state, invocation, |sources, command| {
@@ -311,10 +352,13 @@ async fn complete(
                     &original.account,
                     &mut OsCryptoRng,
                 )
-                .map_err(|_| FAILED)
+                .map_err(|error| match error {
+                    AppError::ChatV2FounderAlreadyExists => FOUNDER_EXISTS,
+                    _ => join_phase_failed("saving the original request"),
+                })
         })
         .await
-        .map_err(|_| FAILED)??;
+        .map_err(|_| join_phase_failed("running the request save"))??;
         let prepared = capture_active(state, invocation, |sources, command| {
             sources.capture_join_request(command)
         })
@@ -324,41 +368,75 @@ async fn complete(
             let invite = original.invite()?;
             prepared
                 .prepare_exchange(&invite, original.account.clone())
-                .map_err(|_| FAILED)
+                .map_err(|_| join_phase_failed("preparing the covered request"))
         })
         .await
-        .map_err(|_| FAILED)??;
+        .map_err(|_| join_phase_failed("running exchange preparation"))??;
         let invite = invocation.invite()?;
         exchange
             .connect_approved_host(&invite, invocation.host, &state.endpoint_dials)
             .await
-            .map_err(|_| FAILED)?;
-        let mut delivery = Some(exchange.receive().await.map_err(|_| FAILED)?);
+            .map_err(|_| join_phase_failed("connecting to the approved host"))?;
+        #[cfg(test)]
+        join_progress("connected to the approved host");
+        #[cfg(test)]
+        let receive_started = SystemClock.monotonic_ms();
+        let mut delivery = Some(exchange.receive_with_connected_retry().await.map_err(|_| {
+            #[cfg(test)]
+            eprintln!(
+                "native Join Welcome receive ended after {} ms",
+                SystemClock.monotonic_ms().saturating_sub(receive_started),
+            );
+            join_phase_failed("receiving the Welcome")
+        })?);
+        #[cfg(test)]
+        join_progress("received the Welcome");
         let mut inputs = Some((
             OsCryptoRng,
             Box::new(SystemClock) as Box<dyn catcoms_rt::Clock + Send>,
         ));
         let mut work = None;
-        founding::with_current_vault(
+        #[cfg(test)]
+        let mut capture_refused = false;
+        let captured = founding::with_current_vault(
             state,
             invocation.generation,
             &invocation.target,
             |store, _| {
-                state.native_text.sources.capture_join(store, |sources, _| {
-                    work = Some(
-                        sources
-                            .capture_join_installation(&mut delivery, &mut inputs)
-                            .map_err(|_| FAILED)?,
-                    );
-                    Ok(())
-                })
+                state
+                    .native_text
+                    .sources
+                    .capture_join(store, BUSY, |sources, _| {
+                        work = Some(
+                            sources
+                                .capture_join_installation(&mut delivery, &mut inputs)
+                                .map_err(|_| {
+                                    #[cfg(test)]
+                                    {
+                                        capture_refused = true;
+                                    }
+                                    FAILED
+                                })?,
+                        );
+                        Ok(())
+                    })
             },
         )
-        .await?;
-        let mut work = work.ok_or(FAILED)?;
-        tauri::async_runtime::spawn_blocking(move || work.install().map_err(|_| FAILED))
-            .await
-            .map_err(|_| FAILED)??;
+        .await;
+        #[cfg(test)]
+        if capture_refused {
+            join_phase_failed("capturing the Welcome");
+        }
+        captured?;
+        let mut work = work.ok_or_else(|| join_phase_failed("locating the captured Welcome"))?;
+        tauri::async_runtime::spawn_blocking(move || {
+            work.install()
+                .map_err(|_| join_phase_failed("installing the Welcome"))
+        })
+        .await
+        .map_err(|_| join_phase_failed("running the Welcome install"))??;
+        #[cfg(test)]
+        join_progress("installed the original Welcome");
     }
     let prepared = capture_active(state, invocation, |sources, command| {
         sources.capture_joined_selection(command)
@@ -376,23 +454,67 @@ async fn complete(
                 &original.account,
                 &mut OsCryptoRng,
             )
-            .map_err(|_| FAILED)
+            .map_err(|error| observed_join_error("registered", error))
     })
     .await
     .map_err(|_| FAILED)??;
+    #[cfg(test)]
+    join_progress("registered the original membership");
     let prepared = capture_active(state, invocation, |sources, command| {
         sources.capture_joined_selection(command)
     })
     .await?;
+    #[cfg(test)]
+    join_progress("captured registered selection");
     let original = invocation.clone();
+    #[cfg(test)]
+    let before_receiver = *state.native_text.review_layout_fixture.lock().unwrap()
+        == ReviewLayoutFixture::BeforeReceiver;
     tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(test)]
+        join_progress("started blocking registered selection");
+        #[cfg(test)]
+        if before_receiver {
+            return prepared
+                .select_registered(&original.account)
+                .map(|selection| (selection, parked))
+                .map_err(|error| observed_join_error("selected", error).to_owned());
+        }
+        // The same parked original provisions its receiver before the
+        // first row and background workers can observe the joined state.
         prepared
-            .select_registered(&original.account)
+            .select_registered_with_review_storage(&original.account, &mut OsCryptoRng)
             .map(|selection| (selection, parked))
-            .map_err(|_| FAILED.to_owned())
+            .map_err(|error| observed_join_error("selected", error).to_owned())
     })
     .await
     .map_err(|_| FAILED)?
+}
+
+// Integration traces locate the slow failure without echoing the invite,
+// route, request, Welcome or vault details. The renderer message is stable.
+#[cfg(test)]
+fn join_progress(phase: &'static str) {
+    eprintln!(
+        "native first Join {phase} at {} ms",
+        SystemClock.monotonic_ms()
+    );
+}
+
+fn join_phase_failed(_phase: &'static str) -> &'static str {
+    #[cfg(test)]
+    eprintln!("native first Join could not finish {_phase}");
+    FAILED
+}
+
+fn observed_join_error(_phase: &str, error: AppError) -> &'static str {
+    #[cfg(test)]
+    eprintln!("native first Join could not finish {_phase}: {error:?}");
+    match error {
+        AppError::ChatV2JoinReviewReopen => REOPEN,
+        AppError::ChatV2ArchiveBusy => BUSY,
+        _ => FAILED,
+    }
 }
 
 async fn prepare_reconnect(

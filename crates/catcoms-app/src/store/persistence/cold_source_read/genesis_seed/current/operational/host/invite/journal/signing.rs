@@ -18,6 +18,7 @@ pub(in super::super) struct InviteSigningJournal {
     raw: JournalFile,
     attempt_covered: bool,
     raw_covered: bool,
+    raw_verified: bool,
     unexpected_raw: bool,
 }
 
@@ -96,6 +97,9 @@ fn seal_stage(
 }
 
 impl InviteSigningJournal {
+    pub(in super::super) fn finished_covering_raw_cached(&self) -> bool {
+        self.raw_verified
+    }
     pub(in super::super) fn prepare_attempt(
         &mut self,
         intent: &InviteIntentJournal,
@@ -136,6 +140,13 @@ impl InviteSigningJournal {
         guard: &V2TextCurrentGroupGuard<'_, '_>,
     ) -> Result<(), AppError> {
         intent.bind(guard)?;
+        self.cover_bound_attempt(intent)
+    }
+
+    pub(in super::super) fn cover_bound_attempt(
+        &mut self,
+        intent: &mut InviteIntentJournal,
+    ) -> Result<(), AppError> {
         intent.require_original()?;
         let pages = intent.pages()?;
         self.require_raw_absent(pages, &intent.names.raw)?;
@@ -154,10 +165,17 @@ impl InviteSigningJournal {
         intent: &mut InviteIntentJournal,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
     ) -> Result<(), AppError> {
+        intent.bind(guard)?;
+        self.require_bound_attempt(intent)
+    }
+
+    pub(in super::super) fn require_bound_attempt(
+        &mut self,
+        intent: &mut InviteIntentJournal,
+    ) -> Result<(), AppError> {
         if !self.attempt_covered {
             return Err(refused());
         }
-        intent.bind(guard)?;
         intent.require_original()?;
         let pages = intent.pages()?;
         self.attempt.require_exact(pages, &intent.names.attempt)?;
@@ -192,10 +210,18 @@ impl InviteSigningJournal {
         intent: &mut InviteIntentJournal,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
     ) -> Result<(), AppError> {
+        intent.bind(guard)?;
+        self.cover_bound_raw(intent)
+    }
+
+    pub(in super::super) fn cover_bound_raw(
+        &mut self,
+        intent: &mut InviteIntentJournal,
+    ) -> Result<(), AppError> {
+        self.raw_verified = false;
         if !self.attempt_covered || self.unexpected_raw {
             return Err(refused());
         }
-        intent.bind(guard)?;
         intent.require_original()?;
         let pages = intent.pages()?;
         self.attempt.require_exact(pages, &intent.names.attempt)?;
@@ -207,6 +233,7 @@ impl InviteSigningJournal {
         }
         self.attempt.require_exact(pages, &intent.names.attempt)?;
         intent.require_original()?;
+        self.raw_verified = true;
         Ok(())
     }
 }

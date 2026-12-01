@@ -14,6 +14,14 @@ mod interrupted;
 mod joining;
 mod repeated;
 
+/// Poll the shared setup outside the scenario's stack frame. The caller
+/// keeps the same runtime and waits for the original pair before proceeding.
+async fn prepare_legacy_pair() -> Box<Pair> {
+    tokio::spawn(async { Box::new(Pair::new_legacy().await) })
+        .await
+        .expect("peer fixture setup must complete")
+}
+
 #[tokio::test]
 async fn studio_actor_new_owner_keeps_open_edits_and_rotates_after_restart() {
     successor(target(), false, false).await;

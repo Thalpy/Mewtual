@@ -74,6 +74,10 @@ impl FreshV2TextFounderPolicy {
         policy.validate()?;
         Ok(policy)
     }
+
+    pub(in crate::store) fn genesis_seed_budget(&self) -> GenesisSeedBudget {
+        self.seed
+    }
     fn validate(&self) -> Result<(), AppError> {
         if !self.seed.supports_founder_limits(self.founder.limits) {
             return Err(refused());
@@ -240,6 +244,46 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedFreshV2TextFounder<T, R> {
             .as_mut()
             .ok_or_else(refused)?
             .handle_received_join_request(layout, incoming, routing_plan, signing, rng, negative)
+    }
+
+    /// The original warm host retains this exact authenticated, paid request.
+    /// The observation supplies neither durability nor native or physical authority.
+    pub(in crate::store) fn has_retained_join_request(
+        &self,
+        request: &catcoms_sync::V2JoinRequestPacketData<'_>,
+    ) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.has_retained_join_request(request))
+    }
+
+    pub(in crate::store) fn is_at_cached_governing_tip(
+        &self,
+        request: &catcoms_sync::V2MemberAddRequestData,
+    ) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.is_at_cached_governing_tip(request))
+    }
+
+    pub(in crate::store) fn lacks_installed_governing_head(&self) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.lacks_installed_governing_head())
+    }
+
+    pub(in crate::store) fn founder_publication_is_idle(&self) -> bool {
+        self.is_ready_data()
+            && self
+                .host
+                .as_ref()
+                .is_some_and(|host| host.founder_publication_is_idle())
     }
 
     pub(in crate::store) fn encode_selected_member_add(
@@ -548,6 +592,24 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedFreshV2TextFounder<T, R> {
             .as_mut()
             .ok_or(V2MemberSaveRefusal::Unavailable)?
             .prepare_member_history_with_access(layout, read, negative, rng, access)
+    }
+
+    pub(in crate::store) fn finish_warm_founder_review(
+        &mut self,
+        layout: &V2CurrentLayoutStore,
+        request: (crate::store::NativeTextInitialReviewRequest, bool),
+        keys: crate::store::critical_namespaces::native_registry::founder_review_intake::WarmFounderReviewKeys<'_>,
+        caller: &RequestCancellation,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<Option<catcoms_replication::chat::owner_bodies::ReviewStreamEntry>, AppError> {
+        keys.0.preflight(&self.origin)?;
+        if !self.is_ready_data() {
+            return Err(refused());
+        }
+        self.host
+            .as_mut()
+            .ok_or_else(refused)?
+            .finish_warm_founder_review(layout, request, keys, caller, rng)
     }
 
     pub(in crate::store) fn run_founder_member_receive(

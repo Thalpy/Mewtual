@@ -1,21 +1,34 @@
 //! Native connected request dispatch for the exact mounted row.
+mod contact_recovery;
+mod discovery;
+mod founder_turn;
+mod history;
+
+#[cfg(test)]
+pub(super) use history::receive_history_inventory;
+
 use super::*;
 use catcoms_app::store::{
+    NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
     NativeTextFounderMemberPublication, NativeTextFounderMemberPublicationReceipt,
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyProvider,
-    NativeTextJoinedMemberPublication, NativeTextJoinedMemberPublicationReceipt,
-    NativeTextJoinedRowSelection, NativeTextJoinedSelectionPreparation,
-    NativeTextMemberPreparation, NativeUiInvocationMetadata, V2MemberSaveRefusal,
+    NativeTextJoinedGoverningPollObservation, NativeTextJoinedMemberPublication,
+    NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedRowSelection,
+    NativeTextJoinedSelectionPreparation, NativeTextMemberPreparation, NativeUiInvocationMetadata,
+    V2MemberSaveRefusal,
 };
-use catcoms_rt::{RequestCancellation, TransportEvent};
+use catcoms_net::{NativeChatIngressAttachRefusal as AttachFounder, NativeChatJoinRequests};
+use catcoms_rt::{NativeChatKeyPurpose, RequestAuthority, RequestCancellation, TransportEvent};
+use std::sync::atomic::AtomicBool;
 
 type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
-type JoinedPreparation = (
+pub(super) type JoinedPreparation = (
     NativeTextJoinedSelectionPreparation<OsCryptoRng>,
     NativeTextJoinedRowSelection,
 );
 
-enum JoinedCaptureRefusal {
+pub(super) enum JoinedCaptureRefusal {
+    Busy,
     TableBusy,
     Stale,
 }
@@ -28,8 +41,20 @@ pub(super) struct Source {
     channel: u128,
     scope: RequestCancellation,
     member_work: Arc<server_table::NativeMemberWork>,
+    founder_join: founder_turn::FounderJoinWaiter,
+    // Scheduling hint for this original worker pair. Only a checked empty
+    // outbox sets it. Saved messages bypass this hint at the native resolver.
+    publication_idle: AtomicBool,
+    // Distinct gossip losses only reorder this original worker. Nothing
+    // survives a row replacement or UI generation change.
+    history_loss: std::sync::Mutex<history::HistoryLossHints>,
+    founder_archive_peers: std::sync::Mutex<Option<NativeTextFounderArchivePeers>>,
     _payment: NativeUiInvocationMetadata,
 }
+const _: () = assert!(
+    size_of::<Source>() + 2 * size_of::<usize>() + history::LOSS_HINT_QUEUE_BYTES
+        <= NativeUiInvocationBudget::metadata_bytes()
+);
 
 /// Called after authenticated unlock or after publishing a native row.
 /// Each actual mesh admits one receiver. Foreign, removed and superseded rows
@@ -68,60 +93,146 @@ pub(super) async fn start_current<R: tauri::Runtime>(
     for source in sources.into_iter().flatten() {
         if matches!(&source.selection, server_table::NativeSelection::Joined(_)) {
             start_dependencies(app, state, Arc::new(source)).await;
-            continue;
-        }
-        let Some(prepared) = source.capture(state).await else {
-            continue;
-        };
-        let scope = source.scope.clone();
-        let opened = tauri::async_runtime::spawn_blocking(move || {
-            prepared.open_connected_join_requests(scope)
-        })
-        .await;
-        if let Ok(Ok(requests)) = opened {
-            let governing = if let Some(prepared) = source.capture(state).await {
-                let scope = source.negative();
-                tauri::async_runtime::spawn_blocking(move || {
-                    prepared.open_connected_governing_requests(scope)
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-            } else {
-                None
-            };
-            let source = Arc::new(source);
-            let app = app.clone();
-            drop(tauri::async_runtime::spawn(async move {
-                let mut scope = source.negative();
-                tokio::select! {
-                    biased;
-                    _ = scope.cancelled() => {}
-                    _ = async {
-                        #[cfg(test)]
-                        {
-                            let edge = app.state::<AppState>().native_text
-                                .founder_workers_edge.lock().unwrap().clone();
-                            if let Some(edge) = edge {
-                                edge.wait_once().await;
-                            }
-                        }
-                        tokio::join!(
-                            serve(&app, &source, requests),
-                            drain_outbox(&app, &source),
-                            super::receiving::run_founder(&app, &source),
-                            super::receiving::serve_founder_dependencies(&app, &source),
-                            async {
-                                if let Some(requests) = governing {
-                                    serve_governing(&app, &source, requests).await;
-                                }
-                            },
-                        );
-                    } => {}
-                }
-            }));
+        } else {
+            start_founder(app, state, Arc::new(source)).await;
         }
     }
+}
+
+type FounderAttachment = Result<NativeChatJoinRequests, AttachFounder>;
+
+async fn attach_founder(
+    state: &AppState,
+    source: &Source,
+    purpose: NativeChatKeyPurpose,
+) -> FounderAttachment {
+    let prepared = source.try_capture_founder(state).await?;
+    let scope = source.negative();
+    tauri::async_runtime::spawn_blocking(move || {
+        prepared.attach_founder_requests_checked(purpose, scope)
+    })
+    .await
+    .map_err(|_| AttachFounder::Closed)?
+}
+
+async fn finish_founder_attachment(
+    state: &AppState,
+    source: &Source,
+    purpose: NativeChatKeyPurpose,
+    mut attachment: FounderAttachment,
+) -> Option<NativeChatJoinRequests> {
+    let mut scope = source.negative();
+    #[cfg(test)]
+    let probe = state
+        .native_text
+        .founder_startup_probe
+        .lock()
+        .unwrap()
+        .clone();
+    loop {
+        match attachment {
+            Ok(requests) => {
+                #[cfg(test)]
+                if let Some(probe) = probe
+                    .as_ref()
+                    .filter(|_| purpose == NativeChatKeyPurpose::JoinWelcome)
+                {
+                    probe.join_ready.notify_one();
+                }
+                return Some(requests);
+            }
+            Err(AttachFounder::Contended) =>
+            {
+                #[cfg(test)]
+                if let Some(probe) = &probe {
+                    match purpose {
+                        NativeChatKeyPurpose::JoinWelcome => probe.join_busy.notify_one(),
+                        NativeChatKeyPurpose::GoverningHeader => probe.governing_busy.notify_one(),
+                        _ => unreachable!("only founder ingress purposes are scheduled"),
+                    }
+                }
+            }
+            Err(_) => return None,
+        }
+        // The failed capture and its payment are gone before this wait.
+        // Reacquire only through this installed row and UI generation.
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = SystemClock.sleep(Duration::from_millis(100)) => {},
+        }
+        attachment = attach_founder(state, source, purpose).await;
+    }
+}
+
+async fn start_founder<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: Arc<Source>,
+) {
+    let Some(workers) = InstalledWorkers::claim(&source) else {
+        return;
+    };
+    #[cfg(test)]
+    {
+        let probe = state
+            .native_text
+            .founder_startup_probe
+            .lock()
+            .unwrap()
+            .clone();
+        if let Some(probe) = probe {
+            probe.before.wait_once().await;
+        }
+    }
+    // Preserve immediate readiness on the uncontended startup path. A busy
+    // lane transfers only its paid original source into the background.
+    let join = attach_founder(state, &source, NativeChatKeyPurpose::JoinWelcome).await;
+    let governing = attach_founder(state, &source, NativeChatKeyPurpose::GoverningHeader).await;
+    let can_continue = |attachment: &FounderAttachment| {
+        matches!(attachment, Ok(_) | Err(AttachFounder::Contended))
+    };
+    if !can_continue(&join) && !can_continue(&governing) {
+        return;
+    }
+    let app = app.clone();
+    drop(tauri::async_runtime::spawn(async move {
+        let _workers = workers;
+        let mut scope = source.negative();
+        let state = app.state::<AppState>();
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => {}
+            _ = async {
+                #[cfg(test)]
+                {
+                    let edge = state.native_text.founder_workers_edge.lock().unwrap().clone();
+                    if let Some(edge) = edge {
+                        edge.wait_once().await;
+                    }
+                }
+                tokio::join!(
+                    async {
+                        if let Some(requests) = finish_founder_attachment(
+                            &state, &source, NativeChatKeyPurpose::JoinWelcome, join,
+                        ).await {
+                            serve(&app, &source, requests).await;
+                        }
+                    },
+                    drain_outbox(&app, &source),
+                    super::receiving::run_founder(&app, &source),
+                    super::receiving::serve_founder_dependencies(&app, &source),
+                    async {
+                        if let Some(requests) = finish_founder_attachment(
+                            &state, &source, NativeChatKeyPurpose::GoverningHeader, governing,
+                        ).await {
+                            serve_governing(&app, &source, requests).await;
+                        }
+                    },
+                );
+            } => {}
+        }
+    }));
 }
 
 impl Source {
@@ -156,19 +267,94 @@ impl Source {
             channel: data.channel,
             scope,
             member_work: data.member_work.clone(),
+            founder_join: founder_turn::FounderJoinWaiter::default(),
+            publication_idle: AtomicBool::new(false),
+            history_loss: std::sync::Mutex::default(),
+            founder_archive_peers: std::sync::Mutex::new(None),
             _payment: payment.take()?,
         })
+    }
+
+    pub(super) fn mark_founder_archive_interest(&self) {
+        if let Some(mark) = self.generation.checked_add(1) {
+            self.member_work
+                .founder_archive_interest
+                .store(mark, Ordering::Release);
+        }
+    }
+
+    pub(super) fn founder_archive_enabled(&self) -> bool {
+        self.selection.founder().is_some_and(|founder| {
+            founder.is_recovered_founder_data()
+                || self.generation.checked_add(1).is_some_and(|mark| {
+                    self.member_work
+                        .founder_archive_interest
+                        .load(Ordering::Acquire)
+                        == mark
+                })
+        })
+    }
+
+    pub(super) fn remember_archive_peers(&self, peers: Option<NativeTextFounderArchivePeers>) {
+        if let Ok(mut old) = self.founder_archive_peers.lock() {
+            let retired = std::mem::replace(&mut *old, peers);
+            drop(old);
+            drop(retired);
+        }
+    }
+
+    pub(super) fn founder_archive_candidates(&self) -> Option<Vec<NativeTextFounderArchivePeer>> {
+        let mut stored = self.founder_archive_peers.try_lock().ok()?;
+        if stored
+            .as_ref()
+            .is_some_and(|peers| !peers.is_current_cached())
+        {
+            let retired = stored.take();
+            drop(stored);
+            drop(retired);
+            return Some(Vec::new());
+        }
+        match stored.as_ref() {
+            Some(peers) => peers.candidates(),
+            None => Some(Vec::new()),
+        }
+    }
+
+    pub(super) fn note_history_loss(&self, peer: catcoms_rt::PeerId) {
+        if self.scope.is_cancelled() {
+            return;
+        }
+        if let Ok(mut loss) = self.history_loss.lock() {
+            loss.observe(peer, SystemClock.monotonic_ms());
+        }
+    }
+
+    pub(super) async fn take_founder_dependency_turn(
+        &self,
+        original: &dyn RequestAuthority,
+        discovery: bool,
+        owes_discovery: &mut bool,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.founder_join
+            .take_dependency_turn(
+                &self.member_work,
+                self.negative(),
+                original,
+                discovery,
+                owes_discovery,
+            )
+            .await
     }
 
     pub(super) async fn capture_joined(&self, state: &AppState) -> Option<JoinedPreparation> {
         self.try_capture_joined(state).await.ok()
     }
 
-    async fn try_capture_joined(
+    pub(super) async fn try_capture_joined(
         &self,
         state: &AppState,
     ) -> Result<JoinedPreparation, JoinedCaptureRefusal> {
-        use JoinedCaptureRefusal::{Stale, TableBusy};
+        use JoinedCaptureRefusal::{Busy, Stale, TableBusy};
         let server_table::NativeSelection::Joined(row) = &self.selection else {
             return Err(Stale);
         };
@@ -178,7 +364,7 @@ impl Source {
         let mut ui = Some(
             founding::ui_capture(state, self.generation, &self.target)
                 .await
-                .map_err(|_| Stale)?,
+                .map_err(|error| if error == founding::BUSY { Busy } else { Stale })?,
         );
         let mut output = None;
         {
@@ -196,7 +382,13 @@ impl Source {
                 .native_text
                 .sources
                 .capture_joined_member(&store, &mut ui, row, &mut output)
-                .map_err(|_| Stale)?;
+                .map_err(|error| {
+                    if error == membership::BUSY {
+                        Busy
+                    } else {
+                        Stale
+                    }
+                })?;
         }
         Ok((output.ok_or(Stale)?, row.clone()))
     }
@@ -213,8 +405,12 @@ impl Source {
         self.channel
     }
 
-    /// Notify the main renderer of one changed Create. Text is available only
-    /// through a fresh guarded history invocation from the installed row.
+    pub(super) fn generation_data(&self) -> u64 {
+        self.generation
+    }
+
+    /// Invalidate a cached Create, including when a newly staged mutation
+    /// is waiting on disk. The event carries no text or save success.
     pub(super) async fn notify_received<R: tauri::Runtime>(
         &self,
         app: &tauri::AppHandle<R>,
@@ -292,34 +488,60 @@ impl Source {
     }
 
     pub(super) async fn capture(&self, state: &AppState) -> Option<Preparation> {
+        self.try_capture_founder(state).await.ok()
+    }
+
+    async fn try_capture_founder(&self, state: &AppState) -> Result<Preparation, AttachFounder> {
         if self.scope.is_cancelled() {
-            return None;
+            return Err(AttachFounder::Revoked);
         }
-        let mut budget = Some(state.native_text.sources.policy().prepare_member().ok()?);
+        let mut budget = Some(
+            state
+                .native_text
+                .sources
+                .policy()
+                .prepare_member()
+                .map_err(|_| AttachFounder::Contended)?,
+        );
         let mut ui = Some(
             founding::ui_capture(state, self.generation, &self.target)
                 .await
-                .ok()?,
+                .map_err(|error| {
+                    if error == founding::BUSY {
+                        AttachFounder::Contended
+                    } else {
+                        AttachFounder::Closed
+                    }
+                })?,
         );
         let mut output = None;
         {
             let _commit = require_ui_session_generation(state, self.generation)
                 .await
-                .ok()?;
+                .map_err(|_| AttachFounder::Revoked)?;
             let store = state.store.lock().await;
             {
-                let table = state.servers.try_lock().ok()?;
+                let table = state
+                    .servers
+                    .try_lock()
+                    .map_err(|_| AttachFounder::Contended)?;
                 if !self.still_installed(state, &store, &table) {
-                    return None;
+                    return Err(AttachFounder::Revoked);
                 }
             }
             state
                 .native_text
                 .sources
                 .capture_member(&store, &mut ui, &self.selection, &mut budget, &mut output)
-                .ok()?;
+                .map_err(|error| {
+                    if error == sending::BUSY {
+                        AttachFounder::Contended
+                    } else {
+                        AttachFounder::Closed
+                    }
+                })?;
         }
-        output
+        output.ok_or(AttachFounder::Closed)
     }
 }
 
@@ -368,6 +590,7 @@ async fn attach_joined_dependency_provider(
                 #[cfg(test)]
                 state.native_text.join_startup_table_busy.notify_one();
             }
+            Err(JoinedCaptureRefusal::Busy) => {}
             Err(JoinedCaptureRefusal::Stale) => return None,
         }
         // Each failed attempt has returned all original guards and payment.
@@ -379,15 +602,34 @@ async fn attach_joined_dependency_provider(
     }
 }
 
-struct JoinedWorkers {
+struct InstalledWorkers {
     row: Arc<server_table::NativeMemberWork>,
     generation: u64,
 }
 
-impl Drop for JoinedWorkers {
+impl InstalledWorkers {
+    fn claim(source: &Source) -> Option<Self> {
+        if source.scope.is_cancelled() {
+            return None;
+        }
+        source
+            .member_work
+            .worker_generation
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
+                (current < source.generation).then_some(source.generation)
+            })
+            .ok()?;
+        Some(Self {
+            row: source.member_work.clone(),
+            generation: source.generation,
+        })
+    }
+}
+
+impl Drop for InstalledWorkers {
     fn drop(&mut self) {
         // A previous authenticated generation cannot release a newer claim.
-        let _ = self.row.joined_worker_generation.compare_exchange(
+        let _ = self.row.worker_generation.compare_exchange(
             self.generation,
             0,
             Ordering::SeqCst,
@@ -403,20 +645,8 @@ async fn start_dependencies<R: tauri::Runtime>(
 ) {
     // Provider authority changes with membership while this group stays live.
     // A second startup must not duplicate workers during provider rollover.
-    if source.scope.is_cancelled()
-        || source
-            .member_work
-            .joined_worker_generation
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < source.generation).then_some(source.generation)
-            })
-            .is_err()
-    {
+    let Some(worker_group) = InstalledWorkers::claim(&source) else {
         return;
-    }
-    let worker_group = JoinedWorkers {
-        row: source.member_work.clone(),
-        generation: source.generation,
     };
     let Some(provider) = attach_joined_dependency_provider(state, &source).await else {
         return;
@@ -440,8 +670,20 @@ async fn start_dependencies<R: tauri::Runtime>(
                     serve_dependencies(app.clone(), source.clone(), provider),
                     drain_outbox(&app, &source),
                     serve_joined_governing(&app, &source),
+                    history::recover(&app, &source),
+                    contact_recovery::restore(&app, &source),
+                    contact_recovery::restore_founder(&app, &source),
+                    discovery::run(&app, &source),
                     async {
                         if let Some((initial, payment)) = receive {
+                            #[cfg(test)]
+                            {
+                                let edge = app.state::<AppState>().native_text
+                                    .join_history_receive_edge.lock().unwrap().take();
+                                if let Some(edge) = edge {
+                                    edge.wait_once().await;
+                                }
+                            }
                             super::receiving::run(&app, &source, initial, payment).await;
                         }
                     },
@@ -454,8 +696,221 @@ async fn start_dependencies<R: tauri::Runtime>(
 
 const OUTBOX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
 const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
+const OUTBOX_IDLE_SCAN: std::time::Duration = std::time::Duration::from_secs(15);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
-const GOVERNING_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+const GOVERNING_FOLLOW_UP: std::time::Duration = std::time::Duration::from_secs(1);
+const GOVERNING_LOCAL_RETRY: std::time::Duration = std::time::Duration::from_millis(100);
+
+#[derive(Default, PartialEq, Eq)]
+enum GoverningPollCadence {
+    #[default]
+    Ordinary,
+    FollowUpReady,
+    FollowUpStarted,
+}
+
+#[derive(Default)]
+struct GoverningPollSchedule {
+    cadence: GoverningPollCadence,
+    omissions: u8,
+    completed_wait: std::time::Duration,
+    counted_wait: std::time::Duration,
+}
+
+impl GoverningPollSchedule {
+    fn next_delay(&mut self) -> std::time::Duration {
+        if self.cadence == GoverningPollCadence::FollowUpReady {
+            self.cadence = GoverningPollCadence::FollowUpStarted;
+            return GOVERNING_FOLLOW_UP;
+        }
+        self.cadence = GoverningPollCadence::Ordinary;
+        // One verified local frontier can count at most one request window
+        // toward its retries. Quiet omissions consume only their own wait.
+        // Keep at least the ordinary cooldown after each request completes.
+        let interval = GOVERNING_RETRY * (u32::from(self.omissions) + 1);
+        let credit = std::mem::take(&mut self.completed_wait)
+            .min(catcoms_rt::REQUEST_TIMEOUT.saturating_sub(self.counted_wait))
+            .min(interval - GOVERNING_RETRY);
+        self.counted_wait += credit;
+        interval - credit
+    }
+
+    fn note_receive<T>(
+        &mut self,
+        received: &Result<Result<T, catcoms_rt::TransportError>, tokio::time::error::Elapsed>,
+        wait: std::time::Duration,
+    ) {
+        use catcoms_rt::TransportError;
+        self.completed_wait = std::time::Duration::ZERO;
+        if matches!(
+            received,
+            Err(_) | Ok(Err(TransportError::NoResponse | TransportError::Timeout(_)))
+        ) {
+            self.omissions = (self.omissions + 1).min(2);
+            self.completed_wait = wait.min(catcoms_rt::REQUEST_TIMEOUT);
+        }
+    }
+
+    fn reset_route(&mut self) {
+        self.cadence = GoverningPollCadence::Ordinary;
+        self.omissions = 0;
+        self.completed_wait = std::time::Duration::ZERO;
+    }
+
+    fn selected_successor(&mut self, only_founder_route: bool) {
+        // The current row has durably selected the exact successor. Allow
+        // one earlier check for another step, then owe an ordinary wait
+        // even if that follow-up also advances the ledger.
+        let cadence = match self.cadence {
+            GoverningPollCadence::Ordinary if only_founder_route => {
+                GoverningPollCadence::FollowUpReady
+            }
+            _ => GoverningPollCadence::Ordinary,
+        };
+        *self = Self {
+            cadence,
+            ..Self::default()
+        };
+    }
+
+    fn started_follow_up(&self) -> bool {
+        self.cadence == GoverningPollCadence::FollowUpStarted
+    }
+
+    fn accept_route(&mut self, same_connection: bool, only_founder_route: bool) -> bool {
+        let allowed = !self.started_follow_up() || (same_connection && only_founder_route);
+        if !same_connection || !allowed {
+            self.reset_route();
+        }
+        allowed
+    }
+}
+
+#[cfg(test)]
+mod governing_poll_schedule_tests {
+    use super::*;
+    use catcoms_rt::{PeerId, TransportError};
+    use std::time::Duration;
+
+    #[tokio::test]
+    async fn governing_poll_omissions_back_off_only_the_original_row() {
+        let mut schedule = GoverningPollSchedule::default();
+        let mut other = GoverningPollSchedule::default();
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::Busy)), Duration::from_secs(8));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        // The failing 50-member run reached the high tier with a quiet tip
+        // omission (81 ms) and a full queue omission (3 ms) before the Add.
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::NoResponse)),
+            Duration::from_millis(81),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_millis(9_919));
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::NoResponse)),
+            Duration::from_millis(3),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_millis(14_997));
+        let elapsed = tokio::time::timeout(
+            Duration::ZERO,
+            std::future::pending::<Result<(), TransportError>>(),
+        )
+        .await;
+        assert!(elapsed.is_err());
+        schedule.note_receive(&elapsed, Duration::from_secs(10));
+        assert_eq!(schedule.next_delay(), Duration::from_millis(5_084));
+        // A local retry or a permanently silent peer cannot reuse the time.
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
+            Duration::from_secs(7),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        schedule.reset_route();
+        assert_eq!(schedule.next_delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::NoResponse)), Duration::ZERO);
+        assert_eq!(schedule.next_delay(), Duration::from_secs(10));
+        schedule.note_receive(&elapsed, Duration::from_secs(10));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        assert_eq!(other.next_delay(), Duration::from_secs(5));
+        schedule.note_receive::<()>(&Ok(Err(TransportError::Cancelled)), Duration::from_secs(5));
+        schedule.note_receive(&Ok(Ok(())), Duration::from_secs(5));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(15));
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        schedule.note_receive::<()>(
+            &Ok(Err(TransportError::Timeout(PeerId::from_u64(1)))),
+            Duration::from_secs(3),
+        );
+        assert_eq!(schedule.next_delay(), Duration::from_secs(7));
+        schedule.note_receive(&elapsed, Duration::from_secs(10));
+        assert_eq!(schedule.completed_wait, Duration::from_secs(10));
+        assert_eq!(schedule.next_delay(), Duration::from_secs(8));
+        schedule.selected_successor(true);
+        assert_eq!(schedule.completed_wait, Duration::ZERO);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        for outcome in [
+            Ok(Err(TransportError::Busy)),
+            Ok(Err(TransportError::Cancelled)),
+            Ok(Ok(())),
+        ] {
+            let mut schedule = GoverningPollSchedule::default();
+            schedule.note_receive(&elapsed, Duration::MAX);
+            assert_eq!(schedule.completed_wait, catcoms_rt::REQUEST_TIMEOUT);
+            schedule.note_receive(&outcome, Duration::MAX);
+            assert_eq!(schedule.next_delay(), Duration::from_secs(10));
+        }
+    }
+
+    #[test]
+    fn governing_progress_allows_one_follow_up_between_ordinary_polls() {
+        let mut schedule = GoverningPollSchedule::default();
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        schedule.selected_successor(false);
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        assert!(schedule.accept_route(true, true));
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        // Local preparation can fail before using the wire. Its spent
+        // opportunity does not change the next ordinary delay.
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        schedule.selected_successor(true);
+        schedule.reset_route();
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        assert!(!schedule.started_follow_up());
+
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        assert!(!schedule.accept_route(false, true));
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        assert!(!schedule.started_follow_up());
+
+        schedule.selected_successor(true);
+        assert_eq!(schedule.next_delay(), GOVERNING_FOLLOW_UP);
+        assert!(!schedule.accept_route(true, false));
+        assert_eq!(schedule.next_delay(), GOVERNING_RETRY);
+        assert!(!schedule.started_follow_up());
+    }
+}
+
+#[cfg(test)]
+pub(super) fn governing_trace(
+    source: &Source,
+    phase: &str,
+    started: u64,
+    outcome: impl std::fmt::Debug,
+) {
+    eprintln!(
+        "governing {phase} row {:p} at {started} ms, took {} ms, {outcome:?}",
+        Arc::as_ptr(source.member_work()),
+        SystemClock.monotonic_ms().saturating_sub(started),
+    );
+}
 
 async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Source) {
     let mut scope = source.negative();
@@ -482,10 +937,16 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
             continue;
         };
         while let Some(request) = provider.next().await {
-            let Some(permit) = source.member_work.try_background() else {
-                continue;
-            };
-            let Some((prepared, row)) = source.capture_joined(&state).await else {
+            let waiting = request.cancellation_authority();
+            let Some((permit, (prepared, row))) = capture_admitted_joined_request(
+                &state,
+                source,
+                waiting.as_ref(),
+                #[cfg(test)]
+                false,
+            )
+            .await
+            else {
                 continue;
             };
             let caller = scope.clone();
@@ -498,49 +959,333 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
     }
 }
 
+struct GoverningPollCapture {
+    local: tokio::sync::OwnedMutexGuard<()>,
+    prepared: JoinedPreparation,
+    #[cfg(test)]
+    timing: GoverningPollTiming,
+}
+
+#[cfg(test)]
+struct GoverningPollTiming {
+    wait_ms: u64,
+    capture_ms: u64,
+    retried: bool,
+}
+
+#[cfg(test)]
+impl GoverningPollTiming {
+    fn report(&self, source: &Source, outcome: &str, proof_ms: Option<u64>) {
+        eprintln!(
+            "governing poll row {:p}, FIFO wait {} ms, capture {} ms, blocking proof {proof_ms:?} ms, short retry {}, {outcome}",
+            Arc::as_ptr(source.member_work()),
+            self.wait_ms,
+            self.capture_ms,
+            self.retried,
+        );
+    }
+}
+
+/// A poll refused at capture has no route or request yet. Release its local
+/// permit and give the same original row one short chance to prepare.
+async fn capture_governing_poll(
+    state: &AppState,
+    source: &Source,
+    route: &mut Option<NativeTextJoinedGoverningPollObservation<OsCryptoRng>>,
+) -> Option<GoverningPollCapture> {
+    let mut scope = source.negative();
+    // These negative observations keep no preparation or permit between
+    // polls. A connected or unknown route still takes the original FIFO.
+    if route.as_ref().is_some_and(|route| route.can_defer(&scope)) {
+        #[cfg(test)]
+        governing_trace(
+            source,
+            "poll preflight",
+            SystemClock.monotonic_ms(),
+            "no governing route",
+        );
+        return None;
+    }
+    let mut retried = false;
+    loop {
+        #[cfg(test)]
+        let wait_start = SystemClock.monotonic_ms();
+        let local = source.member_work.foreground(scope.clone()).await?;
+        #[cfg(test)]
+        let capture_start = SystemClock.monotonic_ms();
+        let prepared = source.try_capture_joined(state).await;
+        #[cfg(test)]
+        let timing = GoverningPollTiming {
+            wait_ms: capture_start.saturating_sub(wait_start),
+            capture_ms: SystemClock.monotonic_ms().saturating_sub(capture_start),
+            retried,
+        };
+        match prepared {
+            Ok(prepared) if !prepared.0.is_capture_busy_cached() => {
+                let (selection, row) = &prepared;
+                let route = route.get_or_insert_with(|| selection.observe_governing_poll(row));
+                if route.can_defer(&scope) {
+                    drop(local);
+                    #[cfg(test)]
+                    timing.report(source, "no governing route", None);
+                    return None;
+                }
+                return Some(GoverningPollCapture {
+                    local,
+                    prepared,
+                    #[cfg(test)]
+                    timing,
+                });
+            }
+            Err(JoinedCaptureRefusal::Stale) => {
+                drop(local);
+                #[cfg(test)]
+                timing.report(source, "stale", None);
+                return None;
+            }
+            Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                drop(local);
+                #[cfg(test)]
+                timing.report(source, "busy", None);
+                if retried {
+                    return None;
+                }
+            }
+        }
+        #[cfg(test)]
+        {
+            let probe = state
+                .native_text
+                .join_governing_apply_probe
+                .lock()
+                .unwrap()
+                .clone();
+            if let Some(probe) = probe {
+                tokio::select! {
+                    biased;
+                    _ = scope.cancelled() => return None,
+                    _ = probe.preparation_busy.wait_once() => {},
+                }
+            }
+        }
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = SystemClock.sleep(GOVERNING_LOCAL_RETRY) => {},
+        }
+        retried = true;
+    }
+}
+
+#[cfg(test)]
+pub(super) async fn governing_poll_needs_fifo_for_test(
+    state: &AppState,
+    source: &Source,
+    route: &mut Option<NativeTextJoinedGoverningPollObservation<OsCryptoRng>>,
+) -> bool {
+    capture_governing_poll(state, source, route).await.is_some()
+}
+
 async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Source) {
+    #[cfg(test)]
+    {
+        let edge = app
+            .state::<AppState>()
+            .native_text
+            .join_governing_start
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(edge) = edge {
+            edge.wait_once().await;
+        }
+    }
     let mut scope = source.negative();
     let mut waiting = None;
+    let mut retry_paid = false;
+    let mut poll_schedule = GoverningPollSchedule::default();
+    let mut poll_route = None;
+    let mut previous_route: Option<catcoms_net::NativeChatMemberDependencyObservation> = None;
+    #[cfg(test)]
+    let mut probe: Option<Arc<super::tests::GoverningApplyProbe>> = None;
     loop {
+        let fast = std::mem::take(&mut retry_paid);
+        let delay = if fast {
+            GOVERNING_LOCAL_RETRY
+        } else if waiting.is_some() {
+            GOVERNING_RETRY
+        } else {
+            poll_schedule.next_delay()
+        };
+        let idle_route = previous_route.clone().filter(|_| waiting.is_none());
+        let retired_route = async move {
+            match idle_route {
+                Some(route) => route.revoked().await,
+                None => std::future::pending::<()>().await,
+            }
+        };
         tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(GOVERNING_RETRY) => {}
+            _ = retired_route => {
+                previous_route = None;
+                poll_schedule.reset_route();
+                continue;
+            }
+            _ = SystemClock.sleep(delay) => {}
         }
         let state = app.state::<AppState>();
         if waiting.is_none() {
-            let Some(local) = source.member_work.try_background() else {
+            // The short local retry applies held bytes only. It never
+            // spends a wire attempt or changes the next poll interval.
+            if fast {
                 continue;
-            };
-            let Some((prepared, row)) = source.capture_joined(&state).await else {
+            }
+            #[cfg(test)]
+            let started = SystemClock.monotonic_ms();
+            // Governing progress must survive another worker's periodic
+            // local turn. Release local custody before waiting on TCP.
+            let Some(GoverningPollCapture {
+                local,
+                prepared: (prepared, row),
+                #[cfg(test)]
+                timing,
+            }) = capture_governing_poll(&state, source, &mut poll_route).await
+            else {
+                #[cfg(test)]
+                governing_trace(source, "poll", started, "unavailable");
                 continue;
             };
             let caller = source.negative();
-            let Ok(Ok(exchange)) = tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(test)]
+            let prepare_start = SystemClock.monotonic_ms();
+            let prepared = tauri::async_runtime::spawn_blocking(move || {
                 let _local = local;
-                prepared.prepare_governing_exchange(&row, caller)
+                #[cfg(test)]
+                let proof_start = SystemClock.monotonic_ms();
+                let result = prepared.prepare_governing_exchange(&row, caller);
+                #[cfg(test)]
+                let result = (
+                    result,
+                    SystemClock.monotonic_ms().saturating_sub(proof_start),
+                );
+                result
             })
-            .await
-            else {
+            .await;
+            #[cfg(test)]
+            let prepared = prepared.map(|(result, proof_ms)| {
+                timing.report(source, "proof returned", Some(proof_ms));
+                result
+            });
+            let Ok(Ok(exchange)) = prepared else {
+                #[cfg(test)]
+                governing_trace(source, "prepare", prepare_start, prepared);
                 continue;
             };
-            let Ok(Ok(response)) =
-                tokio::time::timeout(GOVERNING_TIMEOUT, exchange.receive()).await
-            else {
+            let route = exchange.observe_route();
+            let only_founder_route = exchange.only_founder_route();
+            let same_route = previous_route.as_ref().is_some_and(|previous| {
+                previous.is_current_cached() && previous.is_same_connection(&route)
+            });
+            let use_route = poll_schedule.accept_route(same_route, only_founder_route);
+            previous_route = Some(route);
+            if !use_route {
+                // A helper can have joined the route rotation, or the
+                // founder can have reconnected during the early timer.
+                // Drop the prepared turn and start with the ordinary wait.
+                continue;
+            }
+            #[cfg(test)]
+            governing_trace(source, "prepare", prepare_start, "exchange");
+            #[cfg(test)]
+            if let Some(probe) = state
+                .native_text
+                .join_governing_apply_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+            {
+                probe.submissions.fetch_add(1, Ordering::SeqCst);
+            }
+            // The lower request keeps its paid slot and the founder can
+            // still serve it after this waiter goes away. Stay interested
+            // for the existing transport window. The outer deadline also
+            // bounds a request that has yet to enter the driver.
+            let sent = SystemClock.monotonic_ms();
+            let received =
+                tokio::time::timeout(catcoms_rt::REQUEST_TIMEOUT, exchange.receive()).await;
+            let Ok(Ok(response)) = received else {
+                // An omission or elapsed wait changes cadence only. No
+                // received bytes mean no new governing proof or absence claim.
+                let wait = Duration::from_millis(SystemClock.monotonic_ms().saturating_sub(sent));
+                poll_schedule.note_receive(&received, wait);
+                #[cfg(test)]
+                governing_trace(source, "receive", sent, received);
                 continue;
             };
-            waiting = Some(response);
+            #[cfg(test)]
+            governing_trace(source, "receive", sent, "paid reply");
+            waiting = Some((response, only_founder_route));
+            #[cfg(test)]
+            {
+                probe = state
+                    .native_text
+                    .join_governing_apply_probe
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(probe) = &probe {
+                    probe.short_capture.store(timing.retried, Ordering::SeqCst);
+                    probe.received.wait_once().await;
+                }
+            }
         }
-        let Some(local) = source.member_work.try_background() else {
-            continue;
+        // Hold the paid reply while waiting; applying it rechecks the
+        // original request, selected parent and connection after the wait.
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
+        let Some(local) = source.member_work.foreground(scope.clone()).await else {
+            return;
         };
-        let Some((prepared, row)) = source.capture_joined(&state).await else {
-            continue;
+        #[cfg(test)]
+        governing_trace(source, "apply permit", started, "admitted");
+        #[cfg(test)]
+        let capture_start = SystemClock.monotonic_ms();
+        let capture = source.try_capture_joined(&state).await;
+        #[cfg(test)]
+        let table_busy = matches!(&capture, Err(JoinedCaptureRefusal::TableBusy));
+        let (prepared, row) = match capture {
+            Ok((prepared, row)) if !prepared.is_capture_busy_cached() => (prepared, row),
+            Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                drop(local);
+                retry_paid = !fast;
+                #[cfg(test)]
+                {
+                    governing_trace(source, "apply capture", capture_start, "busy");
+                    if let Some(probe) = probe.as_ref().filter(|_| table_busy) {
+                        probe.local_busy.wait_once().await;
+                    }
+                }
+                continue;
+            }
+            Err(JoinedCaptureRefusal::Stale) => {
+                drop(local);
+                waiting = None;
+                #[cfg(test)]
+                governing_trace(source, "apply capture", capture_start, "stale");
+                continue;
+            }
         };
-        let Some(response) = waiting.take() else {
+        #[cfg(test)]
+        governing_trace(source, "apply capture", capture_start, "ready");
+        #[cfg(test)]
+        let apply_start = SystemClock.monotonic_ms();
+        let Some((response, only_founder_route)) = waiting.take() else {
             continue;
         };
         let caller = source.negative();
+        #[cfg(test)]
+        let original = (source.generation, source.member_work.clone());
         let result = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             let result = prepared.apply_governing_response_with_removal(
@@ -549,19 +1294,63 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                 &caller,
                 &mut OsCryptoRng,
             );
+            #[cfg(test)]
+            if let Ok((selected, removed)) = result {
+                let (generation, work) = original;
+                work.last_governing_selection.send_replace(Some(
+                    server_table::GoverningSelection {
+                        generation,
+                        position: selected,
+                        selected_at: SystemClock.monotonic_ms(),
+                    },
+                ));
+                let waiting = work.governing_readback.lock().unwrap().take_if(|request| {
+                    !removed
+                        && request.generation == generation
+                        && request.epoch == selected.1
+                        && !request.answer.is_closed()
+                });
+                if let Some(request) = waiting {
+                    // Durable apply has released its App locks. The fixture
+                    // asks for a fresh physical read while the same native
+                    // row permit is still held, without queueing another turn.
+                    if let Ok(position) =
+                        prepared.checked_governing_position_for_test(&row, &caller)
+                    {
+                        if position == selected {
+                            let _ = request.answer.send(server_table::GoverningReadbackProof {
+                                generation,
+                                position,
+                                checked_at: SystemClock.monotonic_ms(),
+                            });
+                        }
+                    }
+                }
+            }
             (result, response)
         })
         .await;
+        #[cfg(test)]
+        governing_trace(source, "apply", apply_start, &result);
         match result {
-            Ok((Ok((_, removed)), _)) => {
+            Ok((Ok((_selected, removed)), _)) => {
+                poll_schedule.selected_successor(only_founder_route);
                 source.notify_membership(app, &state, removed).await;
+                if !removed && !source.publication_idle.load(Ordering::SeqCst) {
+                    source.member_work.publication_wake.notify_one();
+                }
+                #[cfg(test)]
+                if let Some(probe) = probe.as_ref().filter(|_| fast) {
+                    *probe.fast_selected.lock().unwrap() = Some(_selected);
+                    probe.fast_applied.notify_one();
+                }
                 if removed {
                     return;
                 }
-                source.member_work.publication_wake.notify_one();
             }
             Ok((Err(catcoms_app::store::V2MemberSaveRefusal::Busy), response)) => {
-                waiting = Some(response);
+                waiting = Some((response, only_founder_route));
+                retry_paid = !fast;
             }
             _ => {}
         }
@@ -571,15 +1360,17 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
 async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
     let local = &source.member_work;
     let mut scope = source.scope.clone();
-    let mut ready = false;
+    let mut turn = PublicationTurn::Retry;
+    #[cfg(test)]
+    let mut founder_wake_observed = false;
     loop {
-        if !ready {
-            tokio::select! {
+        let woke = if let Some(interval) = turn.retry_interval() {
+            let notified = tokio::select! {
                 biased;
                 _ = scope.cancelled() => return,
-                _ = local.publication_wake.notified() => {},
-                _ = SystemClock.sleep(OUTBOX_RETRY - OUTBOX_COOLDOWN) => {},
-            }
+                _ = local.publication_wake.notified() => true,
+                _ = SystemClock.sleep(interval - OUTBOX_COOLDOWN) => false,
+            };
             // Give the renderer a chance to enqueue the history read it
             // commonly follows a newly saved receipt with.
             tokio::select! {
@@ -587,18 +1378,153 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
                 _ = scope.cancelled() => return,
                 _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
             }
-        }
+            notified
+        } else {
+            false
+        };
         let state = app.state::<AppState>();
-        ready = tokio::select! {
+        source.publication_idle.store(false, Ordering::SeqCst);
+        turn = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            advanced = publish_debt(&state, source, local) => advanced,
+            advanced = publish_debt(
+                &state,
+                source,
+                local,
+                (turn, woke),
+            ) => advanced,
         };
+        source
+            .publication_idle
+            .store(turn == PublicationTurn::JoinedIdle, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            founder_wake_observed |= woke;
+            let edge = match turn {
+                PublicationTurn::JoinedIdle => state
+                    .native_text
+                    .join_publication_idle_edge
+                    .lock()
+                    .unwrap()
+                    .take(),
+                // The fixture needs a genuine Join wake to be consumed
+                // before it tests the independent saved-local wake.
+                PublicationTurn::FounderIdle if founder_wake_observed => state
+                    .native_text
+                    .founder_publication_idle_edge
+                    .lock()
+                    .unwrap()
+                    .take(),
+                _ => None,
+            };
+            if let Some(edge) = edge {
+                tokio::select! {
+                    biased;
+                    _ = scope.cancelled() => return,
+                    _ = edge.wait_once() => {},
+                }
+            }
+        }
         tokio::select! {
             biased;
             _ = scope.cancelled() => return,
             _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
         }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PublicationTurn {
+    Checkpointed,
+    JoinedIdle,
+    FounderIdle,
+    Retry,
+}
+
+impl PublicationTurn {
+    fn is_idle(self) -> bool {
+        matches!(self, Self::JoinedIdle | Self::FounderIdle)
+    }
+
+    async fn take_permit(
+        self,
+        local: &server_table::NativeMemberWork,
+        scope: RequestCancellation,
+        woke: bool,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        // After an idle timer expires, use the row only if it is free.
+        // A contended probe returns Retry, whose next turn joins FIFO.
+        // A save or Join notification always joins FIFO.
+        if self.is_idle() && !woke {
+            if scope.is_cancelled() {
+                return None;
+            }
+            local.try_background()
+        } else {
+            local.foreground(scope).await
+        }
+    }
+
+    fn retry_interval(self) -> Option<std::time::Duration> {
+        match self {
+            Self::Checkpointed => None,
+            // The joined worker proved there was no debt, including Held
+            // items. An Add cannot create an outbox entry. A confirmed save
+            // still wakes it, and the timer covers uncertain commits or a
+            // notification lost at the command edge.
+            Self::JoinedIdle => Some(OUTBOX_IDLE_SCAN),
+            // The founder also yields after an idle result. Its successful
+            // Join and saved-local wakes still apply even before the first Add.
+            Self::FounderIdle => Some(OUTBOX_IDLE_SCAN),
+            Self::Retry => Some(OUTBOX_RETRY),
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn idle_publication_timer_yields_only_before_the_retry() {
+    use std::future::{poll_fn, Future};
+    use std::task::Poll;
+
+    for turn in [PublicationTurn::JoinedIdle, PublicationTurn::FounderIdle] {
+        assert_eq!(turn.retry_interval(), Some(OUTBOX_IDLE_SCAN));
+        assert_eq!(PublicationTurn::Retry.retry_interval(), Some(OUTBOX_RETRY));
+        let work = server_table::NativeMemberWork::new();
+        let (cancel, signal) = tokio::sync::watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+
+        let held = work.try_background().unwrap();
+        assert!(turn
+            .take_permit(&work, scope.clone(), false)
+            .await
+            .is_none());
+        let mut retry =
+            std::pin::pin!(PublicationTurn::Retry.take_permit(&work, scope.clone(), false,));
+        work.publication_wake.notify_one();
+        let mut notified = std::pin::pin!(work.publication_wake.notified());
+        poll_fn(|cx| {
+            assert!(retry.as_mut().poll(cx).is_pending());
+            assert!(notified.as_mut().poll(cx).is_ready());
+            Poll::Ready(())
+        })
+        .await;
+        let mut woken = std::pin::pin!(turn.take_permit(&work, scope.clone(), true));
+        poll_fn(|cx| {
+            assert!(woken.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        let acquired = retry.await.unwrap();
+        poll_fn(|cx| {
+            assert!(woken.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+        cancel.send_replace(true);
+        drop(acquired);
+        assert!(woken.await.is_none(), "shutdown wins over the ready row");
     }
 }
 
@@ -636,14 +1562,45 @@ async fn publish_debt(
     state: &AppState,
     source: &Arc<Source>,
     local: &server_table::NativeMemberWork,
-) -> bool {
-    let Some(preparation_guard) = local.try_background() else {
-        return false;
+    (previous, woke): (PublicationTurn, bool),
+) -> PublicationTurn {
+    // No App work or UI guard is captured until the permit is held.
+    let permit = previous.take_permit(local, source.negative(), woke);
+    #[cfg(test)]
+    let permit = async {
+        let probe = state
+            .native_text
+            .publication_turn_probe
+            .lock()
+            .unwrap()
+            .take();
+        if let Some(probe) = probe {
+            probe
+                .woke_from_idle
+                .store(woke && previous.is_idle(), Ordering::SeqCst);
+            probe.before.wait_once().await;
+            let mut permit = std::pin::pin!(permit);
+            std::future::poll_fn(|context| {
+                let result = std::future::Future::poll(permit.as_mut(), context);
+                if result.is_pending() {
+                    probe.queued.notify_one();
+                }
+                result
+            })
+            .await
+        } else {
+            permit.await
+        }
+    };
+    let Some(preparation_guard) = permit.await else {
+        return PublicationTurn::Retry;
     };
     let Some(original) = capture_publication(state, source).await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let work = source.clone();
+    #[cfg(test)]
+    let publication_started = SystemClock.monotonic_ms();
     let prepared = tauri::async_runtime::spawn_blocking(move || {
         let _local = preparation_guard;
         match original {
@@ -656,9 +1613,57 @@ async fn publish_debt(
         }
     })
     .await;
-    let Ok(Ok(Some(prepared))) = prepared else {
-        return false;
+    #[cfg(test)]
+    if matches!(source.selection, server_table::NativeSelection::Founder(_)) {
+        governing_trace(
+            source,
+            "founder publication preparation",
+            publication_started,
+            prepared
+                .as_ref()
+                .map(|outcome| outcome.as_ref().map(Option::is_some)),
+        );
+    }
+    let prepared = match prepared {
+        Ok(Ok(Some(prepared))) => prepared,
+        Ok(Ok(None)) => {
+            return match &source.selection {
+                server_table::NativeSelection::Joined(_) => PublicationTurn::JoinedIdle,
+                server_table::NativeSelection::Founder(_) => PublicationTurn::FounderIdle,
+            };
+        }
+        _ => return PublicationTurn::Retry,
     };
+    #[cfg(test)]
+    let traced = match &prepared {
+        Publication::Founder(_) => None,
+        Publication::Joined(prepared) => prepared
+            .item_for_test()
+            .map(|(action, send)| (action, hex::encode(action.as_bytes()), send)),
+    };
+    #[cfg(test)]
+    if let Some((_, action, send)) = &traced {
+        eprintln!("chat publication row {local:p} prepared {action}, send {send}");
+    }
+    #[cfg(test)]
+    if let Some((action, _, true)) = &traced {
+        let probe = state
+            .native_text
+            .founder_archive_probe
+            .lock()
+            .unwrap()
+            .clone();
+        if let Some(probe) = probe.filter(|probe| probe.live_action.set(*action).is_ok()) {
+            // The original send is fully prepared and holds no local row
+            // or file guard while the fixture waits for the archive request.
+            let mut scope = source.negative();
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return PublicationTurn::Retry,
+                _ = probe.live_publish.wait_once() => {}
+            }
+        }
+    }
     let submitted = match prepared {
         Publication::Founder(prepared) => prepared
             .submit()
@@ -669,19 +1674,26 @@ async fn publish_debt(
             .await
             .map(|receipt| receipt.map(PublicationReceipt::Joined)),
     };
+    #[cfg(test)]
+    if let Some((_, action, _)) = &traced {
+        eprintln!(
+            "chat publication row {local:p} submitted {action}: {:?}",
+            submitted.as_ref().map(Option::is_some)
+        );
+    }
     let Ok(Some(receipt)) = submitted else {
-        return false;
+        return PublicationTurn::Retry;
     };
     // A confirmed send already owns an exact receipt. Wait for the user
     // operation to release local work so this receipt can be checkpointed.
     let Some(checkpoint_guard) = local.foreground(source.scope.clone()).await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let Some(original) = capture_publication(state, source).await else {
-        return false;
+        return PublicationTurn::Retry;
     };
     let work = source.clone();
-    matches!(
+    let checkpointed = matches!(
         tauri::async_runtime::spawn_blocking(move || {
             let _local = checkpoint_guard;
             match (original, receipt) {
@@ -696,7 +1708,88 @@ async fn publish_debt(
         })
         .await,
         Ok(Ok(_))
-    )
+    );
+    #[cfg(test)]
+    if let Some((_, action, _)) = &traced {
+        eprintln!("chat publication row {local:p} checkpointed {action}: {checkpointed}");
+    }
+    if checkpointed {
+        PublicationTurn::Checkpointed
+    } else {
+        PublicationTurn::Retry
+    }
+}
+
+async fn capture_admitted_joined_request(
+    state: &AppState,
+    source: &Source,
+    waiting: &dyn catcoms_rt::RequestAuthority,
+    #[cfg(test)] probe_dependency: bool,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, JoinedPreparation)> {
+    let mut scope = source.negative();
+    // One original responder owns the wait. A contended table releases the
+    // row and retries under the same lower request and row authority.
+    loop {
+        let permit = source
+            .member_work
+            .foreground_for_request(scope.clone(), waiting);
+        #[cfg(test)]
+        let permit = async {
+            let mut permit = std::pin::pin!(permit);
+            std::future::poll_fn(|context| {
+                let result = std::future::Future::poll(permit.as_mut(), context);
+                if result.is_pending() {
+                    let probe = if probe_dependency {
+                        &state.native_text.join_dependency_pending
+                    } else {
+                        &state.native_text.join_governing_pending
+                    };
+                    if let Some(entered) = probe.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                }
+                result
+            })
+            .await
+        };
+        let local = permit.await?;
+        let prepared = tokio::select! {
+            biased;
+            _ = waiting.revoked() => return None,
+            prepared = source.try_capture_joined(state) => prepared,
+        };
+        let prepared = prepared.and_then(|(original, row)| {
+            if original.is_capture_busy_cached() {
+                Err(JoinedCaptureRefusal::Busy)
+            } else {
+                Ok((original, row))
+            }
+        });
+        match prepared {
+            Ok(prepared) => return Some((local, prepared)),
+            Err(JoinedCaptureRefusal::Stale) => return None,
+            Err(_refusal @ (JoinedCaptureRefusal::TableBusy | JoinedCaptureRefusal::Busy)) => {
+                drop(local);
+                #[cfg(test)]
+                if matches!(_refusal, JoinedCaptureRefusal::TableBusy) {
+                    let probe = if probe_dependency {
+                        &state.native_text.join_dependency_table_busy
+                    } else {
+                        &state.native_text.join_governing_table_busy
+                    };
+                    if let Some(entered) = probe.lock().unwrap().take() {
+                        let _ = entered.send(());
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = waiting.revoked() => return None,
+                    _ = scope.cancelled() => return None,
+                    _ = SystemClock.sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        }
+    }
 }
 
 async fn serve_dependencies<R: tauri::Runtime>(
@@ -707,24 +1800,108 @@ async fn serve_dependencies<R: tauri::Runtime>(
     let state = app.state::<AppState>();
     loop {
         while let Some(request) = provider.next().await {
-            let Some(local) = source.member_work.try_background() else {
-                continue;
+            let waiting = request.cancellation_authority();
+            #[cfg(test)]
+            let probe = {
+                let probe = state
+                    .native_text
+                    .founder_archive_probe
+                    .lock()
+                    .unwrap()
+                    .clone();
+                if let Some(probe) = &probe {
+                    let exact = request.current_data().is_some_and(|(_, wire)| {
+                        catcoms_sync::owner_v2::OpenedV2MemberDependencyRequest::recognizes_archive_relay(wire)
+                    });
+                    if exact && probe.waiting.set(waiting.clone()).is_ok() {
+                        tokio::select! {
+                            _ = waiting.revoked() => {}
+                            _ = probe.exact.wait_once() => {}
+                        }
+                    }
+                }
+                probe
             };
-            let Some((original, row)) = source.capture_joined(&state).await else {
-                continue;
-            };
-            let source = source.clone();
-            let _ = tauri::async_runtime::spawn_blocking(move || {
-                let _local = local;
-                original.serve_dependency_request(
-                    &row,
-                    source.channel,
-                    request,
-                    source.scope.clone(),
-                    &mut OsCryptoRng,
+            let mut retained = Some(request);
+            for retried in [false, true] {
+                let Some((local, (original, row))) = capture_admitted_joined_request(
+                    &state,
+                    &source,
+                    waiting.as_ref(),
+                    #[cfg(test)]
+                    true,
                 )
-            })
-            .await;
+                .await
+                else {
+                    break;
+                };
+                let work = source.clone();
+                #[cfg(test)]
+                let probe = probe.clone();
+                let result = tauri::async_runtime::spawn_blocking(move || {
+                    let _local = local;
+                    let mut request = retained;
+                    #[cfg(test)]
+                    let purpose = request
+                        .as_ref()
+                        .and_then(|request| request.current_data())
+                        .map(|(_, wire)| {
+                            use catcoms_sync::owner_v2::{
+                                OpenedV2ArchiveHistoryRequest, OpenedV2MemberDependencyRequest,
+                                OpenedV2MemberHistoryRequest, OpenedV2RemovedReviewRequest,
+                            };
+                            if OpenedV2ArchiveHistoryRequest::recognizes(wire) {
+                                "archive inventory"
+                            } else if OpenedV2MemberDependencyRequest::recognizes_archive_relay(
+                                wire,
+                            ) {
+                                "archive original"
+                            } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
+                                "own-outbox inventory"
+                            } else if OpenedV2RemovedReviewRequest::recognizes(wire) {
+                                "removed-post review"
+                            } else {
+                                "own original"
+                            }
+                        });
+                    let result = original.serve_retained_dependency_request(
+                        &row,
+                        work.channel,
+                        &mut request,
+                        work.scope.clone(),
+                        &mut OsCryptoRng,
+                    );
+                    #[cfg(test)]
+                    if let Err(ref failure) = result {
+                        eprintln!("joined dependency provider refused {purpose:?}: {failure:?}");
+                        if purpose == Some("archive inventory")
+                            && *failure == V2MemberSaveRefusal::Stale
+                        {
+                            if let Some(probe) = probe {
+                                probe.denied.notify_one();
+                            }
+                        }
+                    }
+                    (result, request)
+                })
+                .await;
+                let Ok((Err(V2MemberSaveRefusal::Busy), Some(request))) = result else {
+                    break;
+                };
+                if retried {
+                    break;
+                }
+                // App has issued no reply and holds no receiver guard. Keep
+                // the original lower responder through one short local retry.
+                retained = Some(request);
+                let mut scope = source.negative();
+                tokio::select! {
+                    biased;
+                    _ = waiting.revoked() => break,
+                    _ = scope.cancelled() => break,
+                    _ = SystemClock.sleep(std::time::Duration::from_millis(25)) => {}
+                }
+            }
         }
         // Membership selection revokes the old scope and its queued replies.
         // Capture the current original row before registering a new provider.
@@ -748,41 +1925,340 @@ async fn serve_dependencies<R: tauri::Runtime>(
     }
 }
 
+async fn wait_to_retry_join(source: &Source, responder: &catcoms_rt::Responder) -> bool {
+    let mut scope = source.negative();
+    tokio::select! {
+        biased;
+        _ = responder.cancelled() => false,
+        _ = scope.cancelled() => false,
+        _ = SystemClock.sleep(std::time::Duration::from_millis(100)) => true,
+    }
+}
+
+async fn capture_pending_join(
+    state: &AppState,
+    source: &Source,
+    responder: &catcoms_rt::Responder,
+    mut same_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+    #[cfg(test)] probe: Option<&super::tests::FounderJoinCaptureProbe>,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, Preparation)> {
+    if !responder.is_current() {
+        return None;
+    }
+    loop {
+        let local = match same_turn.take() {
+            Some(local) => local,
+            None => {
+                source
+                    .founder_join
+                    .take_join_turn(
+                        &source.member_work,
+                        source.negative(),
+                        responder.cancellation_authority(),
+                    )
+                    .await?
+            }
+        };
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            tokio::select! {
+                biased;
+                _ = responder.cancelled() => return None,
+                _ = probe.before.wait_once() => {}
+            }
+        }
+        let prepared = tokio::select! {
+            biased;
+            _ = responder.cancelled() => return None,
+            prepared = source.try_capture_founder(state) => prepared,
+        };
+        match prepared {
+            Ok(prepared) if responder.is_current() => return Some((local, prepared)),
+            Err(AttachFounder::Contended) => {
+                // Local capture has no App effect. Keep the original
+                // responder while another row operation gets its turn.
+                drop(local);
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.busy.notify_one();
+                }
+                if !wait_to_retry_join(source, responder).await {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+}
+
+enum JoinTurn {
+    Delivered,
+    Continue(tokio::sync::OwnedMutexGuard<()>),
+    Finished,
+}
+
 async fn serve<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     source: &Source,
     mut requests: catcoms_net::NativeChatJoinRequests,
 ) {
     while let Some(TransportEvent::Request {
+        from: requester,
         proto,
         data,
         responder,
         ..
     }) = requests.next().await
     {
+        let connection = responder.original_connection();
         let state = app.state::<AppState>();
-        if !responder.is_current() {
-            continue;
+        let mut turn = serve_join(&state, source, requester, proto, &data, responder, None).await;
+        if let JoinTurn::Continue(local) = turn {
+            #[cfg(test)]
+            let probe = state
+                .native_text
+                .founder_join_continuation_probe
+                .lock()
+                .unwrap()
+                .clone();
+            #[cfg(test)]
+            if probe.is_some() {
+                // The fixture controls when the second TCP request is
+                // buffered. The production continuation never waits here.
+                tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while requests.pending_count_for_test() == 0 {
+                        SystemClock.sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .expect("the exact retry reached the original paid inbox");
+            }
+            // Never wait for the retry with the row held. A different or
+            // absent request leaves the next turn to the normal row FIFO.
+            turn = JoinTurn::Finished;
+            // Release the retired first frame before the next handler can
+            // block. The replacement holds only its own transport credit.
+            if let Some(TransportEvent::Request {
+                from,
+                proto,
+                data,
+                responder,
+            }) =
+                connection.and_then(|lease| requests.try_take_same_join(requester, &lease, data))
+            {
+                turn = serve_join(&state, source, from, proto, &data, responder, Some(local)).await;
+            }
+        } else {
+            drop(data);
         }
-        let Some(local) = source.member_work.foreground(source.scope.clone()).await else {
-            return;
-        };
-        let Some(prepared) = source.capture(&state).await else {
-            continue;
-        };
-        let scope = source.scope.clone();
-        // Keep one active blocking handler per registration. The queue and
-        // lower responder retain bytes and cancellation through actual send.
-        let served = tauri::async_runtime::spawn_blocking(move || {
-            let _local = local;
-            prepared.serve_connected_join_request(proto, &data, responder, scope)
-        })
-        .await;
-        if matches!(served, Ok(Ok(()))) {
+        if matches!(turn, JoinTurn::Delivered) {
             source.member_work.publication_wake.notify_one();
             source.notify_membership(app, &state, false).await;
         }
+        if source.scope.is_cancelled() {
+            return;
+        }
     }
+}
+
+async fn serve_join(
+    state: &AppState,
+    source: &Source,
+    _requester: catcoms_rt::PeerId,
+    proto: catcoms_rt::ProtocolId,
+    data: &bytes::Bytes,
+    responder: catcoms_rt::Responder,
+    mut same_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> JoinTurn {
+    if !responder.is_current() {
+        return JoinTurn::Finished;
+    }
+    // A continuation can try its original operation once before other
+    // row users. It cannot confer the same preference on a third packet.
+    let may_continue = same_turn.is_none();
+    #[cfg(test)]
+    let probe = may_continue
+        .then(|| {
+            state
+                .native_text
+                .founder_join_capture_probe
+                .lock()
+                .unwrap()
+                .take()
+        })
+        .flatten();
+    #[cfg(test)]
+    let mut refusal = None;
+    let mut pending = Some(responder);
+    for attempt in 0..2 {
+        let Some(original) = pending.as_ref() else {
+            break;
+        };
+        let Some((local, prepared)) = capture_pending_join(
+            state,
+            source,
+            original,
+            same_turn.take(),
+            #[cfg(test)]
+            probe.as_deref().filter(|probe| !probe.before_app),
+        )
+        .await
+        else {
+            break;
+        };
+        #[cfg(test)]
+        if let Some(probe) = probe.as_ref().filter(|probe| probe.before_app) {
+            tokio::select! {
+                biased;
+                _ = original.cancelled() => break,
+                _ = probe.before.wait_once() => {}
+            }
+        }
+        let scope = source.negative();
+        let original_row = scope.clone();
+        let body = data.clone();
+        let waiting = original.cancellation_authority();
+        #[cfg(test)]
+        let continuation_probe = state
+            .native_text
+            .founder_join_continuation_probe
+            .lock()
+            .unwrap()
+            .clone();
+        #[cfg(test)]
+        let recovery_probe = state
+            .native_text
+            .founder_join_recovery_probe
+            .lock()
+            .unwrap()
+            .clone();
+        #[cfg(test)]
+        let attempt_refusal = {
+            if attempt == 0 && may_continue {
+                refusal = state.native_text.first_join_refusal.lock().unwrap().take();
+            }
+            refusal.clone()
+        };
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
+        // One blocking handler runs at a time. App takes the responder
+        // before entering either Join writer. A refusal after that cut
+        // cannot cause another job for this request.
+        let served = tauri::async_runtime::spawn_blocking(move || {
+            let mut pending = pending;
+            #[cfg(test)]
+            let continued = continuation_probe.clone().filter(|_| !may_continue);
+            let serve =
+                move || {
+                    let (result, retained_request) = prepared
+                        .serve_connected_join_request_retaining(proto, &body, &mut pending, scope);
+                    #[cfg(test)]
+                    if let Some(probe) = continued.filter(|_| result.is_ok()) {
+                        // Record actual App reply admission while the row
+                        // still belongs to this retry.
+                        probe.joined_same_turn.store(true, Ordering::SeqCst);
+                    }
+                    let continuation = (may_continue
+                        && retained_request
+                        && matches!(result, Err(V2MemberSaveRefusal::Cancelled))
+                        && !original_row.is_cancelled()
+                        && !waiting.authorized())
+                    .then_some(local);
+                    (result, pending, continuation)
+                };
+            #[cfg(test)]
+            if let Some(probe) = recovery_probe {
+                return Preparation::with_join_delivery_hook_for_test(
+                    move |delivery, cancellation| probe.observe(delivery, cancellation),
+                    serve,
+                );
+            }
+            #[cfg(test)]
+            if let Some(probe) = continuation_probe.filter(|_| may_continue && attempt == 0) {
+                if probe.before_cover {
+                    return catcoms_app::store::PreparedV2TextHost::<
+                        catcoms_net::MeshService,
+                        OsCryptoRng,
+                    >::with_join_preparation_hook_for_test(
+                        move |cancellation| probe.wait_for_first_request(cancellation),
+                        serve,
+                    );
+                }
+                return Preparation::with_join_delivery_hook_for_test(
+                    move |delivery, cancellation| {
+                        *probe.first_reply.lock().unwrap() = Some(blake3::hash(delivery));
+                        probe.wait_for_first_request(cancellation);
+                    },
+                    serve,
+                );
+            }
+            #[cfg(test)]
+            if let Some(probe) = attempt_refusal {
+                use super::tests::FirstJoinRefusalCut;
+                use catcoms_app::store::NativeTextColdFounderSource;
+                let (result, reached) = match probe.cut {
+                    FirstJoinRefusalCut::Reserved => {
+                        NativeTextColdFounderSource::with_first_join_reservation_refusal_for_test(
+                            serve,
+                        )
+                    }
+                    FirstJoinRefusalCut::LaterReserved => {
+                        NativeTextColdFounderSource::with_later_join_reservation_refusal_for_test(
+                            serve,
+                        )
+                    }
+                    FirstJoinRefusalCut::Staged { archive_covered } => {
+                        NativeTextColdFounderSource::with_staged_add_refusal_for_test(
+                            archive_covered,
+                            serve,
+                        )
+                    }
+                    cut => NativeTextColdFounderSource::with_first_join_refusal_for_test(
+                        matches!(cut, FirstJoinRefusalCut::BeforeFence),
+                        serve,
+                    ),
+                };
+                if reached {
+                    probe.reached.notify_one();
+                }
+                return result;
+            }
+            serve()
+        })
+        .await;
+        #[cfg(test)]
+        governing_trace(
+            source,
+            "founder Join handler",
+            started,
+            (
+                _requester,
+                served
+                    .as_ref()
+                    .map(|(result, pending, local)| (result, pending.is_some(), local.is_some())),
+            ),
+        );
+        match served {
+            Ok((Ok(()), _, _)) => return JoinTurn::Delivered,
+            Ok((Err(V2MemberSaveRefusal::Cancelled), _, Some(local))) => {
+                return JoinTurn::Continue(local);
+            }
+            Ok((Err(V2MemberSaveRefusal::Busy), Some(original), None)) if attempt == 0 => {
+                // Only a proven pre-entry Busy can return the original
+                // responder. The blocking call released its row first.
+                #[cfg(test)]
+                if let Some(probe) = probe.as_ref().filter(|probe| probe.before_app) {
+                    probe.busy.notify_one();
+                }
+                if !wait_to_retry_join(source, &original).await {
+                    break;
+                }
+                pending = Some(original);
+            }
+            _ => break,
+        }
+    }
+    JoinTurn::Finished
 }
 
 async fn serve_governing<R: tauri::Runtime>(
@@ -791,26 +2267,196 @@ async fn serve_governing<R: tauri::Runtime>(
     mut requests: catcoms_net::NativeChatJoinRequests,
 ) {
     while let Some(TransportEvent::Request {
+        from: _requester,
         proto,
         data,
         responder,
         ..
     }) = requests.next().await
     {
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
         if !responder.is_current() {
             continue;
         }
-        let Some(local) = source.member_work.try_background() else {
+        let at_tip = || {
+            source.selection.founder().is_some_and(|original| {
+                !source.scope.is_cancelled() && original.is_at_cached_governing_tip(proto, &data)
+            })
+        };
+        if at_tip() {
+            #[cfg(test)]
+            governing_trace(source, "founder tip", started, (_requester, "no successor"));
+            continue;
+        }
+        #[cfg(test)]
+        let probe = app
+            .state::<AppState>()
+            .native_text
+            .founder_governing_reply_probe
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|probe| probe.peer == _requester);
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.requests.fetch_add(1, Ordering::SeqCst);
+            probe.hold.wait_once().await;
+        }
+        let waiting = responder.cancellation_authority();
+        #[cfg(test)]
+        let batch_probe = probe.as_ref().and_then(|probe| probe.batch.as_ref());
+        #[cfg(test)]
+        if let Some(probe) = batch_probe {
+            tokio::select! {
+                _ = waiting.revoked() => continue,
+                _ = async {
+                    while requests.pending_count_for_test() < probe.expected {
+                        SystemClock.sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        }
+        let mut extra = [const { None }; catcoms_net::NATIVE_CHAT_GOVERNING_BATCH - 1];
+        let mut source_scope = source.negative();
+        let row_turn = source.member_work.foreground(source_scope.clone());
+        tokio::pin!(row_turn);
+        #[cfg(test)]
+        let mut row_turn = std::pin::pin!(std::future::poll_fn(|cx| {
+            let outcome = std::future::Future::poll(row_turn.as_mut(), cx);
+            if outcome.is_pending() {
+                if let Some(probe) = batch_probe {
+                    probe.queued.notify_one();
+                }
+            }
+            outcome
+        }));
+        let mut live_waiter = waiting.clone();
+        let local = loop {
+            // Keep the original FIFO turn if another paid, byte-identical
+            // request is already queued when the current waiter retires.
+            // Each pickup uses one extra slot for the rest of this turn.
+            tokio::select! {
+                biased;
+                _ = source_scope.cancelled() => break None,
+                _ = live_waiter.revoked() => {
+                    let Some(slot) = extra.iter_mut().find(|slot| slot.is_none()) else {
+                        break None;
+                    };
+                    let Some(pending) = requests.try_take_same_governing(proto, &data) else {
+                        break None;
+                    };
+                    let Some(next) = pending.cancellation_authority() else {
+                        break None;
+                    };
+                    *slot = Some(pending);
+                    live_waiter = next;
+                    #[cfg(test)]
+                    if let Some(probe) = batch_probe {
+                        probe.continued.notify_one();
+                    }
+                }
+                local = &mut row_turn => break local,
+            }
+        };
+        let Some(local) = local else {
+            #[cfg(test)]
+            governing_trace(
+                source,
+                "founder row wait",
+                started,
+                (_requester, "request or row retired"),
+            );
             continue;
         };
-        let Some(prepared) = source.capture(&app.state::<AppState>()).await else {
+        // The warm runtime may have been loaned out when the request was
+        // dequeued. Recheck this suppression-only observation now that this
+        // request owns the original row, before entering another disk proof.
+        if at_tip() {
+            drop(local);
+            #[cfg(test)]
+            governing_trace(
+                source,
+                "founder tip after wait",
+                started,
+                (_requester, "no successor"),
+            );
+            continue;
+        }
+        #[cfg(test)]
+        governing_trace(source, "founder permit", started, "admitted");
+        requests.collect_same_governing(proto, &data, &mut extra);
+        let extra_wait = extra.each_ref().map(|request| {
+            request
+                .as_ref()
+                .and_then(|pending| pending.cancellation_authority())
+        });
+        let retire_extras = || async {
+            for waiting in extra_wait.iter().flatten() {
+                waiting.revoked().await;
+            }
+        };
+        #[cfg(test)]
+        if let Some(probe) = batch_probe {
+            assert_eq!(extra_wait.iter().flatten().count(), probe.expected);
+            probe.admitted.wait_once().await;
+        }
+        let all_retired = async {
+            tokio::join!(waiting.revoked(), retire_extras());
+        };
+        #[cfg(test)]
+        let capture_start = SystemClock.monotonic_ms();
+        let state = app.state::<AppState>();
+        let prepared = tokio::select! {
+            biased;
+            _ = all_retired => {
+                #[cfg(test)]
+                {
+                    drop(local);
+                    governing_trace(source, "founder capture", started, "request retired");
+                }
+                continue;
+            },
+            prepared = source.capture(&state) => prepared,
+        };
+        let Some(prepared) = prepared else {
+            #[cfg(test)]
+            {
+                drop(local);
+                governing_trace(source, "founder capture", started, "unavailable");
+            }
             continue;
         };
+        #[cfg(test)]
+        governing_trace(source, "founder capture", capture_start, "ready");
+        // A pending warm Add can leave no installed Head for any reply.
+        // The checked capture can establish this refusal locally. Release
+        // the row without waiting for an unnecessary blocking task.
+        if prepared.can_omit_governing_reply() {
+            drop(local);
+            #[cfg(test)]
+            governing_trace(
+                source,
+                "founder governing omission",
+                started,
+                (_requester, "no installed Head"),
+            );
+            continue;
+        }
+        #[cfg(test)]
+        let reply_start = SystemClock.monotonic_ms();
         let scope = source.negative();
-        let _ = tauri::async_runtime::spawn_blocking(move || {
+        let _served = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            prepared.serve_connected_governing_request(proto, &data, responder, scope)
+            prepared.serve_connected_governing_requests(proto, &data, responder, extra, scope)
         })
         .await;
+        #[cfg(test)]
+        governing_trace(
+            source,
+            "founder reply admission",
+            reply_start,
+            (_requester, _served),
+        );
     }
 }

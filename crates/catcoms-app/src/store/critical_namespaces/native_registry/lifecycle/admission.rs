@@ -37,6 +37,15 @@ pub(in crate::store) struct Handler {
     payment: Arc<Payment>,
     joined_pin_layout: bool,
     shared_history_layout: Opening,
+    warm_review_layout: bool,
+    indexed_history: Option<
+        crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+    >,
+    rejoin_startup: bool,
+    #[cfg(any(windows, target_os = "linux"))]
+    local_departure_startup: bool,
+    linked_review_replay: bool,
+    ranges_review: bool,
 }
 impl Handler {
     pub(in crate::store::critical_namespaces::native_registry) fn payment_tail(
@@ -77,6 +86,13 @@ impl Handler {
             payment,
             joined_pin_layout: false,
             shared_history_layout: Opening::Disabled,
+            warm_review_layout: false,
+            indexed_history: None,
+            rejoin_startup: false,
+            #[cfg(any(windows, target_os = "linux"))]
+            local_departure_startup: false,
+            linked_review_replay: false,
+            ranges_review: false,
         })
     }
     pub(in crate::store::critical_namespaces::native_registry) fn with_joined_pin_layout(
@@ -99,8 +115,102 @@ impl Handler {
         self
     }
 
+    /// Parse the private review successors on a freshly mounted native
+    /// shared-history layout. Cold claim recovery and rejoin retain their
+    /// separate authority and are never enabled by this warm reader.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_warm_review_layout(
+        mut self,
+    ) -> Self {
+        self.warm_review_layout = true;
+        self.with_shared_history_layout(Opening::Required)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn accepts_warm_review_layout(
+        &self,
+    ) -> bool {
+        self.warm_review_layout
+    }
+
+    /// Only the original private native startup dispatch uses this grammar.
+    /// A selected rejoin catalog still needs an independently proven retired A1.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_rejoin_startup(
+        mut self,
+    ) -> Self {
+        self.rejoin_startup = true;
+        self.with_shared_history_layout(Opening::Optional)
+    }
+
+    pub(in crate::store) fn accepts_rejoin_startup(&self) -> bool {
+        self.rejoin_startup
+    }
+
+    /// Only the default native startup may recover its local departure.
+    /// An explicit alternative archive or passive opener retains its own
+    /// refusal before it can modify the default profile's selected files.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn with_local_departure_startup(
+        mut self,
+    ) -> Self {
+        self.local_departure_startup = true;
+        self
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) fn accepts_local_departure_startup(&self) -> bool {
+        self.local_departure_startup
+    }
+
+    /// Select only the linked recovery profile. It owns its exact shared
+    /// claim recovery and cannot admit any ordinary repair.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_linked_review_replay(
+        mut self,
+    ) -> Self {
+        self.linked_review_replay = true;
+        self.with_shared_history_layout(Opening::Required)
+    }
+
+    pub(in crate::store) fn accepts_linked_review_replay(&self) -> bool {
+        self.linked_review_replay
+    }
+
+    /// Explicit pre-publication A1 enrollment profile; never inferred from
+    /// filenames or enabled by the ordinary indexed opener.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_ranges_review(self) -> Self {
+        let mut value = self.with_rejoin_startup().with_indexed_ranges();
+        value.ranges_review = true;
+        value
+    }
+
+    pub(in crate::store) fn accepts_ranges_review(&self) -> bool {
+        self.ranges_review
+    }
+
     pub(in crate::store) fn shared_history_opening(&self) -> Opening {
         self.shared_history_layout
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn with_indexed_history(
+        mut self,
+    ) -> Self {
+        self.indexed_history = Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1);
+        self.with_shared_history_layout(Opening::Required)
+    }
+    pub(in crate::store::critical_namespaces::native_registry) fn with_indexed_ranges(
+        mut self,
+    ) -> Self {
+        self.indexed_history = Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2);
+        self.with_shared_history_layout(Opening::Required)
+    }
+    pub(in crate::store) fn indexed_history_format(
+        &self,
+    ) -> Option<
+        crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+    > {
+        self.indexed_history
+    }
+
+    pub(in crate::store) fn accepts_indexed_history(&self) -> bool {
+        self.indexed_history.is_some()
     }
     pub(in crate::store) fn require(&self) -> Result<(), AppError> {
         self.payment

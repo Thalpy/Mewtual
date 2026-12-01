@@ -216,13 +216,39 @@ pub(in crate::store::critical_namespaces::native_registry) fn observe_registered
     store: &crate::store::ServerStore,
     inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
     original: crate::store::NativeTextJoinedRegistrationData,
-) -> Result<
-    (
-        crate::store::NativeTextJoinedRegistryRowData,
-        super::joined::LocalNames,
-    ),
-    AppError,
-> {
+) -> Result<RegisteredJoinObservation, AppError> {
+    let observation = project_registered_join(inventory, original, || {
+        decode_selected_data(store, inventory).map(|(index, _)| index)
+    })?;
+    inventory.require(store)?;
+    Ok(observation)
+}
+
+/// Project only the held selected bytes of the original joined registration.
+/// The caller keeps the original registry cell and paid inventory, and must
+/// prove the original registration and recheck that inventory before using the
+/// row.
+pub(in crate::store::critical_namespaces::native_registry) fn observe_held_registered_native_join(
+    store: &crate::store::ServerStore,
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+    original: crate::store::NativeTextJoinedRegistrationData,
+) -> Result<RegisteredJoinObservation, AppError> {
+    project_registered_join(inventory, original, || {
+        let layout = inventory.authenticate_held_expected(store)?;
+        decode_held_selected_data(store, inventory, layout).map(|(index, _)| index)
+    })
+}
+
+type RegisteredJoinObservation = (
+    crate::store::NativeTextJoinedRegistryRowData,
+    super::joined::LocalNames,
+);
+
+fn project_registered_join(
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+    original: crate::store::NativeTextJoinedRegistrationData,
+    index: impl FnOnce() -> Result<Index, AppError>,
+) -> Result<RegisteredJoinObservation, AppError> {
     if inventory.index_stage().is_some()
         || inventory.catalog_stage().is_some()
         || inventory.seed().is_some()
@@ -230,24 +256,22 @@ pub(in crate::store::critical_namespaces::native_registry) fn observe_registered
     {
         return Err(refused());
     }
-    let (index, _) = decode_selected_data(store, inventory)?;
+    let index = index()?;
     let row = super::joined::require_original(&index, original)?;
-    inventory.require(store)?;
     Ok((super::joined::receipt(row), super::joined::local_names(row)))
 }
 
-/// Internal paid decoder for the retained normal3 cell/inspector. The full
-/// index stays inside the lifecycle implementation, never a public snapshot.
-/// Closed native facade projection. Keep decoded indexes inside this paid
-/// lifecycle module; the caller retains the original inventory and must reprove
-/// it under the catalog mutex before exposing these bounded historical labels.
-pub(in crate::store::critical_namespaces::native_registry) fn lookup_selected_creation_data(
+/// Data-only projection for the retained normal3 cell. This only decodes the
+/// paid held bytes. The caller must check the same inventory under the
+/// catalog mutex before exposing these historical labels.
+pub(in crate::store::critical_namespaces::native_registry) fn lookup_held_creation_data(
     store: &crate::store::ServerStore,
     inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
     invocation: [u8; 32],
     request: [u8; 32],
 ) -> Result<Option<crate::store::NativeCreationStatusData>, AppError> {
-    let (index, _) = decode_selected_data(store, inventory)?;
+    let layout = inventory.authenticate_held_expected(store)?;
+    let (index, _) = decode_held_selected_data(store, inventory, layout)?;
     index
         .lookup_data(invocation, request)?
         .map(super::founder::status)
@@ -264,7 +288,7 @@ pub(in crate::store::critical_namespaces::native_registry) fn require_no_selecte
             .birth()
             .is_some_and(|birth| birth.kind == super::data::BirthKind::NativeFounder)
     }) {
-        return Err(refused());
+        return Err(AppError::ChatV2FounderAlreadyExists);
     }
     Ok(())
 }
@@ -275,33 +299,7 @@ pub(super) fn decode_selected_data(
 ) -> Result<(Index, VerifiedColdCatalog), AppError> {
     inventory.require(store)?;
     let layout = inventory.authenticate_expected(store)?;
-    let original = NativeCapabilityData::for_current_data(layout, &layout.encode_data()?)?;
-    let key = Zeroizing::new(store.keys.db_key()?);
-    let plain = Zeroizing::new(unseal(&key, &unframe(inventory.catalog())?)?);
-    let parsed = parse_selected_catalog(store, &plain, &original.vault)?;
-    let cap = Capability { original };
-    Capability::decode_exact(parsed.native_registry_payload.ok_or_else(refused)?, cap)?;
-    Capability::decode_exact(
-        &open(&key, MARKER_KEY, inventory.marker(), v1::MAX_MARKER_FRAME)?,
-        cap,
-    )?;
-    let index = Index::decode_data(
-        &open(&key, INDEX_KEY, inventory.index(), super::codec::MAX_FRAME)?,
-        cap,
-    )?;
-    let mut successor = false;
-    if let Some(stage) = inventory.catalog_stage() {
-        let next_plain = Zeroizing::new(unseal(&key, &unframe(stage)?)?);
-        let next = parse_selected_catalog(store, &next_plain, &original.vault)?;
-        Capability::decode_exact(next.native_registry_payload.ok_or_else(refused)?, cap)?;
-        if next_plain.as_slice() != plain.as_slice() {
-            grammar::successor(
-                &parsed.summary(*blake3::hash(inventory.catalog()).as_bytes()),
-                &next.summary(*blake3::hash(stage).as_bytes()),
-            )?;
-            successor = true;
-        }
-    }
+    let (index, successor) = decode_held_selected_data(store, inventory, layout)?;
     inventory.require(store)?;
     let selected = if successor {
         inventory.catalog_stage().ok_or_else(refused)?
@@ -316,6 +314,64 @@ pub(super) fn decode_selected_data(
             successor,
         },
     ))
+}
+
+fn decode_held_selected_data(
+    store: &crate::store::ServerStore,
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+    layout: crate::store::critical_namespaces::archive_current_namespace_codec::CurrentLayoutData,
+) -> Result<(Index, bool), AppError> {
+    let original = NativeCapabilityData::for_current_data(layout, &layout.encode_data()?)?;
+    let key = Zeroizing::new(store.keys.db_key()?);
+    let plain = Zeroizing::new(unseal(&key, &unframe(inventory.catalog())?)?);
+    let parsed = parse_selected_catalog(store, &plain, &original.vault)?;
+    let cap = Capability { original };
+    let index = authenticate_fixed_index(
+        &key,
+        cap,
+        parsed.native_registry_payload.ok_or_else(refused)?,
+        (inventory.index(), inventory.marker()),
+    )?;
+    let mut successor = false;
+    if let Some(stage) = inventory.catalog_stage() {
+        let next_plain = Zeroizing::new(unseal(&key, &unframe(stage)?)?);
+        let next = parse_selected_catalog(store, &next_plain, &original.vault)?;
+        Capability::decode_exact(next.native_registry_payload.ok_or_else(refused)?, cap)?;
+        if next_plain.as_slice() != plain.as_slice() {
+            grammar::successor(
+                &parsed.summary(*blake3::hash(inventory.catalog()).as_bytes()),
+                &next.summary(*blake3::hash(stage).as_bytes()),
+            )?;
+            successor = true;
+        }
+    }
+    Ok((index, successor))
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) mod local_departure;
+mod review_declaration;
+pub(in crate::store) use review_declaration::{
+    VerifiedFounderReviewParent, VerifiedRecipientReviewParent,
+};
+
+/// Authenticate the original unchanging native row, marker and catalog
+/// capability. The caller owns the physical role proof, including any Stage.
+fn authenticate_fixed_index(
+    key: &[u8; 32],
+    capability: Capability,
+    descriptor: &[u8],
+    (index, marker): (&[u8], &[u8]),
+) -> Result<Index, AppError> {
+    Capability::decode_exact(descriptor, capability)?;
+    Capability::decode_exact(
+        &open(key, MARKER_KEY, marker, v1::MAX_MARKER_FRAME)?,
+        capability,
+    )?;
+    Index::decode_data(
+        &open(key, INDEX_KEY, index, super::codec::MAX_FRAME)?,
+        capability,
+    )
 }
 
 fn parse_selected_catalog<'a>(
@@ -408,10 +464,28 @@ pub(in crate::store) fn verify_shared_history_parent(
     )
 }
 
+/// The indexed archive can first be declared on an existing ID8 base before
+/// any native row or pending joined admission has been published.
+pub(in crate::store) fn verify_indexed_history_parent(
+    store: &crate::store::ServerStore,
+    inventory: crate::store::persistence::native_registry::lifecycle::governed::NativeGovernanceInventory,
+    original_catalog: &[u8],
+    governance_marker: &[u8],
+) -> Result<VerifiedGovernanceNative, AppError> {
+    verify_declaration_parent(
+        store,
+        inventory,
+        original_catalog,
+        None,
+        DeclarationParent::History(governance_marker),
+    )
+}
+
 enum DeclarationParent<'a> {
     Native,
     Governed(&'a [u8]),
     Joined(&'a [u8]),
+    History(&'a [u8]),
 }
 
 fn verify_declaration_parent(
@@ -436,8 +510,14 @@ fn verify_declaration_parent(
         DeclarationParent::Joined(_) => {
             grammar::parse_joined_native_registry_layout(&plain, &original.vault, true)?
         }
+        DeclarationParent::History(_) => {
+            grammar::parse_shared_history_native_registry_layout(&plain, &original.vault, true)?
+        }
     };
-    if let DeclarationParent::Governed(marker) | DeclarationParent::Joined(marker) = parent {
+    if let DeclarationParent::Governed(marker)
+    | DeclarationParent::Joined(marker)
+    | DeclarationParent::History(marker) = parent
+    {
         crate::store::critical_namespaces::governance_layout::codec::require_marker(
             &key,
             parsed.governance.ok_or_else(refused)?,

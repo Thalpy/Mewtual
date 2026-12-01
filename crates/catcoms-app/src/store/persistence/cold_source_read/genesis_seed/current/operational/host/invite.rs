@@ -4,7 +4,8 @@ use crate::store::critical_namespaces::archive_bootstrap::founder::NativeFounder
 use crate::store::critical_namespaces::read_pool::CatalogReadReservation;
 use crate::store::native_text_invite::PreparedNativeTextInvitePacket;
 use crate::store::persistence::v2_text::PreparedV2TextParentCapture;
-use crate::store::{NativeTextInviteRecovery, NativeTextSavedInvite};
+use crate::store::{NativeTextInviteRecovery, NativeTextSavedInvite, ServerStore};
+use catcoms_mls::persist::text_current_add::TextCurrentAddLimits;
 use catcoms_rt::{NativeChatKeyEnds, RequestCancellation};
 use catcoms_sync::owner_v2::{
     PreparedV2FounderInviteData, V2FounderInviteRequestData, V2GenesisSeedData,
@@ -13,14 +14,27 @@ use catcoms_sync::owner_v2::{
 #[cfg(all(test, any(windows, target_os = "linux")))]
 mod governed_add_tests;
 mod journal;
+mod recovered;
 use super::governed_add::PendingGovernedAdd;
 use journal::{InviteIntentJournal, InviteRecoveryRead, InviteSigningJournal};
+pub(in crate::store) use recovered::RecoveredFounderInvite;
 
 #[cfg(test)]
 std::thread_local! {
     static AFTER_INVITE_KEY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
     static AFTER_INVITE_READ: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+    static AFTER_JOIN_INVITE_PREFLIGHT: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+type JoinPreparationHook = Box<dyn FnOnce(&RequestCancellation)>;
+
+#[cfg(feature = "native-chat-test-hooks")]
+std::thread_local! {
+    static AFTER_JOIN_PREPARATION: std::cell::RefCell<Option<JoinPreparationHook>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -42,6 +56,24 @@ const INVITE_BYTES: usize = FOUNDER_INVITE_DATA_BYTES
     + 4 * std::mem::size_of::<PendingInvite>()
     + 4096;
 
+fn pay_join_package_verification(
+    store: &ServerStore,
+) -> Result<(TextCurrentAddLimits, CatalogReadReservation), AppError> {
+    let limits = TextCurrentAddLimits::governed_text_v2();
+    let pool = &store
+        .archive_bootstrap_policy
+        .as_ref()
+        .ok_or_else(refused)?
+        .pending
+        .pool;
+    let bytes = limits.package_typed_bytes
+        + 4 * catcoms_sync::owner_v2::MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES
+        + 16 * 1024;
+    let fee = pool.try_reserve(bytes)?;
+    fee.validate(pool, bytes)?;
+    Ok((limits, fee))
+}
+
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
     #[cfg(test)]
     pub(in crate::store) fn fail_partial_invite_write_for_test() {
@@ -55,6 +87,24 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
     pub(in crate::store) fn after_invite_read_for_test(hook: Box<dyn FnOnce()>) {
         AFTER_INVITE_READ.with(|slot| assert!(slot.replace(Some(hook)).is_none()));
     }
+
+    /// Pause the authenticated warm request before covering any reservation.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_join_preparation_hook_for_test<U>(
+        hook: impl FnOnce(&RequestCancellation) + 'static,
+        run: impl FnOnce() -> U,
+    ) -> U {
+        struct Clear;
+        impl Drop for Clear {
+            fn drop(&mut self) {
+                AFTER_JOIN_PREPARATION.with(|slot| drop(slot.borrow_mut().take()));
+            }
+        }
+        assert!(AFTER_JOIN_PREPARATION.with(|slot| slot.replace(Some(Box::new(hook))).is_none()));
+        let _clear = Clear;
+        run()
+    }
+
     /// Private owning native call-through. The route commitment is produced by
     /// the actual Runtime's transport reservation, never supplied by the UI.
     /// Returned hash/expiry are unsigned historical DATA, not a Saved invite.
@@ -214,6 +264,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         self.read_native_invite(layout, keys, negative, |read, genesis| {
             read.authenticate(request, routing_plan, genesis)
         })
+        .map(|(_, status)| status)
     }
 
     /// Match the exact received invitation to the actual persisted signed
@@ -226,25 +277,36 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         keys: &NativeFounderKeys,
         negative: &RequestCancellation,
     ) -> Result<(), AppError> {
-        let request = packet.founder_add_data();
+        // The standalone negative gate retires its read before package
+        // verification. Reservation below instead keeps that exact read.
+        drop(self.read_received_join_invite(layout, packet, routing_plan, keys, negative)?);
+        self.require_join_package(layout, packet, keys, negative)
+    }
+
+    fn read_received_join_invite<'a>(
+        &mut self,
+        layout: &'a V2CurrentLayoutStore,
+        packet: &catcoms_sync::V2JoinRequestPacketData<'_>,
+        routing_plan: &[u8],
+        keys: &NativeFounderKeys,
+        negative: &RequestCancellation,
+    ) -> Result<InviteRecoveryRead<'a>, AppError> {
         self.read_native_invite(layout, keys, negative, |read, genesis| {
-            read.require_received_invite(request.invite, routing_plan, genesis)
-        })?;
+            read.require_received_invite(packet.founder_add_data().invite, routing_plan, genesis)
+        })
+        .map(|(read, ())| read)
+    }
+
+    fn require_join_package(
+        &mut self,
+        layout: &V2CurrentLayoutStore,
+        packet: &catcoms_sync::V2JoinRequestPacketData<'_>,
+        keys: &NativeFounderKeys,
+        negative: &RequestCancellation,
+    ) -> Result<(), AppError> {
         self.require_member_quiescent_for_add(layout)?;
         let store = layout.checked_store()?;
-        let limits =
-            catcoms_mls::persist::text_current_add::TextCurrentAddLimits::governed_text_v2();
-        let pool = &store
-            .archive_bootstrap_policy
-            .as_ref()
-            .ok_or_else(refused)?
-            .pending
-            .pool;
-        let bytes = limits.package_typed_bytes
-            + 4 * catcoms_sync::owner_v2::MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES
-            + 16 * 1024;
-        let fee = pool.try_reserve(bytes)?;
-        fee.validate(pool, bytes)?;
+        let (limits, _package_fee) = pay_join_package_verification(store)?;
         if negative.is_cancelled() {
             return Err(refused());
         }
@@ -260,8 +322,12 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
                     .governed_add_replay()
             })
             .transpose()?;
-        self.owner
-            .preflight_add_package_data(store, request, limits, selected)?;
+        self.owner.preflight_add_package_data(
+            store,
+            packet.founder_add_data(),
+            limits,
+            selected,
+        )?;
         if negative.is_cancelled() {
             return Err(refused());
         }
@@ -285,9 +351,18 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             .governed_add
             .as_ref()
             .is_none_or(|pending| pending.installed.is_some() && !pending.matches_request(packet));
-        if starts {
-            self.require_received_join_request(layout, packet, routing_plan, keys, negative)?;
-        }
+        let original_invite = if starts {
+            let read =
+                self.read_received_join_invite(layout, packet, routing_plan, keys, negative)?;
+            self.require_join_package(layout, packet, keys, negative)?;
+            #[cfg(test)]
+            if let Some(hook) = AFTER_JOIN_INVITE_PREFLIGHT.with(|slot| slot.borrow_mut().take()) {
+                hook();
+            }
+            Some(read)
+        } else {
+            None
+        };
         let require_live = || {
             if negative.is_cancelled() {
                 return Err(refused());
@@ -317,8 +392,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
                 let mut parent = PreparedV2TextParentCapture::prepare(store, owner.source())?;
                 let resources = parent.resources().clone();
                 store.with_v2_text_current(&owner, |admission| {
-                    let guard = store.lock_v2_text_current_group(admission, &resources)?;
-                    guard.require_governed_native_invite_parent()?;
+                    let guard = store.lock_v2_text_governed_invite_group(admission, &resources)?;
                     parent.capture(&guard)?.genesis_member_anchor_data(&guard)?;
                     require_live()
                 })?;
@@ -327,33 +401,49 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             let original =
                 PendingGovernedAdd::prepare(store, &owner, parent, packet, rng, installed)?;
             self.governed_add = Some(Box::new(original));
+            #[cfg(feature = "native-chat-test-hooks")]
+            if let Some(hook) = AFTER_JOIN_PREPARATION.with(|slot| slot.borrow_mut().take()) {
+                hook(negative);
+            }
         }
         self.governed_add
             .as_ref()
             .ok_or_else(refused)?
             .require_request(store, packet)?;
         let p = self.governed_add.as_mut().ok_or_else(refused)?;
-        let mut read = InviteRecoveryRead::prepare(store, p.fence.later_parent_data())?;
+        let parent = p.fence.later_parent_data();
         let resources = p.parent.resources().clone();
-        let selected = p.parent.selected_data().ok_or_else(refused)?;
-        store.with_v2_text_current(&owner, |admission| {
-            let guard = store.lock_v2_text_current_group(admission, &resources)?;
-            guard.require_governed_native_invite_parent()?;
-            p.fence.require_parent_current(&guard, selected)?;
-            require_live()?;
-            read.capture(&guard)
-        })?;
-        read.require_received_invite(
-            packet.founder_add_data().invite,
-            routing_plan,
-            owner.source().data(),
-        )?;
+        let mut read = if let Some(read) = original_invite {
+            // Reuse the exact paid signed invite. Cover checks the held
+            // parent and the two surrounding checks still prove these
+            // original files under that same Current guard.
+            if read.parent_data() != parent {
+                return Err(refused());
+            }
+            read
+        } else {
+            // A retry of an already prepared reservation still reads
+            // the invite from that transaction's original parent.
+            let mut read = InviteRecoveryRead::prepare(store, parent)?;
+            let selected = p.parent.selected_data().ok_or_else(refused)?;
+            store.with_v2_text_current(&owner, |admission| {
+                let guard = store.lock_v2_text_governed_invite_group(admission, &resources)?;
+                p.fence.require_parent_current(&guard, selected)?;
+                require_live()?;
+                read.capture(&guard)
+            })?;
+            read.require_received_invite(
+                packet.founder_add_data().invite,
+                routing_plan,
+                owner.source().data(),
+            )?;
+            read
+        };
         self.require_member_quiescent_for_add(layout)?;
         let p = self.governed_add.as_mut().ok_or_else(refused)?;
         let selected = p.parent.selected_data().ok_or_else(refused)?;
         store.with_v2_text_current(&owner, |admission| {
-            let guard = store.lock_v2_text_current_group(admission, &resources)?;
-            guard.require_governed_native_invite_parent()?;
+            let guard = store.lock_v2_text_governed_invite_group(admission, &resources)?;
             read.require_current(&guard)?;
             require_live()?;
             p.fence.cover(&guard, selected)?;
@@ -363,13 +453,13 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         require_live()
     }
 
-    fn read_native_invite<U>(
+    fn read_native_invite<'a, U>(
         &mut self,
-        layout: &V2CurrentLayoutStore,
+        layout: &'a V2CurrentLayoutStore,
         keys: &NativeFounderKeys,
         negative: &RequestCancellation,
         inspect: impl FnOnce(&InviteRecoveryRead<'_>, V2GenesisSeedData<'_>) -> Result<U, AppError>,
-    ) -> Result<U, AppError> {
+    ) -> Result<(InviteRecoveryRead<'a>, U), AppError> {
         let require_live = || {
             if negative.is_cancelled() {
                 return Err(refused());
@@ -387,21 +477,23 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             let parent = governed.installed.ok_or_else(refused)?.0;
             let mut read = InviteRecoveryRead::prepare(store, Some(parent))?;
             let member = self.member.as_mut().ok_or_else(refused)?;
-            member.with_invite_parent(store, &owner, Some(&mut *governed), |guard, _| {
+            // Inspect only the paid bytes captured under this exact selected
+            // parent. One Current guard covers both reads of the original
+            // files, and the wrapper rechecks the selected Head at return.
+            let status = member.with_invite_parent(store, &owner, Some(governed), |guard, _| {
                 require_live()?;
-                read.capture(guard)
-            })?;
-            let status = inspect(&read, owner.source().data())?;
-            #[cfg(test)]
-            if let Some(hook) = AFTER_INVITE_READ.with(|slot| slot.borrow_mut().take()) {
-                hook();
-            }
-            member.with_invite_parent(store, &owner, Some(governed), |guard, _| {
+                read.capture(guard)?;
+                let status = inspect(&read, owner.source().data())?;
+                #[cfg(test)]
+                if let Some(hook) = AFTER_INVITE_READ.with(|slot| slot.borrow_mut().take()) {
+                    hook();
+                }
                 read.require_current(guard)?;
-                require_live()
+                require_live()?;
+                Ok(status)
             })?;
             require_live()?;
-            return Ok(status);
+            return Ok((read, status));
         }
         let mut read = InviteRecoveryRead::prepare(store, None)?;
         let mut capture = PreparedV2TextParentCapture::prepare(store, owner.source())?;
@@ -430,7 +522,7 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             require_live()
         })?;
         require_live()?;
-        Ok(status)
+        Ok((read, status))
     }
 
     fn cover_native_invite_signature(

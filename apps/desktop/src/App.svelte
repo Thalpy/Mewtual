@@ -1,5 +1,9 @@
 <script lang="ts">
   import ChatAdminLedger from "./ChatAdminLedger.svelte";
+  import NativeTextAudit from "./NativeTextAudit.svelte";
+  import NativeDepartedHistory from "./NativeDepartedHistory.svelte";
+  import { decodeNativeReviewRemovals, openNativeDepartedArchive, type NativeDepartedArchive, type NativeReviewRemoval } from "./native-text-history.ts";
+  import NativeTextFounderRoute from "./NativeTextFounderRoute.svelte";
   import type { LedgerReads } from "./chat-admin-ledger.ts";
   import { memberRole, identityForRoleLabel } from "./member-role.ts";
   import { invoke } from "@tauri-apps/api/core";
@@ -212,10 +216,10 @@
     type ModerationEvent, type ModerationState, type TimelineMessage,
   } from "./moderation";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
-  import type { NativeTextIntent, NativeTextIntents } from "./native-text-intents";
-  import { createNativeTextDriver } from "./native-text-driver";
+  import type { NativeReviewChoice, NativeTextIntent, NativeTextIntents, NativeTextReviewIntent } from "./native-text-intents";
+  import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
-  import { decodeNativeReceived, decodeNativeReceivedNotice, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, updateNativeReceived, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
+  import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
@@ -385,6 +389,12 @@
 
   let servers = $state<ServerState[]>([]);
   let chatBackend = $state<"legacy" | "text-v2" | null>(null);
+  let nativeRejoinRequired = $state(false);
+  let rejoinInvite = $state("");
+  let rejoinHost = $state("");
+  let rejoinBusy = $state(false);
+  let rejoinNotice = $state("");
+  let rejoinRestart = $state(false);
   let nativeOriginals = $state.raw<NativeOriginal[]>([]);
   let nativeOwnMessages = $state.raw<Record<string, NativeOwnMessage>>({});
   let nativeOwnLoading = $state(false);
@@ -394,16 +404,21 @@
   const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void> }>();
   let nativeReceivedPump: Promise<void> | null = null;
   let nativeArchive = $state.raw<{
-    server: number; channel: string; context: string; items: NativeReceived[];
-    after: string | null; more: boolean; loading: boolean; note: string | null;
+    server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
+    after: string | null; more: boolean; reviewedAfter: string | null | undefined;
+    loading: boolean; note: string | null;
   } | null>(null);
   let nativeArchiveRevision = 0;
+  let nativeArchiveFirstPage = $state(false);
+  let nativeArchiveReading = $state(false);
+  let nativeArchiveReadChanges: Set<string> | null = null;
   let nativeCursor = $state<{next:string;end:string}|null>(null);
   let nativeHistoryLoading = $state(false);
   let nativeHistoryLoaded = $state(false);
   let nativeHistoryError = $state<string|null>(null);
   let nativeHistoryRevision = 0;
   let nativeRetryGeneration = $state<number|null>(null);
+  let nativeReviewGeneration: number | null = null;
   let activeServerId = $state<number | null>(null);
   // Bumped by every move that changes WHICH group the panes show. An async refresh captures it
   // on entry and re-checks after its awaits: a slow answer from the group you just left must
@@ -1563,6 +1578,8 @@
   let locked = $state(true);
   let passphrase = $state("");
   let unlocking = $state(false);
+  let departedArchiveOffered = $state(false);
+  let departedArchive = $state<NativeDepartedArchive | null>(null);
   // Attempt ownership is separate from UI generation: a successful restore advances
   // the latter, while only the owning authentication may release its busy flag.
   let unlockAttempt = 0;
@@ -1734,7 +1751,7 @@
     if (!locked || unlocking || windowCloseInFlight) return;
     if (!unlockSecret()) return;
     if (!inSetup) {
-      unlock();
+      unlock(unlockSecret(), departedArchiveOffered);
       return;
     }
     if (setupStep === "secret") setupCapture();
@@ -3627,7 +3644,7 @@
   $effect(() => {
     pendingSendRetry.update(
       !locked && uiStateReady && !windowCloseInFlight ? uiStateLoadGeneration : null,
-      chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(nativeIntentCanRetry) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
+      chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
       sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
     );
   });
@@ -3973,7 +3990,7 @@
   let savedLimitForgets = $state<number | null>(null);
   let savedLimitBusy = $state(false);
   // Leave confirmation: what leaving will permanently delete from this device, loaded on request.
-  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null } | null>(null);
+  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null; context?: string } | null>(null);
   // Second review R2-M1: the Pause/Remove/Keep (and pre-acquisition Resume) owner of each row, by
   // download ID. Native removal can wait indefinitely on an external folder, so one row's pending
   // mutation must never disable or refuse actions on another row; native also claims per download.
@@ -4533,7 +4550,7 @@
     }
   }
   type NativeRosterMember = Member & { admission: string; founder: boolean };
-  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean };
+  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
   type NativeRosterSnapshot = NativeRoster & { server: number; mount: number; failure: string; loading: boolean };
   let nativeRoster = $state<NativeRosterSnapshot | null>(null);
   let nativeRosterRequest = 0;
@@ -4542,9 +4559,13 @@
   let nativeContactCode = $state("");
   let nativeContactInput = $state("");
   let nativeContactHost = $state("");
+  let nativeContactRemember = $state(false);
   let nativeContactStatus = $state("");
   let nativeContactBusy = $state(false);
   let nativeRemovedContexts = $state<Record<number, string>>({});
+  function canUseNativeMemberControls() {
+    return !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight;
+  }
   async function refreshNativeMembers(server: number, generation: number, mount = chatLedgerMount) {
     if (cur?.backend !== "text-v2") return;
     const expectedContext = cur.context;
@@ -4553,7 +4574,9 @@
     try {
       const roster = await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext });
       if (request === nativeRosterRequest && membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
-        nativeRoster = { ...roster, server, mount, failure: "", loading: false };
+        const reviewRemovals = roster.members.some(member => member.you && member.founder)
+          ? decodeNativeReviewRemovals(roster.reviewRemovals) : [];
+        nativeRoster = { ...roster, reviewRemovals, server, mount, failure: "", loading: false };
       }
     } catch (error) {
       if (request === nativeRosterRequest && membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
@@ -4561,40 +4584,49 @@
       }
     }
   }
-  async function removeNativeMember(member: NativeRosterMember) {
+  async function removeNativeMember(admission: string) {
     const server = activeServerId;
     const generation = viewGeneration;
-    if (server === null || cur?.backend !== "text-v2" || member.founder || removingNativeAdmission) return;
+    if (server === null || cur?.backend !== "text-v2" || removingNativeAdmission) return;
     confirmNativeRemoval = "";
-    removingNativeAdmission = member.admission;
+    removingNativeAdmission = admission;
     try {
-      await invoke("remove_native_chat_member", { server, expectedContext: cur.context, expectedAdmission: member.admission });
+      await invoke("remove_native_chat_member", { server, expectedContext: cur.context, expectedAdmission: admission });
       if (membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") await refreshNativeMembers(server, generation);
     } catch (cause) {
-      if (unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") error = String(cause);
+      if (unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
+        error = String(cause);
+        if (membersOpen) await refreshNativeMembers(server, generation);
+      }
     } finally {
       removingNativeAdmission = "";
     }
   }
-  async function useNativeContact(action: "share" | "connect") {
+  async function useNativeContact(action: "share" | "connect" | "forget") {
     const server = activeServerId;
     const generation = viewGeneration;
     if (server === null || locked || nativeContactBusy || cur?.backend !== "text-v2") return;
     const expectedContext = cur.context;
+    const remember = nativeContactRemember;
     nativeContactStatus = "";
     nativeContactBusy = true;
     try {
       if (action === "share") {
         const code = await invoke<string>("share_native_chat_contact", { server, expectedContext });
         if (membersOpen && unlockedViewCurrent(generation, server)) nativeContactCode = code;
+      } else if (action === "forget") {
+        await invoke("forget_native_chat_contacts", { server, expectedContext });
+        if (membersOpen && unlockedViewCurrent(generation, server)) nativeContactStatus = "Saved contacts cleared.";
       } else {
         await invoke("connect_native_chat_contact", {
           server, expectedContext, contact: nativeContactInput.trim(), approvedHost: nativeContactHost.trim(),
+          remember,
         });
         if (membersOpen && unlockedViewCurrent(generation, server)) {
           nativeContactInput = "";
           nativeContactHost = "";
-          nativeContactStatus = "Connected to member.";
+          nativeContactRemember = false;
+          nativeContactStatus = remember ? "Connected and saved." : "Connected.";
         }
       }
     } catch (cause) {
@@ -4609,6 +4641,10 @@
       || !servers.some(row => row.id === notice.server && row.backend === "text-v2" && row.context === notice.context)) return;
     if (notice.removed) {
       nativeRemovedContexts[notice.server] = notice.context;
+      if (activeServerId === notice.server && cur?.context === notice.context) {
+        resetNativeArchive();
+        resetNativeReceived();
+      }
       return;
     }
     if (uiStateReady && membersOpen && activeServerId === notice.server && !nativeConversationRemoved(notice.server, notice.context)) {
@@ -4621,6 +4657,7 @@
     nativeContactCode = "";
     nativeContactInput = "";
     nativeContactHost = "";
+    nativeContactRemember = false;
     nativeContactStatus = "";
     if (membersOpen && !locked && uiStateReady && cur?.backend === "text-v2" && server !== null && !nativeSelectedRemoved) {
       confirmNativeRemoval = "";
@@ -4630,6 +4667,7 @@
       nativeRoster = null;
     }
   });
+  $effect(() => { void loadRequestedNativeArchive(); });
   type StorageHealth = {
     listed_files: number; referenced_chunks: number; verified_chunks: number;
     // `missing` = absent chunks of this device's own uploads (damage); `not_cached` = absent
@@ -6753,6 +6791,7 @@
     const reloaded: Reloaded[] = restored.backend === "text-v2"
       ? restored.servers.map(row=>({...row,invite:"",channels:[{id:row.channel,name:"general"}]})) : restored.servers;
     chatBackend = restored.backend;
+    nativeRejoinRequired = restored.backend === "text-v2" && restored.recovery === "removed";
     startTab = restored.backend === "text-v2" ? "found" : "join";
     servers = reloaded.map((r) => ({
       backend:r.backend,context:r.context,displayName:r.display_name,
@@ -6775,6 +6814,7 @@
     // Drafts/read boundaries must land before switchServer restores the active composer and
     // snapshots its divider. The native actors are already running, so this is only local UI state.
     const continuityGeneration = ++uiStateLoadGeneration;
+    if (nativeRejoinRequired) return true;
     // Claim AFTER establishing this UI generation, still before the first
     // hydration await. A claim from the preceding generation is already stale
     // when switchServer checks it and would leave every restored row unopened.
@@ -6805,11 +6845,11 @@
     return true;
   }
 
-  async function unlock(secret = unlockSecret()): Promise<{ attempt: number; generation: number } | null> {
+  async function unlock(secret = unlockSecret(), openArchive = false): Promise<{ attempt: number; generation: number } | null> {
     if(uiSessionRetired)return null;
     // Close and unlock are competing generation changes. The close handler sets this before its
     // first await, so an unlock can never reopen native IPC underneath an older close operation.
-    if (!locked || unlocking || windowCloseInFlight || !secret) return null;
+    if (!locked || unlocking || windowCloseInFlight || departedArchive || !secret) return null;
     const attempt = ++unlockAttempt;
     const generation = uiStateLoadGeneration;
     const current = () => attempt === unlockAttempt && generation === uiStateLoadGeneration
@@ -6857,6 +6897,14 @@
       nativeVaultLock.reset();
       // The passphrase is an argument and never a recorded field: invokeDebugged records the
       // command name and its outcome, not what it was called with.
+      if (openArchive) {
+        const archive = await openNativeDepartedArchive(invoke, secret, expectedUiGeneration, current);
+        if (!archive || !current()) return null;
+        abortSummon();
+        clearUnlockEntry();
+        departedArchive = archive;
+        return null;
+      }
       const { value: reloaded } = await invokeDebugged<Reloaded[]>("unlock", { passphrase: secret, expectedUiGeneration });
       if (!current()) return null;
       closeAfterContinuityError = false;
@@ -6871,6 +6919,7 @@
       stopPlayback();
       melodySeq = [];
       if (!restoreReloaded(reloaded)) return null;
+      departedArchiveOffered = false;
       return { attempt, generation: uiStateLoadGeneration };
     } catch (e) {
       if (!current()) return null;
@@ -6878,6 +6927,9 @@
       // `unlock` returns a typed AppError. Stringifying that object produces only
       // "[object Object]"; the shared reader preserves its useful message, code and trace.
       error = vaultUnlockErrorText(e);
+      if (!openArchive && error === "You left this conversation on this device. Its saved chat history is still here.") {
+        departedArchiveOffered = true;
+      }
       return null;
     } finally {
       // The successful restore itself advances UI generation. Ticket ownership,
@@ -6896,6 +6948,8 @@
   // passphrase again. Re-entering calls `unlock`, which no-ops on an already-open vault and hands
   // back the registered servers, so no actor or transport is duplicated.
   function lockScreen(nativeAlreadyLocked = false) {
+    departedArchive = null;
+    resetNativeRejoin();
     unlockAttempt += 1;
     unlocking = false;
     abortSummon();
@@ -7048,6 +7102,44 @@
     locked = true; // studio-exit: forced edge (lock, as above)
   }
 
+  function resetNativeRejoin() {
+    rejoinInvite = "";
+    rejoinHost = "";
+    rejoinBusy = false;
+    rejoinNotice = "";
+    rejoinRestart = false;
+  }
+
+  async function submitNativeRejoin() {
+    if (locked || !nativeRejoinRequired || rejoinBusy || rejoinRestart || windowCloseInFlight) return;
+    const inviteHex = rejoinInvite.trim(), approvedHost = rejoinHost.trim();
+    if (!inviteHex || !approvedHost) return;
+    const generation = uiStateLoadGeneration;
+    const current = () => generation === uiStateLoadGeneration
+      && !locked && nativeRejoinRequired && !windowCloseInFlight;
+    rejoinBusy = true;
+    rejoinNotice = "";
+    try {
+      const response = await invoke<{step: unknown}>("rejoin_server", { inviteHex, approvedHost });
+      if (!current()) return;
+      if (response?.step === "restart-to-continue") {
+        rejoinNotice = "Reopen Mewtual, then enter the same invite to continue.";
+      } else if (response?.step === "restart-to-activate") {
+        rejoinNotice = "Reopen Mewtual to enter the group.";
+      } else {
+        throw new Error("Could not confirm the saved rejoin.");
+      }
+      rejoinRestart = true;
+      rejoinInvite = "";
+      rejoinHost = "";
+    } catch (error) {
+      if (current()) rejoinNotice = typeof error === "string" ? error
+        : error instanceof Error ? error.message : "Could not rejoin. Try the same invite again.";
+    } finally {
+      if (generation === uiStateLoadGeneration) rejoinBusy = false;
+    }
+  }
+
   function resetNativeTextForLock() {
     // A lost old Found reply must not keep the next unlocked UI busy. Its
     // generation-owned finally is separately forbidden from releasing a new
@@ -7058,10 +7150,7 @@
     chatBackend = null;
     nativeOriginals = [];nativeCursor=null;nativeHistoryLoading=false;nativeHistoryRevision++;
     nativeOwnMessages = {};nativeOwnLoading = false;
-    nativeReceived = [];
-    nativeReceivedScope = null;
-    nativeReceivedRevision++;
-    nativeReceivedReads.clear();
+    resetNativeReceived();
     resetNativeArchive();
     nativeHistoryLoaded=false;nativeHistoryError=null;
     nativeRetryGeneration=null;
@@ -7080,17 +7169,56 @@
       replace:next=>{if(!current())throw new Error("The chat session changed.");nativeTextIntents=next;uiContinuityVersion=4;},
       seal:()=>queueUiStateSave(()=>{if(!current())throw new Error("The chat session changed.");return continuityJson();}),
       current,
-      mayDispatch: nativeIntentCanRetry,
+      mayDispatch: intent => nativeIntentCanRetry(intent) && (intent.kind !== "review" || nativeReviewCurrent(intent.server, intent.channel, intent.expectedContext)),
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
       invoke:async(command,args)=>{
         if(command==="found_server")return(await invokeDebugged<unknown>("found_server",args)).value;
         if(command==="send_message")return(await invokeDebugged<unknown>("send_message",args)).value;
         if(command==="edit_message")return(await invokeDebugged<unknown>("edit_message",args)).value;
         if(command==="delete_message")return(await invokeDebugged<unknown>("delete_message",args)).value;
+        if(command==="decide_native_chat_held_post")return await invoke<unknown>("decide_native_chat_held_post",args);
         throw new Error("Unsupported native chat request.");
       },
       sealed:()=>sealed?.(),
     });
+  }
+  function nativeReviewCurrent(server: number, channel: string, context: string): boolean {
+    return !locked && uiStateReady && !uiSessionRetired && !windowCloseInFlight
+      && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel
+      && cur.context === context && !nativeConversationRemoved(server, context);
+  }
+  function pendingNativeReview(server: number, channel: string, context: string): NativeTextReviewIntent | null {
+    return Object.values(nativeTextIntents).find((item): item is NativeTextReviewIntent =>
+      item.kind === "review" && item.server === server && item.channel === channel && item.expectedContext === context) ?? null;
+  }
+  // Navigation can mount a second history dialog while the first still
+  // owns native dispatch or the continuity write that retires its intent.
+  async function runNativeReview(
+    target: NativeHistoryTarget,
+    invokeOriginal: (session: number) => Promise<{ status: NativeReviewDisposition } | null>,
+  ): Promise<NativeReviewDisposition | null> {
+    const session = uiStateLoadGeneration;
+    if (nativeReviewGeneration === session || !nativeReviewCurrent(target.server, target.channel, target.context)) return null;
+    nativeReviewGeneration = session;
+    try {
+      const result = await invokeOriginal(session);
+      return result?.status ?? null;
+    } finally {
+      if (nativeReviewGeneration === session) nativeReviewGeneration = null;
+    }
+  }
+  async function decideNativeHeldPost(target: NativeHistoryTarget, item: NativeHeldPost, choice: NativeReviewChoice) {
+    const { server, channel, context } = target;
+    const previousDecision = item.decision.status === "selected" ? item.decision.decisionBodyId : null;
+    return runNativeReview(target, session => nativeTextDriver(session).decideReview({
+      server, channel, expectedContext: context, caseId: item.caseId, action: item.action,
+      originalDigest: item.originalDigest, removalHeader: item.removalHeader, removalEpoch: item.removalEpoch,
+      previousDecision, choice,
+    }));
+  }
+  async function retryNativeHeldDecision(intent: NativeTextReviewIntent) {
+    return runNativeReview({ server: intent.server, channel: intent.channel, context: intent.expectedContext },
+      session => nativeTextDriver(session).retryReview(intent));
   }
   function installNativeServer(row:NativeTextServer) {
     const previous=servers.find(server=>server.id===row.server);
@@ -7118,7 +7246,7 @@
     try {
       for(const intent of Object.values(nativeTextIntents)) {
         if(locked || session!==uiStateLoadGeneration || windowCloseInFlight || chatBackend!=="text-v2")return;
-        if(!nativeTextIntents[intent.token] || !nativeIntentCanRetry(intent))continue;
+        if(intent.kind==="review" || !nativeTextIntents[intent.token] || !nativeIntentCanRetry(intent))continue;
         try {
           if(intent.kind==="found") {
             // Only open a recovered first group while this original empty-view
@@ -7254,31 +7382,38 @@
       && !nativeConversationRemoved(server, context);
     if (!current()) return;
     if (action === null) {
-      nativeArchiveRevision++;
-      nativeArchive = null;
-      nativeReceivedRevision++;
-      nativeReceived = [];
-      nativeReceivedScope = null;
-      nativeReceivedReads.clear();
+      resetNativeReceived();
+      requestNativeArchive();
       return;
     }
-    // A live observation retires the corresponding archive body immediately.
-    // A read already in flight must not put that old body back on the screen.
     if (nativeArchive) {
-      nativeArchiveRevision++;
+      // Preserve unaffected results in the current page. The targeted read
+      // owns each changed ID and any older page body for that ID is retired.
+      const changed = nativeArchiveReadChanges;
+      if (changed && changed.size >= 64 && !changed.has(action)) {
+        nativeArchiveRevision++;
+        nativeArchiveReadChanges = null;
+        nativeArchiveFirstPage = nativeArchive.after === null;
+        nativeArchive = { ...nativeArchive, loading: false };
+      } else {
+        changed?.add(action);
+      }
       nativeArchive = {
         ...nativeArchive,
         items: nativeArchive.items.filter(item => item.action !== action),
-        loading: false,
+        reviewed: nativeArchive.reviewed.filter(item => item.action !== action),
       };
+    }
+    if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
+      nativeReceived = updateNativeReceived(nativeReceived, action, null);
     }
     const earlier = nativeReceivedReads.get(action);
     if (earlier?.current()) { earlier.dirty = true; return; }
     if (earlier) nativeReceivedReads.delete(action);
-    if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-      nativeReceived = updateNativeReceived(nativeReceived, action, null);
-    }
     if (nativeReceivedReads.size >= 64) {
+      // No targeted read can own this invalidation. Rescan one guarded
+      // archive page after the current reader retires.
+      requestNativeArchive();
       error = "Too many live messages arrived at once.";
       return;
     }
@@ -7289,7 +7424,7 @@
         const raw = await invoke<unknown>("get_message_page", {
           server, channel, expectedContext: context, receivedAction: action,
         });
-        if (!current() || work.dirty) return;
+        if (!current() || work.dirty || nativeReceivedReads.get(action) !== work) return;
         const sameScope = nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel
           && nativeReceivedScope.context === context;
         nativeReceived = updateNativeReceived(sameScope ? nativeReceived : [], action, decodeNativeReceived(raw, action));
@@ -7325,42 +7460,122 @@
     }
   }
 
+  function resetNativeReceived() {
+    nativeReceivedRevision++;
+    nativeReceived = [];
+    nativeReceivedScope = null;
+    nativeReceivedReads.clear();
+  }
+
   function resetNativeArchive() {
     nativeArchiveRevision++;
     nativeArchive = null;
+    nativeArchiveReadChanges = null;
+    nativeArchiveFirstPage = false;
+  }
+
+  function requestNativeArchive() {
+    resetNativeArchive();
+    nativeArchiveFirstPage = true;
+  }
+
+  function loadRequestedNativeArchive() {
+    // Navigation can commit while an original send or read still owns the
+    // native work. Let that work retire before taking the first archive page.
+    if (!nativeArchiveFirstPage || locked || !uiStateReady || uiSessionRetired || windowCloseInFlight
+      || sending || busy || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration !== null
+      || nativeArchiveReading || activeServerId === null || cur?.backend !== "text-v2" || !cur.context
+      || nativeConversationRemoved(activeServerId, cur.context)) return;
+    return untrack(() => refreshNativeArchive());
   }
 
   async function refreshNativeArchive(append = false) {
     const selected = cur, server = activeServerId;
     if (server === null || selected?.backend !== "text-v2" || !selected.context
       || locked || !uiStateReady || uiSessionRetired || windowCloseInFlight
-      || sending || busy || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration !== null || nativeArchive?.loading) return;
+      || nativeConversationRemoved(server, selected.context)
+      || sending || busy || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration !== null || nativeArchiveReading) return;
     const { active: channel, context } = selected;
+    if (!append) nativeArchiveFirstPage = false;
     const session = uiStateLoadGeneration, view = viewGeneration, revision = ++nativeArchiveRevision;
     const current = () => !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight
       && session === uiStateLoadGeneration && view === viewGeneration && revision === nativeArchiveRevision
-      && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel && cur.context === context;
+      && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel && cur.context === context
+      && !nativeConversationRemoved(server, context);
     const base = append && nativeArchive?.server === server && nativeArchive.channel === channel && nativeArchive.context === context
       ? nativeArchive : null;
-    const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false };
+    const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false,
+      reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null };
+    const changed = new Set<string>();
+    nativeArchiveReadChanges = changed;
+    // An invalidated page loses visible ownership immediately. Its physical
+    // read keeps the single archive slot until the original reply retires.
+    nativeArchiveReading = true;
     nativeArchive = { ...previous, note: null, loading: true };
     try {
-      const page = await readNativeReceivedArchive((_command, args) => invoke<unknown>("get_message_page", args),
-        { server, channel, context }, current, previous.after);
-      if (!page || !current()) return;
-      const note = !page.available ? "Saved received messages are unavailable for this group."
-        : page.incomplete ? "Some saved received messages could not be loaded."
+      let retries = 3;
+      const invokePage = async (_command: string, args: Record<string, unknown>) => {
+        while (current()) {
+          try { return await invoke<unknown>("get_message_page", args); }
+          catch (failure) {
+            if (!isNativeHistoryBusy(failure) || retries-- === 0) throw failure;
+            await new Promise<void>(resolve => setTimeout(resolve, 100));
+          }
+        }
+        return null;
+      };
+      const target = { server, channel, context };
+      const page = !base || previous.more
+        ? await readNativeReceivedArchive(invokePage, target, current, previous.after)
         : null;
+      if (!current()) return;
+      let reviewed: Awaited<ReturnType<typeof readNativeReviewedArchive>> = null;
+      let reviewFailed = false;
+      let resetReviewed = false;
+      if (previous.reviewedAfter !== undefined) {
+        try {
+          reviewed = await readNativeReviewedArchive(invokePage, target, current, previous.reviewedAfter);
+          if (reviewed?.status === "stale" && previous.reviewedAfter !== null) {
+            resetReviewed = true;
+            reviewed = await readNativeReviewedArchive(invokePage, target, current, null);
+          }
+        } catch { reviewFailed = true; }
+      }
+      if (!current()) return;
+      const ordinaryCovered = new Set(page?.covered ?? []);
+      const reviewedCovered = new Set(reviewed?.covered ?? []);
+      const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
+      for (const action of covered) nativeReceivedReads.delete(action);
+      if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
+        nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
+      }
+      const note = page?.blocked ? "Saved received messages could not be loaded. Try again."
+        : page && !page.available ? "Saved received messages are unavailable for this group."
+        : page?.incomplete ? "Some saved received messages could not be loaded."
+        : reviewFailed || reviewed?.blocked || reviewed?.incomplete ? "Some approved posts could not be loaded."
+        : null;
+      const reviewedBase = resetReviewed || reviewed?.status === "unavailable" ? [] : previous.reviewed;
+      const reviewedAfter = reviewed?.status === "unavailable" ? undefined
+        : reviewed?.status === "current" && !reviewed.blocked ? reviewed.next ?? undefined
+        : resetReviewed ? null : previous.reviewedAfter;
       nativeArchive = {
         ...previous,
-        items: [...previous.items, ...page.items].slice(-64),
-        after: page.ids.at(-1) ?? previous.after,
-        more: page.more,
+        items: [...previous.items.filter(item => !ordinaryCovered.has(item.action)), ...(page?.items ?? [])]
+          .filter(item => !changed.has(item.action)).slice(-64),
+        reviewed: [...reviewedBase.filter(item => !reviewedCovered.has(item.action) && !ordinaryCovered.has(item.action)), ...(reviewed?.items ?? [])]
+          .filter(item => !changed.has(item.action)).slice(-64),
+        reviewedAfter,
+        after: !page || page.blocked ? previous.after : page.ids.at(-1) ?? previous.after,
+        more: !page || page.blocked ? previous.more : page.more,
         note,
         loading: false,
       };
     } catch {
-      if (current()) nativeArchive = { ...previous, note: "Saved received messages could not be loaded. Try again.", loading: false };
+      if (current()) nativeArchive = { ...previous, items: previous.items.filter(item => !changed.has(item.action)),
+        reviewed: previous.reviewed.filter(item => !changed.has(item.action)), note: "Saved received messages could not be loaded. Try again.", loading: false };
+    } finally {
+      if (nativeArchiveReadChanges === changed) nativeArchiveReadChanges = null;
+      nativeArchiveReading = false;
     }
   }
   async function sendNativeText(text:string,server:number,channel:string):Promise<SendOutcome> {
@@ -8030,10 +8245,8 @@
     if(s?.backend==="text-v2") {
       dmHome=s.isDm;showNewDm=false;showAddFriend=false;notice="";
       nativeOriginals=[];nativeCursor=null;nativeHistoryLoading=false;nativeHistoryLoaded=false;nativeHistoryError=null;nativeHistoryRevision++;
-      nativeReceived = [];
-      nativeReceivedScope = null;
-      nativeReceivedRevision++;
-      nativeReceivedReads.clear();
+      resetNativeReceived();
+      requestNativeArchive();
       loadDraftFor(chanKey());committed();
       await refreshNativeHistory();
       if(viewCurrent(gen,id)){groupLoading=false;messagesLoading=false;}
@@ -8170,7 +8383,7 @@
     catch { return null; }
   }
 
-  async function leaveServer(id: number) {
+  async function leaveServer(id: number, expectedContext: string | undefined) {
     if (windowCloseInFlight || locked || !uiStateReady) return;
     const session = uiStateLoadGeneration;
     const current = () => !locked && uiStateReady && session === uiStateLoadGeneration;
@@ -8195,6 +8408,8 @@
     // A Save gate may have waited through lock/unlock. It cannot authorize a native leave in
     // the replacement session, even if the same server is selected there again.
     if (!current() || windowCloseInFlight || leavingServers.get(id)?.session === session) return;
+    const original = servers.find((server) => server.id === id);
+    if ((original?.backend === "text-v2" ? original.context : undefined) !== expectedContext) return;
     // Leaving a server is also a privacy boundary. End its independent WebRTC session before the
     // native request can hang or fail so a forgotten server can never retain a hot mic, display or
     // separately granted application-audio source.
@@ -8205,7 +8420,11 @@
     const leftName = servers.find((s) => s.id === id)?.name ?? "the server";
     let leaveReport: unknown = null;
     try {
-      leaveReport = await invoke("leave_server", { server: id });
+      if (expectedContext !== undefined) {
+        await invoke("leave_native_chat_server", { server: id, expectedContext });
+      } else {
+        leaveReport = await invoke("leave_server", { server: id });
+      }
     } catch (e) {
       const owns = leavingServers.get(id) === operation;
       if (owns) leavingServers.delete(id);
@@ -8225,7 +8444,13 @@
     fileTrustPolicies = remainingTrust;
     serverGone(id, true); // first, so the continuity saved next no longer carries its Studio work
     void saveUiStateImmediately();
-    toast(leaveReportText(leftName, checkedLeaveReport(leaveReport)), "ok", 6000);
+    toast(
+      expectedContext === undefined
+        ? leaveReportText(leftName, checkedLeaveReport(leaveReport))
+        : `Left ${leftName} on this device. Chat history was kept.`,
+      "ok",
+      6000,
+    );
   }
 
   /** Native's leave report, or `null` when it is missing or malformed (the toast then claims nothing). */
@@ -8241,14 +8466,19 @@
   /** Every Leave entry point comes here first: load what leaving would permanently delete from
    * this device (Keep copies and unfinished Downloads, by name) and ask before leaving. */
   async function requestLeave(id: number) {
-    const name = servers.find((s) => s.id === id)?.name ?? "this server";
+    const server = servers.find((item) => item.id === id);
+    const name = server?.name ?? "this server";
+    if (server?.backend === "text-v2") {
+      leaveConfirm = { id, name, loss: null, context: server.context };
+      return;
+    }
     leaveConfirm = { id, name, loss: null };
     const [kept, downloads, listed] = await Promise.allSettled([
       invoke<KeptFiles>("get_kept_files", { server: id }),
       invoke<unknown>("get_private_downloads", { server: id }).then(checkedPrivateDownloads),
       invoke<UiFile[]>("get_files", { server: id }),
     ]);
-    if (leaveConfirm?.id !== id) return; // dismissed or replaced meanwhile
+    if (leaveConfirm?.id !== id || leaveConfirm.context !== undefined) return;
     leaveConfirm = {
       id,
       name,
@@ -8267,7 +8497,7 @@
     if (!target) return;
     leaveConfirm = null;
     showServerSettings = false;
-    void leaveServer(target.id);
+    void leaveServer(target.id, target.context);
   }
 
   /** This server's cache status (cheap natively). A stale reply for another server is dropped. */
@@ -27418,7 +27648,11 @@
   {/if}
   {#if locked || changingVaultSecret}
     <div class="start gate" class:setup={inSetup}>
-      {#if vaultExists === null}
+      {#if departedArchive}
+        <NativeDepartedHistory archive={departedArchive}
+          isCurrent={(generation) => departedArchive?.generation === generation && !windowCloseInFlight}
+          onLock={() => lockScreen()} />
+      {:else if vaultExists === null}
         <!-- One frame of nothing beats guessing: showing "unlock" to a new user, or "set up" to
              someone who already has a vault, is worse than a moment of quiet. -->
         {@render brandMark("")}
@@ -27870,12 +28104,31 @@
           </button>
         </div>
       {:else}
-        <button onclick={() => unlock()} disabled={unlocking || !unlockSecret()}>
-          {unlocking ? "Unlocking…" : "Unlock"}
-        </button>
+        {#if departedArchiveOffered}
+          <button onclick={() => unlock(unlockSecret(), true)} disabled={unlocking || !unlockSecret()}>
+            {unlocking ? "Opening…" : "Open saved history"}
+          </button>
+        {:else}
+          <button onclick={() => unlock()} disabled={unlocking || !unlockSecret()}>
+            {unlocking ? "Unlocking…" : "Unlock"}
+          </button>
+        {/if}
       {/if}
       {/if}
     </div>
+  {:else if nativeRejoinRequired}
+    <section class="start gate" aria-label="Removed group membership">
+      <h2>You were removed from this group</h2>
+      {#if !rejoinRestart}
+        <label class="field"><span>New invite</span><textarea bind:value={rejoinInvite} rows="3" disabled={rejoinBusy}></textarea></label>
+        <label class="field"><span>Founder’s IP address</span><input bind:value={rejoinHost} maxlength="45" autocomplete="off" disabled={rejoinBusy} /></label>
+        <button onclick={submitNativeRejoin} disabled={rejoinBusy || !rejoinInvite.trim() || !rejoinHost.trim()}>
+          {rejoinBusy ? "Rejoining…" : "Rejoin group"}
+        </button>
+      {/if}
+      {#if rejoinNotice}<p role="status">{rejoinNotice}</p>{/if}
+      <button class="ghost" onclick={() => lockScreen()}>Lock vault</button>
+    </section>
   {:else if !uiStateReady}
     <div class="start gate" aria-busy="true">
       {@render brandMark("opening your vault")}
@@ -28795,7 +29048,10 @@
         {#if cur?.backend === "text-v2" && nativeSelectedRemoved}
           <p class="muted" role="status">You were removed from this conversation.</p>
         {:else if cur?.backend === "text-v2"}
-          {@const archive = nativeArchive !== null && nativeArchive.server === activeServerId && nativeArchive.channel === cur.active && nativeArchive.context === cur.context ? nativeArchive : null}
+          {@const archive = nativeArchive !== null && nativeArchive.server === activeServerId && nativeArchive.channel === cur.active && nativeArchive.context === cur.context
+            ? { ...nativeArchive, more: nativeArchive.more || nativeArchive.reviewedAfter !== undefined,
+                items: [...new Map([...nativeArchive.reviewed, ...nativeArchive.items].map(item => [item.action, item])).values()] }
+            : null}
           <button type="button" class="ghost small sb-members" aria-expanded={membersOpen} aria-controls="native-member-list" onclick={toggleMembers}>
             {membersOpen ? "Hide members" : "Show members"}
           </button>
@@ -30662,11 +30918,14 @@
       {#if !dmHome && cur?.backend === "text-v2" && !cur.isDm && membersOpen && !nativeSelectedRemoved}
         {@const snapshot = nativeRoster?.server === activeServerId && nativeRoster.mount === chatLedgerMount ? nativeRoster : null}
         <aside id="native-member-list" class="members-col" aria-label="Members">
-          <h3><span>Members{snapshot && !snapshot.loading && !snapshot.failure ? ` (${snapshot.members.length})` : ""}</span></h3>
+          <h3><span>Members{snapshot && !snapshot.loading && !snapshot.failure && !snapshot.pendingRemoval ? ` (${snapshot.members.length})` : ""}</span></h3>
           {#if !snapshot || snapshot.loading}
             <p class="muted small" role="status">Loading members…</p>
           {:else if snapshot.failure}
             <p class="muted small" role="status">{snapshot.failure}</p>
+          {:else if snapshot.pendingRemoval}
+            {@const admission = snapshot.pendingRemoval}
+            <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(admission)}>Finish member removal</button>
           {:else}
             <ul>
               {#each snapshot.members as member (member.admission)}
@@ -30674,7 +30933,7 @@
                   <span title={member.identity}>{member.fingerprint}{member.you ? " (you)" : ""}{member.founder ? " · Founder" : ""}</span>
                   {#if snapshot.canRemove && !member.founder}
                     {#if confirmNativeRemoval === member.admission}
-                      <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member)}>Confirm removal</button>
+                      <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member.admission)}>Confirm removal</button>
                       <button type="button" class="ghost small" onclick={() => (confirmNativeRemoval = "")}>Cancel</button>
                     {:else}
                       <button type="button" class="ghost small" disabled={!!removingNativeAdmission} onclick={() => (confirmNativeRemoval = member.admission)}>Remove</button>
@@ -30683,17 +30942,39 @@
                 </li>
               {/each}
             </ul>
-            {#if snapshot.members.some((member) => member.you && !member.founder)}
+            {#if snapshot.members.some((member) => member.you && member.founder)
+              && cur.context && activeServerId !== null && canUseNativeMemberControls()}
+              {#key `${activeServerId}:${cur.context}:${cur.active}:${chatLedgerMount}`}
+                <NativeTextAudit server={activeServerId} channel={cur.active} context={cur.context}
+                  reviewRemovals={snapshot.reviewRemovals} isUiLive={canUseNativeMemberControls}
+                  pendingReview={pendingNativeReview(activeServerId, cur.active, cur.context)}
+                  onReview={decideNativeHeldPost} onRetryReview={retryNativeHeldDecision} />
+              {/key}
+            {/if}
+            {#if snapshot.members.some((member) => member.you && (!member.founder || snapshot.members.length > 1))}
               <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("share")}>Create my contact code</button>
               {#if nativeContactCode}
                 <label>My contact code <input type="text" value={nativeContactCode} readonly onfocus={(event) => event.currentTarget.select()} /></label>
               {/if}
+              {#if nativeContactStatus && snapshot.members.some((member) => member.you && member.founder)}
+                <p class="small" role="status">{nativeContactStatus}</p>
+              {/if}
+            {/if}
+            {#if snapshot.members.some((member) => member.you && !member.founder)}
               <form onsubmit={(event) => { event.preventDefault(); void useNativeContact("connect"); }}>
                 <label>Member contact code <input type="text" bind:value={nativeContactInput} maxlength="512" spellcheck="false" /></label>
                 <label>Approved IP address <input type="text" bind:value={nativeContactHost} maxlength="45" spellcheck="false" /></label>
+                <label><input type="checkbox" bind:checked={nativeContactRemember} disabled={nativeContactBusy} /> Remember this contact</label>
                 <button type="submit" class="ghost small" disabled={nativeContactBusy || !nativeContactInput.trim() || !nativeContactHost.trim()}>Connect to member</button>
               </form>
+              <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("forget")}>Forget saved contacts</button>
               {#if nativeContactStatus}<p class="small" role="status">{nativeContactStatus}</p>{/if}
+            {/if}
+            {#if snapshot.canRememberFounderRoute && cur.context && activeServerId !== null
+              && !locked && uiStateReady && !windowCloseInFlight}
+              {#key `${activeServerId}:${cur.context}:${chatLedgerMount}`}
+                <NativeTextFounderRoute server={activeServerId} context={cur.context} isUiLive={canUseNativeMemberControls} />
+              {/key}
             {/if}
           {/if}
           <button type="button" class="ghost small" disabled={snapshot?.loading || !!removingNativeAdmission} onclick={() => { if (activeServerId !== null) void refreshNativeMembers(activeServerId, viewGeneration); }}>Refresh members</button>
@@ -31435,6 +31716,9 @@
             <div><span class="name-studio-label">LEAVE // {leaving.name.toUpperCase()}</span><h2 id="leave-confirm-title">Leave {leaving.name}?</h2></div>
             <button class="ghost" title="Stay" onclick={() => (leaveConfirm = null)}>✕</button>
           </header>
+          {#if leaving.context !== undefined}
+            <p>This closes the conversation on this device. Your saved chat history stays here.</p>
+          {:else}
           <p>Leaving forgets this server on this device and removes its cached files from this device. Coming back needs a fresh invite. Studio work keeps the files it still uses.</p>
           <!-- PR #56: leaving forgets the server's list of saved files, never the files. -->
           <p class="muted small">Files you saved from it stay where they are. Mewtual forgets where they went.</p>
@@ -31455,9 +31739,12 @@
               <p class="muted small">No Keep copies or unfinished downloads on this device.</p>
             {/if}
           {/if}
+          {/if}
           <div class="leave-confirm-actions">
             <button class="ghost" onclick={() => (leaveConfirm = null)}>Stay</button>
-            <button class="danger-btn" disabled={!leaving.loss} onclick={confirmLeave}>Leave and delete</button>
+            <button class="danger-btn" disabled={leaving.context === undefined && !leaving.loss} onclick={confirmLeave}>
+              {leaving.context === undefined ? "Leave and delete" : "Leave on this device"}
+            </button>
           </div>
         </div>
       </div>

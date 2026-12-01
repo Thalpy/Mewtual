@@ -14,21 +14,24 @@ pub(in crate::store) use lifecycle::wal::{
     Decision as NativeIndex3WalDecision, VerifiedWal as VerifiedNativeIndex3Wal,
 };
 pub(in crate::store) use lifecycle::{
-    verify_joined_pin_parent, verify_shared_history_parent, VerifiedGovernanceNative,
+    verify_indexed_history_parent, verify_joined_pin_parent, verify_shared_history_parent,
+    PreparedNativeRejoinIndex, VerifiedFounderReviewParent, VerifiedGovernanceNative,
+    VerifiedRecipientReviewParent,
 };
 // Named full invoice shared with the closed physical reader. Publishing its
 // size grants no policy, reserve, handler or physical/native authority.
 pub(in crate::store) const NATIVE_INDEX3_FULL_FEE: usize = lifecycle::preparation::PREPARATION_FEE;
 pub(in crate::store::critical_namespaces) mod operational;
+pub(in crate::store) use operational::founder_review_intake;
 pub(in crate::store) mod preparation;
 
 pub use lifecycle::joined::NativeTextJoinedRegistryRowData;
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) use lifecycle::preparation::local_departure::OriginalDepartureRegistry;
 pub use operational::NativeTextFounderDependencyProvider;
 pub use operational::NativeTextInvitePublication;
-pub use operational::NativeTextJoinedReconnect;
 pub use operational::NativeTextJoinedRequestPreparation;
 pub use operational::NativeTextJoinedRowSelection;
-pub use operational::NativeTextJoinedRuntime;
 pub use operational::NativeTextJoinedVaultUpgrade;
 pub use operational::{
     NativeCreationStateData, NativeCreationStatusData, NativeIndexPolicy, NativeIndexStore,
@@ -53,28 +56,51 @@ pub use operational::{
     NativeUiInvocationBudget, NativeUiInvocationMetadata, NativeUiStateBudget, NativeUiStateCredit,
     NativeUiStatePreparation, NativeUiStateRead, NativeUiStateSaved,
 };
+#[cfg(any(windows, target_os = "linux"))]
+pub use operational::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 pub use operational::{
     NativeTextColdFounderGoverningRequest, NativeTextColdFounderGoverningRequests,
     NativeTextColdFounderJoinRequest, NativeTextColdFounderJoinRequests,
     NativeTextColdFounderMemberIngress, NativeTextColdFounderMemberReceiver,
     NativeTextColdFounderPublication, NativeTextColdFounderPublicationReceipt,
-    NativeTextColdFounderSource,
+    NativeTextColdFounderSource, NativeTextFounderReviewExchange, NativeTextFounderReviewPage,
+    NativeTextFounderReviewReply, NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
 };
 pub use operational::{
+    NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
+    NativeTextJoinedContactApprovalProof, NativeTextJoinedContactConsent,
+    NativeTextJoinedReconnect, NativeTextJoinedSavedContactApprovals,
+};
+pub use operational::{
+    NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
     NativeTextJoinedArchivedActions, NativeTextJoinedDependencyAttachRefusal,
     NativeTextJoinedDependencyExchange, NativeTextJoinedDependencyProvider,
     NativeTextJoinedDependencyResponse, NativeTextJoinedGoverningExchange,
-    NativeTextJoinedGoverningIncoming, NativeTextJoinedGoverningProvider,
-    NativeTextJoinedGoverningResponse, NativeTextJoinedMemberIngressPreparation,
-    NativeTextJoinedMemberLedger, NativeTextJoinedMemberProjection,
-    NativeTextJoinedMemberPublication, NativeTextJoinedMemberPublicationReceipt,
-    NativeTextJoinedMemberReceiver, NativeTextJoinedReceivedOriginal,
+    NativeTextJoinedGoverningIncoming, NativeTextJoinedGoverningPollObservation,
+    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
+    NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
+    NativeTextJoinedMemberIngressPreparation, NativeTextJoinedMemberLedger,
+    NativeTextJoinedMemberProjection, NativeTextJoinedMemberPublication,
+    NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedMemberReceiver,
+    NativeTextJoinedReceivedOriginal, NativeTextJoinedReviewExchange,
+    NativeTextJoinedReviewResponse, NativeTextJoinedReviewedActions, NativeTextJoinedReviewedPage,
     NativeTextJoinedSelectionPreparation,
 };
 pub use operational::{
     NativeTextJoinedDelivery, NativeTextJoinedExchange, NativeTextJoinedInstallation,
 };
+pub use operational::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
 pub use operational::{NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberSaveJob};
+pub use operational::{
+    NativeTextJoinedRecovery, NativeTextJoinedRuntime, NativeTextRejoinDelivery,
+    NativeTextRejoinExchange, NativeTextRemovedJoinedVault,
+};
 pub use preparation::{
     NativeRegistryInstallation, NativeRegistryPolicy, NativeRegistryPreparationPolicy,
     NativeRegistryStore, PreparedNativeRegistryMigration,

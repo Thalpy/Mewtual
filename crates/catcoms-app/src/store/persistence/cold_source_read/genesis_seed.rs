@@ -11,16 +11,16 @@ use catcoms_mls::persist::{
 };
 use catcoms_sync::owner_v2::{
     prepare_v2_genesis_seed, FounderSnapshotLimits, OriginalV2GenesisSeedObservation,
-    UnboundV2GenesisSeed, V2GenesisSeedData, V2GenesisSeedLimits, V2GenesisSourceFields,
-    V2_GENESIS_SEED_METADATA_BYTES,
+    PreparedV2FounderRecoveredGenesis, UnboundV2GenesisSeed, V2GenesisSeedData,
+    V2GenesisSeedLimits, V2GenesisSourceFields, V2_GENESIS_SEED_METADATA_BYTES,
 };
 pub(in crate::store) use current::settlement::GenesisCurrentOwnerRef;
 pub(in crate::store) use current::{
     prepare_joined_member_history, prepare_recovered_founder_history, JoinedMemberLane,
     JoinedMemberSource, OriginalV2TextResidentObservation, OriginalV2UnsignedPlanObservation,
     PreparedV2NextUnsignedAppend, PreparedV2TextResidentProjection,
-    PreparedV2UnsignedOriginalCustody, RecoveredMemberLane, RecoveredMemberSource,
-    V2AdvancedAppendBasis,
+    PreparedV2UnsignedOriginalCustody, RecoveredFounderInvite, RecoveredMemberLane,
+    RecoveredMemberSource, V2AdvancedAppendBasis,
 };
 pub use current::{
     MemberSaveJob, MemberSaveJobReport, MemberSaveNativeAdmission, PreparedColdV2GenesisCurrent,
@@ -114,6 +114,7 @@ impl GenesisSeedBudget {
 pub enum GenesisSeedRefusal {
     SourceUnavailable,
     CapacityUnavailable,
+    ResourcesBusy,
     SeedUnavailable,
 }
 
@@ -160,10 +161,11 @@ pub struct RetainedBootstrapGenesisSeed {
     resources: BootstrapGenesisResources,
 }
 
-/// The closed genesis graph under a held promoted head. No Current, Source
-/// command, group attachment, or signing permission follows from this read.
+/// The original paid genesis graph. Its initial read grants no signing
+/// permission. Only the installed founder path can bind its member role.
 pub(in crate::store) struct RetainedPromotedGenesisSdk {
-    seed: UnboundV2GenesisSeed,
+    readable: Option<UnboundV2GenesisSeed>,
+    member: Option<PreparedV2FounderRecoveredGenesis>,
     _metadata: critical_namespaces::read_pool::CatalogReadReservation,
 }
 
@@ -172,8 +174,70 @@ impl RetainedPromotedGenesisSdk {
         &self,
         source: &RetainedBootstrapSourceData,
     ) -> Result<catcoms_replication::chat::owner_header::OwnerHeaderId, AppError> {
-        self.seed.check_opened_source_data(source.data())?;
-        Ok(self.seed.data().header.id())
+        if let Some(seed) = &self.readable {
+            seed.check_opened_source_data(source.data())?;
+            return Ok(seed.data().header.id());
+        }
+        Ok(self
+            .member
+            .as_ref()
+            .ok_or_else(critical_namespaces::refused)?
+            .require_original_source(source.data())?)
+    }
+
+    /// The caller holds both the original registry row and the checked genesis
+    /// member parts. Rebind neither the SDK nor the native key source on retry.
+    pub(in crate::store) fn bind_member(
+        &mut self,
+        verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
+        source: &catcoms_rt::NativeChatSourceObservation,
+        cut: &catcoms_rt::NativeChatPreparedKeyCut,
+    ) -> Result<&PreparedV2FounderRecoveredGenesis, AppError> {
+        let refused = critical_namespaces::refused;
+        if self.member.is_none() {
+            let seed = self.readable.take().ok_or_else(refused)?;
+            match PreparedV2FounderRecoveredGenesis::bind(seed, verifier, source, cut) {
+                Ok(member) => self.member = Some(member),
+                Err((seed, _)) => {
+                    self.readable = Some(seed);
+                    return Err(refused());
+                }
+            }
+        }
+        let member = self.member.as_ref().ok_or_else(refused)?;
+        member
+            .member_signer_data(verifier, source, cut)
+            .map_err(|_| refused())?;
+        Ok(member)
+    }
+
+    pub(in crate::store) fn member_bound(&self) -> Option<&PreparedV2FounderRecoveredGenesis> {
+        self.member.as_ref()
+    }
+
+    pub(in crate::store) fn member_bound_mut(
+        &mut self,
+    ) -> Option<&mut PreparedV2FounderRecoveredGenesis> {
+        self.member.as_mut()
+    }
+
+    /// Move the exact installed graph. A refusal puts the original
+    /// recovered SDK back in the capsule without drawing or restoring.
+    pub(in crate::store) fn take_installed_first_add(
+        &mut self,
+    ) -> Result<catcoms_sync::owner_v2::PreparedV2FounderRecoveredAdd, AppError> {
+        match self
+            .member
+            .take()
+            .ok_or_else(critical_namespaces::refused)?
+            .into_selected_first_add()
+        {
+            Ok(installed) => Ok(installed),
+            Err(original) => {
+                self.member = Some(*original);
+                Err(critical_namespaces::refused())
+            }
+        }
     }
 }
 /// The SAME supporting ownership moves with the graph into its node. Its private constructor
@@ -328,14 +392,24 @@ impl ServerStore {
         let metadata_bytes = budget
             .metadata_bytes()
             .map_err(|_| GenesisSeedRefusal::CapacityUnavailable)?;
+        if metadata_bytes
+            .checked_add(budget.sdk.max_typed_bytes)
+            .is_none_or(|total| total > pool.capacity())
+        {
+            return Err(GenesisSeedRefusal::CapacityUnavailable);
+        }
+        let classify = |error| match error {
+            AppError::ChatV2ArchiveBusy => GenesisSeedRefusal::ResourcesBusy,
+            _ => GenesisSeedRefusal::CapacityUnavailable,
+        };
         // Declare this independent fee BEFORE the SDK/seed locals. All partial graphs
         // drain first on every refusal, without any host writer being held.
         let metadata = pool
-            .try_reserve(metadata_bytes)
-            .map_err(|_| GenesisSeedRefusal::CapacityUnavailable)?;
+            .try_reserve_classified(metadata_bytes, || AppError::ChatV2ArchiveBusy)
+            .map_err(classify)?;
         let graph = pool
-            .try_reserve(budget.sdk.max_typed_bytes)
-            .map_err(|_| GenesisSeedRefusal::CapacityUnavailable)?;
+            .try_reserve_classified(budget.sdk.max_typed_bytes, || AppError::ChatV2ArchiveBusy)
+            .map_err(classify)?;
         let sdk = OwnerSdkRestoreAdmission::new(GraphReservation {
             limits: budget.sdk,
             _fee: graph,
@@ -355,9 +429,12 @@ impl ServerStore {
     ) -> Result<RetainedPromotedGenesisSdk, AppError> {
         use critical_namespaces::refused;
         let selected = original.require_current(self, source)?;
-        let (metadata, sdk, limits) = self
-            .prepare_seed_restore_resources(budget)
-            .map_err(|_| refused())?;
+        let (metadata, sdk, limits) =
+            self.prepare_seed_restore_resources(budget)
+                .map_err(|error| match error {
+                    GenesisSeedRefusal::ResourcesBusy => AppError::ChatV2ArchiveBusy,
+                    _ => refused(),
+                })?;
         original.require_current(self, source)?;
         let seed = prepare_v2_genesis_seed(source.data(), limits, sdk)?;
         seed.check_opened_source_data(source.data())?;
@@ -367,7 +444,8 @@ impl ServerStore {
             return Err(refused());
         }
         Ok(RetainedPromotedGenesisSdk {
-            seed,
+            readable: Some(seed),
+            member: None,
             _metadata: metadata,
         })
     }
@@ -383,7 +461,14 @@ impl ServerStore {
                 .validate_original(self)
                 .map_err(|_| GenesisSeedRefusal::SourceUnavailable)?;
             // Keep the original metadata charge before the independently paid SDK graph.
-            let (metadata, sdk, limits) = self.prepare_seed_restore_resources(budget)?;
+            let (metadata, sdk, limits) =
+                self.prepare_seed_restore_resources(budget)
+                    .map_err(|reason| match reason {
+                        GenesisSeedRefusal::ResourcesBusy => {
+                            GenesisSeedRefusal::CapacityUnavailable
+                        }
+                        other => other,
+                    })?;
             #[cfg(test)]
             let hook = self
                 .genesis_before_sdk

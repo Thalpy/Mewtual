@@ -20,6 +20,48 @@ not grant permission to release a post. Production proof issuance/archive, admis
 handling and this timeline integration remain unfinished. The inactive typed core and its fixture
 witnesses do not activate this policy or close R6/R7.
 
+Core can verify a removed member's exact signed Create or reply for a
+hold. The proof binds the original Admission, the selected Remove and
+the exact envelope digest. A valid signed reply can be held while its
+parent is missing or still unverified. The same case must be rechecked
+once the exact parent is valid. This check does not decide whether the
+post was already verified. The bounded plaintext hold frame preserves
+the exact signature and selected Remove coordinates. Loading a frame
+requires separately replayed evidence before the host can trust those
+coordinates.
+
+The founder review storage uses a distinct critical namespace. Its
+opener requires the exact selected catalog, original marker and directory,
+and a real founder row with its original source and network reservation.
+It holds the selected ordinary-history owner from a clean absence check
+through encrypted hold selection. A pending or damaged ordinary archive
+cannot establish absence. A review case retains its first covered
+signature even when a semantic duplicate arrives.
+
+The declaration excludes ID9 and unresolved rejoin journals. A2 binds
+its Pending to the whole encrypted catalog, so rewriting that catalog
+would strand the exact request. Recovered founder startup can select
+the new namespace and mount it on the same unlock, before exposing the
+row. Restart can finish the same authenticated claim after a cut.
+First-session founder provisioning, approved-holder delivery, signed
+decisions and the admin timeline remain open.
+
+The joined holder has a dedicated review request on the connected
+dependency lane. It accepts the original founder from its signed invite
+and checks the current founder Admission and exact selected Remove.
+Local archive maintenance groups selected records by former Admission.
+The holder reads at most one page of eight for the requested Admission,
+checks the original signed Creates and issues an opaque fetch token.
+
+The token keeps its first offered IDs. A retry can omit an unavailable
+record and still advance the same sweep. It cannot grant access to a
+new ID under that token. A fetch requires the original connection,
+the same selected scope, the exact offer and a fresh strict read of
+the selected original. The reply carries the exact signed bytes for
+founder review. Ordinary catch-up retains its current-member gates.
+Founder-side approval, issuing the requests, and retaining their
+results are still pending.
+
 29 October clarification: current desktop new-message sends use a separate save-before-export
 transaction with a persisted retry identity. The accepted-in-memory boundary below still applies
 to received history and low-level legacy mutation APIs. The integrated desktop edit/delete path

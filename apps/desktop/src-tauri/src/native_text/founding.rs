@@ -12,7 +12,7 @@ use tauri::ipc::InvokeResponseBody;
 type Preparation = NativeTextCreationPreparation<catcoms_net::MeshService, OsCryptoRng>;
 type CreationBudget = NativeTextCreationBudget<catcoms_net::MeshService, OsCryptoRng>;
 type CreationJob = NativeTextCreationJob<catcoms_net::MeshService, OsCryptoRng>;
-const BUSY: &str = "Chat setup is busy. Retry with the same request.";
+pub(super) const BUSY: &str = "Chat setup is busy. Retry with the same request.";
 const SUPERSEDED: &str = "Chat setup was interrupted. Retry with the same request.";
 
 struct Intent {
@@ -286,7 +286,14 @@ pub(super) async fn ui_capture(
         .map_err(|_| SUPERSEDED)?;
     let mut observation = None;
     with_current_vault(state, generation, target, |_, vault| {
-        observation = Some(vault.admit_ui(&mut candidate).map_err(|_| SUPERSEDED)?);
+        observation = Some(
+            vault
+                .admit_ui(&mut candidate)
+                .map_err(|error| match error {
+                    catcoms_app::AppError::ChatV2RegistryBusy => BUSY,
+                    _ => SUPERSEDED,
+                })?,
+        );
         Ok(())
     })
     .await?;
@@ -350,6 +357,12 @@ async fn run_setup_step<T: Send + 'static>(
                 // The completed job returned its original runtime and all guards.
                 SystemClock.sleep(Duration::from_millis(25)).await;
             }
+            Err(NativeTextCreationRefusal::ReviewCatalogReopen) => {
+                return Err("Reopen the vault to finish setting up held posts.".to_owned());
+            }
+            Err(NativeTextCreationRefusal::FounderAlreadyExists) => {
+                return Err("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.".to_owned());
+            }
             Err(error) => {
                 #[cfg(test)]
                 eprintln!("Native founder {_name} failed: {error:?}");
@@ -367,13 +380,14 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, St
     }
     // Each consuming call restores the same whole runtime before acquisition.
     // Only explicit contention retries the current step, with its original data.
-    let steps: [(_, fn(CreationJob) -> _); 6] = [
+    let steps: [(_, fn(CreationJob) -> _); 7] = [
         ("device preparation", CreationJob::prepare_device),
         ("network preparation", CreationJob::prepare_network),
         ("pending network save", CreationJob::cover_pending_network),
         ("transport preparation", CreationJob::prepare_transport),
         ("founder preparation", CreationJob::prepare_founder),
         ("activation save", CreationJob::cover_founder_activation),
+        ("review storage", CreationJob::cover_founder_review_storage),
     ];
     for (name, step) in steps {
         run_setup_step(state, invocation, name, step).await?;
@@ -382,7 +396,7 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, St
         state,
         invocation,
         "stored row selection",
-        CreationJob::select_stored_runtime,
+        CreationJob::select_stored_review_runtime,
     )
     .await?;
     let context = founder.context_data();

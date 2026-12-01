@@ -3,6 +3,21 @@ use super::super::super::owner::V2TextOwnerRef;
 use super::*;
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
+    pub(in crate::store) fn reserve_governed_add_after_preflight_for_test(
+        &mut self,
+        layout: &V2CurrentLayoutStore,
+        packet: &catcoms_sync::V2JoinRequestPacketData<'_>,
+        routing_plan: &[u8],
+        (keys, negative): (&NativeFounderKeys, &RequestCancellation),
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+        hook: Box<dyn FnOnce()>,
+    ) -> Result<(), AppError> {
+        AFTER_JOIN_INVITE_PREFLIGHT.with(|slot| assert!(slot.replace(Some(hook)).is_none()));
+        let result = self.reserve_governed_add(layout, packet, routing_plan, keys, rng, negative);
+        assert!(AFTER_JOIN_INVITE_PREFLIGHT.with(|slot| slot.borrow().is_none()));
+        result
+    }
+
     pub(in crate::store) fn install_governed_add_for_test(
         &mut self,
         layout: &V2CurrentLayoutStore,
@@ -218,6 +233,26 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let fence = &mut original.fence;
         let owner = self.owner.borrow_current()?;
         let outcome = self.owner.governed_outcome_data(store)?;
+        // The already-covered branches are read-only. Equal bytes under a
+        // replacement name must still refuse, while restoring the held file
+        // lets the original request continue into the signing stages.
+        for name in ["text.add.sdk-entry.v2", "text.add.outcome.v2"] {
+            inject(name, true);
+            store.with_v2_text_current(&owner, |admission| {
+                let guard = store.lock_v2_text_current_group(admission, &resources)?;
+                if name == "text.add.sdk-entry.v2" {
+                    assert!(fence.cover_sdk_entry(&guard, selected).is_err());
+                }
+                assert!(fence.cover_outcome(&guard, selected).is_err());
+                Ok(())
+            })?;
+            inject(name, false);
+        }
+        store.with_v2_text_current(&owner, |admission| {
+            let guard = store.lock_v2_text_current_group(admission, &resources)?;
+            fence.cover_sdk_entry(&guard, selected)?;
+            fence.cover_outcome(&guard, selected)
+        })?;
         let mut verified = read_fence(fence, &owner, selected)?;
         verified.prepare_outcome_read(store, owner.source())?;
         store.with_v2_text_current(&owner, |admission| {
@@ -490,12 +525,8 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             Ok(())
         })?;
         drop((exact, response));
-        let archive =
-            self.cover_governed_archive(layout, packet, routing_plan, keys, rng, negative)?;
-        assert_eq!(
-            self.cover_governed_archive(layout, packet, routing_plan, keys, rng, negative)?,
-            archive
-        );
+        // Cover the exact stage and its named archive together. The
+        // staged ciphertext commits the Archive ID across repeated proofs.
         let head = self.stage_governed_head(layout, packet, routing_plan, keys, rng, negative)?;
         assert_eq!(
             self.stage_governed_head(layout, packet, routing_plan, keys, rng, negative)?,

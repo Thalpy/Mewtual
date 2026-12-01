@@ -1,10 +1,14 @@
 //! Actual Tauri ACL/router, real selected3 vault and AppState finalization.
 //! Scheduling barriers never replace a secret, owner or native generation.
 use super::*;
+use catcoms_replication::chat::ActionId;
 use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
+mod chat_bubbles;
+
 const SECRET: &str = "native text fixture secret";
+const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 type Queue = Arc<StdMutex<Vec<Task>>>;
 type Reply = oneshot::Receiver<tauri::ipc::InvokeResponse>;
 
@@ -29,6 +33,226 @@ impl AdmissionBarrier {
     }
 }
 
+pub(super) struct FounderArchiveProbe {
+    pub(super) denied: Notify,
+    pub(super) exact: Arc<AdmissionBarrier>,
+    pub(super) live_publish: Arc<AdmissionBarrier>,
+    pub(super) live_action: std::sync::OnceLock<ActionId>,
+    pub(super) waiting: std::sync::OnceLock<Arc<dyn catcoms_rt::RequestAuthority>>,
+}
+
+pub(super) struct MembershipReplyProbe {
+    pub(super) ready: Arc<AdmissionBarrier>,
+    pub(super) waiting_for_table: Notify,
+    pub(super) body: StdMutex<Option<blake3::Hash>>,
+}
+
+impl MembershipReplyProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            ready: AdmissionBarrier::new(),
+            waiting_for_table: Notify::new(),
+            body: StdMutex::new(None),
+        })
+    }
+
+    pub(super) fn record_body(&self, body: &[u8]) {
+        let mut recorded = self.body.lock().unwrap();
+        assert!(
+            recorded.is_none(),
+            "one contact command must produce one reply"
+        );
+        *recorded = Some(blake3::hash(body));
+    }
+
+    pub(super) async fn observe_table_wait<F: Future>(&self, lock: F) -> F::Output {
+        let mut lock = std::pin::pin!(lock);
+        std::future::poll_fn(|context| {
+            let polled = lock.as_mut().poll(context);
+            if polled.is_pending() {
+                self.waiting_for_table.notify_one();
+            }
+            polled
+        })
+        .await
+    }
+}
+
+pub(super) struct GoverningApplyProbe {
+    pub(super) preparation_busy: Arc<AdmissionBarrier>,
+    pub(super) short_capture: AtomicBool,
+    pub(super) submissions: std::sync::atomic::AtomicUsize,
+    pub(super) received: Arc<AdmissionBarrier>,
+    pub(super) local_busy: Arc<AdmissionBarrier>,
+    pub(super) fast_selected:
+        StdMutex<Option<(catcoms_replication::chat::owner_header::OwnerHeaderId, u64)>>,
+    pub(super) fast_applied: Notify,
+}
+
+pub(super) struct HistoryReplyProbe {
+    pub(super) action: catcoms_replication::chat::ActionId,
+    pub(super) edge: Arc<AdmissionBarrier>,
+    pub(super) staging_retry: Arc<AdmissionBarrier>,
+    pub(super) capture_busy: Arc<AdmissionBarrier>,
+    pub(super) staged: Option<Arc<BlockingIoBarrier>>,
+    pub(super) waiter_retained: AtomicBool,
+    pub(super) attempts: std::sync::atomic::AtomicUsize,
+    pub(super) selection: Option<Arc<HistorySelectionReadback>>,
+}
+
+pub(super) struct HistorySelectionReadback {
+    original: std::sync::Weak<server_table::NativeMemberWork>,
+    expected: [(ActionId, ActionId); 4],
+    selected_at: tokio::sync::watch::Sender<[Option<u64>; 4]>,
+}
+
+impl HistorySelectionReadback {
+    pub(super) fn is_for(&self, row: &Arc<server_table::NativeMemberWork>) -> bool {
+        std::ptr::eq(self.original.as_ptr(), Arc::as_ptr(row))
+    }
+
+    pub(super) fn record(&self, action: ActionId, target: ActionId, now: u64) {
+        let Some(index) = self
+            .expected
+            .iter()
+            .position(|entry| *entry == (action, target))
+        else {
+            return;
+        };
+        self.selected_at.send_if_modified(|times| {
+            if times[index].is_some() {
+                return false;
+            }
+            times[index] = Some(now);
+            true
+        });
+    }
+}
+
+#[test]
+fn history_readback_keeps_the_first_exact_completion() {
+    let target = ActionId::from_bytes([1; 32]);
+    let actions = [2_u8, 3, 4, 5].map(|id| ActionId::from_bytes([id; 32]));
+    let expected = actions.map(|action| (action, target));
+    let (selected_at, observed) = tokio::sync::watch::channel([None; 4]);
+    let readback = HistorySelectionReadback {
+        original: std::sync::Weak::new(),
+        expected,
+        selected_at,
+    };
+    readback.record(actions[0], actions[1], 10);
+    readback.record(target, target, 11);
+    assert_eq!(*observed.borrow(), [None; 4]);
+    readback.record(actions[0], target, 12);
+    readback.record(actions[0], target, 19);
+    readback.record(actions[2], target, 22);
+    assert_eq!(*observed.borrow(), [Some(12), None, Some(22), None]);
+}
+
+pub(super) struct DiscoveryTurnProbe {
+    pub(super) peer: catcoms_rt::PeerId,
+    pub(super) requester: catcoms_rt::PeerId,
+    pub(super) received: Arc<AdmissionBarrier>,
+    pub(super) refreshed: Arc<BlockingIoBarrier>,
+    pub(super) prepared: AtomicBool,
+    pub(super) refreshes: std::sync::atomic::AtomicUsize,
+    pub(super) attempts: std::sync::atomic::AtomicUsize,
+    pub(super) held_attempt: std::sync::OnceLock<usize>,
+    pub(super) first_verified: std::sync::OnceLock<usize>,
+    pub(super) verified: Notify,
+}
+
+pub(super) struct FirstJoinRefusalProbe {
+    pub(super) cut: FirstJoinRefusalCut,
+    pub(super) reached: Notify,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum FirstJoinRefusalCut {
+    BeforeFence,
+    Reserved,
+    LaterReserved,
+    Staged { archive_covered: bool },
+    Selected,
+}
+
+pub(super) struct FounderStartupProbe {
+    pub(super) before: Arc<AdmissionBarrier>,
+    pub(super) join_busy: Notify,
+    pub(super) governing_busy: Notify,
+    pub(super) join_ready: Notify,
+}
+
+pub(super) struct FounderJoinCaptureProbe {
+    pub(super) before: Arc<AdmissionBarrier>,
+    pub(super) busy: Notify,
+    pub(super) before_app: bool,
+}
+
+pub(super) struct FounderJoinContinuationProbe {
+    pub(super) before_reply: Arc<BlockingIoBarrier>,
+    pub(super) first_reply: StdMutex<Option<blake3::Hash>>,
+    pub(super) joined_same_turn: AtomicBool,
+    pub(super) before_cover: bool,
+}
+
+impl FounderJoinContinuationProbe {
+    pub(super) fn wait_for_first_request(&self, cancellation: &RequestCancellation) {
+        self.before_reply.wait_once();
+        let mut original = cancellation.clone();
+        tokio::runtime::Handle::current().block_on(async {
+            timeout(Duration::from_secs(5), original.cancelled())
+                .await
+                .expect("the original lower responder retires");
+        });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct FounderJoinRecoveryProbe {
+    pub(super) replies: StdMutex<Vec<blake3::Hash>>,
+}
+
+impl FounderJoinRecoveryProbe {
+    pub(super) fn observe(&self, delivery: &[u8], cancellation: &RequestCancellation) {
+        let attempt = {
+            let mut replies = self.replies.lock().unwrap();
+            replies.push(blake3::hash(delivery));
+            replies.len()
+        };
+        if attempt <= 2 {
+            // Wait for the real lower request to expire after the original
+            // Welcome is selected. The final attempt gets the same bytes.
+            let mut cancellation = cancellation.clone();
+            tokio::runtime::Handle::current().block_on(async {
+                timeout(Duration::from_secs(15), cancellation.cancelled())
+                    .await
+                    .expect("the lower Join request times out");
+            });
+        }
+    }
+}
+
+pub(super) struct FounderGoverningReplyProbe {
+    pub(super) peer: catcoms_rt::PeerId,
+    pub(super) hold: Arc<AdmissionBarrier>,
+    pub(super) batch: Option<FounderGoverningBatchProbe>,
+    pub(super) requests: std::sync::atomic::AtomicUsize,
+}
+
+pub(super) struct FounderGoverningBatchProbe {
+    pub(super) expected: usize,
+    pub(super) queued: Notify,
+    pub(super) continued: Notify,
+    pub(super) admitted: Arc<AdmissionBarrier>,
+}
+
+pub(super) struct PublicationTurnProbe {
+    pub(super) before: Arc<AdmissionBarrier>,
+    pub(super) queued: Notify,
+    pub(super) woke_from_idle: AtomicBool,
+}
+
 fn existing_backend(invoke: tauri::ipc::Invoke<MockRuntime>) -> bool {
     invoke.resolver.reject("existing backend");
     true
@@ -43,9 +267,25 @@ fn app(
     tauri::WebviewWindow<MockRuntime>,
     Queue,
 ) {
+    app_with_dial_scheduler(path, edge, enabled, None)
+}
+
+fn app_with_dial_scheduler(
+    path: PathBuf,
+    edge: Option<Arc<AdmissionBarrier>>,
+    enabled: bool,
+    dial_scheduler: Option<catcoms_discovery::EndpointDialScheduler>,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
     let mut state = initial_state_selected(enabled);
+    if let Some(dial_scheduler) = dial_scheduler {
+        state.endpoint_dials = dial_scheduler;
+    }
     state.native_text.directory = Some(path);
     state.native_text.final_edge = edge;
     let queue: Queue = Arc::new(StdMutex::new(Vec::new()));
@@ -140,6 +380,7 @@ fn found_request(window: &tauri::WebviewWindow<MockRuntime>, id: u8, name: &str)
     rx
 }
 
+#[track_caller]
 fn found_value(reply: tauri::ipc::InvokeResponse) -> serde_json::Value {
     match reply {
         tauri::ipc::InvokeResponse::Ok(body) => body.deserialize().unwrap(),
@@ -310,7 +551,7 @@ async fn native_listing_actual_resolver_unwind_and_lost_results_drop_outside_gua
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_contexts() {
+async fn native_listing_empty_unlock_and_each_native_role_resumes_with_exact_context() {
     let root = tempfile::tempdir().unwrap();
     let (app, main, queue) = app(root.path().join("vault"), None, true);
     let locked = resume_request(&main);
@@ -320,41 +561,103 @@ async fn native_listing_empty_unlock_and_two_real_rows_resume_with_exact_context
     run(&queue).await;
     let empty = found_value(unlocked.await.unwrap());
     assert_eq!(empty, serde_json::json!({"backend":"text-v2","servers":[]}));
-    let mut found = Vec::new();
-    for (id, name) in [(1, "First"), (2, "Second")] {
-        let reply = found_request(&main, id, name);
-        run(&queue).await;
-        found.push(found_value(reply.await.unwrap()));
-    }
-    let resumed = resume_request(&main);
+    let first = found_request(&main, 1, "First");
     run(&queue).await;
-    let resumed = found_value(resumed.await.unwrap());
-    assert_eq!(resumed["backend"], "text-v2");
-    assert_eq!(resumed["servers"].as_array().unwrap().len(), 2);
-    for created in &found {
-        let row = resumed["servers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|row| row["server"] == created["server"])
-            .unwrap();
+    let first = found_value(first.await.unwrap());
+    let (member, member_window, member_queue) = self::app(root.path().join("member"), None, true);
+    unlock_current(&member, &member_window, &member_queue).await;
+    let join_args = native_join_fixture_args(&main, &queue, &first).await;
+    let joined = timeout(
+        Duration::from_secs(45),
+        command_value_after_busy(
+            &member_window,
+            &member_queue,
+            "join_server",
+            JOIN_BUSY,
+            join_args,
+        ),
+    )
+    .await
+    .expect("the member row joins through the original founder connection");
+    assert_eq!(joined["channel"], first["channel"]);
+    assert_ne!(joined["context"], first["context"]);
+    let mut wrong_context = joined.clone();
+    wrong_context["context"] = first["context"].clone();
+    let result = command_after_busy(
+        &member_window,
+        &member_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&wrong_context, 9, "Member message"),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = result else {
+        panic!("the founder context authorized the guest's send");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("The chat session changed. Retry with the same message.")
+    );
+    assert!(member_queue.lock().unwrap().is_empty());
+    let saved = command_value_after_busy(
+        &member_window,
+        &member_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&joined, 9, "Member message"),
+    )
+    .await;
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "0");
+    for (app, window, queue, created, display_name) in [
+        (&app, &main, &queue, &first, "Founder"),
+        (&member, &member_window, &member_queue, &joined, "Member"),
+    ] {
+        let resumed = resume_request(window);
+        run(queue).await;
+        let resumed = found_value(resumed.await.unwrap());
+        assert_eq!(resumed["backend"], "text-v2");
+        let [row] = resumed["servers"].as_array().unwrap().as_slice() else {
+            panic!("expected the one supported native row for this vault");
+        };
+        assert_eq!(row["server"], created["server"]);
         assert_eq!(row["context"], created["context"]);
         assert_eq!(row["channel"], created["channel"]);
-        assert_eq!(row["display_name"], "Founder");
+        assert_eq!(row["display_name"], display_name);
+        let state = app.state::<AppState>();
+        lock_session_outcome_inner(&state, None).await;
+        assert_eq!(
+            found_value(resume_request(window).await.unwrap()),
+            serde_json::Value::Null
+        );
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let reauthenticated = invoke(window, &generation, SECRET);
+        run(queue).await;
+        assert_eq!(found_value(reauthenticated.await.unwrap()), resumed);
+        let _close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
     }
-    let state = app.state::<AppState>();
-    lock_session_outcome_inner(&state, None).await;
-    assert_eq!(
-        found_value(resume_request(&main).await.unwrap()),
-        serde_json::Value::Null
+}
+
+async fn native_join_fixture_args(
+    founder: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    created: &serde_json::Value,
+) -> serde_json::Value {
+    let invite = invite_command(
+        founder,
+        "mint_invite_fresh",
+        serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
     );
-    let generation = state
-        .ui_session_generation
-        .load(Ordering::SeqCst)
-        .to_string();
-    let reauthenticated = invoke(&main, &generation, SECRET);
-    run(&queue).await;
-    assert_eq!(found_value(reauthenticated.await.unwrap()), resumed);
+    run(queue).await;
+    let code = found_value(invite.await.unwrap());
+    serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
+        "serverName":"Other server","isDm":false,"allowSwitchboards":false})
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -626,28 +929,6 @@ fn native_history_request(
     native_history_request_with_reply(window, found, start, end, limit, false)
 }
 
-fn native_received_request(
-    window: &tauri::WebviewWindow<MockRuntime>,
-    found: &serde_json::Value,
-) -> Reply {
-    let mut request = request(window, "1", SECRET);
-    request.cmd = "get_message_page".into();
-    request.body = InvokeBody::Json(serde_json::json!({
-        "server": found["server"],
-        "channel": found["channel"],
-        "expectedContext": found["context"],
-        "receivedAction": hex::encode([249; 32]),
-    }));
-    let (tx, rx) = oneshot::channel();
-    let view: &tauri::Webview<MockRuntime> = window.as_ref();
-    view.clone().on_message(
-        request,
-        Box::new(move |_, _, result, _, _| {
-            let _ = tx.send(result);
-        }),
-    );
-    rx
-}
 fn native_history_request_with_reply(
     window: &tauri::WebviewWindow<MockRuntime>,
     found: &serde_json::Value,
@@ -972,10 +1253,7 @@ fn native_send_request(
 ) -> Reply {
     let mut request = request(window, "1", SECRET);
     request.cmd = "send_message".into();
-    request.body = InvokeBody::Json(
-        serde_json::json!({"server":found["server"],"channel":found["channel"],
-        "expectedContext":found["context"],"retryToken":hex::encode([token;32]),"text":text,"replyTo":null}),
-    );
+    request.body = InvokeBody::Json(native_send_args(found, token, text));
     let (tx, rx) = oneshot::channel();
     let view: &tauri::Webview<MockRuntime> = window.as_ref();
     view.clone().on_message(
@@ -985,6 +1263,17 @@ fn native_send_request(
         }),
     );
     rx
+}
+
+fn native_send_args(found: &serde_json::Value, token: u8, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "server": found["server"],
+        "channel": found["channel"],
+        "expectedContext": found["context"],
+        "retryToken": hex::encode([token; 32]),
+        "text": text,
+        "replyTo": null,
+    })
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1000,18 +1289,14 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     let create = found_value(create.await.unwrap());
     let target = &create["message_id"];
     let view = |action: &serde_json::Value| {
-        invite_command(
-            &window,
-            "get_message_page",
-            serde_json::json!({
-                "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
-                "ownAction":action,
-            }),
-        )
+        serde_json::json!({
+            "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
+            "ownAction":action,
+        })
     };
-    let original = view(target);
-    run(&queue).await;
-    let original = found_value(original.await.unwrap());
+    let read_view =
+        |input| command_value_after_busy(&window, &queue, "get_message_page", history::BUSY, input);
+    let original = read_view(view(target)).await;
     assert_eq!(original["scope"], "own-message-revision");
     assert_eq!(original["item"]["text"], "original text");
     assert_eq!(&original["item"]["revision"], target);
@@ -1056,15 +1341,23 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     run(&queue).await;
     let second = found_value(second.await.unwrap());
     assert_eq!(second["disposition"], "saved-local");
-    let read = view(target);
-    run(&queue).await;
-    let read = found_value(read.await.unwrap());
+    let state = app.state::<AppState>();
+    let table = state.servers.lock().await;
+    // Background publication can occupy the table between Save and Read.
+    // The synchronous router then reports Busy before scheduling a task.
+    let mut read = invite_command(&window, "get_message_page", view(target));
+    assert!(queue.lock().unwrap().is_empty());
+    assert!(matches!(
+        read.try_recv().expect("the synchronous router returned Busy"),
+        tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)
+    ));
+    drop(table);
+    let read = read_view(view(target)).await;
     assert_eq!(&read["action"], target);
     assert_eq!(read["item"]["revision"], second["message_id"]);
     assert_eq!(read["item"]["text"], "second edit");
-    let indirect = view(&second["message_id"]);
-    run(&queue).await;
-    assert!(found_value(indirect.await.unwrap())["item"].is_null());
+    let indirect = read_view(view(&second["message_id"])).await;
+    assert!(indirect["item"].is_null());
     let crossed = invite_command(
         &window,
         "get_message_page",
@@ -1093,9 +1386,7 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     run(&queue).await;
     let removed = found_value(removed.await.unwrap());
     assert_eq!(removed["disposition"], "saved-local");
-    let read = view(target);
-    run(&queue).await;
-    let read = found_value(read.await.unwrap());
+    let read = read_view(view(target)).await;
     assert_eq!(read["scanning"], false);
     assert!(read["item"].is_null());
     let after_delete = mutate(
@@ -1110,9 +1401,11 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     let retry = mutate("delete_message", 35, target, &second["message_id"], None);
     run(&queue).await;
     assert_eq!(found_value(retry.await.unwrap()), removed);
-    let audit = native_history_request(&window, &found, "0", None, 8);
-    run(&queue).await;
-    let audit = found_value(audit.await.unwrap());
+    let audit = read_view(serde_json::json!({
+        "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
+        "start":"0", "endExclusive":null, "limit":8,
+    }))
+    .await;
     assert_eq!(audit["end_exclusive"], "5");
     assert_eq!(audit["items"][0]["body"]["text"], "original text");
     assert_eq!(audit["items"][3]["body"]["text"], "second edit");
@@ -1124,7 +1417,122 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_text_found_router_installs_two_original_rows_retries_and_releases_real_files() {
+async fn native_text_found_refuses_second_birth_without_stranding_the_first_on_disk() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (app, main, queue) = self::app(path.clone(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let first = found_request(&main, 1, "Original founder");
+    run(&queue).await;
+    let first = found_value(first.await.unwrap());
+    let id = first["server"].as_u64().unwrap();
+    let index = path.join("chat-owner-v2/native-registry.bin");
+    let index_bytes = std::fs::read(&index).unwrap();
+    let original_network = path.join(format!("servers/{id}.native-net-v1"));
+    let network_bytes = std::fs::read(&original_network).unwrap();
+    let second_network = path.join(format!("servers/{}.native-net-v1", id + 1));
+
+    let second = found_request(&main, 2, "Second founder");
+    run(&queue).await;
+    let tauri::ipc::InvokeResponse::Err(error) = second.await.unwrap() else {
+        panic!("a second founder was created in the single-founder profile");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.")
+    );
+    assert_eq!(std::fs::read(&index).unwrap(), index_bytes);
+    assert_eq!(std::fs::read(&original_network).unwrap(), network_bytes);
+    assert!(!path.join("chat-owner-v2/native-registry.stage").exists());
+    assert!(!second_network.exists());
+
+    let retry = found_request(&main, 1, "Original founder");
+    run(&queue).await;
+    assert_eq!(found_value(retry.await.unwrap()), first);
+    let state = app.state::<AppState>();
+    assert_eq!(state.servers.lock().await.native_iter().count(), 1);
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((main, app));
+
+    let (reopened, main, queue) = self::app(path.clone(), None, true);
+    let generation = reopened
+        .state::<AppState>()
+        .ui_session_generation
+        .load(Ordering::SeqCst)
+        .to_string();
+    let unlocked = invoke(&main, &generation, SECRET);
+    run(&queue).await;
+    let restored = found_value(unlocked.await.unwrap());
+    let restored = restored["servers"].as_array().unwrap();
+    assert_eq!(restored.len(), 1);
+    for key in ["server", "context", "channel", "is_dm"] {
+        assert_eq!(restored[0][key], first[key]);
+    }
+    let targets: Vec<_> = std::fs::read_dir(path.join("chat-owner-v2"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|target| target.join("text.seed").is_file())
+        .collect();
+    let [target] = targets.as_slice() else {
+        panic!("expected the original promoted founder target");
+    };
+    let fence = target.join("text.wal.stage.v1");
+    let state = reopened.state::<AppState>();
+    let (edge, release) = BlockingIoBarrier::new();
+    *state.native_text.send_io_edge.lock().unwrap() = Some(edge.clone());
+    let text = "Still writable after reopen";
+    let blocked = native_send_request(&main, &restored[0], 3, text);
+    let blocked_work = tokio::spawn(run(&queue));
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .expect("the cold genesis write won native admission");
+    assert!(state.ui_session_commit.try_lock().is_err());
+    std::fs::File::create_new(&fence).unwrap();
+    drop(release);
+    blocked_work.await.unwrap();
+    let tauri::ipc::InvokeResponse::Err(error) = blocked.await.unwrap() else {
+        panic!("an entered Add must refuse even an already admitted genesis save");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("Chat changed before the message was saved. Retry with the same message.")
+    );
+    assert!(fence.is_file(), "the refusal preserved the entered Add");
+    std::fs::remove_file(&fence).unwrap();
+    *state.native_text.send_io_edge.lock().unwrap() = None;
+    let history = native_history_request(&main, &restored[0], "0", None, 8);
+    run(&queue).await;
+    assert!(found_value(history.await.unwrap())["items"]
+        .as_array()
+        .unwrap()
+        .is_empty());
+
+    let send = native_send_args(&restored[0], 3, text);
+    let receipt =
+        command_value_after_busy(&main, &queue, "send_message", sending::BUSY, send.clone()).await;
+    assert_eq!(receipt["disposition"], "saved-local");
+    assert_eq!(receipt["ordinal"], "0");
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((main, reopened));
+
+    // A new process-visible mount can recover this exact receipt before its
+    // genesis signer is restored. A retry must not draw or sign another row.
+    let (reopened, main, queue) = self::app(path, None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    let retry = command_value_after_busy(&main, &queue, "send_message", sending::BUSY, send).await;
+    assert_eq!(retry, receipt);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_found_router_preserves_original_row_when_another_group_is_refused() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
     let (app, main, queue) = app(path.clone(), None, true);
@@ -1160,19 +1568,43 @@ async fn native_text_found_router_installs_two_original_rows_retries_and_release
     let occupied = hold_vault_metadata(&state).await;
     let busy = Arc::new(Notify::new());
     *state.native_text.found_setup_busy.lock().unwrap() = Some(busy.clone());
-    let second = found_request(&main, 2, "Second");
-    let second_task = tokio::spawn(run(&queue));
+    let retry = found_request(&main, 1, "First");
+    let retry_task = tokio::spawn(run(&queue));
     timeout(Duration::from_secs(5), busy.notified())
         .await
-        .expect("the second Found reached the busy original metadata slot");
+        .expect("the original Found retry reached the busy metadata slot");
     drop(occupied);
-    second_task.await.unwrap();
-    let second = found_value(second.await.unwrap());
+    retry_task.await.unwrap();
+    assert_eq!(found_value(retry.await.unwrap()), first);
     *state.native_text.found_setup_busy.lock().unwrap() = None;
-    assert_ne!(second["server"], first["server"]);
-    assert_eq!(state.servers.lock().await.native_iter().count(), 2);
-    // Both rows must really sign/save using the production funded two-context
-    // mount. Installing two UI rows alone establishes no such capacity.
+    let index = path.join("chat-owner-v2/native-registry.bin");
+    let index_bytes = std::fs::read(&index).unwrap();
+    let network = path.join(format!("servers/{id}.native-net-v1"));
+    let network_bytes = std::fs::read(&network).unwrap();
+    let (other, other_window, other_queue) = self::app(root.path().join("other"), None, true);
+    unlock_current(&other, &other_window, &other_queue).await;
+    let remote = found_request(&other_window, 1, "Other server");
+    run(&other_queue).await;
+    let remote = found_value(remote.await.unwrap());
+    let invite = native_join_fixture_args(&other_window, &other_queue, &remote).await;
+    let result = command_after_busy(&main, &queue, "join_server", JOIN_BUSY, invite).await;
+    let tauri::ipc::InvokeResponse::Err(error) = result else {
+        panic!("a Join landed alongside the original founder");
+    };
+    assert_eq!(error.0.as_str(), Some(joining::FOUNDER_EXISTS));
+    assert_eq!(std::fs::read(&index).unwrap(), index_bytes);
+    assert_eq!(std::fs::read(&network).unwrap(), network_bytes);
+    assert!(!path
+        .join("chat-critical-namespaces.joined-pending.bin")
+        .exists());
+    assert!(!path.join("chat-owner-v2/native-registry.stage").exists());
+    {
+        let state = other.state::<AppState>();
+        let _close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+    }
     let occupied = hold_vault_metadata(&state).await;
     let post = native_send_request(&main, &first, 9, "First native message");
     let post_task = tokio::spawn(run(&queue));
@@ -1193,16 +1625,16 @@ async fn native_text_found_router_installs_two_original_rows_retries_and_release
     let changed = native_send_request(&main, &first, 9, "Changed text");
     run(&queue).await;
     refused(changed.await.unwrap());
-    let other = native_send_request(&main, &second, 9, "Other native context");
+    let exhausted = found_request(&main, 2, "Second founder");
     run(&queue).await;
-    let other = found_value(other.await.unwrap());
-    assert_eq!(other["disposition"], "saved-local");
-    assert_eq!(other["ordinal"], "0");
-    assert_ne!(other["message_id"], post["message_id"]);
-    let exhausted = found_request(&main, 3, "Third");
-    run(&queue).await;
-    refused(exhausted.await.unwrap());
-    assert_eq!(state.servers.lock().await.len(), 2);
+    let tauri::ipc::InvokeResponse::Err(error) = exhausted.await.unwrap() else {
+        panic!("a second founder was created alongside the original founder");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("You can create one Chat V2 server in this vault. A server already exists or its setup is in progress.")
+    );
+    assert_eq!(state.servers.lock().await.len(), 1);
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
         .await
@@ -1293,6 +1725,43 @@ async fn command_value_after_busy(
     busy: &str,
     input: serde_json::Value,
 ) -> serde_json::Value {
+    match command_after_busy(window, queue, command, busy, input).await {
+        tauri::ipc::InvokeResponse::Ok(body) => body.deserialize().unwrap(),
+        tauri::ipc::InvokeResponse::Err(error) => panic!("{command} refused: {error:?}"),
+    }
+}
+
+async fn command_after_busy(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    busy: &str,
+    input: serde_json::Value,
+) -> tauri::ipc::InvokeResponse {
+    command_after_busy_at(
+        window,
+        queue,
+        command,
+        busy,
+        input,
+        CommandCompletion::Worker,
+    )
+    .await
+}
+
+enum CommandCompletion<'a> {
+    Worker,
+    Reply(&'a mut tokio::task::JoinSet<()>),
+}
+
+async fn command_after_busy_at(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    busy: &str,
+    input: serde_json::Value,
+    mut completion: CommandCompletion<'_>,
+) -> tauri::ipc::InvokeResponse {
     // A transient admission refusal can precede scheduling or come from the
     // worker. Every retry uses the same original request data.
     let retry_until = SystemClock.monotonic_ms().saturating_add(5_000);
@@ -1300,17 +1769,58 @@ async fn command_value_after_busy(
         let reply = invite_command(window, command, input.clone());
         let pending = queue.lock().unwrap().pop();
         if let Some(work) = pending {
-            work.await;
+            match &mut completion {
+                CommandCompletion::Worker => work.await,
+                CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
+            }
         }
         match reply.await.unwrap() {
-            tauri::ipc::InvokeResponse::Ok(body) => return body.deserialize().unwrap(),
             tauri::ipc::InvokeResponse::Err(error)
                 if error.0.as_str() == Some(busy) && SystemClock.monotonic_ms() < retry_until =>
             {
                 SystemClock.sleep(Duration::from_millis(25)).await;
             }
-            tauri::ipc::InvokeResponse::Err(error) => panic!("{command} refused: {error:?}"),
+            result => return result,
         }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_review_does_not_adopt_an_unlock_after_router_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (app, main, queue) = app(path.clone(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let found = found_request(&main, 17, "Review source");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    let old = invite_command(
+        &main,
+        "check_native_chat_removed_posts",
+        serde_json::json!({
+            "server": found["server"], "expectedContext": found["context"],
+            "expectedAdmission": "a1".repeat(32),
+            "contact": "a2".repeat(catcoms_sync::V2_MEMBER_CONTACT_BYTES),
+        }),
+    );
+    // Actual router admission succeeded. Nothing in the worker has run yet.
+    let task = run(&queue);
+    let sent = native_send_request(&main, &found, 46, "Send while a device check is queued");
+    run(&queue).await;
+    found_value(sent.await.unwrap());
+    let state = app.state::<AppState>();
+    let previous = state.ui_session_generation.load(Ordering::SeqCst);
+    lock_session_outcome_inner(&state, None).await;
+    unlock_current(&app, &main, &queue).await;
+    assert_ne!(state.ui_session_generation.load(Ordering::SeqCst), previous);
+    task.await;
+    let tauri::ipc::InvokeResponse::Err(error) = old.await.unwrap() else {
+        panic!("stale review invocation returned a result");
+    };
+    assert_eq!(error.0, serde_json::json!(listing::STALE));
+    let holds = path.join("chat-v2-removed-holds");
+    if holds.exists() {
+        assert!(std::fs::read_dir(holds).unwrap().next().is_none());
     }
 }
 
@@ -1355,14 +1865,43 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
             .unwrap(),
     );
     assert!(queue.lock().unwrap().is_empty());
-    let roster = command_value_after_busy(
+    let state = app.state::<AppState>();
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.list_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut tasks = tokio::task::JoinSet::new();
+    let list = command_after_busy_at(
         &main,
         &queue,
         "get_native_chat_members",
         membership::BUSY,
         request.clone(),
-    )
-    .await;
+        CommandCompletion::Reply(&mut tasks),
+    );
+    let contend = async {
+        probe.ready.arrived.notified().await;
+        let table = state.servers.lock().await;
+        probe.ready.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (response, ()) = timeout(Duration::from_secs(15), async {
+        tokio::join!(list, contend)
+    })
+    .await
+    .expect("the original roster waits for the reply table");
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    let tauri::ipc::InvokeResponse::Ok(tauri::ipc::InvokeResponseBody::Json(body)) = &response
+    else {
+        panic!("the selected roster must publish after the table is released");
+    };
+    assert_eq!(
+        *probe.body.lock().unwrap(),
+        Some(blake3::hash(body.as_bytes()))
+    );
+    *state.native_text.list_reply_probe.lock().unwrap() = None;
+    let roster = found_value(response);
     let [original] = roster["members"].as_array().unwrap().as_slice() else {
         panic!("selected genesis has one original founder");
     };
@@ -1374,12 +1913,45 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     run(&queue).await;
     let saved = found_value(saved.await.unwrap());
 
-    let stale = invite_command(&main, "get_native_chat_members", request.clone());
-    let worker = run(&queue);
-    let state = app.state::<AppState>();
+    // List may refuse before scheduling while a connected worker holds the
+    // table. Exercise that refusal, then capture the same read without
+    // polling it so the original-vault close still wins before its first turn.
+    let table = state.servers.lock().await;
+    let busy = invite_command(&main, "get_native_chat_members", request.clone());
+    assert!(queue.lock().unwrap().is_empty());
+    let tauri::ipc::InvokeResponse::Err(busy) = busy.await.unwrap() else {
+        panic!("a busy table must refuse roster admission");
+    };
+    assert_eq!(busy.0.as_str(), Some(membership::BUSY));
+    drop(table);
+    let original_generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let (stale, worker) = timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(
+                state.ui_session_generation.load(Ordering::SeqCst),
+                original_generation
+            );
+            let reply = invite_command(&main, "get_native_chat_members", request.clone());
+            let pending = queue.lock().unwrap().pop();
+            if let Some(work) = pending {
+                assert!(queue.lock().unwrap().is_empty());
+                return (reply, work);
+            }
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("roster returned success before scheduling");
+            };
+            assert_eq!(error.0.as_str(), Some(membership::BUSY));
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("capture the original unpolled roster request");
     let _close = register_vault_close(&state).await.unwrap();
     worker.await;
-    refused(stale.await.unwrap());
+    let tauri::ipc::InvokeResponse::Err(stale) = stale.await.unwrap() else {
+        panic!("the unpolled roster published after its vault closed");
+    };
+    assert_eq!(stale.0.as_str(), Some(listing::STALE));
     sources::close_server_rows(&state, &SystemClock)
         .await
         .unwrap();
@@ -1492,11 +2064,1470 @@ async fn native_text_founder_frame_capture_survives_transient_row_contention() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_membership_selected_eviction_notifies_the_original_joined_row() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::Retired).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_recovered_founder_admits_a_fresh_join_after_selected_remove() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::NewMember).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_finishes_a_complete_staged_add() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::StagedAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_recovers_later_add_from_signed_response() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::ResponseOnlyAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_rebuilds_later_response_from_the_original_signature() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RawWelcomeAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_later_response_from_the_exact_pair() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::PartialResponseAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_exact_later_add_output_prefixes() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::PartialOutputsAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_recovers_an_unentered_later_add_reservation() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::ReservedAdd).await;
+}
+
+struct RetainedRemovalHistory {
+    visible: serde_json::Value,
+    selected_edit: serde_json::Value,
+    deleted: serde_json::Value,
+    deleted_audit: serde_json::Value,
+}
+
+fn removal_history_args(
+    row: &serde_json::Value,
+    mut arguments: serde_json::Value,
+) -> serde_json::Value {
+    arguments["server"] = row["server"].clone();
+    arguments["channel"] = row["channel"].clone();
+    arguments["expectedContext"] = row["context"].clone();
+    arguments
+}
+
+async fn check_retained_removal_history(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    row: &serde_json::Value,
+    expected: &RetainedRemovalHistory,
+) {
+    for (action, text) in [
+        (&expected.visible, Some("edited before removal")),
+        (&expected.deleted, None),
+    ] {
+        for (key, scope) in [
+            ("archivedAction", "received-archive"),
+            ("receivedAction", "received-live"),
+        ] {
+            let mut args = serde_json::json!({});
+            args[key] = action.clone();
+            let result = command_value_after_busy(
+                window,
+                queue,
+                "get_message_page",
+                history::BUSY,
+                removal_history_args(row, args),
+            )
+            .await;
+            assert_eq!(result["scope"], scope);
+            if let Some(text) = text {
+                assert_eq!(&result["item"]["action"], action);
+                assert_eq!(result["item"]["text"], text);
+            } else {
+                assert!(result["item"].is_null());
+            }
+        }
+    }
+    let audit = command_value_after_busy(
+        window,
+        queue,
+        "get_message_page",
+        history::BUSY,
+        removal_history_args(
+            row,
+            serde_json::json!({"auditAction":expected.deleted,"auditAfter":null,"limit":8}),
+        ),
+    )
+    .await;
+    assert_eq!(audit["scope"], "selected-shared-history-audit");
+    assert_eq!(audit["items"], expected.deleted_audit);
+}
+
+async fn check_reply_to_removed_author(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    row: &serde_json::Value,
+    target: &serde_json::Value,
+    token: u8,
+) {
+    let text = format!("reply from the current member {token}");
+    let reply = command_value_after_busy(
+        window,
+        queue,
+        "send_message",
+        sending::BUSY,
+        removal_history_args(
+            row,
+            serde_json::json!({
+                "retryToken": hex::encode([token; 32]), "text": text, "replyTo": target,
+            }),
+        ),
+    )
+    .await;
+    assert_eq!(reply["disposition"], "saved-local");
+
+    let saved = native_history_request(window, row, "0", None, 8);
+    run(queue).await;
+    let saved = found_value(saved.await.unwrap());
+    let original = saved["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|record| record["action"] == reply["message_id"])
+        .expect("the current signer saved the reply's exact original");
+    assert_eq!(original["body"]["reply_to"], *target);
+    assert_eq!(original["body"]["text"], text);
+}
+
+async fn archive_originals_before_removal(
+    (founder_window, founder_queue, founder): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    (member_window, member_queue, member): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+) -> RetainedRemovalHistory {
+    let mut targets = Vec::with_capacity(2);
+    let mut selected_edit = serde_json::Value::Null;
+    let mut deleted_audit = serde_json::Value::Null;
+    for (token, mutation, edited) in [
+        (51, "edit_message", Some("edited before removal")),
+        (53, "delete_message", None),
+    ] {
+        let create = command_value_after_busy(
+            member_window, member_queue, "send_message", sending::BUSY,
+            removal_history_args(member, serde_json::json!({
+                "retryToken":hex::encode([token;32]), "text":"original before removal", "replyTo":null,
+            })),
+        ).await;
+        let action = create["message_id"].clone();
+        let mut input = serde_json::json!({
+            "retryToken":hex::encode([token + 1;32]), "messageId":action, "expectedRevision":action,
+        });
+        if let Some(text) = edited {
+            input["text"] = text.into();
+        }
+        let revision = command_value_after_busy(
+            member_window,
+            member_queue,
+            mutation,
+            sending::BUSY,
+            removal_history_args(member, input),
+        )
+        .await;
+        assert_ne!(revision["message_id"], action);
+        let records = timeout(Duration::from_secs(30), async {
+            loop {
+                let audit = command_value_after_busy(
+                    founder_window,
+                    founder_queue,
+                    "get_message_page",
+                    history::BUSY,
+                    removal_history_args(
+                        founder,
+                        serde_json::json!({"auditAction":action,"auditAfter":null,"limit":8}),
+                    ),
+                )
+                .await;
+                if let Some(items) = audit["items"].as_array() {
+                    if items
+                        .iter()
+                        .any(|item| item["action"] == revision["message_id"])
+                    {
+                        assert_eq!(items.len(), 2);
+                        assert!(items.iter().any(|item| item["action"] == action));
+                        break audit["items"].clone();
+                    }
+                }
+                SystemClock.sleep(Duration::from_millis(35)).await;
+            }
+        })
+        .await
+        .expect("the founder selected the exact TCP Create and revision before Remove");
+        if edited.is_none() {
+            deleted_audit = records;
+        } else {
+            selected_edit = revision["message_id"].clone();
+        }
+        targets.push(action);
+    }
+    let [visible, deleted] = targets.try_into().unwrap();
+    let history = RetainedRemovalHistory {
+        visible,
+        selected_edit,
+        deleted,
+        deleted_audit,
+    };
+    check_retained_removal_history(founder_window, founder_queue, founder, &history).await;
+    history
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_rejoin_exchange_uses_the_cold_original_pending_over_tcp() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinExchange).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_rejoin_received_data_recovers_without_network_or_key_entry() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinReceived).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_rejoin_welcome_covers_a_closed_outcome_and_holds_ambiguous_entry() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinWelcome).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_rejoin_prefix_matches_the_closed_replacement_and_reopens_exactly() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinPrefix).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_rejoin_index_recovers_saved_invite_and_preserves_original_membership() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinIndex).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_rejoin_activates_the_replacement_row_on_startup() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinActive).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_restores_the_exact_replacement() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinked).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinkedStage).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_preserves_an_intervening_replacement_add() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinkedAfterAdd).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_routes_same_vault_rejoin_and_drains_the_original_file_loan() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinRouted).await;
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MembershipAfterRemove {
+    Retired,
+    NewMember,
+    StagedAdd,
+    ResponseOnlyAdd,
+    RawWelcomeAdd,
+    PartialResponseAdd,
+    PartialOutputsAdd,
+    ReservedAdd,
+    RejoinExchange,
+    RejoinReceived,
+    RejoinWelcome,
+    RejoinPrefix,
+    RejoinIndex,
+    RejoinActive,
+    RejoinPopulated,
+    RejoinLinked,
+    RejoinLinkedStage,
+    RejoinLinkedAfterAdd,
+    RejoinRouted,
+}
+
+impl MembershipAfterRemove {
+    fn linked_review(self) -> bool {
+        matches!(
+            self,
+            Self::RejoinLinked | Self::RejoinLinkedStage | Self::RejoinLinkedAfterAdd
+        )
+    }
+
+    fn activates_replacement(self) -> bool {
+        matches!(self, Self::RejoinActive | Self::RejoinPopulated) || self.linked_review()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_direct_rejoin_replays_a_selected_reply_offline() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinPopulated).await;
+}
+
+struct RejoinArchiveProof {
+    parent: serde_json::Value,
+    reply: serde_json::Value,
+    signed_reply: (
+        catcoms_replication::chat::owner_facts::OwnerFactId,
+        [u8; 32],
+    ),
+}
+
+async fn rejoin_archive_original(
+    member: &tauri::App<MockRuntime>,
+    row: &serde_json::Value,
+    action: &serde_json::Value,
+) -> Result<
+    Option<(
+        catcoms_replication::chat::owner_facts::OwnerFactId,
+        [u8; 32],
+    )>,
+    catcoms_app::store::V2MemberSaveRefusal,
+> {
+    use catcoms_replication::chat::ActionId;
+    let action =
+        ActionId::from_bytes(membership::decode_exact_hex(action.as_str().unwrap()).unwrap());
+    let state = member.state::<AppState>();
+    let id = row["server"].as_u64().unwrap();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let work = joined_work(&state, id).await;
+    let account = keep_session::current(&state, generation).unwrap();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let permit = work.foreground(account.clone()).await.unwrap();
+            let (prepared, selection, channel, caller) =
+                capture_joined_worker(&state, id, generation).await;
+            if prepared.is_capture_busy_cached() {
+                drop(permit);
+            } else {
+                let observed = tauri::async_runtime::spawn_blocking(move || {
+                    let _permit = permit;
+                    prepared
+                        .selected_archive_original_for_test(&selection, channel, action, &caller)
+                })
+                .await
+                .unwrap();
+                if !matches!(observed, Err(catcoms_app::store::V2MemberSaveRefusal::Busy)) {
+                    return observed;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original row can inspect its selected archive")
+}
+
+async fn prepare_rejoin_archive_proof(
+    (founder, founder_queue, founder_row): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    (member, window, queue, row): (
+        &tauri::App<MockRuntime>,
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+) -> RejoinArchiveProof {
+    use serde_json::json;
+    const PARENT: &str = "A1 original retained only in its local outbox";
+    const REPLY: &str = "Founder reply selected by the original member";
+    let saved = command_value_after_busy(
+        window,
+        queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(row, 71, PARENT),
+    )
+    .await;
+    let parent = saved["message_id"].clone();
+    timeout(Duration::from_secs(45), async {
+        loop {
+            let reply = command_value_after_busy(
+                founder,
+                founder_queue,
+                "get_message_page",
+                history::BUSY,
+                removal_history_args(founder_row, json!({"archivedAction": parent})),
+            )
+            .await;
+            if reply["item"]["text"] == PARENT {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the founder covers A1's exact original before replying");
+    let mut args = native_send_args(founder_row, 72, REPLY);
+    args["replyTo"] = parent.clone();
+    let sent =
+        command_value_after_busy(founder, founder_queue, "send_message", sending::BUSY, args).await;
+    let reply = sent["message_id"].clone();
+    let signed_reply = timeout(Duration::from_secs(45), async {
+        loop {
+            if let Ok(Some(original)) = rejoin_archive_original(member, row, &reply).await {
+                return original;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the original member covers the founder reply while A1 is live");
+    assert_eq!(
+        rejoin_archive_original(member, row, &parent).await,
+        Ok(None)
+    );
+    let prior = command_value_after_busy(
+        window,
+        queue,
+        "get_message_page",
+        history::BUSY,
+        removal_history_args(row, json!({"archivedAction": reply})),
+    )
+    .await;
+    assert_eq!(prior["item"]["text"], REPLY);
+    RejoinArchiveProof {
+        parent,
+        reply,
+        signed_reply,
+    }
+}
+
+async fn verify_rejoined_archive_offline(
+    path: &Path,
+    a1_port: u16,
+    a2: u64,
+    proof: &RejoinArchiveProof,
+) {
+    use serde_json::json;
+    // The completed rejoin has no reachable peer in this fixture. The old
+    // port is intentionally unavailable to the installed replacement.
+    let _occupied_a1 = std::net::TcpListener::bind(("0.0.0.0", a1_port)).unwrap();
+    let (member, window, queue) = app(path.to_owned(), None, true);
+    let publication = Arc::new(PublicationTurnProbe {
+        before: AdmissionBarrier::new(),
+        queued: Notify::new(),
+        woke_from_idle: AtomicBool::new(false),
+    });
+    *member
+        .state::<AppState>()
+        .native_text
+        .publication_turn_probe
+        .lock()
+        .unwrap() = Some(publication.clone());
+    unlock_current(&member, &window, &queue).await;
+    timeout(
+        Duration::from_secs(15),
+        publication.before.arrived.notified(),
+    )
+    .await
+    .expect("the offline display cannot depend on an outbox publication turn");
+    let resumed = resume_request(&window);
+    run(&queue).await;
+    let rows = found_value(resumed.await.unwrap());
+    let [row] = rows["servers"].as_array().unwrap().as_slice() else {
+        panic!("exactly one replacement row is selected");
+    };
+    assert_eq!(row["server"].as_u64(), Some(a2));
+    assert_eq!(
+        rejoin_archive_original(&member, row, &proof.reply).await,
+        Ok(Some(proof.signed_reply))
+    );
+    let request = removal_history_args(row, json!({"archivedAction": proof.reply}));
+    let selected = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(
+        selected["item"]["text"],
+        "Founder reply selected by the original member"
+    );
+    assert_eq!(selected["item"]["action"], proof.reply);
+    let hidden = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        removal_history_args(row, json!({"archivedAction": proof.parent})),
+    )
+    .await;
+    assert!(
+        hidden["item"].is_null(),
+        "the historical parent adds ancestry without selecting a visible record"
+    );
+
+    let index = path.join("chat-critical-namespaces.rejoin-native-index.bin");
+    let parked = index.with_extension("original-for-local-replay-test");
+    let bytes = std::fs::read(&index).unwrap();
+    std::fs::rename(&index, &parked).unwrap();
+    std::fs::write(&index, bytes).unwrap();
+    refused(
+        command_after_busy(
+            &window,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            request.clone(),
+        )
+        .await,
+    );
+    std::fs::remove_file(&index).unwrap();
+    std::fs::rename(&parked, &index).unwrap();
+    assert_eq!(
+        command_value_after_busy(&window, &queue, "get_message_page", history::BUSY, request).await,
+        selected
+    );
+    publication.before.release.notify_one();
+    let state = member.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+}
+
+async fn check_routed_rejoin(
+    path: PathBuf,
+    old_port: u16,
+    founder: (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    retired: &serde_json::Value,
+) {
+    let invite = command_value_after_busy(
+        founder.0,
+        founder.1,
+        "mint_invite_fresh",
+        invite_mint::BUSY,
+        serde_json::json!({"server":founder.2["server"],"expectedContext":founder.2["context"]}),
+    )
+    .await;
+    let args = serde_json::json!({"inviteHex":invite,"approvedHost":"127.0.0.1"});
+    for (first, expected) in [
+        (true, "restart-to-continue"),
+        (false, "restart-to-activate"),
+    ] {
+        let (app, main, queue) = app(path.clone(), None, true);
+        unlock_current(&app, &main, &queue).await;
+        let state = app.state::<AppState>();
+        assert!(ui_session_closed(&state));
+        assert!(retired_ui_current(
+            &state,
+            state.ui_session_generation.load(Ordering::SeqCst)
+        ));
+        if first {
+            let edge = AdmissionBarrier::new();
+            *state.native_text.rejoin_file_edge.lock().unwrap() = Some(edge.clone());
+            let old = invite_command(&main, "rejoin_server", args.clone());
+            let work = tokio::spawn(run(&queue));
+            timeout(Duration::from_secs(10), edge.arrived.notified())
+                .await
+                .unwrap();
+            assert!(state.store.lock().await.is_none());
+            let mut locked = invite_command(
+                &main,
+                "lock_session",
+                serde_json::json!({"uiStateJson":null}),
+            );
+            let locking = tokio::spawn(run(&queue));
+            timeout(Duration::from_secs(10), async {
+                while state.ui_session_generation.load(Ordering::SeqCst) == 1 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                locked.try_recv(),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+            ));
+            edge.release.notify_one();
+            work.await.unwrap();
+            locking.await.unwrap();
+            assert!(found_value(locked.await.unwrap())["continuity_error"].is_null());
+            refused(old.await.unwrap());
+            assert!(!path.join("chat-critical-namespaces.rejoin.stage").exists());
+            assert!(matches!(
+                state.store.lock().await.as_ref(),
+                Some(MountedVault::TextV2Retired(_))
+            ));
+            unlock_current(&app, &main, &queue).await;
+        } else {
+            let edge = AdmissionBarrier::new();
+            *state.native_text.rejoin_network_edge.lock().unwrap() = Some(edge.clone());
+            let old = invite_command(&main, "rejoin_server", args.clone());
+            let work = tokio::spawn(run(&queue));
+            timeout(Duration::from_secs(20), edge.arrived.notified())
+                .await
+                .unwrap();
+            assert!(matches!(
+                state.store.lock().await.as_ref(),
+                Some(MountedVault::TextV2Retired(_))
+            ));
+            let locked = invite_command(
+                &main,
+                "lock_session",
+                serde_json::json!({"uiStateJson":null}),
+            );
+            timeout(Duration::from_secs(10), run(&queue))
+                .await
+                .expect("lock does not join the original TCP reply");
+            assert!(found_value(locked.await.unwrap())["continuity_error"].is_null());
+            // Authenticate another generation while a genuine, verified
+            // response still belongs to the retired invocation.
+            unlock_current(&app, &main, &queue).await;
+            assert!(!work.is_finished());
+            edge.release.notify_one();
+            work.await.unwrap();
+            refused(old.await.unwrap());
+            assert!(!path
+                .join("chat-critical-namespaces.rejoin-received.bin")
+                .exists());
+        }
+        let reply = invite_command(&main, "rejoin_server", args.clone());
+        timeout(Duration::from_secs(60), run(&queue))
+            .await
+            .expect("real native rejoin cut");
+        assert_eq!(
+            found_value(reply.await.unwrap()),
+            serde_json::json!({"step":expected})
+        );
+        assert!(state.servers.lock().await.is_empty());
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        assert!(catcoms_storage::vault::acquire_vault_session(&path).is_ok());
+    }
+    let invite = hex::decode(invite.as_str().unwrap()).unwrap();
+    check_active_rejoin(
+        path,
+        old_port,
+        founder,
+        (retired, None, &invite),
+        (false, None),
+        None,
+    )
+    .await;
+}
+
+async fn reconnect_rejoin_fixture(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    row: &serde_json::Value,
+    invite: &[u8],
+) {
+    let exact = invite_command(
+        window,
+        "join_server",
+        serde_json::json!({
+            "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
+            "displayName": "Member", "serverName": "Joined group", "isDm": false,
+            "allowSwitchboards": false,
+        }),
+    );
+    run(queue).await;
+    let returned = found_value(exact.await.unwrap());
+    assert_eq!(returned["server"], row["server"]);
+    assert_eq!(returned["context"], row["context"]);
+}
+
+struct InterveningRejoinAdd {
+    replacement: serde_json::Value,
+    newcomer: serde_json::Value,
+    covered: [(PathBuf, Vec<u8>); 3],
+}
+
+impl InterveningRejoinAdd {
+    fn require_roster(&self, roster: &serde_json::Value) {
+        let members = roster["members"].as_array().unwrap();
+        assert_eq!(members.len(), 3);
+        assert!(members.iter().any(|entry| entry["founder"] == true));
+        assert!(members.iter().any(|entry| {
+            entry["admission"] == self.replacement
+                && entry["you"] == true
+                && entry["founder"] == false
+        }));
+        assert!(members.iter().any(|entry| {
+            entry["admission"] == self.newcomer
+                && entry["you"] == false
+                && entry["founder"] == false
+        }));
+    }
+
+    fn require_exact_files(&self) {
+        for (path, original) in &self.covered {
+            assert_eq!(
+                &std::fs::read(path).unwrap(),
+                original,
+                "{}",
+                path.display()
+            );
+        }
+    }
+}
+
+async fn rejoin_roster_at(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    row: &serde_json::Value,
+    phase: &str,
+) -> serde_json::Value {
+    let result = command_after_busy(
+        window,
+        queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        serde_json::json!({"server": row["server"], "expectedContext": row["context"]}),
+    )
+    .await;
+    match result {
+        tauri::ipc::InvokeResponse::Ok(body) => body.deserialize().unwrap(),
+        tauri::ipc::InvokeResponse::Err(error) => {
+            panic!("rejoin roster {phase} refused: {error:?}")
+        }
+    }
+}
+
+async fn select_intervening_rejoin_add(
+    (member_path, newcomer_path): (&Path, PathBuf),
+    (founder, founder_queue, founder_row): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    (expected_row, registration, replacement_invite): (
+        u64,
+        catcoms_app::store::NativeTextJoinedRegistrationData,
+        &[u8],
+    ),
+) -> InterveningRejoinAdd {
+    use tauri::Listener;
+
+    let (_, replacement_admission, original_epoch) = registration.selected_data();
+    let epoch = original_epoch + 1;
+    let selector_suffix = format!(".{epoch}.bin");
+    let selected_paths = || {
+        std::fs::read_dir(member_path)
+            .unwrap()
+            .filter_map(|entry| {
+                let entry = entry.unwrap();
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.starts_with("chat-critical-namespaces.joined-member-selected.")
+                    && name.ends_with(&selector_suffix))
+                .then(|| entry.path())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(selected_paths().is_empty());
+    let (member, window, queue) = app(member_path.to_owned(), None, true);
+    *member
+        .state::<AppState>()
+        .native_text
+        .review_layout_fixture
+        .lock()
+        .unwrap() = ReviewLayoutFixture::BeforeReceiver;
+    unlock_current(&member, &window, &queue).await;
+    let resume = resume_request(&window);
+    run(&queue).await;
+    let resumed = found_value(resume.await.unwrap());
+    let [active] = resumed["servers"].as_array().unwrap().as_slice() else {
+        panic!("the direct catalog must restore exactly the replacement");
+    };
+    assert_eq!(active["server"].as_u64(), Some(expected_row));
+    let (roster, work) = timeout(Duration::from_secs(5), async {
+        loop {
+            let reply = invite_command(
+                &window,
+                "get_native_chat_members",
+                serde_json::json!({"server": active["server"], "expectedContext": active["context"]}),
+            );
+            let work = queue.lock().unwrap().pop();
+            if let Some(work) = work {
+                break (reply, work);
+            }
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("only early Busy may decline the intended worker cut");
+            };
+            assert_eq!(error.0, serde_json::json!(membership::BUSY));
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the original row reaches the membership worker");
+    {
+        let state = member.state::<AppState>();
+        // The command has captured this row. Contend only the worker's
+        // second table capture, before it borrows the original source.
+        let _table = state.servers.lock().await;
+        timeout(Duration::from_secs(5), work)
+            .await
+            .expect("the contended membership command returns promptly");
+        let tauri::ipc::InvokeResponse::Err(error) = roster.await.unwrap() else {
+            panic!("table contention needs a retryable membership reply");
+        };
+        assert_eq!(error.0, serde_json::json!(membership::BUSY));
+    }
+    let before = rejoin_roster_at(&window, &queue, active, "on the same row after Busy").await;
+    assert_eq!(before["members"].as_array().unwrap().len(), 2);
+    reconnect_rejoin_fixture(&window, &queue, active, replacement_invite).await;
+
+    let (notice, selected_add) = oneshot::channel();
+    member.once_any("chat-v2-membership", move |event| {
+        let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = notice.send(value);
+    });
+    let invite = command_value_after_busy(
+        founder,
+        founder_queue,
+        "mint_invite_fresh",
+        invite_mint::BUSY,
+        serde_json::json!({
+            "server": founder_row["server"], "expectedContext": founder_row["context"],
+        }),
+    )
+    .await;
+    assert_ne!(invite, serde_json::json!(hex::encode(replacement_invite)));
+    let (newcomer, newcomer_window, newcomer_queue) = app(newcomer_path, None, true);
+    unlock_current(&newcomer, &newcomer_window, &newcomer_queue).await;
+    let request = invite_command(
+        &newcomer_window,
+        "join_server",
+        serde_json::json!({
+            "inviteHex": invite, "approvedHost": "127.0.0.1", "displayName": "Newcomer",
+            "serverName": "Joined group", "isDm": false, "allowSwitchboards": false,
+        }),
+    );
+    timeout(Duration::from_secs(45), run(&newcomer_queue))
+        .await
+        .expect("the third member joins the real founder over TCP");
+    let joined = found_value(request.await.unwrap());
+    assert_eq!(
+        timeout(Duration::from_secs(45), selected_add)
+            .await
+            .expect("the existing A2 applies the founder's next Add over TCP")
+            .unwrap(),
+        serde_json::json!({
+            "server": active["server"], "context": active["context"], "removed": false,
+        }),
+    );
+    let newcomer_roster = rejoin_roster_at(
+        &newcomer_window,
+        &newcomer_queue,
+        &joined,
+        "on the newcomer after Join",
+    )
+    .await;
+    let newcomer_admission = &newcomer_roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["you"] == true && entry["founder"] == false)
+        .expect("the third member has its own new Admission")["admission"];
+    let replacement = serde_json::json!(hex::encode(replacement_admission.as_bytes()));
+    assert_ne!(&replacement, newcomer_admission);
+    let paths = selected_paths();
+    let [selector] = paths.as_slice() else {
+        panic!("the A2 vault must cover exactly one selector at epoch {epoch}");
+    };
+    let name = selector.file_name().unwrap().to_str().unwrap();
+    let member_add =
+        selector.with_file_name(name.replace("joined-member-selected", "joined-member-add"));
+    let header = |kind| {
+        selector.with_file_name(
+            name.replace("joined-member-selected", "joined-member-header")
+                .replace(&selector_suffix, &format!(".{epoch}.{kind}.bin")),
+        )
+    };
+    assert!(!header("conflict").exists());
+    let result = InterveningRejoinAdd {
+        replacement,
+        newcomer: newcomer_admission.clone(),
+        covered: [selector.clone(), member_add, header("first")].map(|path| {
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(!bytes.is_empty());
+            (path, bytes)
+        }),
+    };
+    let a2_roster = rejoin_roster_at(&window, &queue, active, "on A2 after its live Add").await;
+    result.require_roster(&a2_roster);
+    for desktop in [&member, &newcomer] {
+        let state = desktop.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+    }
+    result
+}
+
+async fn check_active_rejoin(
+    path: std::path::PathBuf,
+    old_port: u16,
+    (founder, founder_queue, founder_row): (
+        &tauri::WebviewWindow<MockRuntime>,
+        &Queue,
+        &serde_json::Value,
+    ),
+    (retired, expected, invite): (&serde_json::Value, Option<u64>, &[u8]),
+    (linked_review, staged): (bool, Option<LinkedReviewStage>),
+    intervening: Option<&InterveningRejoinAdd>,
+) {
+    // Rejoining must work even if another process owns A1's old port.
+    let _occupied_a1 = std::net::TcpListener::bind(("0.0.0.0", old_port)).unwrap();
+    let (member, window, queue) = app(path.clone(), None, true);
+    if linked_review {
+        *member
+            .state::<AppState>()
+            .native_text
+            .review_layout_fixture
+            .lock()
+            .unwrap() = ReviewLayoutFixture::LinkedRejoin;
+    }
+    unlock_current(&member, &window, &queue).await;
+    if let Some(staged) = staged {
+        staged.require_selected(&path);
+    }
+    let resume = resume_request(&window);
+    run(&queue).await;
+    let result = found_value(resume.await.unwrap());
+    let rows = result["servers"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    let active = &rows[0];
+    let active_id = active["server"].as_u64().expect("a new registered row");
+    if let Some(expected) = expected {
+        assert_eq!(active_id, expected);
+    }
+    assert_ne!(active["context"], retired["context"]);
+    if let Some(addition) = intervening {
+        addition.require_exact_files();
+        // Check the increment before reconnecting: the three Admissions must
+        // come from replay of the already selected local Add.
+        let roster =
+            rejoin_roster_at(&window, &queue, active, "on linked A2 before reconnect").await;
+        addition.require_roster(&roster);
+    }
+    if linked_review {
+        let reviewed = command_value_after_busy(
+            &window,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            removal_history_args(active, serde_json::json!({"reviewedAfter": null})),
+        )
+        .await;
+        assert_eq!(
+            reviewed,
+            serde_json::json!({
+                "backend": "text-v2", "scope": "reviewed-archive-index",
+                "status": "current", "ids": [], "next": null
+            }),
+        );
+        let witness = path.join("chat-critical-namespaces.rejoin-review-parent.bin");
+        let parked = witness.with_extension("original-a2-test");
+        std::fs::rename(&witness, &parked).unwrap();
+        std::fs::copy(&parked, &witness).unwrap();
+        timeout(Duration::from_secs(8), async {
+            loop {
+                let read = invite_command(
+                    &window,
+                    "get_message_page",
+                    removal_history_args(active, serde_json::json!({"reviewedAfter": null})),
+                );
+                run(&queue).await;
+                match read.await.unwrap() {
+                    tauri::ipc::InvokeResponse::Err(error)
+                        if error.0 == serde_json::json!(history::BUSY) =>
+                    {
+                        SystemClock.sleep(Duration::from_millis(20)).await;
+                    }
+                    tauri::ipc::InvokeResponse::Err(_) => break,
+                    tauri::ipc::InvokeResponse::Ok(_) => {
+                        panic!("the new file cannot authorize the already mounted row");
+                    }
+                }
+            }
+        })
+        .await
+        .expect("equal-byte file replacement causes a refusal beyond ordinary Busy");
+        std::fs::remove_file(&witness).unwrap();
+        std::fs::rename(parked, &witness).unwrap();
+        assert_eq!(
+            command_value_after_busy(
+                &window,
+                &queue,
+                "get_message_page",
+                history::BUSY,
+                removal_history_args(active, serde_json::json!({"reviewedAfter": null})),
+            )
+            .await,
+            reviewed,
+        );
+    }
+    let old = native_send_request(&window, retired, 190, "The removed row cannot publish");
+    let old_work = queue.lock().unwrap().pop();
+    if let Some(work) = old_work {
+        work.await;
+    }
+    refused(old.await.unwrap());
+
+    reconnect_rejoin_fixture(&window, &queue, active, invite).await;
+    let a2_context = serde_json::json!({
+        "server": active_id, "expectedContext": active["context"],
+    });
+    let a2_roster = rejoin_roster_at(&window, &queue, active, "on A2 after reconnect").await;
+    assert_eq!(a2_roster["canRememberFounderRoute"], false);
+    let mut a2_consent = a2_context;
+    a2_consent["inviteHex"] = hex::encode(invite).into();
+    a2_consent["approvedHost"] = "127.0.0.1".into();
+    let rejected = command_after_busy(
+        &window,
+        &queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        a2_consent,
+    )
+    .await;
+    refused(rejected);
+
+    let post = native_send_request(&window, active, 191, "Saved by the replacement admission");
+    run(&queue).await;
+    let post = found_value(post.await.unwrap());
+    assert_eq!(post["disposition"], "saved-local");
+    let reply = native_send_request(
+        founder,
+        founder_row,
+        192,
+        "Received by the replacement admission",
+    );
+    run(founder_queue).await;
+    let reply = found_value(reply.await.unwrap());
+    assert_eq!(reply["disposition"], "saved-local");
+    async fn wait_for_archive(
+        window: &tauri::WebviewWindow<MockRuntime>,
+        queue: &Queue,
+        row: &serde_json::Value,
+        action: &serde_json::Value,
+    ) -> serde_json::Value {
+        timeout(Duration::from_secs(40), async {
+            loop {
+                let item = command_value_after_busy(
+                    window,
+                    queue,
+                    "get_message_page",
+                    history::BUSY,
+                    removal_history_args(row, serde_json::json!({"archivedAction": action})),
+                )
+                .await;
+                if !item["item"].is_null() {
+                    return item;
+                }
+                SystemClock.sleep(Duration::from_millis(40)).await;
+            }
+        })
+        .await
+        .expect("the other native member selects the exact original under A2")
+    }
+    let found = wait_for_archive(founder, founder_queue, founder_row, &post["message_id"]).await;
+    assert_eq!(found["item"]["text"], "Saved by the replacement admission");
+    let joined = wait_for_archive(&window, &queue, active, &reply["message_id"]).await;
+    assert_eq!(
+        joined["item"]["text"],
+        "Received by the replacement admission"
+    );
+
+    // The next governing operation uses A2's own covered Outcome before
+    // retiring the replacement and emitting its terminal notification.
+    use tauri::Listener;
+    let (notice, removed) = oneshot::channel();
+    member.once_any("chat-v2-membership", move |event| {
+        let value: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = notice.send(value);
+    });
+    let roster = rejoin_roster_at(
+        founder,
+        founder_queue,
+        founder_row,
+        "on the founder before A2 removal",
+    )
+    .await;
+    let replacement = roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|member| match intervening {
+            Some(addition) => member["admission"] == addition.replacement,
+            None => member["founder"] == false,
+        })
+        .expect("the founder's selected roster includes the original A2 Admission");
+    let result = command_value_after_busy(
+        founder,
+        founder_queue,
+        "remove_native_chat_member",
+        membership::BUSY,
+        serde_json::json!({
+            "server": founder_row["server"], "expectedContext": founder_row["context"],
+            "expectedAdmission": replacement["admission"],
+        }),
+    )
+    .await;
+    assert!(result.is_null());
+    let removed = timeout(Duration::from_secs(40), removed)
+        .await
+        .expect("the covered A2 self-Remove publishes its terminal result")
+        .unwrap();
+    assert_eq!(removed["server"].as_u64(), Some(active_id));
+    assert_eq!(removed["context"], active["context"]);
+    assert_eq!(removed["removed"], true);
+
+    let state = member.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+}
+
+struct LinkedReviewFixture {
+    fixed: [(PathBuf, Vec<u8>); 7],
+    staged: Option<LinkedReviewStage>,
+}
+
+const LINKED_CATALOG_STAGE: &str = "chat-critical-namespaces.replace.tmp";
+const LINKED_REVIEW_CLAIM: &str = "chat-critical-namespaces.governance.seed";
+const LINKED_REVIEW_SCRATCH: &str = "chat-critical-namespaces.review-receiver.linked-claim";
+
+struct LinkedReviewStage {
+    file: std::fs::File,
+    bytes: Vec<u8>,
+    outputs: [(PathBuf, Vec<u8>); 3],
+}
+
+impl LinkedReviewStage {
+    fn require_selected(self, path: &Path) {
+        let selected = path.join("chat-critical-namespaces.bin");
+        let current = std::fs::File::open(&selected).unwrap();
+        assert_eq!(
+            catcoms_storage::kept::session_id(&current).unwrap(),
+            catcoms_storage::kept::session_id(&self.file).unwrap(),
+            "native unlock must select the original physical Stage",
+        );
+        assert_eq!(std::fs::read(selected).unwrap(), self.bytes);
+        for (file, bytes) in self.outputs {
+            assert_eq!(std::fs::read(file).unwrap(), bytes);
+        }
+        for name in [
+            LINKED_CATALOG_STAGE,
+            LINKED_REVIEW_CLAIM,
+            LINKED_REVIEW_SCRATCH,
+        ] {
+            let error = std::fs::symlink_metadata(path.join(name)).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        }
+    }
+}
+
+async fn prepare_linked_review_fixture(
+    path: &Path,
+    caller: &catcoms_rt::RequestCancellation,
+    interrupt_stage: bool,
+) -> LinkedReviewFixture {
+    use catcoms_app::store::NativeTextJoinedStorage;
+    let fixed = [
+        "rejoin-attempt",
+        "rejoin-pending",
+        "rejoin-received",
+        "rejoin-welcome-attempt",
+        "rejoin-outcome",
+        "rejoin-initial-prefix",
+        "rejoin-native-index",
+    ]
+    .map(|role| {
+        let file = path.join(format!("chat-critical-namespaces.{role}.bin"));
+        let bytes = std::fs::read(&file).unwrap();
+        (file, bytes)
+    });
+    let open_original = || {
+        NativeTextJoinedStorage::open_for_native_startup(
+            path,
+            SECRET.as_bytes(),
+            &mut OsCryptoRng,
+            boot::current_policy().unwrap(),
+        )
+    };
+    let open_linked = || {
+        NativeTextJoinedStorage::open_for_linked_rejoin_review(
+            path,
+            SECRET.as_bytes(),
+            &mut OsCryptoRng,
+            boot::current_policy().unwrap(),
+        )
+    };
+    assert!(
+        open_linked().is_err(),
+        "the profile requires an actual linked selection"
+    );
+    let marker = path.join("chat-critical-namespaces.review-receiver.marker");
+    let predecessor = path.join("chat-critical-namespaces.rejoin-review-parent.bin");
+    assert!(!marker.exists() && !predecessor.exists());
+    let current = path.join("chat-critical-namespaces.bin");
+    let born = std::fs::read(&current).unwrap();
+    let cover = || {
+        open_original()
+            .unwrap()
+            .cover_linked_review_before_native_startup(
+                caller,
+                (OsCryptoRng, Box::new(SystemClock)),
+                (OsCryptoRng, Box::new(SystemClock)),
+                &mut OsCryptoRng,
+            )
+    };
+    if interrupt_stage {
+        let (result, reached) =
+            NativeTextJoinedStorage::with_linked_review_stage_fault_for_test(cover);
+        assert!(reached, "interrupt the genuine writer at the synced Stage");
+        assert!(matches!(result, Err(catcoms_app::AppError::Io(_))));
+        assert!(catcoms_storage::vault::acquire_vault_session(path).is_ok());
+        assert_eq!(std::fs::read(&current).unwrap(), born);
+        assert_eq!(std::fs::read(&predecessor).unwrap(), born);
+        let staged = check_ordinary_unlock_refuses_linked_stage(path, &fixed).await;
+        return LinkedReviewFixture {
+            fixed,
+            staged: Some(staged),
+        };
+    }
+    cover().unwrap();
+    assert_eq!(std::fs::read(&predecessor).unwrap(), born);
+    assert!(
+        open_original().is_err(),
+        "ordinary startup must refuse the future catalog layout"
+    );
+    let parked = path.join("rejoin-parent.original-for-test");
+    std::fs::rename(&predecessor, &parked).unwrap();
+    assert!(
+        open_linked().is_err(),
+        "a missing birth frame cannot make a new mount"
+    );
+    assert!(!predecessor.exists());
+    std::fs::rename(parked, &predecessor).unwrap();
+    let selected = std::fs::read(&current).unwrap();
+    for (name, bytes) in [
+        ("chat-critical-namespaces.replace.tmp", selected.as_slice()),
+        (
+            "chat-critical-namespaces.shared-history.claim",
+            &b"prior claim"[..],
+        ),
+        ("chat-critical-namespaces.rejoin.stage", born.as_slice()),
+    ] {
+        let stage = path.join(name);
+        std::fs::write(&stage, bytes).unwrap();
+        assert!(
+            open_linked().is_err(),
+            "the linked reader must preserve {name}"
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        std::fs::remove_file(stage).unwrap();
+    }
+    let intent = path.join("chat-owner-operations.replace.tmp");
+    let same_intent = std::fs::read(path.join("chat-owner-operations.bin")).unwrap();
+    std::fs::write(&intent, &same_intent).unwrap();
+    assert!(
+        open_linked().is_err(),
+        "the linked reader must also preserve an older owner-intent Stage",
+    );
+    assert_eq!(std::fs::read(&intent).unwrap(), same_intent);
+    std::fs::remove_file(intent).unwrap();
+    for (file, bytes) in &fixed {
+        assert_eq!(&std::fs::read(file).unwrap(), bytes);
+    }
+    LinkedReviewFixture {
+        fixed,
+        staged: None,
+    }
+}
+
+async fn check_ordinary_unlock_refuses_linked_stage(
+    path: &Path,
+    fixed: &[(PathBuf, Vec<u8>); 7],
+) -> LinkedReviewStage {
+    use catcoms_storage::kept::session_id;
+    let stage = path.join(LINKED_CATALOG_STAGE);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE. This test
+        // observes the Stage without keeping recovery from renaming it.
+        options.share_mode(0x1 | 0x2 | 0x4);
+    }
+    let file = options.open(&stage).unwrap();
+    let bytes = std::fs::read(&stage).unwrap();
+    let outputs = [
+        "chat-critical-namespaces.rejoin-review-parent.bin",
+        "chat-critical-namespaces.review-receiver.marker",
+        "chat-v2-review-received/manifest.current",
+    ]
+    .map(|name| {
+        let path = path.join(name);
+        let bytes = std::fs::read(&path).unwrap();
+        (path, bytes)
+    });
+    let protected = [
+        "chat-critical-namespaces.bin",
+        LINKED_REVIEW_CLAIM,
+        "chat-critical-namespaces.joined-pin.index",
+        "chat-critical-namespaces.shared-history.marker",
+        "chat-owner-v2/layout.bin",
+        "chat-owner-v2/current-layout.bin",
+        "chat-owner-v2/governance-layout.bin",
+        "chat-owner-v2/member-outbox-layout.bin",
+        "chat-owner-v2/native-registry-layout.bin",
+        "chat-owner-v2/native-registry.bin",
+    ]
+    .map(|name| {
+        let file = path.join(name);
+        let bytes = std::fs::read(&file).unwrap();
+        (file, bytes)
+    });
+    assert_ne!(bytes, protected[0].1);
+    assert!(
+        !protected[1].1.is_empty(),
+        "the real shared claim is covered"
+    );
+    // An explicit linked opener can recover the original Stage only when an
+    // indexed declaration has left no competing evidence, including before
+    // that declaration publishes its shared claim.
+    for foreign in [
+        None,
+        Some("chat-critical-namespaces.indexed-shared-history.claim"),
+        Some("chat-critical-namespaces.indexed-shared-history.marker"),
+    ] {
+        let competing = foreign.map(|name| path.join(name));
+        if let Some(file) = &competing {
+            std::fs::write(file, b"foreign indexed profile evidence").unwrap();
+        }
+        let (member, window, queue) = app(path.to_path_buf(), None, true);
+        {
+            let state = member.state::<AppState>();
+            if foreign.is_some() {
+                *state.native_text.review_layout_fixture.lock().unwrap() =
+                    ReviewLayoutFixture::LinkedRejoin;
+            }
+            let generation = state
+                .ui_session_generation
+                .load(Ordering::SeqCst)
+                .to_string();
+            let reply = invoke(&window, &generation, SECRET);
+            run(&queue).await;
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("startup must preserve the pending linked Stage: {foreign:?}");
+            };
+            assert_eq!(
+                error.0,
+                serde_json::json!("Could not unlock the existing Chat V2 vault.")
+            );
+            assert!(state.store.lock().await.is_none());
+            assert!(state.servers.lock().await.is_empty());
+        }
+        drop((window, member));
+
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        assert_eq!(
+            session_id(&options.open(&stage).unwrap()).unwrap(),
+            session_id(&file).unwrap(),
+            "a refusal must preserve the actual Stage",
+        );
+        for (name, before) in protected.iter().chain(outputs.iter()).chain(fixed.iter()) {
+            assert_eq!(
+                &std::fs::read(name).unwrap(),
+                before,
+                "preserve {}",
+                name.display()
+            );
+        }
+        if let Some(competing) = competing {
+            assert_eq!(
+                std::fs::read(&competing).unwrap(),
+                b"foreign indexed profile evidence"
+            );
+            std::fs::remove_file(competing).unwrap();
+        }
+    }
+    let error = std::fs::symlink_metadata(path.join(LINKED_REVIEW_SCRATCH)).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+    assert!(catcoms_storage::vault::acquire_vault_session(path).is_ok());
+    LinkedReviewStage {
+        file,
+        bytes,
+        outputs,
+    }
+}
+
+async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) {
+    let repair_staged_add = matches!(
+        scenario,
+        MembershipAfterRemove::StagedAdd
+            | MembershipAfterRemove::ResponseOnlyAdd
+            | MembershipAfterRemove::RawWelcomeAdd
+            | MembershipAfterRemove::PartialResponseAdd
+            | MembershipAfterRemove::PartialOutputsAdd
+    );
+    let join_after_restart = repair_staged_add
+        || matches!(
+            scenario,
+            MembershipAfterRemove::NewMember | MembershipAfterRemove::ReservedAdd
+        );
+    use catcoms_app::store::NativeTextInvitePacketData;
     use tauri::Listener;
 
     let root = tempfile::tempdir().unwrap();
-    let (founder, main, founder_queue) = app(root.path().join("founder"), None, true);
-    let (member, window, member_queue) = app(root.path().join("member"), None, true);
+    let founder_path = root.path().join("founder");
+    let (founder, main, founder_queue) = app(founder_path.clone(), None, true);
+    let linked_review = scenario.linked_review();
+    let member_app = |path| {
+        let (member, window, queue) = app(path, None, true);
+        if linked_review {
+            *member
+                .state::<AppState>()
+                .native_text
+                .review_layout_fixture
+                .lock()
+                .unwrap() = ReviewLayoutFixture::BeforeReceiver;
+        }
+        (member, window, queue)
+    };
+    let member_path = root.path().join("member");
+    let (member, window, member_queue) = member_app(member_path.clone());
     unlock_current(&founder, &main, &founder_queue).await;
     unlock_current(&member, &window, &member_queue).await;
     let found = found_request(&main, 1, "Founder group");
@@ -1549,6 +3580,71 @@ async fn native_text_membership_selected_eviction_notifies_the_original_joined_r
         .find(|member| member["founder"] == false)
         .expect("the selected roster names the joined admission");
 
+    let rejoin_archive = if scenario == MembershipAfterRemove::RejoinPopulated {
+        Some(
+            prepare_rejoin_archive_proof(
+                (&main, &founder_queue, &found),
+                (&member, &window, &member_queue, &joined),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    let retained_history = if scenario == MembershipAfterRemove::Retired {
+        Some(
+            archive_originals_before_removal(
+                (&main, &founder_queue, &found),
+                (&window, &member_queue, &joined),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
+    if let Some(history) = &retained_history {
+        use catcoms_replication::chat::ActionId;
+        let selected = |value: &serde_json::Value| {
+            ActionId::from_bytes(membership::decode_exact_hex(value.as_str().unwrap()).unwrap())
+        };
+        let target = selected(&history.visible);
+        let edit = selected(&history.selected_edit);
+        let unresolved = ActionId::from_bytes([235; 32]);
+        let state = founder.state::<AppState>();
+        let work = state
+            .servers
+            .lock()
+            .await
+            .native(&found["server"].as_u64().unwrap())
+            .unwrap()
+            .data()
+            .member_work
+            .clone();
+        assert_eq!(work.reserve_archive_change(edit, target), Some(true));
+        assert_eq!(work.reserve_archive_change(unresolved, target), Some(true));
+        let incomplete = command_after_busy(
+            &main,
+            &founder_queue,
+            "get_message_page",
+            history::BUSY,
+            removal_history_args(
+                &found,
+                serde_json::json!({"receivedAction":history.visible}),
+            ),
+        )
+        .await;
+        let tauri::ipc::InvokeResponse::Err(error) = incomplete else {
+            panic!("one selected revision must not hide another unresolved revision");
+        };
+        assert_eq!(error.0, "A received change is waiting to be saved.");
+        let outstanding = work.unsettled_archive_changes(target).unwrap();
+        assert_eq!(
+            outstanding.into_iter().flatten().collect::<Vec<_>>(),
+            vec![unresolved]
+        );
+        work.settle_archive_change(unresolved, target);
+    }
+
     let (notice, selected_eviction) = oneshot::channel();
     member.once_any("chat-v2-membership", move |event| {
         let notice_data: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
@@ -1582,6 +3678,2042 @@ async fn native_text_membership_selected_eviction_notifies_the_original_joined_r
         work.await;
     }
     refused(send.await.unwrap());
+    if let Some(history) = &retained_history {
+        check_retained_removal_history(&main, &founder_queue, &found, history).await;
+        check_reply_to_removed_author(&main, &founder_queue, &found, &history.visible, 91).await;
+    }
+
+    // Only the authenticated selected A1 Remove explains why this row
+    // cannot be activated. An outcome with its selector removed is still
+    // ambiguous and must not be classified as an eligible retired member.
+    let state = member.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((window, member));
+    let removed_response = |path: std::path::PathBuf| async move {
+        let (app, main, queue) = member_app(path);
+        let state = app.state::<AppState>();
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let reply = invoke(&main, &generation, SECRET);
+        run(&queue).await;
+        match reply.await.unwrap() {
+            tauri::ipc::InvokeResponse::Err(error) => {
+                assert!(state.store.lock().await.is_none());
+                error.0
+            }
+            accepted @ tauri::ipc::InvokeResponse::Ok(_) => {
+                assert!(matches!(
+                    state.store.lock().await.as_ref(),
+                    Some(MountedVault::TextV2Retired(_))
+                ));
+                assert!(state.servers.lock().await.is_empty());
+                let data = found_value(accepted);
+                assert!(ui_session_closed(&state));
+                assert!(require_unlocked_session(&state).await.is_err());
+                let post = invite_command(&main, "send_message", serde_json::json!({}));
+                assert!(matches!(
+                    post.await.unwrap(),
+                    tauri::ipc::InvokeResponse::Err(_)
+                ));
+                let resume = invite_command(&main, "resume_session", serde_json::json!({}));
+                run(&queue).await;
+                assert_eq!(found_value(resume.await.unwrap()), data);
+                let lock = invite_command(
+                    &main,
+                    "lock_session",
+                    serde_json::json!({"unexpected": true}),
+                );
+                run(&queue).await;
+                let lock = found_value(lock.await.unwrap());
+                assert!(lock["continuity_error"].is_null());
+                let resume = invite_command(&main, "resume_session", serde_json::json!({}));
+                assert_eq!(found_value(resume.await.unwrap()), serde_json::Value::Null);
+                let generation = lock["generation"].as_str().unwrap();
+                let wrong = invoke(&main, generation, "wrong retired secret");
+                run(&queue).await;
+                assert!(matches!(
+                    wrong.await.unwrap(),
+                    tauri::ipc::InvokeResponse::Err(_)
+                ));
+                let reopen = invoke(&main, generation, SECRET);
+                run(&queue).await;
+                assert_eq!(found_value(reopen.await.unwrap()), data);
+                let credit = state.native_text.ui_budget.prepare().unwrap();
+                let authentication_work = {
+                    let store = state.store.lock().await;
+                    let Some(MountedVault::TextV2Retired(vault)) = store.as_ref() else {
+                        panic!("the recovery session keeps its original affinity");
+                    };
+                    vault.prepare_native_authentication(credit)
+                };
+                let close = register_vault_close(&state).await.unwrap();
+                let (result, ()) =
+                    tokio::join!(sources::close_server_rows(&state, &SystemClock), async {
+                        timeout(
+                            Duration::from_secs(5),
+                            state.native_text.source_work_waiting.notified(),
+                        )
+                        .await
+                        .expect("close waits for the retired mount's actual authentication work");
+                        drop(authentication_work);
+                    },);
+                result.unwrap();
+                drop(close);
+                assert!(state.store.lock().await.is_none());
+                data
+            }
+        }
+    };
+    let retired_reply = serde_json::json!({"backend":"text-v2","servers":[],"recovery":"removed"});
+    assert_eq!(removed_response(member_path.clone()).await, retired_reply,);
+    let wait_for_original_vault = || async {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match catcoms_storage::vault::acquire_vault_session(&member_path) {
+                    Ok(session) => return drop(session),
+                    Err(catcoms_storage::StorageError::VaultBusy) => {
+                        SystemClock.sleep(Duration::from_millis(20)).await;
+                    }
+                    Err(error) => panic!("original vault session: {error}"),
+                }
+            }
+        })
+        .await
+        .expect("the previous native TCP owner released the vault");
+    };
+    wait_for_original_vault().await;
+    if scenario == MembershipAfterRemove::RejoinRouted {
+        let original = catcoms_app::store::NativeTextJoinedStorage::open_for_native_startup(
+            &member_path,
+            SECRET.as_bytes(),
+            &mut OsCryptoRng,
+            boot::current_policy().unwrap(),
+        )
+        .unwrap();
+        let (_, port) = original.recovered_join_transport_data().unwrap().unwrap();
+        drop(original);
+        check_routed_rejoin(member_path, port, (&main, &founder_queue, &found), &joined).await;
+        return;
+    }
+    let selector = std::fs::read_dir(&member_path)
+        .unwrap()
+        .find_map(|entry| {
+            let entry = entry.unwrap();
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| {
+                    name.starts_with("chat-critical-namespaces.joined-member-selected.")
+                        && name.ends_with(".2.bin")
+                })
+                .then(|| entry.path())
+        })
+        .expect("the covered A1 removal has an original selector");
+    let parked = selector.with_extension("held-for-test");
+    std::fs::rename(&selector, &parked).unwrap();
+    assert_eq!(
+        removed_response(member_path.clone()).await,
+        serde_json::json!("Could not unlock the existing Chat V2 vault."),
+    );
+    assert!(parked.is_file() && !selector.exists());
+    std::fs::rename(parked, &selector).unwrap();
+    wait_for_original_vault().await;
+    let body = selector.with_file_name(
+        selector
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .replace("joined-member-selected", "joined-member-add"),
+    );
+    let parked_body = body.with_extension("held-for-test");
+    std::fs::rename(&body, &parked_body).unwrap();
+    assert_eq!(
+        removed_response(member_path.clone()).await,
+        serde_json::json!("Could not unlock the existing Chat V2 vault."),
+    );
+    assert!(parked_body.is_file() && selector.is_file() && !body.exists());
+    std::fs::rename(parked_body, body).unwrap();
+    wait_for_original_vault().await;
+    assert_eq!(removed_response(member_path.clone()).await, retired_reply,);
+
+    if !join_after_restart {
+        use catcoms_app::store::{NativeTextJoinedRecovery, NativeTextJoinedStorage};
+        wait_for_original_vault().await;
+        let catalog = member_path.join("chat-critical-namespaces.bin");
+        let before = std::fs::read(&catalog).unwrap();
+        let old_port = std::cell::Cell::new(0);
+        let open_retired_with_ui = |atoms, inspect_index| {
+            let mut rng = OsCryptoRng;
+            let registry = Registry::default();
+            let storage = NativeTextJoinedStorage::open_for_native_startup(
+                &member_path,
+                SECRET.as_bytes(),
+                &mut rng,
+                boot::current_policy().unwrap(),
+            )
+            .unwrap();
+            let retired_port = storage.recovered_join_transport_data().unwrap().unwrap().1;
+            old_port.set(retired_port);
+            let (_lifetime, signal) = tokio::sync::watch::channel(false);
+            let negative = catcoms_rt::RequestCancellation::new(signal, None);
+            let recovered = if inspect_index {
+                // This fixture must inspect a covered Index4 from the retired
+                // writer. Ordinary startup selects its replacement instead.
+                storage
+                    .bind_recovered_native_runtime(OsCryptoRng, Box::new(SystemClock), &negative)
+                    .map_err(|(_, error)| error)
+                    .unwrap()
+                    .into_recovered_joined_membership(
+                        atoms,
+                        registry.ui_budget.clone(),
+                        &registry.sources.policy(),
+                        &negative,
+                    )
+                    .unwrap()
+            } else {
+                let _unavailable_old_port = std::net::TcpListener::bind(("0.0.0.0", retired_port))
+                    .expect("an unrelated listener can own the retired A1 port");
+                storage
+                    .into_native_startup_membership(
+                        (atoms, None),
+                        registry.ui_budget.clone(),
+                        &registry.sources.policy(),
+                        &negative,
+                        (OsCryptoRng, Box::new(SystemClock)),
+                        (OsCryptoRng, Box::new(SystemClock)),
+                    )
+                    .unwrap()
+            };
+            let NativeTextJoinedRecovery::Removed(retired) = recovered else {
+                panic!("a proven terminal row must retain retired storage only");
+            };
+            assert!(
+                inspect_index || retired.removal_data().unwrap().is_some(),
+                "offline replay must never wait on the unavailable A1 TCP actor"
+            );
+            (retired, registry.ui_budget.clone())
+        };
+        let open_retired = || {
+            open_retired_with_ui(
+                (
+                    Arc::new(AtomicU64::new(1)),
+                    Arc::new(AtomicU64::new(0)),
+                    Arc::new(AtomicBool::new(false)),
+                ),
+                false,
+            )
+            .0
+        };
+        let mut retired = open_retired();
+        let mut rng = OsCryptoRng;
+        timeout(Duration::from_secs(10), async {
+            while !retired.prepare_rejoin_catalog(&mut rng).unwrap() {
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the original transport drains before rejoin preparation");
+        struct NeverRng;
+        impl rand_core::RngCore for NeverRng {
+            fn next_u32(&mut self) -> u32 {
+                panic!("retired catalog retry drew randomness")
+            }
+            fn next_u64(&mut self) -> u64 {
+                panic!("retired catalog retry drew randomness")
+            }
+            fn fill_bytes(&mut self, _: &mut [u8]) {
+                panic!("retired catalog retry drew randomness")
+            }
+            fn try_fill_bytes(&mut self, _: &mut [u8]) -> Result<(), rand_core::Error> {
+                panic!("retired catalog retry drew randomness")
+            }
+        }
+        impl rand_core::CryptoRng for NeverRng {}
+        struct RevokeAfterJournal<'a> {
+            path: &'a Path,
+            signal: &'a tokio::sync::watch::Sender<bool>,
+        }
+        impl RevokeAfterJournal<'_> {
+            fn before_draw(&self) {
+                if self.path.is_file() {
+                    self.signal.send_replace(true);
+                }
+            }
+        }
+        impl rand_core::RngCore for RevokeAfterJournal<'_> {
+            fn next_u32(&mut self) -> u32 {
+                self.before_draw();
+                OsCryptoRng.next_u32()
+            }
+            fn next_u64(&mut self) -> u64 {
+                self.before_draw();
+                OsCryptoRng.next_u64()
+            }
+            fn fill_bytes(&mut self, dest: &mut [u8]) {
+                self.before_draw();
+                OsCryptoRng.fill_bytes(dest);
+            }
+            fn try_fill_bytes(&mut self, dest: &mut [u8]) -> Result<(), rand_core::Error> {
+                self.before_draw();
+                OsCryptoRng.try_fill_bytes(dest)
+            }
+        }
+        impl rand_core::CryptoRng for RevokeAfterJournal<'_> {}
+        let proof = retired.removal_data().unwrap().unwrap();
+        assert!(retired.cover_selected_rejoin_catalog().is_err());
+        assert_eq!(proof.2, 2);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert!(!member_path
+            .join("chat-critical-namespaces.replace.tmp")
+            .exists());
+
+        let selector_bytes = std::fs::read(&selector).unwrap();
+        let selector_backup = selector.with_extension("original-retired-owner-test");
+        std::fs::rename(&selector, &selector_backup).unwrap();
+        std::fs::write(&selector, &selector_bytes).unwrap();
+        assert!(
+            retired.removal_data().is_err(),
+            "equal bytes cannot replace the same held selector"
+        );
+        assert!(retired.prepare_rejoin_catalog(&mut NeverRng).is_err());
+        std::fs::remove_file(&selector).unwrap();
+        std::fs::rename(&selector_backup, &selector).unwrap();
+
+        let file_name = selector.file_name().unwrap().to_str().unwrap();
+        let fork = file_name
+            .replace("joined-member-selected", "joined-member-header")
+            .replace(".2.bin", ".2.conflict.bin");
+        let fork = member_path.join(fork);
+        std::fs::write(&fork, b"unresolved late record").unwrap();
+        assert!(
+            retired.removal_data().is_err(),
+            "late governing evidence suspends the old proof"
+        );
+        assert_eq!(std::fs::read(&fork).unwrap(), b"unresolved late record");
+        std::fs::remove_file(fork).unwrap();
+        assert_eq!(retired.removal_data().unwrap(), Some(proof));
+        assert!(retired.prepare_rejoin_catalog(&mut NeverRng).unwrap());
+        let stage = member_path.join("chat-critical-namespaces.rejoin.stage");
+        assert!(!stage.exists());
+        assert!(retired.stage_rejoin_catalog(&mut NeverRng).unwrap());
+        let bytes = std::fs::read(&stage).unwrap();
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_ne!(bytes, before);
+        let held_stage = stage.with_extension("held-stage-for-test");
+        std::fs::rename(&stage, &held_stage).unwrap();
+        std::fs::write(&stage, &bytes).unwrap();
+        assert!(retired.stage_rejoin_catalog(&mut NeverRng).is_err());
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::rename(&held_stage, &stage).unwrap();
+        assert!(retired.stage_rejoin_catalog(&mut NeverRng).unwrap());
+        drop(retired);
+        wait_for_original_vault().await;
+
+        let mut reopened = open_retired();
+        timeout(Duration::from_secs(10), async {
+            while !reopened.stage_rejoin_catalog(&mut NeverRng).unwrap() {
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("a complete authenticated Stage is reused on cold open");
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        drop(reopened);
+        wait_for_original_vault().await;
+
+        // A fresh owner has no authority to finish a short Stage write.
+        let partial = &bytes[..bytes.len() / 2];
+        std::fs::write(&stage, partial).unwrap();
+        let mut retired = open_retired();
+        timeout(Duration::from_secs(10), async {
+            loop {
+                match retired.stage_rejoin_catalog(&mut NeverRng) {
+                    Err(_) => break,
+                    Ok(false) => SystemClock.sleep(Duration::from_millis(10)).await,
+                    Ok(true) => panic!("partial cold Stage claimed a completed write"),
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(std::fs::read(&stage).unwrap(), partial);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        drop(retired);
+        wait_for_original_vault().await;
+
+        // Select the same complete Stage through the production writer.
+        // The old mount retains only its historical proof after the rename.
+        let replacement = command_value_after_busy(
+            &main,
+            &founder_queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
+        )
+        .await;
+        let replacement_bytes = hex::decode(replacement.as_str().unwrap()).unwrap();
+        let replacement = NativeTextInvitePacketData::decode(&replacement_bytes).unwrap();
+        let now = replacement.binding().spec_data().expires_at_ms - 1;
+        let catalog_lock = Arc::new(AtomicBool::new(false));
+        let catalog_generation = Arc::new(AtomicU64::new(1));
+        let catalog_authorized = Arc::new(AtomicU64::new(1));
+        std::fs::write(&stage, &bytes).unwrap();
+        let mut retired = open_retired();
+        timeout(Duration::from_secs(10), async {
+            while !retired.stage_rejoin_catalog(&mut NeverRng).unwrap() {
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let conflict = member_path.join("chat-critical-namespaces.replace.tmp");
+        std::fs::write(&conflict, b"unresolved competing catalog").unwrap();
+        assert!(retired.select_rejoin_catalog(&mut NeverRng).is_err());
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        std::fs::remove_file(conflict).unwrap();
+        let displaced = stage.with_extension("late-stage-original");
+        let admissions = std::cell::Cell::new(0);
+        assert!(retired
+            .select_rejoin_catalog_with_admission_for_test(&mut NeverRng, &|| {
+                let count = admissions.get() + 1;
+                admissions.set(count);
+                // The first admission covers the original Stage. Swap its
+                // name at the next admission, immediately before rename.
+                if count == 2 {
+                    std::fs::rename(&stage, &displaced).unwrap();
+                    std::fs::write(&stage, &bytes).unwrap();
+                }
+                Ok(())
+            })
+            .is_err());
+        assert_eq!(admissions.get(), 2);
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_eq!(std::fs::read(&stage).unwrap(), bytes);
+        assert_eq!(std::fs::read(&displaced).unwrap(), bytes);
+        std::fs::remove_file(&stage).unwrap();
+        std::fs::rename(&displaced, &stage).unwrap();
+        assert!(!retired.rejoin_catalog_is_selected().unwrap());
+        drop(retired);
+        wait_for_original_vault().await;
+        std::fs::remove_file(&stage).unwrap();
+        let (mut retired, catalog_budget) = open_retired_with_ui(
+            (
+                catalog_generation.clone(),
+                catalog_authorized.clone(),
+                catalog_lock.clone(),
+            ),
+            false,
+        );
+        timeout(Duration::from_secs(10), async {
+            while retired.removal_data().unwrap().is_none() {
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(retired
+            .prepare_native_authentication(catalog_budget.prepare().unwrap())
+            .verify(b"wrong retired vault secret")
+            .is_err());
+        let authentication = retired
+            .prepare_native_authentication(catalog_budget.prepare().unwrap())
+            .verify(SECRET.as_bytes())
+            .unwrap();
+        assert!(retired.matches_native_authentication_cached(&authentication));
+        let mut catalog_capture = retired
+            .prepare_rejoin_ui(1, catalog_budget.prepare().unwrap())
+            .finish()
+            .unwrap();
+        let catalog_ui = retired.admit_rejoin_ui(&mut catalog_capture).unwrap();
+        let (_invocation, signal) = tokio::sync::watch::channel(false);
+        let caller = catcoms_rt::RequestCancellation::new(signal, None);
+        let first_packet = hex::decode(invite.as_str().unwrap()).unwrap();
+        let first_packet = NativeTextInvitePacketData::decode(&first_packet).unwrap();
+        assert!(
+            retired
+                .select_rejoin_catalog_for_invite(
+                    &catalog_ui,
+                    &first_packet,
+                    0,
+                    &caller,
+                    &mut NeverRng,
+                )
+                .is_err()
+        );
+        assert!(matches!(
+            retired.select_rejoin_catalog_for_invite(
+                &catalog_ui,
+                &replacement,
+                u64::MAX,
+                &caller,
+                &mut NeverRng,
+            ),
+            Err(catcoms_app::AppError::ChatV2RejoinNeedsFreshInvite)
+        ));
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert!(!stage.exists());
+        #[derive(Debug)]
+        struct FirstStageOnly {
+            path: PathBuf,
+            revoked: AtomicBool,
+        }
+        impl FirstStageOnly {
+            fn new(path: PathBuf) -> Self {
+                Self {
+                    path,
+                    revoked: AtomicBool::new(false),
+                }
+            }
+        }
+        #[async_trait::async_trait]
+        impl catcoms_rt::RequestAuthority for FirstStageOnly {
+            fn authorized(&self) -> bool {
+                if self.path.is_file() {
+                    self.revoked.store(true, Ordering::SeqCst);
+                }
+                !self.revoked.load(Ordering::SeqCst)
+            }
+            async fn revoked(&self) {
+                std::future::pending::<()>().await;
+            }
+        }
+        // The original caller can create and sync Stage. Its authority
+        // refuses the independent rename as soon as the actual name exists.
+        let cancelled_after_stage = caller
+            .clone()
+            .with_authority(Arc::new(FirstStageOnly::new(stage.clone())));
+        assert!(retired
+            .select_rejoin_catalog_for_invite(
+                &catalog_ui,
+                &replacement,
+                now,
+                &cancelled_after_stage,
+                &mut rng,
+            )
+            .is_err());
+        let bytes = std::fs::read(&stage).unwrap();
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        assert_ne!(bytes, before);
+        catalog_lock.store(true, Ordering::SeqCst);
+        assert!(retired
+            .select_rejoin_catalog_for_invite(
+                &catalog_ui,
+                &replacement,
+                now,
+                &caller,
+                &mut NeverRng,
+            )
+            .is_err());
+        catalog_generation.store(2, Ordering::SeqCst);
+        catalog_authorized.store(2, Ordering::SeqCst);
+        catalog_lock.store(false, Ordering::SeqCst);
+        assert!(retired
+            .select_rejoin_catalog_for_invite(
+                &catalog_ui,
+                &replacement,
+                now,
+                &caller,
+                &mut NeverRng,
+            )
+            .is_err());
+        assert_eq!(std::fs::read(&catalog).unwrap(), before);
+        let mut next_capture = retired
+            .prepare_rejoin_ui(2, catalog_budget.prepare().unwrap())
+            .finish()
+            .unwrap();
+        let next_ui = retired.admit_rejoin_ui(&mut next_capture).unwrap();
+        assert!(retired
+            .select_rejoin_catalog_for_invite(&next_ui, &replacement, now, &caller, &mut NeverRng,)
+            .unwrap());
+        assert!(matches!(
+            retired.select_rejoin_catalog_for_invite(
+                &next_ui,
+                &replacement,
+                now,
+                &caller,
+                &mut NeverRng,
+            ),
+            Err(catcoms_app::AppError::ChatV2RejoinCatalogReopen)
+        ));
+        assert!(retired.select_rejoin_catalog(&mut NeverRng).unwrap());
+        assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+        assert!(!stage.exists());
+        assert!(
+            retired.removal_data().is_err(),
+            "the old Current lost custody"
+        );
+        assert!(matches!(
+            catcoms_storage::vault::acquire_vault_session(&member_path),
+            Err(catcoms_storage::StorageError::VaultBusy)
+        ));
+        drop((next_ui, next_capture, catalog_ui, catalog_capture, retired));
+        wait_for_original_vault().await;
+
+        for relative in [
+            "chat-critical-namespaces.replace.tmp",
+            "chat-critical-namespaces.native-registry.seed",
+            "chat-critical-namespaces.native-index3.seed",
+            "chat-owner-v2/native-registry.stage",
+        ] {
+            let conflict = member_path.join(relative);
+            assert!(conflict.parent().unwrap().is_dir());
+            assert!(!conflict.exists());
+            std::fs::write(&conflict, b"unresolved original work").unwrap();
+            let result = NativeTextJoinedStorage::open_for_native_startup(
+                &member_path,
+                SECRET.as_bytes(),
+                &mut NeverRng,
+                boot::current_policy().unwrap(),
+            );
+            assert!(result.is_err(), "ID9 must refuse {relative}");
+            assert_eq!(
+                std::fs::read(&conflict).unwrap(),
+                b"unresolved original work"
+            );
+            assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+            std::fs::remove_file(conflict).unwrap();
+        }
+        let reopened = open_retired();
+        assert!(!reopened.matches_native_authentication_cached(&authentication));
+        drop(authentication);
+        timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(covered) = reopened.cover_selected_rejoin_catalog().unwrap() {
+                    assert_eq!(covered, *blake3::hash(&bytes).as_bytes());
+                    assert_eq!(reopened.removal_data().unwrap(), Some(proof));
+                    break;
+                }
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("cold startup covers the original ID9 and retains only terminal A1");
+        let foreign = catalog.with_extension("held-cold-rejoin-for-test");
+        std::fs::rename(&catalog, &foreign).unwrap();
+        std::fs::write(&catalog, &bytes).unwrap();
+        assert!(reopened.cover_selected_rejoin_catalog().is_err());
+        std::fs::remove_file(&catalog).unwrap();
+        std::fs::rename(foreign, &catalog).unwrap();
+        assert_eq!(
+            reopened.cover_selected_rejoin_catalog().unwrap(),
+            Some(*blake3::hash(&bytes).as_bytes())
+        );
+        assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+        assert!(!stage.exists());
+        drop(reopened);
+        wait_for_original_vault().await;
+
+        let generation = Arc::new(AtomicU64::new(1));
+        let authorized = Arc::new(AtomicU64::new(1));
+        let lock = Arc::new(AtomicBool::new(false));
+        let atoms = || (generation.clone(), authorized.clone(), lock.clone());
+        let open = || open_retired_with_ui(atoms(), false);
+        let (mut retired, ui_budget) = open();
+        timeout(Duration::from_secs(10), async {
+            while retired.removal_data().unwrap().is_none() {
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        let mut candidate = retired
+            .prepare_rejoin_ui(1, ui_budget.prepare().unwrap())
+            .finish()
+            .unwrap();
+        let old_ui = retired.admit_rejoin_ui(&mut candidate).unwrap();
+        let (_live, signal) = tokio::sync::watch::channel(false);
+        let caller = catcoms_rt::RequestCancellation::new(signal, None);
+        let attempt = member_path.join("chat-critical-namespaces.rejoin-attempt.bin");
+        let pending = member_path.join("chat-critical-namespaces.rejoin-pending.bin");
+        let token = if scenario.activates_replacement() {
+            joining::request_token(&replacement)
+        } else {
+            [95; 32]
+        };
+        let inputs = (&replacement, token, now);
+        lock.store(true, Ordering::SeqCst);
+        assert!(retired
+            .cover_rejoin_pending(&old_ui, inputs, &caller, &mut NeverRng)
+            .is_err());
+        generation.store(2, Ordering::SeqCst);
+        authorized.store(2, Ordering::SeqCst);
+        lock.store(false, Ordering::SeqCst);
+        assert!(retired
+            .cover_rejoin_pending(&old_ui, inputs, &caller, &mut NeverRng)
+            .is_err());
+        assert!(!attempt.exists() && !pending.exists());
+        let mut candidate = retired
+            .prepare_rejoin_ui(2, ui_budget.prepare().unwrap())
+            .finish()
+            .unwrap();
+        let ui = retired.admit_rejoin_ui(&mut candidate).unwrap();
+        let saved = if scenario.activates_replacement() {
+            let expired = (&replacement, token, u64::MAX);
+            assert!(matches!(
+                retired.cover_rejoin_pending(&ui, expired, &caller, &mut NeverRng),
+                Err(catcoms_app::AppError::ChatV2RejoinNeedsFreshInvite)
+            ));
+            assert!(!attempt.exists() && !pending.exists());
+            let before_key = caller
+                .clone()
+                .with_authority(Arc::new(FirstStageOnly::new(attempt.clone())));
+            assert!(retired
+                .cover_rejoin_pending(&ui, inputs, &before_key, &mut OsCryptoRng)
+                .is_err());
+            assert!(before_key.is_cancelled() && !attempt.exists() && !pending.exists());
+
+            let (revoke, signal) = tokio::sync::watch::channel(false);
+            let original = catcoms_rt::RequestCancellation::new(signal, None);
+            let mut rng = RevokeAfterJournal {
+                path: &attempt,
+                signal: &revoke,
+            };
+            // The first draw after the synced Attempt follows successful
+            // JoinerDevice entry. The original signed Pending must survive,
+            // while this invocation can no longer receive a receipt.
+            assert!(retired
+                .cover_rejoin_pending(&ui, inputs, &original, &mut rng)
+                .is_err());
+            assert!(original.is_cancelled() && pending.is_file());
+            // Authentic covered Pending retains its original request
+            // even if the invitation expires before this reply is recovered.
+            retired.cover_rejoin_pending(&ui, expired, &caller, &mut NeverRng)
+        } else {
+            retired.cover_rejoin_pending(&ui, inputs, &caller, &mut OsCryptoRng)
+        }
+        .unwrap()
+        .unwrap();
+        assert_ne!(saved.request_digest, [0; 32]);
+        let attempt_bytes = std::fs::read(&attempt).unwrap();
+        let pending_bytes = std::fs::read(&pending).unwrap();
+        for (path, expected) in [(&attempt, &attempt_bytes), (&pending, &pending_bytes)] {
+            let original = path.with_extension("held-rejoin-test");
+            std::fs::rename(path, &original).unwrap();
+            std::fs::write(path, expected).unwrap();
+            assert!(retired
+                .cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+                .is_err());
+            assert_eq!(&std::fs::read(path).unwrap(), expected);
+            std::fs::remove_file(path).unwrap();
+            std::fs::rename(original, path).unwrap();
+        }
+        let warm = retired
+            .cover_rejoin_pending(&ui, (&replacement, token, u64::MAX), &caller, &mut NeverRng)
+            .unwrap()
+            .unwrap();
+        assert_eq!(warm.request_digest, saved.request_digest);
+        assert_eq!(warm.context, saved.context);
+        drop((old_ui, ui, candidate, retired));
+        wait_for_original_vault().await;
+
+        if scenario.activates_replacement() {
+            // Restore only the genuine catalog from before ID9. The two
+            // files for the exact covered Pending still bind ID9 ciphertext.
+            std::fs::write(&catalog, &before).unwrap();
+            let (device, window, work) = member_app(member_path.clone());
+            unlock_current(&device, &window, &work).await;
+            let input = serde_json::json!({
+                "inviteHex": hex::encode(&replacement_bytes),
+                "approvedHost": "127.0.0.1",
+            });
+            let reply = invite_command(&window, "rejoin_server", input);
+            run(&work).await;
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("a rolled-back catalog cannot select another rejoin");
+            };
+            assert_eq!(
+                error.0,
+                serde_json::json!("Rejoin did not finish. Try the same invitation again.")
+            );
+            assert!(!stage.exists());
+            assert_eq!(std::fs::read(&catalog).unwrap(), before);
+            assert_eq!(std::fs::read(&attempt).unwrap(), attempt_bytes);
+            assert_eq!(std::fs::read(&pending).unwrap(), pending_bytes);
+            let state = device.state::<AppState>();
+            let close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            drop((close, state));
+            drop((window, device));
+            wait_for_original_vault().await;
+            std::fs::write(&catalog, &bytes).unwrap();
+        }
+
+        let (mut reopened, ui_budget) = open();
+        let mut candidate = reopened
+            .prepare_rejoin_ui(2, ui_budget.prepare().unwrap())
+            .finish()
+            .unwrap();
+        let ui = reopened.admit_rejoin_ui(&mut candidate).unwrap();
+        let exact = timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(receipt) = reopened
+                    .cover_rejoin_pending(
+                        &ui,
+                        (&replacement, token, u64::MAX),
+                        &caller,
+                        &mut NeverRng,
+                    )
+                    .unwrap()
+                {
+                    break receipt;
+                }
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(exact.request_digest, saved.request_digest);
+        assert_eq!(exact.context, saved.context);
+        assert!(reopened
+            .cover_rejoin_pending(&ui, (&replacement, [96; 32], now), &caller, &mut NeverRng,)
+            .is_err());
+        for path in [&attempt, &pending] {
+            let original = path.with_extension("held-cold-rejoin-test");
+            std::fs::rename(path, &original).unwrap();
+            assert!(reopened
+                .cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+                .is_err());
+            assert!(!path.exists());
+            std::fs::rename(original, path).unwrap();
+        }
+        let torn = &attempt_bytes[..attempt_bytes.len() / 2];
+        std::fs::write(&attempt, torn).unwrap();
+        assert!(reopened
+            .cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+            .is_err());
+        assert_eq!(std::fs::read(&attempt).unwrap(), torn);
+        std::fs::write(&attempt, &attempt_bytes).unwrap();
+
+        let partial = &pending_bytes[..pending_bytes.len() / 2];
+        std::fs::write(&pending, partial).unwrap();
+        assert!(reopened
+            .cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+            .is_err());
+        assert_eq!(std::fs::read(&pending).unwrap(), partial);
+        assert_eq!(std::fs::read(&attempt).unwrap(), attempt_bytes);
+        assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+        assert_eq!(std::fs::read(&selector).unwrap(), selector_bytes);
+        std::fs::write(&pending, &pending_bytes).unwrap();
+        if matches!(
+            scenario,
+            MembershipAfterRemove::RejoinExchange
+                | MembershipAfterRemove::RejoinReceived
+                | MembershipAfterRemove::RejoinWelcome
+                | MembershipAfterRemove::RejoinPrefix
+                | MembershipAfterRemove::RejoinIndex
+        ) || scenario.activates_replacement()
+        {
+            let admit = |owner: &catcoms_app::store::NativeTextRemovedJoinedVault, generation| {
+                let mut prepared = owner
+                    .prepare_rejoin_ui(generation, ui_budget.prepare().unwrap())
+                    .finish()
+                    .unwrap();
+                owner.admit_rejoin_ui(&mut prepared).unwrap()
+            };
+            let held = pending.with_extension("exchange-foreign-for-test");
+            std::fs::rename(&pending, &held).unwrap();
+            std::fs::write(&pending, &pending_bytes).unwrap();
+            assert!(reopened
+                .prepare_rejoin_exchange(admit(&reopened, 2), &replacement, token, caller.clone())
+                .is_err());
+            std::fs::remove_file(&pending).unwrap();
+            std::fs::rename(&held, &pending).unwrap();
+
+            let scheduler = catcoms_discovery::EndpointDialScheduler::new(Default::default());
+            let host = std::net::Ipv4Addr::LOCALHOST.into();
+            let old = reopened
+                .prepare_rejoin_exchange(admit(&reopened, 2), &replacement, token, caller.clone())
+                .unwrap()
+                .expect("the original A1 listener drained");
+            lock.store(true, Ordering::SeqCst);
+            generation.store(3, Ordering::SeqCst);
+            authorized.store(3, Ordering::SeqCst);
+            lock.store(false, Ordering::SeqCst);
+            assert!(old
+                .connect_approved_host(&replacement, host, &scheduler)
+                .await
+                .is_err());
+            drop(old);
+
+            let original_received =
+                member_path.join("chat-critical-namespaces.rejoin-received.bin");
+            let local_ui = admit(&reopened, 3);
+            let invitation = (&replacement, token);
+            assert!(reopened
+                .recover_rejoin_received(&local_ui, invitation, &caller, &mut NeverRng)
+                .unwrap()
+                .is_none());
+            assert!(!original_received.exists());
+            let exchange = reopened
+                .prepare_rejoin_exchange(admit(&reopened, 3), &replacement, token, caller.clone())
+                .unwrap()
+                .unwrap();
+            exchange
+                .connect_approved_host(&replacement, host, &scheduler)
+                .await
+                .unwrap();
+            let delivery = timeout(Duration::from_secs(45), exchange.receive())
+                .await
+                .expect("the original founder answers A2 over its TCP listener")
+                .unwrap();
+            assert_eq!(delivery.request_digest_data(), saved.request_digest);
+            assert!(delivery.is_for_original_cached(&reopened));
+            assert_eq!(reopened.removal_data().unwrap(), Some(proof));
+            assert_eq!(std::fs::read(&catalog).unwrap(), bytes);
+            assert_eq!(std::fs::read(&pending).unwrap(), pending_bytes);
+
+            if scenario != MembershipAfterRemove::RejoinExchange {
+                use catcoms_app::store::NativeTextRejoinWelcomeStatus;
+                let receipt = delivery
+                    .cover(&mut reopened, invitation, &mut OsCryptoRng)
+                    .unwrap();
+                assert_eq!(receipt.request_digest, saved.request_digest);
+                assert_ne!(receipt.delivery_digest, [0; 32]);
+                let raw = std::fs::read(&original_received).unwrap();
+                let renamed = original_received.with_extension("received-for-test");
+                std::fs::rename(&original_received, &renamed).unwrap();
+                std::fs::write(&original_received, &raw).unwrap();
+                assert!(reopened
+                    .recover_rejoin_received(&local_ui, invitation, &caller, &mut NeverRng)
+                    .is_err());
+                std::fs::remove_file(&original_received).unwrap();
+                std::fs::rename(&renamed, &original_received).unwrap();
+                assert_eq!(
+                    reopened
+                        .recover_rejoin_received(&local_ui, invitation, &caller, &mut NeverRng)
+                        .unwrap(),
+                    Some(receipt),
+                );
+                let welcome = if matches!(
+                    scenario,
+                    MembershipAfterRemove::RejoinWelcome
+                        | MembershipAfterRemove::RejoinPrefix
+                        | MembershipAfterRemove::RejoinIndex
+                ) || scenario.activates_replacement()
+                {
+                    let result = if scenario.activates_replacement() {
+                        let (revoke, signal) = tokio::sync::watch::channel(false);
+                        let original = catcoms_rt::RequestCancellation::new(signal, None);
+                        let entry =
+                            member_path.join("chat-critical-namespaces.rejoin-welcome-attempt.bin");
+                        let outcome =
+                            member_path.join("chat-critical-namespaces.rejoin-outcome.bin");
+                        let before_sdk = caller
+                            .clone()
+                            .with_authority(Arc::new(FirstStageOnly::new(entry.clone())));
+                        assert!(reopened
+                            .cover_rejoin_welcome(
+                                &local_ui,
+                                invitation,
+                                &before_sdk,
+                                &mut OsCryptoRng
+                            )
+                            .is_err());
+                        assert!(before_sdk.is_cancelled() && !entry.exists() && !outcome.exists());
+                        let mut rng = RevokeAfterJournal {
+                            path: &entry,
+                            signal: &revoke,
+                        };
+                        // Outcome sealing is the first draw after the synced
+                        // entry and successful Welcome SDK call.
+                        assert!(reopened
+                            .cover_rejoin_welcome(&local_ui, invitation, &original, &mut rng)
+                            .is_err());
+                        assert!(original.is_cancelled());
+                        assert!(outcome.is_file());
+                        reopened.cover_rejoin_welcome(&local_ui, invitation, &caller, &mut NeverRng)
+                    } else {
+                        reopened.cover_rejoin_welcome(
+                            &local_ui,
+                            invitation,
+                            &caller,
+                            &mut OsCryptoRng,
+                        )
+                    };
+                    let NativeTextRejoinWelcomeStatus::Covered(result) = result.unwrap() else {
+                        panic!("the exact covered delivery enters one Welcome");
+                    };
+                    assert_eq!(result.request_digest, receipt.request_digest);
+                    assert_eq!(result.epoch, 3);
+                    assert_eq!(
+                        reopened
+                            .cover_rejoin_welcome(&local_ui, invitation, &caller, &mut NeverRng)
+                            .unwrap(),
+                        NativeTextRejoinWelcomeStatus::Covered(result),
+                    );
+                    assert_eq!(reopened.removal_data().unwrap(), Some(proof));
+                    Some(result)
+                } else {
+                    None
+                };
+                let prefix_path =
+                    member_path.join("chat-critical-namespaces.rejoin-initial-prefix.bin");
+                let covered_prefix = if matches!(
+                    scenario,
+                    MembershipAfterRemove::RejoinPrefix | MembershipAfterRemove::RejoinIndex,
+                ) || scenario.activates_replacement()
+                {
+                    let result = reopened
+                        .cover_rejoin_prefix(&local_ui, invitation, &caller, &mut OsCryptoRng)
+                        .unwrap()
+                        .unwrap();
+                    let (head, active, epoch) = result.registration.selected_data();
+                    assert_eq!(epoch, 3);
+                    assert_eq!(head, welcome.unwrap().header);
+                    assert_ne!(active, proof.1);
+                    let original = std::fs::read(&prefix_path).unwrap();
+                    let saved_file = prefix_path.with_extension("prefix-role-for-test");
+                    std::fs::rename(&prefix_path, &saved_file).unwrap();
+                    std::fs::write(&prefix_path, &original).unwrap();
+                    assert!(reopened
+                        .cover_rejoin_prefix(&local_ui, invitation, &caller, &mut NeverRng)
+                        .is_err());
+                    std::fs::remove_file(&prefix_path).unwrap();
+                    std::fs::rename(saved_file, &prefix_path).unwrap();
+                    let same = reopened
+                        .cover_rejoin_prefix(&local_ui, invitation, &caller, &mut NeverRng)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(same.history_fingerprint, result.history_fingerprint);
+                    assert_eq!(reopened.removal_data().unwrap(), Some(proof));
+                    Some((result, original))
+                } else {
+                    None
+                };
+                let index_path =
+                    member_path.join("chat-critical-namespaces.rejoin-native-index.bin");
+                let covered_index = if scenario == MembershipAfterRemove::RejoinIndex
+                    || scenario.activates_replacement()
+                {
+                    let installed = reopened
+                        .cover_rejoin_index(&local_ui, invitation, &caller, &mut OsCryptoRng)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        installed.prefix_fingerprint,
+                        covered_prefix.as_ref().unwrap().0.history_fingerprint,
+                    );
+                    let retired_id = joined["server"]
+                        .as_u64()
+                        .or_else(|| joined["server"].as_str()?.parse().ok())
+                        .expect("the original join returns a numeric native row");
+                    assert!(installed.row.id > retired_id);
+                    let raw = std::fs::read(&index_path).unwrap();
+                    let held = index_path.with_extension("held-index-for-test");
+                    std::fs::rename(&index_path, &held).unwrap();
+                    std::fs::write(&index_path, &raw).unwrap();
+                    assert!(reopened
+                        .cover_rejoin_index(&local_ui, invitation, &caller, &mut NeverRng)
+                        .is_err());
+                    std::fs::remove_file(&index_path).unwrap();
+                    std::fs::rename(&held, &index_path).unwrap();
+                    assert_eq!(
+                        reopened
+                            .cover_rejoin_index(&local_ui, invitation, &caller, &mut NeverRng)
+                            .unwrap(),
+                        Some(installed),
+                    );
+                    assert_eq!(reopened.removal_data().unwrap(), Some(proof));
+                    Some((installed, raw))
+                } else {
+                    None
+                };
+                drop((local_ui, ui, candidate, reopened));
+                wait_for_original_vault().await;
+
+                let (mut cold, ui_budget) = open_retired_with_ui(atoms(), covered_index.is_some());
+                timeout(Duration::from_secs(10), async {
+                    while cold.removal_data().unwrap().is_none() {
+                        SystemClock.sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut capture = cold
+                    .prepare_rejoin_ui(3, ui_budget.prepare().unwrap())
+                    .finish()
+                    .unwrap();
+                let ui = cold.admit_rejoin_ui(&mut capture).unwrap();
+                if let Some((expected, raw)) = covered_index {
+                    let half = &raw[..raw.len() / 2];
+                    std::fs::write(&index_path, half).unwrap();
+                    assert!(cold
+                        .recover_rejoin_index(&ui, &caller, &mut NeverRng)
+                        .is_err());
+                    assert_eq!(std::fs::read(&index_path).unwrap(), half);
+                    std::fs::write(&index_path, &raw).unwrap();
+
+                    let prefix = prefix_path.with_extension("held-prefix-for-test");
+                    std::fs::rename(&prefix_path, &prefix).unwrap();
+                    assert!(cold
+                        .recover_rejoin_index(&ui, &caller, &mut NeverRng)
+                        .is_err());
+                    assert!(!prefix_path.exists());
+                    assert_eq!(std::fs::read(&index_path).unwrap(), raw);
+                    std::fs::rename(&prefix, &prefix_path).unwrap();
+
+                    assert_eq!(
+                        cold.recover_rejoin_index(&ui, &caller, &mut NeverRng)
+                            .unwrap(),
+                        Some(expected),
+                    );
+                    assert_eq!(
+                        cold.recover_rejoin_index(&ui, &caller, &mut NeverRng)
+                            .unwrap(),
+                        Some(expected),
+                    );
+                    assert_eq!(cold.removal_data().unwrap(), Some(proof));
+                    assert_eq!(std::fs::read(&index_path).unwrap(), raw);
+                    drop((ui, capture, cold));
+                    wait_for_original_vault().await;
+                    if let Some(proof) = &rejoin_archive {
+                        let state = founder.state::<AppState>();
+                        let close = register_vault_close(&state).await.unwrap();
+                        sources::close_server_rows(&state, &SystemClock)
+                            .await
+                            .unwrap();
+                        drop((close, state));
+                        verify_rejoined_archive_offline(
+                            &member_path,
+                            old_port.get(),
+                            expected.row.id,
+                            proof,
+                        )
+                        .await;
+                        return;
+                    }
+                    if scenario.activates_replacement() {
+                        // Put back the real pre-ID9 catalog and park the three
+                        // original Remove files. A2's surviving Index must
+                        // prevent this partial rollback from restoring A1.
+                        let name = selector.file_name().unwrap().to_str().unwrap();
+                        let roles = [
+                            selector.clone(),
+                            selector.with_file_name(
+                                name.replace("joined-member-selected", "joined-member-add"),
+                            ),
+                            selector.with_file_name(
+                                name.replace("joined-member-selected", "joined-member-header")
+                                    .replace(".2.bin", ".2.first.bin"),
+                            ),
+                        ];
+                        let parked = roles
+                            .each_ref()
+                            .map(|role| role.with_extension("rollback-for-test"));
+                        for (role, saved) in roles.iter().zip(&parked) {
+                            std::fs::rename(role, saved).unwrap();
+                        }
+                        std::fs::write(&catalog, &before).unwrap();
+                        assert_eq!(
+                            removed_response(member_path.clone()).await,
+                            serde_json::json!("Could not unlock the existing Chat V2 vault."),
+                        );
+                        wait_for_original_vault().await;
+                        assert_eq!(std::fs::read(&index_path).unwrap(), raw);
+                        std::fs::write(&catalog, &bytes).unwrap();
+                        for (role, saved) in roles.iter().zip(&parked) {
+                            std::fs::rename(saved, role).unwrap();
+                        }
+                        let intervening = if scenario == MembershipAfterRemove::RejoinLinkedAfterAdd
+                        {
+                            let before = covered_prefix.as_ref().unwrap().0.registration;
+                            let addition = select_intervening_rejoin_add(
+                                (&member_path, root.path().join("newcomer")),
+                                (&main, &founder_queue, &found),
+                                (expected.row.id, before, &replacement_bytes),
+                            )
+                            .await;
+                            wait_for_original_vault().await;
+                            Some(addition)
+                        } else {
+                            None
+                        };
+                        let mut review = if linked_review {
+                            Some(
+                                prepare_linked_review_fixture(
+                                    &member_path,
+                                    &caller,
+                                    scenario == MembershipAfterRemove::RejoinLinkedStage,
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
+                        check_active_rejoin(
+                            member_path.clone(),
+                            old_port.get(),
+                            (&main, &founder_queue, &found),
+                            (&joined, Some(expected.row.id), &replacement_bytes),
+                            (
+                                linked_review,
+                                review.as_mut().and_then(|prepared| prepared.staged.take()),
+                            ),
+                            intervening.as_ref(),
+                        )
+                        .await;
+                        if let Some(addition) = intervening {
+                            addition.require_exact_files();
+                        }
+                        if let Some(review) = review {
+                            for (path, bytes) in review.fixed {
+                                assert_eq!(std::fs::read(path).unwrap(), bytes);
+                            }
+                        }
+                    }
+                    return;
+                }
+                let replay = cold
+                    .cover_rejoin_pending(
+                        &ui,
+                        (&replacement, token, u64::MAX),
+                        &caller,
+                        &mut NeverRng,
+                    )
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(replay.request_digest, saved.request_digest);
+                if welcome.is_some() {
+                    let backup = original_received.with_extension("missing-received-for-test");
+                    let sdk =
+                        member_path.join("chat-critical-namespaces.rejoin-welcome-attempt.bin");
+                    let outcome = member_path.join("chat-critical-namespaces.rejoin-outcome.bin");
+                    let before = (
+                        std::fs::read(&sdk).unwrap(),
+                        std::fs::read(&outcome).unwrap(),
+                    );
+                    std::fs::rename(&original_received, &backup).unwrap();
+                    assert!(cold
+                        .recover_rejoin_received(&ui, invitation, &caller, &mut NeverRng)
+                        .is_err());
+                    assert!(!original_received.exists());
+                    assert_eq!(std::fs::read(sdk).unwrap(), before.0);
+                    assert_eq!(std::fs::read(outcome).unwrap(), before.1);
+                    std::fs::rename(&backup, &original_received).unwrap();
+                }
+                let partial = &raw[..raw.len() / 2];
+                std::fs::write(&original_received, partial).unwrap();
+                assert!(cold
+                    .recover_rejoin_received(&ui, invitation, &caller, &mut NeverRng)
+                    .is_err());
+                assert_eq!(std::fs::read(&original_received).unwrap(), partial);
+                std::fs::write(&original_received, &raw).unwrap();
+                assert_eq!(
+                    cold.recover_rejoin_received(&ui, invitation, &caller, &mut NeverRng)
+                        .unwrap(),
+                    Some(receipt),
+                );
+                assert_eq!(std::fs::read(&original_received).unwrap(), raw);
+                assert_eq!(cold.removal_data().unwrap(), Some(proof));
+                if let Some(result) = welcome {
+                    assert_eq!(
+                        cold.recover_rejoin_welcome(&ui, invitation, &caller, &mut NeverRng)
+                            .unwrap(),
+                        NativeTextRejoinWelcomeStatus::Covered(result),
+                    );
+                    assert_eq!(cold.removal_data().unwrap(), Some(proof));
+                }
+                if let Some((covered, original)) = covered_prefix {
+                    let partial = &original[..original.len() / 2];
+                    std::fs::write(&prefix_path, partial).unwrap();
+                    assert!(cold
+                        .cover_rejoin_prefix(&ui, invitation, &caller, &mut NeverRng)
+                        .is_err());
+                    assert_eq!(std::fs::read(&prefix_path).unwrap(), partial);
+                    std::fs::write(&prefix_path, &original).unwrap();
+                    let recovered = cold
+                        .cover_rejoin_prefix(&ui, invitation, &caller, &mut NeverRng)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(recovered.registration, covered.registration);
+                    assert_eq!(recovered.history_fingerprint, covered.history_fingerprint);
+                    assert_eq!(std::fs::read(&prefix_path).unwrap(), original);
+                }
+                drop((ui, capture, cold));
+                wait_for_original_vault().await;
+
+                if scenario == MembershipAfterRemove::RejoinWelcome {
+                    let sdk_attempt =
+                        member_path.join("chat-critical-namespaces.rejoin-welcome-attempt.bin");
+                    let sdk_outcome =
+                        member_path.join("chat-critical-namespaces.rejoin-outcome.bin");
+                    let attempt_frame = std::fs::read(&sdk_attempt).unwrap();
+                    let held_outcome = sdk_outcome.with_extension("held-outcome-for-test");
+                    std::fs::rename(&sdk_outcome, &held_outcome).unwrap();
+                    let (mut held, paid) = open();
+                    timeout(Duration::from_secs(10), async {
+                        while held.removal_data().unwrap().is_none() {
+                            SystemClock.sleep(Duration::from_millis(10)).await;
+                        }
+                    })
+                    .await
+                    .unwrap();
+                    let mut capture = held
+                        .prepare_rejoin_ui(3, paid.prepare().unwrap())
+                        .finish()
+                        .unwrap();
+                    let ui = held.admit_rejoin_ui(&mut capture).unwrap();
+                    held.cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(
+                        held.recover_rejoin_received(&ui, invitation, &caller, &mut NeverRng)
+                            .unwrap(),
+                        Some(receipt),
+                    );
+                    assert_eq!(
+                        held.recover_rejoin_welcome(&ui, invitation, &caller, &mut NeverRng)
+                            .unwrap(),
+                        NativeTextRejoinWelcomeStatus::Held,
+                    );
+                    assert_eq!(std::fs::read(&sdk_attempt).unwrap(), attempt_frame);
+                    assert!(!sdk_outcome.exists());
+                    std::fs::rename(&held_outcome, &sdk_outcome).unwrap();
+                    drop((ui, capture, held));
+                    wait_for_original_vault().await;
+                }
+
+                let held_attempt = attempt.with_extension("rejoin-attempt-held-for-test");
+                let held_pending = pending.with_extension("rejoin-pending-held-for-test");
+                std::fs::rename(&attempt, &held_attempt).unwrap();
+                std::fs::rename(&pending, &held_pending).unwrap();
+                let (mut orphaned, ui_budget) = open();
+                timeout(Duration::from_secs(10), async {
+                    while orphaned.removal_data().unwrap().is_none() {
+                        SystemClock.sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                let mut capture = orphaned
+                    .prepare_rejoin_ui(3, ui_budget.prepare().unwrap())
+                    .finish()
+                    .unwrap();
+                let ui = orphaned.admit_rejoin_ui(&mut capture).unwrap();
+                assert!(orphaned
+                    .cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+                    .is_err());
+                assert!(!attempt.exists() && !pending.exists());
+                assert_eq!(std::fs::read(&original_received).unwrap(), raw);
+                std::fs::rename(&held_attempt, &attempt).unwrap();
+                std::fs::rename(&held_pending, &pending).unwrap();
+                assert_eq!(
+                    orphaned
+                        .cover_rejoin_pending(&ui, inputs, &caller, &mut NeverRng)
+                        .unwrap()
+                        .unwrap()
+                        .request_digest,
+                    saved.request_digest,
+                );
+                drop((ui, capture, orphaned));
+            } else {
+                lock.store(true, Ordering::SeqCst);
+                assert!(!delivery.is_for_original_cached(&reopened));
+                drop((delivery, local_ui, ui, candidate, reopened));
+            }
+            wait_for_original_vault().await;
+            let founder_state = founder.state::<AppState>();
+            let close = register_vault_close(&founder_state).await.unwrap();
+            sources::close_server_rows(&founder_state, &SystemClock)
+                .await
+                .unwrap();
+            drop((close, founder_state));
+            return;
+        }
+        drop((ui, candidate, reopened));
+        wait_for_original_vault().await;
+    }
+
+    // The selected Remove is already on disk. A different application
+    // instance must use the original founder identity to mint its next invite.
+    let founder_state = founder.state::<AppState>();
+    let close = register_vault_close(&founder_state).await.unwrap();
+    sources::close_server_rows(&founder_state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, founder_state));
+    drop((main, founder));
+
+    let mint_args =
+        serde_json::json!({"server": found["server"], "expectedContext": found["context"]});
+    let (reopened, main, queue) = app(founder_path.clone(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    let review_marker = founder_path.join("chat-critical-namespaces.review-hold.marker");
+    let review_cover =
+        std::fs::read(&review_marker).expect("cold founder provisions review storage");
+    assert_eq!(review_cover.len(), 32);
+    let decision_marker = founder_path.join("chat-critical-namespaces.review-decision.marker");
+    let decision_head = founder_path
+        .join("chat-v2-review-decisions")
+        .join("head.current");
+    let review_catalog = founder_path.join("chat-critical-namespaces.bin");
+    let decision_cover = std::fs::read(&decision_marker).expect("startup covers both declarations");
+    let decision_empty = std::fs::read(&decision_head).expect("startup covers the empty head");
+    assert_eq!(decision_cover.len(), 32);
+    assert_eq!(decision_empty.len(), 32);
+    let selected_catalog = std::fs::read(&review_catalog).unwrap();
+    let mut held = serde_json::json!({
+        "server": found["server"], "channel": found["channel"], "expectedContext": found["context"],
+        "heldAfter": null, "limit": 2,
+    });
+    let empty = command_value_after_busy(
+        &main,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        held.clone(),
+    )
+    .await;
+    assert_eq!(
+        empty,
+        serde_json::json!({
+            "backend": "text-v2", "scope": "selected-held-posts", "items": [],
+            "next": null, "unavailable": 0,
+        })
+    );
+    held["heldAfter"] = serde_json::json!("93".repeat(32));
+    refused(command_after_busy(&main, &queue, "get_message_page", history::BUSY, held).await);
+    if let Some(history) = &retained_history {
+        check_retained_removal_history(&main, &queue, &found, history).await;
+        check_reply_to_removed_author(&main, &queue, &found, &history.visible, 92).await;
+    }
+    async fn mint(
+        window: &tauri::WebviewWindow<MockRuntime>,
+        queue: &Queue,
+        args: &serde_json::Value,
+    ) -> serde_json::Value {
+        command_value_after_busy(
+            window,
+            queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            args.clone(),
+        )
+        .await
+    }
+    let cold = mint(&main, &queue, &mint_args).await;
+    let warm_bytes = hex::decode(invite.as_str().unwrap()).unwrap();
+    let cold_bytes = hex::decode(cold.as_str().unwrap()).unwrap();
+    let warm = NativeTextInvitePacketData::decode(&warm_bytes).unwrap();
+    let next = NativeTextInvitePacketData::decode(&cold_bytes).unwrap();
+    let warm_binding = warm.binding().spec_data();
+    let next_binding = next.binding().spec_data();
+    assert!(next_binding.anchor == warm_binding.anchor);
+    assert_eq!(next_binding.inviter, warm_binding.inviter);
+    assert_ne!(next_binding.nonce, warm_binding.nonce);
+    assert_eq!(next.policy_bytes(), warm.policy_bytes());
+    assert_eq!(next.reservation_bytes(), warm.reservation_bytes());
+    assert_eq!(
+        mint(&main, &queue, &mint_args).await,
+        cold,
+        "same selected parent and token"
+    );
+    let state = reopened.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((main, reopened));
+
+    let (reopened, main, queue) = app(founder_path.clone(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    assert_eq!(
+        mint(&main, &queue, &mint_args).await,
+        cold,
+        "cold replay returns the exact original packet"
+    );
+    assert_eq!(std::fs::read(review_marker).unwrap(), review_cover);
+    assert_eq!(std::fs::read(decision_marker).unwrap(), decision_cover);
+    assert_eq!(std::fs::read(decision_head).unwrap(), decision_empty);
+    assert_eq!(std::fs::read(review_catalog).unwrap(), selected_catalog);
+    if join_after_restart {
+        fn archive_paths(dir: &std::path::Path) -> std::collections::BTreeSet<std::path::PathBuf> {
+            std::fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|name| name.to_str())
+                        .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+                })
+                .collect()
+        }
+
+        fn group_directory(dir: &std::path::Path, depth: usize) -> Option<std::path::PathBuf> {
+            assert!(depth < 12, "isolated fixture tree");
+            if dir.join("text.add.response.v2").is_file() && dir.join("head.bin").is_file() {
+                return Some(dir.to_owned());
+            }
+            std::fs::read_dir(dir).unwrap().find_map(|entry| {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_dir() {
+                    group_directory(&entry.path(), depth + 1)
+                } else {
+                    None
+                }
+            })
+        }
+        let before = if repair_staged_add {
+            use catcoms_storage::kept::session_id;
+            let directory = group_directory(&founder_path, 0).expect("governed founder directory");
+            let head = directory.join("head.bin");
+            let parent_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+            let archives = archive_paths(&directory);
+            Some((
+                directory,
+                std::fs::read(&head).unwrap(),
+                parent_id,
+                archives,
+            ))
+        } else {
+            None
+        };
+        let successor_path = root.path().join("successor");
+        let (successor, window, successor_queue) = app(successor_path.clone(), None, true);
+        unlock_current(&successor, &window, &successor_queue).await;
+        let join_args = serde_json::json!({
+            "inviteHex": cold, "approvedHost": "127.0.0.1", "displayName": "Successor",
+            "serverName": "Recovered group", "isDm": false, "allowSwitchboards": false,
+        });
+        let mut original_pending = None;
+        let (reopened, main, queue) = if scenario == MembershipAfterRemove::ReservedAdd {
+            use catcoms_storage::kept::session_id;
+            let directory = group_directory(&founder_path, 0).unwrap();
+            let head = directory.join("head.bin");
+            let parent = std::fs::read(&head).unwrap();
+            let id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+            let state = reopened.state::<AppState>();
+            let probe = Arc::new(FirstJoinRefusalProbe {
+                cut: FirstJoinRefusalCut::LaterReserved,
+                reached: Notify::new(),
+            });
+            *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+            let rejected = command_after_busy(
+                &window,
+                &successor_queue,
+                "join_server",
+                joining::BUSY,
+                join_args.clone(),
+            )
+            .await;
+            refused(rejected);
+            timeout(Duration::from_secs(5), probe.reached.notified())
+                .await
+                .unwrap();
+            let pending = successor_path.join("chat-critical-namespaces.joined-pending.bin");
+            original_pending = Some((pending.clone(), std::fs::read(&pending).unwrap()));
+            let request = std::fs::read_dir(&directory)
+                .unwrap()
+                .find_map(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("text.add.request.v2.next."))
+                        .then(|| entry.path())
+                })
+                .expect("the original later Add reservation request");
+            let suffix = request
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .strip_prefix("text.add.request.v2.next.")
+                .unwrap();
+            let fence = directory.join(format!("text.wal.stage.v1.next.{suffix}"));
+            let entry = directory.join(format!("text.add.sdk-entry.v2.next.{suffix}"));
+            let competing = directory.join(format!("text.remove.sdk-entry.v1.next.{suffix}"));
+            assert!(fence.is_file() && request.is_file() && !entry.exists());
+            let close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            drop((close, state));
+            drop((main, reopened));
+            wait_for_first_add_vault_release(&founder_path).await;
+
+            let exact_fence = std::fs::read(&fence).unwrap();
+            let exact_request = std::fs::read(&request).unwrap();
+            std::fs::write(&competing, []).unwrap();
+            {
+                let (blocked, main, queue) = app(founder_path.clone(), None, true);
+                let unlock = invoke(&main, "1", SECRET);
+                run(&queue).await;
+                refused(unlock.await.unwrap());
+                let state = blocked.state::<AppState>();
+                assert!(state.store.lock().await.is_none());
+                assert!(state.servers.lock().await.is_empty());
+            }
+            assert_eq!(std::fs::read(&fence).unwrap(), exact_fence);
+            assert_eq!(std::fs::read(&request).unwrap(), exact_request);
+            assert_eq!(std::fs::read(&competing).unwrap(), b"");
+            std::fs::remove_file(competing).unwrap();
+            wait_for_first_add_vault_release(&founder_path).await;
+            let (recovered, main, queue) = app(founder_path.clone(), None, true);
+            unlock_current(&recovered, &main, &queue).await;
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                id
+            );
+            assert!(!fence.exists() && !request.exists() && !entry.exists());
+            (recovered, main, queue)
+        } else if let Some((directory, parent, parent_id, prior_archives)) = before {
+            use catcoms_storage::kept::session_id;
+            let state = reopened.state::<AppState>();
+            let probe = Arc::new(FirstJoinRefusalProbe {
+                cut: FirstJoinRefusalCut::Staged {
+                    archive_covered: true,
+                },
+                reached: Notify::new(),
+            });
+            *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+            let rejected = command_after_busy(
+                &window,
+                &successor_queue,
+                "join_server",
+                joining::BUSY,
+                join_args.clone(),
+            )
+            .await;
+            refused(rejected);
+            timeout(Duration::from_secs(5), probe.reached.notified())
+                .await
+                .unwrap();
+
+            let pending = successor_path.join("chat-critical-namespaces.joined-pending.bin");
+            original_pending = Some((pending.clone(), std::fs::read(&pending).unwrap()));
+            let close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            drop((close, state));
+            drop((main, reopened));
+            wait_for_first_add_vault_release(&founder_path).await;
+
+            let head = directory.join("head.bin");
+            let response = std::fs::read_dir(&directory)
+                .unwrap()
+                .find_map(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| name.starts_with("text.add.response.v2.next."))
+                        .then(|| entry.path())
+                })
+                .expect("the original covered later Add response");
+            let name = response.file_name().unwrap().to_str().unwrap();
+            let stage =
+                directory.join(name.replacen("text.add.response.v2", "text.add.head-stage.v2", 1));
+            let child = std::fs::read(&stage).unwrap();
+            let staged_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+            let archives = archive_paths(&directory);
+            let created: Vec<_> = archives.difference(&prior_archives).collect();
+            assert_eq!(created.len(), 1, "the exact later Add archive");
+            let archive = created[0];
+            let archived = std::fs::read(archive).unwrap();
+            let archive_id = session_id(&std::fs::File::open(archive).unwrap()).unwrap();
+            assert_ne!(child, parent);
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                parent_id
+            );
+            let parked = response.with_extension("held-response");
+            std::fs::rename(&response, &parked).unwrap();
+            {
+                let (blocked, main, queue) = app(founder_path.clone(), None, true);
+                let reply = invoke(&main, "1", SECRET);
+                run(&queue).await;
+                refused(reply.await.unwrap());
+                let state = blocked.state::<AppState>();
+                assert!(state.store.lock().await.is_none());
+                assert!(state.servers.lock().await.is_empty());
+            }
+            wait_for_first_add_vault_release(&founder_path).await;
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert_eq!(
+                session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                parent_id
+            );
+            assert_eq!(std::fs::read(&stage).unwrap(), child);
+            assert_eq!(
+                session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+                staged_id
+            );
+            assert!(!response.exists());
+            std::fs::rename(parked, &response).unwrap();
+            let original_response = std::fs::read(&response).unwrap();
+            let copy =
+                directory.join(name.replacen("text.add.response.v2", "text.add.output-pair.v1", 1));
+            let raw =
+                directory.join(name.replacen("text.add.response.v2", "text.add.raw-welcome.v2", 1));
+            let original_raw = std::fs::read(&raw).unwrap();
+            let raw_identity = session_id(&std::fs::File::open(&raw).unwrap()).unwrap();
+            let mut copy_identity = None;
+            let mut response_identity = None;
+            if matches!(
+                scenario,
+                MembershipAfterRemove::ResponseOnlyAdd
+                    | MembershipAfterRemove::RawWelcomeAdd
+                    | MembershipAfterRemove::PartialResponseAdd
+            ) {
+                // Recreate a cut before either canonical output.
+                std::fs::remove_file(&stage).unwrap();
+                std::fs::remove_file(archive).unwrap();
+                assert!(!copy.exists());
+                if scenario == MembershipAfterRemove::RawWelcomeAdd {
+                    std::fs::remove_file(&response).unwrap();
+                    let mut damaged = original_raw.clone();
+                    let last = damaged.last_mut().unwrap();
+                    *last ^= 1;
+                    std::fs::write(&raw, &damaged).unwrap();
+                    assert_cold_founder_startup_refused(&founder_path).await;
+                    assert_eq!(std::fs::read(&head).unwrap(), parent);
+                    assert_eq!(std::fs::read(&raw).unwrap(), damaged);
+                    assert!(!copy.exists() && !stage.exists() && !response.exists());
+                    std::fs::write(&raw, &original_raw).unwrap();
+                } else if scenario == MembershipAfterRemove::PartialResponseAdd {
+                    let mut pair = child.clone();
+                    pair.extend_from_slice(&archived);
+                    std::fs::write(&copy, &pair).unwrap();
+                    let prefix = &original_response[..original_response.len() / 2];
+                    let mut conflicting = prefix.to_vec();
+                    conflicting[0] ^= 1;
+                    std::fs::write(&response, &conflicting).unwrap();
+                    let hold_response =
+                        session_id(&std::fs::File::open(&response).unwrap()).unwrap();
+                    let hold_copy = session_id(&std::fs::File::open(&copy).unwrap()).unwrap();
+                    assert_cold_founder_startup_refused(&founder_path).await;
+                    assert_eq!(std::fs::read(&head).unwrap(), parent);
+                    assert_eq!(std::fs::read(&response).unwrap(), conflicting);
+                    assert_eq!(std::fs::read(&copy).unwrap(), pair);
+                    assert!(!stage.exists() && !archive.exists());
+                    std::fs::write(&response, prefix).unwrap();
+                    response_identity = Some(hold_response);
+                    copy_identity = Some(hold_copy);
+                }
+            } else if scenario == MembershipAfterRemove::PartialOutputsAdd {
+                // The copy had already been covered. Both named outputs
+                // must be finished from its exact prefixes after reopen.
+                let mut pair = child.clone();
+                pair.extend_from_slice(&archived);
+                std::fs::write(&copy, &pair).unwrap();
+                std::fs::write(&stage, &child[..child.len() / 2]).unwrap();
+                let mut bad_prefix = archived[..archived.len() / 2].to_vec();
+                bad_prefix[0] ^= 1;
+                std::fs::write(archive, &bad_prefix).unwrap();
+                {
+                    let (blocked, main, queue) = app(founder_path.clone(), None, true);
+                    let reply = invoke(&main, "1", SECRET);
+                    run(&queue).await;
+                    refused(reply.await.unwrap());
+                    let state = blocked.state::<AppState>();
+                    assert!(state.store.lock().await.is_none());
+                    assert!(state.servers.lock().await.is_empty());
+                }
+                wait_for_first_add_vault_release(&founder_path).await;
+                assert_eq!(std::fs::read(&head).unwrap(), parent);
+                assert_eq!(std::fs::read(&stage).unwrap(), &child[..child.len() / 2]);
+                assert_eq!(std::fs::read(archive).unwrap(), bad_prefix);
+                assert_eq!(std::fs::read(&copy).unwrap(), pair);
+                std::fs::write(archive, &archived[..archived.len() / 2]).unwrap();
+                copy_identity = Some(session_id(&std::fs::File::open(&copy).unwrap()).unwrap());
+            }
+
+            let (recovered, main, queue) = app(founder_path.clone(), None, true);
+            unlock_current(&recovered, &main, &queue).await;
+            assert!(!stage.exists());
+            let covered = std::fs::read(&response).unwrap();
+            if scenario == MembershipAfterRemove::RawWelcomeAdd {
+                assert_eq!(covered.len(), original_response.len());
+            } else {
+                assert_eq!(covered, original_response);
+            }
+            assert_eq!(std::fs::read(&raw).unwrap(), original_raw);
+            assert_eq!(
+                session_id(&std::fs::File::open(&raw).unwrap()).unwrap(),
+                raw_identity
+            );
+            if matches!(
+                scenario,
+                MembershipAfterRemove::ResponseOnlyAdd | MembershipAfterRemove::RawWelcomeAdd
+            ) {
+                assert!(copy.is_file());
+                assert_ne!(std::fs::read(&head).unwrap(), parent);
+            } else {
+                assert_eq!(std::fs::read(&head).unwrap(), child);
+                assert_eq!(std::fs::read(archive).unwrap(), archived);
+                if let Some(original) = copy_identity {
+                    assert_eq!(
+                        session_id(&std::fs::File::open(&copy).unwrap()).unwrap(),
+                        original
+                    );
+                }
+                if let Some(original) = response_identity {
+                    assert_eq!(
+                        session_id(&std::fs::File::open(&response).unwrap()).unwrap(),
+                        original
+                    );
+                } else {
+                    assert_eq!(
+                        session_id(&std::fs::File::open(archive).unwrap()).unwrap(),
+                        archive_id
+                    );
+                    assert_eq!(
+                        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+                        staged_id
+                    );
+                }
+            }
+            (recovered, main, queue)
+        } else {
+            (reopened, main, queue)
+        };
+        let request = invite_command(&window, "join_server", join_args);
+        timeout(Duration::from_secs(45), run(&successor_queue))
+            .await
+            .expect("the fresh Add runs over the recovered founder TCP listener");
+        let joined = found_value(request.await.unwrap());
+        assert!(joined["server"].is_number());
+        if let Some((pending, original)) = original_pending {
+            assert_eq!(std::fs::read(pending).unwrap(), original);
+        }
+        let new_roster = command_value_after_busy(
+            &main,
+            &queue,
+            "get_native_chat_members",
+            membership::BUSY,
+            mint_args.clone(),
+        )
+        .await;
+        let live = new_roster["members"].as_array().unwrap();
+        assert_eq!(live.len(), 2, "founder and the new Admission only");
+        assert!(live
+            .iter()
+            .all(|entry| entry["admission"] != admission["admission"]));
+        let new_admission = live
+            .iter()
+            .find(|member| member["founder"] == false)
+            .unwrap();
+
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, reopened));
+        let (reopened, main, queue) = app(founder_path.clone(), None, true);
+        unlock_current(&reopened, &main, &queue).await;
+        let cold_roster = command_value_after_busy(
+            &main,
+            &queue,
+            "get_native_chat_members",
+            membership::BUSY,
+            mint_args.clone(),
+        )
+        .await;
+        assert!(cold_roster["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["admission"] == new_admission["admission"]));
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, reopened));
+        let state = successor.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((window, successor));
+        return;
+    }
+    let state = reopened.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop((close, state));
+    drop((main, reopened));
+
+    fn find_selected_invite_raw(dir: &std::path::Path, depth: u8) -> Option<std::path::PathBuf> {
+        assert!(depth < 12, "bounded isolated fixture tree");
+        std::fs::read_dir(dir).unwrap().find_map(|entry| {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                find_selected_invite_raw(&entry.path(), depth + 1)
+            } else if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("invite.raw.v2.")
+            {
+                Some(entry.path())
+            } else {
+                None
+            }
+        })
+    }
+    let raw = find_selected_invite_raw(&founder_path, 0).unwrap();
+    let name = raw.file_name().unwrap().to_str().unwrap();
+    let attempt = raw.with_file_name(name.replacen(".raw.", ".attempt.", 1));
+    let intent = raw.with_file_name(name.replacen(".raw.", ".intent.", 1));
+    let snapshot = [
+        std::fs::read(&intent).unwrap(),
+        std::fs::read(&attempt).unwrap(),
+    ];
+    let original = std::fs::read(&raw).unwrap();
+    let torn = &original[..original.len() - 1];
+    std::fs::write(&raw, torn).unwrap();
+
+    let (reopened, main, queue) = app(founder_path.clone(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    let invalid = command_after_busy(
+        &main,
+        &queue,
+        "mint_invite_fresh",
+        invite_mint::BUSY,
+        mint_args.clone(),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = invalid else {
+        panic!("a new process published through a torn raw signature");
+    };
+    assert_eq!(error.0, serde_json::json!(invite_mint::FAILED));
+    assert_eq!(std::fs::read(&raw).unwrap(), torn);
+    assert_eq!(
+        [
+            std::fs::read(intent).unwrap(),
+            std::fs::read(attempt).unwrap()
+        ],
+        snapshot
+    );
+
+    #[cfg(any(windows, target_os = "linux"))]
+    if let Some(history) = retained_history {
+        // Undo the invite fault and start the Leave case from a fresh
+        // mount that can again reproduce the original invite.
+        std::fs::write(&raw, &original).unwrap();
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, reopened));
+        let (reopened, main, queue) = app(founder_path.clone(), None, true);
+        unlock_current(&reopened, &main, &queue).await;
+        assert_eq!(mint(&main, &queue, &mint_args).await, cold);
+        // The selected history was built from real member signatures
+        // over TCP, including the exact Edit and Delete.
+        let audit = command_value_after_busy(
+            &main,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            removal_history_args(
+                &found,
+                serde_json::json!({"auditAction":history.visible,"auditAfter":null,"limit":8}),
+            ),
+        )
+        .await;
+        let original_and_edit = audit["items"].as_array().unwrap();
+        assert_eq!(original_and_edit.len(), 2);
+        for action in [&history.visible, &history.selected_edit] {
+            assert!(original_and_edit.iter().any(|row| &row["action"] == action));
+        }
+        let left = command_after_busy(
+            &main,
+            &queue,
+            departure::COMMAND,
+            departure::BUSY,
+            serde_json::json!({
+                "server": found["server"], "expectedContext": found["context"],
+            }),
+        )
+        .await;
+        assert_eq!(found_value(left), serde_json::Value::Null);
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, reopened));
+
+        let archive_directory = founder_path.join("chat-v2-received-history");
+        let archive_bytes = || {
+            std::fs::read_dir(&archive_directory)
+                .unwrap()
+                .map(|entry| {
+                    let entry = entry.unwrap();
+                    assert!(entry.file_type().unwrap().is_file());
+                    (entry.file_name(), std::fs::read(entry.path()).unwrap())
+                })
+                .collect::<std::collections::BTreeMap<_, _>>()
+        };
+        let before = archive_bytes();
+        let (archive, window, queue) = app(founder_path.clone(), None, true);
+        let state = archive.state::<AppState>();
+        let generation = state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string();
+        let open = invite_command(
+            &window,
+            archive::COMMANDS[0],
+            serde_json::json!({
+                "passphrase": SECRET, "expectedUiGeneration": generation,
+            }),
+        );
+        run(&queue).await;
+        assert_eq!(found_value(open.await.unwrap())["canAudit"], true);
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+        for (target, records) in [
+            (history.visible, audit["items"].clone()),
+            (history.deleted, history.deleted_audit),
+        ] {
+            let read = invite_command(
+                &window,
+                archive::COMMANDS[1],
+                serde_json::json!({
+                    "target": target, "after":null, "expectedUiGeneration": generation,
+                }),
+            );
+            run(&queue).await;
+            let page = found_value(read.await.unwrap());
+            assert_eq!(page["target"], target);
+            assert_eq!(page["items"], records);
+        }
+        assert!(lock_session_outcome_inner(&state, None)
+            .await
+            .continuity_error
+            .is_none());
+        catcoms_storage::acquire_vault_session(&founder_path).unwrap();
+        assert_eq!(archive_bytes(), before);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1628,6 +5760,71 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     let member_state = member.state::<AppState>();
     let workers = assert_joined_connected_workers(&member_state, member_id).await;
     let member_generation = member_state.ui_session_generation.load(Ordering::SeqCst);
+    let action_id = |text| ActionId::from_bytes(membership::decode_exact_hex(text).unwrap());
+    let holder_selected = async |action, expected_target, phase: &str| {
+        let work = joined_work(&member_state, member_id).await;
+        let caller = keep_session::current(&member_state, member_generation).unwrap();
+        timeout(Duration::from_secs(15), async {
+            loop {
+                let result = {
+                    let _permit = work.foreground(caller.clone()).await.unwrap();
+                    let (prepared, selection, channel, scope) =
+                        capture_joined_worker(&member_state, member_id, member_generation).await;
+                    prepared.selected_archive_target_data(&selection, channel, action, &scope)
+                };
+                if result == Ok(Some(expected_target)) {
+                    break;
+                }
+                SystemClock.sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("the holder did not select the founder {phase} before the Add"));
+    };
+    // The eventual recipient is still outside the group. Only the existing
+    // joined member can select these publisher originals before the Add.
+    let offline = command_value_after_busy(
+        &main,
+        &founder_queue,
+        "send_message",
+        sending::BUSY,
+        serde_json::json!({"server": found["server"], "channel": found["channel"],
+            "expectedContext": found["context"], "retryToken": hex::encode([81; 32]),
+            "text": "From the later offline founder", "replyTo": null}),
+    )
+    .await;
+    assert_eq!(offline["disposition"], "saved-local");
+    let offline_message = offline["message_id"].as_str().unwrap().to_owned();
+    let offline_id = action_id(&offline_message);
+    holder_selected(offline_id, offline_id, "Create").await;
+    let offline_edited = command_value_after_busy(
+        &main,
+        &founder_queue,
+        "edit_message",
+        sending::BUSY,
+        serde_json::json!({"server": found["server"], "channel": found["channel"],
+            "expectedContext": found["context"], "retryToken": hex::encode([82; 32]),
+            "messageId": offline_message, "expectedRevision": offline_message,
+            "text": "Changed by the later offline founder"}),
+    )
+    .await;
+    assert_eq!(offline_edited["disposition"], "saved-local");
+    let offline_edit = offline_edited["message_id"].as_str().unwrap();
+    let offline_edit_id = action_id(offline_edit);
+    holder_selected(offline_edit_id, offline_id, "Edit").await;
+    let offline_deleted = command_value_after_busy(
+        &main,
+        &founder_queue,
+        "delete_message",
+        sending::BUSY,
+        serde_json::json!({"server": found["server"], "channel": found["channel"],
+            "expectedContext": found["context"], "retryToken": hex::encode([83; 32]),
+            "messageId": offline_message, "expectedRevision": offline_edit}),
+    )
+    .await;
+    assert_eq!(offline_deleted["disposition"], "saved-local");
+    let offline_delete = action_id(offline_deleted["message_id"].as_str().unwrap());
+    holder_selected(offline_delete, offline_id, "Delete").await;
     let reopen = AdmissionBarrier::new();
     *member_state
         .native_text
@@ -1710,7 +5907,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         "connect_native_chat_contact",
         membership::BUSY,
         serde_json::json!({"server": new_row["server"], "expectedContext": new_row["context"],
-            "contact": contact, "approvedHost": "127.0.0.1"}),
+            "contact": contact, "approvedHost": "127.0.0.1", "remember": true}),
     )
     .await;
     assert!(connect.is_null());
@@ -1795,17 +5992,702 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         &workers.upgrade().unwrap(),
         &joined_work(&member_state, member_id).await
     ));
+    let reverse_contact = command_value_after_busy(
+        &new_window,
+        &new_queue,
+        "share_native_chat_contact",
+        membership::BUSY,
+        serde_json::json!({"server": new_row["server"], "expectedContext": new_row["context"]}),
+    )
+    .await;
+    let connect_input = |remember| {
+        serde_json::json!({"server": joined["server"], "expectedContext": joined["context"],
+            "contact": reverse_contact, "approvedHost": "127.0.0.1", "remember": remember})
+    };
+    let probe = MembershipReplyProbe::new();
+    *member_state.native_text.connect_reply_probe.lock().unwrap() = Some(probe.clone());
+    let reverse = command_value_after_busy(
+        &member_window,
+        &member_queue,
+        "connect_native_chat_contact",
+        membership::BUSY,
+        connect_input(true),
+    );
+    let contend = async {
+        probe.ready.arrived.notified().await;
+        let table = member_state.servers.lock().await;
+        probe.ready.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (connect_reply, ()) = timeout(Duration::from_secs(45), async {
+        tokio::join!(reverse, contend)
+    })
+    .await
+    .expect("the completed contact approval keeps its original IPC reply");
+    assert!(connect_reply.is_null());
+    assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
+
+    let probe = MembershipReplyProbe::new();
+    *member_state.native_text.connect_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut workers = tokio::task::JoinSet::new();
+    let connect_once = command_after_busy_at(
+        &member_window,
+        &member_queue,
+        "connect_native_chat_contact",
+        membership::BUSY,
+        connect_input(false),
+        CommandCompletion::Reply(&mut workers),
+    );
+    let expired = timeout(Duration::from_secs(45), async {
+        let mut connect_once = std::pin::pin!(connect_once);
+        let table = tokio::select! {
+            _ = connect_once.as_mut() => panic!("Connect returned before waiting for its result"),
+            table = async {
+                probe.ready.arrived.notified().await;
+                let table = member_state.servers.lock().await;
+                probe.ready.release.notify_one();
+                probe.waiting_for_table.notified().await;
+                table
+            } => table,
+        };
+        let response = connect_once.await;
+        drop(table);
+        response
+    })
+    .await
+    .expect("the completed Connect reports expiry while the UI table stays busy");
+    let tauri::ipc::InvokeResponse::Err(expired) = expired else {
+        panic!("Connect returned success while its original table was held");
+    };
+    assert_eq!(
+        expired.0,
+        "The contact connected. The app couldn't show the result."
+    );
+    while let Some(worker) = workers.join_next().await {
+        worker.unwrap();
+    }
+    assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
+    *member_state.native_text.connect_reply_probe.lock().unwrap() = None;
+
+    let deleted = command_value_after_busy(
+        &member_window,
+        &member_queue,
+        "delete_message",
+        sending::BUSY,
+        serde_json::json!({"server": joined["server"], "channel": joined["channel"],
+            "expectedContext": joined["context"], "retryToken": hex::encode([93; 32]),
+            "messageId": parent, "expectedRevision": parent}),
+    )
+    .await;
+    assert_eq!(deleted["disposition"], "saved-local");
+    let delete = ActionId::from_bytes(
+        membership::decode_exact_hex(deleted["message_id"].as_str().unwrap()).unwrap(),
+    );
+    let reply_id = reply["message_id"].as_str().unwrap();
+    let mut deepest_reply = reply_id.to_owned();
+    for depth in 2u8..=5 {
+        let saved = command_value_after_busy(
+            &member_window,
+            &member_queue,
+            "send_message",
+            sending::BUSY,
+            serde_json::json!({"server": joined["server"], "channel": joined["channel"],
+                "expectedContext": joined["context"], "retryToken": hex::encode([100 + depth; 32]),
+                "text": format!("Nested reply {depth}"), "replyTo": deepest_reply}),
+        )
+        .await;
+        assert_eq!(saved["disposition"], "saved-local");
+        deepest_reply = saved["message_id"].as_str().unwrap().to_owned();
+    }
+    // Keep the provider occupied until it has taken ownership of a real
+    // request on the known link. After the local permit retires the
+    // provider must also survive a contended table lookup on the same request.
+    let member_work = joined_work(&member_state, member_id).await;
+    let member_scope = keep_session::current(&member_state, member_generation).unwrap();
+    let permit = member_work.foreground(member_scope).await.unwrap();
+    let (probe, selection, channel, scope) =
+        capture_joined_worker(&new_state, id, generation).await;
+    let probe = probe
+        .prepare_history_exchange(&selection, channel, peer, scope, &mut OsCryptoRng)
+        .unwrap();
+    let (entered, waiting) = oneshot::channel();
+    *member_state
+        .native_text
+        .join_dependency_pending
+        .lock()
+        .unwrap() = Some(entered);
+    let (start, started) = oneshot::channel();
+    let response = tokio::spawn(async move {
+        let _ = start.send(SystemClock.monotonic_ms());
+        connected::receive_history_inventory(probe).await
+    });
+    let started = started.await.unwrap();
+    timeout(Duration::from_secs(5), waiting)
+        .await
+        .expect("the original history request reached the occupied provider")
+        .unwrap();
+    // The requester used to leave this still-paid exchange after three seconds.
+    let hold_ms = started
+        .saturating_add(4_000)
+        .saturating_sub(SystemClock.monotonic_ms());
+    SystemClock.sleep(Duration::from_millis(hold_ms)).await;
+    assert!(!response.is_finished());
+    let (table_busy, observed) = oneshot::channel();
+    let table = member_state.servers.lock().await;
+    *member_state
+        .native_text
+        .join_dependency_table_busy
+        .lock()
+        .unwrap() = Some(table_busy);
+    drop(permit);
+    timeout(Duration::from_secs(5), observed)
+        .await
+        .expect("the original history request reached the occupied table")
+        .unwrap();
+    assert!(!response.is_finished());
+    drop(table);
+    let response = timeout(Duration::from_secs(5), response)
+        .await
+        .expect("the original provider request resumed after local contention")
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let (prepared, selection, _, scope) = capture_joined_worker(&new_state, id, generation).await;
+    let page = prepared
+        .open_history_response(&selection, response, &scope)
+        .unwrap();
+    let own_outbox_offers: Vec<_> = page
+        .data()
+        .unwrap()
+        .entries()
+        .iter()
+        .map(|entry| (entry.ordinal, entry.action))
+        .collect();
+    assert_eq!(own_outbox_offers.len(), 7);
+    drop(page);
+
+    let newcomer_work = joined_work(&new_state, id).await;
+    let reply = ActionId::from_bytes(membership::decode_exact_hex(&deepest_reply).unwrap());
+    let expected = [
+        (delete, action),
+        (reply, reply),
+        (offline_edit_id, offline_id),
+        (offline_delete, offline_id),
+    ];
+    let (readback, mut selected_at) = tokio::sync::watch::channel([None; 4]);
+    let observer = Arc::new(HistorySelectionReadback {
+        original: Arc::downgrade(&newcomer_work),
+        expected,
+        selected_at: readback,
+    });
+    assert!(observer.is_for(&newcomer_work));
+    assert!(!observer.is_for(&member_work));
+    drop(member_work);
+    // Let the ordinary joined workers start, but keep incoming gossip parked.
+    // Only the automatic history worker can cover these targets in the archive.
+    let parked_live = AdmissionBarrier::new();
+    let paid_reply = Arc::new(HistoryReplyProbe {
+        action,
+        edge: AdmissionBarrier::new(),
+        staging_retry: AdmissionBarrier::new(),
+        capture_busy: AdmissionBarrier::new(),
+        staged: None,
+        waiter_retained: AtomicBool::new(false),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        selection: Some(observer),
+    });
+    *new_state
+        .native_text
+        .join_history_receive_edge
+        .lock()
+        .unwrap() = Some(parked_live.clone());
+    *new_state
+        .native_text
+        .join_history_reply_probe
+        .lock()
+        .unwrap() = Some(paid_reply.clone());
     startup.release.notify_one();
     timeout(Duration::from_secs(15), new_task)
         .await
         .unwrap()
         .unwrap();
+    timeout(Duration::from_secs(10), parked_live.arrived.notified())
+        .await
+        .unwrap();
+    let newcomer_scope = keep_session::current(&new_state, generation).unwrap();
+    let recovery_deadline = SystemClock.monotonic_ms().saturating_add(45_000);
+    eprintln!(
+        "automatic history requires originals {:?} by {recovery_deadline} ms",
+        expected.map(|(action, _)| action),
+    );
+    timeout(Duration::from_secs(35), paid_reply.edge.arrived.notified())
+        .await
+        .expect("an exact reply reached the receiver before local staging");
+    let original_attempts = paid_reply.attempts.load(Ordering::SeqCst);
+    assert!(original_attempts > 0);
+    let held = newcomer_work
+        .foreground(newcomer_scope.clone())
+        .await
+        .unwrap();
+    paid_reply.edge.release.notify_one();
+    timeout(
+        Duration::from_secs(5),
+        new_state.native_text.join_history_staging_wait.notified(),
+    )
+    .await
+    .expect("the receiver retained the paid reply across a real local admission timeout");
+    timeout(
+        Duration::from_secs(5),
+        paid_reply.staging_retry.arrived.notified(),
+    )
+    .await
+    .expect("the paid reply is paused before retrying local admission");
+    assert!(
+        paid_reply.waiter_retained.load(Ordering::SeqCst),
+        "the original paid reply still owns its FIFO waiter"
+    );
+    {
+        let mut later = Box::pin(newcomer_work.foreground(newcomer_scope.clone()));
+        std::future::poll_fn(|context| {
+            assert!(std::future::Future::poll(later.as_mut(), context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        std::future::poll_fn(|context| {
+            assert!(
+                std::future::Future::poll(later.as_mut(), context).is_pending(),
+                "the original paid waiter keeps its queue place after timing out"
+            );
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+    let metadata = hold_vault_metadata(&new_state).await;
+    paid_reply.staging_retry.release.notify_one();
+    timeout(
+        Duration::from_secs(5),
+        paid_reply.capture_busy.arrived.notified(),
+    )
+    .await
+    .expect("the same paid reply waits when its real metadata capture is busy");
+    assert_eq!(
+        paid_reply.attempts.load(Ordering::SeqCst),
+        original_attempts
+    );
+    drop(metadata);
+    paid_reply.capture_busy.release.notify_one();
+    // Measure the durable selector's completion. A second disk proof must
+    // not queue ahead of recovery or be included in the selection deadline.
+    let _ = timeout(
+        Duration::from_millis(recovery_deadline.saturating_sub(SystemClock.monotonic_ms())),
+        async {
+            let _ = selected_at
+                .wait_for(|times| times.iter().all(Option::is_some))
+                .await
+                .expect("the original selection observer must stay attached");
+        },
+    )
+    .await;
+    let times = *selected_at.borrow();
+    let progress = times.map(|time| time.is_some_and(|at| at < recovery_deadline));
+    if !progress.iter().all(|covered| *covered) {
+        let outbox_progress: Vec<_> = own_outbox_offers
+            .iter()
+            .map(|&(ordinal, action)| {
+                (
+                    ordinal,
+                    action,
+                    newcomer_work.archive_selection_time(action),
+                )
+            })
+            .collect();
+        eprintln!(
+            "automatic history row {:p} deadline at {recovery_deadline} ms, signed selections {times:?}, own outbox selections by ordinal {outbox_progress:?}",
+            Arc::as_ptr(&newcomer_work),
+        );
+        parked_live.release.notify_one();
+        for state in [&member_state, &new_state] {
+            let _ = timeout(Duration::from_secs(15), async {
+                if let Ok(_close) = register_vault_close(state).await {
+                    let _ = sources::close_server_rows(state, &SystemClock).await;
+                }
+            })
+            .await;
+        }
+        panic!(
+            "automatic history before gossip: own Delete {}, deepest reply {}, carried Edit {}, carried Delete {}",
+            progress[0], progress[1], progress[2], progress[3],
+        );
+    }
+    timeout(Duration::from_secs(10), async {
+        let permit = newcomer_work
+            .foreground(newcomer_scope.clone())
+            .await
+            .expect("the selected receiver must remain live");
+        let (prepared, selection, channel, scope) =
+            capture_joined_worker(&new_state, id, generation).await;
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            for (signed, target) in expected {
+                assert_eq!(
+                    prepared
+                        .selected_archive_target_data(&selection, channel, signed, &scope)
+                        .unwrap(),
+                    Some(target)
+                );
+            }
+        })
+        .await
+        .unwrap();
+    })
+    .await
+    .expect("the four original signed records must still be readable before gossip");
+    assert_eq!(
+        paid_reply.attempts.load(Ordering::SeqCst),
+        original_attempts,
+        "local staging contention must not request the same signed parent again"
+    );
+    *new_state
+        .native_text
+        .join_history_reply_probe
+        .lock()
+        .unwrap() = None;
+    let reply_view = command_value_after_busy(
+        &new_window,
+        &new_queue,
+        "get_message_page",
+        history::BUSY,
+        serde_json::json!({"server": new_row["server"], "channel": new_row["channel"],
+            "expectedContext": new_row["context"], "receivedAction": reply_id}),
+    )
+    .await;
+    assert_eq!(reply_view["item"]["text"], "Reply after the Add");
+    let nested_view = command_value_after_busy(
+        &new_window,
+        &new_queue,
+        "get_message_page",
+        history::BUSY,
+        serde_json::json!({"server": new_row["server"], "channel": new_row["channel"],
+            "expectedContext": new_row["context"], "receivedAction": deepest_reply}),
+    )
+    .await;
+    assert_eq!(nested_view["item"]["text"], "Nested reply 5");
+    let deleted_view = command_value_after_busy(
+        &new_window,
+        &new_queue,
+        "get_message_page",
+        history::BUSY,
+        serde_json::json!({"server": new_row["server"], "channel": new_row["channel"],
+            "expectedContext": new_row["context"], "receivedAction": parent}),
+    )
+    .await;
+    assert!(deleted_view["item"].is_null());
+    let carried_view = command_value_after_busy(
+        &new_window,
+        &new_queue,
+        "get_message_page",
+        history::BUSY,
+        serde_json::json!({"server": new_row["server"], "channel": new_row["channel"],
+            "expectedContext": new_row["context"], "receivedAction": offline_message}),
+    )
+    .await;
+    assert!(carried_view["item"].is_null());
+    let forgotten = command_value_after_busy(
+        &new_window,
+        &new_queue,
+        "forget_native_chat_contacts",
+        membership::BUSY,
+        serde_json::json!({"server": new_row["server"], "expectedContext": new_row["context"]}),
+    )
+    .await;
+    assert!(forgotten.is_null());
+    parked_live.release.notify_one();
     for state in [&member_state, &new_state] {
         let _close = register_vault_close(state).await.unwrap();
         sources::close_server_rows(state, &SystemClock)
             .await
             .unwrap();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_original_founder_address_reconnects_only_after_explicit_consent() {
+    use catcoms_app::store::{
+        NativeTextFounderRouteAttempt, NativeTextJoinedRowSelection, V2MemberSaveRefusal,
+    };
+
+    async fn original_row(state: &AppState, id: u64) -> NativeTextJoinedRowSelection {
+        let table = state.servers.lock().await;
+        let association = &table.native(&id).unwrap().data().selection;
+        let server_table::NativeSelection::Joined(row) = association else {
+            panic!("the original joined row is installed");
+        };
+        row.clone()
+    }
+
+    async fn attempt(
+        state: &AppState,
+        id: u64,
+    ) -> Result<Option<NativeTextFounderRouteAttempt>, V2MemberSaveRefusal> {
+        let generation = state.ui_session_generation.load(Ordering::SeqCst);
+        let caller = keep_session::current(state, generation).unwrap();
+        let _local = joined_work(state, id)
+            .await
+            .foreground(caller)
+            .await
+            .unwrap();
+        let (prepared, selection, _, caller) = capture_joined_worker(state, id, generation).await;
+        tauri::async_runtime::spawn_blocking(move || {
+            prepared.prepare_saved_founder_reconnect(&selection, caller)
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn close(state: &AppState) {
+        let _closing = register_vault_close(state).await.unwrap();
+        sources::close_server_rows(state, &SystemClock)
+            .await
+            .unwrap();
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let founder_path = dir.path().join("founder");
+    let joiner_path = dir.path().join("joiner");
+    let (founder, founder_window, founder_queue) = app(founder_path.clone(), None, true);
+    let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
+    unlock_current(&founder, &founder_window, &founder_queue).await;
+    unlock_current(&joiner, &joiner_window, &joiner_queue).await;
+
+    let found = found_request(&founder_window, 1, "Standing founder route");
+    run(&founder_queue).await;
+    let found = found_value(found.await.unwrap());
+    let mint = || async {
+        let response = invite_command(
+            &founder_window,
+            "mint_invite_fresh",
+            serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
+        );
+        run(&founder_queue).await;
+        found_value(response.await.unwrap())
+    };
+    let accepted = mint().await;
+    let joined = invite_command(
+        &joiner_window,
+        "join_server",
+        serde_json::json!({
+            "inviteHex": accepted, "approvedHost": "127.0.0.1", "displayName": "Member",
+            "serverName": "Standing founder route", "isDm": false, "allowSwitchboards": false,
+        }),
+    );
+    timeout(Duration::from_secs(45), run(&joiner_queue))
+        .await
+        .unwrap();
+    let joined = found_value(joined.await.unwrap());
+    let id = joined["server"].as_u64().unwrap();
+    let request =
+        serde_json::json!({"server": joined["server"], "expectedContext": joined["context"]});
+    let path = joiner_path.join("chat-v2-a1-founder-consent.bin");
+    let identity_hint = joiner_path.join("chat-v2-a1-founder-peer.bin");
+    assert!(identity_hint.is_file());
+    assert!(
+        !path.exists(),
+        "ordinary Join must leave only the inert identity hint"
+    );
+    let state = joiner.state::<AppState>();
+    assert!(attempt(&state, id).await.unwrap().is_none());
+    let original = original_row(&state, id).await;
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let current = keep_session::current(&state, generation).unwrap();
+    {
+        let _occupied = state.store.lock().await;
+        assert!(original.knows_founder_restore_disabled(&current));
+    }
+
+    let roster = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(roster["canRememberFounderRoute"], true);
+    let remember = |invite: &serde_json::Value, host| {
+        let mut payload = request.clone();
+        payload["inviteHex"] = invite.clone();
+        payload["approvedHost"] = serde_json::json!(host);
+        payload
+    };
+    let other = mint().await;
+    let bad = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        remember(&other, "127.0.0.1"),
+    )
+    .await;
+    refused(bad);
+    let different_endpoint = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        remember(&accepted, "127.0.0.2"),
+    )
+    .await;
+    refused(different_endpoint);
+    assert!(!path.exists());
+
+    {
+        let edge = AdmissionBarrier::new();
+        *state.native_text.founder_route_edge.lock().unwrap() = Some(edge.clone());
+        let old_remember = command_after_busy(
+            &joiner_window,
+            &joiner_queue,
+            "remember_native_chat_founder_route",
+            membership::BUSY,
+            remember(&accepted, "127.0.0.1"),
+        );
+        tokio::pin!(old_remember);
+        timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = edge.arrived.notified() => {}
+                _ = &mut old_remember => panic!("Remember must reach its bounded network wait"),
+            }
+        })
+        .await
+        .expect("the approved route has released its local turn before dialing");
+        let history = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        serde_json::json!({
+            "server": joined["server"], "channel": joined["channel"],
+            "expectedContext": joined["context"], "start": "0", "endExclusive": null, "limit": 8,
+        }),
+    )
+    .await;
+        assert_eq!(history["scope"], "own-saved-originals");
+        let cancelled = command_value_after_busy(
+            &joiner_window,
+            &joiner_queue,
+            "forget_native_chat_founder_route",
+            membership::BUSY,
+            request.clone(),
+        )
+        .await;
+        assert!(cancelled.is_null());
+        edge.release.notify_one();
+        refused(old_remember.await);
+    }
+    assert!(attempt(&state, id).await.unwrap().is_none());
+
+    let saved = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "remember_native_chat_founder_route",
+        membership::BUSY,
+        remember(&accepted, "127.0.0.1"),
+    )
+    .await;
+    assert!(saved.is_null());
+    assert!(!original.knows_founder_restore_disabled(&current));
+    drop((original, current));
+    assert!(attempt(&state, id).await.unwrap().is_some());
+    assert!(path.is_file());
+    close(&state).await;
+    close(&founder.state::<AppState>()).await;
+    drop((joiner_window, joiner, founder_window, founder));
+
+    // No route command or invitation is submitted after reopening either actor.
+    let (founder, founder_window, founder_queue) = app(founder_path, None, true);
+    let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
+    unlock_current(&founder, &founder_window, &founder_queue).await;
+    unlock_current(&joiner, &joiner_window, &joiner_queue).await;
+    let state = joiner.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let caller = keep_session::current(&state, generation).unwrap();
+    let work = joined_work(&state, id).await;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let ready = {
+                let _local = work.foreground(caller.clone()).await.unwrap();
+                let (prepared, selection, _, negative) =
+                    capture_joined_worker(&state, id, generation).await;
+                tauri::async_runtime::spawn_blocking(move || {
+                    prepared
+                        .prepare_governing_exchange(&selection, negative)
+                        .is_ok()
+                })
+                .await
+                .unwrap()
+            };
+            if ready {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the reopened joined worker must reach its original founder");
+
+    let reopened_row = original_row(&state, id).await;
+    let queued = attempt(&state, id).await.unwrap().unwrap();
+    let stage = joiner_path.join("chat-v2-a1-founder-consent.stage");
+    std::fs::create_dir(&stage).unwrap();
+    let failed = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "forget_native_chat_founder_route",
+        membership::BUSY,
+        request.clone(),
+    )
+    .await;
+    refused(failed);
+    assert!(queued.connect(&state.endpoint_dials).await.is_err());
+    assert!(
+        attempt(&state, id).await.unwrap().is_none(),
+        "the older durable approval must stay suppressed"
+    );
+    assert!(path.is_file() && stage.is_dir());
+    assert!(reopened_row.knows_founder_restore_disabled(&caller));
+    std::fs::remove_dir(stage).unwrap();
+    let cleared = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "forget_native_chat_founder_route",
+        membership::BUSY,
+        request,
+    )
+    .await;
+    assert!(cleared.is_null());
+    assert!(attempt(&state, id).await.unwrap().is_none());
+    close(&state).await;
+    assert!(!reopened_row.knows_founder_restore_disabled(&caller));
+    close(&founder.state::<AppState>()).await;
+    drop((
+        reopened_row,
+        caller,
+        work,
+        joiner_window,
+        joiner,
+        founder_window,
+        founder,
+    ));
+
+    let (joiner, window, queue) = app(joiner_path, None, true);
+    unlock_current(&joiner, &window, &queue).await;
+    let state = joiner.state::<AppState>();
+    assert!(
+        attempt(&state, id).await.unwrap().is_none(),
+        "covered Forget survives cold open"
+    );
+    close(&state).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1912,6 +6794,99 @@ async fn native_text_expired_preview_reproves_the_original_pending_after_restart
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_connected_join_retries_original_welcome_after_authenticated_unlock() {
+    first_add_welcome_retry(FirstWelcomeCase::Lock).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_finishes_a_complete_first_add() {
+    first_add_welcome_retry(FirstWelcomeCase::Staged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_finishes_first_add_from_the_signed_response() {
+    first_add_welcome_retry(FirstWelcomeCase::ResponseOnly).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_rebuilds_first_response_from_the_original_signature() {
+    for torn_copy in [false, true] {
+        first_add_welcome_retry(FirstWelcomeCase::RawWelcome { torn_copy }).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_first_response_from_the_exact_pair() {
+    first_add_welcome_retry(FirstWelcomeCase::PartialResponse).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_restarts_after_torn_first_output_copy() {
+    first_add_welcome_retry(FirstWelcomeCase::TornOutputCopy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_completes_exact_first_output_prefixes() {
+    first_add_welcome_retry(FirstWelcomeCase::PartialOutputs).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer() {
+    first_add_welcome_retry(FirstWelcomeCase::ColdTransfer).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_cold_founder_recovers_an_unentered_first_add_reservation() {
+    for request_unlinked in [false, true] {
+        first_add_welcome_retry(FirstWelcomeCase::Reserved { request_unlinked }).await;
+    }
+}
+
+#[tokio::test]
+async fn native_text_founder_keeps_original_join_during_table_contention() {
+    first_add_welcome_retry(FirstWelcomeCase::CaptureBusy).await;
+}
+
+#[tokio::test]
+async fn native_text_founder_keeps_original_join_during_app_preparation_contention() {
+    first_add_welcome_retry(FirstWelcomeCase::AppCaptureBusy).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_buffered_exact_join_continues_before_an_older_row_waiter() {
+    first_add_welcome_retry(FirstWelcomeCase::Continuation {
+        before_cover: false,
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_buffered_exact_join_keeps_its_turn_before_covering_the_request() {
+    first_add_welcome_retry(FirstWelcomeCase::Continuation { before_cover: true }).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_cold_founder_preserves_first_add_stage_without_its_archive() {
+    first_add_welcome_retry(FirstWelcomeCase::StageOnly).await;
+}
+
+#[derive(Clone, Copy)]
+enum FirstWelcomeCase {
+    Lock,
+    CaptureBusy,
+    AppCaptureBusy,
+    Continuation { before_cover: bool },
+    Staged,
+    StageOnly,
+    ResponseOnly,
+    RawWelcome { torn_copy: bool },
+    PartialResponse,
+    TornOutputCopy,
+    PartialOutputs,
+    ColdTransfer,
+    Reserved { request_unlinked: bool },
+}
+
+async fn first_add_welcome_retry(case: FirstWelcomeCase) {
     use catcoms_rt::{MeshTransport, ProtocolId, TransportError, CHAT_V2_JOIN_KIND};
     use catcoms_sync::{DirectJoinLimits, PreparedV2JoinRequest};
 
@@ -1925,8 +6900,8 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
 
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
-    let (app, main, queue) = app(path.clone(), None, true);
-    unlock_current(&app, &main, &queue).await;
+    let (founder_app, main, queue) = app(path.clone(), None, true);
+    unlock_current(&founder_app, &main, &queue).await;
     assert!(path
         .join("chat-critical-namespaces.joined-pin.index")
         .is_file());
@@ -1934,7 +6909,21 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
     run(&queue).await;
     let found = found_value(found.await.unwrap());
     let id = found["server"].as_u64().unwrap();
-    let state = app.state::<AppState>();
+    let state = founder_app.state::<AppState>();
+    let parent = matches!(
+        case,
+        FirstWelcomeCase::Staged
+            | FirstWelcomeCase::ResponseOnly
+            | FirstWelcomeCase::RawWelcome { .. }
+            | FirstWelcomeCase::PartialResponse
+            | FirstWelcomeCase::TornOutputCopy
+            | FirstWelcomeCase::PartialOutputs
+    )
+    .then(|| {
+        let directory = first_add_fixture_directory(&path, 0).unwrap();
+        let head = std::fs::read(directory.join("head.bin")).unwrap();
+        (directory, head)
+    });
     let mint = || {
         invite_command(
             &main,
@@ -2020,16 +7009,36 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
     let peer = std::str::from_utf8(read_field(&mut route)).unwrap();
     read_field(&mut route);
     let port = u16::from_be_bytes(route[2..4].try_into().unwrap());
-    let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
-    client
-        .dial(
-            format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}")
-                .parse()
-                .unwrap(),
-        )
-        .await
-        .unwrap();
+    let address = format!("/ip4/127.0.0.1/tcp/{port}/p2p/{peer}");
     let peer = invite.connected_peer_data();
+    if matches!(
+        case,
+        FirstWelcomeCase::ColdTransfer | FirstWelcomeCase::Reserved { .. }
+    ) {
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((main, founder_app));
+        if let FirstWelcomeCase::Reserved { request_unlinked } = case {
+            retry_reserved_first_add_over_tcp(
+                &path,
+                &address,
+                peer,
+                wire,
+                &request,
+                &found,
+                request_unlinked,
+            )
+            .await;
+        } else {
+            retry_first_transfer_over_tcp(&path, &address, peer, wire, &request, &found).await;
+        }
+        return;
+    }
+    let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+    client.dial(address.parse().unwrap()).await.unwrap();
     tokio::time::timeout(
         Duration::from_secs(10),
         client.wait_for_peer_connected(peer),
@@ -2038,10 +7047,257 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
     .unwrap()
     .unwrap();
     let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
-    let original = send().await.unwrap();
+    if matches!(case, FirstWelcomeCase::StageOnly) {
+        use catcoms_storage::kept::session_id;
+
+        let directory = first_add_fixture_directory(&path, 0).unwrap();
+        let head = directory.join("head.bin");
+        let stage = directory.join("text.add.head-stage.v2");
+        let response = directory.join("text.add.response.v2");
+        let parent = std::fs::read(&head).unwrap();
+        let parent_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+        let archives = || {
+            std::fs::read_dir(&directory)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .filter(|name| {
+                    name.to_str()
+                        .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+                })
+                .count()
+        };
+        let prior_archives = archives();
+        let probe = Arc::new(FirstJoinRefusalProbe {
+            cut: FirstJoinRefusalCut::Staged {
+                archive_covered: false,
+            },
+            reached: Notify::new(),
+        });
+        *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+        assert!(matches!(send().await, Err(TransportError::NoResponse)));
+        timeout(Duration::from_secs(5), probe.reached.notified())
+            .await
+            .unwrap();
+
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(client);
+        drop((close, state));
+        drop((main, founder_app));
+        wait_for_first_add_vault_release(&path).await;
+        assert_eq!(archives(), prior_archives);
+        assert_eq!(std::fs::read(&head).unwrap(), parent);
+        let original_stage = std::fs::read(&stage).unwrap();
+        let stage_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+        let original_response = std::fs::read(&response).unwrap();
+        {
+            let (blocked, window, queue) = app(path.clone(), None, true);
+            let answer = invoke(&window, "1", SECRET);
+            run(&queue).await;
+            refused(answer.await.unwrap());
+            let state = blocked.state::<AppState>();
+            assert!(state.store.lock().await.is_none());
+            assert!(state.servers.lock().await.is_empty());
+        }
+        assert_eq!(archives(), prior_archives);
+        assert_eq!(std::fs::read(&head).unwrap(), parent);
+        assert_eq!(
+            session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+            parent_id
+        );
+        assert_eq!(std::fs::read(&stage).unwrap(), original_stage);
+        assert_eq!(
+            session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+            stage_id
+        );
+        assert_eq!(std::fs::read(&response).unwrap(), original_response);
+        return;
+    }
+    let captures_contend = matches!(
+        case,
+        FirstWelcomeCase::CaptureBusy | FirstWelcomeCase::AppCaptureBusy
+    );
+    let original = if let FirstWelcomeCase::Continuation { before_cover } = case {
+        let (before_reply, release) = BlockingIoBarrier::new();
+        let probe = Arc::new(FounderJoinContinuationProbe {
+            before_reply,
+            first_reply: StdMutex::new(None),
+            joined_same_turn: AtomicBool::new(false),
+            before_cover,
+        });
+        *state
+            .native_text
+            .founder_join_continuation_probe
+            .lock()
+            .unwrap() = Some(probe.clone());
+        let mut first = std::pin::pin!(send());
+        timeout(Duration::from_secs(12), async {
+            tokio::select! {
+                biased;
+                _ = probe.before_reply.arrived.notified() => {}
+                result = &mut first => panic!("original Join finished before the reply cut: {result:?}"),
+            }
+        })
+        .await
+        .unwrap();
+        if before_cover {
+            let directory = first_add_fixture_directory(&path, 0).unwrap();
+            assert!(!directory.join("text.add.request.v2").try_exists().unwrap());
+            assert!(!directory
+                .join("text.add.sdk-entry.v2")
+                .try_exists()
+                .unwrap());
+            assert!(!directory.join("text.add.response.v2").try_exists().unwrap());
+        }
+        let member_work = state
+            .servers
+            .lock()
+            .await
+            .native(&id)
+            .unwrap()
+            .data()
+            .member_work
+            .clone();
+        let (_retire, lifetime) = tokio::sync::watch::channel(false);
+        let mut older =
+            std::pin::pin!(member_work.foreground(RequestCancellation::new(lifetime, None)));
+        std::future::poll_fn(|cx| {
+            assert!(older.as_mut().poll(cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        let expired = timeout(Duration::from_secs(15), first).await.unwrap();
+        assert!(matches!(
+            expired,
+            Err(TransportError::NoResponse | TransportError::Timeout(_))
+        ));
+        drop(release);
+        let (retry, ()) = timeout(Duration::from_secs(15), async {
+            tokio::join!(send(), async {
+                let guard = older
+                    .await
+                    .expect("older local operation was still eligible");
+                assert!(probe.joined_same_turn.load(Ordering::SeqCst));
+                drop(guard);
+            })
+        })
+        .await
+        .unwrap();
+        let retry = retry.expect("the exact buffered retry delivers its original Welcome");
+        let first_reply = *probe.first_reply.lock().unwrap();
+        if before_cover {
+            assert!(first_reply.is_none());
+        } else {
+            assert_eq!(Some(blake3::hash(&retry)), first_reply);
+        }
+        state
+            .native_text
+            .founder_join_continuation_probe
+            .lock()
+            .unwrap()
+            .take();
+        retry
+    } else if captures_contend {
+        let before_app = matches!(case, FirstWelcomeCase::AppCaptureBusy);
+        let probe = Arc::new(FounderJoinCaptureProbe {
+            before: AdmissionBarrier::new(),
+            busy: Notify::new(),
+            before_app,
+        });
+        *state.native_text.founder_join_capture_probe.lock().unwrap() = Some(probe.clone());
+        let release_pressure = async {
+            timeout(Duration::from_secs(4), probe.before.arrived.notified())
+                .await
+                .expect("the original TCP request reached its preparation barrier");
+            let (table, metadata) = if before_app {
+                (None, Some(hold_vault_metadata(&state).await))
+            } else {
+                (Some(state.servers.lock().await), None)
+            };
+            probe.before.release.notify_one();
+            timeout(Duration::from_secs(4), probe.busy.notified())
+                .await
+                .expect("the expected preparation boundary returned Busy");
+            drop((table, metadata));
+        };
+        let (reply, ()) = tokio::join!(send(), release_pressure);
+        reply.expect("the same request receives its Welcome after local contention")
+    } else {
+        send().await.unwrap()
+    };
     request
         .validate_first_join_delivery_data(&original)
         .unwrap();
+
+    if matches!(case, FirstWelcomeCase::Continuation { .. }) {
+        let roster = command_value_after_busy(
+            &main,
+            &queue,
+            "get_native_chat_members",
+            membership::BUSY,
+            serde_json::json!({ "server": id, "expectedContext": found["context"] }),
+        )
+        .await;
+        assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+    }
+    if captures_contend || matches!(case, FirstWelcomeCase::Continuation { .. }) {
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(close);
+        return;
+    }
+
+    if let Some((directory, parent)) = parent {
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(client);
+        drop((close, state));
+        drop((main, founder_app));
+        let (reopened, main, queue) = if matches!(case, FirstWelcomeCase::Staged) {
+            reopen_staged_first_add(&path, &directory, &parent).await
+        } else {
+            reopen_first_add_outputs(&path, &directory, &parent, case).await
+        };
+        let roster = command_value_after_busy(
+            &main,
+            &queue,
+            "get_native_chat_members",
+            membership::BUSY,
+            serde_json::json!({ "server": id, "expectedContext": found["context"] }),
+        )
+        .await;
+        assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+        let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+        client.dial(address.parse().unwrap()).await.unwrap();
+        timeout(
+            Duration::from_secs(10),
+            client.wait_for_peer_connected(peer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let replay = client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire);
+        assert_eq!(
+            timeout(Duration::from_secs(15), replay)
+                .await
+                .unwrap()
+                .unwrap(),
+            original
+        );
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(close);
+        return;
+    }
 
     let stale_preview = preview_request(&main, hex);
     let locked = snapshot_request(&main, None);
@@ -2056,7 +7312,7 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
         SystemClock.sleep(Duration::from_millis(100)).await;
         drop(occupied);
     };
-    tokio::join!(unlock_current(&app, &main, &queue), release);
+    tokio::join!(unlock_current(&founder_app, &main, &queue), release);
     assert_eq!(send().await.unwrap(), original);
 
     let close = register_vault_close(&state).await.unwrap();
@@ -2066,10 +7322,491 @@ async fn native_text_connected_join_retries_original_welcome_after_authenticated
     drop(close);
 }
 
+async fn retry_first_transfer_over_tcp(
+    path: &std::path::Path,
+    address: &str,
+    peer: catcoms_rt::PeerId,
+    wire: bytes::Bytes,
+    original: &catcoms_sync::PreparedV2JoinRequest,
+    found: &serde_json::Value,
+) {
+    use catcoms_rt::{MeshTransport, ProtocolId, TransportError};
+    wait_for_first_add_vault_release(path).await;
+    let directory = first_add_fixture_directory(path, 0).unwrap();
+    let head = directory.join("head.bin");
+    let fence = directory.join("text.wal.stage.v1");
+    let genesis = std::fs::read(&head).unwrap();
+    let (app, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let state = app.state::<AppState>();
+    let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+    client.dial(address.parse().unwrap()).await.unwrap();
+    timeout(
+        Duration::from_secs(10),
+        client.wait_for_peer_connected(peer),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+    for cut in [
+        FirstJoinRefusalCut::BeforeFence,
+        FirstJoinRefusalCut::Selected,
+    ] {
+        let probe = Arc::new(FirstJoinRefusalProbe {
+            cut,
+            reached: Notify::new(),
+        });
+        *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+        assert!(matches!(
+            timeout(Duration::from_secs(20), send()).await.unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        timeout(Duration::from_secs(2), probe.reached.notified())
+            .await
+            .expect("the real first Join reached the requested custody boundary");
+        if matches!(cut, FirstJoinRefusalCut::BeforeFence) {
+            assert_eq!(std::fs::read(&head).unwrap(), genesis);
+            assert!(!fence.exists());
+            let value = command_value_after_busy(
+                &main,
+                &queue,
+                "mint_invite_fresh",
+                invite_mint::BUSY,
+                serde_json::json!({"server":found["server"],"expectedContext":found["context"]}),
+            )
+            .await;
+            assert!(
+                value.is_string(),
+                "the unentered Join released the epoch-zero command"
+            );
+        }
+    }
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, genesis);
+    assert!(fence.exists());
+    let reply = timeout(Duration::from_secs(20), send())
+        .await
+        .unwrap()
+        .unwrap();
+    original.validate_first_join_delivery_data(&reply).unwrap();
+    assert_eq!(std::fs::read(&head).unwrap(), selected);
+    assert_eq!(
+        timeout(Duration::from_secs(20), send())
+            .await
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+}
+
+async fn retry_reserved_first_add_over_tcp(
+    path: &std::path::Path,
+    address: &str,
+    peer: catcoms_rt::PeerId,
+    wire: bytes::Bytes,
+    original: &catcoms_sync::PreparedV2JoinRequest,
+    found: &serde_json::Value,
+    request_unlinked: bool,
+) {
+    use catcoms_rt::{MeshTransport, ProtocolId, TransportError};
+    use catcoms_storage::kept::session_id;
+    wait_for_first_add_vault_release(path).await;
+    let directory = first_add_fixture_directory(path, 0).unwrap();
+    let head = directory.join("head.bin");
+    let fence = directory.join("text.wal.stage.v1");
+    let request = directory.join("text.add.request.v2");
+    let entry = directory.join("text.add.sdk-entry.v2");
+    let genesis = std::fs::read(&head).unwrap();
+    let genesis_id = session_id(&std::fs::File::open(&head).unwrap()).unwrap();
+    let connect = || async {
+        let (client, _) = catcoms_net::MeshService::new_tcp(None, &[]).unwrap();
+        client.dial(address.parse().unwrap()).await.unwrap();
+        timeout(
+            Duration::from_secs(10),
+            client.wait_for_peer_connected(peer),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        client
+    };
+    {
+        let (app, main, queue) = app(path.to_owned(), None, true);
+        unlock_current(&app, &main, &queue).await;
+        let state = app.state::<AppState>();
+        let probe = Arc::new(FirstJoinRefusalProbe {
+            cut: FirstJoinRefusalCut::Reserved,
+            reached: Notify::new(),
+        });
+        *state.native_text.first_join_refusal.lock().unwrap() = Some(probe.clone());
+        let client = connect().await;
+        let attempt = client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+        assert!(matches!(
+            timeout(Duration::from_secs(20), attempt).await.unwrap(),
+            Err(TransportError::NoResponse)
+        ));
+        timeout(Duration::from_secs(2), probe.reached.notified())
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read(&head).unwrap(), genesis);
+        assert!(fence.is_file() && request.is_file() && !entry.exists());
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop(close);
+    }
+    wait_for_first_add_vault_release(path).await;
+    let original_fence = std::fs::read(&fence).unwrap();
+    let original_request = std::fs::read(&request).unwrap();
+    // A possible Entry is ambiguous even if its bytes were torn.
+    std::fs::write(&entry, []).unwrap();
+    {
+        let (blocked, main, queue) = app(path.to_owned(), None, true);
+        let reply = invoke(&main, "1", SECRET);
+        run(&queue).await;
+        refused(reply.await.unwrap());
+        let state = blocked.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    assert_eq!(std::fs::read(&entry).unwrap(), b"");
+    assert_eq!(std::fs::read(&fence).unwrap(), original_fence);
+    assert_eq!(std::fs::read(&request).unwrap(), original_request);
+    std::fs::remove_file(&entry).unwrap();
+    if request_unlinked {
+        // Recreate restart after the Request unlink but before the Fence
+        // unlink, using the same actual authenticated reservation.
+        std::fs::remove_file(&request).unwrap();
+    }
+    wait_for_first_add_vault_release(path).await;
+
+    let (app, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    assert_eq!(std::fs::read(&head).unwrap(), genesis);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        genesis_id
+    );
+    assert!(!fence.exists() && !request.exists() && !entry.exists());
+    let roster = command_value_after_busy(
+        &main,
+        &queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
+    )
+    .await;
+    assert_eq!(roster["members"].as_array().unwrap().len(), 1);
+    let client = connect().await;
+    let send = || client.request_connected(peer, ProtocolId("/catcoms/rr/1"), wire.clone());
+    let reply = timeout(Duration::from_secs(20), send())
+        .await
+        .unwrap()
+        .unwrap();
+    original.validate_first_join_delivery_data(&reply).unwrap();
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, genesis);
+    assert_eq!(
+        timeout(Duration::from_secs(20), send())
+            .await
+            .unwrap()
+            .unwrap(),
+        reply
+    );
+    assert_eq!(std::fs::read(&head).unwrap(), selected);
+    let state = app.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+}
+
+fn first_add_fixture_directory(path: &std::path::Path, depth: u8) -> Option<std::path::PathBuf> {
+    assert!(depth < 12, "bounded isolated fixture tree");
+    if path.join("text.seed").is_file() && path.join("head.bin").is_file() {
+        return Some(path.to_owned());
+    }
+    std::fs::read_dir(path).unwrap().find_map(|entry| {
+        let entry = entry.unwrap();
+        if entry.file_type().unwrap().is_dir() {
+            first_add_fixture_directory(&entry.path(), depth + 1)
+        } else {
+            None
+        }
+    })
+}
+
+async fn reopen_staged_first_add(
+    path: &std::path::Path,
+    directory: &std::path::Path,
+    parent: &[u8],
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
+    use catcoms_storage::kept::session_id;
+    let head = directory.join("head.bin");
+    let stage = directory.join("text.add.head-stage.v2");
+    let response = directory.join("text.add.response.v2");
+    let child = std::fs::read(&head).unwrap();
+    assert_ne!(child, parent);
+    assert!(!stage.exists());
+    // Recreate the cut before Head selection using the actual paid journal
+    // and child from the first TCP Add. Move the same child file back to Stage.
+    std::fs::rename(&head, &stage).unwrap();
+    std::fs::write(&head, parent).unwrap();
+    let original_id = session_id(&std::fs::File::open(&stage).unwrap()).unwrap();
+    let parked = response.with_extension("held-response");
+    std::fs::rename(&response, &parked).unwrap();
+    wait_for_first_add_vault_release(path).await;
+    {
+        let (blocked, main, queue) = app(path.to_owned(), None, true);
+        let reply = invoke(&main, "1", SECRET);
+        run(&queue).await;
+        refused(reply.await.unwrap());
+        let state = blocked.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    assert_eq!(std::fs::read(&head).unwrap(), parent);
+    assert_eq!(std::fs::read(&stage).unwrap(), child);
+    assert_eq!(
+        session_id(&std::fs::File::open(&stage).unwrap()).unwrap(),
+        original_id
+    );
+    assert!(!response.exists());
+    std::fs::rename(parked, &response).unwrap();
+    wait_for_first_add_vault_release(path).await;
+    let (reopened, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    assert!(!stage.exists());
+    assert_eq!(std::fs::read(&head).unwrap(), child);
+    assert_eq!(
+        session_id(&std::fs::File::open(&head).unwrap()).unwrap(),
+        original_id
+    );
+    (reopened, main, queue)
+}
+
+async fn reopen_first_add_outputs(
+    path: &std::path::Path,
+    directory: &std::path::Path,
+    parent: &[u8],
+    case: FirstWelcomeCase,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
+    use catcoms_storage::kept::session_id;
+    wait_for_first_add_vault_release(path).await;
+    let head = directory.join("head.bin");
+    let stage = directory.join("text.add.head-stage.v2");
+    let scratch = directory.join("text.add.first-output-pair.v1");
+    let response = directory.join("text.add.response.v2");
+    let raw_welcome = directory.join("text.add.raw-welcome.v2");
+    let original_response = std::fs::read(&response).unwrap();
+    let original_signature = std::fs::read(&raw_welcome).unwrap();
+    let child = std::fs::read(&head).unwrap();
+    assert_ne!(child, parent);
+    let archives = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|entry| {
+            entry
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("h-") && name.ends_with(".bin"))
+        })
+        .collect::<Vec<_>>();
+    let [archive] = archives.as_slice() else {
+        panic!("the first governed Add has one immutable archive");
+    };
+    let archive_bytes = std::fs::read(archive).unwrap();
+    let hold_id = |name: &std::path::Path| session_id(&std::fs::File::open(name).unwrap()).unwrap();
+    let signature_id = hold_id(&raw_welcome);
+    let mut pair = child.clone();
+    pair.extend_from_slice(&archive_bytes);
+    let mut response_id = None;
+    // Recreate earlier file cuts from the real first TCP Add. The original
+    // journal and signed delivery stay unchanged in every case.
+    std::fs::write(&head, parent).unwrap();
+    let earlier_ids = match case {
+        FirstWelcomeCase::ResponseOnly
+        | FirstWelcomeCase::TornOutputCopy
+        | FirstWelcomeCase::RawWelcome { .. }
+        | FirstWelcomeCase::PartialResponse => {
+            std::fs::remove_file(archive).unwrap();
+            assert!(!stage.exists());
+            if matches!(case, FirstWelcomeCase::TornOutputCopy) {
+                std::fs::write(&scratch, &pair[..child.len() / 2]).unwrap();
+            }
+            if let FirstWelcomeCase::RawWelcome { torn_copy } = case {
+                std::fs::remove_file(&response).unwrap();
+                assert!(!scratch.exists());
+                if torn_copy {
+                    std::fs::write(&scratch, &pair[..child.len() / 2]).unwrap();
+                }
+            }
+            if matches!(case, FirstWelcomeCase::PartialResponse) {
+                std::fs::write(&scratch, &pair).unwrap();
+                let prefix = &original_response[..original_response.len() / 2];
+                let mut conflicting = prefix.to_vec();
+                conflicting[0] ^= 1;
+                std::fs::write(&response, &conflicting).unwrap();
+                response_id = Some(hold_id(&response));
+                {
+                    let (blocked, main, queue) = app(path.to_owned(), None, true);
+                    let reply = invoke(&main, "1", SECRET);
+                    run(&queue).await;
+                    refused(reply.await.unwrap());
+                    let state = blocked.state::<AppState>();
+                    assert!(state.store.lock().await.is_none());
+                    assert!(state.servers.lock().await.is_empty());
+                }
+                wait_for_first_add_vault_release(path).await;
+                assert_eq!(std::fs::read(&head).unwrap(), parent);
+                assert_eq!(std::fs::read(&response).unwrap(), conflicting);
+                assert_eq!(Some(hold_id(&response)), response_id);
+                assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+                assert!(!stage.exists() && !archive.exists());
+                std::fs::write(&response, prefix).unwrap();
+            }
+            None
+        }
+        FirstWelcomeCase::PartialOutputs => {
+            std::fs::write(&scratch, &pair).unwrap();
+            std::fs::write(&stage, []).unwrap();
+            let prefix = &archive_bytes[..archive_bytes.len() / 2];
+            let mut conflicting = prefix.to_vec();
+            conflicting[0] ^= 1;
+            std::fs::write(archive, &conflicting).unwrap();
+            let ids = (hold_id(&stage), hold_id(archive), hold_id(&scratch));
+            {
+                let (blocked, main, queue) = app(path.to_owned(), None, true);
+                let reply = invoke(&main, "1", SECRET);
+                run(&queue).await;
+                refused(reply.await.unwrap());
+                let state = blocked.state::<AppState>();
+                assert!(state.store.lock().await.is_none());
+                assert!(state.servers.lock().await.is_empty());
+            }
+            wait_for_first_add_vault_release(path).await;
+            assert_eq!(std::fs::read(&head).unwrap(), parent);
+            assert!(std::fs::read(&stage).unwrap().is_empty());
+            assert_eq!(std::fs::read(archive).unwrap(), conflicting);
+            assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+            assert_eq!((hold_id(&stage), hold_id(archive), hold_id(&scratch)), ids);
+            std::fs::write(archive, prefix).unwrap();
+            Some(ids)
+        }
+        _ => unreachable!("an original signed-response cut"),
+    };
+    let (reopened, main, queue) = app(path.to_owned(), None, true);
+    unlock_current(&reopened, &main, &queue).await;
+    let selected = std::fs::read(&head).unwrap();
+    assert_ne!(selected, parent);
+    assert!(!stage.exists());
+    let covered = std::fs::read(&response).unwrap();
+    if matches!(case, FirstWelcomeCase::RawWelcome { .. }) {
+        // Recovery may use a fresh storage nonce. The caller below still
+        // compares the original and recovered TCP delivery byte for byte.
+        assert_eq!(covered.len(), original_response.len());
+    } else {
+        assert_eq!(covered, original_response);
+    }
+    assert_eq!(hold_id(&raw_welcome), signature_id);
+    assert_eq!(std::fs::read(&raw_welcome).unwrap(), original_signature);
+    assert!(std::fs::read(&scratch).unwrap().starts_with(&selected));
+    if let Some(response_id) = response_id {
+        assert_eq!(hold_id(&response), response_id);
+        assert_eq!(selected, child);
+        assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+        assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+    }
+    if let Some(ids) = earlier_ids {
+        assert_eq!(selected, child);
+        assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+        assert_eq!(std::fs::read(&scratch).unwrap(), pair);
+        assert_eq!((hold_id(&head), hold_id(archive), hold_id(&scratch)), ids);
+        // Once both canonical outputs verify independently, damaged
+        // scratch cannot make that older source of recovery unavailable.
+        let state = reopened.state::<AppState>();
+        let close = register_vault_close(&state).await.unwrap();
+        sources::close_server_rows(&state, &SystemClock)
+            .await
+            .unwrap();
+        drop((close, state));
+        drop((reopened, main, queue));
+        wait_for_first_add_vault_release(path).await;
+        std::fs::rename(&head, &stage).unwrap();
+        std::fs::write(&head, parent).unwrap();
+        let damaged = b"damaged private recovery copy";
+        std::fs::write(&scratch, damaged).unwrap();
+        let (reopened, main, queue) = app(path.to_owned(), None, true);
+        unlock_current(&reopened, &main, &queue).await;
+        assert_eq!(std::fs::read(&head).unwrap(), child);
+        assert!(!stage.exists());
+        assert_eq!(std::fs::read(archive).unwrap(), archive_bytes);
+        assert_eq!(std::fs::read(&scratch).unwrap(), damaged);
+        assert_eq!((hold_id(&head), hold_id(archive), hold_id(&scratch)), ids);
+        return (reopened, main, queue);
+    }
+    (reopened, main, queue)
+}
+
+async fn wait_for_first_add_vault_release(path: &std::path::Path) {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match catcoms_storage::vault::acquire_vault_session(path) {
+                Ok(vault) => return drop(vault),
+                Err(catcoms_storage::StorageError::VaultBusy) => {
+                    SystemClock.sleep(Duration::from_millis(20)).await;
+                }
+                Err(other) => panic!("the original vault session refused: {other}"),
+            }
+        }
+    })
+    .await
+    .expect("the preceding instance released the original vault");
+}
+
+async fn assert_cold_founder_startup_refused(path: &std::path::Path) {
+    {
+        let (app, main, queue) = app(path.to_owned(), None, true);
+        let reply = invoke(&main, "1", SECRET);
+        run(&queue).await;
+        refused(reply.await.unwrap());
+        let state = app.state::<AppState>();
+        assert!(state.store.lock().await.is_none());
+        assert!(state.servers.lock().await.is_empty());
+    }
+    wait_for_first_add_vault_release(path).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_connected_join_gated_route_publishes_one_original_joined_row() {
+    native_text_connected_join(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_unconfirmed_delete_invalidates_the_visible_founder_message() {
+    native_text_connected_join(true).await;
+}
+
+async fn native_text_connected_join(block_delete_archive: bool) {
     let root = tempfile::tempdir().unwrap();
-    let (founder, founder_window, founder_queue) = app(root.path().join("founder"), None, true);
+    let founder_path = root.path().join("founder");
+    let (founder, founder_window, founder_queue) = app(founder_path.clone(), None, true);
     let joiner_path = root.path().join("joiner");
     let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
     unlock_current(&founder, &founder_window, &founder_queue).await;
@@ -2077,6 +7814,11 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     let found = found_request(&founder_window, 1, "Founder group");
     run(&founder_queue).await;
     let found = found_value(found.await.unwrap());
+    assert!(
+        founder_path.join("chat-v2-removed-holds").is_dir()
+            && founder_path.join("chat-v2-review-decisions").is_dir(),
+        "first native Found publishes only after its exact original review mounts"
+    );
     let listing = resume_request(&founder_window);
     run(&founder_queue).await;
     let listing = found_value(listing.await.unwrap());
@@ -2097,20 +7839,24 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     let preview = found_value(preview.await.unwrap());
     assert_eq!(preview["approved_host_required"], true);
     assert_eq!(preview["direct_routes"], 0);
-    let join = |host, display| {
-        invite_command(
-            &joiner_window,
-            "join_server",
-            serde_json::json!({
-                "inviteHex": code, "approvedHost": host, "displayName": display,
-                "serverName": "My joined group", "isDm": false, "allowSwitchboards": false,
-            }),
-        )
+    let join_payload = |host: &str, display: &str| {
+        serde_json::json!({
+            "inviteHex": code, "approvedHost": host, "displayName": display,
+            "serverName": "My joined group", "isDm": false, "allowSwitchboards": false,
+        })
     };
+    let join =
+        |host, display| invite_command(&joiner_window, "join_server", join_payload(host, display));
     refused(join("localhost", "Member").await.unwrap());
     refused(join("0.0.0.0", "Member").await.unwrap());
     assert!(joiner_queue.lock().unwrap().is_empty());
     let joiner_state = joiner.state::<AppState>();
+    let idle = (!block_delete_archive).then(AdmissionBarrier::new);
+    *joiner_state
+        .native_text
+        .join_publication_idle_edge
+        .lock()
+        .unwrap() = idle.clone();
     let occupied = {
         let store = joiner_state.store.lock().await;
         let vault = store.as_ref().unwrap().as_text_v2().unwrap();
@@ -2120,11 +7866,6 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     let startup = AdmissionBarrier::new();
     let history = AdmissionBarrier::new();
     *joiner_state.native_text.join_startup_edge.lock().unwrap() = Some(startup.clone());
-    *joiner_state
-        .native_text
-        .history_capture_edge
-        .lock()
-        .unwrap() = Some(history.clone());
     let original = join("127.0.0.1", "Member");
     let join_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
     let initial_response = tokio::time::timeout(Duration::from_secs(30), async {
@@ -2136,18 +7877,50 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     })
     .await
     .expect("the native Join completes over the founder TCP actor");
-    assert!(
-        matches!(initial_response, tauri::ipc::InvokeResponse::Ok(_)),
-        "initial native join after metadata capture release"
-    );
+    if let tauri::ipc::InvokeResponse::Err(error) = &initial_response {
+        panic!("initial native join after metadata capture release refused: {error:?}");
+    }
     let original = found_value(initial_response);
     assert_eq!(original["backend"], "text-v2");
     assert_eq!(original["name"], "My joined group");
     assert_eq!(original["display_name"], "Member");
     assert_eq!(original["channel"], found["channel"]);
+    assert!(
+        joiner_path.join("chat-v2-review-received").is_dir(),
+        "the first native joined result already has its original receiver"
+    );
     timeout(Duration::from_secs(5), startup.arrived.notified())
         .await
         .expect("Join published before starting the original row workers");
+    let id = original["server"].as_u64().unwrap();
+    let generation = joiner_state.ui_session_generation.load(Ordering::SeqCst);
+    if !block_delete_archive {
+        // No workers can take these ends while startup is parked. The first
+        // preparation also owns metadata. The next retains only its end.
+        let (first, ..) = capture_joined_worker(&joiner_state, id, generation).await;
+        let (second, ..) = capture_joined_worker(&joiner_state, id, generation).await;
+        assert!(!first.is_capture_busy_cached());
+        assert!(second.is_capture_busy_cached());
+        let blocked = native_history_request(&joiner_window, &original, "0", None, 8);
+        run(&joiner_queue).await;
+        assert!(matches!(
+            blocked.await.unwrap(),
+            tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)
+        ));
+        drop(first);
+        let read = native_history_request(&joiner_window, &original, "0", None, 8);
+        run(&joiner_queue).await;
+        assert_eq!(
+            found_value(read.await.unwrap())["items"],
+            serde_json::json!([])
+        );
+        drop(second);
+    }
+    *joiner_state
+        .native_text
+        .history_capture_edge
+        .lock()
+        .unwrap() = Some(history.clone());
     let first_history = native_history_request(&joiner_window, &original, "0", None, 8);
     let history_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
     timeout(Duration::from_secs(5), history.arrived.notified())
@@ -2169,8 +7942,6 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
         .await
         .expect("startup retries a contended row lookup before attaching workers");
     }
-    let id = original["server"].as_u64().unwrap();
-    let generation = joiner_state.ui_session_generation.load(Ordering::SeqCst);
     let (original_ingress, _, _, _) = capture_joined_worker(&joiner_state, id, generation).await;
     let (ingress, release_ingress) = BlockingIoBarrier::new();
     let held = ingress.clone();
@@ -2214,10 +7985,37 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
         .data()
         .instance;
     let original_publication = assert_joined_connected_workers(&state, id).await;
-    let probe = native_received_request(&joiner_window, &original);
-    run(&joiner_queue).await;
+    let received_probe = serde_json::json!({
+        "server": original["server"],
+        "channel": original["channel"],
+        "expectedContext": original["context"],
+        "receivedAction": hex::encode([249; 32]),
+    });
+    if !block_delete_archive {
+        let occupied = hold_vault_metadata(&state).await;
+        let probe = invite_command(&joiner_window, "get_message_page", received_probe.clone());
+        // The same Busy can be returned before scheduling or during capture.
+        // Keep the slot held in either case and require the exact refusal.
+        let pending = joiner_queue.lock().unwrap().pop();
+        if let Some(work) = pending {
+            work.await;
+        }
+        assert!(matches!(
+            probe.await.unwrap(),
+            tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)
+        ));
+        drop(occupied);
+    }
+    let probe = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        received_probe,
+    )
+    .await;
     assert_eq!(
-        found_value(probe.await.unwrap()),
+        probe,
         serde_json::json!({"backend":"text-v2","scope":"received-live","item":null})
     );
     let archive_request = |row: &serde_json::Value, payload: serde_json::Value| {
@@ -2227,28 +8025,47 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
         body["expectedContext"] = row["context"].clone();
         body
     };
+    let reviewed = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        archive_request(&original, serde_json::json!({ "reviewedAfter": null })),
+    )
+    .await;
+    assert_eq!(
+        reviewed,
+        serde_json::json!({
+            "backend": "text-v2", "scope": "reviewed-archive-index",
+            "status": "current", "ids": [], "next": null
+        })
+    );
     let empty_archive = serde_json::json!({
         "backend":"text-v2","scope":"received-archive-index","available":true,"ids":[],"more":false,
     });
-    let probe = invite_command(
+    let probe = command_value_after_busy(
         &joiner_window,
+        &joiner_queue,
         "get_message_page",
+        history::BUSY,
         archive_request(
             &original,
             serde_json::json!({"archiveAfter":null,"limit":8}),
         ),
-    );
-    run(&joiner_queue).await;
-    assert_eq!(found_value(probe.await.unwrap()), empty_archive);
+    )
+    .await;
+    assert_eq!(probe, empty_archive);
     let missing = hex::encode([249; 32]);
-    let probe = invite_command(
+    let probe = command_value_after_busy(
         &joiner_window,
+        &joiner_queue,
         "get_message_page",
+        history::BUSY,
         archive_request(&original, serde_json::json!({"archivedAction":missing})),
-    );
-    run(&joiner_queue).await;
+    )
+    .await;
     assert_eq!(
-        found_value(probe.await.unwrap()),
+        probe,
         serde_json::json!({"backend":"text-v2","scope":"received-archive","item":null})
     );
     let work = joined_work(&state, id).await;
@@ -2259,30 +8076,37 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     let delete = catcoms_replication::chat::ActionId::from_bytes([247; 32]);
     {
         let _permit = work.foreground(scope.clone()).await.unwrap();
-        work.note_archive_change(edit, target, false);
-        work.note_archive_change(delete, target, false);
-        work.note_archive_change(edit, target, true);
+        assert_eq!(work.reserve_archive_change(edit, target), Some(true));
+        assert_eq!(work.reserve_archive_change(delete, target), Some(true));
+        work.settle_archive_change(edit, target);
     }
-    let probe = invite_command(
+    let probe = command_after_busy(
         &joiner_window,
+        &joiner_queue,
         "get_message_page",
+        history::BUSY,
         archive_request(&original, serde_json::json!({"archivedAction":missing})),
-    );
-    run(&joiner_queue).await;
-    refused(probe.await.unwrap());
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = probe else {
+        panic!("the archive replied before its outstanding deletion settled");
+    };
+    assert_eq!(error.0, "A received change is waiting to be saved.");
     {
         let _permit = work.foreground(scope).await.unwrap();
-        work.note_archive_change(delete, target, true);
+        work.settle_archive_change(delete, target);
     }
     drop(work);
-    let probe = invite_command(
+    let probe = command_value_after_busy(
         &joiner_window,
+        &joiner_queue,
         "get_message_page",
+        history::BUSY,
         archive_request(&original, serde_json::json!({"archivedAction":missing})),
-    );
-    run(&joiner_queue).await;
+    )
+    .await;
     assert_eq!(
-        found_value(probe.await.unwrap()),
+        probe,
         serde_json::json!({"backend":"text-v2","scope":"received-archive","item":null})
     );
     let probe = invite_command(
@@ -2305,38 +8129,102 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     let mut raw = [0; 32];
     hex::decode_to_slice(founder_action, &mut raw).unwrap();
     let action = catcoms_replication::chat::ActionId::from_bytes(raw);
-    {
-        let work = joined_work(&state, id).await;
-        timeout(Duration::from_secs(15), async {
-            loop {
-                let guarded = work.received.try_lock().ok().and_then(|slot| {
-                    slot.as_ref()?.read_message_projection(action).ok().flatten()
-                });
-                if let Some(guarded) = guarded {
-                    assert!(guarded.with_publication(|projection| matches!(
-                        projection, catcoms_replication::chat::GuardedProjection::Visible { text, .. }
-                        if text == founder_text
-                    )).unwrap());
+    timeout(Duration::from_secs(15), async {
+        loop {
+            let result = command_after_busy(
+                &joiner_window,
+                &joiner_queue,
+                "get_message_page",
+                history::BUSY,
+                archive_request(
+                    &original,
+                    serde_json::json!({"receivedAction":founder_action}),
+                ),
+            )
+            .await;
+            if let tauri::ipc::InvokeResponse::Ok(raw) = result {
+                let received: serde_json::Value = raw.deserialize().unwrap();
+                if !received["item"].is_null() {
+                    assert_eq!(received["item"]["text"], founder_text);
                     break;
                 }
-                SystemClock.sleep(Duration::from_millis(20)).await;
             }
-        }).await.expect("the automatic founder worker sent exact saved text to the joined receiver");
-    }
+            SystemClock.sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the automatic founder worker selected exact text on the joined receiver");
 
+    use tauri::Listener;
+    let delete_notices = block_delete_archive.then(|| {
+        let (notices, changes) = tokio::sync::mpsc::unbounded_channel();
+        let listener = founder.listen_any("chat-v2-received", move |event| {
+            let body: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+            let _ = notices.send(body);
+        });
+        (listener, changes)
+    });
     let member_text = "Joined message on the founder's installed receiver";
-    let send = native_send_request(&joiner_window, &original, 20, member_text);
-    run(&joiner_queue).await;
-    let send = found_value(send.await.unwrap());
+    if let Some(idle) = &idle {
+        timeout(Duration::from_secs(10), idle.arrived.notified())
+            .await
+            .expect("the joined publication worker checked its empty durable outbox");
+    }
+    let publication = (!block_delete_archive).then(|| {
+        let probe = Arc::new(PublicationTurnProbe {
+            before: AdmissionBarrier::new(),
+            queued: Notify::new(),
+            woke_from_idle: AtomicBool::new(false),
+        });
+        *state.native_text.publication_turn_probe.lock().unwrap() = Some(probe.clone());
+        probe
+    });
+    let send = command_value_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&original, 20, member_text),
+    )
+    .await;
     let member_action = send["message_id"].as_str().unwrap();
     assert_eq!(send["ordinal"], "0");
-    timeout(Duration::from_secs(18), async {
+    if let Some(idle) = idle {
+        idle.release.notify_one();
+    }
+    if let Some(publication) = publication {
+        timeout(
+            Duration::from_secs(6),
+            publication.before.arrived.notified(),
+        )
+        .await
+        .expect("the original joined publication worker reached its preparation turn");
+        assert!(publication.woke_from_idle.load(Ordering::SeqCst));
+        let local = joined_work(&state, id).await;
+        let scope = keep_session::current(&state, generation).unwrap();
+        let holder = timeout(Duration::from_secs(3), local.foreground(scope))
+            .await
+            .expect("acquire the original row's local work permit")
+            .unwrap();
+        publication.before.release.notify_one();
+        timeout(Duration::from_secs(3), publication.queued.notified())
+            .await
+            .expect("the outbox turn waits for the original row instead of dropping it");
+        // Release the holder and require real TCP and durable checkpoint
+        // success within the existing publication bound.
+        drop(holder);
+    }
+    let mut phase = "founder received view";
+    let mut admitted_reads = 0;
+    let mut refused_reads = 0;
+    let outcome = timeout(Duration::from_secs(18), async {
         loop {
             let received = invite_command(&founder_window, "get_message_page",
                 archive_request(&found, serde_json::json!({"receivedAction":member_action})));
             let task = founder_queue.lock().unwrap().pop();
             if let Some(task) = task { task.await; }
             if let tauri::ipc::InvokeResponse::Ok(body) = received.await.unwrap() {
+                admitted_reads += 1;
                 let body: serde_json::Value = body.deserialize().unwrap();
                 if !body["item"].is_null() {
                     assert_eq!(body, serde_json::json!({
@@ -2345,58 +8233,196 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
                     }));
                     break;
                 }
+            } else {
+                refused_reads += 1;
             }
             SystemClock.sleep(Duration::from_millis(35)).await;
         }
+        phase = "joined outbox checkpoint";
+        admitted_reads = 0;
+        refused_reads = 0;
         loop {
             let page = native_history_request(&joiner_window, &original, "0", None, 8);
             let task = joiner_queue.lock().unwrap().pop();
             if let Some(task) = task { task.await; }
             if let tauri::ipc::InvokeResponse::Ok(body) = page.await.unwrap() {
+                admitted_reads += 1;
                 let body: serde_json::Value = body.deserialize().unwrap();
                 if body["items"][0]["status"] == "submitted" {
                     assert_eq!(body["items"][0]["action"], member_action);
                     break;
                 }
+            } else {
+                refused_reads += 1;
             }
             SystemClock.sleep(Duration::from_millis(35)).await;
         }
-    }).await.expect("the native founder received the member's original over TCP and the joined outbox checkpointed");
-
-    let page = invite_command(
-        &founder_window,
-        "get_message_page",
-        archive_request(&found, serde_json::json!({"archiveAfter":null,"limit":8})),
+    }).await;
+    assert!(
+        outcome.is_ok(),
+        "native member publication timed out in {phase} after {admitted_reads} admitted and {refused_reads} refused reads"
     );
-    run(&founder_queue).await;
+
+    let page = command_value_after_busy(
+        &founder_window,
+        &founder_queue,
+        "get_message_page",
+        history::BUSY,
+        archive_request(&found, serde_json::json!({"archiveAfter":null,"limit":8})),
+    )
+    .await;
     assert_eq!(
-        found_value(page.await.unwrap()),
+        page,
         serde_json::json!({
             "backend":"text-v2","scope":"received-archive-index","available":true,
             "ids":[member_action],"more":false,
         })
     );
-    let archived = invite_command(
+    let archived = command_value_after_busy(
         &founder_window,
+        &founder_queue,
         "get_message_page",
+        history::BUSY,
         archive_request(&found, serde_json::json!({"archivedAction":member_action})),
-    );
-    run(&founder_queue).await;
+    )
+    .await;
     assert_eq!(
-        found_value(archived.await.unwrap()),
+        archived,
         serde_json::json!({
             "backend":"text-v2","scope":"received-archive",
             "item":{"action":member_action,"text":member_text,"certainty":"provisional"},
         })
+    );
+    let audit = |row: &serde_json::Value, target| {
+        archive_request(
+            row,
+            serde_json::json!({"auditAction":target,"auditAfter":null,"limit":8}),
+        )
+    };
+    if let Some((listener, mut changes)) = delete_notices {
+        timeout(Duration::from_secs(12), async {
+            while let Some(notice) = changes.recv().await {
+                if notice["action"] == member_action {
+                    return;
+                }
+            }
+            panic!("the original Create notice did not arrive");
+        })
+        .await
+        .unwrap();
+        while changes.try_recv().is_ok() {}
+        let wal = root
+            .path()
+            .join("founder/chat-v2-received-history/history.wal");
+        assert!(!wal.exists());
+        let obstruction = b"incomplete history write";
+        std::fs::write(&wal, obstruction).unwrap();
+        let deletion = command_value_after_busy(
+            &joiner_window,
+            &joiner_queue,
+            "delete_message",
+            sending::BUSY,
+            archive_request(
+                &original,
+                serde_json::json!({"retryToken":hex::encode([30;32]), "messageId":member_action,
+                    "expectedRevision":member_action}),
+            ),
+        )
+        .await;
+        assert_eq!(deletion["disposition"], "saved-local");
+        let action_id = |hex: &str| {
+            catcoms_replication::chat::ActionId::from_bytes(
+                hex::decode(hex).unwrap().try_into().unwrap(),
+            )
+        };
+        let action = action_id(deletion["message_id"].as_str().unwrap());
+        let target = action_id(member_action);
+        let state = founder.state::<AppState>();
+        let work = joined_work(&state, found["server"].as_u64().unwrap()).await;
+        timeout(Duration::from_secs(18), async {
+            while let Some(notice) = changes.recv().await {
+                if notice["action"] == member_action {
+                    assert_eq!(notice["context"], found["context"]);
+                    assert_eq!(notice["server"], found["server"]);
+                    if work
+                        .unsettled_archive_changes(target)
+                        .unwrap()
+                        .contains(&Some(action))
+                    {
+                        return;
+                    }
+                }
+            }
+            panic!("the invalidation listener closed");
+        })
+        .await
+        .expect("the original founder row invalidates the displayed Create before settlement");
+        let result = command_after_busy(
+            &founder_window,
+            &founder_queue,
+            "get_message_page",
+            history::BUSY,
+            archive_request(&found, serde_json::json!({"receivedAction":member_action})),
+        )
+        .await;
+        refused(result);
+        assert_eq!(std::fs::read(&wal).unwrap(), obstruction);
+        founder.unlisten(listener);
+        std::fs::remove_file(wal).unwrap();
+        for state in [founder.state::<AppState>(), joiner.state::<AppState>()] {
+            let close = register_vault_close(&state).await.unwrap();
+            sources::close_server_rows(&state, &SystemClock)
+                .await
+                .unwrap();
+            drop(close);
+        }
+        return;
+    }
+    let warm_audit = command_value_after_busy(
+        &founder_window,
+        &founder_queue,
+        "get_message_page",
+        history::BUSY,
+        audit(&found, None),
+    )
+    .await;
+    assert_eq!(warm_audit["scope"], "selected-shared-history-audit");
+    assert!(warm_audit["target"].is_null());
+    assert_eq!(warm_audit["items"].as_array().unwrap().len(), 1);
+    assert_eq!(warm_audit["items"][0]["action"], member_action);
+    assert_eq!(warm_audit["items"][0]["body"]["text"], member_text);
+    for field in ["signer", "admission", "original_digest"] {
+        assert_eq!(warm_audit["items"][0][field].as_str().unwrap().len(), 64);
+    }
+    let denied = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "get_message_page",
+        history::BUSY,
+        audit(&original, Some(member_action)),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = denied else {
+        panic!("a joined row returned the founder's retained records");
+    };
+    assert_eq!(
+        error.0,
+        "Only the server owner can inspect retained records."
     );
 
     // The saved native row can be reported after the actual founder retires.
     let locked = snapshot_request(&founder_window, None);
     run(&founder_queue).await;
     assert!(snapshot_result(locked.await.unwrap())["continuity_error"].is_null());
-    let retry = join("127.0.0.1", "Member");
-    run(&joiner_queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), original);
+    let retry = command_after_busy(
+        &joiner_window,
+        &joiner_queue,
+        "join_server",
+        joining::BUSY,
+        join_payload("127.0.0.1", "Member"),
+    )
+    .await;
+    assert_eq!(found_value(retry), original);
     let changed = join("127.0.0.1", "Changed member");
     run(&joiner_queue).await;
     refused(changed.await.unwrap());
@@ -2491,15 +8517,51 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     assert_eq!(preview["expires_at_ms"], expires);
     assert_eq!(preview["approved_host_required"], true);
     let recovered_publication = assert_joined_connected_workers(&state, id).await;
-    let retry = native_send_request(&window, &restored[0], 9, "Joined message");
-    run(&queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), saved);
-    let page = native_history_request(&window, &restored[0], "0", Some("2"), 8);
-    run(&queue).await;
-    assert_eq!(found_value(page.await.unwrap()), history);
-    let changed = native_send_request(&window, &restored[0], 9, "Changed joined message");
-    run(&queue).await;
-    refused(changed.await.unwrap());
+    // A reopened row can already be recovering in the background. A
+    // synchronous Busy schedules no task and preserves the original token.
+    let retry = command_value_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&restored[0], 9, "Joined message"),
+    )
+    .await;
+    assert_eq!(retry, saved);
+    let page = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
+        archive_request(
+            &restored[0],
+            serde_json::json!({"start":"0","endExclusive":"2","limit":8}),
+        ),
+    )
+    .await;
+    assert_eq!(page, history);
+    let changed = command_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        serde_json::json!({
+            "server": restored[0]["server"],
+            "channel": restored[0]["channel"],
+            "expectedContext": restored[0]["context"],
+            "retryToken": hex::encode([9; 32]),
+            "text": "Changed joined message",
+            "replyTo": null,
+        }),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = changed else {
+        panic!("changed payload reused a saved message token");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some("This retry belongs to a different message request.")
+    );
 
     let founder_state = founder.state::<AppState>();
     let close = register_vault_close(&founder_state).await.unwrap();
@@ -2526,35 +8588,48 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     assert_eq!(fresh["disposition"], "saved-local");
     assert_eq!(fresh["ordinal"], "2");
     assert_ne!(fresh["message_id"], saved["message_id"]);
-    let fixed_page = native_history_request(&window, &restored[0], "0", Some("2"), 8);
-    run(&queue).await;
-    assert_eq!(found_value(fixed_page.await.unwrap()), history);
-    let probe = invite_command(
+    let fixed_page = command_value_after_busy(
         &window,
+        &queue,
         "get_message_page",
+        history::BUSY,
+        archive_request(
+            &restored[0],
+            serde_json::json!({"start":"0","endExclusive":"2","limit":8}),
+        ),
+    )
+    .await;
+    assert_eq!(fixed_page, history);
+    let probe = command_value_after_busy(
+        &window,
+        &queue,
+        "get_message_page",
+        history::BUSY,
         archive_request(
             &restored[0],
             serde_json::json!({"archiveAfter":null,"limit":8}),
         ),
-    );
-    run(&queue).await;
+    )
+    .await;
     assert_eq!(
-        found_value(probe.await.unwrap()),
+        probe,
         serde_json::json!({
             "backend":"text-v2","scope":"received-archive-index","available":true,"ids":[founder_action],"more":false,
         })
     );
-    let probe = invite_command(
+    let probe = command_value_after_busy(
         &window,
+        &queue,
         "get_message_page",
+        history::BUSY,
         archive_request(
             &restored[0],
             serde_json::json!({"archivedAction":founder_action}),
         ),
-    );
-    run(&queue).await;
+    )
+    .await;
     assert_eq!(
-        found_value(probe.await.unwrap()),
+        probe,
         serde_json::json!({
             "backend":"text-v2","scope":"received-archive",
             "item":{"action":founder_action,"text":founder_text,"certainty":"provisional"},
@@ -2585,18 +8660,29 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
             "restored founder {field}"
         );
     }
-    let probe = invite_command(
+    let archived = command_value_after_busy(
         &founder_window,
+        &founder_queue,
         "get_message_page",
+        history::BUSY,
         archive_request(
             founder_row,
             serde_json::json!({ "archivedAction": member_action }),
         ),
-    );
-    run(&founder_queue).await;
-    let archived = found_value(probe.await.unwrap());
+    )
+    .await;
     assert_eq!(archived["item"]["action"], member_action);
     assert_eq!(archived["item"]["text"], member_text);
+    let cold_audit = command_value_after_busy(
+        &founder_window,
+        &founder_queue,
+        "get_message_page",
+        history::BUSY,
+        audit(founder_row, Some(member_action)),
+    )
+    .await;
+    assert_eq!(cold_audit["target"], member_action);
+    assert_eq!(cold_audit["items"], warm_audit["items"]);
     let page = native_history_request(&founder_window, founder_row, "0", None, 8);
     run(&founder_queue).await;
     let own = found_value(page.await.unwrap());
@@ -2689,16 +8775,26 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
     ] {
         let received = tokio::time::timeout(Duration::from_secs(30), async {
             loop {
-                let probe = invite_command(
+                let reply = command_after_busy(
                     window,
+                    queue,
                     "get_message_page",
+                    history::BUSY,
                     archive_request(row, serde_json::json!({"archivedAction":action})),
-                );
-                run(queue).await;
-                if let tauri::ipc::InvokeResponse::Ok(body) = probe.await.unwrap() {
-                    let value = body.deserialize::<serde_json::Value>().unwrap();
-                    if &value["item"]["action"] == action {
-                        break value;
+                )
+                .await;
+                match reply {
+                    tauri::ipc::InvokeResponse::Ok(body) => {
+                        let value = body.deserialize::<serde_json::Value>().unwrap();
+                        if !value["item"].is_null() {
+                            assert_eq!(&value["item"]["action"], action);
+                            break value;
+                        }
+                    }
+                    tauri::ipc::InvokeResponse::Err(error)
+                        if error.0 == "A received change is waiting to be saved." => {}
+                    tauri::ipc::InvokeResponse::Err(error) => {
+                        panic!("the waiting archive read refused: {error:?}")
                     }
                 }
                 SystemClock.sleep(Duration::from_millis(50)).await;
@@ -2825,6 +8921,39 @@ async fn native_text_connected_join_gated_route_publishes_one_original_joined_ro
         .unwrap();
     assert_joined_publication_stopped(recovered_publication).await;
     drop(close);
+    // Changing only the original founder source must withhold the prepared
+    // audit even though the UI generation and table entry still match.
+    let edge = AdmissionBarrier::new();
+    *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
+    let late = invite_command(
+        &founder_window,
+        "get_message_page",
+        audit(founder_row, Some(member_action)),
+    );
+    let task = tokio::spawn(founder_queue.lock().unwrap().pop().unwrap());
+    timeout(Duration::from_secs(10), edge.arrived.notified())
+        .await
+        .expect("an authorized audit held its exact records before native publication");
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    {
+        let table = state.servers.lock().await;
+        let row = table
+            .native(&founder_row["server"].as_u64().unwrap())
+            .unwrap();
+        row.data()
+            .selection
+            .founder()
+            .unwrap()
+            .close_original_cached();
+    }
+    edge.release.notify_one();
+    task.await.unwrap();
+    refused(late.await.unwrap());
+    assert_eq!(
+        state.ui_session_generation.load(Ordering::SeqCst),
+        generation
+    );
+    *state.native_text.text_reply_edge.lock().unwrap() = None;
     let close = register_vault_close(&state).await.unwrap();
     sources::close_server_rows(&state, &SystemClock)
         .await
@@ -3167,6 +9296,383 @@ async fn native_text_send_lost_observer_keeps_actual_admitted_io_ahead_of_lock_c
     run(&queue).await;
     assert_eq!(found_value(again.await.unwrap()), saved);
 }
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("vault");
+    let (app, main, queue) = app(path.clone(), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let found = found_request(&main, 1, "Original");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    let state = app.state::<AppState>();
+    let server = found["server"].as_u64().unwrap();
+    let leave = || {
+        invite_command(
+            &main,
+            departure::COMMAND,
+            serde_json::json!({
+                "server": server,
+                "expectedContext": found["context"],
+            }),
+        )
+    };
+    let leave_at = async |edge: &AdmissionBarrier| {
+        timeout(Duration::from_secs(60), async {
+            loop {
+                // Ordinary founder work can yield Busy before the barrier.
+                // Observe the actual reply, including a router refusal that
+                // never scheduled a worker.
+                let mut reply = leave();
+                let task = queue.lock().unwrap().pop().map(tokio::spawn);
+                let result = tokio::select! {
+                    biased;
+                    _ = edge.arrived.notified() => {
+                        break (reply, task.expect("the Leave at the barrier owns its worker"));
+                    }
+                    result = &mut reply => result.expect("the Leave command replied"),
+                };
+                if let Some(task) = task {
+                    task.await.unwrap();
+                }
+                let tauri::ipc::InvokeResponse::Err(error) = result else {
+                    panic!("Leave completed without waiting at its admission barrier");
+                };
+                assert!(
+                    matches!(error.0.as_str(), Some(departure::BUSY | founding::BUSY)),
+                    "Leave stopped before the admission barrier: {}",
+                    error.0
+                );
+                SystemClock.sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the original Leave reaches its barrier within the existing bound")
+    };
+    let current = path.join("chat-critical-namespaces.bin");
+    let original_catalog = std::fs::read(&current).unwrap();
+    let original_index = index(&path);
+
+    let edge = AdmissionBarrier::new();
+    *state.native_text.departure_before_admission.lock().unwrap() = Some(edge.clone());
+    let (old, old_task) = leave_at(&edge).await;
+    let _locked = lock_session_outcome_inner(&state, None).await;
+    unlock_current(&app, &main, &queue).await;
+    edge.release.notify_one();
+    old_task.await.unwrap();
+    refused(old.await.unwrap());
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+
+    let expect_busy = |reply| {
+        let tauri::ipc::InvokeResponse::Err(error) = reply else {
+            panic!("pre-admission contention must not close the conversation");
+        };
+        assert_eq!(error.0, departure::BUSY);
+    };
+    // The cold-reopened founder still owns its original row. A paid
+    // registry reader can occupy its physical preflight slot.
+    let metadata = hold_vault_metadata(&state).await;
+    let contended = leave();
+    run(&queue).await;
+    expect_busy(contended.await.unwrap());
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    drop(metadata);
+
+    // Reserve the exact source's retirement claim without entering its
+    // fence. Final native admission must also remain retryable.
+    let release_claim = {
+        let store = state.store.lock().await;
+        let mut held = None;
+        state
+            .native_text
+            .sources
+            .capture_join(&store, departure::BUSY, |sources, _| {
+                held = sources.hold_local_departure_claim_for_test();
+                Ok(())
+            })
+            .unwrap();
+        held.expect("the original live retirement claim")
+    };
+    let final_edge = AdmissionBarrier::new();
+    *state.native_text.departure_before_admission.lock().unwrap() = Some(final_edge.clone());
+    let (contended, contending) = leave_at(&final_edge).await;
+    final_edge.release.notify_one();
+    contending.await.unwrap();
+    expect_busy(contended.await.unwrap());
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    release_claim();
+    departure::assert_coalesced_busy_for_test(
+        &state,
+        server,
+        membership::decode_exact_hex(found["context"].as_str().unwrap()).unwrap(),
+    )
+    .await;
+
+    // The controller can refuse before the Root's claim check. The exact
+    // coalesced receipt must still report the same Busy as the IPC owner.
+    let controller_edge = AdmissionBarrier::new();
+    *state.native_text.departure_before_admission.lock().unwrap() = Some(controller_edge.clone());
+    let (contended, contending) = leave_at(&controller_edge).await;
+    let (record_edge, release_record) = BlockingIoBarrier::new();
+    let handle = app.handle().clone();
+    let holder = tauri::async_runtime::spawn_blocking({
+        let record_edge = record_edge.clone();
+        move || {
+            handle
+                .state::<AppState>()
+                .native_text
+                .sources
+                .with_record_held_for_test(|| record_edge.wait_once());
+        }
+    });
+    timeout(Duration::from_secs(60), record_edge.arrived.notified())
+        .await
+        .expect("the original controller record is held");
+    controller_edge.release.notify_one();
+    timeout(Duration::from_secs(60), contending)
+        .await
+        .unwrap()
+        .unwrap();
+    expect_busy(contended.await.unwrap());
+    departure::assert_coalesced_busy_for_test(
+        &state,
+        server,
+        membership::decode_exact_hex(found["context"].as_str().unwrap()).unwrap(),
+    )
+    .await;
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    drop(release_record);
+    holder.await.unwrap();
+
+    let edge = AdmissionBarrier::new();
+    *state.native_text.departure_after_admission.lock().unwrap() = Some(edge.clone());
+    let (lost, task) = leave_at(&edge).await;
+    drop(lost);
+    let locking = lock_session_outcome_inner(&state, None);
+    tokio::pin!(locking);
+    pending_once(locking.as_mut()).await;
+    assert!(state.session_lock_requested.load(Ordering::SeqCst));
+    assert!(state.servers.lock().await.native(&server).is_some());
+    assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
+    edge.release.notify_one();
+    timeout(Duration::from_secs(60), task)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(60), locking).await.unwrap();
+
+    assert!(state.servers.lock().await.is_empty());
+    let selected = std::fs::read(&current).unwrap();
+    assert_ne!(selected, original_catalog);
+    assert_eq!(index(&path), original_index);
+    unlock_current(&app, &main, &queue).await;
+    let retry = leave();
+    run(&queue).await;
+    assert!(matches!(
+        retry.await.unwrap(),
+        tauri::ipc::InvokeResponse::Ok(_)
+    ));
+    assert_eq!(std::fs::read(&current).unwrap(), selected);
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+
+    let (reopened, window, reopened_queue) = self::app(path.clone(), None, true);
+    let state = reopened.state::<AppState>();
+    let generation = || {
+        state
+            .ui_session_generation
+            .load(Ordering::SeqCst)
+            .to_string()
+    };
+    let reply = invoke(&window, &generation(), SECRET);
+    run(&reopened_queue).await;
+    let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+        panic!("a locally departed conversation must never reinstall an active row");
+    };
+    assert_eq!(
+        error.0,
+        "You left this conversation on this device. Its saved chat history is still here."
+    );
+    let open = |secret: &str| {
+        invite_command(
+            &window,
+            archive::COMMANDS[0],
+            serde_json::json!({
+                "passphrase": secret, "expectedUiGeneration": generation(),
+            }),
+        )
+    };
+    let read = |expected: String| {
+        invite_command(
+            &window,
+            archive::COMMANDS[1],
+            serde_json::json!({
+                "expectedUiGeneration": expected, "target": null, "after": null,
+            }),
+        )
+    };
+    let wrong = open("the wrong password");
+    run(&reopened_queue).await;
+    refused(wrong.await.unwrap());
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opening_edge = AdmissionBarrier::new();
+    *state.native_text.archive_before_install.lock().unwrap() = Some(opening_edge.clone());
+    let interrupted_open = open(SECRET);
+    let opening = tokio::spawn(run(&reopened_queue));
+    timeout(Duration::from_secs(60), opening_edge.arrived.notified())
+        .await
+        .unwrap();
+    let opening_generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let locking = lock_session_outcome_inner(&state, None);
+    tokio::pin!(locking);
+    pending_once(locking.as_mut()).await;
+    assert!(state
+        .native_text
+        .archive
+        .is_draining_for_test(opening_generation));
+    opening_edge.release.notify_one();
+    timeout(Duration::from_secs(60), opening)
+        .await
+        .unwrap()
+        .unwrap();
+    refused(interrupted_open.await.unwrap());
+    assert!(timeout(Duration::from_secs(60), locking)
+        .await
+        .unwrap()
+        .continuity_error
+        .is_none());
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    *state.native_text.archive_before_install.lock().unwrap() = None;
+
+    let lost = open(SECRET);
+    drop(lost);
+    run(&reopened_queue).await;
+    assert!(matches!(
+        catcoms_storage::acquire_vault_session(&path),
+        Err(catcoms_storage::StorageError::VaultBusy)
+    ));
+    // The renderer issues a new native Lock barrier before retrying Open.
+    lock_session_outcome_inner(&state, None).await;
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opened = open(SECRET);
+    run(&reopened_queue).await;
+    assert_eq!(
+        found_value(opened.await.unwrap()),
+        serde_json::json!({
+            "generation": generation(), "canAudit": true,
+        })
+    );
+    assert_locked(&state).await;
+    assert!(state.store.lock().await.is_none());
+    assert!(state.servers.lock().await.is_empty());
+    let page = read(generation());
+    run(&reopened_queue).await;
+    let page = found_value(page.await.unwrap());
+    assert_eq!(page["scope"], "selected-shared-history-audit");
+    assert_eq!(page["items"], serde_json::json!([]));
+
+    let edge = AdmissionBarrier::new();
+    *state.native_text.archive_before_reply.lock().unwrap() = Some(edge.clone());
+    let old_generation = generation();
+    let late = read(old_generation.clone());
+    let task = tokio::spawn(run(&reopened_queue));
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .unwrap();
+    let keys = lock_session_outcome_inner(&state, None);
+    tokio::pin!(keys);
+    pending_once(keys.as_mut()).await;
+    assert_ne!(generation(), old_generation);
+    assert!(state
+        .native_text
+        .archive
+        .is_draining_for_test(old_generation.parse().unwrap()));
+    assert!(matches!(
+        catcoms_storage::acquire_vault_session(&path),
+        Err(catcoms_storage::StorageError::VaultBusy)
+    ));
+    edge.release.notify_one();
+    timeout(Duration::from_secs(60), task)
+        .await
+        .unwrap()
+        .unwrap();
+    refused(late.await.unwrap());
+    assert!(timeout(Duration::from_secs(60), keys)
+        .await
+        .unwrap()
+        .continuity_error
+        .is_none());
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opened = open(SECRET);
+    run(&reopened_queue).await;
+    assert_eq!(
+        found_value(opened.await.unwrap())["generation"],
+        generation()
+    );
+    let stale = read(old_generation);
+    assert!(reopened_queue.lock().unwrap().is_empty());
+    refused(stale.await.unwrap());
+
+    // An idle viewer also holds keys until its destructor. A second Lock
+    // cannot bypass the first after it takes the viewer out of the slot.
+    let dropping_edge = AdmissionBarrier::new();
+    *state
+        .native_text
+        .archive
+        .before_retired_drop
+        .lock()
+        .unwrap() = Some(dropping_edge.clone());
+    let first_lock = lock_session_outcome_inner(&state, None);
+    tokio::pin!(first_lock);
+    pending_once(first_lock.as_mut()).await;
+    timeout(Duration::from_secs(60), dropping_edge.arrived.notified())
+        .await
+        .unwrap();
+    let second_lock = lock_session_outcome_inner(&state, None);
+    tokio::pin!(second_lock);
+    pending_once(second_lock.as_mut()).await;
+    assert!(matches!(
+        catcoms_storage::acquire_vault_session(&path),
+        Err(catcoms_storage::StorageError::VaultBusy)
+    ));
+    dropping_edge.release.notify_one();
+    let (first_result, second_result) = timeout(Duration::from_secs(60), async {
+        tokio::join!(first_lock, second_lock)
+    })
+    .await
+    .unwrap();
+    assert!(first_result.continuity_error.is_none());
+    assert!(second_result.continuity_error.is_none());
+    *state
+        .native_text
+        .archive
+        .before_retired_drop
+        .lock()
+        .unwrap() = None;
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    let opened = open(SECRET);
+    run(&reopened_queue).await;
+    assert_eq!(
+        found_value(opened.await.unwrap())["generation"],
+        generation()
+    );
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+    catcoms_storage::acquire_vault_session(&path).unwrap();
+    assert_eq!(std::fs::read(current).unwrap(), selected);
+    assert_eq!(index(&path), original_index);
+}
+
 async fn assert_locked(state: &AppState) {
     assert!(require_unlocked_session(state).await.is_err());
     assert!(!*state.session_resumable.lock().await);
@@ -3212,11 +9718,7 @@ async fn native_text_sources_real_boot_envelope_unpolled_and_unwind_drop_files_b
             .advance(
                 &path,
                 SECRET.as_bytes(),
-                (
-                    state.ui_session_generation.clone(),
-                    state.ui_authorized_generation.clone(),
-                    state.session_lock_requested.clone(),
-                ),
+                startup_atoms(&state),
                 state.native_text.ui_budget.clone(),
                 state.native_text.sources.policy(),
                 boot::NativeRowBudget::capture(&state).await,

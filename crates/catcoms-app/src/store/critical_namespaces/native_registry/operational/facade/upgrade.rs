@@ -7,8 +7,10 @@ catcoms_rt::redacted_debug! {
 
 use super::super::upgrade_source::{self, owning};
 use super::*;
+use crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat;
 use crate::store::critical_namespaces::native_registry::lifecycle::preparation;
 use crate::store::persistence::governance_layout::joined::{
+    indexed_history_declaration::IndexedHistoryDeclaration,
     shared_history::SharedHistoryDeclaration, JoinedPinDeclaration,
 };
 use catcoms_rt::CryptoRngCore;
@@ -81,6 +83,8 @@ impl NativeTextGovernanceUpgrade {
         Ok(NativeTextJoinedVaultUpgrade {
             joined: None,
             history: None,
+            indexed: None,
+            indexed_requested: None,
             complete: false,
             original: self,
             _metadata: metadata,
@@ -131,6 +135,8 @@ impl NativeTextGovernanceUpgrade {
 pub struct NativeTextJoinedVaultUpgrade {
     joined: Option<JoinedPinDeclaration>,
     history: Option<SharedHistoryDeclaration>,
+    indexed: Option<Box<IndexedHistoryDeclaration>>,
+    indexed_requested: Option<IndexedArchiveFormat>,
     complete: bool,
     original: NativeTextGovernanceUpgrade,
     _metadata: CatalogReadReservation,
@@ -164,6 +170,9 @@ impl NativeTextJoinedVaultUpgrade {
         &mut self,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
+        if self.indexed_requested.is_some() {
+            return Err(refused());
+        }
         if self.history.is_none() {
             self.retry(rng)?;
         }
@@ -176,6 +185,47 @@ impl NativeTextJoinedVaultUpgrade {
             return Err(refused());
         };
         index.advance_shared_history_layout(&mut self.joined, &mut self.history, rng)?;
+        self.require_complete()
+    }
+
+    /// Continue the same unexposed empty vault into the indexed archive.
+    /// The normal desktop creation uses the original archive until the
+    /// indexed family has passed native archive, moderation and relay gates.
+    pub fn retry_with_indexed_history(
+        &mut self,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.retry_with_indexed_format(IndexedArchiveFormat::ActionV1, rng)
+    }
+    /// Fresh-only explicit range archive. No exposed owner, selected v1
+    /// archive, populated ID8 or installed A2 can be upgraded by this path.
+    pub fn retry_with_indexed_ranges(
+        &mut self,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.retry_with_indexed_format(IndexedArchiveFormat::RangesV2, rng)
+    }
+    fn retry_with_indexed_format(
+        &mut self,
+        format: IndexedArchiveFormat,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        if self.indexed_requested.is_some_and(|old| old != format) {
+            return Err(refused());
+        }
+        if self.indexed_requested.is_none() {
+            self.retry_with_shared_history(rng)?;
+            self.indexed_requested = Some(format);
+        }
+        let Some(Phase::Selected3(index)) = self
+            .original
+            .original
+            .as_mut()
+            .and_then(|original| original.phase.as_mut())
+        else {
+            return Err(refused());
+        };
+        index.advance_indexed_history_layout(&mut self.history, &mut self.indexed, format, rng)?;
         self.require_complete()
     }
 
@@ -193,6 +243,17 @@ impl NativeTextJoinedVaultUpgrade {
         };
         if index.native_row_count_data()? != 0 {
             return Err(refused());
+        }
+        if let Some(format) = self.indexed_requested {
+            if self
+                .indexed
+                .as_ref()
+                .is_none_or(|declaration| declaration.format() != format)
+            {
+                return Err(refused());
+            }
+            return index
+                .require_indexed_history_layout(self.indexed.as_deref().ok_or_else(refused)?);
         }
         if let Some(history) = &self.history {
             return index.require_shared_history_layout(history);

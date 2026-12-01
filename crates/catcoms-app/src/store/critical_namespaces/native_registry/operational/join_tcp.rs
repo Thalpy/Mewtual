@@ -2,8 +2,8 @@
 use super::sources::NativeTextSourceRetirementRefusal;
 use super::*;
 use catcoms_net::{
-    MeshConnectionDial, MeshService, NativeChatJoinIngress, NativeChatMemberDependencies,
-    NativeChatMemberIngress, NativeTcpPreparation,
+    MeshConnectionDial, MeshService, NativeChatDiscovery, NativeChatJoinIngress,
+    NativeChatMemberDependencies, NativeChatMemberIngress, NativeTcpPreparation,
 };
 use catcoms_rt::{MeshTransport, PeerId};
 use std::sync::{Mutex, TryLockError};
@@ -21,6 +21,7 @@ struct Attempt {
     members: Option<NativeChatMemberIngress>,
     dependencies: Option<NativeChatMemberDependencies>,
     governing: Option<NativeChatJoinIngress>,
+    discovery: Option<NativeChatDiscovery>,
     dial: Option<MeshConnectionDial>,
     listener: Option<([u8; 38], u16)>,
     #[cfg(test)]
@@ -104,6 +105,7 @@ impl Transport {
                 members: None,
                 dependencies: None,
                 governing: None,
+                discovery: None,
                 dial: None,
                 listener: None,
                 #[cfg(test)]
@@ -123,6 +125,7 @@ impl Transport {
                     attempt.members = service.native_chat_member_ingress();
                     attempt.dependencies = service.native_chat_member_dependencies();
                     attempt.governing = service.native_chat_governing_ingress();
+                    attempt.discovery = service.native_chat_discovery();
                     attempt.dial = Some(service.capture_connection_dial());
                     attempt.state = State::Idle(Box::new(service));
                 }
@@ -207,6 +210,18 @@ impl Transport {
             .ok_or_else(refused)
     }
 
+    /// Discovery is available only after the original native actor belongs
+    /// to an attached row, never while the invitation loan owns it.
+    pub(super) fn capture_attached_discovery(&self) -> Result<NativeChatDiscovery, AppError> {
+        self.attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Attached))
+            .and_then(|attempt| attempt.discovery.clone())
+            .ok_or_else(refused)
+    }
+
     pub(super) fn attached_listener_data(&self) -> Result<([u8; 38], u16), AppError> {
         self.attempt
             .try_lock()
@@ -214,6 +229,18 @@ impl Transport {
             .as_ref()
             .filter(|attempt| matches!(attempt.state, State::Attached))
             .and_then(|attempt| attempt.listener)
+            .ok_or_else(refused)
+    }
+
+    /// Observe the original attached actor before the joined graph drops
+    /// its Service. The observer owns no physical vault or transport key.
+    pub(super) fn observe_attached_drain(&self) -> Result<catcoms_net::NativeTcpDrain, AppError> {
+        self.attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Attached))
+            .map(|attempt| attempt.original.observe_drain())
             .ok_or_else(refused)
     }
 
@@ -248,8 +275,24 @@ impl Transport {
 }
 
 impl Loan {
+    pub(super) fn is_for_original(&self, original: &Arc<Transport>) -> bool {
+        Arc::ptr_eq(&self.original, original)
+    }
+
     pub(super) fn borrow(&self) -> Result<&MeshService, AppError> {
         self.transport.as_deref().ok_or_else(refused)
+    }
+
+    pub(super) fn listener_data(&self) -> Result<([u8; 38], u16), AppError> {
+        self.borrow()?;
+        self.original
+            .attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Loaned))
+            .and_then(|attempt| attempt.listener)
+            .ok_or_else(refused)
     }
 
     pub(super) fn take(&mut self) -> Result<MeshService, AppError> {
@@ -286,5 +329,44 @@ impl Drop for Loan {
                 };
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn attached_join_transport_drain_survives_the_unpolled_original_actor() {
+        let seed = [73; 32];
+        let peer = catcoms_net::seeded_transport_identity_data(&seed)
+            .unwrap()
+            .phase0_peer_data();
+        let original = Arc::new(Transport::default());
+        // The test uses ephemeral listeners and does not need a real remote.
+        let mut loan = original
+            .checkout(
+                (peer, 0),
+                || {
+                    Ok((
+                        Zeroizing::new(seed),
+                        NativeTcpPreparation::new((), Arc::new(())),
+                    ))
+                },
+                || Ok(()),
+            )
+            .unwrap();
+        let service = loan.take().unwrap();
+        loan.attached();
+        drop(loan);
+        let drain = original.observe_attached_drain().unwrap();
+        drop(service);
+        drop(original);
+        // No await has let the tracked actor acknowledge the original stop.
+        assert!(!drain.is_drained());
+        tokio::time::timeout(std::time::Duration::from_secs(5), drain.wait())
+            .await
+            .unwrap();
+        assert!(drain.is_drained());
     }
 }

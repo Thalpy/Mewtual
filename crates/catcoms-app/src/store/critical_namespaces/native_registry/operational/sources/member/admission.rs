@@ -240,6 +240,18 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberSaveJob<T, R> {
     /// Actual blocking commit, not an IPC-waiter lifetime. The inner result is
     /// deposited before its native custody leaves; runtime notification follows.
     pub fn run(mut self) -> MemberSaveJobReport {
+        if self
+            .runtime
+            .as_mut()
+            .and_then(|runtime| runtime.loan.body.as_mut())
+            .and_then(|body| body.recovered_founder.as_mut())
+            .is_some_and(|founder| founder.require_before_genesis_save_write().is_err())
+        {
+            // Dropping the actual unrun job restores the identical presealed
+            // original before releasing UI commit and the runtime loan.
+            drop(self.member.take());
+            return MemberSaveJobReport::RefusedBeforeWrite;
+        }
         let report = self
             .member
             .take()

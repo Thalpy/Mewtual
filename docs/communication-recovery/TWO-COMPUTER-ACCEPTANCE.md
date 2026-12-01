@@ -8,7 +8,8 @@ behavior. This checklist is a test plan, not a release or activation approval.
 
 Use disposable accounts and a test server. Record the exact commit and binary hash on each
 computer, OS/WebView versions, network type, enabled protocol mode, and UTC start/end times.
-Keep the same binary on both computers for the initial run. Retain diagnostics locally;
+Use builds from the same commit and with the same protocol settings for the initial run.
+Use the same binary on hosts with matching platforms. Retain diagnostics locally;
 review them for private addresses, identities and message content before sharing them.
 
 Two computers can establish an endpoint-to-endpoint baseline across separate networks. They
@@ -21,7 +22,7 @@ diagram, a failed direct dial, or a selected candidate label alone.
 
 - The chosen head has matching complete root, native and frontend results, static/build
   checks and adversarial review. Record failures and dependency advisories without waivers.
-- For V2 cases, production App setup/cleanup, native-authorized SDP/ICE, actual RTC adoption,
+- For voice V2 cases, production App setup/cleanup, native-authorized SDP/ICE, actual RTC adoption,
   microphone tracks and immutable legacy exclusion must exist. A test-only broker script or
   the contract call driver does not satisfy this condition. Do not manually turn on the
   production switch to bypass missing implementation.
@@ -30,6 +31,42 @@ diagram, a failed direct dial, or a selected candidate label alone.
   experiment is useful feasibility evidence, not this implementation.
 - Have a rollback build and a fresh test profile available. Preserve the original profiles
   when testing upgrades; never substitute a fresh profile for a claimed migration result.
+
+## Text Chat V2
+
+Use a reviewed Chat V2 acceptance build after the text gates pass. Start
+with a founder and one member on separate networks and independent vaults.
+Keep the voice and media entry conditions for their own cases.
+
+1. Create the group on the founder and join from the member using the
+   approved founder address. On the member, use **Connect and remember**
+   to retain that route. Save a message and a reply in each direction.
+   Confirm that the receiver sees the other device's message and author.
+2. Disconnect the member. On both devices, reply to a previously shared
+   message, edit an existing message you authored and delete another.
+   Close and reopen the member while disconnected. Restore the network
+   and check that both devices converge without resending. Check the
+   visible replies, edits and deletions after closing and reopening both
+   applications again.
+3. Open the founder's Chat history and check the originals, edits and
+   deletions. On the member, confirm the founder's audit controls and
+   records are unavailable. Record whether retained originals match
+   the actions originally authored.
+4. With the member connected, reopen the founder and remove the member.
+   Check that the member sees the removal and loses its composer. Use
+   a fresh invitation to rejoin the same device. Verify the new
+   membership can send and that selected historical replies still
+   display after a solo reopen.
+
+5. At the end, locally leave the conversation on the founder. Close and
+   reopen the app, unlock the departed vault and choose **Open saved
+   history**. Compare the original, edit and deletion to the earlier
+   founder audit. Lock the view, confirm the records clear and reopen
+   it using the passphrase again.
+
+Record which passes used a restored route and which required an explicit
+connection, along with disconnect and recovery times. Use additional
+isolated peers for the alternate-helper and 20- and 50-member scenarios.
 
 ## Cases and evidence
 

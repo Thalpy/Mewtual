@@ -7,7 +7,7 @@ catcoms_rt::redacted_debug! {
 use super::super::super::lifecycle::joined::LocalNames;
 use super::super::governed::{
     connect_approved_host, receive_connected_join, ApprovedContact, ConnectedJoinDelivery,
-    JoinFramePayment, NativeTextJoinedStorage,
+    JoinFramePayment, JoinReceiveMode, NativeTextJoinedStorage,
 };
 use super::super::join_tcp;
 use super::super::native_ui::UiEffectNegative;
@@ -32,8 +32,8 @@ use catcoms_replication::chat::owner_facts::OwnerFactId;
 use catcoms_replication::chat::owner_header::OwnerHeaderId;
 use catcoms_replication::chat::{owner_header::OwnerBodyId, owner_state::transition::ReplayMath};
 use catcoms_rt::{
-    Clock, NativeChatKeyEnds, NativeChatKeyPurpose, NativeChatSourceClose, NativeChatUiCommand,
-    PeerId, RequestAuthority, RequestCancellation, SystemClock,
+    Clock, ConnectionLease, NativeChatKeyEnds, NativeChatKeyPurpose, NativeChatSourceClose,
+    NativeChatUiCommand, PeerId, RequestAuthority, RequestCancellation, SystemClock,
 };
 use catcoms_sync::{
     ClosedV2JoinedNode, NativeV2JoinKeyEntry, V2JoinedRuntimeInputs, V2PendingJoinContextData,
@@ -43,6 +43,13 @@ use std::{
     sync::{OnceLock, Weak},
     time::Duration,
 };
+
+pub const MAX_NATIVE_HISTORY_PEERS: usize =
+    MAX_APPROVED_MEMBER_PEERS + receive::PASSIVE_DISCOVERY_PEERS;
+pub const NATIVE_HISTORY_SWEEP_METADATA_BYTES: usize = 256;
+/// One admitted exact-history task per joined row, including scheduler metadata.
+pub const NATIVE_HISTORY_EXACT_TURN_BYTES: usize = 16 * 1024;
+pub(super) const ARCHIVE_RELAY_SWEEP_BYTES: usize = receive::ArchiveRelayState::SWEEP_BYTES;
 use tokio::sync::watch;
 
 mod publication;
@@ -51,16 +58,30 @@ pub use publication::{
 };
 mod receive;
 pub use receive::{
+    NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
+    NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
     NativeTextJoinedArchivedActions, NativeTextJoinedDependencyAttachRefusal,
     NativeTextJoinedDependencyExchange, NativeTextJoinedDependencyProvider,
     NativeTextJoinedDependencyResponse, NativeTextJoinedGoverningExchange,
-    NativeTextJoinedGoverningIncoming, NativeTextJoinedGoverningProvider,
-    NativeTextJoinedGoverningResponse, NativeTextJoinedMemberIngressPreparation,
-    NativeTextJoinedMemberLedger, NativeTextJoinedMemberProjection, NativeTextJoinedMemberReceiver,
+    NativeTextJoinedGoverningIncoming, NativeTextJoinedGoverningPollObservation,
+    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
+    NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
+    NativeTextJoinedMemberIngressPreparation, NativeTextJoinedMemberLedger,
+    NativeTextJoinedMemberProjection, NativeTextJoinedMemberReceiver,
     NativeTextJoinedReceivedOriginal,
 };
+pub use receive::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+};
 mod reconnect;
-pub use reconnect::NativeTextJoinedReconnect;
+pub use receive::NativeTextJoinedSavedContactApprovals;
+pub use receive::{
+    NativeTextJoinedReviewExchange, NativeTextJoinedReviewResponse,
+    NativeTextJoinedReviewedActions, NativeTextJoinedReviewedPage,
+};
+
+catcoms_rt::redacted_debug! { NativeTextJoinedContactConsent; ScopedContactConsent; }
+pub use reconnect::{NativeTextJoinedContactApprovalProof, NativeTextJoinedReconnect};
 
 #[derive(Default)]
 pub(super) struct PendingJoin {
@@ -116,6 +137,11 @@ pub(super) fn invoice<R: CryptoRngCore>() -> usize {
         + std::mem::size_of::<join_tcp::Transport>()
         + 2 * std::mem::size_of::<NativeChatKeyEnds>()
         + std::mem::size_of::<JoinedRowSelection>() + 512 // bounded original row name and its handles
+        + ARCHIVE_RELAY_SWEEP_BYTES // fixed boxed responder sweep slots
+        + MAX_APPROVED_MEMBER_PEERS * 1024 // one approval watch and its waiters per installed contact
+        + (receive::PASSIVE_DISCOVERY_PEERS + 1) * 1024 // independently retained ordinary and founder proofs
+        + (2 * MAX_NATIVE_HISTORY_PEERS + 1) * NATIVE_HISTORY_SWEEP_METADATA_BYTES // ordinary own/archive lanes, plus the separate founder outbox
+        + NATIVE_HISTORY_EXACT_TURN_BYTES // original exact turn can wait while inventory runs
         + 4096 // original joined Source counter, cuts, and their Arc allocations
         + 6 * std::mem::size_of::<usize>()
 }
@@ -128,6 +154,7 @@ pub struct NativeTextJoinedRequestPreparation {
     tcp: Weak<join_tcp::Transport>,
     command: NativeTextSourceCommand,
     work: Option<MetadataWork>,
+    can_retry_capture: bool,
     end: Option<retirement::PreparationEnd>,
     _control: Arc<retirement::Control>,
 }
@@ -146,8 +173,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
         &self,
         command: NativeTextSourceCommand,
     ) -> NativeTextJoinedRequestPreparation {
-        let end = self.retirement.enter_preparation();
-        let work = if end.is_some() && self.require_command(&command).is_ok() {
+        let admission = self.retirement.enter_preparation();
+        let current = self.require_command(&command).is_ok();
+        let can_retry_capture =
+            current && !matches!(&admission, Err(retirement::PreparationRefusal::Closed));
+        let end = admission.ok();
+        let work = if end.is_some() && current {
             self.work.metadata()
         } else {
             None
@@ -158,6 +189,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
             tcp: Arc::downgrade(&self.joined_tcp),
             command,
             work,
+            can_retry_capture,
             end,
             _control: self.retirement.clone(),
         }
@@ -165,10 +197,11 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
 }
 
 impl NativeTextJoinedRequestPreparation {
-    /// The original command and source are still current, but the physical
-    /// metadata slot was occupied at capture. This cannot admit any work.
+    /// The original command and source are still current, but either the
+    /// preparation limit or the physical metadata slot was occupied.
+    /// This result carries no authority to admit work.
     pub fn is_capture_busy_cached(&self) -> bool {
-        self.end.is_some()
+        self.can_retry_capture
             && Arc::ptr_eq(&self.scope, &self.command.scope)
             && self.scope.is_open()
             && self.command.ui.is_current_cached()
@@ -391,13 +424,33 @@ impl NativeTextJoinedExchange {
     /// Use only the original invited transport identity. The actual network
     /// actor checks the same UI, mount and connection at request admission.
     pub async fn receive(self) -> Result<NativeTextJoinedDelivery, AppError> {
+        self.receive_inner(false).await
+    }
+
+    /// Retry the covered request through the original connected exchange.
+    /// A late second terminal can permit one final send on the same lease.
+    /// The original UI, mount, request and connection remain in custody.
+    pub async fn receive_with_connected_retry(self) -> Result<NativeTextJoinedDelivery, AppError> {
+        self.receive_inner(true).await
+    }
+
+    async fn receive_inner(
+        self,
+        retry_original: bool,
+    ) -> Result<NativeTextJoinedDelivery, AppError> {
+        let transport = self.tcp.borrow()?;
+        let mode = if retry_original {
+            JoinReceiveMode::RetryOriginal(transport)
+        } else {
+            JoinReceiveMode::Once(transport)
+        };
         let delivery = receive_connected_join(
             &self.request,
             self.target,
-            self.tcp.borrow()?,
             self.signal.clone(),
             self.mount.clone(),
             self.payment.clone(),
+            mode,
         )
         .await?;
         Ok(NativeTextJoinedDelivery {
@@ -469,6 +522,9 @@ pub(super) struct MountedNode<R: CryptoRngCore> {
     recovered: Option<NativeTextJoinedRegistrationData>,
     selection: Option<NativeTextJoinedRowSelection>,
     founder_contact: OnceLock<PeerId>,
+    // One paid ciphertext continuation on this same parked A1 outcome.
+    // It cannot supply a host, dial, Source or native registration proof.
+    founder_route: Option<crate::store::persistence::v2_founder_route::FounderRouteWrite>,
     _payment: CatalogReadReservation,
 }
 
@@ -496,6 +552,7 @@ impl<R: CryptoRngCore> NativeTextSources<catcoms_net::MeshService, R> {
         receipt: NativeTextJoinedRegistrationData,
         transport: Arc<join_tcp::Transport>,
         payment: CatalogReadReservation,
+        founder: Option<PeerId>,
     ) -> Result<(), AppError> {
         let checked = node
             .as_ref()
@@ -523,7 +580,8 @@ impl<R: CryptoRngCore> NativeTextSources<catcoms_net::MeshService, R> {
             registration: None,
             recovered: Some(receipt),
             selection: None,
-            founder_contact: OnceLock::new(),
+            founder_contact: founder.map(OnceLock::from).unwrap_or_default(),
+            founder_route: None,
             _payment: payment,
         });
         Ok(())
@@ -612,6 +670,7 @@ impl<R: CryptoRngCore> NativeTextJoinedInstallation<R> {
                     recovered: None,
                     selection: None,
                     founder_contact: OnceLock::from(self.exchange.target),
+                    founder_route: None,
                     _payment: payment.take().unwrap(),
                 });
                 self.exchange.tcp.attached();
@@ -648,6 +707,25 @@ pub struct NativeTextJoinedSelectionPreparation<R: CryptoRngCore> {
     original: NativeTextJoinedRequestPreparation,
 }
 
+/// Separate the two checked disk phases in native scale traces. Log no
+/// identifiers, raw errors or registration bytes.
+#[inline]
+fn observe_joined_selection_stage<T>(
+    _stage: &'static str,
+    work: impl FnOnce() -> Result<T, AppError>,
+) -> Result<T, AppError> {
+    #[cfg(feature = "native-chat-test-hooks")]
+    let start = SystemClock.monotonic_ms();
+    let result = work();
+    #[cfg(feature = "native-chat-test-hooks")]
+    eprintln!(
+        "Chat V2 joined selection {_stage} at {start} ms, took {} ms, ok={}",
+        SystemClock.monotonic_ms().saturating_sub(start),
+        result.is_ok(),
+    );
+    result
+}
+
 /// One actual joined append coupled to the original counted native Source work.
 pub struct NativeTextJoinedMemberSaveJob<R: CryptoRngCore> {
     job: MemberSaveJob,
@@ -679,8 +757,14 @@ struct JoinedRowSelection {
     request: [u8; 32],
     member_outbox: MemberOutboxContextId,
     scope: Arc<Scope>,
-    retired: AtomicBool,
-    governing_peers: Mutex<[Option<ApprovedMemberPeer>; 16]>,
+    retired: Arc<AtomicBool>,
+    governing_peers: Mutex<[Option<InstalledMemberPeer>; MAX_APPROVED_MEMBER_PEERS]>,
+    passive_history_peers: Mutex<receive::PassiveHistoryPeers>,
+    archive_relay: Mutex<receive::ArchiveRelayState>,
+    observed_review_removal: AtomicBool,
+    contact_approval_generation: Mutex<watch::Sender<bool>>,
+    contact_forget_generation: Mutex<watch::Sender<bool>>,
+    founder_route_consent: Mutex<receive::FounderRouteConsentState>,
     next_governing_peer: AtomicUsize,
     keys: Arc<OnceLock<NativeChatSourceClose>>,
     _metadata: Arc<retirement::Control>,
@@ -690,6 +774,56 @@ struct JoinedRowSelection {
 struct ApprovedMemberPeer {
     peer: PeerId,
     admission: OwnerBodyId,
+}
+
+const MAX_APPROVED_MEMBER_PEERS: usize = 16;
+
+struct InstalledMemberPeer {
+    contact: ApprovedMemberPeer,
+    live: watch::Sender<bool>,
+    restored: bool,
+}
+
+/// The original recurring approval gesture. A subsequent Forget ends
+/// this observation permanently, including while its connection is pending.
+pub struct NativeTextJoinedContactConsent {
+    row: NativeTextJoinedRowSelection,
+    signal: RequestCancellation,
+}
+
+struct ScopedContactConsent {
+    gesture: RequestCancellation,
+    caller: RequestCancellation,
+}
+
+#[async_trait::async_trait]
+impl RequestAuthority for ScopedContactConsent {
+    fn authorized(&self) -> bool {
+        !self.gesture.is_cancelled() && !self.caller.is_cancelled()
+    }
+
+    async fn revoked(&self) {
+        let (mut gesture, mut caller) = (self.gesture.clone(), self.caller.clone());
+        tokio::select! {
+            _ = gesture.cancelled() => {}
+            _ = caller.cancelled() => {}
+        }
+    }
+}
+
+impl NativeTextJoinedContactConsent {
+    fn is_current_for(&self, row: &NativeTextJoinedRowSelection) -> bool {
+        self.row.same_original(row) && row.is_current_cached() && !self.signal.is_cancelled()
+    }
+
+    fn constrain(&self, caller: RequestCancellation) -> RequestCancellation {
+        caller
+            .clone()
+            .with_authority(Arc::new(ScopedContactConsent {
+                gesture: self.signal.clone(),
+                caller,
+            }))
+    }
 }
 
 impl std::fmt::Debug for NativeTextJoinedRowSelection {
@@ -713,6 +847,22 @@ impl NativeTextJoinedRowSelection {
         self.original.request
     }
 
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn local_departure_target(
+        &self,
+        scope: &Arc<Scope>,
+    ) -> Option<crate::store::critical_namespaces::local_departure_namespace::DepartureTarget> {
+        use crate::store::critical_namespaces::local_departure_namespace::{DepartureTarget, Role};
+        (Arc::ptr_eq(scope, &self.original.scope) && self.is_current_cached()).then_some(
+            DepartureTarget {
+                role: Role::Joined,
+                row: self.original.row.id,
+                identity: self.original.row.identity,
+                context: self.original.request,
+            },
+        )
+    }
+
     /// Stable outbox identity derived from the original joined pin and Profile.
     pub fn member_outbox_context_id_data(&self) -> [u8; 32] {
         *self.original.member_outbox.as_bytes()
@@ -725,6 +875,14 @@ impl NativeTextJoinedRowSelection {
     }
 
     fn remember_governing_peer(&self, original: ApprovedMemberPeer) -> Result<(), AppError> {
+        self.install_governing_peer(original, false)
+    }
+
+    fn install_governing_peer(
+        &self,
+        original: ApprovedMemberPeer,
+        restored: bool,
+    ) -> Result<(), AppError> {
         if !self.is_current_cached() {
             return Err(refused());
         }
@@ -735,11 +893,223 @@ impl NativeTextJoinedRowSelection {
             .map_err(|_| refused())?;
         let index = peers
             .iter()
-            .position(|slot| slot.is_some_and(|slot| slot.peer == original.peer))
+            .position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|slot| slot.contact.peer == original.peer)
+            })
             .or_else(|| peers.iter().position(Option::is_none))
             .ok_or_else(refused)?;
-        peers[index] = Some(original);
+        // Keep the explicit→passive lock order used by proof admission. An
+        // explicit replacement must retire a conflicting parked grant
+        // before exposing the replacement identity to the history reader.
+        self.original
+            .passive_history_peers
+            .try_lock()
+            .map_err(|_| refused())?
+            .retire_conflicts(original.peer, original.admission);
+        if peers[index]
+            .as_ref()
+            .is_none_or(|slot| slot.contact.admission != original.admission)
+        {
+            // Replacing an admission closes the earlier watch permanently.
+            // Reapproving that same identity later cannot revive old work.
+            let (live, _) = watch::channel(false);
+            peers[index] = Some(InstalledMemberPeer {
+                contact: original,
+                live,
+                restored,
+            });
+        } else if !restored {
+            // An explicit connection is live consent even if the earlier
+            // connection was transparently restored from a standing record.
+            peers[index].as_mut().ok_or_else(refused)?.restored = false;
+        }
         Ok(())
+    }
+
+    fn observe_contact_approvals(&self) -> Result<RequestCancellation, AppError> {
+        let approval = self
+            .original
+            .contact_approval_generation
+            .try_lock()
+            .map_err(|_| refused())?;
+        Ok(RequestCancellation::new(approval.subscribe(), None))
+    }
+
+    pub fn capture_contact_consent(&self) -> Result<NativeTextJoinedContactConsent, AppError> {
+        if !self.is_current_cached() {
+            return Err(refused());
+        }
+        let original = self
+            .original
+            .contact_forget_generation
+            .try_lock()
+            .map_err(|_| refused())?;
+        Ok(NativeTextJoinedContactConsent {
+            row: self.clone(),
+            signal: RequestCancellation::new(original.subscribe(), None),
+        })
+    }
+
+    fn install_restored_peer(
+        &self,
+        peer: ApprovedMemberPeer,
+        caller: &RequestCancellation,
+    ) -> Result<(), AppError> {
+        // Same order as forget. A retired snapshot cannot slip between
+        // revocation and installing its in-memory approval.
+        let _generation = self
+            .original
+            .contact_approval_generation
+            .try_lock()
+            .map_err(|_| refused())?;
+        if caller.is_cancelled() {
+            return Err(refused());
+        }
+        self.install_governing_peer(peer, true)
+    }
+
+    fn retire_contact_approvals(&self, forget: bool) -> Result<(), AppError> {
+        let mut forget_generation = if forget {
+            Some(
+                self.original
+                    .contact_forget_generation
+                    .try_lock()
+                    .map_err(|_| refused())?,
+            )
+        } else {
+            None
+        };
+        let mut generation = self
+            .original
+            .contact_approval_generation
+            .try_lock()
+            .map_err(|_| refused())?;
+        let mut peers = self
+            .original
+            .governing_peers
+            .try_lock()
+            .map_err(|_| refused())?;
+        if let Some(original) = forget_generation.as_mut() {
+            original.send_replace(true);
+            **original = watch::channel(false).0;
+        }
+        generation.send_replace(true);
+        *generation = watch::channel(false).0;
+        for peer in peers.iter_mut() {
+            if peer.as_ref().is_some_and(|slot| slot.restored) {
+                *peer = None;
+            }
+        }
+        Ok(())
+    }
+
+    fn approved_history_peer(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+        selected: &ReplayMath,
+    ) -> Option<(OwnerBodyId, RequestCancellation)> {
+        let approved = self
+            .original
+            .governing_peers
+            .try_lock()
+            .ok()?
+            .iter()
+            .flatten()
+            .find(|slot| {
+                slot.contact.peer == peer && selected.slot(slot.contact.admission).is_some()
+            })
+            .map(|slot| {
+                (
+                    slot.contact.admission,
+                    RequestCancellation::new(slot.live.subscribe(), None),
+                )
+            });
+        // The explicit path remains available even if the independent
+        // passive discovery table is temporarily locked.
+        approved.or_else(|| {
+            self.original
+                .passive_history_peers
+                .try_lock()
+                .ok()?
+                .approved(peer, connection, selected)
+        })
+    }
+
+    /// Bounded candidates for the automatic history worker. Each exchange
+    /// independently verifies current admission and the actual live connection.
+    pub fn history_peer_candidates(&self) -> Option<Vec<PeerId>> {
+        if !self.is_current_cached() {
+            return Some(Vec::new());
+        }
+        let mut peers: Vec<_> = self
+            .original
+            .governing_peers
+            .try_lock()
+            .ok()?
+            .iter()
+            .flatten()
+            .map(|slot| slot.contact.peer)
+            .collect();
+        // This short lock only reads cached negatives. There is no member
+        // lookup, key work or I/O under it. A complete snapshot avoids
+        // retiring healthy pages merely because a new grant just arrived.
+        if let Ok(mut passive) = self.original.passive_history_peers.lock() {
+            passive.prune();
+            for peer in passive.live_peers() {
+                if !peers.contains(&peer) {
+                    peers.push(peer);
+                }
+            }
+        }
+        Some(peers)
+    }
+
+    /// This lease can recover the original founder's own outbox only.
+    /// The ordinary candidates still authorize their existing archive lanes.
+    pub fn founder_own_history_peer(&self) -> Option<PeerId> {
+        if !self.is_current_cached() {
+            return None;
+        }
+        self.original
+            .passive_history_peers
+            .lock()
+            .ok()?
+            .founder_outbox_peer()
+    }
+
+    /// A local scheduling hint from this row's checked governing prefix.
+    /// It gives neither the founder nor another member ordinary archive access.
+    pub fn needs_removed_review_catalogue_cached(&self) -> bool {
+        self.is_current_cached()
+            && self
+                .original
+                .observed_review_removal
+                .load(Ordering::Acquire)
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn replace_history_contact_for_test(
+        &self,
+        peer: PeerId,
+        admission: catcoms_replication::chat::owner_facts::OwnerFactId,
+    ) {
+        self.remember_governing_peer(ApprovedMemberPeer {
+            peer,
+            admission: OwnerBodyId::from_bytes(*admission.as_bytes()),
+        })
+        .unwrap();
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn restore_history_contact_for_test(
+        &self,
+        peer: PeerId,
+        admission: OwnerBodyId,
+    ) {
+        self.install_governing_peer(ApprovedMemberPeer { peer, admission }, true)
+            .unwrap();
     }
 
     fn governing_connection(
@@ -747,16 +1117,26 @@ impl NativeTextJoinedRowSelection {
         lane: &catcoms_net::NativeChatMemberDependencies,
         founder: Option<PeerId>,
         selected: &ReplayMath,
-    ) -> Option<catcoms_net::NativeChatMemberDependencyExchange> {
+    ) -> Option<(
+        catcoms_net::NativeChatGoverningExchange,
+        Option<RequestCancellation>,
+        bool,
+    )> {
         let mut peers = self.original.governing_peers.try_lock().ok()?;
         for slot in peers.iter_mut() {
-            if slot.is_some_and(|slot| selected.slot(slot.admission).is_none()) {
+            if slot
+                .as_ref()
+                .is_some_and(|slot| selected.slot(slot.contact.admission).is_none())
+            {
                 *slot = None;
             }
         }
-        let candidates = founder
-            .into_iter()
-            .chain(peers.iter().flatten().map(|slot| slot.peer));
+        let candidates = founder.into_iter().map(|peer| (peer, None)).chain(
+            peers
+                .iter()
+                .flatten()
+                .map(|slot| (slot.contact.peer, Some(&slot.live))),
+        );
         let count = candidates.clone().count();
         let start = self
             .original
@@ -767,7 +1147,15 @@ impl NativeTextJoinedRowSelection {
             .cycle()
             .skip(start)
             .take(count)
-            .find_map(|peer| lane.capture_request(peer))
+            .find_map(|(peer, watch)| {
+                lane.capture_governing(peer).map(|exchange| {
+                    (
+                        exchange,
+                        watch.map(|watch| RequestCancellation::new(watch.subscribe(), None)),
+                        count == 1 && watch.is_none(),
+                    )
+                })
+            })
     }
     pub fn is_from_original_vault_cached(&self, vault: &NativeTextVault) -> bool {
         Arc::ptr_eq(&self.original.scope, &vault.sources.observe())
@@ -892,8 +1280,14 @@ impl<R: CryptoRngCore> MountedNode<R> {
                     request: data.request,
                     member_outbox,
                     scope: scope.clone(),
-                    retired: AtomicBool::new(false),
-                    governing_peers: Mutex::new([None; 16]),
+                    retired: Arc::new(AtomicBool::new(false)),
+                    governing_peers: Mutex::new(std::array::from_fn(|_| None)),
+                    passive_history_peers: Mutex::new(receive::PassiveHistoryPeers::default()),
+                    archive_relay: Mutex::new(receive::ArchiveRelayState::default()),
+                    observed_review_removal: AtomicBool::new(false),
+                    contact_approval_generation: Mutex::new(watch::channel(false).0),
+                    contact_forget_generation: Mutex::new(watch::channel(false).0),
+                    founder_route_consent: Mutex::new(receive::FounderRouteConsentState::default()),
                     next_governing_peer: AtomicUsize::new(0),
                     keys,
                     _metadata: control.clone(),
@@ -943,12 +1337,23 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         let metadata = self.original.work.as_ref().ok_or(Refusal::Unavailable)?;
         let recovered = runtime.recovered;
         if let Some(receipt) = recovered.filter(|_| runtime.member.is_none()) {
-            let saved = metadata
-                .lookup_saved_joined_member(receipt, None, selection.original.row, &request, rng)
-                .map_err(|_| Refusal::Failed)?;
+            let saved = metadata.lookup_saved_joined_member(
+                receipt,
+                None,
+                selection.original.row,
+                &request,
+                rng,
+            );
             self.original
                 .require_current(negative)
                 .map_err(|_| Refusal::Cancelled)?;
+            if !selection.is_current_cached() {
+                return Err(Refusal::Stale);
+            }
+            let saved = saved.map_err(|error| match error {
+                AppError::ChatV2MemberRequestConflict => Refusal::Conflict,
+                _ => Refusal::Failed,
+            })?;
             if let Some((action, ordinal)) = saved {
                 return Ok(V2MemberSaveOutcome::Saved { action, ordinal });
             }
@@ -1257,9 +1662,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             selection.original.row,
             request,
             rng,
-        )?;
+        );
         require_current()?;
-        Ok(result)
+        result
     }
 
     /// Borrow the same paid association only after proving the exact joined
@@ -1268,9 +1673,27 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self,
         negative: &RequestCancellation,
     ) -> Result<NativeTextJoinedRowSelection, AppError> {
+        self.select_registered_inner(negative, None)
+    }
+
+    /// The first native UI selection can provision private review storage
+    /// without replacing the parked SDK node or opening any new route.
+    pub fn select_registered_with_review_storage(
+        self,
+        negative: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextJoinedRowSelection, AppError> {
+        self.select_registered_inner(negative, Some(rng))
+    }
+
+    fn select_registered_inner(
+        self,
+        negative: &RequestCancellation,
+        review_rng: Option<&mut dyn CryptoRngCore>,
+    ) -> Result<NativeTextJoinedRowSelection, AppError> {
         self.original.require_current(negative)?;
         let pending = self.original.pending.upgrade().ok_or_else(refused)?;
-        let _owner = pending.state.try_lock().map_err(|_| refused())?;
+        let mut owner = pending.state.try_lock().map_err(|_| refused())?;
         let mounted = self.mounted.upgrade().ok_or_else(refused)?;
         let mut slot = mounted.try_lock().map_err(|_| refused())?;
         let runtime = slot.as_mut().ok_or_else(refused)?;
@@ -1279,7 +1702,30 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .or_else(|| runtime.registration.as_ref().map(|proof| proof.data()))
             .ok_or_else(refused)?;
         let metadata = self.original.work.as_ref().ok_or_else(refused)?;
-        let (row, name) = runtime.observe_selected(metadata, data)?;
+        if runtime.recovered.is_none() {
+            owner
+                .io
+                .as_ref()
+                .ok_or_else(refused)?
+                .require_warm_review_catalog()?;
+        }
+        let (row, name) = observe_joined_selection_stage("observe registered row", || {
+            runtime.observe_selected(metadata, data)
+        })?;
+        if let Some(rng) =
+            review_rng.filter(|_| runtime.recovered.is_none() && runtime.selection.is_none())
+        {
+            let warm = owner.io.as_mut().ok_or_else(refused)?;
+            let original = runtime.registration.as_mut().ok_or_else(refused)?;
+            observe_joined_selection_stage("select review receiver", || {
+                metadata.select_warm_review_receiver(
+                    warm,
+                    original,
+                    || self.original.require_current(negative),
+                    rng,
+                )
+            })?;
+        }
         self.original.require_current(negative)?;
         runtime.select(
             row,
@@ -1303,6 +1749,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextJoinedRegistryRowData, AppError> {
         self.original.require_current(negative)?;
+        // Destruction of a successful plan (Files and its account) belongs
+        // outside the pending/mounted/physical writers. Uncertain errors
+        // deliberately leave the plan on the original parked runtime.
+        let mut retired_route = None;
         let (receipt, debt) = {
             let original = self.original.pending.upgrade().ok_or_else(refused)?;
             let pending = original.state.try_lock().map_err(|_| refused())?;
@@ -1327,6 +1777,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             } else {
                 let pending = pending.io.as_ref().ok_or_else(refused)?;
                 pending.require_original_join_intent(invite.binding(), token)?;
+                pending.require_warm_review_catalog()?;
                 if runtime.registration.is_none() {
                     runtime.registration = Some(metadata.capture_join_registration(pending)?);
                 }
@@ -1334,11 +1785,45 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 if proof.data().selected_data() != selected || proof.data().invocation != token {
                     return Err(refused());
                 }
+                // Match the existing Register shape rejection before the
+                // new optional AEAD plan may sample any randomness or write.
+                let max_name = super::super::super::data::MAX_NAME;
+                if name.trim().is_empty()
+                    || name.len() > max_name
+                    || display.trim().is_empty()
+                    || display.len() > max_name
+                {
+                    return Err(refused());
+                }
+                // Optional identity memory cannot hold the independent Join
+                // hostage after a torn/corrupt file. On the successful path
+                // cover it before native CAS; otherwise preserve every byte.
+                // The native cell verifies the same retained Pending and
+                // Welcome before both fresh CAS and exact Stage retry.
+                if runtime.founder_route.is_none() {
+                    if let Ok(plan) = metadata.prepare_a1_founder_route(pending, invite, rng) {
+                        runtime.founder_route = Some(plan);
+                    }
+                }
+                if let Some(plan) = runtime.founder_route.as_mut() {
+                    let mut ended = false;
+                    let _optional = metadata.cover_a1_founder_route(pending, plan, || {
+                        let current = self.original.require_current(negative);
+                        ended = current.is_err();
+                        current
+                    });
+                    if ended {
+                        return Err(refused());
+                    }
+                }
                 self.original.require_current(negative)?;
-                metadata.register_joined(name, display, proof, rng)?
+                let result = metadata.register_joined(name, display, proof, rng)?;
+                retired_route = runtime.founder_route.take();
+                result
             }
         };
         drop(debt);
+        drop(retired_route);
         self.original.require_current(negative)?;
         Ok(receipt)
     }

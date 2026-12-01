@@ -30,13 +30,17 @@ mod governance;
 mod invite;
 mod ordinary_member;
 #[cfg(not(target_arch = "wasm32"))]
+mod recovered_member;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub use governance::{
     PreparedV2FounderAddInstall, PreparedV2FounderGovernanceNode, PreparedV2FounderRecoveredAdd,
-    PreparedV2FounderRemoveInstall, RetiredV2FounderAddInstall, RetiredV2FounderAddNativeCustody,
-    RetiredV2FounderRemoveInstall, V2FounderAddNativeStage, V2FounderAddOutcomeData,
-    V2FounderAddPreparationRefusal, V2FounderAddRequestData, V2FounderAddSigning,
-    V2FounderGovernanceNegative, V2FounderRemoveOutcomeData, V2FounderRemoveSigning,
-    V2InstalledFounderAddData, FOUNDER_GOVERNANCE_DATA_BYTES, MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES,
+    PreparedV2FounderRemoveInstall, PreparedV2RecoveredAddInstall, RetiredV2FounderAddInstall,
+    RetiredV2FounderAddNativeCustody, RetiredV2FounderRemoveInstall, V2FounderAddNativeStage,
+    V2FounderAddOutcomeData, V2FounderAddPreparationRefusal, V2FounderAddRequestData,
+    V2FounderAddSigning, V2FounderGovernanceNegative, V2FounderRemoveOutcomeData,
+    V2FounderRemoveSigning, V2FounderReviewSignOutcome, V2InstalledFounderAddData,
+    V2RecoveredFounderAddSigning, FOUNDER_GOVERNANCE_DATA_BYTES, MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use invite::{
@@ -53,6 +57,8 @@ pub use ordinary_create::{
     MAX_CREATE_CIPHERTEXT_BYTES, MAX_CREATE_ENCRYPTED_PAYLOAD_BYTES, MAX_CREATE_ENVELOPE_BYTES,
     MAX_CREATE_PADDED_BYTES,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use recovered_member::PreparedV2FounderRecoveredGenesis;
 
 /// Negative closed-source allowances. These cannot reserve provider/metadata/SDK memory or
 /// authenticate a source. The actual host must retain those separate fees for the node lifetime.

@@ -360,7 +360,7 @@ async fn studio_scan_once(app: AppHandle) {
             .as_mut()
             .and_then(|vault| match vault {
                 MountedVault::Legacy(store) => Some(store.as_mut()),
-                MountedVault::TextV2(_) => None,
+                MountedVault::TextV2(_) | MountedVault::TextV2Retired(_) => None,
             })
             .map(|store| store.creative_pinned_cids().is_ok())
     })
@@ -451,7 +451,7 @@ pub(super) async fn clean_namespace(
                 .as_mut()
                 .and_then(|vault| match vault {
                     MountedVault::Legacy(store) => Some(store.as_mut()),
-                    MountedVault::TextV2(_) => None,
+                    MountedVault::TextV2(_) | MountedVault::TextV2Retired(_) => None,
                 })?
                 .begin_leave_cleanup(&key)
                 .ok()
@@ -549,7 +549,7 @@ pub(super) async fn sweep_leaving(state: &AppState, generation: Option<u64>) {
 }
 
 /// Take the cleanup claim for `server`'s group while the server is still registered and running,
-/// before `leave_server` stops it. `None` only when the server is not registered. Waits while
+/// before `leave_server` stops it. Returns `None` when there is no legacy row. Waits while
 /// another leave holds the claim: a concurrent leave of the same server, or of an alias row (the
 /// sweep never claims a group a registered server uses). The claim is taken even when an alias
 /// shares the group; `leave_server` drops it after removing the row if an alias still remains.

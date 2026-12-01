@@ -72,7 +72,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
         inputs: NativeTextCreationInputs<R>,
         budget: NativeTextCreationBudget<T, R>,
     ) -> NativeTextCreationPreparation<T, R> {
-        let end = self.retirement.enter_preparation();
+        let end = self.retirement.enter_preparation().ok();
         let refusal = if !self.policy.pool.same_pool_cached(&budget.metadata.pool)
             || self.require_command(&command).is_err()
         {

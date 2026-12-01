@@ -24,6 +24,80 @@ use std::{
     time::Duration,
 };
 
+thread_local! {
+    static BEFORE_CREATION_LOOKUP_RECHECK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn before_creation_lookup_recheck() {
+    if let Some(hook) = BEFORE_CREATION_LOOKUP_RECHECK.take() {
+        hook();
+    }
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn held_creation_lookup_rejects_a_replaced_catalog_and_new_stage() {
+    use crate::store::critical_namespaces::Slot;
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xe586);
+    let owner = mounted(dir.path(), &mut rng);
+    let lookup = || owner.physical.lookup_creation_data([0x31; 32], [0x42; 32]);
+    assert!(lookup().unwrap().is_none());
+
+    let current = dir.path().join(Slot::Current.name());
+    let parked = dir.path().join("original-creation-catalog-for-test");
+    let (file, held) = (current.clone(), parked.clone());
+    BEFORE_CREATION_LOOKUP_RECHECK.replace(Some(Box::new(move || {
+        fs::rename(&file, &held).unwrap();
+        fs::copy(&held, &file).unwrap();
+    })));
+    assert!(lookup().is_err());
+    assert!(
+        parked.is_file(),
+        "the original held bytes were decoded first"
+    );
+    fs::remove_file(&current).unwrap();
+    fs::rename(&parked, &current).unwrap();
+    assert!(lookup().unwrap().is_none());
+
+    let stage = dir.path().join(Slot::Stage.name());
+    let late_stage = stage.clone();
+    BEFORE_CREATION_LOOKUP_RECHECK.replace(Some(Box::new(move || {
+        fs::write(&late_stage, []).unwrap();
+    })));
+    assert!(lookup().is_err());
+    assert!(stage.is_file(), "the refusal preserves the competing stage");
+    fs::remove_file(&stage).unwrap();
+    assert!(lookup().unwrap().is_none());
+}
+
+#[test]
+fn cold_founder_registry_contention_is_retryable_and_poison_refuses() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0xef43);
+    let owner = mounted(dir.path(), &mut rng);
+    let physical = &owner.physical;
+    let held = physical.cell.lock().unwrap();
+    assert!(matches!(
+        physical.recovered_cold_founder(),
+        Err(AppError::ChatV2RegistryBusy)
+    ));
+    drop(held);
+    // The same read runs normally after the original holder leaves.
+    assert!(physical.recovered_cold_founder().unwrap().is_none());
+
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let _held = physical.cell.lock().unwrap();
+        panic!("poison the real registry cell");
+    }));
+    assert!(matches!(
+        physical.recovered_cold_founder(),
+        Err(AppError::Invalid(_))
+    ));
+}
+
 type WorkSlotHook = Option<(bool, Box<dyn FnOnce()>)>;
 thread_local! {
     static BEFORE_WORK_SLOT: std::cell::RefCell<WorkSlotHook> = const {std::cell::RefCell::new(None)};

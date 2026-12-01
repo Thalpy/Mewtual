@@ -71,6 +71,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
             member,
             local: self.node._parts.body._transport.local_peer(),
             observation,
+            native: self.native_origin.as_ref(),
         })
     }
 

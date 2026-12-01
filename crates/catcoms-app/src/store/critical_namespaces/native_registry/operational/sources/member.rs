@@ -12,6 +12,8 @@ mod admission;
 mod connected;
 mod publication;
 mod receiving;
+mod review_audit;
+mod review_decision;
 pub use admission::{
     NativeTextMemberAdmissionFailure, NativeTextMemberFinalPreparation, NativeTextMemberSaveJob,
 };
@@ -81,7 +83,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
         command: NativeTextSourceCommand,
         budget: NativeTextMemberBudget<T, R>,
     ) -> NativeTextMemberPreparation<T, R> {
-        let end = self.retirement.enter_preparation();
+        let end = self.retirement.enter_preparation().ok();
         let refusal = if !Arc::ptr_eq(&self.scope, &row.original.scope)
             || !self.policy.pool.same_pool_cached(&budget.metadata.pool)
             || self.require_command(&command).is_err()
@@ -208,8 +210,9 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         let packet =
             catcoms_sync::V2JoinRequestPacketData::decode(bytes).map_err(|_| Error::Failed)?;
         let (keys, cuts) = self.prepare_join_keys()?;
+        let mut retained_request = false;
         self.finish_prepared(keys)?
-            .run_join_request(&packet, cuts, negative)
+            .run_join_request(&packet, cuts, negative, &mut retained_request)
     }
 
     /// Remove an exact selected admission on this original founder row. The
@@ -241,22 +244,30 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             .map_err(|_| Error::Unavailable)?;
         let inner = &mut job.inner;
         let body = inner.loan.body.as_mut().ok_or(Error::Unavailable)?;
-        let driver = body.driver.as_mut().ok_or(Error::Unavailable)?;
-        let result = body.work.remove_governed_member_native(
-            driver,
-            target,
-            &inner.keys,
-            (&mut sdk, &mut header, &mut ends),
-            body.rng.as_mut().ok_or(Error::Unavailable)?,
-            negative,
-        );
+        let rng = body.rng.as_mut().ok_or(Error::Unavailable)?;
+        let cuts = (&mut sdk, &mut header, &mut ends);
+        let result = if let Some(founder) = body.recovered_founder.as_mut() {
+            founder.remove_recovered_member(target, &mut inner.keys, cuts, rng, negative)
+        } else {
+            let driver = body.driver.as_mut().ok_or(Error::Unavailable)?;
+            body.work.remove_governed_member_native(
+                driver,
+                target,
+                &inner.keys,
+                cuts,
+                rng,
+                negative,
+            )
+        };
         inner.loan.recorded = true;
         if negative.is_cancelled() {
             return Err(Error::Cancelled);
         }
         inner.require_current().map_err(|_| Error::Unavailable)?;
         result.map_err(|error| match error {
-            AppError::Io(_) => Error::Busy,
+            AppError::Io(_) | AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => {
+                Error::Busy
+            }
             _ => Error::Failed,
         })
     }
@@ -287,7 +298,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             return Err(Error::Cancelled);
         }
         inner.require_current().map_err(|_| Error::Unavailable)?;
-        result.map_err(|_| Error::Failed)
+        result.map_err(|error| match error {
+            AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => Error::Busy,
+            _ => Error::Failed,
+        })
     }
 
     /// Recheck the selected physical files before returning the original founding receipt.
@@ -417,7 +431,11 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
                 request,
                 inner.keys.member_entry(),
                 negative,
-                (clock, draws),
+                (
+                    clock,
+                    draws,
+                    Some(body.founder_policy.genesis_seed_budget()),
+                ),
                 rng,
             )
         } else {

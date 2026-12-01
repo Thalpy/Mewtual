@@ -37,8 +37,7 @@ impl PreparedGovernedAddFence {
         let parent = self.held.writer_parent(selected)?;
         let (context, head, before_archive) = (parent.context, parent.head, parent.archive);
         let archive = self.pending_archive()?;
-        if !archive.record.covered
-            || archive.labels.before_head != head
+        if archive.labels.before_head != head
             || archive.labels.before_archive != before_archive
             || archive.labels.context != context
         {
@@ -64,9 +63,9 @@ impl PreparedGovernedAddFence {
         guard: &V2TextCurrentGroupGuard<'_, '_>,
         selected: &SelectedV2TextHead,
     ) -> Result<TextHeadIdData, AppError> {
-        self.cover_archive(guard, selected)?;
-        let paths = &self.held.welcome_paths;
-        let head = self
+        self.cover_response(guard, selected)?;
+        let path = &self.held.welcome_paths.head_stage;
+        let archive = self
             .header
             .as_mut()
             .and_then(|header| {
@@ -76,18 +75,28 @@ impl PreparedGovernedAddFence {
                     .response
                     .as_mut()?
                     .archive
-                    .as_mut()?
-                    .head
                     .as_mut()
             })
             .ok_or_else(refused)?;
+        let head = archive.head.as_mut().ok_or_else(refused)?;
+        // Keep the exact locator discoverable before writing the signed
+        // archive. The original parent remains selected until both cover.
         if !head.record.covered {
-            head.record
-                .cover(&paths.head_stage, selected_head::FRAME_LEN, guard)?;
-            self.cover_archive(guard, selected)?;
+            head.record.cover(path, selected_head::FRAME_LEN, guard)?;
         }
-        let paths = &self.held.welcome_paths;
-        let head = self
+        head.record.require_covered(path)?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        refuse_staged_add_for_test(AddStageCut::StageOnly)?;
+        let write_archive = !archive.record.covered;
+        if write_archive {
+            archive
+                .record
+                .cover(&archive.path, archive::MAX_BYTES, guard)?;
+            self.cover_response(guard, selected)?;
+        }
+
+        let path = &self.held.welcome_paths.head_stage;
+        let archive = self
             .header
             .as_mut()
             .and_then(|header| {
@@ -97,13 +106,15 @@ impl PreparedGovernedAddFence {
                     .response
                     .as_mut()?
                     .archive
-                    .as_mut()?
-                    .head
                     .as_mut()
             })
             .ok_or_else(refused)?;
-        head.record.require_covered(&paths.head_stage)?;
+        archive.record.require_covered(&archive.path)?;
+        let head = archive.head.as_mut().ok_or_else(refused)?;
+        head.record.require_covered(path)?;
         guard.validate_source_only()?;
+        #[cfg(feature = "native-chat-test-hooks")]
+        refuse_staged_add_for_test(AddStageCut::CompleteStage)?;
         Ok(head.id)
     }
 }

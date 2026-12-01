@@ -137,39 +137,6 @@ impl PreparedGovernedAddFence {
             .require_bound_original_negative(store, source)
     }
 
-    pub(in crate::store) fn cover_archive(
-        &mut self,
-        guard: &V2TextCurrentGroupGuard<'_, '_>,
-        selected: &SelectedV2TextHead,
-    ) -> Result<ArchiveHeadId, AppError> {
-        self.cover_response(guard, selected)?;
-        let head_stage = &self.held.welcome_paths.head_stage;
-        let archive = self
-            .header
-            .as_mut()
-            .and_then(|header| {
-                header
-                    .welcome_signing
-                    .as_mut()?
-                    .response
-                    .as_mut()?
-                    .archive
-                    .as_mut()
-            })
-            .ok_or_else(refused)?;
-        if !archive.record.covered {
-            require_absent(head_stage)?;
-            archive
-                .record
-                .cover(&archive.path, archive::MAX_BYTES, guard)?;
-            self.cover_response(guard, selected)?;
-        }
-        let archive = self.pending_archive()?;
-        archive.record.require_covered(&archive.path)?;
-        guard.validate_source_only()?;
-        Ok(archive.id)
-    }
-
     fn pending_archive(&mut self) -> Result<&mut PreparedArchive, AppError> {
         self.header
             .as_mut()

@@ -24,6 +24,7 @@ export const TAURI_COMMAND_GROUPS = {
     boundary: "Local vault/session state; secrets and filesystem paths must remain native-side.",
     commands: [
       "vault_exists", "resume_session", "lock_session", "close_vault_window", "unlock", "get_ui_state", "save_ui_state",
+      "open_departed_chat_archive",
       // Called from the OS close handler even when the vault gate is already visible. It does not
       // bypass the session boundary: native code unconditionally closes that boundary under the
       // commit mutex before it may destroy the sole main webview. A first continuity error defers
@@ -108,11 +109,13 @@ export const TAURI_COMMAND_GROUPS = {
   server_lifecycle_and_membership: {
     boundary: "Signed invites, bounded pre-join reply dialing, group membership and role-changing operations; protocol checks are authoritative.",
     commands: [
-      "found_server", "preview_invite", "join_server", "apply_join_reply", "leave_server", "get_invite", "mint_invite_fresh",
+      "found_server", "preview_invite", "join_server", "rejoin_server", "apply_join_reply", "leave_server", "leave_native_chat_server", "get_invite", "mint_invite_fresh",
       "set_admin", "remove_member", "revoke_device",
       // Native removal binds the exact current admission. Direct contact uses a
       // member-signed offer and the numeric host explicitly approved in the UI.
       "get_native_chat_members", "remove_native_chat_member", "share_native_chat_contact", "connect_native_chat_contact",
+      "forget_native_chat_contacts", "check_native_chat_removed_posts", "decide_native_chat_held_post",
+      "remember_native_chat_founder_route", "forget_native_chat_founder_route",
     ],
   },
   authenticated_server_reads: {
@@ -160,6 +163,7 @@ export const TAURI_COMMAND_GROUPS = {
       // A bounded, contiguous slice of one channel around an anchor (tail / message id / index),
       // with per-row reply context: the paged replacement for reading the whole log.
       "get_message_page",
+      "get_departed_chat_history",
       // The pinned rows of one channel by name, so a paged client need not scan for the flag.
       "get_pinned_messages",
       // Counts and timestamps only, no message text: the projection unread badges are rebuilt

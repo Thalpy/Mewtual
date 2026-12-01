@@ -101,6 +101,12 @@ impl ServerStore {
             self.open_owner_evidence_inventory(actual_format)?;
             return Ok(());
         };
+        // Linked replay requires the original lower wrapper to be fully
+        // selected. This reader owns no earlier intent promotion or cleanup.
+        if self.uses_linked_review_replay() && (intent.current.is_none() || intent.stage.is_some())
+        {
+            return Err(refused());
+        }
         self.open_chat_admissions_for_operations_recovery(actual_format, &intent)?;
         self.open_owner_pins_for_operations_recovery(&intent)?;
         self.settle_owner_operations_intent(&intent)?;

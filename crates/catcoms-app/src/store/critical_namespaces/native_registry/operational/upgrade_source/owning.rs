@@ -9,6 +9,10 @@ enum ColdOpening {
     Joined,
     IdleJoined,
     NativeStartup,
+    LinkedRejoinReview,
+    IndexedNativeStartup,
+    RangesNativeStartup,
+    RangesReviewStartup,
     #[cfg(test)]
     SelectedSharedHistory,
 }
@@ -18,12 +22,17 @@ type RecoveredFounderInput = (
     crate::store::RetainedBootstrapSourceData,
     (catcoms_rt::PeerId, u16),
 );
+#[cfg(test)]
+use crate::store::critical_namespaces::shared_history_namespace::Opening;
 use crate::store::critical_namespaces::{
     native_registry::preparation::NativeRegistryHandler, pending_join_codec as grammar,
-    shared_history_namespace::Opening,
 };
 use crate::store::persistence::governance_layout::joined::{
-    AcceptedFirstJoin, JoinedPendingIo, JoinedPinOpening,
+    rejoin::{
+        RejoinIndexInputs, RejoinIndexRecovery, RejoinPendingOwner, RejoinPrefixInputs,
+        RejoinReceivedInput, RejoinReceivedOwner, RejoinWelcomeKeyEntry, RejoinWelcomeOwners,
+    },
+    AcceptedFirstJoin, JoinedPendingIo, JoinedPinOpening, JoinedRuntimeInputs,
 };
 use crate::store::persistence::native_registry::lifecycle::upgrade::{UpgradeInventory, UpgradeIo};
 use crate::store::{ServerStore, V2CurrentLayoutStore};
@@ -448,6 +457,38 @@ impl Store {
         self.physical.recovered_join_registration_data()
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn optional_a1_founder_peer(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+    ) -> Result<Option<catcoms_rt::PeerId>, AppError> {
+        self.physical.optional_a1_founder_peer(data)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn select_review_storage_before_founder_startup(
+        &self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<bool, AppError> {
+        self.physical
+            .select_review_storage_before_founder_startup(rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn select_review_storage_before_joined_startup(
+        &self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<bool, AppError> {
+        self.physical
+            .select_review_storage_before_joined_startup(rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn require_review_hold_founder(
+        &self,
+    ) -> Result<(), AppError> {
+        if self.physical.has_mounted_review_hold()? && self.recovered_founder_input()?.is_none() {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn recovered_founder_input(
         &self,
     ) -> Result<Option<RecoveredFounderInput>, AppError> {
@@ -480,6 +521,260 @@ impl Store {
         data: crate::store::NativeTextJoinedRegistrationData,
     ) -> Result<(), AppError> {
         self.physical.require_registered_native_join(data)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn has_recovered_terminal_candidate(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+    ) -> Result<bool, AppError> {
+        self.physical.has_recovered_terminal_candidate(data)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn require_recovered_native_join_removal(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<(), AppError> {
+        self.physical
+            .require_recovered_native_join_removal(data, removal)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn require_fresh_rejoin_invite(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        invite: &catcoms_replication::chat::join_bindings::SignedInviteBindingData,
+        now_ms: u64,
+    ) -> Result<(), AppError> {
+        self.physical
+            .require_fresh_rejoin_invite(data, removal, invite, now_ms)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn prepare_retired_rejoin_catalog(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<
+        crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+        AppError,
+    > {
+        self.physical
+            .prepare_retired_rejoin_catalog(data, removal, rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn require_original_rejoin_catalog(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        prepared: &crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+    ) -> Result<(), AppError> {
+        self.physical
+            .require_original_rejoin_catalog(data, removal, prepared)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn rejoin_catalog_selected(
+        &self,
+    ) -> Result<bool, AppError> {
+        self.physical.rejoin_catalog_selected()
+    }
+
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn stage_retired_rejoin_catalog(
+        &self,
+        prepared: &mut crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+    ) -> Result<(), AppError> {
+        self.physical.stage_retired_rejoin_catalog(prepared)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_selected_rejoin_catalog(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<[u8; 32], AppError> {
+        self.physical.cover_selected_rejoin_catalog(data, removal)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn prepare_rejoin_transport(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        warm: &mut Option<
+            crate::store::persistence::governance_layout::joined::rejoin::RejoinPendingOwner,
+        >,
+        invitation: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+    ) -> Result<
+        crate::store::persistence::governance_layout::joined::rejoin::PreparedRejoinTransport,
+        AppError,
+    > {
+        self.physical
+            .prepare_rejoin_transport(original, warm, invitation)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_rejoin_pending(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        warm: &mut Option<
+            crate::store::persistence::governance_layout::joined::rejoin::RejoinPendingOwner,
+        >,
+        request: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32], u64),
+        native: crate::store::persistence::governance_layout::joined::rejoin::RejoinKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinPendingReceipt, AppError> {
+        self.physical
+            .cover_rejoin_pending(original, warm, request, native, rng, require_current)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_rejoin_received(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        funds: (&RejoinPendingOwner, &mut Option<RejoinReceivedOwner>),
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        input: RejoinReceivedInput<'_>,
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<Option<crate::store::NativeTextRejoinReceivedReceipt>, AppError> {
+        self.physical
+            .cover_rejoin_received(original, funds, invite, input, rng, require_current)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_rejoin_welcome(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinWelcomeOwners<'_>,
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        authority: (
+            Option<RejoinWelcomeKeyEntry<'_>>,
+            &catcoms_rt::RequestCancellation,
+        ),
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinWelcomeStatus, AppError> {
+        self.physical.cover_rejoin_welcome(
+            original,
+            sources,
+            invite,
+            authority,
+            rng,
+            require_current,
+        )
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_rejoin_prefix(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinPrefixInputs<'_>,
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinPrefixReceipt, AppError> {
+        self.physical
+            .cover_rejoin_prefix(original, sources, invite, rng, require_current)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_rejoin_index(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinIndexInputs<'_>,
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinIndexReceipt, AppError> {
+        self.physical
+            .cover_rejoin_index(original, sources, invite, rng, require_current)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn recover_rejoin_index(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinIndexRecovery<'_>,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinIndexReceipt, AppError> {
+        self.physical
+            .recover_rejoin_index(original, sources, caller, rng, require_current)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn has_rejoin_index(
+        &self,
+    ) -> Result<bool, AppError> {
+        self.physical.has_rejoin_index()
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn has_rejoin_evidence(
+        &self,
+    ) -> Result<bool, AppError> {
+        self.physical.has_rejoin_evidence()
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn recover_installed_rejoin(
+        &self,
+        registration: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        negative: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<crate::store::NativeTextJoinedRegistrationData>, AppError> {
+        self.physical
+            .recover_installed_rejoin(registration, removal, negative, rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn attach_recovered_rejoin<
+        T: catcoms_rt::MeshTransport,
+        R: CryptoRngCore,
+    >(
+        &self,
+        inputs: &mut Option<JoinedRuntimeInputs<T, R>>,
+        output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
+    ) -> Result<(), AppError> {
+        self.physical.attach_recovered_rejoin(inputs, output)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_linked_review_storage(
+        &self,
+        epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.physical
+            .cover_linked_review_storage(epoch, caller, rng)
+    }
+
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn linked_review_fixture_files(
+        &self,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        self.physical.linked_review_fixture_files(rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn select_retired_rejoin_catalog(
+        &self,
+        prepared: &mut crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+        admit: &impl Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.physical.select_retired_rejoin_catalog(prepared, admit)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn prepare_recovered_native_join_tcp(
@@ -541,7 +836,7 @@ impl Store {
             crate::store::persistence::governance_layout::joined::JoinedRuntimeInputs<T, R>,
         >,
         output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<catcoms_sync::SelectedRejoinRemoval>, AppError> {
         let physical = Arc::get_mut(&mut self.physical).ok_or_else(refused)?;
         physical.attach_recovered_joined_node(inputs, output)
     }
@@ -668,7 +963,48 @@ impl Store {
         )
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn advance_indexed_history_layout(
+        &mut self,
+        previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
+        declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
+        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        Arc::get_mut(&mut self.physical)
+            .ok_or_else(refused)?
+            .advance_indexed_history_layout(previous, declaration, format, rng)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn require_indexed_history_layout(
+        &self,
+        declaration: &crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration,
+    ) -> Result<(), AppError> {
+        self.physical.require_indexed_history_layout(declaration)
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn open_native_startup(
+        dir: &std::path::Path,
+        passphrase: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+        policy: Policy,
+        indexed: Option<crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat>,
+    ) -> Result<Self, AppError> {
+        Self::open_governed_family(
+            dir,
+            passphrase,
+            rng,
+            current,
+            policy,
+            match indexed {
+                None => ColdOpening::NativeStartup,
+                Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1) => ColdOpening::IndexedNativeStartup,
+                Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2) => ColdOpening::RangesNativeStartup,
+            },
+        )
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn open_linked_rejoin_review(
         dir: &std::path::Path,
         passphrase: &[u8],
         rng: &mut impl CryptoRngCore,
@@ -681,7 +1017,24 @@ impl Store {
             rng,
             current,
             policy,
-            ColdOpening::NativeStartup,
+            ColdOpening::LinkedRejoinReview,
+        )
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn open_ranges_review_startup(
+        dir: &std::path::Path,
+        passphrase: &[u8],
+        rng: &mut impl CryptoRngCore,
+        current: crate::store::V2CurrentLayoutPolicy,
+        policy: Policy,
+    ) -> Result<Self, AppError> {
+        Self::open_governed_family(
+            dir,
+            passphrase,
+            rng,
+            current,
+            policy,
+            ColdOpening::RangesReviewStartup,
         )
     }
 
@@ -728,11 +1081,22 @@ impl Store {
             ColdOpening::SelectedSharedHistory => {
                 handler = handler.with_shared_history_layout(Opening::Required)
             }
-            ColdOpening::NativeStartup => {
-                handler = handler.with_shared_history_layout(Opening::Optional)
+            ColdOpening::NativeStartup => handler = handler.with_rejoin_startup(),
+            ColdOpening::LinkedRejoinReview => handler = handler.with_linked_review_replay(),
+            ColdOpening::IndexedNativeStartup => {
+                handler = handler.with_rejoin_startup().with_indexed_history()
             }
+            ColdOpening::RangesNativeStartup => {
+                handler = handler.with_rejoin_startup().with_indexed_ranges()
+            }
+            ColdOpening::RangesReviewStartup => handler = handler.with_ranges_review(),
             _ => {}
         }
+        #[cfg(any(windows, target_os = "linux"))]
+        if matches!(opening, ColdOpening::NativeStartup) {
+            handler = handler.with_local_departure_startup();
+        }
+        let linked = handler.accepts_linked_review_replay();
         let physical = physical::Physical::allocate(handler.clone());
         current.native_registry = Some(NativeRegistryHandler::GovernanceOpening(handler.clone()));
         let governance = crate::store::V2GovernanceLayoutPolicy::for_native(current)?;
@@ -752,12 +1116,37 @@ impl Store {
             .expect("unexposed original governed physical")
             .install(current);
         let count = value.row_count_data()?;
+        if linked && (count != 1 || !value.has_rejoin_index()?) {
+            return Err(refused());
+        }
+        let native_startup = matches!(
+            opening,
+            ColdOpening::NativeStartup
+                | ColdOpening::IndexedNativeStartup
+                | ColdOpening::RangesNativeStartup
+                | ColdOpening::RangesReviewStartup
+        );
+        if native_startup && value.physical.rejoin_catalog_selected()? && count != 1 {
+            return Err(refused());
+        }
         let joined = match (opening, count) {
             (ColdOpening::IdleJoined, 0) => JoinedPinOpening::Idle,
-            (ColdOpening::NativeStartup, 0) => JoinedPinOpening::NativeWithoutRow,
-            (ColdOpening::NativeStartup, 1) | (ColdOpening::Governed | ColdOpening::Joined, _) => {
-                JoinedPinOpening::Any
-            }
+            (ColdOpening::LinkedRejoinReview, 1) => JoinedPinOpening::Any,
+            (
+                ColdOpening::NativeStartup
+                | ColdOpening::IndexedNativeStartup
+                | ColdOpening::RangesNativeStartup,
+                0,
+            ) => JoinedPinOpening::NativeWithoutRow,
+            (ColdOpening::RangesReviewStartup, 0) => JoinedPinOpening::NativeWithoutRow,
+            (
+                ColdOpening::NativeStartup
+                | ColdOpening::IndexedNativeStartup
+                | ColdOpening::RangesNativeStartup,
+                1,
+            ) => JoinedPinOpening::Any,
+            (ColdOpening::RangesReviewStartup, 1)
+            | (ColdOpening::Governed | ColdOpening::Joined, _) => JoinedPinOpening::Any,
             #[cfg(test)]
             (ColdOpening::SelectedSharedHistory, _) => JoinedPinOpening::Any,
             _ => return Err(refused()),
@@ -769,11 +1158,7 @@ impl Store {
         // On failure the destination must close before the tail is destroyed.
         if let Err(error) = Arc::get_mut(&mut value.physical)
             .ok_or_else(refused)?
-            .finish_governed_cold(
-                &tail,
-                joined,
-                matches!((opening, count), (ColdOpening::NativeStartup, 1)),
-            )
+            .finish_governed_cold(&tail, joined, linked || (native_startup && count == 1))
         {
             drop(value);
             drop(tail);

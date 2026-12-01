@@ -245,7 +245,48 @@ impl PreparedGovernedAddFence {
         Ok(response.packet.saved_data())
     }
 
-    pub(in crate::store) fn encode_selected_member_add(
+    fn latest_member_add(&self) -> Option<&PreparedMemberAddFrame> {
+        self.header
+            .as_ref()?
+            .welcome_signing
+            .as_ref()?
+            .response
+            .as_ref()?
+            .member_add
+            .as_ref()
+    }
+
+    pub(in crate::store) fn is_latest_member_add_epoch(
+        &self,
+        request: &V2MemberAddRequestData,
+    ) -> bool {
+        self.latest_member_add()
+            .is_some_and(|frame| frame.parent.1 == request.parent_data().1)
+    }
+
+    pub(in crate::store) fn encode_latest_selected_member_add(
+        &mut self,
+        guard: &V2TextCurrentGroupGuard<'_, '_>,
+        selected: &SelectedV2TextHead,
+        installed: TextHeadIdData,
+        request: &V2MemberAddRequestData,
+    ) -> Result<Vec<u8>, AppError> {
+        let latest = self.latest_member_add().ok_or_else(refused)?;
+        if request.parent_data() != latest.parent
+            || !self
+                .fetch_verifier
+                .is_some_and(|expected| request.matches_verifier_data(expected))
+        {
+            return Err(refused());
+        }
+        let frame = latest.frame.clone();
+        // This proof also runs full physical namespace validation. The
+        // paid frame remains private until the proof finishes.
+        self.require_selected_head2(guard, selected, installed)?;
+        Ok(frame)
+    }
+
+    pub(in crate::store) fn encode_retained_selected_member_add(
         &mut self,
         store: &ServerStore,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
@@ -253,30 +294,16 @@ impl PreparedGovernedAddFence {
         installed: TextHeadIdData,
         request: &V2MemberAddRequestData,
     ) -> Result<Vec<u8>, AppError> {
+        self.latest_member_add().ok_or_else(refused)?;
+        // Reading an older retained transition needs the selected
+        // original before opening its files and again before release.
         self.require_selected_head2(guard, selected, installed)?;
-        let latest = self
-            .header
+        let frame = self
+            .held
+            .later
             .as_ref()
-            .and_then(|header| header.welcome_signing.as_ref()?.response.as_ref())
-            .and_then(|response| response.member_add.as_ref())
-            .ok_or_else(refused)?;
-        let (_, epoch) = request.parent_data();
-        let frame = if epoch == latest.parent.1 {
-            if request.parent_data() != latest.parent
-                || !self
-                    .fetch_verifier
-                    .is_some_and(|expected| request.matches_verifier_data(expected))
-            {
-                return Err(refused());
-            }
-            latest.frame.clone()
-        } else {
-            self.held
-                .later
-                .as_ref()
-                .ok_or_else(refused)?
-                .encode_retained_member_add(store, guard.source().source(), request)?
-        };
+            .ok_or_else(refused)?
+            .encode_retained_member_add(store, guard.source().source(), request)?;
         self.require_selected_head2(guard, selected, installed)?;
         Ok(frame)
     }

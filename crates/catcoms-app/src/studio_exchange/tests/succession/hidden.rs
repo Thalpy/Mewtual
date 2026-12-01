@@ -201,14 +201,11 @@ async fn discover_and_install(
 
 #[tokio::test]
 async fn studio_discovery_rewinds_hidden_old_tenure_history_into_recovery_never_adopting_it() {
-    // This scenario retains several whole peers across successive owner tenures. Keep its
-    // complete future on the heap, as production actor ownership does, rather than embedding
-    // every phase's graph in the registered test's default-stack poll frame.
-    Box::pin(run_hidden_tenure_recovery()).await;
+    let pair = prepare_legacy_pair().await;
+    Box::pin(run_hidden_tenure_recovery(pair)).await;
 }
 
-async fn run_hidden_tenure_recovery() {
-    let mut p = Box::pin(Pair::new_legacy()).await;
+async fn run_hidden_tenure_recovery(mut p: Box<Pair>) {
     let target = target();
     let logical = target.document(&p.alice.group_id()).unwrap();
 
@@ -225,13 +222,14 @@ async fn run_hidden_tenure_recovery() {
             p.alice.local_peer(),
             &invite
         )),
-        p.alice.sync_once()
+        Box::pin(p.alice.sync_once())
     );
     tick.unwrap();
-    let mut c = joined.unwrap();
+    let mut c = Box::new(joined.unwrap());
     c.subscribe_control().await.unwrap();
     c.sync.set_config(contested());
-    catch_up(&mut p.bob, p.alice.epoch(), "B, for C's admission").await;
+    let epoch = p.alice.epoch();
+    Box::pin(catch_up(&mut p.bob, epoch, "B, for C's admission")).await;
     let c_root = tempfile::tempdir().unwrap();
     let mut c_store = open(c_root.path());
 
@@ -290,11 +288,11 @@ async fn run_hidden_tenure_recovery() {
         .with_registry_context(|_, d, _, _| d.device_id());
     p.bob.sync.set_config(contested());
     p.bob.sync.remove(&a_id).await.unwrap();
-    p.bob.sync_once().await.unwrap();
+    Box::pin(p.bob.sync_once()).await.unwrap();
     p.bob.sync.set_config(catcoms_sync::SyncConfig::default());
     assert!(p.bob.is_owner());
     let t1 = p.bob.sync.authoring_owner_tenure_start().unwrap();
-    catch_up(&mut c, p.bob.epoch(), "C, for A's removal").await;
+    Box::pin(catch_up(&mut c, p.bob.epoch(), "C, for A's removal")).await;
     c.sync.set_config(catcoms_sync::SyncConfig::default());
     assert_eq!(
         c.observed_owner_tenure(),
@@ -314,8 +312,10 @@ async fn run_hidden_tenure_recovery() {
         alice,
         bob,
         ..
-    } = p;
-    drop((alice, bob, b_store));
+    } = *p;
+    drop(alice);
+    drop(bob);
+    drop(b_store);
     let restored = Node::restore(
         &open(b_root.path()).load_server(SERVER).unwrap(),
         Net::new(Hub::new().join(PeerId::from_u64(22))),
@@ -324,19 +324,29 @@ async fn run_hidden_tenure_recovery() {
         "B, the new owner",
     )
     .unwrap();
-    let mut b_verifier = Node::restore(
-        &snapshot,
-        Net::new(Hub::new().join(PeerId::from_u64(99))),
-        rng(),
-        Box::new(clock.clone()),
-        "read-only B verifier",
-    )
-    .unwrap();
+    let mut b_verifier = Box::new(
+        Node::restore(
+            &snapshot,
+            Net::new(Hub::new().join(PeerId::from_u64(99))),
+            rng(),
+            Box::new(clock.clone()),
+            "read-only B verifier",
+        )
+        .unwrap(),
+    );
     let store = Arc::new(Mutex::new(Some(open(b_root.path()))));
     let (actor, events, task) = crate::spawn(restored);
     let drained = drain_events(events);
     assert!(
-        rotate_to(&actor, &store, &mut b_verifier, &clock, target, 2).await,
+        Box::pin(rotate_to(
+            &actor,
+            &store,
+            &mut b_verifier,
+            &clock,
+            target,
+            2
+        ))
+        .await,
         "B's idle passes must close epoch 1 and install its successor"
     );
     let b_snapshot = actor.snapshot().await.unwrap();
@@ -367,14 +377,16 @@ async fn run_hidden_tenure_recovery() {
     assert!(r0_2.closed_epoch > r1.closed_epoch);
 
     // --- C discovers B's head from B, over the real wire, and installs it.
-    let mut owner = Node::restore(
-        &open(b_root.path()).load_server(SERVER).unwrap(),
-        Net::new(hub.join(PeerId::from_u64(22))),
-        rng(),
-        Box::new(clock.clone()),
-        "B, serving its head",
-    )
-    .unwrap();
+    let mut owner = Box::new(
+        Node::restore(
+            &open(b_root.path()).load_server(SERVER).unwrap(),
+            Net::new(hub.join(PeerId::from_u64(22))),
+            rng(),
+            Box::new(clock.clone()),
+            "B, serving its head",
+        )
+        .unwrap(),
+    );
     let mut owner_store = open(b_root.path());
     // B's source is past the on-actor read bound (the fill fixture took it over the rotation
     // threshold), so it is served warm, after the detached preparation the actor would run.
@@ -395,22 +407,22 @@ async fn run_hidden_tenure_recovery() {
     // authenticated directory catch-up the desktop join command uses. Discovery asks only a bound
     // peer for a head.
     let (bound, tick) = tokio::join!(
-        c.request_channel_index_catchup(owner.local_peer()),
-        owner.sync_once()
+        Box::pin(c.request_channel_index_catchup(owner.local_peer())),
+        Box::pin(owner.sync_once())
     );
     bound.unwrap();
     tick.unwrap();
     let watch = owner
         .watch_studio_checkpoint(&owner_store, SERVER, target)
         .unwrap();
-    let (sealed, outcome, after) = discover_and_install(
+    let (sealed, outcome, after) = Box::pin(discover_and_install(
         &mut c,
         &mut c_store,
         &mut owner,
         &mut owner_store,
         &watch,
         target,
-    )
+    ))
     .await;
     assert_eq!(
         sealed,
