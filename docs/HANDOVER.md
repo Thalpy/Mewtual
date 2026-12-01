@@ -2,6 +2,14 @@
 
 ## Native Text Chat V2 recovery under contention
 
+The `856cbb70` complete Linux native run stopped the revision test at
+the first history read after the second Edit. The fixture expected a
+queued task. The history router can respond Busy immediately when the
+server table is held. The fixture now verifies that response under a
+held table and retries only Busy for its positive reads, preserving
+the same revision, deletion and audit assertions.
+[Linux native job](https://github.com/Thalpy/Mewtual/actions/runs/46530090729/job/142241426165).
+
 The `bcc7649f` Windows 20-member run enrolled all members. Inside a
 partition, the holder took a loss hint for an approved author, but
 that author's own-outbox inventory request timed out. The holder

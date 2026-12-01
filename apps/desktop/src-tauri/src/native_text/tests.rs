@@ -1256,18 +1256,14 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     let create = found_value(create.await.unwrap());
     let target = &create["message_id"];
     let view = |action: &serde_json::Value| {
-        invite_command(
-            &window,
-            "get_message_page",
-            serde_json::json!({
-                "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
-                "ownAction":action,
-            }),
-        )
+        serde_json::json!({
+            "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
+            "ownAction":action,
+        })
     };
-    let original = view(target);
-    run(&queue).await;
-    let original = found_value(original.await.unwrap());
+    let read_view =
+        |input| command_value_after_busy(&window, &queue, "get_message_page", history::BUSY, input);
+    let original = read_view(view(target)).await;
     assert_eq!(original["scope"], "own-message-revision");
     assert_eq!(original["item"]["text"], "original text");
     assert_eq!(&original["item"]["revision"], target);
@@ -1312,15 +1308,23 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     run(&queue).await;
     let second = found_value(second.await.unwrap());
     assert_eq!(second["disposition"], "saved-local");
-    let read = view(target);
-    run(&queue).await;
-    let read = found_value(read.await.unwrap());
+    let state = app.state::<AppState>();
+    let table = state.servers.lock().await;
+    // Background publication can occupy the table between Save and Read.
+    // The synchronous router then reports Busy before scheduling a task.
+    let mut read = invite_command(&window, "get_message_page", view(target));
+    assert!(queue.lock().unwrap().is_empty());
+    assert!(matches!(
+        read.try_recv().expect("the synchronous router returned Busy"),
+        tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(history::BUSY)
+    ));
+    drop(table);
+    let read = read_view(view(target)).await;
     assert_eq!(&read["action"], target);
     assert_eq!(read["item"]["revision"], second["message_id"]);
     assert_eq!(read["item"]["text"], "second edit");
-    let indirect = view(&second["message_id"]);
-    run(&queue).await;
-    assert!(found_value(indirect.await.unwrap())["item"].is_null());
+    let indirect = read_view(view(&second["message_id"])).await;
+    assert!(indirect["item"].is_null());
     let crossed = invite_command(
         &window,
         "get_message_page",
@@ -1349,9 +1353,7 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     run(&queue).await;
     let removed = found_value(removed.await.unwrap());
     assert_eq!(removed["disposition"], "saved-local");
-    let read = view(target);
-    run(&queue).await;
-    let read = found_value(read.await.unwrap());
+    let read = read_view(view(target)).await;
     assert_eq!(read["scanning"], false);
     assert!(read["item"].is_null());
     let after_delete = mutate(
@@ -1366,9 +1368,11 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     let retry = mutate("delete_message", 35, target, &second["message_id"], None);
     run(&queue).await;
     assert_eq!(found_value(retry.await.unwrap()), removed);
-    let audit = native_history_request(&window, &found, "0", None, 8);
-    run(&queue).await;
-    let audit = found_value(audit.await.unwrap());
+    let audit = read_view(serde_json::json!({
+        "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
+        "start":"0", "endExclusive":null, "limit":8,
+    }))
+    .await;
     assert_eq!(audit["end_exclusive"], "5");
     assert_eq!(audit["items"][0]["body"]["text"], "original text");
     assert_eq!(audit["items"][3]["body"]["text"], "second edit");
