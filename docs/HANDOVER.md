@@ -159,6 +159,20 @@ The nested history fixture also records an exact durable reconciliation
 on its original row when the first write's result was uncertain. It
 still requires the same timed selection and independent signed readback.
 
+The selective Windows 50-member run at `4dc497ac` sent the final exact
+Join request after the second client turn retired. It received no
+response while the founder was still unwinding the second handler.
+The former same-turn handoff could hold the only waiting position and
+both lower credits for that peer until the second handler returned.
+The hosted trace did not record which limit refused the request.
+[Selective Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46646293109/job/142638328064)
+
+Exact handoff now consumes the first request's charged frame and
+releases the admitted replacement's waiting position. Its own body and
+responder still pay through lower retirement. The founder still handles
+one request at a time. One later request can wait and enter by the
+ordinary FIFO, within the original transport limits.
+
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
 standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and

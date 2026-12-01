@@ -6,6 +6,7 @@ catcoms_rt::redacted_debug! {
     Epoch;
 }
 
+use bytes::Bytes;
 use catcoms_rt::{
     ConnectionLease, PeerId, ProtocolId, RequestAuthority, TransportEvent, CHAT_V2_GOVERNING_KIND,
     CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_JOIN_KIND, CHAT_V2_JOIN_REQUEST_MAX_BYTES,
@@ -70,9 +71,8 @@ impl NativeChatRequestPermit {
     }
 }
 
-/// One original queue position. The next ordinary receiver may take the
-/// event into service, but an extra event shares a turn only while carrying
-/// its original pending position.
+/// One original queue position. Waiting events retain it until service.
+/// Extra governing responses carry their position through the batch handoff.
 pub struct NativeChatPendingRequest {
     event: TransportEvent,
     credit: NativeChatPendingCredit,
@@ -280,14 +280,16 @@ impl NativeChatJoinRequests {
     }
 
     /// Poll once for an already paid retry on the same authenticated
-    /// connection. A different request keeps the front position. This
-    /// compares transport identity only and supplies no Join authority.
+    /// connection. The old frame is consumed. The matched retry enters
+    /// service and frees its waiting position, as on ordinary dequeue.
+    /// A different request keeps its queue position. This supplies no
+    /// Join authority and preserves the retry's lower responder credit.
     pub fn try_take_same_join(
         &mut self,
         requester: PeerId,
         connection: &ConnectionLease,
-        wire: &[u8],
-    ) -> Option<NativeChatPendingRequest> {
+        wire: Bytes,
+    ) -> Option<TransportEvent> {
         if !self.parked.is_empty()
             || wire.first() != Some(&CHAT_V2_JOIN_KIND)
             || wire.len() > CHAT_V2_JOIN_REQUEST_MAX_BYTES
@@ -298,15 +300,19 @@ impl NativeChatJoinRequests {
         }
         let pending = self.events.try_recv().ok()?;
         if !pending.is_current() {
+            drop(wire);
             return None;
         }
-        if matches!(&pending.event, TransportEvent::Request { from, proto, data, responder }
+        let exact = matches!(&pending.event, TransportEvent::Request { from, proto, data, responder }
             if *from == requester
                 && *proto == ProtocolId(crate::RR_PROTOCOL)
-                && data.as_ref() == wire
-                && responder.original_connection().is_some_and(|lease| lease.is_same(connection)))
-        {
-            return Some(pending);
+                && data.as_ref() == wire.as_ref()
+                && responder.original_connection().is_some_and(|lease| lease.is_same(connection)));
+        // The actor takes the waiting position before charging delivery.
+        // Release the old delivery credit before another request can enter.
+        drop(wire);
+        if exact {
+            return Some(pending.event);
         }
         self.parked.push_back(pending);
         None
@@ -1016,7 +1022,12 @@ mod tests {
             tokio::spawn(async move { client.request_connected(peer, proto, wire).await })
         };
         let first = request();
-        let Some(TransportEvent::Request { responder, .. }) = bounded(requests.next()).await else {
+        let Some(TransportEvent::Request {
+            data: first_frame,
+            responder,
+            ..
+        }) = bounded(requests.next()).await
+        else {
             panic!("original TCP Join did not arrive");
         };
         let lease = responder
@@ -1026,15 +1037,18 @@ mod tests {
         responder.try_respond(reply.clone()).unwrap();
         assert_eq!(bounded(first).await.unwrap().unwrap(), reply);
         assert!(requests
-            .try_take_same_join(requester, &lease, &wire)
+            .try_take_same_join(requester, &lease, wire.clone())
             .is_none());
 
         let different_lease = ConnectionLease::default();
         for (expected_peer, expected_lease, expected_wire) in [
-            (peer, &lease, wire.as_ref()),
-            (requester, &different_lease, wire.as_ref()),
-            (requester, &lease, &[CHAT_V2_JOIN_KIND, 17][..]),
-            (requester, &lease, wire.as_ref()),
+            (peer, &lease, wire.clone()),
+            (requester, &different_lease, wire.clone()),
+            (
+                requester,
+                &lease,
+                Bytes::from_static(&[CHAT_V2_JOIN_KIND, 17]),
+            ),
         ] {
             let retry = request();
             bounded(async {
@@ -1043,46 +1057,104 @@ mod tests {
                 }
             })
             .await;
-            let pending = requests.try_take_same_join(expected_peer, expected_lease, expected_wire);
-            let (event, credit) = if expected_peer == requester
-                && expected_lease.is_same(&lease)
-                && expected_wire == wire.as_ref()
-            {
-                let (event, credit) = pending
-                    .expect("exact retry reached the paid inbox")
-                    .into_parts();
-                (event, Some(credit))
-            } else {
-                assert!(pending.is_none());
-                assert!(matches!(
-                    try_reserve(&slot, proto, &wire),
-                    Err(ReserveRefusal::Full)
-                ));
-                // The different request was parked with its original
-                // credit and returns unchanged to the ordinary consumer.
-                (bounded(requests.next()).await.unwrap(), None)
-            };
-            let TransportEvent::Request {
+            assert!(requests
+                .try_take_same_join(expected_peer, expected_lease, expected_wire)
+                .is_none());
+            assert!(matches!(
+                try_reserve(&slot, proto, &wire),
+                Err(ReserveRefusal::Full)
+            ));
+            // A nonmatch keeps its waiting credit and original FIFO position.
+            let Some(TransportEvent::Request {
                 from,
                 data,
                 responder,
                 ..
-            } = event
+            }) = bounded(requests.next()).await
             else {
                 panic!("wrong original event");
             };
             assert_eq!(from, requester);
             assert_eq!(data, wire);
-            if credit.is_some() {
-                assert!(matches!(
-                    try_reserve(&slot, proto, &wire),
-                    Err(ReserveRefusal::Full)
-                ));
-            }
             responder.try_respond(reply.clone()).unwrap();
-            drop(credit);
             assert_eq!(bounded(retry).await.unwrap().unwrap(), reply);
+            drop(data);
+            bounded(async {
+                while server.test_delivery_budget.peer_counts(requester) != [1, 0] {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await;
         }
+
+        let (other, _) = MeshService::new_tcp(None, &[]).unwrap();
+        bounded(other.dial(format!("{address}/p2p/{id}").parse().unwrap()))
+            .await
+            .unwrap();
+        bounded(other.wait_for_peer_connected(peer)).await.unwrap();
+        let second = request();
+        bounded(async {
+            while requests.events.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(server.test_delivery_budget.peer_counts(requester), [2, 0]);
+        let Some(TransportEvent::Request {
+            from,
+            data: active_frame,
+            responder: active_reply,
+            ..
+        }) = requests.try_take_same_join(requester, &lease, first_frame)
+        else {
+            panic!("exact retry did not enter service");
+        };
+        assert_eq!(from, requester);
+        assert_eq!(active_frame, wire);
+        assert_eq!(server.test_delivery_budget.peer_counts(requester), [1, 0]);
+
+        // The second handler still owns its responder and frame. One later
+        // request can wait now that both of the retired owners are gone.
+        let third = request();
+        bounded(async {
+            while requests.events.is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        assert_eq!(server.test_delivery_budget.peer_counts(requester), [2, 0]);
+        assert!(matches!(
+            try_reserve(&slot, proto, &wire),
+            Err(ReserveRefusal::Full)
+        ));
+        assert!(matches!(
+            bounded(other.request_connected(peer, proto, wire.clone())).await,
+            Err(TransportError::NoResponse)
+        ));
+        assert_eq!(requests.events.len(), 1);
+        active_reply.try_respond(reply.clone()).unwrap();
+        drop(active_frame);
+        assert_eq!(bounded(second).await.unwrap().unwrap(), reply);
+        let Some(TransportEvent::Request {
+            from,
+            data,
+            responder,
+            ..
+        }) = bounded(requests.next()).await
+        else {
+            panic!("queued third request did not receive its ordinary turn");
+        };
+        assert_eq!(from, requester);
+        assert_eq!(data, wire);
+        responder.try_respond(reply.clone()).unwrap();
+        drop(data);
+        assert_eq!(bounded(third).await.unwrap().unwrap(), reply);
+        bounded(async {
+            while server.test_delivery_budget.peer_counts(requester) != [0, 0] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
     }
 
     #[tokio::test]

@@ -5579,6 +5579,8 @@ impl Actor {
                                     eprintln!(
                                         "native governing ingress refused {from:?}: {_reason:?}"
                                     );
+                                } else if kind == Some(CHAT_V2_JOIN_KIND) {
+                                    eprintln!("native Join ingress refused: {_reason:?}");
                                 }
                                 return;
                             }
@@ -5602,6 +5604,8 @@ impl Actor {
                             eprintln!(
                                 "native governing ingress lacked delivery credit for {from:?}"
                             );
+                        } else if kind == Some(CHAT_V2_JOIN_KIND) {
+                            eprintln!("native Join ingress lacked delivery credit");
                         }
                         tracing::trace!(?from, kind = ?request.first(), bytes = request.len(),
                             "inbound request refused before application delivery");

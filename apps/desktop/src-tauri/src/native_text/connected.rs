@@ -2036,23 +2036,21 @@ async fn serve<R: tauri::Runtime>(
             // Never wait for the retry with the row held. A different or
             // absent request leaves the next turn to the normal row FIFO.
             turn = JoinTurn::Finished;
-            if let Some(retry) =
-                connection.and_then(|lease| requests.try_take_same_join(requester, &lease, &data))
+            // Release the retired first frame before the next handler can
+            // block. The replacement holds only its own transport credit.
+            if let Some(TransportEvent::Request {
+                from,
+                proto,
+                data,
+                responder,
+            }) =
+                connection.and_then(|lease| requests.try_take_same_join(requester, &lease, data))
             {
-                let (event, _pending_credit) = retry.into_parts();
-                if let TransportEvent::Request {
-                    from,
-                    proto,
-                    data,
-                    responder,
-                } = event
-                {
-                    turn = serve_join(&state, source, from, proto, &data, responder, Some(local))
-                        .await;
-                }
+                turn = serve_join(&state, source, from, proto, &data, responder, Some(local)).await;
             }
+        } else {
+            drop(data);
         }
-        drop(data);
         if matches!(turn, JoinTurn::Delivered) {
             source.member_work.publication_wake.notify_one();
             source.notify_membership(app, &state, false).await;

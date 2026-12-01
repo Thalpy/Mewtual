@@ -488,6 +488,16 @@ approves a numeric IP address for the founder. The native scheduler uses the
 signed port and peer identity, and the desktop publishes the closed joined node
 only after covering Welcome and selecting the registered row. The first invite
 profile carries no certified address, rendezvous, or switchboard routes.
+When a retired Join has an exact retry already waiting on the original
+connection, the receiver can give that request the reserved founder turn.
+The handoff consumes the retired frame and releases the replacement's
+waiting position when it enters active service. Its responder and body
+keep their own lower transport credit. One other request can wait while
+the replacement runs. Any later exact repeat takes the ordinary queue
+and rechecks the original request and row. A different waiting request
+keeps its place. Processing stays serial and the lower per-peer limits
+remain in force.
+
 The first history page can hold the native row table during admission or take
 the mounted metadata slot as soon as Join replies. Joined worker startup
 retries those conflicts. Both startup and dependency provider replacement
