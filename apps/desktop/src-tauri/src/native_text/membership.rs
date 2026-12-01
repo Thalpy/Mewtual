@@ -615,11 +615,24 @@ fn encode(
             })
         })
         .collect();
+    let review_removals: Vec<_> = roster
+        .review_removals()
+        .iter()
+        .map(|removed| {
+            let fingerprint = hex::encode(removed.device.as_bytes());
+            serde_json::json!({
+                "admission": hex::encode(removed.admission.as_bytes()),
+                "epoch": removed.epoch.to_string(),
+                "fingerprint": &fingerprint[..16],
+            })
+        })
+        .collect();
     let body = serde_json::to_string(&serde_json::json!({
         "members": data,
         "canRemove": roster.can_remove(),
         "pendingRemoval": roster.pending_removal().map(|id| hex::encode(id.as_bytes())),
         "canRememberFounderRoute": roster.can_remember_founder_route(),
+        "reviewRemovals": review_removals,
     }))
     .map_err(|_| FAILED)?;
     Ok((body, Some(roster)))

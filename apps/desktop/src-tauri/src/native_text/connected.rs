@@ -1675,7 +1675,7 @@ async fn serve_dependencies<R: tauri::Runtime>(
                         .map(|(_, wire)| {
                             use catcoms_sync::owner_v2::{
                                 OpenedV2ArchiveHistoryRequest, OpenedV2MemberDependencyRequest,
-                                OpenedV2MemberHistoryRequest,
+                                OpenedV2MemberHistoryRequest, OpenedV2RemovedReviewRequest,
                             };
                             if OpenedV2ArchiveHistoryRequest::recognizes(wire) {
                                 "archive inventory"
@@ -1685,6 +1685,8 @@ async fn serve_dependencies<R: tauri::Runtime>(
                                 "archive original"
                             } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
                                 "own-outbox inventory"
+                            } else if OpenedV2RemovedReviewRequest::recognizes(wire) {
+                                "removed-post review"
                             } else {
                                 "own original"
                             }

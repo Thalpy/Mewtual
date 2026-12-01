@@ -77,6 +77,22 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     && call.args.heldAfter === null && call.args.limit === 2)
     && audit().textContent.includes('Awaiting review')
     && !audit().textContent.includes('A retained edit from the same device.');
+  const check = namedButton(audit(), 'Check device for posts');
+  const noCheckOnOpen = check.disabled && !calls.some(call => call.command === 'check_native_chat_removed_posts');
+  const removed = audit().querySelector('select');
+  removed.value = 'dd'.repeat(32);
+  removed.dispatchEvent(new Event('change', { bubbles: true }));
+  input(audit().querySelector('input'), 'c2'.repeat(242));
+  await wait(() => !check.disabled, 'explicit holder check ready');
+  check.click();
+  await wait(() => audit().textContent.includes('Device check finished.')
+    && audit().textContent.includes('Awaiting review'), 'connected holder check and refreshed list');
+  const checkCall = calls.find(call => call.command === 'check_native_chat_removed_posts');
+  const heldCheck = noCheckOnOpen && Object.keys(checkCall.args).length === 4
+    && checkCall.args.server === send.args.server && checkCall.args.expectedContext === send.args.expectedContext
+    && checkCall.args.expectedAdmission === 'dd'.repeat(32) && checkCall.args.contact === 'c2'.repeat(242)
+    && audit().textContent.includes('Awaiting review')
+    && audit().querySelector('input').value === '';
   namedButton(audit(), 'Reject').click();
   await wait(() => namedButton(audit(), 'Reopen'), 'rejected decision displayed');
   const decision = calls.find(call => call.command === 'decide_native_chat_held_post');
@@ -103,7 +119,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
   return { localScope, saved: !!send && /^[a-f0-9]{64}$/.test(send.args.retryToken),
     sealedFirst,
     composerRetired: composer.value === '', noLegacy: !calls.some(call => call.command === 'durable_send_context'),
-    ownerAudit, heldAudit, decisionControl, pendingRemovalControl,
+    ownerAudit, heldAudit, heldCheck, decisionControl, pendingRemovalControl,
     noUnavailableControls: !document.querySelector('.dm-circle,.inbox-circle,.orbit-btn,.join-channel,[title="Server settings"]'),
     noOverflow: document.documentElement.scrollWidth <= innerWidth };
 })()`;

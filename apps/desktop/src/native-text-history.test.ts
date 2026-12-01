@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
-import { openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
+import { checkNativeRemovedPosts, decodeNativeReviewRemovals, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
 const item={ordinal:"0",action:"01".repeat(32),signer:"02".repeat(32),channel:"9",presented_ms:"18446744073709551615",status:"pending",body:{kind:"create",text:"original",reply_to:null}};
 test("departed audit binds the original native lock generation and discards late history", async () => {
   const archive = { generation: "18446744073709551615", canAudit: true };
@@ -115,6 +115,29 @@ test("held review pages advance across an unavailable window and reject stale or
     current = false;
     return second;
   }, target, cursor, () => current), null);
+});
+test("removed-post device checks accept bounded counts and exact historical membership IDs", async () => {
+  const target = { server: 1, channel: "9", context: "03".repeat(32) };
+  const removal = { admission: "04".repeat(32), epoch: "3", fingerprint: "05".repeat(8) };
+  assert.deepEqual(decodeNativeReviewRemovals([removal]), [removal]);
+  for (const invalid of [[removal, removal], [{ ...removal, epoch: "0" }],
+    [{ ...removal, admission: "00".repeat(32) }], [{ ...removal, fingerprint: "05" }],
+    Array.from({ length: 65 }, () => removal)]) {
+    assert.throws(() => decodeNativeReviewRemovals(invalid));
+  }
+  const contact = "c2".repeat(242);
+  const reply = { complete: true, held: 1, alreadyInHistory: 2, unavailable: 0 };
+  assert.deepEqual(await checkNativeRemovedPosts(async (command, args) => {
+    assert.equal(command, "check_native_chat_removed_posts");
+    assert.deepEqual(args, { server: 1, expectedContext: target.context, expectedAdmission: removal.admission, contact });
+    return reply;
+  }, target, removal.admission, contact, () => true), reply);
+  for (const invalid of [{ ...reply, unavailable: 1 }, { ...reply, held: -1 },
+    { ...reply, held: 2048 }, { ...reply, held: 0.5 }, { ...reply, original: "unsolicited" }]) {
+    await assert.rejects(checkNativeRemovedPosts(async () => invalid, target, removal.admission, contact, () => true));
+  }
+  assert.equal(await checkNativeRemovedPosts(async () => assert.fail("retired view"),
+    target, removal.admission, contact, () => false), null);
 });
 test("empty filtered pages advance the context cursor and reuse the exact first end",async()=>{
  const requests:Record<string,unknown>[]=[];

@@ -80,10 +80,19 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
     if (command === "get_ui_state") return result(ui);
     if (command === "save_ui_state") { ui = String(args.json); return result(null); }
     if (command === "get_native_chat_members" && args.server === 1 && args.expectedContext === server.context && servers.length) {
-      return result({ canRemove: false, canRememberFounderRoute: joined, members: [
+      return result({ canRemove: false, canRememberFounderRoute: joined,
+        reviewRemovals: joined ? [] : [{ admission: held.admission, epoch: held.removalEpoch, fingerprint: "dc".repeat(8) }], members: [
         { admission: "b3".repeat(32), identity: "c1".repeat(32), fingerprint: "c1c1c1c1", you: true, founder: !joined },
         ...(joined ? [{ admission: "b4".repeat(32), identity: "d2".repeat(32), fingerprint: "d2d2d2d2", you: false, founder: true }] : []),
       ] });
+    }
+    if (command === "check_native_chat_removed_posts") {
+      if (joined || !servers.length || Object.keys(args).length !== 4 || args.server !== 1
+        || args.expectedContext !== server.context || args.expectedAdmission !== held.admission
+        || args.contact !== "c2".repeat(242)) {
+        throw new Error("Could not check this device for posts.");
+      }
+      return result({ complete: true, held: 1, alreadyInHistory: 0, unavailable: 0 });
     }
     if (command === "remember_native_chat_founder_route" || command === "forget_native_chat_founder_route") {
       const remember = command === "remember_native_chat_founder_route";

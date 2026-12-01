@@ -1078,16 +1078,56 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         action: ActionId,
         caller: &RequestCancellation,
     ) -> Result<Option<(OwnerFactId, [u8; 32])>, V2MemberSaveRefusal> {
+        self.map_selected_archive_original_for_test(
+            selection,
+            channel,
+            action,
+            caller,
+            |admission, original| {
+                (
+                    admission,
+                    *blake3::hash(original.original_bytes()).as_bytes(),
+                )
+            },
+        )
+    }
+
+    /// The held-review audit reports the archive format's signature-bearing
+    /// digest rather than the raw-byte hash used by the bridge fixture.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn selected_archive_original_digest_for_test(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<Option<[u8; 32]>, V2MemberSaveRefusal> {
+        self.map_selected_archive_original_for_test(
+            selection,
+            channel,
+            action,
+            caller,
+            |_, original| *original.original_digest().as_bytes(),
+        )
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    fn map_selected_archive_original_for_test<T>(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+        inspect: impl FnOnce(
+            OwnerFactId,
+            &catcoms_replication::chat::cold_actions::AssembledActionOriginal,
+        ) -> T,
+    ) -> Result<Option<T>, V2MemberSaveRefusal> {
         self.with_member_receiver(selection, caller, |source| {
             source
                 .store
                 .read_selected_shared_history_record(source.history_scope(channel), action)
-                .map(|record| {
-                    record.map(|record| {
-                        let digest = blake3::hash(record.original.original_bytes());
-                        (record.admission, *digest.as_bytes())
-                    })
-                })
+                .map(|record| record.map(|record| inspect(record.admission, &record.original)))
                 .map_err(|_| V2MemberSaveRefusal::Failed)
         })
     }
@@ -1250,6 +1290,27 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Err(Refusal::Stale.into());
         }
         Ok(result)
+    }
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+impl NativeTextJoinedRowSelection {
+    pub fn removed_review_catalogue_prepared_for_test(
+        &self,
+        head: catcoms_replication::chat::owner_header::OwnerHeaderId,
+        epoch: u64,
+        channel: u128,
+    ) -> bool {
+        self.is_current_cached()
+            && self.original.archive_relay.try_lock().is_ok_and(|relay| {
+                relay
+                    .review
+                    .has_catalogue_for_test(archive_discovery::RelayScope {
+                        head,
+                        epoch,
+                        channel,
+                    })
+            })
     }
 }
 

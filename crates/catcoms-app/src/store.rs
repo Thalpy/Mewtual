@@ -149,7 +149,7 @@ pub use native_text_invite::{
     NativeTextInvitePacketData, NativeTextInviteRecovery, NativeTextSavedInvite,
     NativeTextSavedJoinResponse, MAX_NATIVE_TEXT_INVITE_PACKET_BYTES,
 };
-pub use native_text_roster::{NativeTextRoster, NativeTextRosterMember};
+pub use native_text_roster::{NativeTextReviewRemoval, NativeTextRoster, NativeTextRosterMember};
 mod native_text_review;
 pub use native_text_review::NativeTextInitialReviewRequest;
 pub use persistence::governance_layout::joined::rejoin::{

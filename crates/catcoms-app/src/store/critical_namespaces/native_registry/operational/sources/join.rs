@@ -741,6 +741,7 @@ struct JoinedRowSelection {
     governing_peers: Mutex<[Option<InstalledMemberPeer>; MAX_APPROVED_MEMBER_PEERS]>,
     passive_history_peers: Mutex<receive::PassiveHistoryPeers>,
     archive_relay: Mutex<receive::ArchiveRelayState>,
+    observed_review_removal: AtomicBool,
     contact_approval_generation: Mutex<watch::Sender<bool>>,
     contact_forget_generation: Mutex<watch::Sender<bool>>,
     founder_route_consent: Mutex<receive::FounderRouteConsentState>,
@@ -1058,6 +1059,16 @@ impl NativeTextJoinedRowSelection {
             .founder_outbox_peer()
     }
 
+    /// A local scheduling hint from this row's checked governing prefix.
+    /// It gives neither the founder nor another member ordinary archive access.
+    pub fn needs_removed_review_catalogue_cached(&self) -> bool {
+        self.is_current_cached()
+            && self
+                .original
+                .observed_review_removal
+                .load(Ordering::Acquire)
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store::critical_namespaces::native_registry) fn replace_history_contact_for_test(
         &self,
@@ -1251,6 +1262,7 @@ impl<R: CryptoRngCore> MountedNode<R> {
                     governing_peers: Mutex::new(std::array::from_fn(|_| None)),
                     passive_history_peers: Mutex::new(receive::PassiveHistoryPeers::default()),
                     archive_relay: Mutex::new(receive::ArchiveRelayState::default()),
+                    observed_review_removal: AtomicBool::new(false),
                     contact_approval_generation: Mutex::new(watch::channel(false).0),
                     contact_forget_generation: Mutex::new(watch::channel(false).0),
                     founder_route_consent: Mutex::new(receive::FounderRouteConsentState::default()),

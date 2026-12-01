@@ -848,14 +848,20 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             DependencyCaptureRefusal::Contended => Attach::TransportContended,
             DependencyCaptureRefusal::Unavailable => Attach::Member(Refusal::Unavailable),
         })?;
-        let (observed, auth, fee) = self.with_member_receiver(selection, &caller, |source| {
-            let fee = source
-                .metadata
-                .reserve_join_node(INGRESS_FEE)
-                .map_err(|_| Refusal::Busy)?;
-            let (observed, auth) = source.effect_data()?;
-            Ok((observed, auth, fee))
-        })?;
+        let (observed, auth, fee, has_review_removal) =
+            self.with_member_receiver(selection, &caller, |source| {
+                let fee = source
+                    .metadata
+                    .reserve_join_node(INGRESS_FEE)
+                    .map_err(|_| Refusal::Busy)?;
+                let (observed, auth) = source.effect_data()?;
+                Ok((
+                    observed,
+                    auth,
+                    fee,
+                    !source.prefix.retired_history_data().is_empty(),
+                ))
+            })?;
         let (signal, invocation) = self.dependency_signal(selection, caller, auth, observed);
         let signal = signal.retain_custody(Arc::new(JoinFramePayment { _fee: fee }));
         let requests = lane
@@ -866,6 +872,16 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 NativeChatIngressAttachRefusal::Revoked => Attach::Member(Refusal::Cancelled),
                 NativeChatIngressAttachRefusal::Closed => Attach::Member(Refusal::Unavailable),
             })?;
+        // Selection revokes this provider after each membership change.
+        // A replacement therefore observes removals at a checked local cut
+        // on both initial attach and restart. This flag only schedules an
+        // already bounded local catalogue turn.
+        if has_review_removal {
+            selection
+                .original
+                .observed_review_removal
+                .store(true, Ordering::Release);
+        }
         Ok(NativeTextJoinedDependencyProvider {
             _invocation: invocation,
             requests,

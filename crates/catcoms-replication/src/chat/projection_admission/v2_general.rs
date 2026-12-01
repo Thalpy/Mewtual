@@ -327,6 +327,12 @@ impl V2FrozenAdmission {
         self.admission.admission_data().admission_id()
     }
 
+    /// Device key of this frozen Admission for a checked history display.
+    /// Reading it confers no permission to act for that device.
+    pub fn subject_data(&self) -> [u8; 32] {
+        self.admission.admission_data().spec().subject
+    }
+
     /// Compare the actual closed Core cut with authenticated host removal
     /// coordinates. A match does not make the old Admission live.
     pub fn matches_removal_data(

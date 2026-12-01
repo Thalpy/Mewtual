@@ -11,6 +11,191 @@ async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
     desktop
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_founder_checks_a_connected_holder_for_the_selected_removal() {
+    use catcoms_discovery::EndpointDialConfig;
+
+    let root = tempfile::tempdir().unwrap();
+    let founder_path = root.path().join("founder");
+    let group = "Check a connected device for held posts";
+    let mut founder = Desktop::unlock(&founder_path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let founder_row = founder.row.clone();
+
+    let author = join_desktop(&founder, &root.path().join("author"), group).await;
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let dial_config = EndpointDialConfig::default();
+    let dial_window = dial_config.window_ms;
+    let dial_clock = Arc::new(catcoms_rt::ManualClock::new(0));
+    let (app, window, queue) = app_with_dial_scheduler(
+        root.path().join("holder"),
+        None,
+        true,
+        Some(EndpointDialScheduler::new_with_clock(
+            dial_config,
+            dial_clock.clone(),
+        )),
+    );
+    unlock_current(&app, &window, &queue).await;
+    let mut holder = Desktop {
+        app,
+        window,
+        queue,
+        row: Value::Null,
+    };
+    holder.row = holder.join_founder(&invite, group).await;
+    author.await_epoch("author", 2).await;
+    let prior_card = holder.share().await;
+    let author_roster = author
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    let author_identity = author_roster["members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["you"] == true)
+        .unwrap();
+    let admission = author_identity["admission"].as_str().unwrap();
+    let fingerprint = author_identity["fingerprint"].as_str().unwrap();
+    author.connect_once(&prior_card).await;
+    assert!(holder
+        .member_command(
+            "remember_native_chat_founder_route",
+            membership::BUSY,
+            json!({"inviteHex": invite, "approvedHost": "127.0.0.1"}),
+        )
+        .await
+        .is_null());
+
+    // The holder receives the exact original while the founder is absent.
+    // The author then goes offline and only the holder can deliver it.
+    founder.close().await;
+    let message = "A post the founder never received";
+    let action = author
+        .save("send_message", 2, json!({"text": message, "replyTo": null}))
+        .await;
+    let original = holder.await_original("holder", "unseen post", action).await;
+    assert_eq!(hex::encode(original.0.as_bytes()), admission);
+    let original_digest = holder
+        .inspect_joined(move |prepared, row, channel, scope| {
+            prepared.selected_archive_original_digest_for_test(&row, channel, action, &scope)
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    author.close().await;
+    wait_for_first_add_vault_release(&founder_path).await;
+
+    let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    // Refill the endpoint's original dial window only after the real
+    // listener is back. The holder still has to authenticate its route.
+    dial_clock.advance_ms(dial_window);
+    assert!(founder.visible(action).await.is_null());
+    assert!(founder
+        .member_command(
+            "remove_native_chat_member",
+            membership::BUSY,
+            json!({"expectedAdmission": admission}),
+        )
+        .await
+        .is_null());
+    let head = holder.await_epoch("holder", 3).await;
+    let channel = holder.row["channel"].as_str().unwrap().parse().unwrap();
+    let selected_holder = {
+        let state = holder.app.state::<AppState>();
+        let table = state.servers.lock().await;
+        let selection = &table
+            .native(&holder.row["server"].as_u64().unwrap())
+            .unwrap()
+            .data()
+            .selection;
+        let server_table::NativeSelection::Joined(selection) = selection else {
+            panic!("the surviving holder retains its original joined row")
+        };
+        selection.clone()
+    };
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            if selected_holder
+                .history_peer_candidates()
+                .is_some_and(|peers| peers.is_empty())
+                && selected_holder.removed_review_catalogue_prepared_for_test(head, 3, channel)
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect(
+        "the real holder prepares the selected review catalogue without ordinary archive peers",
+    );
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(
+        roster["reviewRemovals"],
+        json!([{"admission": admission, "epoch": "3", "fingerprint": fingerprint}])
+    );
+    let member_roster = holder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(member_roster["reviewRemovals"], json!([]));
+    let fresh_card = holder.share().await;
+    let review = |card: &Contact| json!({"expectedAdmission": admission, "contact": card.code});
+    refused(
+        command_after_busy(
+            &founder.window,
+            &founder.queue,
+            "check_native_chat_removed_posts",
+            membership::BUSY,
+            json!({"server":founder_row["server"], "expectedContext":founder_row["context"],
+                "expectedAdmission":admission, "contact":prior_card.code}),
+        )
+        .await,
+    );
+    assert_eq!(
+        founder
+            .member_command(
+                "check_native_chat_removed_posts",
+                membership::BUSY,
+                review(&fresh_card)
+            )
+            .await,
+        json!({"complete":true, "held":1, "alreadyInHistory":0, "unavailable":0})
+    );
+    let check_held_page = async |founder: &Desktop| {
+        let page = founder
+            .row_command(
+                "get_message_page",
+                history::BUSY,
+                json!({"heldAfter":null,"limit":2}),
+            )
+            .await;
+        assert_eq!(page["scope"], "selected-held-posts");
+        let [held] = page["items"].as_array().unwrap().as_slice() else {
+            panic!("the authorized founder can read the exact original from the connected holder")
+        };
+        assert_eq!(held["action"], id_hex(action));
+        assert_eq!(held["admission"], admission);
+        assert_eq!(held["originalDigest"], hex::encode(original_digest));
+        assert_eq!(held["body"]["text"], message);
+        assert_eq!(held["decision"]["status"], "undecided");
+        assert!(founder.visible(action).await.is_null());
+    };
+    check_held_page(&founder).await;
+    holder.close().await;
+    founder.close().await;
+    wait_for_first_add_vault_release(&founder_path).await;
+    let solo = Desktop::reopen(&founder_path, None, &founder_row).await;
+    check_held_page(&solo).await;
+    solo.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_invite_mint_keeps_its_place_in_the_original_founder_queue() {
     let root = tempfile::tempdir().unwrap();

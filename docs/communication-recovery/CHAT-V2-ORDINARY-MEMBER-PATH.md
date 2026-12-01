@@ -248,6 +248,12 @@ Removal changes active view, never deletes the audit. Unproven late removed acti
 Held pending the separately authorized moderation path; ordinary concurrent edits resolve
 automatically without a user repair prompt.
 
+In **Chat history → Held posts**, the founder can select a removal and
+paste the current contact code from an already connected member. The app
+checks that member for eligible posts from the removed admission and
+refreshes the held list. Checking a device leaves any moderation
+decision for the founder to make separately.
+
 ## Discovering missed originals from a joined member
 
 An explicitly approved joined contact can answer a connected request for one

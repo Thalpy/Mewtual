@@ -36,19 +36,21 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
         let genesis = owner.source().data();
         let own = genesis.admission.id();
         if let Some(current) = self.governed_add.as_mut() {
-            let verifier = self
-                .member
-                .as_ref()
-                .ok_or_else(refused)?
-                .selected_invite_verifier()?;
+            let member = self.member.as_ref().ok_or_else(refused)?;
+            let verifier = member.selected_invite_verifier()?;
             let replay = verifier.replay_data();
             let resources = current.parent.resources().clone();
             return store.with_v2_text_current(&owner, |admission| {
                 let guard = store.lock_v2_text_current_group(admission, &resources)?;
                 current.require_selected_member_head(&guard, replay)?;
                 require()?;
-                let roster =
-                    NativeTextRoster::from_selected(store, replay, own)?.with_founder_removal();
+                let roster = NativeTextRoster::from_selected_founder(
+                    store,
+                    verifier,
+                    own,
+                    &member.retired_history,
+                )?
+                .with_founder_removal();
                 require()?;
                 Ok(roster)
             });

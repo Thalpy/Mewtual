@@ -1,6 +1,50 @@
 # Mewtual; Handover
 
+## Native Text Chat V2 founder audit
+
+The founder's Held posts view can check a connected member by its
+current contact code and the original removed admission. It refreshes
+the selected holds after a partial result or an uncertain reply.
+Approval stays separate. The connected-holder regression closes the
+founder before the author sends, lets another member archive the
+original, closes the author, then reopens the founder and selects the
+Remove. The fixture compares the held original and its digest before
+and after a solo founder reopen.
+
+The focused Windows native case passed in 99 seconds. The original
+lock-generation and cold founder Remove cases also passed. All 3,965
+frontend tests passed, along with Svelte checks, the production build
+and the 900 × 640 Native Text browser flow.
+
+After a checked Remove, the joined provider can prepare the local review
+catalogue before the founder reconnects. It uses the existing bounded
+maintenance turns and five-second cooldown. This includes holders with
+no ordinary archive peers and avoids waiting for the founder's separate
+outbox discovery. Each incoming review still proves the selected scope
+and the founder's authenticated connection.
+
+Ordinary automatic archive discovery through another member currently
+starts on joined rows. A founder can fetch known parents of a live
+frame. It still needs an ordinary archive requester for missed IDs.
+The existing passive founder route serves only the founder's own
+outbox. It grants neither side access to the other's received archive.
+
 ## Native Text Chat V2 recovery under contention
+
+At `70ceca19` the joined registry reads passed the focused App and
+native history lanes on Linux and Windows. The Windows 20-member run
+verified its common parent on all members and formed both partitions.
+Two requests to an approved author's outbox timed out waiting for a
+reply. Other holders selected that author's original. The first
+holder opened an archive page from that peer but did not
+select the reply before cutoff. The Windows 50-member run verified
+epoch 24 and then used its full connected window before the next
+Welcome was ready. The Windows executable reached the startup marker
+with a fresh WebView2 profile and passed the ten browser flows.
+[App checks](https://github.com/Thalpy/Mewtual/actions/runs/46569579202)
+· [Native history](https://github.com/Thalpy/Mewtual/actions/runs/46569579128)
+· [Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46569578445)
+· [Windows 50](https://github.com/Thalpy/Mewtual/actions/runs/46569577552).
 
 The `a0432530` Windows 50-member run verified epoch 23 on the oldest
 member. The next Join reached the founder 2 ms after connection approval.

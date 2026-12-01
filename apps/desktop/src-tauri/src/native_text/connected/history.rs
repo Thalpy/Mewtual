@@ -877,9 +877,13 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             None
         };
         owe_maintenance_after_loss |= early_discovery.is_some();
+        // A surviving member can serve a pinned founder's removed-post
+        // review even with no approved ordinary archive peers. The local
+        // catalogue preparation still checks the original selected prefix.
+        // It does not wait for the founder's own outbox discovery.
         if early_discovery.is_none()
             && maintenance_available
-            && !candidates.is_empty()
+            && (!candidates.is_empty() || row.needs_removed_review_catalogue_cached())
             && catalogue_due <= now
         {
             let channel = source.channel();

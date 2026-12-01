@@ -2,7 +2,7 @@
   import ChatAdminLedger from "./ChatAdminLedger.svelte";
   import NativeTextAudit from "./NativeTextAudit.svelte";
   import NativeDepartedHistory from "./NativeDepartedHistory.svelte";
-  import { openNativeDepartedArchive, type NativeDepartedArchive } from "./native-text-history.ts";
+  import { decodeNativeReviewRemovals, openNativeDepartedArchive, type NativeDepartedArchive, type NativeReviewRemoval } from "./native-text-history.ts";
   import NativeTextFounderRoute from "./NativeTextFounderRoute.svelte";
   import type { LedgerReads } from "./chat-admin-ledger.ts";
   import { memberRole, identityForRoleLabel } from "./member-role.ts";
@@ -4550,7 +4550,7 @@
     }
   }
   type NativeRosterMember = Member & { admission: string; founder: boolean };
-  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null };
+  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
   type NativeRosterSnapshot = NativeRoster & { server: number; mount: number; failure: string; loading: boolean };
   let nativeRoster = $state<NativeRosterSnapshot | null>(null);
   let nativeRosterRequest = 0;
@@ -4563,7 +4563,7 @@
   let nativeContactStatus = $state("");
   let nativeContactBusy = $state(false);
   let nativeRemovedContexts = $state<Record<number, string>>({});
-  function canUseNativeFounderRoute() {
+  function canUseNativeMemberControls() {
     return !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight;
   }
   async function refreshNativeMembers(server: number, generation: number, mount = chatLedgerMount) {
@@ -4574,7 +4574,9 @@
     try {
       const roster = await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext });
       if (request === nativeRosterRequest && membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
-        nativeRoster = { ...roster, server, mount, failure: "", loading: false };
+        const reviewRemovals = roster.members.some(member => member.you && member.founder)
+          ? decodeNativeReviewRemovals(roster.reviewRemovals) : [];
+        nativeRoster = { ...roster, reviewRemovals, server, mount, failure: "", loading: false };
       }
     } catch (error) {
       if (request === nativeRosterRequest && membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
@@ -30941,9 +30943,10 @@
               {/each}
             </ul>
             {#if snapshot.members.some((member) => member.you && member.founder)
-              && cur.context && activeServerId !== null && !locked && uiStateReady && !windowCloseInFlight}
+              && cur.context && activeServerId !== null && canUseNativeMemberControls()}
               {#key `${activeServerId}:${cur.context}:${cur.active}:${chatLedgerMount}`}
                 <NativeTextAudit server={activeServerId} channel={cur.active} context={cur.context}
+                  reviewRemovals={snapshot.reviewRemovals} isUiLive={canUseNativeMemberControls}
                   pendingReview={pendingNativeReview(activeServerId, cur.active, cur.context)}
                   onReview={decideNativeHeldPost} onRetryReview={retryNativeHeldDecision} />
               {/key}
@@ -30965,7 +30968,7 @@
             {#if snapshot.canRememberFounderRoute && cur.context && activeServerId !== null
               && !locked && uiStateReady && !windowCloseInFlight}
               {#key `${activeServerId}:${cur.context}:${chatLedgerMount}`}
-                <NativeTextFounderRoute server={activeServerId} context={cur.context} isUiLive={canUseNativeFounderRoute} />
+                <NativeTextFounderRoute server={activeServerId} context={cur.context} isUiLive={canUseNativeMemberControls} />
               {/key}
             {/if}
           {/if}

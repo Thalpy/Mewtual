@@ -273,6 +273,22 @@ ordinary archive gate during absence and selection. A corrupt or
 unfinished ordinary record cannot grant that absence. None of these
 storage checks issues an approval or an ordinary history effect.
 
+The founder's checked roster can display exact retired Admission IDs,
+device fingerprints and removal epochs from its original selected prefix.
+These fields confer no review authority. The user selects one removal and supplies a current
+signed holder contact. The backend checks the existing connection and
+the holder's live Admission before a bounded review request. The contact
+is not saved by this view. Counts apply to one holder's offered window.
+Only the original UI session can receive the result. The hold and a
+moderation decision remain separate effects.
+
+A joined provider that has verified a removed Admission can prepare its
+local review catalogue even if it has no ordinary archive peers. It
+observes the removal when attaching the provider under the checked
+prefix. The local worker owns the existing maintenance budget. A remote
+review request only reads verified entries from a catalogue already
+selected for that channel and governing Head.
+
 Before exposing a recovered founder, startup can declare the namespace
 under the existing predecessor-visible governance claim. Recovery
 authenticates the exact old and new catalog and rechecks the unchanged

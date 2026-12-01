@@ -163,15 +163,21 @@ A damaged or unavailable ordinary archive leaves the attempt unresolved.
 The main-window command `check_native_chat_removed_posts` uses the
 exact `server`, `expectedContext`, `expectedAdmission` and signed
 `contact`. The channel comes from the captured native row. It needs
-the original recovered founder and an already connected signed contact
-from the current prefix. It returns `held`, `alreadyInHistory`,
+the original warm or recovered founder with an installed governing Head
+and an already connected signed contact from the current prefix.
+It returns `held`, `alreadyInHistory`,
 `unavailable` and `complete` for this bounded device check. Counts of
 verified outcomes are unique within a check. Completion covers the
-holder's offered pages in the original 60-second invocation. No
-post text or history receipt is returned. One independent slot
-bounds these checks without occupying the ordinary send or unlock
-slot during transport waits. The renderer has no caller for this
-command yet.
+holder's offered pages in the original 60-second invocation. The held
+count can include a case already selected. No post text or history
+receipt is returned. One independent slot bounds these checks without
+occupying the ordinary send or unlock slot during transport waits.
+The founder's selected roster includes up to 64 `reviewRemovals`
+with the exact `admission`, decimal-string removal `epoch` and
+the same short `fingerprint` used in the current member list.
+The Held posts view uses these choices for an explicit check of a
+connected device. It refreshes the local held window after a partial
+or uncertain check. Joined and pending-removal rosters list no choices.
 
 Cold founder invitation issuance can report that the native registry is
 busy. Retrying the same row at that parent uses the original journal and

@@ -122,6 +122,14 @@ enum Plan {
 }
 
 impl ReviewRelayState {
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub(super) fn has_catalogue_for_test(&self, scope: RelayScope) -> bool {
+        self.catalogue
+            .as_ref()
+            .is_some_and(|catalogue| catalogue.scope == scope)
+            || self.indexed_scope == Some(scope)
+    }
+
     pub(super) fn enable_indexed_ranges(
         &mut self,
         scope: RelayScope,

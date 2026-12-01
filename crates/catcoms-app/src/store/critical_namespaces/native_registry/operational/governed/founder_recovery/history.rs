@@ -176,9 +176,9 @@ impl NativeTextColdFounderSource {
                 governed.with_checked_member_parts(
                     store,
                     &self.source,
-                    |verifier, _, _, require| {
+                    |verifier, _, retired, require| {
                         let roster =
-                            NativeTextRoster::from_selected(store, verifier.replay_data(), own)?;
+                            NativeTextRoster::from_selected_founder(store, verifier, own, retired)?;
                         require()?;
                         Ok(if can_remove {
                             roster.with_founder_removal()

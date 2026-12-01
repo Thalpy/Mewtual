@@ -26,6 +26,8 @@ export type NativeHeldPost = {
   body: Extract<NativeOriginal["body"], { kind: "create" }>;
 };
 export type NativeHeldPage = { items: NativeHeldPost[] | null; next: string | null; unavailable: number };
+export type NativeReviewRemoval = { admission: string; epoch: string; fingerprint: string };
+export type NativeRemovedPostCheck = { complete: boolean; held: number; alreadyInHistory: number; unavailable: number };
 const fail = (): never => { throw new Error("Saved messages could not be read. Try again."); };
 const object = (value: unknown): Record<string, unknown> => { if (!value || typeof value !== "object" || Array.isArray(value)) return fail(); return value as Record<string, unknown>; };
 function fields(value: Record<string, unknown>, expected: string[]) { if (Object.keys(value).length !== expected.length || expected.some(key => !Object.hasOwn(value, key))) fail(); }
@@ -94,6 +96,56 @@ export function decodeNativeReceived(
 export type NativeHistoryTarget = { server: number; channel: string; context: string };
 type NativeInvoke = (command: string, args: Record<string, unknown>) => Promise<unknown>;
 export type NativeDepartedArchive = { generation: string; canAudit: boolean };
+
+export function decodeNativeReviewRemovals(value: unknown): NativeReviewRemoval[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value) || value.length > 64) return fail();
+  const seen = new Set<string>();
+  return value.map(raw => {
+    const row = object(raw);
+    fields(row, ["admission", "epoch", "fingerprint"]);
+    const admission = hex(row.admission);
+    const epoch = decimal(row.epoch);
+    const fingerprint = row.fingerprint;
+    if (epoch === "0" || /^0+$/.test(admission) || seen.has(admission)
+      || typeof fingerprint !== "string" || !/^[a-f0-9]{16}$/.test(fingerprint)) return fail();
+    seen.add(admission);
+    return { admission, epoch, fingerprint };
+  });
+}
+
+export function isNativeReviewContact(value: string): boolean {
+  // Native owns the exact signed format. This screen only screens out an
+  // empty, oversized or visibly malformed paste.
+  return value.length <= 512 && value.length % 2 === 0 && /^[a-f0-9]+$/.test(value);
+}
+
+export async function checkNativeRemovedPosts(
+  invoke: NativeInvoke,
+  target: NativeHistoryTarget,
+  admission: string,
+  contact: string,
+  current: () => boolean,
+): Promise<NativeRemovedPostCheck | null> {
+  if (!current()) return null;
+  if (!isNativeReviewContact(contact)) return fail();
+  const raw = await invoke("check_native_chat_removed_posts", {
+    server: target.server, expectedContext: target.context, expectedAdmission: hex(admission), contact,
+  });
+  if (!current()) return null;
+  const result = object(raw);
+  fields(result, ["complete", "held", "alreadyInHistory", "unavailable"]);
+  const count = (value: unknown) => {
+    if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 2048) return fail();
+    return value;
+  };
+  const held = count(result.held);
+  const alreadyInHistory = count(result.alreadyInHistory);
+  const unavailable = count(result.unavailable);
+  if (typeof result.complete !== "boolean" || (result.complete && unavailable > 0)
+    || held + alreadyInHistory + unavailable > 2048) return fail();
+  return { complete: result.complete, held, alreadyInHistory, unavailable };
+}
 
 export async function openNativeDepartedArchive(
   invoke: NativeInvoke,

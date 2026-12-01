@@ -77,6 +77,13 @@ pub(super) async fn prove_original_warm_hold(
     (channel, removed, actions): (u128, OwnerFactId, &[ActionId; 2]),
     fresh: &RequestCancellation,
 ) {
+    let roster = founder().governed_roster(fresh).unwrap();
+    let [removal] = roster.review_removals() else {
+        panic!("the checked warm founder can select the exact retired admission")
+    };
+    assert_eq!(removal.admission, removed);
+    assert!(removal.epoch > 0);
+
     let scheduler = EndpointDialScheduler::new(Default::default());
     holder()
         .prepare_reconnect(

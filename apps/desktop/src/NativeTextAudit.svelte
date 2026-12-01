@@ -2,14 +2,17 @@
   import { onDestroy } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import {
-    readNativeAudit, readNativeHeldPosts, readNativeOriginalPage,
+    checkNativeRemovedPosts, isNativeReviewContact, readNativeAudit, readNativeHeldPosts, readNativeOriginalPage,
     type NativeAuditPage, type NativeHeldPage, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginalPage,
+    type NativeReviewRemoval,
   } from "./native-text-history.ts";
   import type { NativeReviewDisposition } from "./native-text-driver.ts";
   import type { NativeReviewChoice, NativeTextReviewIntent } from "./native-text-intents.ts";
 
-  let { server, channel, context, pendingReview = null, onReview, onRetryReview }: {
+  let { server, channel, context, reviewRemovals = [], isUiLive = () => true, pendingReview = null, onReview, onRetryReview }: {
     server: number; channel: string; context: string;
+    reviewRemovals?: readonly NativeReviewRemoval[];
+    isUiLive?: () => boolean;
     pendingReview?: NativeTextReviewIntent | null;
     onReview?: (target: NativeHistoryTarget, item: NativeHeldPost, choice: NativeReviewChoice) => Promise<NativeReviewDisposition | null>;
     onRetryReview?: (intent: NativeTextReviewIntent) => Promise<NativeReviewDisposition | null>;
@@ -26,6 +29,12 @@
   let view = $state<"received" | "local" | "held">("received");
   let loading = $state(false);
   let deciding = $state(false);
+  let checking = $state(false);
+  let reviewAdmission = $state("");
+  let reviewContact = $state("");
+  let canCheck = $derived(!checking && !loading && !deciding && isUiLive()
+    && reviewRemovals.some(item => item.admission === reviewAdmission)
+    && isNativeReviewContact(reviewContact.trim()));
   let decisionStatus = $state("");
   let failure = $state("");
   let request = 0;
@@ -34,6 +43,7 @@
     const original = ++request;
     const current = () => original === request && dialog.open;
     view = "received";
+    reviewContact = "";
     localPage = null;
     heldPage = null;
     target = action;
@@ -55,6 +65,7 @@
     const original = ++request;
     const current = () => original === request && dialog.open;
     view = "local";
+    reviewContact = "";
     localCursor = cursor;
     page = null;
     localPage = null;
@@ -72,6 +83,7 @@
   }
 
   async function loadHeld(cursor: string | null = null, notice = "") {
+    if (checking) return;
     const original = ++request;
     const current = () => original === request && dialog.open;
     view = "held";
@@ -94,7 +106,7 @@
   }
 
   async function submitDecision(save: () => Promise<NativeReviewDisposition | null>) {
-    if (deciding) return;
+    if (deciding || checking) return;
     const original = ++request;
     const current = () => original === request && dialog.open && view === "held";
     deciding = true;
@@ -117,12 +129,42 @@
     void submitDecision(() => submit(target, item, choice));
   }
 
+  async function checkDevice() {
+    if (!canCheck || !dialog.open || view !== "held" || !isUiLive()) return;
+    const original = ++request;
+    const originalTarget = { server, channel, context };
+    const current = () => original === request && dialog.open && view === "held" && isUiLive()
+      && server === originalTarget.server && channel === originalTarget.channel && context === originalTarget.context;
+    const admission = reviewAdmission;
+    const contact = reviewContact.trim();
+    reviewContact = "";
+    checking = true;
+    decisionStatus = "";
+    let notice: string;
+    try {
+      const result = await checkNativeRemovedPosts(invoke, originalTarget, admission, contact, current);
+      if (!result) return;
+      const status = result.complete ? "Device check finished." : "Device check incomplete.";
+      const posts = result.held === 1 ? "post" : "posts";
+      notice = `${status} ${result.held} ${posts} held for review. ${result.alreadyInHistory} already in chat history.`;
+    } catch {
+      notice = "Could not confirm the device check.";
+    } finally {
+      // Keep one in-flight check even if the user switches tabs. Its result
+      // cannot update a later view, but native may already have saved a hold.
+      checking = false;
+    }
+    if (current()) await loadHeld(null, notice);
+  }
+
   function clear() {
     request++;
     page = null;
     localPage = null;
     heldPage = null;
     heldAfter = null;
+    reviewAdmission = "";
+    reviewContact = "";
     loading = false;
     deciding = false;
     decisionStatus = "";
@@ -149,7 +191,7 @@
   <div class="history-sources" role="group" aria-label="History source">
     <button type="button" class="ghost small" aria-pressed={view === "received"} onclick={() => void load(null, null)}>Received history</button>
     <button type="button" class="ghost small" aria-pressed={view === "local"} onclick={() => void loadLocal()}>Saved on this device</button>
-    <button type="button" class="ghost small" aria-pressed={view === "held"} onclick={() => void loadHeld()}>Held posts</button>
+    <button type="button" class="ghost small" disabled={checking} aria-pressed={view === "held"} onclick={() => void loadHeld()}>Held posts</button>
   </div>
   {#if view === "received" && target}
     <button type="button" class="ghost small" onclick={() => void load(null, listAfter)}>Back to messages</button>
@@ -161,14 +203,30 @@
     {#if view === "held" && pendingReview && onRetryReview}
       {@const original = pendingReview}
       {@const retry = onRetryReview}
-      <button type="button" class="ghost small" disabled={deciding}
+      <button type="button" class="ghost small" disabled={deciding || checking}
         onclick={() => void submitDecision(() => retry(original))}>Retry decision</button>
+    {/if}
+    {#if view === "held" && reviewRemovals.length}
+      <form class="check-device" onsubmit={(event) => { event.preventDefault(); void checkDevice(); }}>
+        <label>Removed membership
+          <select bind:value={reviewAdmission} disabled={checking}>
+            <option value="">Choose a removal</option>
+            {#each reviewRemovals as removal (removal.admission)}
+              <option value={removal.admission}>{removal.fingerprint} · Removed at update {removal.epoch}</option>
+            {/each}
+          </select>
+        </label>
+        <label>Connected member’s contact code
+          <input type="text" bind:value={reviewContact} maxlength="512" autocomplete="off" spellcheck="false" disabled={checking} />
+        </label>
+        <button type="submit" class="ghost small" disabled={!canCheck}>{checking ? "Checking device…" : "Check device for posts"}</button>
+      </form>
     {/if}
     {#if loading}
       <p role="status">Loading history…</p>
     {:else if failure}
       <p role="status">{failure}</p>
-      <button type="button" class="ghost small" onclick={() => {
+      <button type="button" class="ghost small" disabled={view === "held" && checking} onclick={() => {
         if (view === "held") void loadHeld();
         else if (view === "local") void loadLocal(localCursor);
         else void load(target, after);
@@ -192,10 +250,10 @@
                 <p class="message">{item.body.text}</p>
                 {#if onReview && !pendingReview}
                   {#if item.decision.status === "undecided" || (item.decision.status === "selected" && item.decision.choice === "reopen")}
-                    <button type="button" class="ghost small" disabled={deciding} onclick={() => decide(item, "approve")}>Approve</button>
-                    <button type="button" class="ghost small" disabled={deciding} onclick={() => decide(item, "reject")}>Reject</button>
+                    <button type="button" class="ghost small" disabled={deciding || checking} onclick={() => decide(item, "approve")}>Approve</button>
+                    <button type="button" class="ghost small" disabled={deciding || checking} onclick={() => decide(item, "reject")}>Reject</button>
                   {:else if item.decision.status === "selected" && item.decision.choice === "reject"}
-                    <button type="button" class="ghost small" disabled={deciding} onclick={() => decide(item, "reopen")}>Reopen</button>
+                    <button type="button" class="ghost small" disabled={deciding || checking} onclick={() => decide(item, "reopen")}>Reopen</button>
                   {/if}
                 {/if}
                 <details>
@@ -215,10 +273,10 @@
         {/if}
         {#if heldPage.next}
           {@const next = heldPage.next}
-          <button type="button" class="ghost small" onclick={() => void loadHeld(next)}>Next page</button>
+          <button type="button" class="ghost small" disabled={checking} onclick={() => void loadHeld(next)}>Next page</button>
         {/if}
         {#if heldAfter}
-          <button type="button" class="ghost small" onclick={() => void loadHeld()}>First page</button>
+          <button type="button" class="ghost small" disabled={checking} onclick={() => void loadHeld()}>First page</button>
         {/if}
       {/if}
     {:else if view === "local" && localPage}
@@ -312,6 +370,9 @@
   h2 { margin: 0; }
   .history-sources { display: flex; flex-wrap: wrap; gap: .4rem; margin: .8rem 0; }
   .history-sources [aria-pressed="true"] { border-color: var(--accent, #729ccf); }
+  .check-device { display: grid; gap: .6rem; margin-block: .8rem; }
+  .check-device label { display: grid; gap: .25rem; }
+  .check-device button { justify-self: start; }
   .disposition { margin-inline-start: .6rem; }
   ul { list-style: none; margin: 1rem 0; padding: 0; }
   li { padding: .7rem 0; border-top: 1px solid var(--line, #3b3746); }

@@ -26,7 +26,11 @@ The default joined archive can recover signed history through another
 member. A solo same-device rejoin can display a selected reply whose
 parent is still in its retired membership's outbox. The founder's Chat
 history view includes original messages, revisions, deletions and held
-posts under its existing authorization checks.
+posts under its existing authorization checks. Its Held posts view
+lets the founder check a connected holder for posts from a selected
+removed admission. The founder still needs automatic discovery for
+ordinary originals it missed while offline. The joined-member recovery
+worker can already discover those originals through another holder.
 
 The five-client bridge and offline rejoin have passed on Linux and Windows.
 The Linux 20- and 50-member tests passed at `5312d98c`, with the signed
