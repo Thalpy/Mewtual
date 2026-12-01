@@ -236,18 +236,17 @@ pub(in crate::store::critical_namespaces::native_registry) fn observe_registered
     Ok((super::joined::receipt(row), super::joined::local_names(row)))
 }
 
-/// Internal paid decoder for the retained normal3 cell/inspector. The full
-/// index stays inside the lifecycle implementation, never a public snapshot.
-/// Closed native facade projection. Keep decoded indexes inside this paid
-/// lifecycle module; the caller retains the original inventory and must reprove
-/// it under the catalog mutex before exposing these bounded historical labels.
-pub(in crate::store::critical_namespaces::native_registry) fn lookup_selected_creation_data(
+/// Data-only projection for the retained normal3 cell. This only decodes the
+/// paid held bytes. The caller must check the same inventory under the
+/// catalog mutex before exposing these historical labels.
+pub(in crate::store::critical_namespaces::native_registry) fn lookup_held_creation_data(
     store: &crate::store::ServerStore,
     inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
     invocation: [u8; 32],
     request: [u8; 32],
 ) -> Result<Option<crate::store::NativeCreationStatusData>, AppError> {
-    let (index, _) = decode_selected_data(store, inventory)?;
+    let layout = inventory.authenticate_held_expected(store)?;
+    let (index, _) = decode_held_selected_data(store, inventory, layout)?;
     index
         .lookup_data(invocation, request)?
         .map(super::founder::status)
@@ -275,6 +274,28 @@ pub(super) fn decode_selected_data(
 ) -> Result<(Index, VerifiedColdCatalog), AppError> {
     inventory.require(store)?;
     let layout = inventory.authenticate_expected(store)?;
+    let (index, successor) = decode_held_selected_data(store, inventory, layout)?;
+    inventory.require(store)?;
+    let selected = if successor {
+        inventory.catalog_stage().ok_or_else(refused)?
+    } else {
+        inventory.catalog()
+    };
+    Ok((
+        index,
+        VerifiedColdCatalog {
+            original: inventory.first_torn_witness(),
+            selected: *blake3::hash(selected).as_bytes(),
+            successor,
+        },
+    ))
+}
+
+fn decode_held_selected_data(
+    store: &crate::store::ServerStore,
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+    layout: crate::store::critical_namespaces::archive_current_namespace_codec::CurrentLayoutData,
+) -> Result<(Index, bool), AppError> {
     let original = NativeCapabilityData::for_current_data(layout, &layout.encode_data()?)?;
     let key = Zeroizing::new(store.keys.db_key()?);
     let plain = Zeroizing::new(unseal(&key, &unframe(inventory.catalog())?)?);
@@ -299,20 +320,7 @@ pub(super) fn decode_selected_data(
             successor = true;
         }
     }
-    inventory.require(store)?;
-    let selected = if successor {
-        inventory.catalog_stage().ok_or_else(refused)?
-    } else {
-        inventory.catalog()
-    };
-    Ok((
-        index,
-        VerifiedColdCatalog {
-            original: inventory.first_torn_witness(),
-            selected: *blake3::hash(selected).as_bytes(),
-            successor,
-        },
-    ))
+    Ok((index, successor))
 }
 
 #[cfg(any(windows, target_os = "linux"))]

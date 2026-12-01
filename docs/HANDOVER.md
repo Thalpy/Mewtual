@@ -15,6 +15,14 @@ client actor observes a reply for the pending Join.
 [App-only run](https://github.com/Thalpy/Mewtual/actions/runs/46556151489)
 · [Selective run](https://github.com/Thalpy/Mewtual/actions/runs/46556150989).
 
+Native founder key preparation reads the selected creation status.
+The mounted index now captures and checks its original inventory,
+decodes the held marker, catalog and index bytes, then checks the
+same files and idle catalog again under the registry cell. Parsing
+uses the captured bytes throughout. This removes repeated pathname
+checks between pure decoding steps on both the original Join and its
+retry. A replacement with equal bytes or a late stage still refuses.
+
 At `1baeecb9` Windows admitted all 19 joiners and the oldest member
 verified epoch 19. The run stopped during contact sharing before the
 common-parent checkpoint. An admitted Share repeatedly returned Busy

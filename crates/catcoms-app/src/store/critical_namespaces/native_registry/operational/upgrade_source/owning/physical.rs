@@ -1254,10 +1254,13 @@ impl Physical {
         let store = current.checked_store()?;
         let inventory =
             UpgradeInventory::capture(store, self.handler.debit(), self.handler.pool())?;
-        let result =
-            super::super::super::super::lifecycle::preparation::lookup_selected_creation_data(
-                store, &inventory, invocation, request,
-            )?;
+        let result = super::super::super::super::lifecycle::preparation::lookup_held_creation_data(
+            store, &inventory, invocation, request,
+        )?;
+        // The decode used only paid, held bytes. Check these exact named
+        // inputs while the original cell and catalog are still guarded.
+        #[cfg(test)]
+        tests::before_creation_lookup_recheck();
         let guard = store
             .pending_join_catalog
             .try_lock()

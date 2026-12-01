@@ -119,6 +119,12 @@ its idle original warm runtime has no installed governing Head. This
 observation grants no key, response, or storage authority. The ordinary
 verification still runs when the observation is unavailable.
 
+The mounted native creation lookup decodes only its paid original
+marker, index and catalog bytes. It keeps the original registry cell
+and rechecks the named files and mount under the idle catalog guard
+before returning the selected status or absence. Key preparation
+then checks the exact current runtime, command and issuer as usual.
+
 After a warm Join's lower responder retires, the founder can give one
 already paid retry the same local row turn if the original host retained
 the exact paid request after checking the signed invite and KeyPackage.

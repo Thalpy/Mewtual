@@ -189,6 +189,16 @@ impl UpgradeInventory {
         self.require(store)?;
         Ok(layout)
     }
+
+    /// Decode the held Current markers for a data-only observation of this
+    /// captured inventory. The caller must recheck the original files and
+    /// mount before returning or using that observation.
+    pub(in crate::store) fn authenticate_held_expected(
+        &self,
+        store: &ServerStore,
+    ) -> Result<critical::archive_current_namespace_codec::CurrentLayoutData, AppError> {
+        self.expected_current.authenticate_held_bytes(store)
+    }
     pub(in crate::store) fn catalog(&self) -> &[u8] {
         self.base.catalog()
     }
