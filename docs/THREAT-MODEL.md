@@ -107,9 +107,9 @@ The separate outbound governing slot leaves incoming per-peer and process
 limits shared with ordinary requests. The responder still checks the
 original request, governing proof and selected parent.
 
-Once the governing worker owns its original row turn, it can share a
-single checked proof among byte-identical requests in one scan of the
-original four admitted queue positions. A live different request keeps
+Once the governing worker owns its original row turn, it can share one
+checked proof among up to four byte-identical requests. The founder can
+scan up to eight original pending positions. A live different request keeps
 its permit and stays ahead of later arrivals. Each peer may hold one live
 governing credit, and every responder still has its own authenticated
 scope, deadlines and lower credit. While the row is still queued, only
@@ -678,8 +678,8 @@ laundered by retry. Root must prove the same saved operation and current
 parent/source for every new command. Its real cleanup/covering consumers are
 still absent. [Exact boundary](communication-recovery/CHAT-V2-FOUNDER-GOVERNED-RUNTIME.md).
 
-The connected Text V2 founder can hold four pending governing requests and
-perform one fresh archive proof for up to four byte-identical requests.
+Each connected Text V2 governing provider can hold eight pending requests.
+The founder can perform one fresh archive proof for up to four byte-identical requests.
 The worker gathers them from one bounded queue snapshot after row admission.
 While waiting for the row, only the first live queued request may continue
 the turn of a retired identical responder. Noise transport identity limits

@@ -106,9 +106,10 @@ member can request the signed successor to its selected parent. A
 connected founder can answer up to four already admitted polls with
 identical request bytes from one fresh archive check. Each reply uses its own
 original connection and delivery budget. A disconnected requester
-cannot retire another responder in the batch. The batch scan can skip a
-retired position within the four-position bound. The first live unmatched
-poll keeps its original queue position for a separate check.
+cannot retire another responder in the batch. The governing queue at
+each provider holds up to eight pending requests. The founder's scan
+skips retired positions and selects at most four responders including
+the lead. Other live polls keep their queue positions.
 If the lead disconnects while waiting for the local row, an already queued
 matching responder can keep that exact FIFO position. Its own connection,
 payment and deadline still apply.

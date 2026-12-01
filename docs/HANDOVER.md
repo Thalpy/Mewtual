@@ -47,6 +47,15 @@ the combined revision are still required. Chat V2 remains disabled.
 
 ## Native Text Chat V2 recovery under contention
 
+The local Windows 50-member run at `e69c191c` enrolled all members and
+verified epoch 49 on the oldest member. The second member received six
+full-queue refusals on its live founder connection during the measured
+tail. It selected epoch 48 with 734 milliseconds left, then missed the
+epoch 49 check before reaching the partition. Each provider now keeps
+eight pending governing requests. The founder still limits a shared
+proof to four responders. The original deadlines and transport budgets
+apply to every request.
+
 The local Windows 50-member run at `368fd483` enrolled all members and
 verified the governing history and signed common parent. During the
 partition one holder observed a loss hint from the publisher shortly
