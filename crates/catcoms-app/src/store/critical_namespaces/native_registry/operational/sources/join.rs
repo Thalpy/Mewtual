@@ -427,8 +427,9 @@ impl NativeTextJoinedExchange {
         self.receive_inner(false).await
     }
 
-    /// Allow one repeat after the original connected transport window.
-    /// The original UI, mount, request and connection lease remain in custody.
+    /// Retry the covered request through the original connected exchange.
+    /// A late second terminal can permit one final send on the same lease.
+    /// The original UI, mount, request and connection remain in custody.
     pub async fn receive_with_connected_retry(self) -> Result<NativeTextJoinedDelivery, AppError> {
         self.receive_inner(true).await
     }

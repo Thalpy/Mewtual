@@ -2128,6 +2128,13 @@ async fn serve_join(
             .unwrap()
             .clone();
         #[cfg(test)]
+        let recovery_probe = state
+            .native_text
+            .founder_join_recovery_probe
+            .lock()
+            .unwrap()
+            .clone();
+        #[cfg(test)]
         let attempt_refusal = {
             if attempt == 0 && may_continue {
                 refusal = state.native_text.first_join_refusal.lock().unwrap().take();
@@ -2161,6 +2168,13 @@ async fn serve_join(
                     .then_some(local);
                     (result, pending, continuation)
                 };
+            #[cfg(test)]
+            if let Some(probe) = recovery_probe {
+                return Preparation::with_join_delivery_hook_for_test(
+                    move |delivery, cancellation| probe.observe(delivery, cancellation),
+                    serve,
+                );
+            }
             #[cfg(test)]
             if let Some(probe) = continuation_probe.filter(|_| may_continue && attempt == 0) {
                 if probe.before_cover {

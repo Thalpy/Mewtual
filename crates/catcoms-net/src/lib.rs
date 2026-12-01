@@ -6194,17 +6194,31 @@ impl MeshService {
         data: Bytes,
         cancellation: RequestCancellation,
     ) -> (Result<Bytes, TransportError>, Option<Duration>) {
+        self.request_native_chat_join_with_observer(peer, data, cancellation.clone(), cancellation)
+            .await
+    }
+
+    /// Send the same native Join with separate admission and observation.
+    /// Expiring admission fences queued sends. The original observer may
+    /// still wait for the actor to remove a request that actually went out.
+    pub async fn request_native_chat_join_with_observer(
+        &self,
+        peer: PeerId,
+        data: Bytes,
+        admission: RequestCancellation,
+        observation: RequestCancellation,
+    ) -> (Result<Bytes, TransportError>, Option<Duration>) {
         if data.first() != Some(&CHAT_V2_JOIN_KIND)
             || data.len() > catcoms_rt::CHAT_V2_JOIN_REQUEST_MAX_BYTES
         {
             return (Err(TransportError::NoResponse), None);
         }
-        let (timing, mut observation) = oneshot::channel();
+        let (timing, mut terminal_timing) = oneshot::channel();
         let result = self
-            .request_connected_wait(peer, data, cancellation, Some(timing))
+            .request_connected_wait(peer, data, admission, Some(observation), Some(timing))
             .await;
         let elapsed = if matches!(&result, Err(TransportError::NoResponse)) {
-            observation.try_recv().ok()
+            terminal_timing.try_recv().ok()
         } else {
             None
         };
@@ -6215,18 +6229,20 @@ impl MeshService {
         &self,
         peer: PeerId,
         data: Bytes,
-        mut cancellation: RequestCancellation,
+        admission: RequestCancellation,
+        observation: Option<RequestCancellation>,
         native_join_timing: Option<oneshot::Sender<Duration>>,
     ) -> Result<Bytes, TransportError> {
-        if cancellation.is_cancelled() {
+        if admission.is_cancelled() {
             return Err(TransportError::Cancelled);
         }
+        let mut observation = observation.unwrap_or_else(|| admission.clone());
         let (reply, rx) = oneshot::channel();
         self.cmd_tx
             .send(Command::RequestConnected {
                 peer,
                 data,
-                cancellation: Some(cancellation.clone()),
+                cancellation: Some(admission),
                 reply,
                 native_join_timing,
             })
@@ -6234,7 +6250,7 @@ impl MeshService {
             .map_err(|_| TransportError::Closed)?;
         tokio::select! {
             biased;
-            _ = cancellation.cancelled() => Err(TransportError::Cancelled),
+            _ = observation.cancelled() => Err(TransportError::Cancelled),
             result = rx => result.map_err(|_| TransportError::Closed)?,
         }
     }
@@ -7217,7 +7233,7 @@ impl MeshTransport for MeshService {
         data: Bytes,
         cancellation: RequestCancellation,
     ) -> Result<Bytes, TransportError> {
-        self.request_connected_wait(peer, data, cancellation, None)
+        self.request_connected_wait(peer, data, cancellation, None, None)
             .await
     }
 

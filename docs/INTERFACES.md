@@ -20,12 +20,14 @@ registry already contains a native founder birth. It checks the original
 vault and UI generation at reply. This refusal precedes the saved Join
 request and any connection attempt. Both roles still use a single-scope
 archive and moderation layout.
-The first native Join can submit the same covered request once more after
-the connected transport reports a terminal timeout for the original peer.
-Both submissions share one 20-second receive window, one original
-connection lease and the same UI and vault authority. Closing any of those
-ends the receive. The window starts after connection approval. Direct Join
-and same-device Rejoin continue to have one transport submission.
+The first native Join can repeat the same covered request after a lower
+timeout on the original connection. The first two submissions share one
+20-second receive window after connection approval. If the repeat ends
+at or after that cutoff, a lower terminal result can authorize one final
+send of the same signed request. That send and its reply must fit within
+30 seconds of the original receive start. Earlier replies expire with
+their phase. Closing the original UI, vault or connection ends all work.
+Direct Join and same-device Rejoin use one submission.
 
 A completed native Remove keeps its selected result while waiting up to
 two seconds for the original UI to receive it. The row and key guards

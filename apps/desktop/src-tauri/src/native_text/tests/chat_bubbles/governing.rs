@@ -12,6 +12,44 @@ pub(super) async fn join_desktop(founder: &Desktop, path: &Path, group: &str) ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_first_join_recovers_its_saved_welcome_after_both_requests_expire() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Recover an original Welcome";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let probe = Arc::new(FounderJoinRecoveryProbe::default());
+    let state = founder.app.state::<AppState>();
+    *state
+        .native_text
+        .founder_join_recovery_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+
+    let invite = founder
+        .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
+        .await;
+    let mut member = Desktop::unlock(&root.path().join("member"), None).await;
+    member.row = timeout(LOCAL_SELECTION, member.join_founder(&invite, group))
+        .await
+        .expect("the original Welcome arrives within the normal selection cutoff");
+    let replies = probe.replies.lock().unwrap().clone();
+    let [first, second, recovered] = replies.as_slice() else {
+        panic!("the two expired requests and one recovery assembled a Welcome");
+    };
+    assert_eq!(first, second);
+    assert_eq!(first, recovered);
+    let roster = founder
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(roster["members"].as_array().unwrap().len(), 2);
+    member.await_epoch("joined member", 1).await;
+    member.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_founder_checks_a_connected_holder_for_the_selected_removal() {
     use catcoms_discovery::EndpointDialConfig;
 

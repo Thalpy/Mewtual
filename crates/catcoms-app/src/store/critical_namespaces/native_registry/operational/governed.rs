@@ -710,7 +710,6 @@ pub(super) async fn receive_connected_join(
         JoinReceiveMode::Once(transport) => transport,
         JoinReceiveMode::RetryOriginal(transport) => transport,
     };
-    let retry_original = matches!(mode, JoinReceiveMode::RetryOriginal(_));
     let connection = transport.connection_lease(target).ok_or_else(refused)?;
     let authority = Arc::new(JoinConnectionAuthority {
         connection,
@@ -726,67 +725,26 @@ pub(super) async fn receive_connected_join(
     let mut wire = Vec::with_capacity(1 + request.len());
     wire.push(CHAT_V2_JOIN_KIND);
     wire.extend_from_slice(request);
-    let budget = catcoms_rt::REQUEST_TIMEOUT * 2;
-    let deadline = retry_original.then(|| {
-        SystemClock
-            .monotonic_ms()
-            .saturating_add(budget.as_millis() as u64)
-    });
-    // Carry the deadline into actor admission. The returned Welcome keeps
-    // the original connection and command after a timely receive.
-    let wire_scope = match deadline {
-        Some(deadline) => negative.clone().with_authority(Arc::new(JoinWireAuthority {
-            original: authority.clone(),
-            clock: SystemClock,
-            deadline,
-        })),
-        None => negative.clone(),
-    };
-    let receive = request_join_wire(
-        retry_original,
-        target,
-        bytes::Bytes::from(wire),
-        || !wire_scope.is_cancelled(),
-        |wire| {
-            let scope = wire_scope.clone();
-            async move {
-                match mode {
-                    JoinReceiveMode::RetryOriginal(transport) => {
-                        transport
-                            .request_native_chat_join_connected(target, wire, scope)
-                            .await
-                    }
-                    JoinReceiveMode::Once(transport) => (
-                        transport
-                            .request_connected_cancellable(target, JOIN_PROTOCOL, wire, scope)
-                            .await,
-                        None,
-                    ),
-                }
-            }
-        },
-    );
-    let received = match deadline {
-        None => receive.await,
-        Some(end) => {
-            // One connected window includes queue admission and both lower
-            // attempts. Its own expiry never starts another submission.
-            let mut cancellation = negative.clone();
-            let remaining =
-                std::time::Duration::from_millis(end.saturating_sub(SystemClock.monotonic_ms()));
-            tokio::select! {
-                biased;
-                _ = cancellation.cancelled() => return Err(refused()),
-                _ = SystemClock.sleep(remaining) => {
-                    #[cfg(feature = "native-chat-test-hooks")]
-                    eprintln!(
-                        "native Join connected receive window expired at {} ms, deadline {end} ms",
-                        SystemClock.monotonic_ms()
-                    );
-                    return Err(refused());
-                }
-                received = receive => received,
-            }
+    let wire = bytes::Bytes::from(wire);
+    let received = match mode {
+        JoinReceiveMode::Once(transport) => {
+            transport
+                .request_connected_cancellable(target, JOIN_PROTOCOL, wire, negative.clone())
+                .await
+        }
+        JoinReceiveMode::RetryOriginal(transport) => {
+            receive_native_join_wire(
+                &SystemClock,
+                target,
+                wire,
+                negative.clone(),
+                authority.clone(),
+                |wire, admission, observer| {
+                    transport
+                        .request_native_chat_join_with_observer(target, wire, admission, observer)
+                },
+            )
+            .await
         }
     };
     let delivery = received.map_err(|_error| {
@@ -805,10 +763,7 @@ pub(super) async fn receive_connected_join(
         }
         refused()
     })?;
-    if !authority.authorized()
-        || deadline.is_some_and(|end| SystemClock.monotonic_ms() >= end)
-        || delivery.len() > CHAT_V2_JOIN_RESPONSE_MAX_BYTES
-    {
+    if !authority.authorized() || delivery.len() > CHAT_V2_JOIN_RESPONSE_MAX_BYTES {
         return Err(refused());
     }
     Ok(ConnectedJoinDelivery {
@@ -817,42 +772,145 @@ pub(super) async fn receive_connected_join(
     })
 }
 
+type JoinWireResult = (
+    Result<bytes::Bytes, TransportError>,
+    Option<std::time::Duration>,
+);
+
+async fn receive_native_join_wire<C, F>(
+    clock: &C,
+    target: catcoms_rt::PeerId,
+    wire: bytes::Bytes,
+    original: RequestCancellation,
+    authority: Arc<dyn RequestAuthority>,
+    submit: impl Fn(bytes::Bytes, RequestCancellation, RequestCancellation) -> F,
+) -> Result<bytes::Bytes, TransportError>
+where
+    C: Clock + Clone + 'static,
+    F: std::future::Future<Output = JoinWireResult>,
+{
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    let started = clock.monotonic_ms();
+    let initial_end = started.saturating_add(2 * catcoms_rt::REQUEST_TIMEOUT_MS);
+    let recovery_end = started.saturating_add(3 * catcoms_rt::REQUEST_TIMEOUT_MS);
+    let remaining = |end: u64| Duration::from_millis(end.saturating_sub(clock.monotonic_ms()));
+    let admission = |deadline| {
+        original.clone().with_authority(Arc::new(JoinWireAuthority {
+            original: authority.clone(),
+            clock: clock.clone(),
+            deadline,
+        }))
+    };
+    let mut stop = original.clone();
+    let initial = admission(initial_end);
+    let second_started = AtomicBool::new(false);
+    let receive = request_join_wire(
+        true,
+        target,
+        wire.clone(),
+        || !initial.is_cancelled(),
+        |wire| submit(wire, initial.clone(), original.clone()),
+        &second_started,
+    );
+    tokio::pin!(receive);
+    let initial_terminal = tokio::select! {
+        biased;
+        _ = stop.cancelled() => return Err(TransportError::Cancelled),
+        _ = clock.sleep(remaining(initial_end)) => None,
+        terminal = &mut receive => Some(terminal),
+    };
+    let initial_terminal = match initial_terminal {
+        Some((result, _)) if clock.monotonic_ms() < initial_end => return result,
+        terminal => terminal,
+    };
+    #[cfg(feature = "native-chat-test-hooks")]
+    eprintln!(
+        "native Join connected receive window expired at {} ms, deadline {initial_end} ms",
+        clock.monotonic_ms()
+    );
+    // The initial window fenced both admissions. A late observer can wait
+    // only for the terminal result of the already-started exact repeat.
+    if !second_started.load(Ordering::Relaxed) {
+        return Err(TransportError::Timeout(target));
+    }
+    let terminal = match initial_terminal {
+        Some(terminal) => terminal,
+        None => tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(TransportError::Cancelled),
+            _ = clock.sleep(remaining(recovery_end)) => return Err(TransportError::Timeout(target)),
+            terminal = &mut receive => terminal,
+        },
+    };
+    // A validated lower timeout, an aged actor omission or an actual late
+    // response each proves Net removed this exact pending request. Queue or
+    // observation cancellation supplies no such evidence.
+    let retired = may_repeat_join(target, &terminal)
+        || terminal
+            .0
+            .as_ref()
+            .is_ok_and(|bytes| bytes.len() <= CHAT_V2_JOIN_RESPONSE_MAX_BYTES);
+    drop(terminal);
+    let recovery = admission(recovery_end);
+    if !retired || recovery.is_cancelled() {
+        return Err(TransportError::Timeout(target));
+    }
+    #[cfg(feature = "native-chat-test-hooks")]
+    eprintln!("native Join recovering the original request after its second lower turn retired");
+    tokio::select! {
+        biased;
+        _ = stop.cancelled() => Err(TransportError::Cancelled),
+        _ = clock.sleep(remaining(recovery_end)) => Err(TransportError::Timeout(target)),
+        (result, _) = submit(wire, recovery, original.clone()) => {
+            if clock.monotonic_ms() >= recovery_end {
+                return Err(TransportError::Timeout(target));
+            }
+            result
+        },
+    }
+}
+
+fn may_repeat_join(target: catcoms_rt::PeerId, (result, elapsed): &JoinWireResult) -> bool {
+    match result {
+        Err(TransportError::Timeout(peer)) => *peer == target,
+        Err(TransportError::NoResponse) => {
+            elapsed.is_some_and(|wait| wait >= catcoms_rt::REQUEST_TIMEOUT)
+        }
+        _ => false,
+    }
+}
+
 async fn request_join_wire<F>(
     retry_original: bool,
     target: catcoms_rt::PeerId,
     wire: bytes::Bytes,
     is_current: impl Fn() -> bool,
     submit: impl Fn(bytes::Bytes) -> F,
-) -> Result<bytes::Bytes, TransportError>
+    second_started: &AtomicBool,
+) -> JoinWireResult
 where
-    F: std::future::Future<
-        Output = (
-            Result<bytes::Bytes, TransportError>,
-            Option<std::time::Duration>,
-        ),
-    >,
+    F: std::future::Future<Output = JoinWireResult>,
 {
-    let (first, admitted_elapsed) = submit(wire.clone()).await;
+    let first = submit(wire.clone()).await;
     #[cfg(feature = "native-chat-test-hooks")]
-    if retry_original && matches!(&first, Err(TransportError::NoResponse)) {
-        eprintln!("native Join first omitted reply after actor admission: {admitted_elapsed:?}");
+    if retry_original && matches!(&first.0, Err(TransportError::NoResponse)) {
+        eprintln!(
+            "native Join first omitted reply after actor admission: {:?}",
+            first.1
+        );
     }
     // Net has retired the exact pending request before returning either
     // outcome. An omitted reply is eligible only after a full original
     // transport window measured from actor admission.
-    let should_repeat = match &first {
-        Err(TransportError::Timeout(peer)) => *peer == target,
-        Err(TransportError::NoResponse) => {
-            admitted_elapsed.is_some_and(|elapsed| elapsed >= catcoms_rt::REQUEST_TIMEOUT)
-        }
-        _ => false,
-    };
-    if retry_original && should_repeat && is_current() {
+    if retry_original && may_repeat_join(target, &first) && is_current() {
         #[cfg(feature = "native-chat-test-hooks")]
         eprintln!(
             "native Join resubmitting the original connected request after its transport window"
         );
-        submit(wire).await.0
+        second_started.store(true, std::sync::atomic::Ordering::Relaxed);
+        submit(wire).await
     } else {
         first
     }
@@ -861,7 +919,10 @@ where
 #[cfg(test)]
 mod receive_tests {
     use super::*;
-    use std::{cell::Cell, future::ready};
+    use std::{
+        cell::{Cell, RefCell},
+        future::ready,
+    };
 
     #[derive(Debug)]
     struct Current;
@@ -919,7 +980,8 @@ mod receive_tests {
         let wire = bytes::Bytes::from_static(b"original covered request");
         for second_times_out in [false, true] {
             let submissions = Cell::new(0);
-            let result = request_join_wire(
+            let second = AtomicBool::new(false);
+            let (result, _) = request_join_wire(
                 true,
                 target,
                 wire.clone(),
@@ -938,9 +1000,11 @@ mod receive_tests {
                         None,
                     ))
                 },
+                &second,
             )
             .await;
             assert_eq!(submissions.get(), 2);
+            assert!(second.load(std::sync::atomic::Ordering::Relaxed));
             if second_times_out {
                 assert!(matches!(result, Err(TransportError::Timeout(peer)) if peer == target));
             } else {
@@ -977,7 +1041,8 @@ mod receive_tests {
         ] {
             let failure = Cell::new(Some(failure));
             let current = Cell::new(true);
-            let result = request_join_wire(
+            let second = AtomicBool::new(false);
+            let (result, _) = request_join_wire(
                 retry_original,
                 target,
                 bytes::Bytes::from_static(b"original covered request"),
@@ -991,9 +1056,11 @@ mod receive_tests {
                         admitted,
                     ))
                 },
+                &second,
             )
             .await;
             assert!(result.is_err());
+            assert!(!second.load(std::sync::atomic::Ordering::Relaxed));
         }
     }
 
@@ -1002,7 +1069,8 @@ mod receive_tests {
         let target = catcoms_rt::PeerId::from_u64(1);
         let calls = Cell::new(0);
         let wire = bytes::Bytes::from_static(b"original covered request");
-        let result = request_join_wire(
+        let second = AtomicBool::new(false);
+        let (result, _) = request_join_wire(
             true,
             target,
             wire.clone(),
@@ -1016,9 +1084,170 @@ mod receive_tests {
                     Some(catcoms_rt::REQUEST_TIMEOUT),
                 ))
             },
+            &second,
         )
         .await;
         assert!(matches!(result, Err(TransportError::NoResponse)));
         assert_eq!(calls.get(), 2);
+        assert!(second.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    async fn poll_pending<T>(mut future: std::pin::Pin<&mut impl std::future::Future<Output = T>>) {
+        std::future::poll_fn(|context| {
+            assert!(future.as_mut().poll(context).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn first_join_recovers_only_after_the_second_lower_request_retires() {
+        let target = catcoms_rt::PeerId::from_u64(7);
+        let clock = catcoms_rt::ManualClock::new(0);
+        let wire = bytes::Bytes::from_static(b"covered first Join");
+        let original = Arc::new(Current);
+        let (_live, signal) = tokio::sync::watch::channel(false);
+        let scope = RequestCancellation::new(signal, None).with_authority(original.clone());
+        let (first, first_result) = tokio::sync::oneshot::channel();
+        let (second, second_result) = tokio::sync::oneshot::channel();
+        let (third, third_result) = tokio::sync::oneshot::channel();
+        let replies = RefCell::new(std::collections::VecDeque::from([
+            first_result,
+            second_result,
+            third_result,
+        ]));
+        let admissions = RefCell::new(Vec::new());
+        let receive = receive_native_join_wire(
+            &clock,
+            target,
+            wire.clone(),
+            scope.clone(),
+            original,
+            |sent, admission, observer| {
+                assert_eq!(sent.as_ptr(), wire.as_ptr());
+                assert_eq!(sent, wire);
+                assert!(!admission.is_cancelled() && !observer.is_cancelled());
+                admissions.borrow_mut().push((admission, observer));
+                let reply = replies
+                    .borrow_mut()
+                    .pop_front()
+                    .expect("at most three sends");
+                async move { reply.await.unwrap() }
+            },
+        );
+        let mut receive = std::pin::pin!(receive);
+        poll_pending(receive.as_mut()).await;
+        first
+            .send((Err(TransportError::Timeout(target)), None))
+            .unwrap();
+        clock.advance_ms(catcoms_rt::REQUEST_TIMEOUT_MS);
+        poll_pending(receive.as_mut()).await;
+        assert_eq!(admissions.borrow().len(), 2);
+        clock.advance_ms(catcoms_rt::REQUEST_TIMEOUT_MS - 1);
+        poll_pending(receive.as_mut()).await;
+        assert!(!admissions.borrow()[1].0.is_cancelled());
+        clock.advance_ms(1);
+        poll_pending(receive.as_mut()).await;
+        assert!(admissions.borrow()[1].0.is_cancelled());
+        assert!(!admissions.borrow()[1].1.is_cancelled());
+        assert_eq!(admissions.borrow().len(), 2, "no overlapping lower send");
+
+        second
+            .send((Ok(bytes::Bytes::from_static(b"late response")), None))
+            .unwrap();
+        poll_pending(receive.as_mut()).await;
+        assert_eq!(admissions.borrow().len(), 3);
+        clock.advance_ms(catcoms_rt::REQUEST_TIMEOUT_MS - 1);
+        let valid = bytes::Bytes::from_static(b"original Welcome from recovery");
+        third.send((Ok(valid.clone()), None)).unwrap();
+        assert_eq!(receive.await.unwrap(), valid);
+        clock.advance_ms(1);
+        assert!(admissions.borrow()[2].0.is_cancelled());
+        assert!(
+            !scope.is_cancelled(),
+            "timely bytes retain original installation authority"
+        );
+    }
+
+    #[tokio::test]
+    async fn first_join_cutoff_refuses_missing_retirement_or_original_authority() {
+        use std::time::Duration;
+
+        for (terminal, cancel, pass_hard_cutoff) in [
+            (None, false, false),
+            (Some((Err(TransportError::Cancelled), None)), false, false),
+            (
+                Some((
+                    Err(TransportError::NoResponse),
+                    Some(Duration::from_millis(1)),
+                )),
+                false,
+                false,
+            ),
+            (
+                Some((
+                    Err(TransportError::Timeout(catcoms_rt::PeerId::from_u64(9))),
+                    None,
+                )),
+                false,
+                false,
+            ),
+            (
+                Some((Ok(bytes::Bytes::from_static(b"retired lower")), None)),
+                true,
+                false,
+            ),
+            (
+                Some((Ok(bytes::Bytes::from_static(b"retired lower")), None)),
+                false,
+                true,
+            ),
+        ] {
+            let target = catcoms_rt::PeerId::from_u64(7);
+            let clock = catcoms_rt::ManualClock::new(0);
+            let original = Arc::new(Current);
+            let (live, signal) = tokio::sync::watch::channel(false);
+            let scope = RequestCancellation::new(signal, None).with_authority(original.clone());
+            let (observation, response) = tokio::sync::oneshot::channel();
+            let response = RefCell::new(Some(response));
+            let sent = Cell::new(0);
+            let still_first = terminal.is_none();
+            let receive = receive_native_join_wire(
+                &clock,
+                target,
+                bytes::Bytes::from_static(b"exact covered wire"),
+                scope,
+                original,
+                |_, _, _| {
+                    sent.set(sent.get() + 1);
+                    let response = if sent.get() == 1 && !still_first {
+                        None
+                    } else {
+                        Some(response.borrow_mut().take().expect("no recovery send"))
+                    };
+                    async move {
+                        match response {
+                            Some(response) => response.await.unwrap(),
+                            None => (Err(TransportError::Timeout(target)), None),
+                        }
+                    }
+                },
+            );
+            let mut receive = std::pin::pin!(receive);
+            poll_pending(receive.as_mut()).await;
+            clock.advance_ms(2 * catcoms_rt::REQUEST_TIMEOUT_MS);
+            if let Some(terminal) = terminal {
+                poll_pending(receive.as_mut()).await;
+                if cancel {
+                    live.send_replace(true);
+                }
+                if pass_hard_cutoff {
+                    clock.advance_ms(catcoms_rt::REQUEST_TIMEOUT_MS);
+                }
+                observation.send(terminal).unwrap();
+            }
+            assert!(receive.await.is_err());
+            assert_eq!(sent.get(), if still_first { 1 } else { 2 });
+        }
     }
 }

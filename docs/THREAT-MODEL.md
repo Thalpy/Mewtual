@@ -8052,3 +8052,14 @@ step requires the original source and target directory, and verifies the
 exact archive data. A replacement seed, pin, Head or archive still
 causes refusal before a new reservation can be covered. Cold startup
 and recovery keep their separate full checks during replay.
+
+First Join recovery carries the original paid request and live UI, mount
+and authenticated peer lease. After the initial receive deadline, the
+client discards any late reply and observes the already-started second
+request only for its transport terminal result. The actor removes that
+request before one final connected send can start. Pending, cancelled
+and pre-admission results do not grant a send. The final send carries
+the same signed bytes and shares the absolute 30-second limit. The
+founder uses its normal exact request and nonce checks for every attempt.
+Transport custody keeps its own charge until the lower request retires,
+including when the client has already stopped waiting.

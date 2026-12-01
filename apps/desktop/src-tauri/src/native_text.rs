@@ -135,6 +135,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     founder_join_continuation_probe: StdMutex<Option<Arc<tests::FounderJoinContinuationProbe>>>,
     #[cfg(test)]
+    founder_join_recovery_probe: StdMutex<Option<Arc<tests::FounderJoinRecoveryProbe>>>,
+    #[cfg(test)]
     join_governing_apply_probe: StdMutex<Option<Arc<tests::GoverningApplyProbe>>>,
     #[cfg(test)]
     join_governing_pending: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
@@ -318,6 +320,8 @@ impl Default for Registry {
             founder_join_capture_probe: StdMutex::new(None),
             #[cfg(test)]
             founder_join_continuation_probe: StdMutex::new(None),
+            #[cfg(test)]
+            founder_join_recovery_probe: StdMutex::new(None),
             #[cfg(test)]
             join_governing_apply_probe: StdMutex::new(None),
             #[cfg(test)]

@@ -84,6 +84,21 @@ recovered every missing signed operation through the reopened holders,
 and checked both complete archives after solo reopen. It took 271 seconds.
 [Linux 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46603203159)
 
+The local Windows 50-member run at `d9ec1dfa` passed in 1,418 seconds.
+Both restarted holders recovered every missing signed original and
+verified the full archive after reopening alone. The hosted Windows
+runner at the same commit saved member 22's Welcome after both initial
+requests had expired. The first two requests retain their 20-second
+cutoff. The client can now make one final send of the same covered
+request after an observed transport terminal, with a 30-second cap
+from the start of the original receive.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46620770585/job/142549616198)
+
+Six focused receive tests passed on Windows. The TCP case let both
+initial requests expire after the founder selected the Welcome. The
+final reply matched the two earlier signed payloads exactly. The
+joiner registered at epoch 1 and the founder still had two members.
+
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
 standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and

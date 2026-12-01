@@ -208,6 +208,31 @@ impl FounderJoinContinuationProbe {
     }
 }
 
+#[derive(Default)]
+pub(super) struct FounderJoinRecoveryProbe {
+    pub(super) replies: StdMutex<Vec<blake3::Hash>>,
+}
+
+impl FounderJoinRecoveryProbe {
+    pub(super) fn observe(&self, delivery: &[u8], cancellation: &RequestCancellation) {
+        let attempt = {
+            let mut replies = self.replies.lock().unwrap();
+            replies.push(blake3::hash(delivery));
+            replies.len()
+        };
+        if attempt <= 2 {
+            // Wait for the real lower request to expire after the original
+            // Welcome is selected. The final attempt gets the same bytes.
+            let mut cancellation = cancellation.clone();
+            tokio::runtime::Handle::current().block_on(async {
+                timeout(Duration::from_secs(15), cancellation.cancelled())
+                    .await
+                    .expect("the lower Join request times out");
+            });
+        }
+    }
+}
+
 pub(super) struct FounderGoverningReplyProbe {
     pub(super) peer: catcoms_rt::PeerId,
     pub(super) hold: Arc<AdmissionBarrier>,
