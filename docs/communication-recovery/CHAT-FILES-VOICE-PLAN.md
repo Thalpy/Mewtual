@@ -3,8 +3,10 @@
 The main baseline is `95763d15` from 26 November 2026, which includes the
 invitation and joined-member stack from PR #143. The latest branch evidence
 below is from 1 December. Chat V2 remains **disabled in regular builds
-pending acceptance**. [Alpha 21](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
-enables it in an isolated preview app with its own vault.
+pending acceptance**. The Alpha 21 preview shipped with Snow 0.10.0.
+The Alpha 22 draft build uses the same separate preview vault path and
+updates Snow to 0.10.2.
+[Draft build](https://github.com/Thalpy/Mewtual/actions/runs/46743966394)
 The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
 the earlier integration backlog. See
 [the source-pinned evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md).
@@ -91,8 +93,9 @@ activation still returns `UNAVAILABLE`.
    same exact signed coverage after archive restart at scale.
    [Native history evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#native-text-chat-v2-membership-and-history-integration).
 3. Run the 20–50-member, epoch/removal, partition, restart, load, compatibility
-   and missing/corrupt-archive matrix. Run the deferred 10,000-operation catch-up
-   cost case at final acceptance. Record exact source and test scope for each run.
+   and missing/corrupt-archive matrix. Include the separate 10,000-operation
+   catch-up cost case in final acceptance. Record exact source and test scope
+   for each run.
 4. Complete voice's separate admission/round, audio/lifecycle and member-relay
    work, then combined and physical multi-device acceptance. Controlled RTC
    fixtures do not prove audible WebView/ICE behavior. Use

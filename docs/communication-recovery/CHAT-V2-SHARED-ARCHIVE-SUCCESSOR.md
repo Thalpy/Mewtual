@@ -85,6 +85,44 @@ outside the first migration unless that additional format has been
 implemented and verified. The first increment can use fresh vaults and
 exact eligible pre-rejoin mounts.
 
+### Preparing a populated migration
+
+The pre-row ID13 declaration requires an empty archive and native index.
+Prepare a populated migration through a separate authenticated operation.
+The original Current, native Index and archive remain authoritative while
+preparation runs. Appending range pages or a shadow Head to the original
+ID8 directory would make the older ordinary inventory reader refuse it.
+
+The first read-only preparation can use an original selected ID8 founder
+or A1 row before rejoin with an established archive disk owner. Derive
+the exact vault, group, channel, owner profile, tenure and creation
+binding from that row. Keep the existing disk owner and use strict
+selected archive reads. Refuse all pending saves in memory and any WAL
+on disk before inventory and record reads. The temporary reader used for
+individual cold reads drops its observation when the call returns. A
+cold migration reader needs its own retained proof. Start with the
+bounded physical inventory and check its complete selector-to-bundle
+relationship. Open at most eight selected originals per paid turn.
+Authenticate each exact selector and bundle, and retain the original
+action identity, manifest, signed-original digest, encrypted bundle
+digest and length, Admission, target and Create flag. Derive both
+digests from the same held bundle read. Keep every selected revision
+and deletion, including originals from Admissions that have since
+been removed.
+
+Keep this preparation in memory. Discard progress on restart or when
+the original archive observation changes. The record and byte limits
+still apply. A completed census establishes which originals were read.
+A later promotion needs its own durable claim, separately staged
+outputs, and final physical proof of the original Current, native
+Index and exact selected files. The in-process revision guard detects
+writes through the original live owner. A separate physical proof must
+detect replacement and in-place changes between turns. ActionV1 and
+installed A2 need their own source proof, including the original
+encrypted Current commitment for A2. The existing review successor
+witness covers its specific review declaration. An archive successor
+needs a separately authenticated witness.
+
 ### Initial storage implementation
 
 The development opener selects ID13 explicitly on an empty ID8 vault

@@ -72,11 +72,26 @@ The hosted dependency audit at `ac9b6a52` flagged `snow` 0.10.0 via
 now resolves the patched `snow` 0.10.2 in both workspaces, and both
 locked dependency audits passed locally. Real TCP gossip regressions
 and strict network Clippy passed on Windows and Linux at `434a563c`.
+The focused native Join tests also passed on both platforms at that
+revision. The separate Windows native compile check is still running.
 The exact integration suites are running on the patched revision.
 [Upstream advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797)
 · [Hosted audit](https://github.com/Thalpy/Mewtual/actions/runs/46719513854/job/142900955009)
 · [Patched TCP checks](https://github.com/Thalpy/Mewtual/actions/runs/46740791013)
+· [Patched native Join tests](https://github.com/Thalpy/Mewtual/actions/runs/46741008765)
 · [Patched integration suites](https://github.com/Thalpy/Mewtual/actions/runs/46744173373).
+
+The rollback and mixed-version TCP tests are scheduled at `fccbb2df`
+on Linux and Windows against pinned main `95763d15`. They check that
+the predecessor refuses the populated vault without changing it,
+and that a real TCP connection still carries legacy chat across the
+two builds. [Rollback and compatibility CI](https://github.com/Thalpy/Mewtual/actions/runs/46745556247).
+
+The RangesV2 predecessor check is scheduled on both platforms at
+`fccbb2df`. It tests the existing archive declaration and recovery
+against the pinned ActionV1 reader. The populated migration still
+needs its own preparation and selection path.
+[RangesV2 predecessor CI](https://github.com/Thalpy/Mewtual/actions/runs/46746198903).
 
 The Alpha 22 preview build from `1e7307fd` prepares new draft installers
 with Snow 0.10.2 and the same separate preview vault path. Both of its
