@@ -2144,11 +2144,21 @@ async fn resume_entry(
     });
     #[cfg(test)]
     let mut metadata_busy = false;
+    // Sample the accepted replay turn without writing to the test log while
+    // it is waiting for admission or the blocking executor.
+    #[cfg(test)]
+    let admission_started = SystemClock.monotonic_ms();
+    #[cfg(test)]
+    let mut capture_started = None;
     let admitted = admit_replay_row(
         &SystemClock,
         original.deadline,
         &mut original.row_wait,
         async {
+            #[cfg(test)]
+            {
+                capture_started = Some(SystemClock.monotonic_ms());
+            }
             let (prepared, row) = source.try_capture_joined(state).await?;
             if prepared.is_capture_busy_cached() {
                 #[cfg(test)]
@@ -2161,6 +2171,8 @@ async fn resume_entry(
         },
     )
     .await;
+    #[cfg(test)]
+    let admitted_at = SystemClock.monotonic_ms();
     let (mut permit, mut original, row) = match admitted {
         Ok((permit, (prepared, row))) => (permit, prepared, row),
         Err(
@@ -2319,7 +2331,11 @@ async fn resume_entry(
     let source = source.clone();
     #[cfg(test)]
     let selection_readback = history_selection_readback(state, &source);
+    #[cfg(test)]
+    let dispatched_at = SystemClock.monotonic_ms();
     let processing = tauri::async_runtime::spawn_blocking(move || {
+        #[cfg(test)]
+        let blocking_started = SystemClock.monotonic_ms();
         let _permit = permit;
         if SystemClock.monotonic_ms() >= work.deadline {
             #[cfg(test)]
@@ -2415,7 +2431,7 @@ async fn resume_entry(
             drop(_permit);
             drop(original);
             eprintln!(
-                "chat history row {:p} selection of {action:?} at {checked_at} ms, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, expired before admission {expired_before_admission}, result {:?}",
+                "chat history row {:p} selection of {action:?} at {checked_at} ms, turn {admission_started}, capture poll {capture_started:?}, captured {admitted_at}, dispatched {dispatched_at}, blocking start {blocking_started}, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, expired before admission {expired_before_admission}, result {:?}",
                 Arc::as_ptr(local),
                 checked_at.saturating_sub(selection_started),
                 selected.as_ref().map(Option::is_some),

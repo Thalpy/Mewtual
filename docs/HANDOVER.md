@@ -191,6 +191,27 @@ deadline and signed-history assertions, removing live console forwarding
 from the measurement.
 [Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642046)
 
+The selective Windows run at the same revision received `member-22`'s
+Welcome on the bounded retry and published its row 1.678 seconds after
+the fixture cutoff. The standard Linux run recovered `member-31`'s
+Welcome with its final exact request. The review catalogue completed
+531 milliseconds before the cutoff, and the fixture timed out before
+it observed a joined row. Neither run reached the partition.
+[Selective Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253082/job/142719641806)
+· [Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642679)
+
+All 34 focused Linux membership cases passed at `a5fb5271`. Windows
+passed 32 of 34. The stale-roster case got an expected Busy reply before
+scheduling, then the fixture panicked because it tried to poll a task
+that did not exist. The test now forces that Busy reply, retries the
+same read under its original generation, and closes the vault before
+polling the admitted task. It requires the exact stale-session reply.
+The nested-history case durably selected its last reply 515 milliseconds
+after the cutoff. Its wire response and first staging slice were timely.
+The new selection trace distinguishes the replay attempt, capture poll,
+dispatch and blocking start at the same deadline.
+[Windows membership](https://github.com/Thalpy/Mewtual/actions/runs/46669220287/job/142719666012)
+
 The local Windows 50-member run at `e69c191c` enrolled all members and
 verified epoch 49 on the oldest member. The second member received six
 full-queue refusals on its live founder connection during the measured
