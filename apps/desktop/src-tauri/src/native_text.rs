@@ -54,6 +54,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
+    share_prepare_busy: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
     share_reply_probe: StdMutex<Option<Arc<tests::ContactReplyProbe>>>,
     #[cfg(test)]
     connect_reply_probe: StdMutex<Option<Arc<tests::ContactReplyProbe>>>,
@@ -231,6 +233,8 @@ impl Default for Registry {
             founder_route_requests: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             founder_route_edge: StdMutex::new(None),
+            #[cfg(test)]
+            share_prepare_busy: StdMutex::new(None),
             #[cfg(test)]
             share_reply_probe: StdMutex::new(None),
             #[cfg(test)]

@@ -772,6 +772,92 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_text_contact_share_retries_original_capture_and_retires_on_lock() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Contact preparation custody";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let member = join_desktop(&founder, &root.path().join("member"), group).await;
+    let state = member.app.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let source = member.installed_source(&state, generation).await;
+
+    for lock in [false, true] {
+        let metadata = hold_vault_metadata(&state).await;
+        let probe = AdmissionBarrier::new();
+        *state.native_text.share_prepare_busy.lock().unwrap() = Some(probe.clone());
+        let (mut reply, task) = timeout(LOCAL_SELECTION, async {
+            loop {
+                let reply = invite_command(
+                    &member.window,
+                    "share_native_chat_contact",
+                    json!({
+                        "server": member.row["server"],
+                        "expectedContext": member.row["context"],
+                    }),
+                );
+                let pending = member.queue.lock().unwrap().pop();
+                if let Some(task) = pending {
+                    break (reply, task);
+                }
+                // A synchronous refusal owns no invocation. Once admitted,
+                // this fixture never submits a replacement.
+                assert!(matches!(
+                    reply.await.unwrap(),
+                    tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(membership::BUSY)
+                ));
+                SystemClock.sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("exactly one Share is admitted by the real router");
+        let task = tokio::spawn(task);
+        timeout(LOCAL_SELECTION, probe.arrived.notified())
+            .await
+            .expect("the one Share IPC hit the original pre-sign contention");
+        assert!(matches!(
+            reply.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        ));
+        let other_turn = timeout(
+            LOCAL_SELECTION,
+            source.member_work().foreground(source.negative()),
+        )
+        .await
+        .expect("the retry released the original row")
+        .unwrap();
+        drop((other_turn, metadata));
+
+        if lock {
+            timeout(LOCAL_SELECTION, lock_session_outcome_inner(&state, None))
+                .await
+                .expect("Lock drains a parked original Share");
+        } else {
+            probe.release.notify_one();
+        }
+        let result = timeout(LOCAL_SELECTION, reply).await.unwrap().unwrap();
+        timeout(LOCAL_SELECTION, task).await.unwrap().unwrap();
+        assert!(member.queue.lock().unwrap().is_empty());
+        if lock {
+            assert!(matches!(
+                result,
+                tauri::ipc::InvokeResponse::Err(error) if error.0.as_str() == Some(listing::STALE)
+            ));
+        } else {
+            let code = found_value(result);
+            let bytes = hex::decode(code.as_str().unwrap()).unwrap();
+            catcoms_sync::V2MemberContactData::decode(&bytes).unwrap();
+        }
+    }
+    drop(source);
+    drop(state);
+    drop(member);
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_text_cold_founder_finishes_a_complete_staged_remove() {
     interrupted_remove_selection(RemoveRecoveryCut::Complete).await;
 }

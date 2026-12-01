@@ -2,6 +2,17 @@
 
 ## Native Text Chat V2 recovery under contention
 
+At `1baeecb9` Windows admitted all 19 joiners and the oldest member
+verified epoch 19. The run stopped during contact sharing before the
+common-parent checkpoint. An admitted Share repeatedly returned Busy
+before a reply. Its trace could neither identify the contended lock
+nor establish that the partitions had formed. Share now retries a
+proven pre-sign Busy on the same invocation. It releases the earlier
+row permit and re-enters the FIFO within one five-second retry window.
+An admitted signing attempt returns its actual result, and the
+signed snapshot keeps the existing final reply check.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46555811129).
+
 The `0c36c62d` Windows focused history lane passed four of five cases.
 In the nested case the receiver selected three required originals and
 began staging the deepest reply 57 ms before cutoff. It reached that

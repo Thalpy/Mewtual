@@ -32,6 +32,12 @@ has no installed Head. After admitting the row, the native worker can
 omit blocking response work for that state. An omission provides no
 evidence about the presence of a successor.
 
+An admitted Share contact command retries pre-sign Busy for up to five
+seconds from the first refusal. Each retry joins the ordinary row queue
+with the original UI and selected row. Once signing starts, the command
+uses its result and returns the checked signed snapshot. Lock can retire
+a pending retry or the final reply.
+
 The opt-in RangesV2 removed-review provider uses the existing wire purposes
 and messages. Only the original pinned founder on its current authenticated
 connection can request an exact old Admission/selected Remove. A provider

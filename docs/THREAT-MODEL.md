@@ -178,7 +178,10 @@ Replies authenticate only that request and offer no proof of global absence,
 authorization to write, or remote custody. The receiver verifies signed
 originals and dependencies before selecting an archive write. Archive relay
 also requires an approved holder and the original author's still-open
-Admission matching the original signature and delegation. Exact relay
+Admission matching the original signature and delegation. Share retries
+only pre-sign contention within the already admitted UI invocation. It
+releases its row and checked capture before waiting for another turn.
+The final signing and reply require the original live selection. Exact relay
 requests read selected records without settling a pending archive write.
 Exact own-outbox and archive responses from A1 retain the paid checked
 registry inventory through preparation and recheck its original files

@@ -5,6 +5,8 @@ use std::net::IpAddr;
 
 impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     /// Sign the original attached listener under the exact selected joined row.
+    /// A Busy result precedes the signature primitive. The caller may
+    /// release its turn and retry with a new capture of this same row.
     pub fn sign_member_contact(
         self,
         selection: &NativeTextJoinedRowSelection,

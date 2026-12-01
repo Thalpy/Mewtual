@@ -16,6 +16,8 @@ mod review_decision;
 
 pub(super) const BUSY: &str = "Chat membership is busy. Retry the request.";
 const FAILED: &str = "Chat membership is unavailable for this conversation.";
+const CONTACT_PREPARATION_WAIT: Duration = Duration::from_secs(5);
+const CONTACT_PREPARATION_RETRY: Duration = Duration::from_millis(100);
 const CONTACT_REPLY_WAIT: Duration = Duration::from_secs(2);
 const CONTACT_REPLY_EXPIRED: &str = "Couldn't return the contact. Try sharing it again.";
 const CONNECT_REPLY_EXPIRED: &str = "The contact connected. The app couldn't show the result.";
@@ -204,12 +206,6 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             founder_gesture,
         )
         .await;
-        #[cfg(test)]
-        if reply_expiry == Some(CONTACT_REPLY_EXPIRED)
-            && matches!(&result, Err(error) if *error == BUSY)
-        {
-            eprintln!("share contact was busy before preparing a reply");
-        }
         let result = match (result, reply_expiry) {
             (Ok(body), Some(expired)) => {
                 #[cfg(test)]
@@ -279,6 +275,9 @@ async fn perform(
         return review::check(state, source, *admission, *contact, deadline)
             .await
             .map(|body| (body, None));
+    }
+    if matches!(operation, Operation::Share) {
+        return share_contact(state, source).await.map(|body| (body, None));
     }
     let negative = source.negative();
     let local = source
@@ -433,20 +432,111 @@ async fn perform(
                     .governed_roster(&selection, &negative)
                     .map_err(refusal)?,
             ),
-            Operation::Share => {
-                let raw = prepared
-                    .sign_member_contact(&selection, &negative)
-                    .map_err(refusal)?;
-                Ok((
-                    serde_json::to_string(&hex::encode(raw)).map_err(|_| FAILED)?,
-                    None,
-                ))
-            }
             _ => Err(FAILED),
         }
     })
     .await
     .map_err(|_| FAILED)?
+}
+
+async fn share_contact(
+    state: &AppState,
+    source: &connected::Source,
+) -> Result<String, &'static str> {
+    let mut stop = source.negative();
+    let mut retry_until = None;
+    loop {
+        if stop.is_cancelled() {
+            return Err(listing::STALE);
+        }
+        let capture = async {
+            let local = source
+                .member_work()
+                .foreground(source.negative())
+                .await
+                .ok_or(listing::STALE)?;
+            let (prepared, selection) = capture_joined_command(state, source).await?;
+            Ok((local, prepared, selection))
+        };
+        let captured = match retry_until {
+            Some(until) => {
+                let now = SystemClock.monotonic_ms();
+                if now >= until {
+                    return Err(BUSY);
+                }
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(listing::STALE),
+                    _ = SystemClock.sleep(Duration::from_millis(until - now)) => return Err(BUSY),
+                    captured = capture => captured,
+                }
+            }
+            None => capture.await,
+        };
+        let result = match captured {
+            Ok((local, prepared, selection)) => {
+                if stop.is_cancelled() {
+                    return Err(listing::STALE);
+                }
+                if retry_until.is_some_and(|until| SystemClock.monotonic_ms() >= until) {
+                    return Err(BUSY);
+                }
+                let caller = source.negative();
+                // Once admitted, this blocking attempt owns the row and
+                // returns its actual result. The retry timer cannot abandon it.
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _local = local;
+                    let result = prepared
+                        .sign_member_contact(&selection, &caller)
+                        .map_err(refusal);
+                    #[cfg(test)]
+                    if matches!(result, Err(BUSY)) {
+                        eprintln!("share contact was busy before signing");
+                    }
+                    result
+                })
+                .await
+                .map_err(|_| FAILED)?
+            }
+            Err(error) => {
+                #[cfg(test)]
+                if error == BUSY {
+                    eprintln!(
+                        "share contact row {:p} was busy while capturing the original row",
+                        Arc::as_ptr(source.member_work())
+                    );
+                }
+                Err(error)
+            }
+        };
+        match result {
+            Ok(raw) => return serde_json::to_string(&hex::encode(raw)).map_err(|_| FAILED),
+            Err(BUSY) => {}
+            Err(error) => return Err(error),
+        }
+        // Both Busy paths precede first signature use. The old row permit
+        // and preparation have dropped before the same IPC joins the FIFO again.
+        let now = SystemClock.monotonic_ms();
+        let until = *retry_until
+            .get_or_insert_with(|| now.saturating_add(CONTACT_PREPARATION_WAIT.as_millis() as u64));
+        #[cfg(test)]
+        {
+            let pause = state.native_text.share_prepare_busy.lock().unwrap().take();
+            if let Some(pause) = pause {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Err(listing::STALE),
+                    _ = pause.wait_once() => {}
+                }
+            }
+        }
+        let delay = CONTACT_PREPARATION_RETRY.min(Duration::from_millis(until.saturating_sub(now)));
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => return Err(listing::STALE),
+            _ = SystemClock.sleep(delay) => {}
+        }
+    }
 }
 
 fn note_connect_busy(_phase: &str, _error: &str) {
