@@ -779,7 +779,10 @@ pub(super) async fn receive_connected_join(
                 _ = cancellation.cancelled() => return Err(refused()),
                 _ = SystemClock.sleep(remaining) => {
                     #[cfg(feature = "native-chat-test-hooks")]
-                    eprintln!("native Join connected receive window expired");
+                    eprintln!(
+                        "native Join connected receive window expired at {} ms, deadline {end} ms",
+                        SystemClock.monotonic_ms()
+                    );
                     return Err(refused());
                 }
                 received = receive => received,

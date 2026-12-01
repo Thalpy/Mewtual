@@ -2,6 +2,19 @@
 
 ## Native Text Chat V2 recovery under contention
 
+Both `d79d1538` Windows 50-member profiles stopped during enrollment.
+The App-only profile exercised the new quick refusal, then a later
+Join waited behind a valid governing poll that was already running.
+The selective profile started the failing Join 7 ms after connection
+approval. Its first attempt spent 2.8 seconds preparing keys and
+expired before finishing reservation. The buffered exact retry took
+the same row turn, spent 2.7 seconds preparing keys again and admitted
+the Welcome to its responder roughly 173 ms before cutoff. Client
+receipt was unconfirmed. The Net test trace now records when the
+client actor observes a reply for the pending Join.
+[App-only run](https://github.com/Thalpy/Mewtual/actions/runs/46556151489)
+· [Selective run](https://github.com/Thalpy/Mewtual/actions/runs/46556150989).
+
 At `1baeecb9` Windows admitted all 19 joiners and the oldest member
 verified epoch 19. The run stopped during contact sharing before the
 common-parent checkpoint. An admitted Share repeatedly returned Busy

@@ -5654,8 +5654,19 @@ impl Actor {
                     response,
                 } => {
                     if let Some(pending) = self.pending_req.remove(&request_id) {
+                        #[cfg(feature = "native-chat-test-hooks")]
+                        let observed = pending
+                            .native_join_timing
+                            .as_ref()
+                            .map(|_| SystemClock.monotonic_ms());
                         if let Some(reply) = pending.reply {
                             let _ = reply.send(Ok(Bytes::from(response)));
+                        }
+                        #[cfg(feature = "native-chat-test-hooks")]
+                        if let Some(at) = observed {
+                            eprintln!(
+                                "native Join client actor observed the pending reply at {at} ms"
+                            );
                         }
                     }
                 }
