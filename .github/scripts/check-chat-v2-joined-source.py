@@ -83,9 +83,10 @@ INVENTORY_MATCHES = tuple(re.compile(r"^(.*" + re.escape(name) + r".*): test$")
 INVENTORY_COUNT = re.compile(r"^(\d+) tests, (\d+) benchmarks$")
 INVENTORY_NAME = re.compile(r"^([A-Za-z0-9_:]{1,512}): test$")
 REGISTRY_PREFIX = "store::critical_namespaces::native_registry::"
-# The Windows lane continuously passed cases but exceeded the original batch
-# batch deadline. Keep that same1800s bound for each smaller module partition;
-# actual --list sets below prove no omission, overlap or selector broadening.
+# Windows exceeded the original batch deadline, and Linux later reached the
+# same limit in the sources partition. Give the slow invite fixtures their
+# own partition. Actual --list sets prove complete, disjoint coverage under
+# the existing 1,800-second bound for each partition.
 REGISTRY_PARTITIONS = (
     ("capability", "capability::", (), 2),
     ("data", "data::", (), 11),
@@ -93,7 +94,9 @@ REGISTRY_PARTITIONS = (
     ("preparation", "preparation::", (), 39),
     ("operational-cell", "operational::cell::", (), 49),
     ("operational-facade", "operational::facade::", (), 50),
-    ("operational-sources", "operational::sources::", (), 146),
+    ("operational-sources-invite", "operational::sources::member::tests::invite::", (), 47),
+    ("operational-sources-rest", "operational::sources::", (
+        "operational::sources::member::tests::invite::",), 99),
     ("operational-rest", "operational::", (
         "operational::cell::", "operational::facade::", "operational::sources::"), 82),
 )
