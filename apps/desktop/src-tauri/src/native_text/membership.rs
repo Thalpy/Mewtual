@@ -18,9 +18,10 @@ pub(super) const BUSY: &str = "Chat membership is busy. Retry the request.";
 const FAILED: &str = "Chat membership is unavailable for this conversation.";
 const CONTACT_PREPARATION_WAIT: Duration = Duration::from_secs(5);
 const CONTACT_PREPARATION_RETRY: Duration = Duration::from_millis(100);
-const CONTACT_REPLY_WAIT: Duration = Duration::from_secs(2);
+const MEMBERSHIP_REPLY_WAIT: Duration = Duration::from_secs(2);
 const CONTACT_REPLY_EXPIRED: &str = "Couldn't return the contact. Try sharing it again.";
 const CONNECT_REPLY_EXPIRED: &str = "The contact connected. The app couldn't show the result.";
+const REMOVE_REPLY_EXPIRED: &str = "The removal was saved. Refresh the member list to confirm.";
 pub(super) const COMMANDS: &[&str] = &[
     "get_native_chat_members",
     "remove_native_chat_member",
@@ -184,6 +185,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let reply_expiry = match &operation {
             Operation::Share => Some(CONTACT_REPLY_EXPIRED),
             Operation::Connect(..) => Some(CONNECT_REPLY_EXPIRED),
+            Operation::Remove(_) => Some(REMOVE_REPLY_EXPIRED),
             _ => None,
         };
         #[cfg(test)]
@@ -195,6 +197,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 .lock()
                 .unwrap()
                 .clone(),
+            Operation::Remove(_) => state.native_text.remove_reply_probe.lock().unwrap().clone(),
             _ => None,
         };
         let result = perform(
@@ -213,14 +216,14 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     probe.record_body(body.0.as_bytes());
                     probe.ready.wait_once().await;
                 }
-                // Share retains its signed snapshot. Connect has already
-                // finished, including any requested durable approval. Wait
-                // for the original UI with no row, metadata or key guard.
+                // Share keeps its signed snapshot. Connect and Remove
+                // have completed their effects. Wait for the original UI
+                // with no row, metadata or key guard held.
                 let mut stop = source.negative();
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => Err(listing::STALE),
-                    _ = SystemClock.sleep(CONTACT_REPLY_WAIT) => Err(expired),
+                    _ = SystemClock.sleep(MEMBERSHIP_REPLY_WAIT) => Err(expired),
                     result = async {
                         let commit = state.ui_session_commit.lock().await;
                         let store = state.store.lock().await;

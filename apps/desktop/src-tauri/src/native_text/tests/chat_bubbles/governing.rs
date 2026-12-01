@@ -90,14 +90,37 @@ async fn native_text_founder_checks_a_connected_holder_for_the_selected_removal(
     // listener is back. The holder still has to authenticate its route.
     dial_clock.advance_ms(dial_window);
     assert!(founder.visible(action).await.is_null());
-    assert!(founder
-        .member_command(
-            "remove_native_chat_member",
-            membership::BUSY,
-            json!({"expectedAdmission": admission}),
-        )
+    let state = founder.app.state::<AppState>();
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.remove_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut tasks = tokio::task::JoinSet::new();
+    let remove = command_after_busy_at(
+        &founder.window,
+        &founder.queue,
+        "remove_native_chat_member",
+        membership::BUSY,
+        json!({
+            "server": founder_row["server"],
+            "expectedContext": founder_row["context"],
+            "expectedAdmission": admission,
+        }),
+        CommandCompletion::Reply(&mut tasks),
+    );
+    let contend = async {
+        probe.ready.arrived.notified().await;
+        let table = state.servers.lock().await;
+        probe.ready.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (response, ()) = timeout(LOCAL_SELECTION, async { tokio::join!(remove, contend) })
         .await
-        .is_null());
+        .expect("the saved removal kept its reply while the table was busy");
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    assert!(found_value(response).is_null());
+    assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
     let head = holder.await_epoch("holder", 3).await;
     let channel = holder.row["channel"].as_str().unwrap().parse().unwrap();
     let selected_holder = {
@@ -724,6 +747,52 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     wait_for_first_add_vault_release(&path).await;
 
     let founder = Desktop::reopen(&path, None, &original).await;
+    let state = founder.app.state::<AppState>();
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.remove_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut tasks = tokio::task::JoinSet::new();
+    let reply = command_after_busy_at(
+        &founder.window,
+        &founder.queue,
+        "remove_native_chat_member",
+        membership::BUSY,
+        json!({
+            "server": original["server"],
+            "expectedContext": original["context"],
+            "expectedAdmission": admission,
+        }),
+        CommandCompletion::Reply(&mut tasks),
+    );
+    let response = timeout(LOCAL_SELECTION, async {
+        let mut reply = std::pin::pin!(reply);
+        let table = tokio::select! {
+            _ = reply.as_mut() => panic!("the saved result escaped before its final wait"),
+            table = async {
+                probe.ready.arrived.notified().await;
+                let table = state.servers.lock().await;
+                probe.ready.release.notify_one();
+                probe.waiting_for_table.notified().await;
+                table
+            } => table,
+        };
+        let response = reply.await;
+        drop(table);
+        response
+    })
+    .await
+    .expect("the completed reply expires while the original table is held");
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    let tauri::ipc::InvokeResponse::Err(error) = response else {
+        panic!("a reply succeeded while the table was held");
+    };
+    assert_eq!(
+        error.0,
+        json!("The removal was saved. Refresh the member list to confirm.")
+    );
+    assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
+    *state.native_text.remove_reply_probe.lock().unwrap() = None;
     assert!(founder
         .member_command("remove_native_chat_member", membership::BUSY, remove)
         .await
@@ -876,7 +945,7 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
         })
     };
     let mut tasks = tokio::task::JoinSet::new();
-    let probe = ContactReplyProbe::new();
+    let probe = MembershipReplyProbe::new();
     *state.native_text.share_reply_probe.lock().unwrap() = Some(probe.clone());
     let share = command_after_busy_at(
         &member.window,
@@ -904,7 +973,7 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
     let published = blake3::hash(body.to_string().as_bytes());
     assert_eq!(Some(published), *probe.body.lock().unwrap());
 
-    let probe = ContactReplyProbe::new();
+    let probe = MembershipReplyProbe::new();
     *state.native_text.share_reply_probe.lock().unwrap() = Some(probe.clone());
     let share = command_after_busy_at(
         &member.window,

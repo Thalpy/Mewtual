@@ -53,6 +53,15 @@ read the Admission and signature-bearing digest together through
 the existing timed archive observer. The corrected held-post and
 founder archive cases passed on Windows in 96 and 156 seconds.
 
+A completed Remove now waits within the existing membership reply budget
+if the original UI table is busy. The native tests hold that table after
+selection, check that the result can be delivered, and exercise the
+completion message when the wait expires. An exact replay still checks
+the same selected Head before returning its receipt.
+Both removal cases and the shared reply lock test passed on Windows in
+231 seconds. The cause of the older Windows CI Busy result is still
+unconfirmed.
+
 ## Native Text Chat V2 recovery under contention
 
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the

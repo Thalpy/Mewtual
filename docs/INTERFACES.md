@@ -27,6 +27,11 @@ connection lease and the same UI and vault authority. Closing any of those
 ends the receive. The window starts after connection approval. Direct Join
 and same-device Rejoin continue to have one transport submission.
 
+A completed native Remove keeps its selected result while waiting up to
+two seconds for the original UI to receive it. The row and key guards
+are released before it waits. If the confirmation expires, the original
+UI can refresh the member list to see the saved removal.
+
 A governing poll can receive no reply when the original warm runtime
 has no installed Head. After admitting the row, the native worker can
 omit blocking response work for that state. An omission provides no

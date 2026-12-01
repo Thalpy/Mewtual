@@ -592,6 +592,10 @@ receipt. An interrupted live transaction exposes its original target to
 the same authenticated founder for retry. That indication grants no key
 or selector permission. Pending removal still blocks competing founder
 mutations, and Source retirement drains the original close witness.
+After a successful Remove, the native reply waits within the ordinary
+membership confirmation budget. It rechecks the same vault, row and UI
+generation with the session commit guard before publishing. Retiring
+that session cancels the pending confirmation.
 
 A saved rejoin request commits to the exact prior Remove Header, its target
 Admission and the removal epoch. Its new prejoin provider contains only

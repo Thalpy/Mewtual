@@ -41,13 +41,13 @@ pub(super) struct FounderArchiveProbe {
     pub(super) waiting: std::sync::OnceLock<Arc<dyn catcoms_rt::RequestAuthority>>,
 }
 
-pub(super) struct ContactReplyProbe {
+pub(super) struct MembershipReplyProbe {
     pub(super) ready: Arc<AdmissionBarrier>,
     pub(super) waiting_for_table: Notify,
     pub(super) body: StdMutex<Option<blake3::Hash>>,
 }
 
-impl ContactReplyProbe {
+impl MembershipReplyProbe {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             ready: AdmissionBarrier::new(),
@@ -5917,7 +5917,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         serde_json::json!({"server": joined["server"], "expectedContext": joined["context"],
             "contact": reverse_contact, "approvedHost": "127.0.0.1", "remember": remember})
     };
-    let probe = ContactReplyProbe::new();
+    let probe = MembershipReplyProbe::new();
     *member_state.native_text.connect_reply_probe.lock().unwrap() = Some(probe.clone());
     let reverse = command_value_after_busy(
         &member_window,
@@ -5941,7 +5941,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     assert!(connect_reply.is_null());
     assert_eq!(*probe.body.lock().unwrap(), Some(blake3::hash(b"null")));
 
-    let probe = ContactReplyProbe::new();
+    let probe = MembershipReplyProbe::new();
     *member_state.native_text.connect_reply_probe.lock().unwrap() = Some(probe.clone());
     let mut workers = tokio::task::JoinSet::new();
     let connect_once = command_after_busy_at(
