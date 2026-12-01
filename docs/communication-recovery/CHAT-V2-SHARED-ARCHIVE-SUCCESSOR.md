@@ -109,8 +109,9 @@ action and manifest. Defer bundle reads to the paid record turns and
 open at most eight selected originals per turn.
 Authenticate each exact selector and bundle, and retain the original
 action identity, manifest, signed-original digest, encrypted bundle
-digest and length, Admission, target and Create flag. Derive both
-digests from the same held bundle read. Keep every selected revision
+digest and length, selector digest and length, Admission, target and
+Create flag. Derive the signed-original and encrypted bundle digests
+from the same held bundle read. Keep every selected revision
 and deletion, including originals from Admissions that have since
 been removed.
 
@@ -138,6 +139,16 @@ targetless revisions and a deletion, the eight-record limit, refusal
 of a replacement owner or WAL, and the final physical registry check.
 Hosted execution is pending. The founder adapter, ActionV1 and A2
 sources, durable shadow outputs and successor selection remain open.
+
+From a complete census, the held A1 App reader can reopen one exact
+pair by its local ordinal. It checks the same original receiver and
+disk revision, both file commitments and the held registry. The
+returned ciphertext retains its read payment. A focused fixture
+passes these original ciphertexts to a separate RangesV2 writer,
+interrupts that writer after its Head becomes durable and checks the
+same bundle bytes and range links after cold recovery. Production
+placement, persistent migration claims, physical capacity accounting,
+and the final archive selection still need their own implementation.
 
 ### Initial storage implementation
 

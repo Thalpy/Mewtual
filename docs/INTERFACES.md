@@ -18,6 +18,10 @@ consumes the previous census and opens at most eight selected originals.
 An error releases that census and its reservation. Between turns the
 census observes cancellation without holding the caller's work open.
 This API has no desktop command and performs no archive selection or writes.
+The same held A1 source can reopen one ordinal from a completed census.
+It releases a paid copy of the exact encrypted bundle only after checking
+both files against the census and rechecking the physical registry. The
+result carries the ActionId, encrypted manifest address, and ciphertext.
 
 Native Chat V2 Found reports the one-server limit when the selected
 registry has allocated its founder slot to another request. The slot

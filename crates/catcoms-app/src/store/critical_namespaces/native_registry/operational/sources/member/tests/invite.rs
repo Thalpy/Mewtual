@@ -6395,6 +6395,17 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     census = recipient_row().advance_archive_migration_census(&current, census, &fresh).unwrap();
                 }
                 assert!(census.completed_digest().is_some());
+                let first = recipient_row()
+                    .reopen_archive_migration_bundle(&current, &census, 0, &fresh)
+                    .unwrap();
+                let (action, _, ciphertext) = first.encrypted_original_data();
+                assert!(!ciphertext.is_empty());
+                drop(first);
+                assert!(recipient_row().selected_archive_target_data(&current, channel, action, &fresh)
+                    .unwrap().is_some());
+                assert!(recipient_row().reopen_archive_migration_bundle(
+                    &current, &census, census.progress().1, &fresh,
+                ).is_err());
             }
             drop(current);
             if !missed_history {

@@ -30,6 +30,10 @@ parked census retains neither a vault lease nor the caller's authority
 or work owner. Its digest describes the originals read during the
 census. A new archive selection would require its own fresh
 authorization and physical proof.
+Reopening one recorded bundle also checks the original selector and
+bundle lengths and ciphertext digests. The result retains its memory
+payment and carries the original ciphertext. Its scope is source data
+for a separately authorized writer.
 
 A cold native founder can prepare an ordinary save at epoch zero only
 through the original sealed bootstrap graph, exact promoted genesis files,

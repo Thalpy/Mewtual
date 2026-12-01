@@ -30,6 +30,11 @@ pub(in crate::store) use ranges::{IndexedRangePage, IndexedRangeQuery};
 mod tests;
 mod write;
 
+#[cfg(test)]
+pub(super) fn stop_after_next_indexed_head_for_test() {
+    write::FAULT.with(|slot| slot.set(Some(write::IndexedHistoryFault::HeadCovered)));
+}
+
 pub(in crate::store) const INDEXED_HEAD_NAME: &str = "archive-indexed.head";
 const STAGE: &str = "archive-indexed.stage";
 const WAL: &str = "archive-indexed.wal";

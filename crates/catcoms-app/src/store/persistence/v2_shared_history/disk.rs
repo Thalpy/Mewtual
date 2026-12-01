@@ -21,8 +21,8 @@ use std::sync::{Arc, Mutex, Weak};
 pub(in crate::store::persistence) mod indexed;
 mod migration;
 mod relay_index;
-pub(in crate::store) use migration::SharedHistoryMigrationCensus;
 pub(in crate::store::persistence) use migration::ARCHIVE_CENSUS_FEE;
+pub(in crate::store) use migration::{SharedHistoryMigrationBundle, SharedHistoryMigrationCensus};
 pub(in crate::store) use relay_index::ArchiveRelayEntry;
 pub(in crate::store::persistence) use relay_index::{SharedHistoryRelayIndex, RELAY_INDEX_FEE};
 
@@ -79,6 +79,14 @@ pub(in crate::store::persistence) struct SelectedHistoryRecord {
 struct HistorySelector {
     record: SelectedHistoryRecord,
     target: Option<ActionId>,
+}
+
+struct OpenedHistoryBundle {
+    admission: OwnerFactId,
+    original: AssembledActionOriginal,
+    path: std::path::PathBuf,
+    held: (File, SessionId),
+    bytes: Zeroizing<Vec<u8>>,
 }
 
 impl HistorySelector {
@@ -672,28 +680,31 @@ impl SharedHistoryDisk {
         key: &[u8; 32],
         selected: &HistorySelector,
     ) -> Result<(OwnerFactId, AssembledActionOriginal), AppError> {
-        self.with_selected_bundle(key, selected, |admission, original, _| {
-            (admission, original)
-        })
+        let bundle = self.open_selected_bundle_held(key, selected)?;
+        Ok((bundle.admission, bundle.original))
     }
 
-    /// Derive any additional evidence from the same authenticated bytes.
-    /// The physical check precedes the visitor and no buffer leaves by borrow.
-    fn with_selected_bundle<T>(
+    /// Retain the exact ciphertext and its file through the caller's checks.
+    fn open_selected_bundle_held(
         &self,
         key: &[u8; 32],
         selected: &HistorySelector,
-        visit: impl FnOnce(OwnerFactId, AssembledActionOriginal, &[u8]) -> T,
-    ) -> Result<T, AppError> {
+    ) -> Result<OpenedHistoryBundle, AppError> {
         let record = selected.record;
-        let bundle_path = self.bundle_path(record.manifest);
-        let (bundle_file, bundle_id, bytes) =
-            read_bounded_held(&bundle_path, MAX_SHARED_HISTORY_BUNDLE, false)?;
+        let path = self.bundle_path(record.manifest);
+        let (file, identity, bytes) = read_bounded_held(&path, MAX_SHARED_HISTORY_BUNDLE, false)?;
+        let mut held = (file, identity);
         let (admission, original) =
             open_shared_history_bundle(&self.scope, key, (record.action, record.manifest), &bytes)?;
         selected.require_target(original.action())?;
-        require_exact_held(&bundle_path, &mut (bundle_file, bundle_id), &bytes)?;
-        Ok(visit(admission, original, &bytes))
+        require_exact_held(&path, &mut held, &bytes)?;
+        Ok(OpenedHistoryBundle {
+            admission,
+            original,
+            path,
+            held,
+            bytes,
+        })
     }
 
     fn selector_path(&self, key: &[u8; 32], action: ActionId) -> std::path::PathBuf {

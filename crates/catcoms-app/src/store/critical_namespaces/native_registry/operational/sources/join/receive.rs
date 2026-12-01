@@ -49,7 +49,9 @@ mod history_discovery;
 mod removed_review;
 mod review_delivery;
 pub(super) use archive_discovery::ArchiveRelayState;
-pub use archive_migration::NativeTextJoinedArchiveMigrationCensus;
+pub use archive_migration::{
+    NativeTextJoinedArchiveMigrationBundle, NativeTextJoinedArchiveMigrationCensus,
+};
 pub use contact_recovery::NativeTextJoinedSavedContactApprovals;
 pub use dependencies::{
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,

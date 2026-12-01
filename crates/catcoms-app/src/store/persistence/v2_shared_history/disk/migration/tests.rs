@@ -1,5 +1,6 @@
 use super::super::tests::{encode, original, KEY};
 use super::*;
+use crate::store::persistence::v2_text::private_index::SharedArchiveIndexValueData;
 use catcoms_crypto::DeviceKeypair;
 use catcoms_storage::acquire_vault_session;
 use rand_chacha::ChaCha20Rng;
@@ -139,6 +140,134 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     }
     assert_eq!(census.completed_digest(), Some(digest));
 
+    let reopen = |ordinal| {
+        disk.reopen_migration_bundle(
+            &KEY,
+            &session,
+            &census,
+            ordinal,
+            pool.try_reserve(DISK_FEE).unwrap(),
+        )
+    };
+    assert!(reopen(10).is_err());
+    let (path, raw, selected, _, _) = originals.last().unwrap();
+    // A freshly encrypted equivalent selector changes the captured file
+    // commitment. Leave those bytes untouched on refusal.
+    let resealed = disk.seal_selector(&KEY, *selected, None, &mut rng).unwrap();
+    std::fs::write(path, &resealed[..]).unwrap();
+    assert!(reopen(0).is_err());
+    assert_eq!(std::fs::read(path).unwrap().as_slice(), &resealed[..]);
+    std::fs::write(path, &raw[..]).unwrap();
+
+    // The actual RangesV2 writer copies the exact old ciphertext to a
+    // separate directory. The source is still held and selected as ID8.
+    let stage = tempfile::tempdir().unwrap();
+    let stage_path = stage.path().join("archive-copy");
+    std::fs::create_dir(&stage_path).unwrap();
+    let layout = indexed::IndexedRangesLayout([113; 32]);
+    let head = indexed::prepare_empty_indexed_ranges_head(&KEY, layout, &mut rng).unwrap();
+    let directory = HeldDirectory::open(stage_path.clone()).unwrap();
+    ensure_exact_held(&directory.child(indexed::INDEXED_HEAD_NAME), &head).unwrap();
+    directory.sync().unwrap();
+    drop(directory);
+    let shadow_pool = CriticalCatalogReadPool::new(indexed::INDEXED_RANGES_DISK_FEE).unwrap();
+    let open_shadow = || {
+        let directory = HeldDirectory::open(stage_path.clone()).unwrap();
+        let head = indexed::IndexedHeadOwner::capture_ranges(&directory, &KEY, layout).unwrap();
+        SharedHistoryDisk::from_indexed_held(
+            directory,
+            scope,
+            SharedHistoryDiskQuota::native(),
+            shadow_pool.clone(),
+            &KEY,
+            head,
+        )
+        .unwrap()
+    };
+    let shadow_session = acquire_vault_session(stage.path()).unwrap();
+    let shadow = open_shadow();
+    let first = reopen(0).unwrap();
+    let mut pending = shadow
+        .prepare_save(
+            &KEY,
+            first.record.selected,
+            first.ciphertext(),
+            &mut rng,
+            &shadow_session,
+            shadow_pool.try_reserve(shadow.disk_fee()).unwrap(),
+        )
+        .unwrap();
+    indexed::stop_after_next_indexed_head_for_test();
+    assert!(pending.commit(&shadow, &KEY).is_err());
+    let first_id = first.record.selected;
+    let covered = std::fs::read(stage_path.join(indexed::INDEXED_HEAD_NAME)).unwrap();
+    assert_ne!(covered.as_slice(), head.as_slice());
+    drop((pending, first, shadow, shadow_session));
+
+    let shadow_session = acquire_vault_session(stage.path()).unwrap();
+    let shadow = open_shadow();
+    assert_eq!(
+        shadow
+            .recover(
+                &KEY,
+                &shadow_session,
+                shadow_pool.try_reserve(shadow.disk_fee()).unwrap(),
+            )
+            .unwrap(),
+        Some(first_id),
+    );
+    assert_eq!(
+        std::fs::read(stage_path.join(indexed::INDEXED_HEAD_NAME)).unwrap(),
+        covered
+    );
+    for (ordinal, recorded) in census.records.iter().enumerate() {
+        let source = reopen(ordinal).unwrap();
+        let id = recorded.selected;
+        if ordinal > 0 {
+            assert_eq!(
+                shadow
+                    .prepare_save(
+                        &KEY,
+                        id,
+                        source.ciphertext(),
+                        &mut rng,
+                        &shadow_session,
+                        shadow_pool.try_reserve(shadow.disk_fee()).unwrap(),
+                    )
+                    .unwrap()
+                    .commit(&shadow, &KEY)
+                    .unwrap(),
+                id
+            );
+        }
+        let row = SharedArchiveIndexValueData {
+            action: id.action,
+            target: recorded.target,
+            admission: recorded.admission,
+            manifest: id.manifest,
+            bundle_digest: recorded.bundle_digest,
+            bundle_bytes: recorded.bundle_bytes as u64,
+        };
+        let _paid = shadow_pool.try_reserve(shadow.disk_fee()).unwrap();
+        let (_, _, original) = shadow
+            .indexed_read_selected_checked(&KEY, id.action, Some(row), true, || Ok(()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            original.original_digest().as_bytes(),
+            &recorded.original_digest
+        );
+        assert_eq!(
+            std::fs::read(shadow.bundle_path(id.manifest)).unwrap(),
+            source.ciphertext()
+        );
+        assert_eq!(
+            std::fs::read(disk.bundle_path(id.manifest)).unwrap(),
+            source.ciphertext()
+        );
+    }
+    assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 20);
+
     let added = original(&scope, 112);
     let (selected, bundle) = encode(&scope, &added, admission, &mut rng);
     disk.prepare_save(
@@ -153,6 +282,7 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     .commit(&disk, &KEY)
     .unwrap();
     assert!(census.completed_digest().is_none());
+    assert!(reopen(0).is_err());
     assert!(step(&disk, census).is_err());
     assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 22);
 }

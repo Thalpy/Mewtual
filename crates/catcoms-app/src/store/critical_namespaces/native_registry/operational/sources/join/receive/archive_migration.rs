@@ -1,7 +1,10 @@
 //! Read-only local preparation. The original admission stays selected.
 use super::*;
-use crate::store::persistence::v2_shared_history::SharedHistoryMigrationCensus;
+use crate::store::persistence::v2_shared_history::{
+    SharedHistoryMigrationBundle, SharedHistoryMigrationCensus,
+};
 use catcoms_rt::transport::RequestCancellationObservation;
+use catcoms_storage::private_chat_page::PrivateChatPageId;
 use std::sync::Weak;
 
 /// One paid census for the original, installed ID8 archive. It retains
@@ -11,6 +14,18 @@ pub struct NativeTextJoinedArchiveMigrationCensus {
     channel: u128,
     caller: RequestCancellationObservation,
     archive: SharedHistoryMigrationCensus,
+}
+
+/// One original selected ciphertext, paid while the opaque result is held.
+/// It carries no file owner or permission to replace the selected archive.
+pub struct NativeTextJoinedArchiveMigrationBundle(SharedHistoryMigrationBundle);
+
+impl NativeTextJoinedArchiveMigrationBundle {
+    /// Exact signed ActionId, encrypted manifest address, and original
+    /// ciphertext. This borrow keeps the bundle's existing payment attached.
+    pub fn encrypted_original_data(&self) -> (ActionId, PrivateChatPageId, &[u8]) {
+        (self.0.action(), self.0.manifest(), self.0.ciphertext())
+    }
 }
 
 impl NativeTextJoinedArchiveMigrationCensus {
@@ -108,6 +123,39 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             caller: original_caller,
             archive: result?,
         })
+    }
+
+    /// Reopen one recorded pair against the original live row, exact disk
+    /// revision and physical registry. The ordinal is in the census's local
+    /// deterministic order and cannot address an unrelated archive record.
+    pub fn reopen_archive_migration_bundle(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        census: &NativeTextJoinedArchiveMigrationCensus,
+        ordinal: usize,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextJoinedArchiveMigrationBundle, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !census.row.ptr_eq(&Arc::downgrade(&selection.original)) {
+            return Err(Refusal::Stale);
+        }
+        if census.caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        let result = self.with_held_registry_receiver(selection, caller, |source| {
+            require_pre_rejoin_archive(source.store)?;
+            let original = source.store.reopen_shared_history_migration_bundle(
+                source.history_scope(census.channel),
+                &census.archive,
+                ordinal,
+            );
+            require_pre_rejoin_archive(source.store)?;
+            original.map_err(migration_refusal)
+        });
+        if census.caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        result.map(NativeTextJoinedArchiveMigrationBundle)
     }
 }
 

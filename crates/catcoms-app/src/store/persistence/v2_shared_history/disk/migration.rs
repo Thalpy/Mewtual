@@ -23,17 +23,42 @@ pub(in crate::store) struct SharedHistoryMigrationCensus {
     payment: CatalogReadReservation,
 }
 
+#[derive(PartialEq, Eq)]
 struct MigrationOriginal {
     selected: SelectedHistoryRecord,
     admission: OwnerFactId,
     original_digest: [u8; 32],
     bundle_digest: [u8; 32],
     bundle_bytes: usize,
+    selector_digest: [u8; 32],
+    selector_bytes: usize,
     target: ActionId,
     is_create: bool,
 }
 
 const _: () = assert!(std::mem::size_of::<MigrationOriginal>() <= 256);
+
+/// One exact, paid ciphertext for a separate archive writer. The bundle
+/// grants neither membership nor authority to select the target archive.
+pub(in crate::store) struct SharedHistoryMigrationBundle {
+    record: MigrationOriginal,
+    ciphertext: Zeroizing<Vec<u8>>,
+    _payment: CatalogReadReservation,
+}
+
+impl SharedHistoryMigrationBundle {
+    pub(in crate::store) fn action(&self) -> ActionId {
+        self.record.selected.action
+    }
+
+    pub(in crate::store) fn manifest(&self) -> PrivateChatPageId {
+        self.record.selected.manifest
+    }
+
+    pub(in crate::store) fn ciphertext(&self) -> &[u8] {
+        &self.ciphertext
+    }
+}
 
 impl SharedHistoryMigrationCensus {
     pub(in crate::store) fn progress(&self) -> (usize, usize) {
@@ -52,7 +77,7 @@ impl SharedHistoryMigrationCensus {
         self.observation
             .with_publication(|| {
                 let mut hash =
-                    blake3::Hasher::new_derive_key("catcoms/chat-v2/id8-migration-census/v1");
+                    blake3::Hasher::new_derive_key("catcoms/chat-v2/id8-migration-census/v2");
                 hash.update(&self.scope_id);
                 hash.update(&(self.records.len() as u64).to_be_bytes());
                 hash.update(&(self.bytes as u64).to_be_bytes());
@@ -63,6 +88,8 @@ impl SharedHistoryMigrationCensus {
                     hash.update(&record.original_digest);
                     hash.update(&record.bundle_digest);
                     hash.update(&(record.bundle_bytes as u64).to_be_bytes());
+                    hash.update(&record.selector_digest);
+                    hash.update(&(record.selector_bytes as u64).to_be_bytes());
                     hash.update(record.target.as_bytes());
                     hash.update(&[u8::from(record.is_create)]);
                 }
@@ -141,13 +168,9 @@ impl SharedHistoryDisk {
         scratch: &CatalogReadReservation,
         require_current: impl Fn() -> Result<(), AppError>,
     ) -> Result<SharedHistoryMigrationCensus, AppError> {
-        census.payment.validate(&self.pool, ARCHIVE_CENSUS_FEE)?;
+        self.require_migration_census(&census)?;
         scratch.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
-        let original = census.observation.gate.upgrade().ok_or_else(refused)?;
-        if !Arc::ptr_eq(&original, &self.gate) || self.indexed.is_some() {
-            return Err(refused());
-        }
         let _lease = session.retain_for_physical_work();
         let revision = self.gate.try_lock().map_err(|_| refused())?;
         if *revision != census.observation.revision {
@@ -159,10 +182,10 @@ impl SharedHistoryDisk {
             let Some(leaf) = census.remaining.pop() else {
                 break;
             };
-            let (record, selector_bytes) = self.read_migration_original(key, &leaf)?;
+            let (record, _) = self.read_migration_original(key, &self.directory.child(&leaf))?;
             census.bytes = census
                 .bytes
-                .checked_add(selector_bytes)
+                .checked_add(record.selector_bytes)
                 .and_then(|bytes| bytes.checked_add(record.bundle_bytes))
                 .ok_or_else(refused)?;
             if census.bytes > self.quota.bytes
@@ -178,30 +201,80 @@ impl SharedHistoryDisk {
         Ok(census)
     }
 
+    pub(in crate::store::persistence) fn reopen_migration_bundle(
+        &self,
+        key: &[u8; 32],
+        session: &VaultSessionGuard,
+        census: &SharedHistoryMigrationCensus,
+        ordinal: usize,
+        payment: CatalogReadReservation,
+    ) -> Result<SharedHistoryMigrationBundle, AppError> {
+        self.require_migration_census(census)?;
+        payment.validate(&self.pool, self.disk_fee())?;
+        self.require_key(key)?;
+        if !census.remaining.is_empty() || !census.unmatched_bundles.is_empty() {
+            return Err(refused());
+        }
+        let expected = census.records.get(ordinal).ok_or_else(refused)?;
+        let _lease = session.retain_for_physical_work();
+        let revision = self.gate.try_lock().map_err(|_| refused())?;
+        if *revision != census.observation.revision {
+            return Err(refused());
+        }
+        self.require_clean_relay()?;
+        let path = self.selector_path(key, expected.selected.action);
+        let (record, ciphertext) = self.read_migration_original(key, &path)?;
+        if &record != expected {
+            return Err(refused());
+        }
+        self.require_clean_relay()?;
+        Ok(SharedHistoryMigrationBundle {
+            record,
+            ciphertext,
+            _payment: payment,
+        })
+    }
+
+    fn require_migration_census(
+        &self,
+        census: &SharedHistoryMigrationCensus,
+    ) -> Result<(), AppError> {
+        census.payment.validate(&self.pool, ARCHIVE_CENSUS_FEE)?;
+        let original = census.observation.gate.upgrade().ok_or_else(refused)?;
+        if self.indexed.is_some()
+            || !Arc::ptr_eq(&original, &self.gate)
+            || census.scope_id != self.scope.id()
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     fn read_migration_original(
         &self,
         key: &[u8; 32],
-        leaf: &str,
-    ) -> Result<(MigrationOriginal, usize), AppError> {
-        let path = self.directory.child(leaf);
-        let (file, identity, raw) = read_bounded_held(&path, SELECTOR_BYTES, false)?;
+        path: &std::path::Path,
+    ) -> Result<(MigrationOriginal, Zeroizing<Vec<u8>>), AppError> {
+        let (file, identity, raw) = read_bounded_held(path, SELECTOR_BYTES, false)?;
         let selector = self.open_selector(key, &raw)?;
         if self.selector_path(key, selector.record.action) != path {
             return Err(refused());
         }
-        let record = self.with_selected_bundle(key, &selector, |admission, original, bytes| {
-            let action = original.action();
-            MigrationOriginal {
-                selected: selector.record,
-                admission,
-                original_digest: *original.original_digest().as_bytes(),
-                bundle_digest: *blake3::hash(bytes).as_bytes(),
-                bundle_bytes: bytes.len(),
-                target: projection_target(action, selector.record.action),
-                is_create: matches!(&action.spec().body, Body::Create { .. }),
-            }
-        })?;
-        require_exact_held(&path, &mut (file, identity), &raw)?;
-        Ok((record, raw.len()))
+        let mut bundle = self.open_selected_bundle_held(key, &selector)?;
+        let action = bundle.original.action();
+        let record = MigrationOriginal {
+            selected: selector.record,
+            admission: bundle.admission,
+            original_digest: *bundle.original.original_digest().as_bytes(),
+            bundle_digest: *blake3::hash(&bundle.bytes).as_bytes(),
+            bundle_bytes: bundle.bytes.len(),
+            selector_digest: *blake3::hash(&raw).as_bytes(),
+            selector_bytes: raw.len(),
+            target: projection_target(action, selector.record.action),
+            is_create: matches!(&action.spec().body, Body::Create { .. }),
+        };
+        require_exact_held(path, &mut (file, identity), &raw)?;
+        require_exact_held(&bundle.path, &mut bundle.held, &bundle.bytes)?;
+        Ok((record, bundle.bytes))
     }
 }

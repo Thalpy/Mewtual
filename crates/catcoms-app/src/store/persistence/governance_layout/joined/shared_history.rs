@@ -16,7 +16,7 @@ use crate::store::persistence::v2_shared_history::{
         SharedHistoryRelayIndex, ARCHIVE_CENSUS_FEE, RELAY_INDEX_FEE,
     },
     ArchiveRelayEntry, SharedHistoryActionPage, SharedHistoryActionQuery,
-    SharedHistoryMigrationCensus, SharedHistoryScope,
+    SharedHistoryMigrationBundle, SharedHistoryMigrationCensus, SharedHistoryScope,
 };
 use catcoms_replication::chat::{ActionId, SignedAction};
 use catcoms_rt::RequestCancellation;
@@ -468,6 +468,19 @@ impl ServerStore {
             let scratch =
                 pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
             disk.advance_migration_census(key, &self._session, census, &scratch, require_current)
+        })
+    }
+
+    pub(in crate::store) fn reopen_shared_history_migration_bundle(
+        &self,
+        scope: SharedHistoryScope,
+        census: &SharedHistoryMigrationCensus,
+        ordinal: usize,
+    ) -> Result<SharedHistoryMigrationBundle, AppError> {
+        self.with_selected_shared_history_disk(scope, None, true, |disk, _, key, pool| {
+            let payment =
+                pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
+            disk.reopen_migration_bundle(key, &self._session, census, ordinal, payment)
         })
     }
 
