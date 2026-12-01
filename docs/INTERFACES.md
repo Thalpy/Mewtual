@@ -34,6 +34,11 @@ two seconds for the original UI to receive it. The row and key guards
 are released before it waits. If the confirmation expires, the original
 UI can refresh the member list to see the saved removal.
 
+The member list and Held posts check use the same two-second reply
+wait. The member list reflects the verified prefix read by that command.
+The Held posts reply reports the completed check. Waiting to show it
+issues no new requests and leaves the check's work deadline in place.
+
 A governing poll can receive no reply when the original warm runtime
 has no installed Head. After admitting the row, the native worker can
 omit blocking response work for that state. An omission provides no

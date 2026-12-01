@@ -62,6 +62,17 @@ Both removal cases and the shared reply lock test passed on Windows in
 231 seconds. The cause of the older Windows CI Busy result is still
 unconfirmed.
 
+At `368fd483`, a full Linux run returned Busy from the Held posts
+check, and a full Windows run returned Busy from the roster command.
+The command errors did not identify which stage refused. Both commands
+now retain successful results during the bounded reply wait. The
+review work keeps its original 60-second budget. Test diagnostics mark
+whether a refusal came from admission, work or reply publication.
+The Windows roster, Held posts and shared reply-lock tests passed in
+147 seconds. The roster delivered the original snapshot after the
+table was released. The held original survived reply expiry and a
+solo reopen.
+
 ## Native Text Chat V2 recovery under contention
 
 The hosted Windows 50-member run at `5c98cf68` enrolled 23 members.

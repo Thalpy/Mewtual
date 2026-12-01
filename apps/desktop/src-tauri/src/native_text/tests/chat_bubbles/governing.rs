@@ -202,28 +202,70 @@ async fn native_text_founder_checks_a_connected_holder_for_the_selected_removal(
         .await;
     assert_eq!(member_roster["reviewRemovals"], json!([]));
     let fresh_card = holder.share().await;
-    let review = |card: &Contact| json!({"expectedAdmission": admission, "contact": card.code});
+    let review = |card: &Contact| {
+        json!({
+            "server": founder_row["server"],
+            "expectedContext": founder_row["context"],
+            "expectedAdmission": admission,
+            "contact": card.code,
+        })
+    };
     refused(
         command_after_busy(
             &founder.window,
             &founder.queue,
             "check_native_chat_removed_posts",
             membership::BUSY,
-            json!({"server":founder_row["server"], "expectedContext":founder_row["context"],
-                "expectedAdmission":admission, "contact":prior_card.code}),
+            review(&prior_card),
         )
         .await,
     );
-    assert_eq!(
-        founder
-            .member_command(
-                "check_native_chat_removed_posts",
-                membership::BUSY,
-                review(&fresh_card)
-            )
-            .await,
-        json!({"complete":true, "held":1, "alreadyInHistory":0, "unavailable":0})
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.review_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut tasks = tokio::task::JoinSet::new();
+    let reply = command_after_busy_at(
+        &founder.window,
+        &founder.queue,
+        "check_native_chat_removed_posts",
+        membership::BUSY,
+        review(&fresh_card),
+        CommandCompletion::Reply(&mut tasks),
     );
+    // The review has a 60-second work deadline and a separate reply wait.
+    let response = timeout(Duration::from_secs(70), async {
+        let mut reply = std::pin::pin!(reply);
+        let table = tokio::select! {
+            _ = reply.as_mut() => panic!("the saved check escaped before its reply wait"),
+            table = async {
+                probe.ready.arrived.notified().await;
+                let table = state.servers.lock().await;
+                probe.ready.release.notify_one();
+                probe.waiting_for_table.notified().await;
+                table
+            } => table,
+        };
+        let response = reply.await;
+        drop(table);
+        response
+    })
+    .await
+    .expect("the held-post reply reaches its own bounded wait");
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    let tauri::ipc::InvokeResponse::Err(error) = response else {
+        panic!("the check reported success while the original table was held");
+    };
+    assert_eq!(
+        error.0,
+        json!("The check finished. Refresh Held posts to see any saved results.")
+    );
+    let expected = json!({"complete":true, "held":1, "alreadyInHistory":0, "unavailable":0});
+    assert_eq!(
+        *probe.body.lock().unwrap(),
+        Some(blake3::hash(expected.to_string().as_bytes()))
+    );
+    *state.native_text.review_reply_probe.lock().unwrap() = None;
     let check_held_page = async |founder: &Desktop| {
         let page = founder
             .row_command(

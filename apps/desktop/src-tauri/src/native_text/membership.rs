@@ -22,6 +22,9 @@ const MEMBERSHIP_REPLY_WAIT: Duration = Duration::from_secs(2);
 const CONTACT_REPLY_EXPIRED: &str = "Couldn't return the contact. Try sharing it again.";
 const CONNECT_REPLY_EXPIRED: &str = "The contact connected. The app couldn't show the result.";
 const REMOVE_REPLY_EXPIRED: &str = "The removal was saved. Refresh the member list to confirm.";
+const LIST_REPLY_EXPIRED: &str = "Couldn't show the member list. Refresh to try again.";
+const REVIEW_REPLY_EXPIRED: &str =
+    "The check finished. Refresh Held posts to see any saved results.";
 pub(super) const COMMANDS: &[&str] = &[
     "get_native_chat_members",
     "remove_native_chat_member",
@@ -168,7 +171,9 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Ok(value) => value,
             Err(error) => {
                 #[cfg(test)]
-                if error == BUSY && matches!(invoke.message.command(), SHARE | CONNECT) {
+                if error == BUSY
+                    && matches!(invoke.message.command(), SHARE | CONNECT | LIST | REVIEW)
+                {
                     eprintln!("{} was busy at native admission", invoke.message.command());
                 }
                 invoke.resolver.reject(error);
@@ -186,6 +191,14 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Operation::Share => Some(CONTACT_REPLY_EXPIRED),
             Operation::Connect(..) => Some(CONNECT_REPLY_EXPIRED),
             Operation::Remove(_) => Some(REMOVE_REPLY_EXPIRED),
+            Operation::List => Some(LIST_REPLY_EXPIRED),
+            Operation::Review { .. } => Some(REVIEW_REPLY_EXPIRED),
+            _ => None,
+        };
+        #[cfg(test)]
+        let read_command = match &operation {
+            Operation::List => Some(LIST),
+            Operation::Review { .. } => Some(REVIEW),
             _ => None,
         };
         #[cfg(test)]
@@ -198,6 +211,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 .unwrap()
                 .clone(),
             Operation::Remove(_) => state.native_text.remove_reply_probe.lock().unwrap().clone(),
+            Operation::List => state.native_text.list_reply_probe.lock().unwrap().clone(),
+            Operation::Review { .. } => {
+                state.native_text.review_reply_probe.lock().unwrap().clone()
+            }
             _ => None,
         };
         let result = perform(
@@ -209,6 +226,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             founder_gesture,
         )
         .await;
+        #[cfg(test)]
+        if let (Some(command), Err(BUSY)) = (read_command, &result) {
+            eprintln!("{command} was busy during its original membership work");
+        }
         let result = match (result, reply_expiry) {
             (Ok(body), Some(expired)) => {
                 #[cfg(test)]
@@ -216,14 +237,20 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     probe.record_body(body.0.as_bytes());
                     probe.ready.wait_once().await;
                 }
-                // Share keeps its signed snapshot. Connect and Remove
-                // have completed their effects. Wait for the original UI
-                // with no row, metadata or key guard held.
+                // The result already describes completed work. Wait for
+                // the original UI with no row, metadata or key guard held.
+                // Review performs no further requests in this reply wait.
                 let mut stop = source.negative();
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => Err(listing::STALE),
-                    _ = SystemClock.sleep(MEMBERSHIP_REPLY_WAIT) => Err(expired),
+                    _ = SystemClock.sleep(MEMBERSHIP_REPLY_WAIT) => {
+                        #[cfg(test)]
+                        if let Some(command) = read_command {
+                            eprintln!("{command} exhausted the completed reply wait");
+                        }
+                        Err(expired)
+                    },
                     result = async {
                         let commit = state.ui_session_commit.lock().await;
                         let store = state.store.lock().await;

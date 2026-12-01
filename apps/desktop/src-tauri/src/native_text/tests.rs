@@ -1865,14 +1865,43 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
             .unwrap(),
     );
     assert!(queue.lock().unwrap().is_empty());
-    let roster = command_value_after_busy(
+    let state = app.state::<AppState>();
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.list_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mut tasks = tokio::task::JoinSet::new();
+    let list = command_after_busy_at(
         &main,
         &queue,
         "get_native_chat_members",
         membership::BUSY,
         request.clone(),
-    )
-    .await;
+        CommandCompletion::Reply(&mut tasks),
+    );
+    let contend = async {
+        probe.ready.arrived.notified().await;
+        let table = state.servers.lock().await;
+        probe.ready.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (response, ()) = timeout(Duration::from_secs(15), async {
+        tokio::join!(list, contend)
+    })
+    .await
+    .expect("the original roster waits for the reply table");
+    while let Some(task) = tasks.join_next().await {
+        task.unwrap();
+    }
+    let tauri::ipc::InvokeResponse::Ok(tauri::ipc::InvokeResponseBody::Json(body)) = &response
+    else {
+        panic!("the selected roster must publish after the table is released");
+    };
+    assert_eq!(
+        *probe.body.lock().unwrap(),
+        Some(blake3::hash(body.as_bytes()))
+    );
+    *state.native_text.list_reply_probe.lock().unwrap() = None;
+    let roster = found_value(response);
     let [original] = roster["members"].as_array().unwrap().as_slice() else {
         panic!("selected genesis has one original founder");
     };
@@ -1886,7 +1915,6 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
 
     let stale = invite_command(&main, "get_native_chat_members", request.clone());
     let worker = run(&queue);
-    let state = app.state::<AppState>();
     let _close = register_vault_close(&state).await.unwrap();
     worker.await;
     refused(stale.await.unwrap());
