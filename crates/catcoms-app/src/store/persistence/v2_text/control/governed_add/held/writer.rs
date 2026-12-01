@@ -261,12 +261,12 @@ impl PreparedGovernedAddFence {
     ) -> Result<Self, AppError> {
         selected_head::next_supported_epoch(installed.1.epoch)?;
         source.require_original_negative(store)?;
-        let original = Box::new(HeldColdFounderAdd::capture(
+        let original = Box::new(HeldColdFounderAdd::capture_warm_add_parent(
             store,
             source.source(),
             *seed.head_data().context.spec_data().pin.as_bytes(),
+            installed,
         )?);
-        original.require_installed_parent(source.source(), installed.0, installed.1)?;
         Self::prepare_bound(
             store,
             source,

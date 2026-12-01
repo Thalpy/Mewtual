@@ -64,6 +64,26 @@ unconfirmed.
 
 ## Native Text Chat V2 recovery under contention
 
+The hosted Windows 50-member run at `5c98cf68` enrolled 23 members.
+For the next Join, the first connected request expired during Add
+reservation. Its exact retry selected the original Welcome. The client's
+Net actor observed the reply 251 milliseconds after the connected deadline.
+The warm founder now reproves the complete selected parent before and
+after archive replay. Each replay step still checks the original mount,
+target directory and exact archive. This removes repeated namespace reads
+for each predecessor. The connected deadlines are the same.
+[Windows admission trace](https://github.com/Thalpy/Mewtual/actions/runs/46603203723/job/142489339667)
+
+A focused Windows test replaced the held seed with a file containing the
+same bytes after replay on the third warm Add. The founder refused before
+creating a successor and kept the original Head. Restoring the held seed
+let the exact request finish. The case passed in 17 seconds.
+
+The Linux run at `5c98cf68` verified all 50 members,
+recovered every missing signed operation through the reopened holders,
+and checked both complete archives after solo reopen. It took 271 seconds.
+[Linux 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46603203159)
+
 The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
 standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and

@@ -276,21 +276,35 @@ enum IndexedRelayFixture {
 
 #[test]
 fn mounted_founder_reopens_at_the_governing_epoch_limit() {
+    run_founder_membership_fixture(FounderMembershipCase::EpochLimit);
+}
+
+#[test]
+fn mounted_founder_reproves_the_original_seed_after_warm_add_replay() {
+    run_founder_membership_fixture(FounderMembershipCase::LateSeedReplacement);
+}
+
+enum FounderMembershipCase {
+    EpochLimit,
+    LateSeedReplacement,
+}
+
+fn run_founder_membership_fixture(case: FounderMembershipCase) {
     std::thread::Builder::new()
         .stack_size(8 * 1024 * 1024)
-        .spawn(|| {
+        .spawn(move || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .unwrap()
-                .block_on(founder_epoch_limit_fixture());
+                .block_on(founder_membership_fixture(case));
         })
         .unwrap()
         .join()
         .unwrap();
 }
 
-async fn founder_epoch_limit_fixture() {
+async fn founder_membership_fixture(case: FounderMembershipCase) {
     use super::super::super::tests::selected_joined;
     use crate::store::critical_namespaces::native_registry::preparation::tests::{
         current_policy, SECRET,
@@ -319,8 +333,7 @@ async fn founder_epoch_limit_fixture() {
         )
     };
 
-    let add = |index: u8| {
-        let before = capture().governed_roster(&caller).unwrap();
+    let request = |index: u8| {
         let invite = capture()
             .finish()
             .unwrap()
@@ -328,7 +341,7 @@ async fn founder_epoch_limit_fixture() {
             .unwrap();
         let packet =
             crate::store::NativeTextInvitePacketData::decode(invite.packet_bytes_data()).unwrap();
-        let request = PreparedV2JoinRequest::prepare(
+        PreparedV2JoinRequest::prepare(
             catcoms_mls::MlsDevice::generate().unwrap(),
             &packet.binding().spec_data().anchor,
             packet.binding(),
@@ -336,7 +349,11 @@ async fn founder_epoch_limit_fixture() {
             invite.expires_at_ms() - 1,
             DirectJoinLimits::new(512 * 1024, 512 * 1024, 64 * 1024).unwrap(),
         )
-        .unwrap();
+        .unwrap()
+    };
+    let add = |index: u8| {
+        let before = capture().governed_roster(&caller).unwrap();
+        let request = request(index);
         capture()
             .accept_join_request(request.request_bytes_data(), &caller)
             .unwrap_or_else(|error| panic!("native Add {index} failed: {error:?}"));
@@ -354,6 +371,60 @@ async fn founder_epoch_limit_fixture() {
         assert!(joined.next().is_none());
         admission
     };
+
+    if matches!(case, FounderMembershipCase::LateSeedReplacement) {
+        use crate::store::persistence::v2_text::HeldColdFounderAdd;
+
+        add(1);
+        add(2);
+        let request = request(3);
+        let seed = only_named(dir.path(), "text.seed");
+        let parked = seed.with_extension("original-warm-parent");
+        let head = seed.with_file_name("head.bin");
+        let names = || {
+            std::fs::read_dir(head.parent().unwrap())
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<std::collections::BTreeSet<_>>()
+        };
+        let before_names = names();
+        let before_head = std::fs::read(&head).unwrap();
+        HeldColdFounderAdd::after_warm_parent_replay_for_test(Box::new({
+            let seed = seed.clone();
+            let parked = parked.clone();
+            move || {
+                std::fs::rename(&seed, &parked).unwrap();
+                std::fs::copy(&parked, &seed).unwrap();
+            }
+        }));
+        let refused = capture().accept_join_request(request.request_bytes_data(), &caller);
+        assert!(parked.is_file(), "the warm replay reached its final check");
+        assert_eq!(
+            std::fs::read(&seed).unwrap(),
+            std::fs::read(&parked).unwrap()
+        );
+        std::fs::remove_file(&seed).unwrap();
+        std::fs::rename(&parked, &seed).unwrap();
+        assert!(
+            refused.is_err(),
+            "the final proof requires the original file"
+        );
+        assert_eq!(std::fs::read(&head).unwrap(), before_head);
+        assert_eq!(
+            names(),
+            before_names,
+            "no successor transaction was created"
+        );
+        capture()
+            .accept_join_request(request.request_bytes_data(), &caller)
+            .expect("the exact Join succeeds after restoring the original seed");
+        assert_ne!(std::fs::read(&head).unwrap(), before_head);
+        assert_eq!(
+            capture().governed_roster(&caller).unwrap().members().len(),
+            4
+        );
+        return;
+    }
 
     let limit = MAX_V2_GOVERNING_JOIN_STEPS as u64;
     for index in 1..=(limit as u8 - 4) / 2 {

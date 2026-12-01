@@ -123,6 +123,7 @@ impl HeldColdFounderAdd {
             source,
             pin,
             ColdSuccessorRead::ReservedMembership(digest),
+            MembershipReplayChecks::Full,
         )?;
         if observed.id != selected.files.head.id {
             return Err(refused());

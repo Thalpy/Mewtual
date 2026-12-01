@@ -144,6 +144,12 @@ reuses the original response. Rejecting a different request still requires
 the original nonce fence. Network delivery and the joined native owner
 remain required for production.
 
+On the warm founder, later Add validates the selected Head and its
+original source files before and after replaying the governing archive.
+Each step checks the original mount and target directory and authenticates
+its archive. The final proof must also match the earlier warm receipt
+before the Add can reserve its own journal or enter MLS.
+
 The response carries a bounded public proof of the original genesis and
 first Add. The joiner compares it with the accepted anchor and replays the
 exact Admission and state before opening Welcome. A truncated or unrelated

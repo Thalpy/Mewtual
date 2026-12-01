@@ -1341,7 +1341,35 @@ impl HeldColdFounderAdd {
         source: &RetainedBootstrapSourceData,
         pin_id: [u8; 32],
     ) -> Result<Self, AppError> {
-        Self::capture_selected_membership(store, source, pin_id, ColdSuccessorRead::Absent)
+        Self::capture_selected_membership(
+            store,
+            source,
+            pin_id,
+            ColdSuccessorRead::Absent,
+            MembershipReplayChecks::Full,
+        )
+    }
+
+    pub(in crate::store::persistence::v2_text) fn capture_warm_add_parent(
+        store: &ServerStore,
+        source: &RetainedBootstrapSourceData,
+        pin_id: [u8; 32],
+        (head, installed): (TextHeadIdData, V2InstalledFounderAddData),
+    ) -> Result<Self, AppError> {
+        let parent = Self::capture_selected_membership(
+            store,
+            source,
+            pin_id,
+            ColdSuccessorRead::Absent,
+            MembershipReplayChecks::WarmAddParent,
+        )?;
+        parent.require_installed_parent(source, head, installed)?;
+        Ok(parent)
+    }
+
+    #[cfg(test)]
+    pub(in crate::store) fn after_warm_parent_replay_for_test(hook: Box<dyn FnOnce()>) {
+        AFTER_WARM_PARENT_REPLAY.with(|slot| assert!(slot.replace(Some(hook)).is_none()));
     }
 
     // A complete physical proof of the selected predecessor. The startup
@@ -1351,6 +1379,7 @@ impl HeldColdFounderAdd {
         source: &RetainedBootstrapSourceData,
         pin_id: [u8; 32],
         successor: ColdSuccessorRead,
+        checks: MembershipReplayChecks,
     ) -> Result<Self, AppError> {
         const BYTES: usize = 6 * (MAX_BYTES + 1)
             + 12 * MAX_TEXT_PATH
@@ -1374,10 +1403,10 @@ impl HeldColdFounderAdd {
             image: data.image_data(),
         };
         let opened = OpenedColdFounderOrigin::capture(store, source, pin_id, &public)?;
-        let (mut retained, key, plain) = (opened.retained, opened.key, opened.plain);
+        let (key, plain) = (opened.key, opened.plain);
         let promotion = parse_data(&plain)?;
         let context = &promotion.context;
-        let (target, _, _) = source.original_target_data();
+        let (target, directory, directory_id) = source.original_target_data();
 
         let head = read_control(&fixed_child(target, "head.bin")?, selected_head::FRAME_LEN)?;
         let selected = selected_head::GovernedHeadData::open_governed_data(&key, &head.frame)?;
@@ -1402,31 +1431,57 @@ impl HeldColdFounderAdd {
             MAX_BYTES,
             &mut Some(Zeroizing::new(Vec::with_capacity(MAX_BYTES + 1))),
         )?;
-        let (recovered, chain_fee) = if selected.transition.epoch == 1 {
-            let first = authenticate_selected(&key, &head.frame, &archive.frame, context, &public)?;
+        let mut files = ColdFounderFiles {
+            origin: opened.retained,
+            head,
+            archive_path,
+            archive,
+            selected,
+        };
+        let (recovered, chain_fee) = if files.selected.transition.epoch == 1 {
+            let first = authenticate_selected(
+                &key,
+                &files.head.frame,
+                &files.archive.frame,
+                context,
+                &public,
+            )?;
             (ColdRecoveredArchive::First(first), None)
         } else {
             let fee = pool.try_reserve(RecoveredArchiveChain::invoice_bytes())?;
+            if matches!(checks, MembershipReplayChecks::WarmAddParent) {
+                files.require_current_with_successor(store, source, successor)?;
+            }
             let chain = RecoveredArchiveChain::capture(
                 &key,
                 target,
-                &head.frame,
-                &archive.frame,
+                &files.head.frame,
+                &files.archive.frame,
                 (context, original_head, original_archive),
                 &public,
-                || retained.require_current(store, source),
+                || match checks {
+                    MembershipReplayChecks::Full => files.origin.require_current(store, source),
+                    MembershipReplayChecks::WarmAddParent => {
+                        // Each replay step already checks the exact archive
+                        // name and authenticated contents. Keep checking the
+                        // original source and target here. The full origin
+                        // and selected-parent proofs bracket the scan.
+                        source.require_original_negative(store)?;
+                        require_directory_name(target, directory, directory_id)
+                    }
+                },
             )?;
+            #[cfg(test)]
+            if matches!(checks, MembershipReplayChecks::WarmAddParent) {
+                if let Some(hook) = AFTER_WARM_PARENT_REPLAY.with(|slot| slot.borrow_mut().take()) {
+                    hook();
+                }
+            }
             (ColdRecoveredArchive::Later(chain), Some(fee))
         };
         let mut result = Self {
             core: None,
-            files: ColdFounderFiles {
-                origin: retained,
-                head,
-                archive_path,
-                archive,
-                selected,
-            },
+            files,
             recovered,
             _lease: lease,
             _chain_fee: chain_fee,
@@ -1638,6 +1693,17 @@ impl ColdFounderFiles {
         )?;
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+enum MembershipReplayChecks {
+    Full,
+    WarmAddParent,
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static AFTER_WARM_PARENT_REPLAY: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 impl ColdFounderOrigin {

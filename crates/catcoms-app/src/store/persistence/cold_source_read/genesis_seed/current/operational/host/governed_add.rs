@@ -134,14 +134,16 @@ impl PendingGovernedAdd {
         fee.validate(pool, bytes)?;
         let sdk = prepare_sdk_admission(store)?;
         let fence = if let Some((installed, fetch_verifier)) = installed {
-            PreparedGovernedAddFence::prepare_later(
-                store,
-                owner.source(),
-                selected,
-                packet,
-                (installed, fetch_verifier),
-                rng,
-            )?
+            observe_governed_add("prepare warm Add parent", || {
+                PreparedGovernedAddFence::prepare_later(
+                    store,
+                    owner.source(),
+                    selected,
+                    packet,
+                    (installed, fetch_verifier),
+                    rng,
+                )
+            })?
         } else {
             PreparedGovernedAddFence::prepare(store, owner.source(), selected, packet, rng)?
         };

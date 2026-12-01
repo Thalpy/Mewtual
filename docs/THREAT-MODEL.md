@@ -8045,3 +8045,10 @@ link to one another before publication. A restart never retries the signer
 after an incomplete attempt. The desktop keeps the original runtime loan
 until the final row, vault and UI session checks. Fresh cold membership
 admission still requires a separate governed Add.
+
+For a later Add on the warm founder, full named-file and mounted-origin
+checks bracket read-only replay of the selected governing archive. Every
+step requires the original source and target directory, and verifies the
+exact archive data. A replacement seed, pin, Head or archive still
+causes refusal before a new reservation can be covered. Cold startup
+and recovery keep their separate full checks during replay.
