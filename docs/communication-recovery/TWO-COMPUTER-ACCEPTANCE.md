@@ -8,7 +8,8 @@ behavior. This checklist is a test plan, not a release or activation approval.
 
 Use disposable accounts and a test server. Record the exact commit and binary hash on each
 computer, OS/WebView versions, network type, enabled protocol mode, and UTC start/end times.
-Keep the same binary on both computers for the initial run. Retain diagnostics locally;
+Use builds from the same commit and with the same protocol settings for the initial run.
+Use the same binary on hosts with matching platforms. Retain diagnostics locally;
 review them for private addresses, identities and message content before sharing them.
 
 Two computers can establish an endpoint-to-endpoint baseline across separate networks. They
@@ -21,7 +22,7 @@ diagram, a failed direct dial, or a selected candidate label alone.
 
 - The chosen head has matching complete root, native and frontend results, static/build
   checks and adversarial review. Record failures and dependency advisories without waivers.
-- For V2 cases, production App setup/cleanup, native-authorized SDP/ICE, actual RTC adoption,
+- For voice V2 cases, production App setup/cleanup, native-authorized SDP/ICE, actual RTC adoption,
   microphone tracks and immutable legacy exclusion must exist. A test-only broker script or
   the contract call driver does not satisfy this condition. Do not manually turn on the
   production switch to bypass missing implementation.

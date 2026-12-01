@@ -47,6 +47,12 @@ the combined revision are still required. Chat V2 remains disabled.
 
 ## Native Text Chat V2 recovery under contention
 
+At `cca6cbda` the Linux 50-member TCP run verified the signed common
+parent before partitioning, isolated both sets of writes and recovered all
+missing operations through the approved holders. Both holders verified
+their full archives after reopening alone.
+[Linux native 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46581594682)
+
 On Windows at `cca6cbda`, 18 joined rows selected the signed common
 parent within the bound. The first member authenticated and stored the
 same original 2.218 seconds after its cutoff. The test reached this
@@ -546,12 +552,13 @@ separately. It records no contact details.
 
 ## Native Text V2 recovery after gossip loss
 
-A joined worker can use the latest signed gossip publisher from a dropped
-frame to move an already eligible own-outbox inventory turn forward. The
-publisher must already appear among the current history contacts. The hint
-expires after 30 seconds and cannot advance a retry, interrupt a paid page,
-change exact replay priority or make a new route eligible. A normal
-discovery turn follows every jump in the queue. The real TCP regression
+A joined worker tracks distinct authenticated gossip publishers from dropped
+frames in arrival order. It can move the oldest eligible publisher's
+own-outbox inventory turn forward. Repeat hints keep their original place.
+An aged hint is pruned after 30 seconds if its publisher is absent from the
+current contacts. The ordinary sweep handles work beyond the queue bound.
+The usual approval, backoff, paid-page and exact-replay rules apply.
+A normal discovery turn follows a nominated turn. The real TCP regression
 filled the native inbox, observed the publisher hint and then read the
 unchanged queued frame. The Windows scale run at `a8adc3b8` enrolled all
 20 members, then one member archived an offline Edit 3.5 seconds after
