@@ -178,6 +178,10 @@ its own slot. A checked reply's local window starts at wire receipt.
 The founder rechecks the live author Admission and original
 signature and selects durable ancestry before committing the original.
 
+Native member gossip keeps up to eight frames in its original inbox.
+Each frame pays for its retained bytes and a record through the shared
+driver and process delivery budgets. A full inbox or budget still leaves
+recovery work for the original receiver.
 On a native gossip drop the original joined worker retains bounded
 scheduling hints for distinct authenticated transport publishers.
 The publisher may differ from the signed message author. Repeated hints

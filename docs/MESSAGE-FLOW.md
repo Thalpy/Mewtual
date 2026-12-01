@@ -21,6 +21,8 @@ and active ancestry cutoff. A timely reply gets one local replay
 window of up to 15 seconds from receipt, capped by that ancestry.
 The single inventory task also keeps its row queue position
 until its bounded admission period ends or a continuation page retires.
+The native receiver can queue eight ciphertext frames while it verifies
+and saves a message. Each frame keeps its existing delivery budget charge.
 When several publishers lose live delivery on one row, bounded distinct
 hints keep the oldest eligible publisher's own-outbox turn. Repeated
 losses from one publisher keep its place. An unavailable publisher

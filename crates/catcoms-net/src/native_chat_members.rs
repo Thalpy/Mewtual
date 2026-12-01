@@ -14,6 +14,10 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 
 use crate::{event_dispatch, Command};
 
+// Let a small burst queue behind a receiver verifying and saving a frame.
+// Every queued frame still pays for its bytes and record in the shared budget.
+const INBOX_SLOTS: usize = 8;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeChatMemberGossipError {
     #[error("the original gossip receiver is busy")]
@@ -64,7 +68,7 @@ impl NativeChatMemberIngress {
             scope,
             slot: self.slot,
         });
-        let (sender, receiver) = mpsc::channel(1);
+        let (sender, receiver) = mpsc::channel(INBOX_SLOTS);
         let (loss, loss_receiver) = watch::channel(None);
         let (reply, opened) = oneshot::channel();
         let registration = Registration {
@@ -373,13 +377,19 @@ mod tests {
                 current_frame.current_data(),
                 Some((&topic, sender.local_peer(), sent.as_slice()))
             );
-            // Wait for the first real TCP gossip frame to occupy the
-            // capacity-one inbox, then leave it there for the second.
-            let queued = send(400).await;
-            while current.receiver.is_empty() {
-                tokio::task::yield_now().await;
+            // Fill the actual TCP inbox without draining it. A burst up
+            // to the slot limit must arrive in order, and the next frame
+            // must leave a recovery hint without replacing any of them.
+            let mut queued = Vec::with_capacity(INBOX_SLOTS);
+            for slot in 0..INBOX_SLOTS {
+                let first = 400 + u16::try_from(slot).unwrap() * 200;
+                queued.push(send(first).await);
+                while current.receiver.len() < queued.len() {
+                    tokio::task::yield_now().await;
+                }
             }
-            send(600).await;
+            assert!(!current.loss.has_changed().unwrap());
+            send(400 + u16::try_from(INBOX_SLOTS).unwrap() * 200).await;
             while !current.loss.has_changed().unwrap() {
                 tokio::task::yield_now().await;
             }
@@ -387,14 +397,16 @@ mod tests {
                 current.next().await,
                 Some(NativeChatMemberGossipEvent::RecoveryNeeded(Some(peer))) if peer == sender.local_peer()
             ));
-            let Some(NativeChatMemberGossipEvent::Frame(still_queued)) = current.next().await
-            else {
-                panic!("the scheduling hint replaced the queued original");
-            };
-            assert_eq!(
-                still_queued.current_data(),
-                Some((&topic, sender.local_peer(), queued.as_slice()))
-            );
+            for bytes in queued {
+                let Some(NativeChatMemberGossipEvent::Frame(still_queued)) = current.next().await
+                else {
+                    panic!("the scheduling hint replaced a queued original");
+                };
+                assert_eq!(
+                    still_queued.current_data(),
+                    Some((&topic, sender.local_peer(), bytes.as_slice()))
+                );
+            }
             assert!(original_frame.current_data().is_none());
             drop(current);
             assert!(current_frame.current_data().is_none());

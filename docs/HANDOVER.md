@@ -47,6 +47,16 @@ the combined revision are still required. Chat V2 remains disabled.
 
 ## Native Text Chat V2 recovery under contention
 
+The local Windows 50-member run at `368fd483` enrolled all members and
+verified the governing history and signed common parent. During the
+partition one holder observed a loss hint from the publisher shortly
+after an Edit was sent. Other members archived the Edit. The holder
+opened the checked own-outbox page with 1.125 seconds left in the
+original window. The covered Create took a local proof turn and the
+Edit missed the check. The native inbox now accepts eight frames
+during a burst. Each frame keeps its existing byte and record charge.
+The test deadline and recovery fallback are unchanged.
+
 At `cca6cbda` the Linux 50-member TCP run verified the signed common
 parent before partitioning, isolated both sets of writes and recovered all
 missing operations through the approved holders. Both holders verified
