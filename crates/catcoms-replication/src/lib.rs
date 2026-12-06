@@ -25,18 +25,89 @@ mod catchup_index;
 pub mod chat;
 pub mod checkpoint;
 pub mod doc;
+pub mod document_fields;
 pub mod epoch;
 pub mod history_inspection;
 pub mod op;
 pub mod registry;
 pub mod registry_epoch;
 pub mod studio;
+/// Documents from the original workspace that can be mounted on a V2 group.
+/// Keep the list closed; channel chat and registry records have different
+/// authorization, wire and persistence rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkspaceDocument {
+    Wiki,
+    Calendar,
+    Announcements,
+    Files,
+}
+impl WorkspaceDocument {
+    /// A peer cannot use the workspace subscription to request chat, governance or Studio keys.
+    pub const REPLICATED: [Self; 4] =
+        [Self::Wiki, Self::Calendar, Self::Announcements, Self::Files];
+
+    /// Index into per-document delivery cursors and paid journal caches.
+    pub fn index(self) -> usize {
+        match self {
+            Self::Wiki => 0,
+            Self::Calendar => 1,
+            Self::Announcements => 2,
+            Self::Files => 3,
+        }
+    }
+
+    pub fn from_doc_type(doc_type: catcoms_wire::DocType) -> Option<Self> {
+        Self::REPLICATED
+            .into_iter()
+            .find(|kind| kind.doc_type() == doc_type)
+    }
+
+    pub fn doc_type(self) -> catcoms_wire::DocType {
+        match self {
+            Self::Files => catcoms_wire::DocType::FileIndex,
+            Self::Wiki => catcoms_wire::DocType::Wiki,
+            Self::Announcements => catcoms_wire::DocType::Status,
+            Self::Calendar => catcoms_wire::DocType::Calendar,
+        }
+    }
+    pub fn origin(self, group: &[u8], profile: &[u8; 32]) -> String {
+        match self {
+            Self::Wiki => wiki::workspace_origin(group, profile),
+            kind => {
+                let domain = match kind {
+                    Self::Calendar => "mewtual/workspace/calendar/origin/v1",
+                    Self::Announcements => "mewtual/workspace/announcements/origin/v1",
+                    Self::Files => "mewtual/workspace/file-index/origin/v1",
+                    Self::Wiki => unreachable!(),
+                };
+                let mut hash = blake3::Hasher::new_derive_key(domain);
+                hash.update(profile)
+                    .update(group)
+                    .finalize()
+                    .to_hex()
+                    .to_string()
+            }
+        }
+    }
+}
+
+pub mod announcements;
+pub mod calendar;
+pub mod file_index;
+pub mod wiki;
 
 use thiserror::Error;
 
 pub use authority::{CapturedOwnerAuthority, OwnerAuthority};
 pub use checkpoint::{CheckpointOrigin, CheckpointSeed, VerifiedCheckpoint, MAX_CHECKPOINT_BYTES};
 pub use doc::{AppliedOp, EncryptedDoc, MAX_DELIVERY_TARGETS};
+pub use doc::{AuthenticatedEdit, WikiReviewClock, WitnessedWorkspaceEdit};
+pub use doc::{
+    MemberCalendarEdit, MemberFileFields, MemberPost, MemberReaction, ReactionFields,
+    VerifiedFounderWorkspace, VerifiedMemberFile,
+};
+pub use doc::{MemberWikiSave, WikiBodyFields, MAX_WORKSPACE_BODY_BYTES};
 pub use epoch::{
     conflicting_receipt_pair, epoch_id, epoch_zero_id, tenure_id, Admission, AdmittedOperation,
     CloseRecord, ClosureStats, DomainOp, EpochGate, EpochPhase, InheritedCheckpoint, IntentLedger,

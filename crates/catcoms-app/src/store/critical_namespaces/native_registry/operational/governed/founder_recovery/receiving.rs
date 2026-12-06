@@ -208,6 +208,107 @@ impl NativeTextColdFounderSource {
         Ok(reply)
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn pull_workspace_page(
+        &mut self,
+        channel: u128,
+        turn:crate::store::persistence::v2_member_transport::founder_history::workspace_pull::PullTurn<'_>,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::persistence::v2_member_transport::FounderReceiveOutcome, AppError>
+    {
+        self.restore_first_add(caller)?;
+        let (mount, fee) = self.work.recovered_founder_resources(turn.charge())?;
+        let lane = self.runtime_dependency_lane()?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let provider = self
+            .sdk
+            .as_ref()
+            .ok_or_else(refused)?
+            .select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let done = turn
+            .run(provider, verifier, &lane, caller, fee, rng)
+            .map_err(receive_refusal)?;
+        self.restore_first_add(caller)?;
+        Ok(done)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn serve_workspace_studio(
+        &mut self,
+        channel: u128,
+        turn:crate::store::persistence::v2_member_transport::founder_history::workspace_studio::StudioTurn<'_>,
+        grants: &FounderHistoryProvider,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::persistence::v2_member_transport::FounderReceiveOutcome, AppError>
+    {
+        if !self
+            .runtime_dependency_lane()?
+            .owns_studio_page(turn.incoming())
+        {
+            return Err(refused());
+        }
+        self.restore_first_add(caller)?;
+        let (mount, fee) = self.work.recovered_founder_resources(turn.charge())?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let provider = self
+            .sdk
+            .as_ref()
+            .ok_or_else(refused)?
+            .select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let done = turn
+            .run(provider, verifier, grants, fee, rng)
+            .map_err(receive_refusal)?;
+        self.restore_first_add(caller)?;
+        Ok(done)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn serve_workspace_file(
+        &mut self,
+        channel: u128,
+        turn:crate::store::persistence::v2_member_transport::founder_history::workspace_files::PageTurn<'_>,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::persistence::v2_member_transport::FounderReceiveOutcome, AppError>
+    {
+        use crate::store::persistence::{
+            v2_member_transport::founder_history::workspace_files, workspace_wiki::WikiBinding,
+        };
+        if !self
+            .runtime_dependency_lane()?
+            .owns_file_page(turn.incoming)
+        {
+            return Err(refused());
+        }
+        self.restore_first_add(caller)?;
+        let (mount, fee) = self
+            .work
+            .recovered_founder_resources(workspace_files::REPLY_BYTES)?;
+        let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let original = self.source.data().genesis_public_data();
+        let profile = original.profile_data();
+        let binding = WikiBinding::new(
+            &profile.spec().group,
+            profile.id().as_bytes(),
+            original.admission_data().id().as_bytes(),
+            &profile.spec().founder,
+        )?
+        .for_document(catcoms_replication::WorkspaceDocument::Files)
+        .for_founder();
+        let provider = self
+            .sdk
+            .as_ref()
+            .ok_or_else(refused)?
+            .select_member_dependency_access(verifier, channel, self.local.0, mount)?;
+        let result =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    workspace_files::serve(provider, verifier, turn, (store, binding), fee, rng)
+                        .map_err(receive_refusal)
+                })?;
+        self.restore_first_add(caller)?;
+        Ok(result)
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn prepare_own_history_reply(
         &mut self,
         channel: u128,
@@ -220,9 +321,19 @@ impl NativeTextColdFounderSource {
             return Err(refused());
         }
         self.restore_first_add(caller)?;
-        let (mount, fee) = self
-            .work
-            .recovered_founder_resources(FOUNDER_DISCOVERY_REPLY_FEE)?;
+        let copy = crate::store::persistence::v2_member_transport::founder_history::is_author_copy(
+            incoming,
+        );
+        let scope = if copy {
+            Some(self.history_scope(channel)?)
+        } else {
+            None
+        };
+        let (mount, fee) = self.work.recovered_founder_resources(if copy {
+            FOUNDER_DEPENDENCY_REPLY_FEE
+        } else {
+            FOUNDER_DISCOVERY_REPLY_FEE
+        })?;
         let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
         let provider = self
             .sdk
@@ -239,6 +350,10 @@ impl NativeTextColdFounderSource {
         let reply =
             self.work
                 .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    if let Some(scope) = scope {
+                        return crate::store::persistence::v2_member_transport::founder_history::author_copy_reply(provider,
+                            verifier, (incoming, session), (store, scope), fee, rng).map_err(receive_refusal);
+                    }
                     prepare_outbox_inventory_reply(
                         provider,
                         verifier,
@@ -354,11 +469,40 @@ impl NativeTextColdFounderSource {
         ),
         AppError,
     > {
+        let (route, observation, fee) = self.prepare_subscription_for(channel, caller, false)?;
+        Ok((route.topic, observation, fee))
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn prepare_subscription_for(
+        &mut self,
+        channel: u128,
+        caller: &RequestCancellation,
+        workspace: bool,
+    ) -> Result<
+        (
+            catcoms_sync::owner_v2::SubscriptionRoute,
+            V2MemberPublicationObservation,
+            CatalogReadReservation,
+        ),
+        AppError,
+    > {
         self.restore_first_add(caller)?;
-        let (mount, fee) = self.work.recovered_founder_resources(INGRESS_FEE)?;
+        let (mount, fee) = self.work.recovered_founder_resources(
+            INGRESS_FEE
+                + if workspace {
+                    catcoms_net::MEMBER_DISCOVERY_RESERVATION
+                } else {
+                    0
+                },
+        )?;
         let (verifier, _) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
         let sdk = self.sdk.as_ref().ok_or_else(refused)?;
-        let (topic, observation) = sdk.prepare_member_topic(verifier, channel, mount)?;
+        let (topic, observation) = if workspace {
+            sdk.prepare_workspace_route(verifier, channel, mount)?
+        } else {
+            let (topic, observation) = sdk.prepare_member_topic(verifier, channel, mount)?;
+            (topic.into(), observation)
+        };
         self.restore_first_add(caller)?;
         Ok((topic, observation, fee))
     }

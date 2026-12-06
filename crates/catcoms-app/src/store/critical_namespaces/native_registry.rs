@@ -28,7 +28,6 @@ pub(in crate::store) mod preparation;
 pub use lifecycle::joined::NativeTextJoinedRegistryRowData;
 #[cfg(any(windows, target_os = "linux"))]
 pub(in crate::store) use lifecycle::preparation::local_departure::OriginalDepartureRegistry;
-pub use operational::NativeTextFounderDependencyProvider;
 pub use operational::NativeTextInvitePublication;
 pub use operational::NativeTextJoinedRequestPreparation;
 pub use operational::NativeTextJoinedRowSelection;
@@ -69,6 +68,7 @@ pub use operational::{
     NativeTextColdFounderSource, NativeTextFounderReviewExchange, NativeTextFounderReviewPage,
     NativeTextFounderReviewReply, NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
 };
+pub use operational::{NativeTextFounderDependencyProvider, NativeWorkspaceFileProvider};
 pub use operational::{
     NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
     NativeTextJoinedContactApprovalProof, NativeTextJoinedContactConsent,

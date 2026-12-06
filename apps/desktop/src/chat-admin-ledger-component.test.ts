@@ -89,7 +89,7 @@ test("a valid different signer with a colliding fingerprint cannot inherit a ros
   const app = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
   const start = app.indexOf("  function nameOfIdentity("), end = app.indexOf("  function colorOfIdentity(", start);
   assert.ok(start >= 0 && end > start);
-  const nameOfIdentity = new Function("roster", "nameOf", "identityLabel", "rosterSharedIds",
+  const nameOfIdentity = new Function("selectedMembers", "nameOf", "identityLabel", "rosterSharedIds",
     ts.transpile(app.slice(start, end), {target: ts.ScriptTarget.ES2022}) + ";return nameOfIdentity;")(
       roster, () => "Trusted owner", identityLabel, sharedFingerprints(roster));
   f.page.rows[0].authorId = other;

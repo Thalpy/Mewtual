@@ -19,6 +19,8 @@ test("actual restore sequences first native read before retry and preserves empt
   const f=new Function("decodeRestoredChatSession","createStudioExit","gate","calls",`
     let locked=true,windowCloseInFlight=false,servers=[],chatBackend=null,uiStateLoadGeneration=0,startTab="join",uiSessionRetired=false,nativeRejoinRequired=false;
     let studioNavigation=0,view="chat",studioHasWork=null,studioClaimNavigation=null,studioSave=null;
+    // Invite input is outside this restore fixture. Its lifecycle is exercised in native-text-app.test.ts.
+    const clearJoinForm=()=>{};
     ${actualExit}
     const callMappingSession={claimController(){calls.push("legacy-call");}},toast=()=>{},sessionStorage={removeItem(){}};
     async function loadUiContinuity(){};
@@ -39,7 +41,7 @@ test("actual restore sequences first native read before retry and preserves empt
 test("actual removed-vault restore makes no chat or continuity request", () => {
   const inspect = new Function("decodeRestoredChatSession", `
     let locked=true,windowCloseInFlight=false,servers=[],chatBackend=null,uiStateLoadGeneration=0,startTab="join",uiSessionRetired=false,nativeRejoinRequired=false,uiStateReady=false;
-    const sessionStorage={removeItem(){}};
+    const clearJoinForm=()=>{}, sessionStorage={removeItem(){}};
     ${production("restoreReloaded")}
     const restored=restoreReloaded({backend:"text-v2",servers:[],recovery:"removed"});
     return {restored,locked,uiStateReady,nativeRejoinRequired,servers,generation:uiStateLoadGeneration};
@@ -73,24 +75,75 @@ test("the actual rejoin form scopes the approved host and discards a late checkp
 });
 
 test("actual Native startup actions and keyboard navigation cannot enter Legacy joining or DMs",async()=>{
- const f=new Function(`let chatBackend="text-v2",startTab="found";
+ const f=new Function(`let chatBackend="text-v2",startTab="found",activeServerId=null;
    ${["join","applyJoinReply","newDm","addFriend","openNewDm","openAddFriend","enterDmHome","openInbox","startTabArrows","addChannel","channelMenu"].map(production).join("\n")}
    return async()=>{await join();await applyJoinReply();await newDm();await addFriend();await addChannel();if(channelMenu({id:"1",name:"general"}).length)throw new Error("Legacy channel menu");openNewDm();openAddFriend();enterDmHome();openInbox();startTabArrows({key:"ArrowLeft"});return startTab;};
  `)();
  assert.equal(await f(),"found");
  assert.ok(source.includes('chatBackend === "text-v2" && (servers.length === 0 || showAdd)'));
 });
+test("V2 Inbox and news shortcuts cannot dispatch legacy News reads",async()=>{
+ const run=new Function(`let chatBackend="text-v2",activeServerId=1,locked=false,uiStateReady=true,nativeSelectedRemoved=false;
+   let showSettings=true,dmHome=false,inboxView=false,inboxMode="mentions";
+   const leaveStudioThen=enter=>enter();
+   ${["openInbox","openFeatureTarget","loadNews"].map(production).join("\n")}
+   return async()=>{openFeatureTarget("news");await loadNews();openFeatureTarget("inbox");return {inboxView,inboxMode};};`)();
+ assert.deepEqual(await run(),{inboxView:true,inboxMode:"mentions"});
+});
 test("actual native navigation and visible-view timer never request Legacy surfaces",async()=>{
  const tickStart=source.indexOf("    const tick = setInterval(() => {");const tickEnd=source.indexOf("    }, 60_000);",tickStart);assert.ok(tickStart>=0&&tickEnd>tickStart);
  const tick=ts.transpile(`async function tick(){${source.slice(source.indexOf("{",tickStart)+1,tickEnd)}}`,{target:ts.ScriptTarget.ES2022});
  const f=new Function(`
-    let cur={id:1,backend:"text-v2"},servers=[cur],chatBackend="text-v2",activeServerId=1,serverSettingsPage="overview",view="chat",windowCloseInFlight=false,nowTick=0;
-    const calls=[];const invoke=()=>{calls.push("legacy-ipc");throw new Error("unsupported Native IPC");};
+    let cur={id:1,backend:"text-v2",context:"mounted"},servers=[cur],chatBackend="text-v2",activeServerId=1,serverSettingsPage="overview",view="chat",windowCloseInFlight=false,nowTick=0;
+    let uiStateReady=true,nativeSelectedRemoved=false,nativeSettingsContext=null,nativeSettingsVisit=0,nativeSettingsInvite="",nativeInviteError="",showServerSettings=false,setSearch="";
+    const nativeSettingsPages=[{id:"overview"}];
+    let viewGeneration=1,menu=null,files=[],hasPeers=false,fileInfo=null;
+    const calls=[], fileInventoryGate={begin:()=>1,current:(_n,unlocked)=>unlocked};
+    const unlockedViewCurrent=()=>true,nativeWikiRequest=(_server,read)=>read(cur.context);
+    const invoke=(cmd,args)=>{
+      if(cmd==="get_native_workspace_files" && args.server===1 && args.expectedContext==="mounted"){
+        calls.push(cmd);return Promise.resolve({files:[],has_peers:false});
+      }
+      calls.push("legacy-ipc");throw new Error("unsupported Native IPC: "+cmd);
+    };
     const studioExit={begin:()=>({current:()=>true})},pruneTicker=()=>{},memberRoutesVisible=()=>true,refreshMemberRoutes=()=>invoke();
     let cacheStatusSeq=0,cacheStatus={},locked=false;
-    ${["switchView","openServerSettings","toggleSpace","refreshFiles","refreshConnectivity","ensureWikiMap","refreshCacheStatus","refreshChannels","rebuildUnread","refreshDelivery"].map(production).join("\n")}
+    let spaceOpen=false,spaceEnterTimer,spaceEntering,spaceEntryPhase,spaceLasso,spaceCarried,spaceTrayPinned,spaceTrayHeld,spaceDrag,
+      spaceSearch,spaceSearchOpen,spaceClusterOpen,spaceClusterDrop,spaceHeraldHover;
+    const spaceState={placements:{}},stopSpaceCameraTween=()=>{},separatePlacements=p=>p,spaceMinSeparation=()=>0,saveSpace=()=>{};
+    const refreshSpaceAccents=invoke,refreshSpacePresence=invoke,loadInbox=invoke,loadNews=invoke;
+    ${["switchView","openServerSettings","seedServerSettings","selectServerSettingsPage","toggleSpace","reconcileNativeFileInfo","nativeTransfersVisible","refreshFiles","refreshConnectivity","ensureWikiMap","refreshCacheStatus","refreshChannels","rebuildUnread","refreshDelivery"].map(production).join("\n")}
     ${tick}
-    return{run:async()=>{switchView("files");switchView("connectivity");switchView("studio");openServerSettings(1);toggleSpace();await refreshFiles();await refreshConnectivity();await ensureWikiMap();await refreshCacheStatus();await refreshChannels(1);await rebuildUnread(1);await refreshDelivery();view="connectivity";await tick();return calls;}};
+    return{run:async()=>{switchView("files");switchView("connectivity");switchView("studio");openServerSettings(1);toggleSpace();await refreshFiles();await refreshConnectivity();await ensureWikiMap();await refreshCacheStatus();await refreshChannels(1);await rebuildUnread(1);await refreshDelivery();view="connectivity";await tick();return {calls,spaceOpen,showServerSettings,nativeSettingsContext};}};
  `)();
- assert.deepEqual(await f.run(),[]);
+ assert.deepEqual(await f.run(),{calls:["get_native_workspace_files","get_native_workspace_files"],spaceOpen:true,showServerSettings:true,nativeSettingsContext:"mounted"});
+});
+
+test("a native invitation and a late mint error belong only to the founder's Invites visit", async () => {
+  for (const result of ["success", "failed", "closed", "closed-error", "removed", "reopened"]) {
+    const response = deferred<string>();
+    const state = {
+      activeServerId: 1, cur: { backend: "text-v2", context: "mounted", invite: "" }, viewGeneration: 1,
+      nativeSettingsVisit: 1, showServerSettings: true, serverSettingsPage: "invites", nativeSettingsContext: "mounted",
+      windowCloseInFlight: false, unlockedViewCurrent: () => true, nativeConversationRemoved: () => false,
+      nativeSettingsSelf: { founder: true }, mintingInvite: false, nativeSettingsInvite: "", nativeInviteError: "",
+      nativeChatDebug: false, invoke(command: string, args: unknown) {
+        assert.equal(command, "mint_invite_fresh");
+        assert.deepEqual(args, { server: 1, expectedContext: "mounted" });
+        return response.promise;
+      },
+    };
+    const generate = new Function("state", `with(state){${production("generateInvite")};return generateInvite;}`)(state);
+    const pending = generate();
+    if (result.startsWith("closed")) state.showServerSettings = false;
+    if (result === "removed") state.nativeConversationRemoved = () => true;
+    if (result === "reopened") state.nativeSettingsVisit++;
+    if (result === "failed" || result === "closed-error") response.reject(new Error("internal reason"));
+    else response.resolve("single-use-bearer");
+    await pending;
+    assert.equal(state.nativeSettingsInvite, result === "success" ? "single-use-bearer" : "");
+    assert.equal(!!state.nativeInviteError, result === "failed");
+    assert.equal(state.cur.invite, "");
+    assert.equal(state.mintingInvite, false);
+  }
 });

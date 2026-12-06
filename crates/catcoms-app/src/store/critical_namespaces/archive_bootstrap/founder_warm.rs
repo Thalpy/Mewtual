@@ -339,6 +339,23 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedFreshV2TextFounder<T, R> {
             .governed_roster_native(layout, keys, negative)
     }
 
+    pub(in crate::store) fn save_workspace_page(
+        &mut self,
+        layout: &V2CurrentLayoutStore,
+        request: crate::store::persistence::workspace_wiki::WikiRequest<'_>,
+        keys: &super::founder::NativeFounderKeys,
+        entry: catcoms_sync::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::NativeWikiReply, AppError> {
+        if !self.is_ready_data() {
+            return Err(refused());
+        }
+        self.host
+            .as_mut()
+            .ok_or_else(refused)?
+            .save_workspace_page(layout, request, keys, entry, rng)
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store) fn host_for_governed_add_test(
         &mut self,

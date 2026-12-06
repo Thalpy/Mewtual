@@ -80,8 +80,10 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                 _ = SystemClock.sleep(REOPEN_DELAY) => {},
             }
             let local = source.member_work();
-            let Some(permit) = local.try_background() else {
-                continue;
+            // This registration has no receiver yet. Taking a FIFO turn lets it
+            // subscribe even when another periodic worker always wins the timer.
+            let Some(permit) = local.foreground(scope.clone()).await else {
+                return;
             };
             let Some(preparation) = source.capture(&state).await else {
                 continue;
@@ -102,23 +104,31 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
             }
             continue;
         };
-        if source.founder_archive_enabled() && archive_recovery.is_due(now) {
+        // A warm founder is an ordinary history requester too. Discovery only
+        // nominates live members. The holder still enforces its own approval
+        // on this connection. An empty candidate set schedules no request.
+        if archive_recovery.is_due(now) {
             let Some(advanced) = archive_recovery.turn(app, &state, source, original).await else {
+                source.notify_received(app, &state, None).await;
                 archive_recovery = founder_archive::Recovery::default();
                 continue;
             };
             original = advanced;
         }
-        let event = tokio::select! {
-            biased;
-            _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(Duration::from_millis(
-                next_archive_check.saturating_sub(SystemClock.monotonic_ms()),
-            )) => {
-                receiver = Some(original);
-                continue;
+        let event = if let Some(event) = archive_recovery.take_live() {
+            Some(event)
+        } else {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                event = original.next() => event,
+                _ = SystemClock.sleep(Duration::from_millis(
+                    next_archive_check.saturating_sub(SystemClock.monotonic_ms()),
+                )) => {
+                    receiver = Some(original);
+                    continue;
+                }
             }
-            event = original.next() => event,
         };
         match event {
             Some(NativeChatMemberGossipEvent::Frame(frame)) => {
@@ -131,7 +141,10 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                     }
                 }
             }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded(_)) => receiver = Some(original),
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
+                archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
+                receiver = Some(original);
+            }
             None => {
                 drop(original);
                 archive_recovery = founder_archive::Recovery::default();
@@ -402,8 +415,30 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
         let Ok(Ok(mut provider)) = opened else {
             continue;
         };
-        while let Some(request) = provider.next().await {
+        loop {
+            if let Some((requests, file_provider)) = provider.take_file_requests() {
+                let app = app.clone();
+                let source = source.clone();
+                tauri::async_runtime::spawn(async move {
+                    super::files::remote::serve(&app, &source, requests, Some(file_provider)).await;
+                });
+            }
+            if let Some((requests, studio_provider)) = provider.take_studio_requests() {
+                let app = app.clone();
+                let source = source.clone();
+                tauri::async_runtime::spawn(async move {
+                    super::studio_peers::serve(&app, &source, requests, Some(studio_provider))
+                        .await;
+                });
+            }
+            let Some(request) = provider.next().await else {
+                break;
+            };
             let discovery = provider.owns_discovery_request(&request);
+            let carrier = request
+                .current_data()
+                .map(|(peer, _)| peer)
+                .zip(request.observe_connection());
             #[cfg(test)]
             let wire_class = request.current_data().map(|(_, wire)| {
                 use catcoms_sync::owner_v2::OpenedV2MemberHistoryRequest;
@@ -452,29 +487,9 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             };
             #[cfg(test)]
             let started = SystemClock.monotonic_ms();
-            #[cfg(test)]
-            let omitted = state.native_text.founder_discovery_omitted.clone();
-            let archive_interest = source.founder_archive_enabled();
             let processed = tauri::async_runtime::spawn_blocking(move || {
                 let _permit = permit;
-                let serve = || {
-                    preparation.serve_founder_dependency_request_with_archive_interest(
-                        &provider,
-                        request,
-                        archive_interest,
-                    )
-                };
-                #[cfg(not(test))]
-                let outcome = serve();
-                #[cfg(test)]
-                let outcome = {
-                    let (outcome, empty) =
-                        FounderPreparation::with_warm_discovery_observation_for_test(serve);
-                    if empty {
-                        omitted.notify_one();
-                    }
-                    outcome
-                };
+                let outcome = preparation.serve_founder_dependency_request(&provider, request);
                 (provider, outcome)
             })
             .await;
@@ -488,11 +503,18 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             let Ok((next, result)) = processed else {
                 break;
             };
+            if result.is_ok()
+                && carrier.is_some_and(|(peer, lease)| {
+                    next.take_workspace_replay(peer, &lease, discovery)
+                })
+            {
+                source.member_work().request_workspace_replay();
+            }
             if discovery && result.is_ok() {
                 owes_discovery = false;
-                if archive_interest {
-                    source.remember_archive_peers(next.archive_peers());
-                }
+                // Files and Studio use the same live, signed Discovery grant.
+                // An empty local workspace can receive another peer's first edit.
+                source.remember_archive_peers(next.archive_peers());
             }
             provider = next;
         }

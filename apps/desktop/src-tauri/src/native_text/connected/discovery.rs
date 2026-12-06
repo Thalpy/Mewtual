@@ -11,6 +11,39 @@ const TURN: Duration = Duration::from_millis(750);
 const INGRESS_TURN: Duration = Duration::from_millis(100);
 
 pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
+    // A receiver may retire with its current mesh attachment while the row
+    // remains mounted. Recreate the paid session so passive discovery and the
+    // Files and Studio services recover together on the replacement attachment.
+    let row = source.negative();
+    while !row.is_cancelled() {
+        run_attachment(app, source).await;
+    }
+}
+
+/// A row turn serializes foreground work, but a different service can still
+/// own the physical preparation slot. Retry a few times with a fresh capture,
+/// releasing the row each time. An authenticated waiter may cancel the whole
+/// future. Only its original paid request or reply waits. The delay holds
+/// no row lock or signing authority.
+async fn capture_turn(
+    state: &AppState,
+    source: &Source,
+    mut scope: RequestCancellation,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, JoinedPreparation)> {
+    for _ in 0..4 {
+        let turn = source.member_work().foreground(scope.clone()).await?;
+        match source.try_capture_joined(state).await {
+            Ok(pair) if !pair.0.is_capture_busy_cached() => return Some((turn, pair)),
+            Err(JoinedCaptureRefusal::Stale) => return None,
+            _ => {}
+        }
+        drop(turn);
+        tokio::select! { biased; _ = scope.cancelled() => return None, _ = SystemClock.sleep(INGRESS_TURN) => {} }
+    }
+    None
+}
+
+async fn run_attachment<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
     let state = app.state::<AppState>();
     let mut stop = source.negative();
     // Only this already installed native Text V2 row opts in. Every
@@ -24,10 +57,8 @@ pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &A
         }
         // An installed row gets a turn even when another periodic worker
         // repeatedly owns the local permit at the start of the cadence.
-        let Some(local) = source.member_work().foreground(stop.clone()).await else {
-            return;
-        };
-        let Some((prepared, row)) = source.capture_joined(&state).await else {
+        let Some((local, (prepared, row))) = capture_turn(&state, source, stop.clone()).await
+        else {
             continue;
         };
         let caller = stop.clone();
@@ -47,7 +78,9 @@ pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &A
         biased;
         _ = stop.cancelled() => {},
         _ = serve(&state, source, session.clone(), requests) => {},
-        _ = scan(&state, source, session) => {},
+        _ = super::super::files::remote::serve_joined(app,source,&session) => {},
+        _ = super::super::studio_peers::run(app,source,&session) => {},
+        _ = scan(&state, source, session.clone()) => {},
     }
 }
 
@@ -96,20 +129,12 @@ async fn serve(
             }
         }
         let caller = source.negative();
-        let local = tokio::select! {
+        let turn = tokio::select! {
             biased;
             _ = waiting.revoked() => continue,
-            local = source.member_work().foreground(caller.clone()) => local,
+            turn = capture_turn(state, source, caller.clone()) => turn,
         };
-        let Some(local) = local else {
-            return;
-        };
-        let prepared = tokio::select! {
-            biased;
-            _ = waiting.revoked() => continue,
-            prepared = source.capture_joined(state) => prepared,
-        };
-        let Some((prepared, row)) = prepared else {
+        let Some((local, (prepared, row))) = turn else {
             continue;
         };
         let session = session.clone();
@@ -144,10 +169,8 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             .filter(|probe| probe.peer == peer);
         let mut refreshed = false;
         let probe = loop {
-            let Some(local) = source.member_work().foreground(scope.clone()).await else {
-                return;
-            };
-            let Some((prepared, row)) = source.capture_joined(state).await else {
+            let Some((local, (prepared, row))) = capture_turn(state, source, scope.clone()).await
+            else {
                 break None;
             };
             let original = session.clone();
@@ -172,6 +195,16 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
                 result
             })
             .await;
+            #[cfg(test)]
+            if std::env::var_os("MEWTUAL_DISCOVERY_TRACE").is_some() {
+                eprintln!(
+                    "passive prepare {peer:?} result={:?}",
+                    prepared
+                        .as_ref()
+                        .ok()
+                        .map(|r| r.as_ref().map(Option::is_some))
+                );
+            }
             match prepared {
                 Ok(Ok(Some(probe))) => break Some(probe),
                 Ok(Ok(None)) if !refreshed => {}
@@ -186,10 +219,8 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             // A checked missing card is the only reason to refresh. Use
             // one separate FIFO turn and release it before proving a fresh
             // route and current card for the next preparation.
-            let Some(local) = source.member_work().foreground(scope.clone()).await else {
-                return;
-            };
-            let Some((prepared, row)) = source.capture_joined(state).await else {
+            let Some((local, (prepared, row))) = capture_turn(state, source, scope.clone()).await
+            else {
                 break None;
             };
             let original = session.clone();
@@ -230,20 +261,25 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
             .await
             .unwrap_or(Err(TransportError::Timeout(peer)));
         cursor.on_transport(&reply, started);
+        #[cfg(test)]
+        if std::env::var_os("MEWTUAL_DISCOVERY_TRACE").is_some() {
+            eprintln!(
+                "passive probe {peer:?} transport={:?}",
+                reply.as_ref().err()
+            );
+        }
         let Ok(reply) = reply else {
             continue;
         };
         // Keep this one paid reply while local work drains. App rechecks
         // its original lease, selected row and cancellation after the wait.
-        let Some(local) = source.member_work().foreground(scope.clone()).await else {
-            return;
-        };
-        let Some((prepared, row)) = source.capture_joined(state).await else {
+        let Some((local, (prepared, row))) = capture_turn(state, source, scope.clone()).await
+        else {
             continue;
         };
         let original = session.clone();
         let caller = source.negative();
-        let _accepted = tauri::async_runtime::spawn_blocking(move || {
+        let accepted = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
             prepared.accept_discovery_reply(
                 &row,
@@ -255,9 +291,16 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         })
         .await;
         #[cfg(test)]
+        if std::env::var_os("MEWTUAL_DISCOVERY_TRACE").is_some() {
+            eprintln!("passive admit {peer:?} result={accepted:?}");
+        }
+        if matches!(accepted, Ok(Ok(true))) {
+            source.member_work().request_workspace_replay();
+        }
+        #[cfg(test)]
         if let Some((observer, attempt)) = probe_observer
             .zip(attempt)
-            .filter(|_| matches!(_accepted, Ok(Ok(()))))
+            .filter(|_| matches!(accepted, Ok(Ok(_))))
         {
             let _ = observer.first_verified.set(attempt);
             observer.verified.notify_one();

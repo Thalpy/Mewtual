@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: chat-v2-alpha-22-snow-release
+  group: chat-v2-alpha-23-release
   cancel-in-progress: false
 
 env:
@@ -17,7 +17,7 @@ env:
 jobs:
   windows:
     name: Build Windows Chat V2 preview
-    if: github.ref == 'refs/heads/release/chat-v2-alpha.22-snow'
+    if: github.ref == 'refs/heads/release/chat-v2-alpha.23'
     runs-on: windows-latest
     outputs:
       releaseId: ${{ steps.build.outputs.releaseId }}
@@ -42,7 +42,7 @@ jobs:
         run: |
           set -euo pipefail
           conf=apps/desktop/src-tauri/tauri.conf.json
-          jq -e '.version == "0.3.0-alpha.22"
+          jq -e '.version == "0.3.0-alpha.23"
             and .productName == "Mewtual Chat V2 Preview"
             and .identifier == "com.catcoms.desktop.chat-v2-preview"
             and .mainBinaryName == "mewtual-chat-v2-preview"
@@ -55,7 +55,7 @@ jobs:
           crate=$(grep -m1 '^version = ' apps/desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
           clock=$(grep -A1 'name = "mewtual-desktop"' apps/desktop/src-tauri/Cargo.lock | grep -m1 '^version = ' | cut -d'"' -f2)
           for got in "$pkg" "$lock" "$npm_root" "$crate" "$clock"; do
-            test "$got" = "0.3.0-alpha.22"
+            test "$got" = "0.3.0-alpha.23"
           done
           for lockfile in Cargo.lock apps/desktop/src-tauri/Cargo.lock; do
             snow=$(grep -A1 '^name = "snow"$' "$lockfile" | grep '^version = ')
@@ -63,16 +63,19 @@ jobs:
           done
           grep -Fx 'const ENABLED: bool = true;' apps/desktop/src-tauri/src/native_text.rs
           published=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq '.[] | select(.tag_name == "v0.3.0-alpha.22" and .draft == false) | .id')
+            --jq '.[] | select(.tag_name == "v0.3.0-alpha.23" and .draft == false) | .id')
           test -z "$published"
-          tag=$(git ls-remote origin refs/tags/v0.3.0-alpha.22)
+          tag=$(git ls-remote origin refs/tags/v0.3.0-alpha.23)
           test -z "$tag"
       - run: npm --prefix apps/desktop ci
       - run: npm --prefix apps/desktop test
       - run: npm --prefix apps/desktop run check
       - run: npm --prefix apps/desktop run build
 
-      - name: Check the preview unlock, secondary-window refusal and native TCP Join
+      - name: Check the preview unlock, native TCP Join and founder-offline discovery
+        env:
+          RUST_MIN_STACK: '16777216'
+          CARGO_PROFILE_TEST_DEBUG: '0'
         shell: bash
         run: |
           set -euo pipefail
@@ -80,8 +83,9 @@ jobs:
           cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --lib --color never \
             -- --exact --test-threads=1 \
             native_text::tests::native_text_preview_unlocks_and_actual_acl_denies_secondary_window \
-            native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row 2>&1 | tee "$log"
-          grep -E '^test result: ok\. 2 passed; 0 failed; 0 ignored;' "$log"
+            native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row \
+            native_text::tests::chat_bubbles::automatic_discovery_reconnects_two_members_without_the_founder_or_saved_contacts 2>&1 | tee "$log"
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored;' "$log"
 
       - name: Build installer and create draft prerelease
         id: build
@@ -94,18 +98,14 @@ jobs:
           releaseCommitish: ${{ github.sha }}
           releaseName: Mewtual v__VERSION__ (Text Chat V2 Preview)
           releaseBody: |
-            This preview enables Text Chat V2 for live testing and updates Snow to 0.10.2.
-            Close your previous preview before upgrading. **Mewtual Chat V2 Preview** keeps
-            its separate vault and uses manual updates. For a first install, create a preview
-            vault and use a test group with fresh invitations.
+            - **Founder went AFK?** Group members can find each other on the same LAN and reconnect after a restart. Online, a connected member can introduce a peer with a verified, reachable public address.
+            - **The tabs are back.** Files, Announcements, Wiki, Events, Studio and Transfers open in the familiar layout. Members can trade files, edit the Wiki and swap Flipnote frames while the founder is offline.
+            - **Tiny ticks, fewer chores.** Hover a message tick for delivery details. History catches up in the background, and a party of one stays quiet.
+            - Includes the Snow 0.10.2 transport security fix.
 
-            [Snow security advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797)
+            **Known issues.** V2 voice and private DMs are still on the bench. A returning founder can see a Studio score listed with its notes missing. Joining or replacing a device can still time out or ask for a retry.
 
-            On Windows, run the `-setup.exe` installer. The installer is unsigned, so SmartScreen
-            may show a warning. On Linux, use the `.AppImage` or the `.deb` package.
-
-            [Integration and acceptance status](https://github.com/Thalpy/Mewtual/pull/184) ·
-            [Two-computer text chat tests](https://github.com/Thalpy/Mewtual/blob/${{ github.sha }}/docs/communication-recovery/TWO-COMPUTER-ACCEPTANCE.md#text-chat-v2)
+            Close the previous preview before installing. The Windows installer and Linux packages use your existing preview vault. Preview updates are manual.
           releaseDraft: true
           prerelease: true
           uploadUpdaterJson: false
@@ -204,12 +204,12 @@ jobs:
         run: |
           set -euo pipefail
           same_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq '.[] | select(.tag_name == "v0.3.0-alpha.22") | .id')
+            --jq '.[] | select(.tag_name == "v0.3.0-alpha.23") | .id')
           test "$same_tag" = "$RELEASE_ID"
-          tag=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/tags/v0.3.0-alpha.22)
+          tag=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/tags/v0.3.0-alpha.23)
           test -z "$tag"
           gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -e --arg sha "$GITHUB_SHA" '
             def one($suffix): [.assets[] | select(.name | endswith($suffix))] | length == 1;
-            .target_commitish == $sha and .tag_name == "v0.3.0-alpha.22" and .draft and .prerelease
+            .target_commitish == $sha and .tag_name == "v0.3.0-alpha.23" and .draft and .prerelease
               and (.assets | length == 3 and all(.[]; .state == "uploaded" and .size > 0))
               and one("-setup.exe") and one(".AppImage") and one(".deb")'

@@ -8,6 +8,11 @@ use catcoms_rt::NativeChatKeyDrain;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Weak;
 const PREPARATIONS_CLOSED: usize = 1 << (usize::BITS - 1);
+// Local admission and a single paid joined-chat publication have different
+// lifetimes. They share this word with closure so the retiree sees one
+// atomic accounting boundary across the handoff to the transport.
+const PUBLICATION: usize = PREPARATIONS_CLOSED >> 1;
+const PREPARATION_COUNT: usize = PUBLICATION - 1;
 const MAX_PREPARATIONS: usize = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,7 +49,8 @@ impl Control {
     ) -> Result<PreparationEnd, PreparationRefusal> {
         self.preparations
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                (value & PREPARATIONS_CLOSED == 0 && value < MAX_PREPARATIONS).then_some(value + 1)
+                (value & PREPARATIONS_CLOSED == 0 && (value & PREPARATION_COUNT) < MAX_PREPARATIONS)
+                    .then_some(value + 1)
             })
             .map_err(|observed| {
                 // Classify the exact refused admission. A later load could
@@ -76,11 +82,93 @@ impl Drop for UiAddPass<'_> {
 /// Admission and closure share one packed atomic: no delayed increment can
 /// arrive behind CLOSED+zero. LAST after actual preparation custody leaves.
 pub(super) struct PreparationEnd(Arc<Control>);
+impl PreparationEnd {
+    /// Only an admitted preparation can reserve the one publication. Keep both
+    /// guards during signing and setup. On success the mesh retains publication
+    /// custody while returning the local preparation to contacts and catch-up.
+    pub(super) fn reserve_publication(&self) -> Result<PublicationEnd, PreparationRefusal> {
+        self.0
+            .preparations
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & (PREPARATIONS_CLOSED | PUBLICATION) == 0).then_some(state | PUBLICATION)
+            })
+            .map_err(|state| {
+                if state & PREPARATIONS_CLOSED != 0 {
+                    PreparationRefusal::Closed
+                } else {
+                    PreparationRefusal::Busy
+                }
+            })?;
+        Ok(PublicationEnd(self.0.clone()))
+    }
+}
+
+/// Kept alongside the frame reservation and original physical SourceWork through
+/// the actual publish. A retired collection cannot drain with this bit set.
+pub(super) struct PublicationEnd(Arc<Control>);
+#[cfg(test)]
+impl std::fmt::Debug for PublicationEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublicationEnd")
+    }
+}
+impl Drop for PublicationEnd {
+    fn drop(&mut self) {
+        let previous = self
+            .0
+            .preparations
+            .fetch_and(!PUBLICATION, Ordering::SeqCst);
+        debug_assert_ne!(previous & PUBLICATION, 0);
+    }
+}
+
 impl Drop for PreparationEnd {
     fn drop(&mut self) {
         let previous = self.0.preparations.fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(previous & !PREPARATIONS_CLOSED != 0);
+        debug_assert!(previous & PREPARATION_COUNT != 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parked_publication_leaves_two_local_turns_and_still_blocks_source_retirement() {
+    let pool = crate::store::CriticalCatalogReadPool::new(4096).unwrap();
+    let control = Arc::new(Control::new(pool.try_reserve(4096).unwrap()));
+    let preparing = control.enter_preparation().unwrap();
+    let poll = control.enter_preparation().unwrap();
+    let wire = preparing.reserve_publication().unwrap();
+    assert!(matches!(
+        poll.reserve_publication(),
+        Err(PreparationRefusal::Busy)
+    ));
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Busy)
+    ));
+    drop(preparing);
+    // The governing response still owns its turn. A fresh checked operation
+    // can apply it or prepare a member contact without waiting for this send.
+    let contact = control.enter_preparation().unwrap();
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Busy)
+    ));
+    control.close_preparations();
+    assert!(matches!(
+        contact.reserve_publication(),
+        Err(PreparationRefusal::Closed)
+    ));
+    drop((poll, contact));
+    let (_owner, signal) = tokio::sync::watch::channel(false);
+    let submitted =
+        catcoms_rt::RequestCancellation::new(signal, None).retain_custody(Arc::new(wire));
+    // The transport can serialize the frame and retain just its keepalive.
+    // Cancelling or dropping the submitter cannot return this reservation.
+    let driver = submitted.keepalive().unwrap();
+    drop(submitted);
+    assert!(!control.preparations_drained());
+    drop(driver);
+    assert!(control.preparations_drained());
 }
 
 #[cfg(test)]

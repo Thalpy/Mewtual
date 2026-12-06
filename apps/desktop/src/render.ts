@@ -245,6 +245,89 @@ export function renderMessage(text: string, me = ""): string {
   return DOMPurify.sanitize(marked.parseInline(text ?? "") as string, SANITIZE) as string;
 }
 
+// The text-only native route has no workspace media or document resolver yet.
+// Keep references readable in their original spelling. Links have no href in
+// the WebView. Only a deliberate activation can ask the native shell to open one.
+function nativeConceal(text: string, effect?: string, label = "Reveal hidden text"): string {
+  const attrs = effect === "censor" || effect === "blur"
+    ? `class="text-fx text-fx-${effect}" data-text-fx="${effect}" data-fx-conceal=""`
+    : 'class="spoiler" data-spoiler=""';
+  return `<span ${attrs} role="button" tabindex="0" title="${label}" aria-label="${label}"><span aria-hidden="true">${escText(text)}</span></span>`;
+}
+
+// Summaries also appear inside buttons. Keep them inert, and conceal first so
+// truncating inside a long spoiler cannot expose the beginning of its body.
+export function nativeMessagePreview(text: string, limit: number): string {
+  if (!text.includes("||") && !/\[fx:(blur|censor)\]/i.test(text)) return text.slice(0, limit);
+  // Use the same parsed controls as the body. A literal delimiter inside
+  // inline code must not consume the opening delimiter of a real spoiler.
+  const template = document.createElement("template");
+  template.innerHTML = renderNativeMessage(text);
+  for (const control of template.content.querySelectorAll("[data-spoiler], [data-fx-conceal]")) {
+    control.replaceWith("〔Hidden text〕");
+  }
+  return (template.content.textContent ?? "").slice(0, limit);
+}
+
+// A paste can contain thousands of effects. Keep the whole message readable
+// and bound the number of generated elements, including the reveal controls.
+function nativePlainBody(text: string): string {
+  // Code spans and escaping can change which delimiters pair. Without doing
+  // the expensive rich parse, disclose the entire ambiguous region together.
+  // Text before the first opener and after the last closer stays visible.
+  let first = -1, end = -1;
+  for (const marker of text.matchAll(/\|\||\[fx:(?:blur|censor)\]|\[\/fx\]/gi)) {
+    if (first < 0) {
+      if (marker[0][1] !== "/") first = marker.index;
+    } else if (marker[0] === "||" || marker[0][1] === "/") {
+      end = marker.index + marker[0].length;
+    }
+  }
+  if (end < 0) return escText(text);
+  return escText(text.slice(0, first)) +
+    nativeConceal(text.slice(first, end), undefined, "Reveal this section, including all hidden text") +
+    escText(text.slice(end));
+}
+
+// A file marker exposes only a user-activated lookup in this group's signed
+// file index. Remote labels and HTML never choose an origin or a native path.
+function nativeFileControl(href: string, label: string): string | undefined {
+  const match = /^(?:cid|file):([a-f0-9]{64})$/i.exec(href);
+  if (match) return `<a role="link" tabindex="0" data-native-file="${match[1].toLowerCase()}">${escText(label || "File")}</a>`;
+}
+
+const nativeText = new Marked({
+  gfm: true, breaks: true, extensions: [
+    { ...textEffect, renderer(token) {
+      return token.effect === "censor" || token.effect === "blur" ? nativeConceal(token.text, token.effect) : textEffectHtml(token.effect, token.text);
+    } },
+    emoji, mention, { ...spoiler, renderer(token) { return nativeConceal(token.text); } },
+  ],
+  renderer: {
+    html(token) { return escText(token.raw); },
+    image(token) { return nativeFileControl(token.href, token.text) ?? escText(token.raw); },
+    link(token) {
+      const file = nativeFileControl(token.href,token.text);
+      if (file) return file;
+      const url = token.href.replace(/^https?:\/\//i, scheme => scheme.toLowerCase());
+      if (!/^https?:\/\/[^/?#]/.test(url) || /[\s\p{Cc}]/u.test(url) || new TextEncoder().encode(url).length > 4096) return escText(token.raw);
+      return `<a role="link" tabindex="0" data-external-url="${escAttr(url)}">${this.parser.parseInline(token.tokens)}</a>`;
+    },
+  },
+});
+
+/** Inline desktop chat formatting for a selected V2 message body. */
+export function renderNativeMessage(text: string, me = ""): string {
+  selfMentionName = me;
+  const value = text ?? "";
+  // Four maximum per-character effects still expand to hundreds of DOM nodes.
+  const html = value.length > 2048 || value.split(/\[fx:/i, 6).length > 5
+    ? nativePlainBody(value) : nativeText.parseInline(value) as string;
+  return DOMPurify.sanitize(html, {
+    ...SANITIZE, ALLOWED_ATTR: [...SANITIZE.ALLOWED_ATTR, "data-external-url", "data-native-file"], ALLOW_DATA_ATTR: false,
+  }) as string;
+}
+
 /**
  * Render a full wiki page, sanitized. `format` is the page's stored authoring format: `"wiki"` for
  * MediaWiki wikitext, anything else (including omitted) for the markdown default.

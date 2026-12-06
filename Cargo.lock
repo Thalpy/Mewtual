@@ -578,6 +578,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -667,6 +668,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "catcoms-crypto",
  "catcoms-discovery",
  "catcoms-rt",
  "either",
@@ -679,10 +681,12 @@ dependencies = [
  "portmapper",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]

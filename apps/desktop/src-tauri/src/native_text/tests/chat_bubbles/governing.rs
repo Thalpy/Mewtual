@@ -2,6 +2,25 @@
 use super::*;
 use catcoms_app::store::NativeTextJoinedGoverningExchange;
 
+async fn assert_removal_resume_refused(founder: &Desktop, target: &Value) {
+    let response = command_after_busy(
+        &founder.window,
+        &founder.queue,
+        "remove_native_chat_member",
+        membership::BUSY,
+        json!({"server": founder.row["server"], "expectedContext": founder.row["context"],
+            "expectedAdmission": target, "resumeOnly": true}),
+    )
+    .await;
+    let tauri::ipc::InvokeResponse::Err(error) = response else {
+        panic!("unentered removal resumed");
+    };
+    assert_eq!(
+        error.0,
+        json!("Chat membership is unavailable for this conversation.")
+    );
+}
+
 pub(super) async fn join_desktop(founder: &Desktop, path: &Path, group: &str) -> Desktop {
     let invite = founder
         .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
@@ -27,6 +46,15 @@ async fn native_text_first_join_recovers_its_saved_welcome_after_both_requests_e
         .lock()
         .unwrap() = Some(probe.clone());
 
+    // A local roster change must be visible even while both original Welcome
+    // responses are lost. The third attempt is the first successful delivery.
+    use tauri::Listener;
+    let observed = probe.clone();
+    let (notices, mut changes) = tokio::sync::mpsc::unbounded_channel();
+    let listener = founder.app.listen_any("chat-v2-membership", move |event| {
+        let body: Value = serde_json::from_str(event.payload()).unwrap();
+        let _ = notices.send((observed.replies.lock().unwrap().len(), body));
+    });
     let invite = founder
         .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
         .await;
@@ -40,6 +68,14 @@ async fn native_text_first_join_recovers_its_saved_welcome_after_both_requests_e
     };
     assert_eq!(first, second);
     assert_eq!(first, recovered);
+    let (attempts, notice) = changes
+        .try_recv()
+        .expect("local Add invalidates the founder roster");
+    assert!((1..=2).contains(&attempts), "waited for Welcome delivery");
+    assert_eq!(notice["server"], founder.row["server"]);
+    assert_eq!(notice["context"], founder.row["context"]);
+    assert_eq!(notice["removed"], false);
+    founder.app.unlisten(listener);
     let roster = founder
         .member_command("get_native_chat_members", membership::BUSY, json!({}))
         .await;
@@ -716,6 +752,9 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
         refused(command_after_busy(&founder.window, &founder.queue, "remove_native_chat_member", membership::BUSY,
             json!({"server": original["server"], "expectedContext": original["context"], "expectedAdmission": invalid})).await);
     }
+    // An automatic retry can never start a new Remove, even when it names a
+    // real non-founder admission on this very row.
+    assert_removal_resume_refused(&founder, &member_data(false)).await;
     assert_eq!(std::fs::read(&head).unwrap(), preceding_head);
 
     let (notice, eviction) = oneshot::channel();
@@ -785,11 +824,12 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
     assert_eq!(pending["canRemove"], false);
     assert_eq!(pending["members"], json!([]));
     let remove = json!({"expectedAdmission": pending["pendingRemoval"]});
+    assert_removal_resume_refused(&founder, &member_data(true)).await;
     assert!(founder
         .member_command(
             "remove_native_chat_member",
             membership::BUSY,
-            remove.clone()
+            json!({"expectedAdmission": pending["pendingRemoval"], "resumeOnly": true})
         )
         .await
         .is_null());
@@ -887,6 +927,8 @@ async fn native_text_reopened_founder_removes_the_exact_live_admission() {
         .await;
     assert!(roster["pendingRemoval"].is_null());
     assert_eq!(roster["members"].as_array().unwrap().len(), 1);
+    assert_removal_resume_refused(&founder, &admission).await;
+    assert_eq!(std::fs::read(&head).unwrap(), selected_head);
     check_retained_removal_history(&founder.window, &founder.queue, &founder.row, &history).await;
     member.close().await;
     founder.close().await;

@@ -23,6 +23,114 @@ pub(in crate::store::critical_namespaces::native_registry) struct FounderSavePre
 }
 
 impl NativeTextColdFounderSource {
+    pub(in crate::store::critical_namespaces::native_registry) fn save_workspace_page(
+        &mut self,
+        request: crate::store::persistence::workspace_wiki::WikiRequest<'_>,
+        keys: &mut crate::store::critical_namespaces::archive_bootstrap::founder::NativeFounderKeys,
+        cut: &mut NativeChatPreparedKeyCut,
+        ends: &mut NativeChatKeyEnds,
+        budget: crate::store::GenesisSeedBudget,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::NativeWikiReply, AppError> {
+        use crate::store::persistence::workspace_wiki::{WikiBinding, WikiRequest};
+        let WikiRequest {
+            action,
+            now,
+            caller,
+        } = request;
+        if self.index.is_some()
+            || self.removal.is_some()
+            || self.add.is_some()
+            || caller.is_cancelled()
+        {
+            return Err(refused());
+        }
+        let genesis = self.genesis.is_some();
+        if genesis {
+            self.restore_promoted_genesis_sdk(budget, caller)?;
+        } else {
+            self.restore_first_add(caller)?;
+        }
+        let original = self.source.data().genesis_public_data();
+        let profile = original.profile_data();
+        let binding = WikiBinding::new(
+            &profile.spec().group,
+            profile.id().as_bytes(),
+            original.admission_data().id().as_bytes(),
+            &profile.spec().founder,
+        )?
+        .for_document(action.kind())
+        .for_founder();
+        let (native, member_cut, _) = keys.member_entry();
+        self.work
+            .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                let save =
+                    |verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
+                     _: &catcoms_replication::chat::ProjectionGroupView,
+                     _: &[catcoms_replication::chat::V2FrozenAdmission],
+                     require_files: &mut dyn FnMut() -> Result<(), AppError>| {
+                        let sdk = if genesis {
+                            V2RecoveredFounderMember::Genesis(
+                                self.genesis_sdk
+                                    .as_deref_mut()
+                                    .ok_or_else(refused)?
+                                    .bind_member(verifier, native, member_cut)?,
+                            )
+                        } else {
+                            let sdk = self.sdk.as_mut().ok_or_else(refused)?;
+                            sdk.bind_native_member_source(verifier, native, member_cut)
+                                .map_err(|_| refused())?;
+                            V2RecoveredFounderMember::Governed(sdk)
+                        };
+                        let current = cut.observe_current();
+                        let require = || {
+                            require_files()?;
+                            if caller.is_cancelled() || !current.is_current() {
+                                return Err(refused());
+                            }
+                            Ok(())
+                        };
+                        store.run_selected_workspace(
+                            &binding,
+                            require,
+                            crate::store::persistence::workspace_wiki::WikiRequest {
+                                action,
+                                now,
+                                caller,
+                            },
+                            rng,
+                            |doc, edit, rng| {
+                                let entry = (native, &mut *cut, &mut *ends);
+                                Ok(match sdk {
+                                    V2RecoveredFounderMember::Genesis(sdk) => {
+                                        sdk.save_workspace_wiki(verifier, doc, edit, entry, rng)?
+                                    }
+                                    V2RecoveredFounderMember::Governed(sdk) => sdk
+                                        .save_workspace_wiki(
+                                            self.source.data(),
+                                            verifier,
+                                            doc,
+                                            edit,
+                                            entry,
+                                            rng,
+                                        )?,
+                                })
+                            },
+                        )
+                    };
+                if genesis {
+                    self.genesis
+                        .as_deref_mut()
+                        .ok_or_else(refused)?
+                        .with_checked_member_parts(store, &self.source, save)
+                } else {
+                    self.governed
+                        .as_deref_mut()
+                        .ok_or_else(refused)?
+                        .with_checked_member_parts(store, &self.source, save)
+                }
+            })
+    }
     #[cfg(test)]
     pub(in crate::store::critical_namespaces::native_registry) fn prepare_member_save<
         R: CryptoRngCore,

@@ -3,7 +3,7 @@
 // blob retry with transient-versus-content failures, and retry identity for recovery applies.
 import assert from "node:assert/strict";
 import test from "node:test";
-import { base64ToBytes } from "./studio-native.ts";
+import { base64ToBytes, watchStudioPixels } from "./studio-native.ts";
 import { StudioSession } from "./studio-session.ts";
 import { STUDIO_BUSY_RETRY_MS } from "./studio-busy.ts";
 import {
@@ -162,6 +162,46 @@ test("READ-001: a list issued before an Index write answered cannot overwrite th
   await h.sync();
   assert.equal(h.session.indexModel?.entries[0].title, "renamed", "the older list did not land");
   assert.equal(h.session.indexLoading, false);
+});
+
+test("rapid drawing navigation retains only the last visit and clears its own token", async () => {
+  const ipc = fakeIpc(), hold = deferred<unknown>(), calls: string[] = [];
+  ipc.on("watch_native_studio_pixels", args => {
+    calls.push(String(args.visit) + "/" + String(args.active));
+    return calls.length === 1 ? hold.promise : null;
+  });
+  const scope = { server: SERVER, channel: CHANNEL, expectedContext: id64(8) };
+  let close = watchStudioPixels(ipc, scope, F1, id32(1));
+  for (let i = 2; i <= 100; i++) {
+    close();
+    close = watchStudioPixels(ipc, scope, F2, id32(i));
+  }
+  hold.resolve(null);
+  await settle(8);
+  assert.deepEqual(calls, [id32(1) + "/true", id32(1) + "/false", id32(100) + "/true"]);
+  close();
+  await settle(2);
+  assert.equal(calls.at(-1), id32(100) + "/false");
+});
+
+test("a peer frame arriving during a pending local miss renders through the same fetch", async () => {
+  const h = await harness();
+  const pix = pixBytes(4), cid = id64(0x56);
+  h.ipc.on("studio_list", () => ordinaryView(indexContent()));
+  h.ipc.on("studio_read", () => docView([{ id: F1, cid, bytes: pix.length }]));
+  h.session.setScope({ server: SERVER, channel: CHANNEL });
+  h.session.open(OBJ);
+  await h.sync();
+  const pending = deferred<unknown>();
+  let reads = 0;
+  h.ipc.on("request_blob_bounded", () => ++reads === 1 ? pending.promise : { bytes_b64: b64(pix), bytes: pix.length });
+  const shown = h.session.fetchNow(cid, pix.length);
+  await settle(2);
+  h.session.onStudioUpdated({ server: SERVER, channel: CHANNEL, object: OBJ });
+  pending.resolve(null);
+  await h.sync();
+  assert.deepEqual(await shown, pix);
+  assert.equal(reads, 2);
 });
 
 test("FETCH-001: action fetches share the two in-flight slots and dedupe by cid", async () => {

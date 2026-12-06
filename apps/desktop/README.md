@@ -14,6 +14,12 @@ npm install
 npm run tauri dev      # starts Vite (port 1420) + opens the app window
 ```
 
+To build a standalone desktop executable with the UI embedded, run
+`npm run tauri -- build --debug --no-bundle` from this directory. It starts
+without Vite. An executable from a plain `cargo build` loads the development
+UI from localhost on port 1420. Opening it while Vite is stopped shows
+"localhost refused to connect" before chat or peer discovery starts.
+
 ## Deterministic visual fixture
 
 For screenshots and browser-based UI review, run the ordinary Vite server and open the fixture

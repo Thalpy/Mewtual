@@ -90,9 +90,17 @@ impl LaterReceiver {
             else {
                 panic!("the registered fourth vault sends its own JoinRequest");
             };
-            founder()
-                .serve_connected_join_request(proto, &data, responder, caller.clone())
-                .unwrap();
+            // This fixture drives both TCP peers on a single-thread runtime.
+            // The desktop also performs this signed, durable Add on a blocking
+            // worker so the requester's socket can progress while it runs.
+            let preparation = founder();
+            let scope = caller.clone();
+            tokio::task::spawn_blocking(move || {
+                preparation.serve_connected_join_request(proto, &data, responder, scope)
+            })
+            .await
+            .unwrap()
+            .unwrap();
         };
         let (delivery, ()) = tokio::time::timeout(Duration::from_secs(15), async {
             tokio::join!(exchange.receive(), serve)

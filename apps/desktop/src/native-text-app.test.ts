@@ -15,7 +15,8 @@ test("actual App Native send seals critical4 before its checked route and skips 
 });
 test("actual App native seal failure keeps composer and exact intent without any invocation",async()=>{
  const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);app.type("original");app.failSaves(true);
- assert.equal(await app.send(),"uncertain");const state=app.state();assert.equal(state.draft,"original");assert.equal(state.submissions.length,0);assert.equal(state.contextCalls,0);assert.equal(Object.keys(state.nativeTextIntents).length,1);app.done();
+ assert.equal(await app.send(),"uncertain");const state=app.state();assert.equal(state.draft,"original");assert.equal(state.submissions.length,0);assert.equal(state.contextCalls,0);assert.equal(Object.keys(state.nativeTextIntents).length,1);
+ assert.deepEqual(app.unsavedCreates(),Object.keys(state.nativeTextIntents));app.done();
 });
 const token="04".repeat(32);
 const retained={version:4,drafts:{"7:9":"original"},readMarks:{},nativeTextIntents:{[token]:{kind:"create",token,server:7,channel:"9",expectedContext:context,text:"original"}}};
@@ -24,6 +25,7 @@ test("confirmed removal retires only the original conversation before native dis
   const app = pendingManagerApp({});
   await app.hydrate();
   app.nativeConversation(7, "9", context);
+  app.openFixtureWiki("Private title");
   app.type("keep this draft");
   const gate = deferred();
   app.holdSave(gate.promise);
@@ -31,10 +33,14 @@ test("confirmed removal retires only the original conversation before native dis
   await settle();
   assert.equal(app.state().writes.length, 1);
   const otherContext = "05".repeat(32);
+  app.seedEventPane();
   app.receiveMembership({ server: 7, context: otherContext, removed: true });
+  assert.equal(app.eventState().evTitle,"Private title");
   assert.equal(app.nativeRemoved(7, context), false);
 
   app.receiveMembership({ server: 7, context, removed: true });
+  assert.deepEqual(app.eventState(), { events: [], evTitle:"", evBody:"", flashEventId:"", confirmDeleteEventId:"", eventSaving:false });
+  assert.deepEqual(app.wikiContents(), [], "removal clears the open Wiki and its drafts synchronously");
   app.receiveMembership({ server: 7, context, removed: false });
   gate.resolve();
   assert.equal(await send, "uncertain");
@@ -67,7 +73,7 @@ test("native App seals only a mutation for its displayed revision and discards r
   app.nativeOwnHistory({ ...visible, scanning: true, item: null }, visible);
   await app.nativeRefresh();
   assert.equal(app.nativeOwn().messages[row.action].item.revision, revision);
-  assert.deepEqual(app.nativeOwn().calls, [0, 1].map(() => ({ server: 7, channel: "9", expectedContext: context, ownAction: row.action })));
+  assert.deepEqual(app.nativeOwn().calls, [0, 1].map(() => ({ server: 7, channel: "9", expectedContext: context, ownAction: row.action, presentation: "confirmed-copies" })));
   await app.nativeChange(row.action, row.action, "stale edit");
   assert.equal(app.state().submissions.length, 0);
   app.answer(async args => saved(args));
@@ -107,12 +113,12 @@ test("native composer and automatic retry carry the same sealed reply parent", a
   assert.deepEqual(next.nativeTextIntents, {});
   app.done();
 });
-test("actual native scheduler retries retained custody without a gesture and retires its restored composer",async()=>{
+test("actual native scheduler retries old v4 custody without guessing whether an identical restored draft was sent",async()=>{
  const app=pendingManagerApp(retained);await app.hydrate();app.nativeConversation(7,"9",context);app.answer(async args=>saved(args));
  app.syncRetry();assert.deepEqual(app.retryTimers(),[5000]);app.fireRetry();await settle();await settle();
  assert.equal(app.state().submissions.length,1);assert.equal(app.state().submissions[0].args.retryToken,token);
- assert.deepEqual(app.state().nativeTextIntents,{});assert.equal(app.state().draft,"");
- assert.equal(await app.send(),"refused");assert.equal(app.state().submissions.length,1);app.done();
+ assert.deepEqual(app.state().nativeTextIntents,{});assert.equal(app.state().draft,"original");
+ assert.equal(app.state().submissions.length,1);app.done();
 });
 test("native automatic retry owns admission and preserves a draft edited while its seal waits",async()=>{
  const app=pendingManagerApp(retained);await app.hydrate();app.nativeConversation(7,"9",context);const gate=deferred();app.holdSave(gate.promise);app.answer(async args=>saved(args));
@@ -135,8 +141,8 @@ test("an old native retry cannot block or finish a new generation's retry",async
 test("actual native history distinguishes a failed read and empty filtered progress from absence",async()=>{
  const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);app.nativeHistory(new Error("read failed"));await app.nativeRefresh();
  assert.equal(app.state().nativeHistoryLoaded,false);assert.match(app.state().nativeHistoryError!,/could not be loaded/);
- app.nativeHistory(...Array.from({length:16},(_,i)=>({backend:"text-v2",scope:"own-saved-originals",next:String(i+1),end_exclusive:"1000",items:[]})));
- await app.nativeRefresh();assert.equal(app.state().nativeHistoryLoaded,true);assert.equal(app.state().nativeCursor?.next,"16");assert.equal(app.state().nativeCursor?.end,"1000");assert.deepEqual(app.state().nativeOriginals,[]);app.done();
+ app.nativeHistory(...Array.from({length:16},(_,i)=>({backend:"text-v2",scope:"own-saved-originals",next:String(i === 0 ? 1 : 880 + i),end_exclusive:"1000",items:[]})));
+ await app.nativeRefresh();assert.equal(app.state().nativeHistoryLoaded,true);assert.deepEqual(app.state().nativeCursor,{start:"880",next:"895",end:"1000"});assert.deepEqual(app.state().nativeOriginals,[]);app.done();
 });
 
 test("received text is fetched for the exact installed view and discarded after retirement", async () => {
@@ -151,7 +157,7 @@ test("received text is fetched for the exact installed view and discarded after 
   app.nativeHistory(reply);
   await app.receiveNotice(notice);
   assert.deepEqual(app.state().nativeHistoryCalls[0], {
-    server: 7, channel: "9", expectedContext: context, receivedAction: row.action,
+    server: 7, channel: "9", expectedContext: context, receivedAction: row.action, presentation: "signed-reply",
   });
   assert.deepEqual(app.received(), [received]);
   assert.deepEqual(app.state().nativeOriginals, []);
@@ -173,6 +179,23 @@ test("received text is fetched for the exact installed view and discarded after 
   pending.resolve(reply);
   await read;
   assert.deepEqual(app.received(), []);
+  app.done();
+});
+
+test("retrying a failed earlier window keeps its requested cursor and snapshot end", async () => {
+  const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);
+  const page=(next:number) => ({backend:"text-v2",scope:"own-saved-originals",next:String(next),end_exclusive:"300",items:[]});
+  app.nativeHistory(page(8), ...Array.from({length:15},(_,i)=>page(188+i*8)));
+  await app.nativeRefresh();
+  assert.equal(app.state().nativeCursor.start,"180");
+  app.nativeHistory(new Error("Read temporarily failed"));
+  await app.nativeRefresh(false,true,true);
+  assert.equal(app.state().nativeHistoryCalls.at(-1).start,"52");
+  app.nativeHistory(...Array.from({length:16},(_,i)=>page(60+i*8)));
+  await app.retryFailedNativeHistory();
+  // Both reads covered adjacent ordinal ranges, even though they contained
+  // no originals in this channel. Returning toward the tail needn't re-read them.
+  assert.deepEqual(app.state().nativeCursor,{start:"52",next:"300",end:"300"});
   app.done();
 });
 
@@ -228,6 +251,138 @@ test("a recovered deletion supersedes an older live reply already in flight", as
   app.done();
 });
 
+test("invite preview retries only transient contention and never joins automatically", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.setNativeJoin("original invitation", "127.0.0.1",
+    new Error("Invite preview is busy. Try again."), { approved_host_required: true });
+  await app.nativeJoin();
+  assert.deepEqual(app.nativeJoinCalls().map((call: { command: string }) => call.command), ["preview_invite", "preview_invite"]);
+  assert.equal(app.state().busy, false);
+  assert.equal(app.state().activeServerId, null);
+  app.done();
+});
+
+test("changing an invitation while its preview is busy abandons the old review", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.setNativeJoin("original invitation", "", new Error("Invite preview is busy. Try again."));
+  const old = app.nativeJoin();
+  await settle();
+  app.setNativeJoin("new invitation", "", { approved_host_required: true });
+  await old;
+  assert.equal(app.nativeJoinCalls().length,1);
+  await app.nativeJoin();
+  assert.deepEqual(app.nativeJoinCalls().map((call: { args: {inviteHex:string} }) => call.args.inviteHex), ["original invitation","new invitation"]);
+  app.done();
+});
+
+test("locking clears a reviewed invitation, its host and private group label before another vault opens", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.setNativeJoin("previous vault invitation", "127.0.0.1", {approved_host_required:true});
+  await app.nativeJoin();
+  app.nameJoinedGroup("private name");
+  assert.equal(app.inviteForm().code,"previous vault invitation");
+  app.lock();
+  const cleared={invite:"",preview:null,code:"",host:"",name:"",error:""};
+  assert.deepEqual(app.inviteForm(),cleared);
+  await app.unlock();
+  assert.deepEqual(app.inviteForm(),cleared);
+  await app.nativeJoin();
+  assert.equal(app.nativeJoinCalls().length,1);
+  app.done();
+});
+
+test("a slow preview is single-flight and cannot repopulate the form after lock", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  const slow=deferred<{approved_host_required:boolean}>();
+  app.setNativeJoin("previous invitation", "127.0.0.1", slow.promise);
+  const old=app.nativeJoin();
+  await settle();
+  assert.equal(app.state().busy,false);
+  await app.nativeJoin();
+  assert.equal(app.nativeJoinCalls().length,1);
+  app.lock();
+  await app.unlock();
+  slow.resolve({approved_host_required:true});
+  await old;
+  assert.deepEqual(app.inviteForm(),{invite:"",preview:null,code:"",host:"",name:"",error:""});
+  app.done();
+});
+
+test("a confirmed Join repeats an unstarted admission with the same preview and inputs", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  const stamp = "9007199254740993";
+  app.setNativeJoin("invitation", "127.0.0.1", {approved_host_required:true, join_generation:stamp},
+    new Error("Chat is busy preparing to join."),
+    {backend:"text-v2",server:7,context,channel:"9",name:"Group",display_name:"Catte",is_dm:false});
+  await app.nativeJoin();
+  await app.nativeJoin();
+  const joins = app.nativeJoinCalls().filter((call: {command:string}) => call.command === "join_server");
+  assert.equal(joins.length, 2);
+  assert.equal(joins[0].args.expectedJoinGeneration, stamp);
+  assert.deepEqual(joins[0].args, joins[1].args);
+  assert.equal(app.state().activeServerId, 7);
+  app.done();
+});
+
+test("a confirmed Join ignores a stale pre-admission refusal and never repeats a possibly started Join", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  const preview = {approved_host_required:true, join_generation:"8"};
+  app.setNativeJoin("invitation", "127.0.0.1", preview, new Error("Chat is busy. Retry the same invitation."));
+  await app.nativeJoin();
+  await app.nativeJoin();
+  assert.equal(app.nativeJoinCalls().length, 2);
+  assert.match(app.inviteForm().error, /Retry the same invitation/);
+
+  const late = deferred<never>();
+  app.setNativeJoin("other invitation", "127.0.0.1", preview, late.promise);
+  await app.nativeJoin();
+  const joining = app.nativeJoin();
+  await settle();
+  app.lock();
+  await app.unlock();
+  late.reject(new Error("Chat is busy preparing to join."));
+  await joining;
+  assert.equal(app.nativeJoinCalls().length, 4);
+  assert.equal(app.inviteForm().error, "");
+  app.done();
+});
+
+test("continuous local contention ends the confirmed Join without issuing a late dial", async t => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  const refusal = deferred<never>();
+  app.setNativeJoin("invitation", "127.0.0.1", {approved_host_required:true, join_generation:"8"}, refusal.promise);
+  await app.nativeJoin();
+  let elapsed = 0;
+  t.mock.method(performance, "now", () => elapsed);
+  const joining = app.nativeJoin();
+  elapsed = 29_999;
+  refusal.reject(new Error("Chat is busy preparing to join."));
+  await settle();
+  elapsed = 30_001;
+  await joining;
+  assert.equal(app.nativeJoinCalls().length, 2);
+  assert.match(app.inviteForm().error, /Joining hasn't started/);
+  assert.equal(app.state().busy, false);
+  app.done();
+});
+
+test("a permanent invite error returns from review without retrying or connecting", async () => {
+  const app=pendingManagerApp({});
+  await app.hydrate();
+  app.setNativeJoin("expired invitation","127.0.0.1",new Error("This Chat V2 invite has expired."));
+  await app.nativeJoin();
+  assert.match(app.inviteForm().error,/expired/);
+  assert.equal(app.nativeJoinCalls().length,1);
+  app.done();
+});
+
 test("joining with an approved recovery preview starts history after the join releases Busy", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();
@@ -260,7 +415,7 @@ test("real App reads saved received bodies and suppresses them after a live chan
   assert.deepEqual(app.archive().items, [item]);
   assert.deepEqual(app.nativeArchiveCalls(), [
     { server: 7, channel: "9", expectedContext: context, archiveAfter: null, limit: 8 },
-    { server: 7, channel: "9", expectedContext: context, archivedAction: row.action },
+    { server: 7, channel: "9", expectedContext: context, archivedAction: row.action, presentation: "signed-reply" },
   ]);
 
   const pending = deferred<unknown>();
@@ -406,6 +561,58 @@ test("an archive body that stays Busy preserves the cursor for an exact retry", 
   app.done();
 });
 
+test("the capped archive window can revisit its first posts after paging past 64", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7,"9",context);
+  const page = (start: number) => {
+    const ids = Array.from({length:8}, (_,i) => (start+i).toString(16).padStart(64,"0"));
+    app.nativeArchivePages({backend:"text-v2",scope:"received-archive-index",available:true,ids,more:start<64},
+      ...ids.map(action=>({backend:"text-v2",scope:"received-archive",item:{action,text:action,certainty:"proven"}})));
+  };
+  for (let start=0; start<=64; start+=8) {
+    page(start);
+    await app.nativeArchiveRefresh(start>0);
+  }
+  assert.equal(app.archive().truncated,true);
+  assert.equal(app.archive().items.length,64);
+  page(0);
+  await app.nativeArchiveRefresh(false);
+  assert.equal(app.archive().items[0].action,"0".repeat(64));
+  assert.equal(app.archive().truncated,false);
+  app.done();
+});
+
+test("an own receipt survives a full incoming queue and a late first revision read", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const original = { ...row, action: "ee".repeat(32) };
+  app.nativeHistory({backend:"text-v2",scope:"own-saved-originals",next:"1",end_exclusive:"1",items:[original]});
+  const first = deferred<unknown>();
+  const selection = {backend:"text-v2",scope:"own-message-revision",action:original.action,scanning:false,
+    item:{revision:original.action,text:"original",status:"submitted"}};
+  const holder = "ab".repeat(32);
+  app.nativeOwnHistory(first.promise, {...selection,item:{...selection.item,holders:[holder]}});
+  const loading = app.nativeRefresh();
+  await settle();
+  const busy = deferred<unknown>();
+  app.nativeHistory(busy.promise);
+  const notice = { server:7, channel:"9", context };
+  const incoming = Array.from({length:64}, (_, n) =>
+    app.receiveNotice({...notice,action:n.toString(16).padStart(64,"0")}));
+  await settle();
+  await app.receiveNotice({...notice, action:original.action});
+  await settle();
+  assert.deepEqual(app.nativeOwn().messages[original.action]?.item.holders,[holder]);
+  first.resolve(selection);
+  await loading;
+  assert.deepEqual(app.nativeOwn().messages[original.action]?.item.holders,[holder]);
+  busy.resolve(null);
+  await Promise.all(incoming);
+  app.done();
+});
+
 test("an invalidation that cannot enter the full live queue schedules a fresh guarded page", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();
@@ -440,14 +647,51 @@ test("an invalidation that cannot enter the full live queue schedules a fresh gu
   app.done();
 });
 
-test("a slow initial history read excludes the real automatic scheduler and manual send until it retires",async()=>{
- const app=pendingManagerApp(retained);await app.hydrate();app.nativeConversation(7,"9",context);const gate=deferred<unknown>();
+test("Send seals the draft during a stalled history read and the scheduler dispatches its exact token after the read",async()=>{
+ const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);app.type("New message");const gate=deferred<unknown>();
  app.nativeHistory(gate.promise);const read=app.nativeRefresh();await settle();app.syncRetry();
  assert.equal(app.state().nativeHistoryLoading,true);assert.deepEqual(app.retryTimers(),[]);app.fireRetry();await settle();
- assert.equal(await app.send(),"refused");await app.nativeRetry();assert.equal(app.state().submissions.length,0);
+ assert.equal(await app.send(),"uncertain");await app.nativeRetry();assert.equal(app.state().submissions.length,0);
+ assert.equal(app.state().draft,"");
+ const [queued] = Object.values(app.state().nativeTextIntents) as {token:string;text:string}[];
+ assert.equal(queued.text,"New message");
+ app.type("Next draft");
  gate.resolve({backend:"text-v2",scope:"own-saved-originals",next:"0",end_exclusive:"0",items:[]});await read;
  app.answer(async args=>saved(args));app.syncRetry();assert.deepEqual(app.retryTimers(),[5000]);app.fireRetry();await settle();await settle();
- assert.equal(app.state().submissions.length,1);assert.equal(app.state().submissions[0].args.retryToken,token);app.done();
+ assert.equal(app.state().submissions.length,1);assert.equal(app.state().submissions[0].args.retryToken,queued.token);
+ assert.equal(app.state().draft,"Next draft");app.done();
+});
+test("identical queued replies stay distinct, keep press order and leave an identical unsent draft alone",async()=>{
+  const app=pendingManagerApp({}); await app.hydrate(); app.nativeConversation(7,"9",context);
+  const gate=deferred<unknown>();
+  app.nativeHistory(gate.promise);
+  const read=app.nativeRefresh(); await settle();
+  for (let press=0; press<2; press++) {
+    app.type("yes"); app.reply(row.action);
+    assert.equal(await app.send(),"uncertain");
+  }
+  const tokens=Object.keys(app.state().nativeTextIntents);
+  assert.equal(tokens.length,2);
+  assert.equal(app.state().sealed.drafts["7:9"],"");
+  gate.resolve({backend:"text-v2",scope:"own-saved-originals",next:"0",end_exclusive:"0",items:[]});
+  await read;
+  app.type("after"); assert.equal(await app.send(),"uncertain");
+  assert.equal(app.state().submissions.length,0);
+  app.type("yes"); app.reply(row.action);
+  app.answer(async args=>saved(args)); await app.nativeRetry();
+  const sent=app.state().submissions.map((entry:{args:Record<string,unknown>})=>entry.args);
+  assert.deepEqual(sent.map((args:Record<string,unknown>)=>args.text),["yes","yes","after"]);
+  assert.deepEqual(sent.slice(0,2).map((args:Record<string,unknown>)=>args.retryToken),tokens);
+  assert.equal(app.state().draft,"yes");
+  app.done();
+});
+test("a restarted queued Create never consumes a subsequently saved identical draft",async()=>{
+  const app=pendingManagerApp(retained);
+  await app.hydrate(); app.nativeConversation(7,"9",context);
+  app.answer(async args=>saved(args)); await app.nativeRetry();
+  assert.equal(app.state().draft,"original");
+  assert.equal(app.state().submissions.length,1);
+  app.done();
 });
 
 test("actual empty Native restore opens a recovered first Found and reads its local history",async()=>{

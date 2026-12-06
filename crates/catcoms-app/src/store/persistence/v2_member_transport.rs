@@ -31,7 +31,7 @@ use catcoms_replication::chat::{
     V2FrozenAdmission, V2GeneralPrefixVerifier, V2LocalArchiveOriginal, V2OrdinaryReceiveStatus,
     MAX_PARENTS,
 };
-use catcoms_rt::{Clock, CryptoRngCore, RequestCancellation, SystemClock, Topic, TransportError};
+use catcoms_rt::{Clock, CryptoRngCore, PeerId, RequestCancellation, SystemClock, TransportError};
 use catcoms_sync::owner_v2::{
     PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
     V2FounderMemberDependencyAccess, V2MemberDependencyRoute, V2MemberPublicationObservation,
@@ -137,6 +137,12 @@ impl NativeTextFounderDependencyExchange {
 }
 
 impl NativeTextFounderDependencyResponse {
+    /// Local expiry of an exact archive reply, set on receipt and only ever
+    /// shortened by the original ancestry walk. Live dependencies have none.
+    pub fn archive_deadline_ms(&self) -> Option<u64> {
+        self.archive_reply_deadline
+    }
+
     /// The native worker may further shorten an archive ancestry window.
     pub fn limit_archive_window(&mut self, deadline: u64) {
         if let Some(original) = &mut self.archive_reply_deadline {
@@ -1112,7 +1118,9 @@ impl FounderReceiveLedger {
 }
 
 pub(in crate::store) enum FounderReceiveOperation<'a> {
-    Subscription,
+    Subscription {
+        workspace: bool,
+    },
     Frame(
         &'a NativeChatMemberFrame,
         &'a FounderReceiveSession,
@@ -1137,6 +1145,15 @@ pub(in crate::store) enum FounderReceiveOperation<'a> {
         &'a FounderReceiveSession,
         &'a NativeChatMemberDependencies,
     ),
+    WorkspacePull(
+        founder_history::workspace_pull::PullTurn<'a>,
+        &'a NativeChatMemberDependencies,
+    ),
+    StudioPage(
+        founder_history::workspace_studio::StudioTurn<'a>,
+        &'a founder_history::FounderHistoryProvider,
+    ),
+    FilePage(founder_history::workspace_files::PageTurn<'a>),
     OwnHistory(
         &'a NativeChatMemberDependencyIncoming,
         &'a founder_history::FounderHistoryProvider,
@@ -1243,14 +1260,94 @@ pub(in crate::store) struct FounderArchivedMessage {
     pub(in crate::store) fee: CatalogReadReservation,
 }
 
+/// A scheduling hint for one connected admission. The weak generation token
+/// distinguishes reconnection without keeping the previous grant or transport alive.
+#[derive(Clone, Debug)]
+pub struct NativeTextCopyHolder {
+    pub peer: PeerId,
+    pub admission: [u8; 32],
+    /// Weak identity token only. An idle receipt cannot retain a retired grant allocation.
+    pub generation: std::sync::Weak<()>,
+}
+
+impl NativeTextCopyHolder {
+    /// A PeerId can acquire a new admission or establish a new Noise connection.
+    /// Either requires selecting a fresh query; a queued ID stays with its original peer.
+    pub fn same_grant(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && self.admission == other.admission
+            && self.generation.ptr_eq(&other.generation)
+    }
+
+    pub(in crate::store) fn current(
+        peer: PeerId,
+        admission: [u8; 32],
+        generation: &Arc<()>,
+    ) -> Self {
+        Self {
+            peer,
+            admission,
+            generation: Arc::downgrade(generation),
+        }
+    }
+}
+
+/// A current, authenticated archive holder supplied these complete signed bytes
+/// over its original connection. Its admission is independent of the signer.
+pub struct NativeTextArchiveCopy {
+    holder: [u8; 32],
+    revision: ActionId,
+    digest: [u8; 32],
+}
+catcoms_rt::redacted_debug! { NativeTextArchiveCopy; }
+impl NativeTextArchiveCopy {
+    /// Compare all three values without exposing a constructor for unchecked evidence.
+    pub fn matches(&self, holder: [u8; 32], revision: ActionId, signed_digest: [u8; 32]) -> bool {
+        self.holder == holder && self.revision == revision && self.digest == signed_digest
+    }
+
+    pub(in crate::store) fn checked(holder: [u8; 32], original: &SelectedV2MemberEnvelope) -> Self {
+        Self {
+            holder,
+            revision: original.action_data().id(),
+            digest: *blake3::hash(original.original_data()).as_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod archive_copy_tests {
+    use super::*;
+    #[test]
+    fn copy_confirmation_binds_the_holder_revision_and_complete_signed_bytes() {
+        let revision = ActionId::from_bytes([4; 32]);
+        let copy = NativeTextArchiveCopy {
+            holder: [3; 32],
+            revision,
+            digest: [5; 32],
+        };
+        assert!(copy.matches([3; 32], revision, [5; 32]));
+        assert!(!copy.matches([6; 32], revision, [5; 32]));
+        assert!(!copy.matches([3; 32], ActionId::from_bytes([7; 32]), [5; 32]));
+        assert!(!copy.matches([3; 32], revision, [8; 32]));
+    }
+}
+
 pub(in crate::store) enum FounderReceiveOutcome {
     Dependency(FounderDependencyReply),
+    WorkspaceExchange(Box<founder_history::workspace_pull::NativeFounderWorkspaceExchange>),
+    WorkspacePage(founder_history::workspace_pull::NativeWorkspacePage),
+    StudioOpened(Box<super::workspace_wiki::StudioQueryGrant>),
+    StudioSealed(Vec<u8>),
+    FileRead(founder_history::workspace_files::NativeWorkspaceSourceTask),
+    ReleaseFileRead,
     Contact([u8; catcoms_sync::V2_MEMBER_CONTACT_BYTES]),
     ArchiveInventoryRequest(NativeTextFounderArchiveInventory),
     ArchiveInventoryPage(NativeTextFounderArchivePage),
-    ArchiveOriginalRequest(Option<NativeTextFounderDependencyExchange>),
+    ArchiveOriginalRequest(Option<NativeTextFounderDependencyExchange>, bool),
+    ArchiveCopy(Option<NativeTextArchiveCopy>),
     Subscription(
-        Topic,
+        catcoms_sync::owner_v2::SubscriptionRoute,
         V2MemberPublicationObservation,
         CatalogReadReservation,
     ),

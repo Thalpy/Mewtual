@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { NativeComposer } from "./native-composer.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { addPendingSend, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, quarantinedPendingIntent, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted } from "./pending-sends.ts";
@@ -73,7 +74,8 @@ test("failed continuity hydration cannot replace the sealed pending identities w
     text: "a committed message whose acknowledgement was lost", replyTo: "" };
   const studioDraft = JSON.stringify({ version: 1, scope: { server: 1, channel: "1" }, group: "a".repeat(64), records: [] });
   const initial = sanitizeUiContinuity({ pendingSends: { [intent.token]: intent }, drafts: { room: intent.text }, studioDraft });
-  const app = new Function("initial", "sanitizeUiContinuity", "planLegacyReadMarkMigration", "console", `
+  const app = new Function("initial", "sanitizeUiContinuity", "planLegacyReadMarkMigration", "console", "nativeComposer", `
+    let nativeUnsealedCreates = {};
     let locked = false, uiStateLoadGeneration = 7, uiStateHydrationAttempt = 0, uiStateReady = false, uiStateSaveTimer,uiSessionRetired=false;
     let uiStateSaveChain = Promise.resolve(), uiStateSaveFailed = false, uiStateFailureToast = 0;
     let pendingSends = structuredClone(initial.pendingSends), drafts = structuredClone(initial.drafts), uiContinuityVersion = 1;
@@ -102,7 +104,7 @@ test("failed continuity hydration cannot replace the sealed pending identities w
       allowLoad() { failLoad = false; },
       state() { return { uiStateReady, pendingSends, drafts, writes, flushed, sealed, error }; }
     };
-  `)(initial, sanitizeUiContinuity, planLegacyReadMarkMigration, { warn() {} });
+  `)(initial, sanitizeUiContinuity, planLegacyReadMarkMigration, { warn() {} }, new NativeComposer());
 
   await app.load();
   assert.equal(app.state().uiStateReady, false);

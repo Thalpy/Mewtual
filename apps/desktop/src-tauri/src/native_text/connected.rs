@@ -48,7 +48,7 @@ pub(super) struct Source {
     // Distinct gossip losses only reorder this original worker. Nothing
     // survives a row replacement or UI generation change.
     history_loss: std::sync::Mutex<history::HistoryLossHints>,
-    founder_archive_peers: std::sync::Mutex<Option<NativeTextFounderArchivePeers>>,
+    pub(super) founder_archive_peers: Arc<std::sync::Mutex<Option<NativeTextFounderArchivePeers>>>,
     _payment: NativeUiInvocationMetadata,
 }
 const _: () = assert!(
@@ -221,7 +221,10 @@ async fn start_founder<R: tauri::Runtime>(
                     },
                     drain_outbox(&app, &source),
                     super::receiving::run_founder(&app, &source),
+                    super::workspace_delivery::founder(&app,&source),
+                    super::copy_receipts::run(&app, &source, true),
                     super::receiving::serve_founder_dependencies(&app, &source),
+                    super::studio_peers::scan_founder(&app, &source),
                     async {
                         if let Some(requests) = finish_founder_attachment(
                             &state, &source, NativeChatKeyPurpose::GoverningHeader, governing,
@@ -270,33 +273,19 @@ impl Source {
             founder_join: founder_turn::FounderJoinWaiter::default(),
             publication_idle: AtomicBool::new(false),
             history_loss: std::sync::Mutex::default(),
-            founder_archive_peers: std::sync::Mutex::new(None),
+            founder_archive_peers: data.member_work.founder_workspace_contacts.clone(),
             _payment: payment.take()?,
-        })
-    }
-
-    pub(super) fn mark_founder_archive_interest(&self) {
-        if let Some(mark) = self.generation.checked_add(1) {
-            self.member_work
-                .founder_archive_interest
-                .store(mark, Ordering::Release);
-        }
-    }
-
-    pub(super) fn founder_archive_enabled(&self) -> bool {
-        self.selection.founder().is_some_and(|founder| {
-            founder.is_recovered_founder_data()
-                || self.generation.checked_add(1).is_some_and(|mark| {
-                    self.member_work
-                        .founder_archive_interest
-                        .load(Ordering::Acquire)
-                        == mark
-                })
         })
     }
 
     pub(super) fn remember_archive_peers(&self, peers: Option<NativeTextFounderArchivePeers>) {
         if let Ok(mut old) = self.founder_archive_peers.lock() {
+            if peers.is_some() && self.scope.is_cancelled() {
+                return;
+            }
+            if peers.is_none() && old.as_ref().is_some_and(|p| p.is_current_cached()) {
+                return;
+            }
             let retired = std::mem::replace(&mut *old, peers);
             drop(old);
             drop(retired);
@@ -317,6 +306,20 @@ impl Source {
         match stored.as_ref() {
             Some(peers) => peers.candidates(),
             None => Some(Vec::new()),
+        }
+    }
+
+    pub(super) fn copy_holders(&self) -> Option<Vec<catcoms_app::store::NativeTextCopyHolder>> {
+        match &self.selection {
+            server_table::NativeSelection::Joined(row) => row.copy_holders(),
+            server_table::NativeSelection::Founder(_) => {
+                self.founder_archive_candidates().map(|holders| {
+                    holders
+                        .into_iter()
+                        .map(|holder| holder.copy_holder())
+                        .collect()
+                })
+            }
         }
     }
 
@@ -440,6 +443,58 @@ impl Source {
         }
     }
 
+    pub(super) async fn notify_workspace_document<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        kind: catcoms_replication::WorkspaceDocument,
+    ) {
+        let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
+            return;
+        };
+        let store = state.store.lock().await;
+        let table = state.servers.lock().await;
+        if !self.still_installed(state, &store, &table) {
+            return;
+        }
+        let server = self.selection.id_data();
+        if let Some(row) = table.native(&server) {
+            let _ = app.emit_to(
+                "main",
+                "chat-v2-workspace-document",
+                serde_json::json!({"server":server,"context":hex::encode(row.data().request),"document":match kind {
+                    catcoms_replication::WorkspaceDocument::Wiki => "wiki",
+                    catcoms_replication::WorkspaceDocument::Calendar => "events",
+                    catcoms_replication::WorkspaceDocument::Announcements => "announcements",
+                    catcoms_replication::WorkspaceDocument::Files => "files",
+                }}),
+            );
+        }
+    }
+
+    pub(super) async fn notify_studio<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        target: catcoms_replication::studio::StudioTarget,
+    ) {
+        use catcoms_replication::studio::StudioTarget;
+        let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
+            return;
+        };
+        let store = state.store.lock().await;
+        let table = state.servers.lock().await;
+        if self.still_installed(state, &store, &table) {
+            let object = match target {
+                StudioTarget::Index { .. } => None,
+                StudioTarget::Score { object, .. } | StudioTarget::Flipnote { object, .. } => {
+                    Some(hex::encode(object))
+                }
+            };
+            let _=app.emit_to("main","studio-updated",serde_json::json!({"server":self.selection.id_data(),"channel":self.channel().to_string(),"object":object}));
+        }
+    }
+
     pub(super) fn still_installed(
         &self,
         state: &AppState,
@@ -465,6 +520,7 @@ impl Source {
         state: &AppState,
         removed: bool,
     ) {
+        self.member_work.wake_workspace_tail();
         let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
             return;
         };
@@ -489,6 +545,33 @@ impl Source {
 
     pub(super) async fn capture(&self, state: &AppState) -> Option<Preparation> {
         self.try_capture_founder(state).await.ok()
+    }
+
+    /// A selected foreground operation keeps its original row across short physical
+    /// budget and registry contention. Give the member turn back before sleeping
+    /// so the current reader or writer can finish, including in a solo group.
+    pub(super) async fn foreground_founder(
+        &self,
+        state: &AppState,
+        mut turn: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Result<(tokio::sync::OwnedMutexGuard<()>, Preparation), &'static str> {
+        let scope = self.negative();
+        let mut delay = Duration::from_millis(25);
+        loop {
+            match self.try_capture_founder(state).await {
+                Ok(ready) => return Ok((turn, ready)),
+                Err(AttachFounder::Contended) => {
+                    drop(turn);
+                    super::files::wait_for_workspace(&scope, &mut delay).await?;
+                    turn = self
+                        .member_work()
+                        .foreground(scope.clone())
+                        .await
+                        .ok_or(listing::STALE)?;
+                }
+                Err(_) => return Err(listing::STALE),
+            }
+        }
     }
 
     async fn try_capture_founder(&self, state: &AppState) -> Result<Preparation, AttachFounder> {
@@ -670,6 +753,8 @@ async fn start_dependencies<R: tauri::Runtime>(
                     serve_dependencies(app.clone(), source.clone(), provider),
                     drain_outbox(&app, &source),
                     serve_joined_governing(&app, &source),
+                    super::workspace_delivery::joined(&app,&source),
+                    super::copy_receipts::run(&app, &source, false),
                     history::recover(&app, &source),
                     contact_recovery::restore(&app, &source),
                     contact_recovery::restore_founder(&app, &source),
@@ -1335,6 +1420,18 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         match result {
             Ok((Ok((_selected, removed)), _)) => {
                 poll_schedule.selected_successor(only_founder_route);
+                if removed {
+                    source
+                        .member_work
+                        .files_retired
+                        .store(true, Ordering::SeqCst);
+                    upload_session::retire_native(
+                        &state,
+                        source.selection.id_data(),
+                        source.instance,
+                    )
+                    .await;
+                }
                 source.notify_membership(app, &state, removed).await;
                 if !removed && !source.publication_idle.load(Ordering::SeqCst) {
                     source.member_work.publication_wake.notify_one();
@@ -1992,7 +2089,6 @@ async fn capture_pending_join(
 }
 
 enum JoinTurn {
-    Delivered,
     Continue(tokio::sync::OwnedMutexGuard<()>),
     Finished,
 }
@@ -2012,7 +2108,8 @@ async fn serve<R: tauri::Runtime>(
     {
         let connection = responder.original_connection();
         let state = app.state::<AppState>();
-        let mut turn = serve_join(&state, source, requester, proto, &data, responder, None).await;
+        let (turn, mut roster_dirty) =
+            serve_join(&state, source, requester, proto, &data, responder, None).await;
         if let JoinTurn::Continue(local) = turn {
             #[cfg(test)]
             let probe = state
@@ -2035,7 +2132,6 @@ async fn serve<R: tauri::Runtime>(
             }
             // Never wait for the retry with the row held. A different or
             // absent request leaves the next turn to the normal row FIFO.
-            turn = JoinTurn::Finished;
             // Release the retired first frame before the next handler can
             // block. The replacement holds only its own transport credit.
             if let Some(TransportEvent::Request {
@@ -2046,12 +2142,16 @@ async fn serve<R: tauri::Runtime>(
             }) =
                 connection.and_then(|lease| requests.try_take_same_join(requester, &lease, data))
             {
-                turn = serve_join(&state, source, from, proto, &data, responder, Some(local)).await;
+                let (_, dirty) =
+                    serve_join(&state, source, from, proto, &data, responder, Some(local)).await;
+                roster_dirty |= dirty;
             }
         } else {
             drop(data);
         }
-        if matches!(turn, JoinTurn::Delivered) {
+        // The local Add can commit before either lower request receives a Welcome.
+        // Refresh even when the same connection has no continuation to deliver it.
+        if roster_dirty {
             source.member_work.publication_wake.notify_one();
             source.notify_membership(app, &state, false).await;
         }
@@ -2069,9 +2169,10 @@ async fn serve_join(
     data: &bytes::Bytes,
     responder: catcoms_rt::Responder,
     mut same_turn: Option<tokio::sync::OwnedMutexGuard<()>>,
-) -> JoinTurn {
+) -> (JoinTurn, bool) {
+    let mut roster_dirty = false;
     if !responder.is_current() {
-        return JoinTurn::Finished;
+        return (JoinTurn::Finished, false);
     }
     // A continuation can try its original operation once before other
     // row users. It cannot confer the same preference on a third packet.
@@ -2148,24 +2249,30 @@ async fn serve_join(
             let mut pending = pending;
             #[cfg(test)]
             let continued = continuation_probe.clone().filter(|_| !may_continue);
-            let serve =
-                move || {
-                    let (result, retained_request) = prepared
-                        .serve_connected_join_request_retaining(proto, &body, &mut pending, scope);
-                    #[cfg(test)]
-                    if let Some(probe) = continued.filter(|_| result.is_ok()) {
-                        // Record actual App reply admission while the row
-                        // still belongs to this retry.
-                        probe.joined_same_turn.store(true, Ordering::SeqCst);
-                    }
-                    let continuation = (may_continue
-                        && retained_request
-                        && matches!(result, Err(V2MemberSaveRefusal::Cancelled))
-                        && !original_row.is_cancelled()
-                        && !waiting.authorized())
-                    .then_some(local);
-                    (result, pending, continuation)
-                };
+            let serve = move || {
+                let mut dirty = false;
+                let (result, retained_request) = prepared
+                    .serve_connected_join_observing_membership(
+                        proto,
+                        &body,
+                        &mut pending,
+                        scope,
+                        &mut dirty,
+                    );
+                #[cfg(test)]
+                if let Some(probe) = continued.filter(|_| result.is_ok()) {
+                    // Record actual App reply admission while the row
+                    // still belongs to this retry.
+                    probe.joined_same_turn.store(true, Ordering::SeqCst);
+                }
+                let continuation = (may_continue
+                    && retained_request
+                    && matches!(result, Err(V2MemberSaveRefusal::Cancelled))
+                    && !original_row.is_cancelled()
+                    && !waiting.authorized())
+                .then_some(local);
+                (result, pending, continuation, dirty)
+            };
             #[cfg(test)]
             if let Some(probe) = recovery_probe {
                 return Preparation::with_join_delivery_hook_for_test(
@@ -2233,17 +2340,20 @@ async fn serve_join(
             started,
             (
                 _requester,
-                served
-                    .as_ref()
-                    .map(|(result, pending, local)| (result, pending.is_some(), local.is_some())),
+                served.as_ref().map(|(result, pending, local, _)| {
+                    (result, pending.is_some(), local.is_some())
+                }),
             ),
         );
+        if let Ok((_, _, _, dirty)) = &served {
+            roster_dirty |= dirty;
+        }
         match served {
-            Ok((Ok(()), _, _)) => return JoinTurn::Delivered,
-            Ok((Err(V2MemberSaveRefusal::Cancelled), _, Some(local))) => {
-                return JoinTurn::Continue(local);
+            Ok((Ok(()), _, _, _)) => return (JoinTurn::Finished, roster_dirty),
+            Ok((Err(V2MemberSaveRefusal::Cancelled), _, Some(local), _)) => {
+                return (JoinTurn::Continue(local), roster_dirty);
             }
-            Ok((Err(V2MemberSaveRefusal::Busy), Some(original), None)) if attempt == 0 => {
+            Ok((Err(V2MemberSaveRefusal::Busy), Some(original), None, _)) if attempt == 0 => {
                 // Only a proven pre-entry Busy can return the original
                 // responder. The blocking call released its row first.
                 #[cfg(test)]
@@ -2258,7 +2368,7 @@ async fn serve_join(
             _ => break,
         }
     }
-    JoinTurn::Finished
+    (JoinTurn::Finished, roster_dirty)
 }
 
 async fn serve_governing<R: tauri::Runtime>(

@@ -61,6 +61,23 @@ impl StudioSourceCapture {
         })
     }
 }
+impl PreparedStudioSource {
+    pub(in crate::store) fn into_native(
+        self,
+        store: &ServerStore,
+        context: &catcoms_sync::workspace_wiki::studio::StudioMemberContext,
+    ) -> Result<EpochStudioState, AppError> {
+        if self.actor != context.actor
+            || self.owner != context.owner
+            || self.mls != context.mls_epoch
+            || self.state.unit.document().server_id != context.group
+            || !store.studio_source_bytes_match(&self.state)?
+        {
+            return Err(invalid("Studio source changed during preparation"));
+        }
+        Ok(self.state)
+    }
+}
 fn owner(group: &ServerGroup) -> Result<DeviceId, AppError> {
     group
         .designated_committer()
@@ -77,7 +94,28 @@ impl ServerStore {
         device: &MlsDevice,
     ) -> Result<Option<StudioSourceCapture>, AppError> {
         current_member(group, device)?;
-        let logical = target.document(&group.group_id()).map_err(invalid)?;
+        let context = catcoms_sync::workspace_wiki::studio::StudioMemberContext {
+            group: group.group_id(),
+            actor: device.device_id(),
+            owner: owner(group)?,
+            mls_epoch: group.epoch(),
+        };
+        let captured = self.capture_native_studio_source(server, &context, target)?;
+        if captured.is_some() && self.studio_source_is_warm(server, group, target, device) {
+            self.studio_source = None;
+        }
+        Ok(captured)
+    }
+
+    /// The original member supplies only public scope facts to the detached worker.
+    /// The resulting source must still match the exact vault and membership at use.
+    pub(in crate::store) fn capture_native_studio_source(
+        &self,
+        server: u64,
+        context: &catcoms_sync::workspace_wiki::studio::StudioMemberContext,
+        target: StudioTarget,
+    ) -> Result<Option<StudioSourceCapture>, AppError> {
+        let logical = target.document(&context.group).map_err(invalid)?;
         let scope = scope_bytes(server, &logical)?;
         let Some(record) =
             self.read_studio_record_bounded(&scope, source::MAX_RETAINED_BYTES as usize)?
@@ -85,18 +123,14 @@ impl ServerStore {
             return Ok(None);
         };
         self.check_studio_intent_link(server, &logical, &scope, &record.plain)?;
-        // Drop a matching stale unit before rebuilding it; never keep two mutable owners for it.
-        if self.studio_source_is_warm(server, group, target, device) {
-            self.studio_source = None;
-        }
         Ok(Some(StudioSourceCapture {
             mount: self.registry_mount(),
             server,
-            group: group.group_id(),
+            group: context.group.clone(),
             target,
-            actor: device.device_id(),
-            owner: owner(group)?,
-            mls: group.epoch(),
+            actor: context.actor,
+            owner: context.owner,
+            mls: context.mls_epoch,
             plain: record.plain,
             physical: record.physical_bytes,
         }))

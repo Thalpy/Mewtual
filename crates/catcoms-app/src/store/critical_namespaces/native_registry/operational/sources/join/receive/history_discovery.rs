@@ -10,13 +10,16 @@ use crate::store::persistence::v2_member_outbox::{DispositionCode, MemberEntrySt
 use catcoms_net::{
     NativeChatMemberDependencyExchange, NativeChatMemberDependencyIncoming,
     NativeChatMemberDependencyObservation, NativeChatMemberInventoryExchange,
+    NativeWorkspaceFileExchange, NativeWorkspaceStudioExchange,
 };
 use catcoms_replication::chat::Body;
 use catcoms_rt::{ConnectionLease, TransportError};
 use catcoms_sync::owner_v2::{
-    PreparedV2ArchiveHistoryRequest, PreparedV2MemberHistoryRequest, V2ArchiveHistoryCursor,
+    PreparedAuthorCopyRequest, PreparedV2ArchiveHistoryRequest, PreparedV2MemberHistoryRequest,
+    PreparedWorkspaceFilePage, PreparedWorkspaceStudioPage, V2ArchiveHistoryCursor,
     V2ArchiveHistoryPage, V2MemberHistoryCursor, V2MemberHistoryEntry, V2MemberHistoryPage,
-    V2_MEMBER_HISTORY_PAGE_SPAN,
+    VerifiedAuthorCopy, WorkspaceFilePage, WorkspaceFileWindow, WorkspaceStudioPage,
+    WorkspaceStudioPull, V2_MEMBER_HISTORY_PAGE_SPAN,
 };
 
 catcoms_rt::redacted_debug! {
@@ -32,14 +35,24 @@ const PARKED_PAGE_FEE: usize = 8 * 1024;
 // identities while it drops a child's paid ledger to ask for a parent.
 const ARCHIVE_ANCESTRY_FEE: usize = 4 * 1024;
 
+enum ConnectedExchange {
+    AuthorCopy(NativeChatMemberDependencyExchange),
+    Inventory(NativeChatMemberInventoryExchange),
+    File(NativeWorkspaceFileExchange),
+    Studio(NativeWorkspaceStudioExchange),
+}
+
 pub struct NativeTextJoinedHistoryExchange {
-    transport: NativeChatMemberInventoryExchange,
+    transport: ConnectedExchange,
     request: HistoryRequest,
     source: HistoryQuery,
     wire_scope: HistoryWireScope,
 }
 
 enum HistoryCursor {
+    AuthorCopy(ActionId, crate::store::NativeTextCopyHolder),
+    File(WorkspaceFileWindow),
+    Studio(WorkspaceStudioPull),
     Own(V2MemberHistoryCursor),
     Archive {
         cursor: Option<V2ArchiveHistoryCursor>,
@@ -48,6 +61,9 @@ enum HistoryCursor {
 }
 
 enum HistoryRequest {
+    AuthorCopy(PreparedAuthorCopyRequest),
+    File(PreparedWorkspaceFilePage),
+    Studio(PreparedWorkspaceStudioPage),
     Own(PreparedV2MemberHistoryRequest),
     Archive(PreparedV2ArchiveHistoryRequest, Option<ActionId>),
 }
@@ -55,6 +71,9 @@ enum HistoryRequest {
 impl HistoryRequest {
     fn wire_data(&self) -> &[u8] {
         match self {
+            Self::AuthorCopy(request) => request.wire_data(),
+            Self::File(request) => request.wire_data(),
+            Self::Studio(request) => request.wire_data(),
             Self::Own(request) => request.wire_data(),
             Self::Archive(request, _) => request.wire_data(),
         }
@@ -62,6 +81,9 @@ impl HistoryRequest {
 }
 
 enum HistoryPage {
+    AuthorCopy(Option<VerifiedAuthorCopy>),
+    File(WorkspaceFilePage),
+    Studio(WorkspaceStudioPage),
     Own(V2MemberHistoryPage),
     Archive {
         page: V2ArchiveHistoryPage,
@@ -77,6 +99,7 @@ pub(super) struct ArchivePageProof(());
 impl HistoryPage {
     fn contains(&self, action: ActionId) -> bool {
         match self {
+            Self::AuthorCopy(_) | Self::File(_) | Self::Studio(_) => false,
             Self::Own(page) => page.entries().iter().any(|entry| entry.action == action),
             Self::Archive { page, .. } => page.actions().binary_search(&action).is_ok(),
         }
@@ -84,6 +107,7 @@ impl HistoryPage {
 
     fn continuation(&self) -> Option<HistoryCursor> {
         match self {
+            Self::AuthorCopy(_) | Self::File(_) | Self::Studio(_) => None,
             Self::Own(page) => page.continuation().map(HistoryCursor::Own),
             Self::Archive { page, highest, .. } => Some(HistoryCursor::Archive {
                 cursor: Some(page.continuation()?),
@@ -192,6 +216,16 @@ pub struct NativeTextJoinedHistoryPage {
     query: HistoryQuery,
 }
 
+#[async_trait::async_trait]
+impl RequestAuthority for NativeTextJoinedHistoryPage {
+    fn authorized(&self) -> bool {
+        self.is_current_cached()
+    }
+    async fn revoked(&self) {
+        self.retired().await
+    }
+}
+
 impl NativeTextJoinedHistoryPage {
     /// Observation of the actual originally captured TCP generation only.
     /// Test DATA cannot mint a connection, rebind a page or authorize a fetch.
@@ -200,6 +234,26 @@ impl NativeTextJoinedHistoryPage {
         &self,
     ) -> bool {
         self.query.connection.is_live()
+    }
+
+    /// The archived IDs belong to this exact holder grant. An inventory and
+    /// its admission alone cannot confirm possession of any signed bytes.
+    pub fn archive_holder(&self) -> Option<[u8; 32]> {
+        (matches!(self.page, HistoryPage::Archive { .. }) && self.is_current_cached())
+            .then(|| *self.query.admission.as_bytes())
+    }
+
+    pub(super) fn holder_for_response(&self, source: &DependencyProvenance) -> Option<[u8; 32]> {
+        match (&self.page, source) {
+            (
+                HistoryPage::Archive { proof, .. },
+                DependencyProvenance::ArchivePage {
+                    proof: from,
+                    own_author: None,
+                },
+            ) if Arc::ptr_eq(proof, from) => self.archive_holder(),
+            _ => None,
+        }
     }
 
     pub fn data(&self) -> Option<&V2MemberHistoryPage> {
@@ -236,11 +290,54 @@ impl NativeTextJoinedHistoryPage {
         )
     }
 
+    /// Only a successfully opened page on this still-live registered row exposes bytes.
+    pub fn file_page(&self) -> Option<&WorkspaceFilePage> {
+        match &self.page {
+            HistoryPage::File(page) if self.is_current_cached() => Some(page),
+            _ => None,
+        }
+    }
+
+    pub fn author_copy(&self) -> Option<&VerifiedAuthorCopy> {
+        match &self.page {
+            HistoryPage::AuthorCopy(copy) if self.is_current_cached() => copy.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub fn studio_page(&self) -> Option<&WorkspaceStudioPage> {
+        match &self.page {
+            HistoryPage::Studio(page) if self.is_current_cached() => Some(page),
+            _ => None,
+        }
+    }
+
+    /// A fair background sweep parks only the exact grant and P1 continuation.
+    /// Release every decoded operation and its payment before visiting another peer.
+    pub fn into_studio_continuation(mut self) -> Option<Self> {
+        if !self.is_current_cached() {
+            return None;
+        }
+        let HistoryPage::Studio(page) = &mut self.page else {
+            return None;
+        };
+        let catcoms_replication::studio::catchup::StudioPageOutcome::Page(batch) =
+            &mut page.outcome
+        else {
+            return None;
+        };
+        batch.next.as_ref()?;
+        batch.operations = Vec::new();
+        self.query._fee = self.query._fee.retain_bytes(PARKED_PAGE_FEE).ok()?;
+        Some(self)
+    }
+
     pub fn action_at(&self, index: usize) -> Option<ActionId> {
         if !self.is_current_cached() {
             return None;
         }
         match &self.page {
+            HistoryPage::AuthorCopy(_) | HistoryPage::File(_) | HistoryPage::Studio(_) => None,
             HistoryPage::Own(page) => page.entries().get(index).map(|entry| entry.action),
             HistoryPage::Archive { page, .. } => page.actions().get(index).copied(),
         }
@@ -249,10 +346,14 @@ impl NativeTextJoinedHistoryPage {
 
 impl NativeTextJoinedHistoryExchange {
     pub async fn receive(self) -> Result<NativeTextJoinedHistoryResponse, TransportError> {
-        let wire = self
-            .transport
-            .request(self.request.wire_data(), self.wire_scope.signal.clone())
-            .await?;
+        let data = self.request.wire_data();
+        let scope = self.wire_scope.signal.clone();
+        let wire = match self.transport {
+            ConnectedExchange::AuthorCopy(lane) => lane.request(data, scope).await?,
+            ConnectedExchange::Inventory(lane) => lane.request(data, scope).await?,
+            ConnectedExchange::File(lane) => lane.request(data, scope).await?,
+            ConnectedExchange::Studio(lane) => lane.request(data, scope).await?,
+        };
         if self.wire_scope.signal.is_cancelled() || !self.source.is_current(&self.source.row) {
             return Err(TransportError::Cancelled);
         }
@@ -309,6 +410,9 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                     })
                     .map_err(|_| Refusal::Stale)?;
             }
+            HistoryPage::AuthorCopy(_) | HistoryPage::File(_) | HistoryPage::Studio(_) => {
+                return Err(Refusal::Stale)
+            }
             HistoryPage::Own(_) => {}
         }
         Ok(Some(
@@ -362,14 +466,17 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
 }
 
 impl NativeTextJoinedHistoryPage {
-    fn offered_provenance(&self) -> DependencyProvenance {
-        match &self.page {
+    fn offered_provenance(&self) -> Result<DependencyProvenance, V2MemberSaveRefusal> {
+        Ok(match &self.page {
+            HistoryPage::AuthorCopy(_) | HistoryPage::File(_) | HistoryPage::Studio(_) => {
+                return Err(V2MemberSaveRefusal::Stale)
+            }
             HistoryPage::Own(_) => DependencyProvenance::ApprovedAuthor(self.query.admission),
             HistoryPage::Archive { proof, .. } => DependencyProvenance::ArchivePage {
                 proof: proof.clone(),
                 own_author: None,
             },
-        }
+        })
     }
 }
 
@@ -445,6 +552,114 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         )
     }
 
+    /// Only existing, verified connections may be file sources. The initial
+    /// snapshot is bounded by the fixed Discovery table. Each use rechecks the grant.
+    pub fn workspace_file_holders(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+    ) -> Result<Vec<PeerId>, V2MemberSaveRefusal> {
+        self.with_member_receiver(selection, caller, |_| {
+            let table = selection
+                .original
+                .passive_history_peers
+                .try_lock()
+                .map_err(|_| V2MemberSaveRefusal::Busy)?;
+            Ok(table
+                .founder_outbox_peer()
+                .into_iter()
+                .chain(table.live_peers())
+                .collect())
+        })
+    }
+
+    /// Pin a Studio pull to this already connected member. A provider-local
+    /// continuation also retains the first approval and the original connection.
+    pub fn prepare_workspace_studio_exchange(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        provider: PeerId,
+        pull: WorkspaceStudioPull,
+        previous: Option<&NativeTextJoinedHistoryPage>,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextJoinedHistoryExchange, V2MemberSaveRefusal> {
+        if let Some(previous) = previous {
+            let page = previous.studio_page().ok_or(V2MemberSaveRefusal::Stale)?;
+            let catcoms_replication::studio::catchup::StudioPageOutcome::Page(accepted) =
+                &page.outcome
+            else {
+                return Err(V2MemberSaveRefusal::Stale);
+            };
+            if previous.query.peer != provider
+                || page.target != pull.target
+                || page.doc_id != pull.doc_id
+                || accepted.next.is_none()
+                || accepted.next.as_ref().map(|c| c.as_bytes())
+                    != pull.cursor.as_ref().map(|c| c.as_slice())
+            {
+                return Err(V2MemberSaveRefusal::Stale);
+            }
+        } else if pull.cursor.is_some() {
+            return Err(V2MemberSaveRefusal::Stale);
+        }
+        let channel = u128::from_be_bytes(pull.target.channel());
+        self.prepare_history_page(
+            selection,
+            (channel, provider, HistoryCursor::Studio(pull)),
+            previous.map(|p| &p.query),
+            caller,
+            rng,
+        )
+    }
+
+    pub fn prepare_workspace_file_exchange(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        peer: PeerId,
+        window: WorkspaceFileWindow,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextJoinedHistoryExchange, V2MemberSaveRefusal> {
+        self.prepare_history_page(
+            selection,
+            (channel, peer, HistoryCursor::File(window)),
+            None,
+            caller,
+            rng,
+        )
+    }
+
+    pub fn continue_workspace_file_exchange(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        previous: &NativeTextJoinedHistoryPage,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextJoinedHistoryExchange, V2MemberSaveRefusal> {
+        let page = previous.file_page().ok_or(V2MemberSaveRefusal::Stale)?;
+        let offset = page.window.offset as usize + page.bytes.len();
+        if offset >= page.total {
+            return Err(V2MemberSaveRefusal::Stale);
+        }
+        let window = WorkspaceFileWindow {
+            offset: u32::try_from(offset).map_err(|_| V2MemberSaveRefusal::Failed)?,
+            ..page.window
+        };
+        self.prepare_history_page(
+            selection,
+            (
+                previous.query.channel,
+                previous.query.peer,
+                HistoryCursor::File(window),
+            ),
+            Some(&previous.query),
+            caller,
+            rng,
+        )
+    }
+
     /// Discover eligible originals in a connected holder's shared archive.
     /// The separate own-outbox sweep retains its original wire contract.
     pub fn prepare_archive_history_exchange(
@@ -496,6 +711,30 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         .map(Some)
     }
 
+    /// Request one locally selected outgoing revision from a currently discovered
+    /// holder. The optional lane shares the inventory budget and has no continuation.
+    pub fn prepare_author_copy_exchange(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        holder: crate::store::NativeTextCopyHolder,
+        action: ActionId,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextJoinedHistoryExchange, V2MemberSaveRefusal> {
+        self.prepare_history_page(
+            selection,
+            (
+                channel,
+                holder.peer,
+                HistoryCursor::AuthorCopy(action, holder),
+            ),
+            None,
+            caller,
+            rng,
+        )
+    }
+
     fn prepare_history_page(
         self,
         selection: &NativeTextJoinedRowSelection,
@@ -505,12 +744,39 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<NativeTextJoinedHistoryExchange, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
-        let transport = self
-            .dependency_lane()?
-            .capture_inventory(provider)
-            .ok_or(Refusal::Unavailable)?;
-        let observation = transport.observe_route();
-        let connection = transport.observe_connection();
+        let lane = self.dependency_lane()?;
+        let (transport, observation, connection) = if matches!(cursor, HistoryCursor::File(_)) {
+            let file = lane
+                .capture_file_page(provider)
+                .ok_or(Refusal::Unavailable)?;
+            let current = (file.observe_route(), file.observe_connection());
+            (ConnectedExchange::File(file), current.0, current.1)
+        } else if matches!(cursor, HistoryCursor::AuthorCopy(..)) {
+            let tx = self
+                .dependency_lane()?
+                .capture_archive_recovery(provider)
+                .ok_or(Refusal::Unavailable)?;
+            let route = tx.observe_route();
+            let connection = tx.observe_connection();
+            (ConnectedExchange::AuthorCopy(tx), route, connection)
+        } else if matches!(cursor, HistoryCursor::Studio(_)) {
+            let studio = lane
+                .capture_studio_page(provider)
+                .ok_or(Refusal::Unavailable)?;
+            let route = studio.observe_route();
+            let connection = studio.observe_connection();
+            (ConnectedExchange::Studio(studio), route, connection)
+        } else {
+            let inventory = lane
+                .capture_inventory(provider)
+                .ok_or(Refusal::Unavailable)?;
+            let current = (inventory.observe_route(), inventory.observe_connection());
+            (
+                ConnectedExchange::Inventory(inventory),
+                current.0,
+                current.1,
+            )
+        };
         // Preparing a page reads the selected row and creates only an
         // outbound request. Hold the original A1 inventory through that
         // proof, then recheck its named files before the request can escape.
@@ -520,7 +786,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 if !observation.is_current_cached() {
                     return Err(Refusal::Stale);
                 }
-                let (admission, approval) = if matches!(&cursor, HistoryCursor::Own(_)) {
+                let (admission, approval) = if matches!(
+                    &cursor,
+                    HistoryCursor::AuthorCopy(..)
+                        | HistoryCursor::File(_)
+                        | HistoryCursor::Studio(_)
+                ) {
+                    source.require_file_holder(selection, provider, &connection)?
+                } else if matches!(&cursor, HistoryCursor::Own(_)) {
                     source.require_own_history_peer(selection, provider, &connection)?
                 } else {
                     source.require_history_peer(selection, provider, &connection)?
@@ -536,10 +809,18 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 // bound. Account for that overlap even for a small page.
                 let wire_fee = source
                     .metadata
-                    .reserve_join_node(REPLY_FEE)
+                    .reserve_join_node(if matches!(&cursor, HistoryCursor::Studio(_)) {
+                        5 * catcoms_rt::WORKSPACE_STUDIO_RESPONSE_MAX_BYTES + PARKED_PAGE_FEE
+                    } else {
+                        REPLY_FEE
+                    })
                     .map_err(|_| Refusal::Busy)?;
                 let ancestry_fee = if matches!(&cursor, HistoryCursor::Archive { .. }) {
                     ARCHIVE_ANCESTRY_FEE
+                } else if matches!(&cursor, HistoryCursor::File(_)) {
+                    catcoms_rt::WORKSPACE_FILE_RESPONSE_MAX_BYTES
+                } else if matches!(&cursor, HistoryCursor::Studio(_)) {
+                    catcoms_rt::WORKSPACE_STUDIO_RESPONSE_MAX_BYTES
                 } else {
                     0
                 };
@@ -552,6 +833,35 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .member_history_access(source.prefix, channel)
                     .map_err(|_| Refusal::Failed)?;
                 let request = match cursor {
+                    HistoryCursor::AuthorCopy(action, selected) => {
+                        let verifier = source
+                            .prefix
+                            .selected_member_verifier()
+                            .map_err(|_| Refusal::Stale)?;
+                        let grant = selection
+                            .original
+                            .passive_history_peers
+                            .try_lock()
+                            .map_err(|_| Refusal::Busy)?
+                            .copy_grant(&selected, &connection, verifier.replay_data())
+                            .ok_or(Refusal::Stale)?;
+                        source
+                            .node
+                            .author_copy_endpoint(source.prefix, channel, grant.remote())
+                            .and_then(|endpoint| endpoint.request(action, rng))
+                            .map(HistoryRequest::AuthorCopy)
+                    }
+                    HistoryCursor::Studio(pull) => access
+                        .prepare_studio_pull(
+                            provider,
+                            &pull.query(),
+                            pull.pixel.as_deref().copied(),
+                            rng,
+                        )
+                        .map(HistoryRequest::Studio),
+                    HistoryCursor::File(window) => access
+                        .prepare_file_page(provider, window, rng)
+                        .map(HistoryRequest::File),
                     HistoryCursor::Own(cursor) => access
                         .prepare_request(provider, cursor, rng)
                         .map(HistoryRequest::Own),
@@ -613,7 +923,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if !page.query.is_current(selection) || !page.page.contains(action) {
             return Err(Refusal::Stale);
         }
-        let provenance = page.offered_provenance();
+        let provenance = page.offered_provenance()?;
         self.prepare_page_exact(selection, page, action, provenance, caller, rng)
     }
 
@@ -632,7 +942,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self.prepare_uncovered_discovered_actions(
             selection,
             page,
-            action,
+            (action, false),
             std::iter::empty(),
             caller,
             rng,
@@ -662,14 +972,46 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         let first = page.action_at(start).ok_or(V2MemberSaveRefusal::Stale)?;
         let following =
             (1..MAX_OFFERS).map_while(|offset| page.action_at(start.checked_add(offset)?));
-        self.prepare_uncovered_discovered_actions(selection, page, first, following, caller, rng)
+        self.prepare_uncovered_discovered_actions(
+            selection,
+            page,
+            (first, false),
+            following,
+            caller,
+            rng,
+        )
+    }
+
+    /// Fetch the offered original either way. Only an already covered original
+    /// may be consumed exclusively for possession evidence. A missing revision
+    /// keeps its normal archive-selection path through this same paid response.
+    pub fn prepare_archive_copy_candidate(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        action: ActionId,
+        caller: RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(NativeTextJoinedDependencyExchange, bool), V2MemberSaveRefusal> {
+        let (covered, exchange) = self.prepare_uncovered_discovered_actions(
+            selection,
+            page,
+            (action, true),
+            std::iter::empty(),
+            caller,
+            rng,
+        )?;
+        Ok((
+            exchange.ok_or(V2MemberSaveRefusal::Failed)?,
+            covered.is_some(),
+        ))
     }
 
     fn prepare_uncovered_discovered_actions(
         self,
         selection: &NativeTextJoinedRowSelection,
         page: &NativeTextJoinedHistoryPage,
-        first: ActionId,
+        (first, fetch_covered): (ActionId, bool),
         following: impl Iterator<Item = ActionId>,
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
@@ -708,11 +1050,11 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     }
                     covered += 1;
                 }
-                Ok(true)
+                Ok(!fetch_covered)
             }),
             selection,
             (page.query.channel, first),
-            (None, Some(&page.query.signal), page.offered_provenance()),
+            (None, Some(&page.query.signal), page.offered_provenance()?),
             caller,
             rng,
         )?;
@@ -862,7 +1204,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         // Check the same held A1 files before releasing the decoded page.
         // Rejoined rows still perform their full registration proof.
         let page = self.with_held_registry_receiver(selection, caller, |source| {
-            let (admission, _) = if matches!(&response.request, HistoryRequest::Own(_)) {
+            let (admission, _) = if matches!(
+                &response.request,
+                HistoryRequest::AuthorCopy(_) | HistoryRequest::File(_) | HistoryRequest::Studio(_)
+            ) {
+                source.require_file_holder(selection, query.peer, &query.connection)?
+            } else if matches!(&response.request, HistoryRequest::Own(_)) {
                 source.require_own_history_peer(selection, query.peer, &query.connection)?
             } else {
                 source.require_history_peer(selection, query.peer, &query.connection)?
@@ -875,6 +1222,23 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 .member_history_access(source.prefix, query.channel)
                 .map_err(|_| Refusal::Failed)?;
             match &response.request {
+                HistoryRequest::AuthorCopy(request) => {
+                    let grant = source.copy_holder(selection, query.peer, &query.connection)?;
+                    source
+                        .node
+                        .author_copy_endpoint(source.prefix, query.channel, grant.remote())
+                        .and_then(|endpoint| endpoint.open_answer(request, &response.wire))
+                        .map(HistoryPage::AuthorCopy)
+                        .map_err(|_| Refusal::Stale)
+                }
+                HistoryRequest::Studio(request) => access
+                    .open_studio_answer(query.peer, request, &response.wire)
+                    .map(HistoryPage::Studio)
+                    .map_err(|_| Refusal::Stale),
+                HistoryRequest::File(request) => access
+                    .open_file_page(query.peer, request, &response.wire)
+                    .map(HistoryPage::File)
+                    .map_err(|_| Refusal::Stale),
                 HistoryRequest::Own(request) => access
                     .open_reply(query.peer, request, &response.wire)
                     .map(HistoryPage::Own)
@@ -984,6 +1348,41 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
 }
 
 impl<R: CryptoRngCore> ReceiverSource<'_, R> {
+    fn copy_holder(&self, selection: &NativeTextJoinedRowSelection, peer: PeerId, connection: &ConnectionLease)
+    -> Result<Arc<dyn crate::store::persistence::v2_member_transport::founder_history::workspace_files::FilePeer>, V2MemberSaveRefusal>{
+        let verifier = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| V2MemberSaveRefusal::Stale)?;
+        selection
+            .original
+            .passive_history_peers
+            .try_lock()
+            .map_err(|_| V2MemberSaveRefusal::Busy)?
+            .file_holder(peer, connection, verifier.replay_data())
+            .map(|(_, _, grant)| grant)
+            .ok_or(V2MemberSaveRefusal::Stale)
+    }
+    fn require_file_holder(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        peer: PeerId,
+        connection: &ConnectionLease,
+    ) -> Result<(OwnerBodyId, RequestCancellation), V2MemberSaveRefusal> {
+        let verifier = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
+        selection
+            .original
+            .passive_history_peers
+            .try_lock()
+            .map_err(|_| V2MemberSaveRefusal::Busy)?
+            .file_holder(peer, connection, verifier.replay_data())
+            .map(|(admission, signal, _)| (admission, signal))
+            .ok_or(V2MemberSaveRefusal::Unavailable)
+    }
+
     fn require_own_history_peer(
         &self,
         selection: &NativeTextJoinedRowSelection,

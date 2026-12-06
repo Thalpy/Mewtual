@@ -77,7 +77,8 @@ export function encodeStudioDraft(draft: StudioDraft): string {
 export function decodeStudioDraft(json: string): StudioDraft {
   if (new TextEncoder().encode(json).length > STUDIO_DRAFT_BYTES) fail();
   const root = obj(JSON.parse(json)); exact(root, ["version", "scope", "group", "records"]);
-  const scope = obj(root.scope); exact(scope, ["server", "channel"]);
+  const scope = obj(root.scope); exact(scope, ["server", "channel", "expectedContext"]);
+  if (scope.expectedContext !== undefined && !hex(scope.expectedContext, 64)) fail();
   if (root.version !== 1 || !int(scope.server, 0) || typeof scope.channel !== "string" || !/^(0|[1-9][0-9]{0,38})$/.test(scope.channel) || BigInt(scope.channel) > (1n << 128n) - 1n ||
       typeof root.group !== "string" || !/^(?:[0-9a-f]{2}){1,256}$/.test(root.group) || !Array.isArray(root.records) || root.records.length > 512) fail();
   const ids = new Set<number>(); let pixels = 0;

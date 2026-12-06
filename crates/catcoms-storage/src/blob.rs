@@ -12,6 +12,11 @@ use zeroize::Zeroizing;
 use crate::cid::Cid;
 use crate::StorageError;
 
+/// Storage prepares complete encrypted bytes before asking the caller to
+/// publish their held name. The callback executes at most once, synchronously.
+pub type BlobPublication<'a> =
+    dyn FnMut(&mut dyn FnMut() -> Result<(), StorageError>) -> Result<(), StorageError> + 'a;
+
 /// A content-addressed blob store. `put` returns the [`Cid`] of the bytes; `get`
 /// re-verifies that what comes back matches the address (tamper detection).
 ///
@@ -187,6 +192,18 @@ pub trait BlobStore {
 
     /// Store `bytes`, returning their content address.
     fn put(&mut self, bytes: &[u8]) -> Result<Cid, StorageError>;
+
+    /// Prepare a cache record while its originating selection may retire.
+    /// Implementations must guard the final held claim, including for duplicates.
+    fn put_guarded(
+        &mut self,
+        _bytes: &[u8],
+        _publish: &mut BlobPublication<'_>,
+    ) -> Result<Cid, StorageError> {
+        Err(StorageError::Io(
+            "guarded cache writes are unavailable".into(),
+        ))
+    }
 
     /// Prepare an opaque public held-blob read for an owned blocking worker. Native callers
     /// must prepay BlobReadPlan::memory_bound(max_bytes) BEFORE preparation (memory stores take
@@ -862,7 +879,12 @@ impl<R: CryptoRngCore> SealingBlobStore<R> {
     /// The temporary file is opened `create_new`, so even a stale name collision cannot make two
     /// writers share a file. No directory flush follows the rename: power loss may then lose the
     /// entry, which is simply fetched again, but cannot leave a torn record under the CID name.
-    fn write_atomic(&mut self, cid: &Cid, encoded: &[u8]) -> Result<(), StorageError> {
+    fn write_atomic(
+        &mut self,
+        cid: &Cid,
+        encoded: &[u8],
+        publish: &mut BlobPublication<'_>,
+    ) -> Result<(), StorageError> {
         use std::io::Write;
         let incoming = self.dir.join(crate::cache::INCOMING_DIR);
         std::fs::create_dir_all(&incoming).map_err(|e| StorageError::Io(e.to_string()))?;
@@ -896,7 +918,12 @@ impl<R: CryptoRngCore> SealingBlobStore<R> {
             .map_err(|e| StorageError::Io(e.to_string()));
         drop(file);
         let renamed = written.and_then(|()| {
-            std::fs::rename(&temp, self.path(cid)).map_err(|e| StorageError::Io(e.to_string()))
+            publish(&mut || {
+                std::fs::rename(&temp, self.path(cid))
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+                self.note_held(cid);
+                Ok(())
+            })
         });
         if renamed.is_err() {
             // Best effort: mount recovery removes anything this misses once the handle is gone.
@@ -965,23 +992,39 @@ impl<R: CryptoRngCore> BlobStore for SealingBlobStore<R> {
     }
 
     fn put(&mut self, bytes: &[u8]) -> Result<Cid, StorageError> {
+        if self.cache.is_some() {
+            return self.put_guarded(bytes, &mut |commit| commit());
+        }
         let cid = Cid::of(bytes);
-        let path = self.path(&cid);
-        // A corrupt sealed file still has the expected CID filename. Validate the record before
-        // deduplicating so an authenticated peer fetch can replace it with freshly sealed bytes.
         if !matches!(self.get_bounded(&cid, bytes.len()), Ok(Some(_))) {
             let sealed = seal(&self.key, bytes, &mut self.rng)?;
-            let encoded = encode_sealed(&sealed);
-            if self.cache.is_some() {
-                self.write_atomic(&cid, &encoded)?;
-            } else {
-                std::fs::write(&path, encoded).map_err(|e| StorageError::Io(e.to_string()))?;
-            }
+            std::fs::write(self.path(&cid), encode_sealed(&sealed))
+                .map_err(|e| StorageError::Io(e.to_string()))?;
         }
-        if self.cache.is_some() {
-            // Also for a healthy duplicate: a re-put during this mount is a fresh claim on the
-            // blob, so it must leave the mount set (never classed as unclaimed this mount).
-            self.note_held(&cid);
+        Ok(cid)
+    }
+
+    fn put_guarded(
+        &mut self,
+        bytes: &[u8],
+        publish: &mut BlobPublication<'_>,
+    ) -> Result<Cid, StorageError> {
+        if self.cache.is_none() {
+            return Err(StorageError::Io(
+                "guarded writes require a mounted cache".into(),
+            ));
+        }
+        let cid = Cid::of(bytes);
+        // A corrupt record can still have the expected name. Validate before
+        // deduplication. The membership guard covers only the new claim.
+        if matches!(self.get_bounded(&cid, bytes.len()), Ok(Some(_))) {
+            publish(&mut || {
+                self.note_held(&cid);
+                Ok(())
+            })?;
+        } else {
+            let sealed = seal(&self.key, bytes, &mut self.rng)?;
+            self.write_atomic(&cid, &encode_sealed(&sealed), publish)?;
         }
         Ok(cid)
     }

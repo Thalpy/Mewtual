@@ -22,7 +22,7 @@ pub use publication::{
 };
 pub use receiving::{
     NativeTextFounderDependencyProvider, NativeTextFounderMemberIngressPreparation,
-    NativeTextFounderMemberReceiver,
+    NativeTextFounderMemberReceiver, NativeWorkspaceFileProvider,
 };
 type MemberKeys<T, R> = (Arc<RuntimeCell<T, R>>, NativeFounderKeys);
 type JoinKeys<T, R> = (MemberKeys<T, R>, [NativeChatPreparedKeyCut; 3]);
@@ -223,6 +223,27 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         negative: &RequestCancellation,
     ) -> Result<(catcoms_replication::chat::owner_header::OwnerHeaderId, u64), V2MemberSaveRefusal>
     {
+        self.complete_governed_removal(target, negative, false)
+    }
+
+    /// Continue only an entered removal reported by this recovered founder.
+    /// Hold the same exclusive runtime loan through the check and the write.
+    pub fn resume_governed_removal(
+        self,
+        target: catcoms_replication::chat::owner_header::OwnerBodyId,
+        negative: &RequestCancellation,
+    ) -> Result<(catcoms_replication::chat::owner_header::OwnerHeaderId, u64), V2MemberSaveRefusal>
+    {
+        self.complete_governed_removal(target, negative, true)
+    }
+
+    fn complete_governed_removal(
+        self,
+        target: catcoms_replication::chat::owner_header::OwnerBodyId,
+        negative: &RequestCancellation,
+        resume_only: bool,
+    ) -> Result<(catcoms_replication::chat::owner_header::OwnerHeaderId, u64), V2MemberSaveRefusal>
+    {
         use V2MemberSaveRefusal as Error;
         if negative.is_cancelled() {
             return Err(Error::Cancelled);
@@ -244,6 +265,17 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             .map_err(|_| Error::Unavailable)?;
         let inner = &mut job.inner;
         let body = inner.loan.body.as_mut().ok_or(Error::Unavailable)?;
+        if resume_only
+            && body
+                .recovered_founder
+                .as_ref()
+                .is_none_or(|founder| founder.require_pending_removal(target).is_err())
+        {
+            // No writer or key cut was entered. Return the original loan clean
+            // so a late retry cannot strand a healthy founder as interrupted.
+            inner.loan.recorded = true;
+            return Err(Error::Unavailable);
+        }
         let rng = body.rng.as_mut().ok_or(Error::Unavailable)?;
         let cuts = (&mut sdk, &mut header, &mut ends);
         let result = if let Some(founder) = body.recovered_founder.as_mut() {
@@ -268,6 +300,67 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             AppError::Io(_) | AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => {
                 Error::Busy
             }
+            _ => Error::Failed,
+        })
+    }
+
+    /// Save to the original founder's sealed workspace. Retried requests use
+    /// the same revision id even when the native reply was lost after commit.
+    pub fn workspace_wiki(
+        self,
+        action: crate::store::NativeWikiAction<'_>,
+        negative: &RequestCancellation,
+        clock: &dyn catcoms_rt::Clock,
+    ) -> Result<crate::store::NativeWikiReply, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Error;
+        if negative.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let (cell, (keys, mut cut)) = self.prepare_using_issuer(|source, command| {
+            let cut = source
+                .prepare_cut(command, catcoms_rt::NativeChatKeyPurpose::WorkspaceDocument)
+                .map_err(|_| refused())?;
+            Ok((NativeFounderKeys::prepare(source, command)?, cut))
+        })?;
+        let mut ends = catcoms_rt::NativeChatKeyEnds::new();
+        let mut job = self.finish_prepared((cell, keys))?;
+        let inner = &mut job.inner;
+        inner.require_current().map_err(|_| Error::Cancelled)?;
+        let runtime = inner.loan.body.as_mut().ok_or(Error::Unavailable)?;
+        // A warm founder transferred its bootstrap clock into the MLS node.
+        // Both warm and recovered Wiki requests use the host's application clock.
+        let request = crate::store::persistence::workspace_wiki::WikiRequest {
+            action,
+            now: clock.now_ms(),
+            caller: negative,
+        };
+        let rng = runtime.rng.as_mut().ok_or(Error::Unavailable)?;
+        let result = if let Some(founder) = runtime.recovered_founder.as_mut() {
+            founder.save_workspace_page(
+                request,
+                &mut inner.keys,
+                &mut cut,
+                &mut ends,
+                runtime.founder_policy.genesis_seed_budget(),
+                rng,
+            )
+        } else {
+            let driver = runtime.driver.as_mut().ok_or(Error::Unavailable)?;
+            runtime.work.save_workspace_page(
+                driver,
+                request,
+                &inner.keys,
+                (&inner.keys.original, &mut cut, &mut ends),
+                rng,
+            )
+        };
+        inner.loan.recorded = true;
+        inner.require_current().map_err(|_| Error::Cancelled)?;
+        if negative.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        result.map_err(|error| match error {
+            AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => Error::Busy,
             _ => Error::Failed,
         })
     }

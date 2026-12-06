@@ -70,7 +70,6 @@ pub use governance_layout::{
 };
 pub use joined_pin::pending::NativeTextJoinedRegistrationData;
 pub use member_outbox_layout::V2MemberOutboxPolicy;
-pub use native_registry::NativeTextFounderDependencyProvider;
 pub use native_registry::NativeTextInvitePublication;
 pub use native_registry::NativeTextJoinedRegistryRowData;
 pub use native_registry::NativeTextJoinedRequestPreparation;
@@ -109,6 +108,7 @@ pub use native_registry::{
     NativeTextColdFounderSource, NativeTextFounderReviewExchange, NativeTextFounderReviewPage,
     NativeTextFounderReviewReply, NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
 };
+pub use native_registry::{NativeTextFounderDependencyProvider, NativeWorkspaceFileProvider};
 pub use native_registry::{
     NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
     NativeTextJoinedContactApprovalProof, NativeTextJoinedContactConsent,

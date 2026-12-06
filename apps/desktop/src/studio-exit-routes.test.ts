@@ -4,6 +4,7 @@
 // switchTo, which run the same Save inline) BEFORE it changes the route flag. Ctrl+F and
 // Ctrl+Shift+F used to assign `view = "chat"` directly, destroying a drawing the full draft queue
 // had refused to stage.
+import { nativeWikiRequests } from "./native-wiki-requests.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
@@ -233,7 +234,7 @@ function functionText(name: string): string {
 /** The production text of `names`, types stripped, evaluated with `state` as its scope. */
 function production<T>(names: string[], state: object): T {
   const parts = names.map(name => `const ${name} = (${stripTypeScriptTypes(functionText(name), { mode: "strip" }).trim()});`);
-  return new Function("state", `with (state) { ${parts.join("\n")} return { ${names.join(", ")} }; }`)(state) as T;
+  return new Function("state", "cur", `with (state) { ${parts.join("\n")} return { ${names.join(", ")} }; }`)(state, null) as T;
 }
 
 test("App's direct Inbox route stays put while window close is draining state", async () => {
@@ -490,7 +491,7 @@ function productionWikiActions() {
   const calls: { cmd: string; args: Record<string, unknown> }[] = [];
   const state = {
     activeServerId: 1 as number | null, viewGeneration: 1, wikiPaneSerial: 0, locked: false,
-    activeWikiPage: "X", wikiBody: "sent text", wikiDirty: true, wikiEdit: true, wikiDrafts: new Map<string, string>(),
+    windowCloseInFlight: false, activeWikiPage: "X", wikiBody: "sent text", wikiDirty: true, wikiEdit: true, wikiDrafts: new Map<string, string>(),
     wikiPages: ["X"], wikiMeta: {} as Record<string, string>, wikiFormat: "md", wikiReviewDays: 3, wikiDeleteArmed: true, wikiRedirectedFrom: "",
     wikiHistory: [] as unknown[], wikiHistorySel: "", showWikiHistory: false,
     viewCurrent: (gen: number, server: number | null) => gen === state.viewGeneration && server === state.activeServerId,
@@ -500,7 +501,7 @@ function productionWikiActions() {
     refreshWiki: async () => {}, toast: (_text: string) => {},
   };
   const app = production<{ saveWikiPage: () => Promise<void>; deleteWikiPage: (name: string) => Promise<void>; setWikiPageFormat: (fmt: string) => Promise<void>; openWikiHistory: () => Promise<void>; restoreWikiRev: (rev: string) => Promise<void> }>(
-    ["wikiPane", "wikiPaneCurrent", "saveWikiPage", "deleteWikiPage", "setWikiPageFormat", "openWikiHistory", "restoreWikiRev"], state);
+    ["wikiFeedbackCurrent", "wikiPane", "wikiPaneCurrent", "saveWikiPage", "deleteWikiPage", "setWikiPageFormat", "openWikiHistory", "restoreWikiRev"], state);
   const openPage = (page: string, body: string) => { state.activeWikiPage = page; state.wikiPaneSerial++; state.wikiBody = body; state.wikiDirty = true; };
   const switchServer = (id: number) => { state.activeServerId = id; state.viewGeneration++; };
   return { state, app, calls, openPage, switchServer, answer: async (ok: boolean) => { pending.resolve(ok); await flush(); }, history };
@@ -655,6 +656,7 @@ function productionOpenWikiPage() {
   const state = {
     view: "chat", viewGeneration: 1, activeServerId: 7 as number | null, error: "", windowCloseInFlight: false,
     wikiDirty: false, activeWikiPage: "", wikiPaneSerial: 0, wikiDrafts: new Map<string, string>(), wikiBody: "studio was here", wikiPages: ["Page"],
+    nativeEditor:{target:null,creating:false,id:1}, wikiEditorSerial:1,nativeDraftTargets:new Map(),nativeRecoveryPages:[],
     showInsert: false, insertTarget: "", closeInsert: () => {}, parseRedirect: () => null, revealWikiPage: () => {},
     wikiRedirectedFrom: "", wikiRenaming: false, wikiDeleteArmed: false, showWikiHistory: false, wikiReviewOpen: false, wikiHistorySel: "", wikiEdit: false,
     viewCurrent: (gen: number, server: number | null) => gen === state.viewGeneration && server === state.activeServerId,
@@ -663,9 +665,158 @@ function productionOpenWikiPage() {
   };
   const studio = scriptedStudio(() => state.view === "studio");
   state.studioExit = studio.exit;
-  const app = production<{ openWikiPage: (name: string) => Promise<void> }>(["openWikiPage"], state);
+  const app = production<{ openWikiPage: (name: string) => Promise<void> }>(["openWikiPage","wikiTarget","newWikiEditor","preserveReplacedWikiDraft"], state);
   return { state, studio, open: app.openWikiPage, respond: async () => { read.resolve("# Page"); await flush(); } };
 }
+
+test("a slow announcement read coalesces across writes and cannot block moderation", async () => {
+  const gate=deferred<void>();
+  const writes:string[]=[];
+  let reads=0, policy=false;
+  const state = {cur:{backend:"text-v2",context:"original"},nativeNews:{version:0,pending:0,writes:Promise.resolve()},
+    viewGeneration:1,nativeSelectedRemoved:false,unlockedViewCurrent:()=>true,nativeStatusControls:{},statuses:[],statusPolicy:false,
+    nativeStatusAdmin:false,nativeStatusIdentity:"",nativeStatusGrant:null,error:"",errorText:String,
+    nativeWikiRequest:(_server:number,call:(context:string)=>Promise<unknown>)=>call("original"),
+    async invoke(name:string,args:{edit?:{kind:string;on:boolean}}) {
+      if(name==="get_native_workspace_announcements") {
+        const result={rows:[],membersMayPost:policy,moderator:true,identity:"11".repeat(32)};
+        if(++reads===1)await gate.promise;
+        return result;
+      }
+      writes.push(args.edit!.kind); if(args.edit!.kind==="policy") policy=args.edit!.on;
+    }};
+  const app=production<{refreshNativeAnnouncements:(server:number)=>Promise<void>;
+    changeNativeAnnouncement:(server:number,edit:object)=>Promise<void>}>(["refreshNativeAnnouncements","changeNativeAnnouncement"],state);
+  const read=app.refreshNativeAnnouncements(1);
+  const first=app.changeNativeAnnouncement(1,{kind:"pin",id:"one",on:true});
+  const repeated=app.changeNativeAnnouncement(1,{kind:"pin",id:"one",on:true});
+  const second=app.changeNativeAnnouncement(1,{kind:"policy",on:true});
+  await settle();
+  assert.deepEqual(writes,["pin","policy"]);
+  assert.equal(reads,1);
+  gate.resolve();
+  await Promise.all([read,first,repeated,second]);
+  assert.equal(state.statusPolicy,true);
+  assert.equal(reads,2);
+  assert.deepEqual(state.nativeStatusControls,{});
+});
+
+test("a queued native reaction carries the exact announcement shown at click time", async()=>{
+  const gate = deferred<void>();
+  const sent: unknown[] = [];
+  const row = {id:"post", target:"old", reactions:[]};
+  const state = {cur:{backend:"text-v2",context:"room"},activeServerId:1,viewGeneration:1,nativeSelectedRemoved:false,
+    nativeNews:{version:0,pending:0,writes:gate.promise},nativeStatusControls:{},nativeStatusIdentity:"me",
+    statusReactionPickerFor:"post",unlockedViewCurrent:()=>true,error:"",errorText:String,
+    nativeWikiRequest:(_server:number,send:(context:string)=>Promise<void>)=>send("room"),
+    refreshNativeAnnouncements:async()=>{},invoke:async(_cmd:string,args:{edit:unknown})=>{sent.push(args.edit);}};
+  const app=production<{toggleStatusReaction:(post:typeof row,emoji:string)=>Promise<void>}>(["toggleStatusReaction","changeNativeAnnouncement"],state);
+  const result=app.toggleStatusReaction(row,"tea");
+  row.target="replacement";
+  gate.resolve();
+  await result;
+  assert.deepEqual(sent,[{kind:"reaction",id:"post",expectedTarget:"old",emoji:"tea",on:true}]);
+});
+
+test("typing binds an announcement to the permission visible before a close and reopen", async () => {
+  const pending = deferred<void>();
+  const sent: unknown[] = [];
+  const state = {
+    cur: {backend:"text-v2"}, activeServerId:1, nativeStatusAdmin:false, nativeStatusGrant:"first",
+    nativeComposerGrant:null as string | null, statusDraft:"", statusPosting:false, nativeNews:{},
+    uiStateLoadGeneration:1, viewGeneration:1, viewCurrent:()=>true, locked:false, uiStateReady:true,
+    windowCloseInFlight:false, error:"", errorText:String,
+    changeNativeAnnouncement:async (_server:number,edit:unknown)=>{ sent.push(edit); await pending.promise; },
+  };
+  const app=production<{setStatusDraft:(value:string)=>void;postStatus:()=>Promise<string>}>(["setStatusDraft","postStatus"],state);
+  app.setStatusDraft("on the train");
+  state.nativeStatusGrant="second";
+  app.setStatusDraft("on the train home");
+  const save = app.postStatus();
+  assert.deepEqual(sent,[{kind:"post",text:"on the train home",postingGrant:"first"}]);
+  app.setStatusDraft("");
+  app.setStatusDraft("new post");
+  pending.resolve();
+  assert.equal(await save,"sent");
+  assert.equal(state.statusDraft,"new post");
+  assert.equal(state.nativeComposerGrant,"second");
+});
+
+test("a failed refresh after a concurrent founder deletion preserves the edit until the next read",async()=>{
+  const original={id:"one",target:"first",text:"before"};
+  const edits:unknown[]=[];
+  let fail=true;
+  const state={cur:{backend:"text-v2",context:"room"},activeServerId:1,
+    nativeNews:{version:0,pending:0,writes:Promise.resolve()},viewGeneration:1,nativeSelectedRemoved:false,
+    unlockedViewCurrent:()=>true,nativeStatusControls:{},statuses:[original],statusPolicy:false,nativeStatusGrant:null,
+    nativeStatusIdentity:"",statusEditingId:"one",statusEditDraft:"unsaved words",nativeEditingRow:original,nativeStatusAdmin:true,
+    nativeComposerGrant:null,statusDraft:"existing draft",error:"",errorText:String,
+    nativeWikiRequest:(_server:number,fn:(context:string)=>Promise<unknown>)=>fn("room"),
+    invoke:async(name:string,args:{edit?:unknown})=>{
+      if(name==="apply_native_workspace_announcement"){edits.push(args.edit);return false;}
+      if(fail) throw new Error("temporarily unavailable");
+      return {rows:[],membersMayPost:false,postingGrant:null,moderator:true,identity:"founder"};
+    }};
+  const app=production<{saveStatusEdit:(row:object)=>Promise<void>;refreshNativeAnnouncements:(id:number)=>Promise<void>}>(
+    ["changeNativeAnnouncement","refreshNativeAnnouncements","cancelStatusEdit","saveStatusEdit","setStatusDraft"],state);
+  await app.saveStatusEdit(original);
+  assert.deepEqual(edits,[{kind:"edit",id:"one",expectedTarget:"first",text:"unsaved words"}]);
+  assert.equal(state.statusEditingId,"one");
+  assert.equal(state.statusEditDraft,"unsaved words");
+  fail=false;
+  await app.refreshNativeAnnouncements(1);
+  assert.equal(state.statusDraft,"existing draft\n\nunsaved words");
+  assert.equal(state.statusEditingId,"");
+  assert.equal(edits.length,1);
+});
+
+test("a refused announcement edit preserves the original member's draft", async()=>{
+  const state={cur:{backend:"text-v2"},activeServerId:1,nativeNews:{},nativeEditingRow:{id:"one",target:"original"},statusEditingId:"one",statusEditDraft:"Unsaved change",error:"",errorText:String,
+    changeNativeAnnouncement:async()=>{throw Error("request refused");}};
+  const app=production<{saveStatusEdit:(row:object)=>Promise<void>}>(["cancelStatusEdit","saveStatusEdit"],state);
+  await app.saveStatusEdit({id:"one",text:"Original"});
+  assert.equal(state.statusEditDraft,"Unsaved change");
+  assert.equal(state.statusEditingId,"one");
+  assert.equal(state.error,"Error: request refused");
+});
+
+test("a native Wiki read arriving after a save rereads the new revision, and removal discards the result", async () => {
+  for (const remove of [false, true]) {
+    const original = productionOpenWikiPage();
+    const first = deferred<{ pages: Record<string, string> }>();
+    let reads = 0;
+    const state = Object.assign(original.state, {
+      cur: { backend: "text-v2", context: "original" }, nativeSelectedRemoved: false, nativeWikiVersion: 0,
+      unlockedViewCurrent: original.state.viewCurrent,
+      readNativeWiki: () => ++reads === 1 ? first.promise : Promise.resolve({ pages: { Page: "new body" }, targets:{Page:"new-target"} }),
+    });
+    const opened = original.open("Page");
+    await flush();
+    state.nativeWikiVersion++;
+    state.nativeSelectedRemoved = remove;
+    first.resolve({ pages: { Page: "old body" } });
+    await opened;
+    assert.equal(reads, remove ? 1 : 2);
+    assert.equal(state.wikiBody, remove ? "studio was here" : "new body");
+  }
+});
+
+test("an older native Wiki history result cannot replace a newer revision", async () => {
+  const h = productionWikiActions();
+  const first = deferred<{ history: {id:string}[] }>();
+  let reads = 0;
+  const state = Object.assign(h.state, { cur: { backend: "text-v2", context: "original" },
+    nativeSelectedRemoved: false, nativeWikiVersion: 0, readNativeWiki: () => ++reads === 1
+      ? first.promise : Promise.resolve({history:[{id:"new"}]}) });
+  h.openPage("Page","saved");
+  const opening = h.app.openWikiHistory();
+  await flush();
+  state.nativeWikiVersion++;
+  first.resolve({history:[{id:"old"}]});
+  await opening;
+  assert.equal(state.wikiHistorySel,"new");
+  assert.equal(reads,2);
+});
 
 test("a wiki response that arrives after the member went back to the Studio never replaces the Studio", async () => {
   // Superseded: returning to the Studio (switchView claims a newer route) with unstageable work.
@@ -774,7 +925,7 @@ async function productionServerRemoval(opts: { applyFails?: boolean; whileLeavin
   const session = st.ensureStudio(ME);
   st.setStudioScope(SERVER, CHANNEL); session.flush(); session.open(DOC); await settle(8);
   const state = {
-    servers: [{ id: SERVER, name: "Alpha" }, { id: OTHER, name: "Beta" }], activeServerId: SERVER as number | null, view: "studio",
+    servers: [{ id: SERVER, name: "Alpha" }, { id: OTHER, name: "Beta" }], activeServerId: SERVER as number | null, view: "studio", leaveConfirm: null,
     windowCloseInFlight: false, locked: false, uiStateReady: true, uiStateLoadGeneration: 1, inCall: false, callServer: null, error: "", fileTrustPolicies: {},
     restoredStudioDraft: null as string | null, leavingServers: new Map<number, { session: number; closed: boolean }>(),
     leaveVoice: () => {}, saveUiStateImmediately: async () => {}, beginViewSwitch: () => {},
@@ -1043,4 +1194,170 @@ test("a removed server stays coherent when the leave fails after the stop, the e
     unloaded.state.restoredStudioDraft = json.replace(`"server":${SERVER}`, `"server":${OTHER}`);
     await unloaded.app.leaveServer(SERVER); assert.deepEqual(unloaded.calls, ["leave_server"], "another server's: left");
   } finally { disposeStudio(); }
+});
+
+test("native Wiki confirmation, completion and feedback stay on the originally armed page", async () => {
+  for (const scenario of ["rename-replace", "delete-replace", "delete-committed", "delete-locked"] as const) {
+    const saved=deferred<boolean>();
+    const calls:string[]=[],feedback:string[]=[];
+    const state={
+      cur:{backend:"text-v2",context:"original"},activeServerId:1, viewGeneration:1,wikiPaneSerial:1, windowCloseInFlight:false,
+      nativeWikiTargets:{Private:"first"},nativeSelectedRemoved:false,activeWikiPage:"Private",wikiBody:"draft",
+      wikiDirty:true,wikiEdit:true,wikiRedirectedFrom:"",wikiRenaming:false,wikiRenameTo:"",wikiDeleteArmed:false,
+      wikiRenameGuard:undefined,wikiDeleteGuard:undefined,
+      unlockedViewCurrent:(gen:number,server:number)=>state.viewGeneration===gen && state.activeServerId===server,
+      viewCurrent:(gen:number,server:number)=>state.viewGeneration===gen && state.activeServerId===server,
+      studioExit:{begin:()=>({})},setTimeout:()=>0,
+      refreshWiki:async()=>{},toast:(message:string)=>feedback.push(message),
+      manageNativeWiki:async(_s:number,edit:{kind:string})=>{calls.push(edit.kind);return saved.promise;},
+    };
+    const app=production<{startWikiRename():void;commitWikiRename():Promise<void>;armWikiDelete():void;deleteWikiPage(n:string):Promise<void>}>(
+      ["wikiPane","wikiPaneCurrent","wikiTarget","wikiFeedbackCurrent","wikiStructureGuard","startWikiRename","commitWikiRename","armWikiDelete","deleteWikiPage"],state);
+    if(scenario==="rename-replace"){
+      app.startWikiRename();state.wikiRenameTo="Renamed";state.nativeWikiTargets.Private="second";
+      await app.commitWikiRename();
+    }else{
+      app.armWikiDelete();
+      if(scenario==="delete-replace")state.nativeWikiTargets.Private="second";
+      const operation=app.deleteWikiPage("Private");
+      if(scenario==="delete-locked"){state.viewGeneration++; saved.reject(new Error("previous private page"));}
+      else {state.nativeWikiTargets.Private="second"; saved.resolve(false);}
+      await operation;
+    }
+    assert.equal(state.wikiBody,"draft"); assert.equal(state.activeWikiPage,"Private");
+    assert.deepEqual(calls,scenario==="delete-committed" || scenario==="delete-locked" ? ["delete"]:[]);
+    if(scenario==="delete-locked")assert.deepEqual(feedback,[]);
+  }
+});
+
+
+test("native Wiki rename follows its committed Text only while the original editor remains clean", async () => {
+  for (const outcome of ["ack", "rejected", "deleted", "replaced", "typing", "retired", "removed"]) {
+    const original = outcome === "ack" ? "constructor" : "Home";
+    const ack = deferred<void>(), inDestination = deferred<void>(), resume = deferred<void>();
+    let reads = 0;
+    let destination: string | null = "renamed";
+    const feedback: string[] = [];
+    const state = {
+      cur: { backend:"text-v2", context:"group" }, activeServerId:1, viewGeneration:1, wikiPaneSerial:1,
+      activeWikiPage:original, wikiBody:"body", wikiDirty:false, wikiEdit:false, showWikiHistory:false,
+      wikiRenaming:false, wikiRenameTo:"Book", wikiRenameGuard:()=>true, wikiDeleteArmed:false,
+      nativeWikiTargets:{[original]:"original"} as Record<string,string>, nativeWikiVersion:1, nativeSelectedRemoved:false,
+      nativeEditor:{id:1,target:"original" as string|null,creating:false}, pendingNativeWikiRename:undefined,
+      nativeWikiModerator:true, wikiMap:{}, wikiMapFor:1, wikiPages:[original], wikiMeta:{}, wikiPending:[], wikiReviewDays:0,
+      nativeRecoveryPages:[] as string[], wikiDrafts:new Map<string,string>(), nativeDraftTargets:new Map(),
+      wikiRedirectedFrom:"", wikiReviewOpen:false, wikiHistorySel:"", showInsert:false, view:"wiki", error:"",
+      windowCloseInFlight:false, viewCurrent:()=>true, unlockedViewCurrent:()=>true, revealWikiPage:()=>{},
+      studioExit:{begin:()=>({current:()=>outcome !== "retired", leave:async()=>true})},
+      toast:(message:string)=>feedback.push(message),
+      readNativeWiki:async()=>{
+        if (++reads === 3 && outcome !== "retired") { inDestination.resolve(); await resume.promise; }
+        return {pages: destination ? {Book:"latest body"} : {}, targets: destination ? {Book:destination} : {},
+          meta:{}, pending:[], moderator:true, reviewDays:0};
+      },
+      newWikiEditor:(target:string|null)=>({id:2,target,creating:false}),
+      manageNativeWiki:async(_server:number,_edit:unknown,_page:string,renamed:(id:string)=>void)=>{
+        await ack.promise; renamed("renamed"); return false;
+      },
+      refreshWiki:()=>app.refreshNativeWiki(1),
+    };
+    const app: {commitWikiRename():Promise<void>;refreshNativeWiki(id:number):Promise<void>} = production(
+      ["wikiPane","wikiPaneCurrent","wikiFeedbackCurrent","wikiTarget","preserveReplacedWikiDraft",
+        "refreshNativeWiki","openWikiPage","commitWikiRename"],state);
+    const rename = app.commitWikiRename();
+    await app.refreshNativeWiki(1);
+    assert.equal(state.activeWikiPage,original);
+    assert.deepEqual(state.wikiPages,["Book"]);
+    if (outcome === "rejected" || outcome === "removed") {
+      if (outcome === "removed") state.nativeSelectedRemoved = true;
+      ack.reject(Error("Original removed"));
+    } else {
+      ack.resolve();
+      if (outcome !== "retired") {
+        assert.equal(await Promise.race([inDestination.promise.then(()=>true),rename.then(()=>false)]),
+          true,JSON.stringify({outcome,reads,error:state.error,feedback}));
+        if (outcome === "typing") { state.wikiDirty=true; state.wikiBody="unsaved edit"; }
+        if (outcome === "deleted") destination=null;
+        if (outcome === "replaced") destination="replacement";
+        resume.resolve();
+      }
+    }
+    await rename;
+    if (outcome === "typing") {
+      assert.match(state.activeWikiPage,/^Recovered draft /);
+      assert.equal(state.wikiBody,"unsaved edit");
+      assert.equal(state.wikiDrafts.get(state.activeWikiPage),"unsaved edit");
+    } else if (outcome === "removed") {
+      assert.deepEqual(feedback,[]);
+    } else if (outcome === "ack") {
+      assert.equal(state.activeWikiPage,"Book");
+      assert.equal(state.nativeEditor.target,"renamed");
+      assert.equal(state.wikiBody,"latest body");
+    } else {
+      assert.equal(state.activeWikiPage,"",outcome);
+    }
+    assert.equal(state.pendingNativeWikiRename,undefined);
+    assert.equal(state.error,"");
+  }
+});
+
+test("a dirty native Wiki editor keeps its original target during a queued save and recovers its draft on replacement", async () => {
+  const submitted:Record<string,unknown>[]=[];
+  let dispatch:()=>Promise<boolean> = async()=>{throw Error("save was not queued");};
+  const state={
+    activeWikiPage:"Home",wikiBody:"private local changes",wikiDirty:true,nativeEditor:{target:"original" as string|null,creating:false,id:1},wikiEditorSerial:1,
+    wikiDrafts:new Map<string,string>(),nativeDraftTargets:new Map(),nativeRecoveryPages:[] as string[],
+    wikiPaneSerial:1,wikiEdit:true,wikiRenaming:false,wikiDeleteArmed:false,showWikiHistory:false,
+    nativeWikiVersion:1,toast:()=>{},crypto:{randomUUID:()=>"unique"},
+    nativeWikiJobs:{save:(_p:string,_b:string,job:()=>Promise<boolean>)=>{dispatch=job;return Promise.resolve(false);}},
+    nativeWikiRequest:(_s:number,fn:(c:string)=>Promise<boolean>)=>fn("group"),
+    invoke:async(_name:string,args:Record<string,unknown>)=>{submitted.push(args);return {proposed:false,target:"original"};},
+  };
+  const app=production<{saveNativeWiki(server:number,page:string,body:string,target:typeof state.nativeEditor):Promise<boolean>;
+    preserveReplacedWikiDraft(target:string|null):void}>(["saveNativeWiki","newWikiEditor","preserveReplacedWikiDraft"],state);
+  await app.saveNativeWiki(1,"Home",state.wikiBody,state.nativeEditor);
+  app.preserveReplacedWikiDraft("replacement");
+  await dispatch();
+  assert.equal(submitted[0].target,"original");
+  assert.equal(submitted[0].page,"Home");
+  assert.equal(state.wikiDirty,true);
+  assert.equal(state.nativeEditor.target,null);
+  assert.ok(state.nativeRecoveryPages.includes(state.activeWikiPage));
+  assert.equal(state.wikiDrafts.get(state.activeWikiPage),"private local changes");
+  app.preserveReplacedWikiDraft(null);
+  assert.equal(state.wikiPaneSerial,2);
+});
+
+
+test("a queued second Save follows only the page created by its own first receipt", async () => {
+  for (const replacement of [false,true]) {
+    const first=deferred<{proposed:boolean;target:string}>(), requests:{target:string|null;body:string}[]=[];
+    const editor={id:1,target:null as string|null,creating:false};
+    const state={
+      nativeEditor:editor,wikiEditorSerial:1,nativeWikiVersion:0,nativeWikiJobs:nativeWikiRequests(),
+      nativeDraftTargets:new Map(),nativeRecoveryPages:[] as string[],wikiDrafts:new Map(),
+      wikiDirty:true,wikiBody:"more typing",activeWikiPage:"Notes",wikiPaneSerial:1,wikiEdit:true,
+      wikiRenaming:false,wikiDeleteArmed:false,showWikiHistory:false,toast:()=>{},
+      nativeWikiRequest:(_s:number,fn:(c:string)=>Promise<unknown>)=>fn("group"),
+      invoke:async(_cmd:string,args:{target:string|null;body:string})=>{
+        requests.push(args);
+        if(requests.length===1) return first.promise;
+        if(replacement) throw Error("The original page changed.");
+        return {proposed:false,target:"created"};
+      },
+    };
+    const app=production<{saveNativeWiki(s:number,p:string,b:string,e:typeof editor):Promise<boolean>;
+      preserveReplacedWikiDraft(t:string):void}>(["saveNativeWiki","newWikiEditor","preserveReplacedWikiDraft"],state);
+    const original=app.saveNativeWiki(1,"Notes","first text",editor);
+    const second=app.saveNativeWiki(1,"Notes","more typing",editor);
+    app.preserveReplacedWikiDraft(replacement?"other":"created");
+    assert.equal(state.wikiPaneSerial,1,"hold the draft until the authoring receipt arrives");
+    first.resolve({proposed:false,target:"created"});
+    await original;
+    if(replacement) await assert.rejects(second); else assert.equal(await second,false);
+    assert.deepEqual(requests.map(r=>[r.target,r.body]),[[null,"first text"],["created","more typing"]]);
+    app.preserveReplacedWikiDraft(replacement?"other":"created");
+    assert.equal(state.wikiBody,"more typing");
+    assert.equal(state.wikiPaneSerial,replacement?2:1);
+  }
 });

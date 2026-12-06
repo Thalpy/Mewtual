@@ -1217,10 +1217,71 @@ function base64Length(b64: string): number {
 
 // --- Commands: literal names, camelCase arguments, typed results -----------------------------------
 
-export type StudioTargetArgs = { server: number; channel: Decimal };
+export type StudioTargetArgs = { server: number; channel: Decimal; expectedContext?: string };
+// One drawing can be visible in the main window. Keep just its latest desired
+// visit and the operation in flight, including when many navigation events
+// arrive during a busy native turn. Retiring a token has its own cheap IPC path.
+type PixelVisit = { ipc: StudioIpc; target: StudioTargetArgs; object: Hex32; visit: Hex32 };
+let desiredPixels: PixelVisit | null = null, installedPixels: PixelVisit | null = null;
+let updatingPixels = false;
+function publishPixelVisit(v: PixelVisit, active: boolean) {
+  return v.ipc.invoke("watch_native_studio_pixels", { ...v.target, object: v.object, visit: v.visit, active });
+}
+async function updatePixelVisit(): Promise<void> {
+  if (updatingPixels) return;
+  updatingPixels = true;
+  let delay = 40;
+  try {
+    while (installedPixels !== desiredPixels) {
+      if (installedPixels) {
+        const previous = installedPixels;
+        installedPixels = null;
+        // A retired window or vault has already lost authority.
+        await publishPixelVisit(previous, false).catch(() => {});
+        continue;
+      }
+      const next: PixelVisit | null = desiredPixels;
+      if (!next) return;
+      try {
+        await publishPixelVisit(next, true);
+        installedPixels = next;
+        delay = 40;
+      } catch (error) {
+        if (desiredPixels !== next) continue;
+        if (String(error) !== "Chat membership is busy. Retry the request.") {
+          desiredPixels = null;
+          continue;
+        }
+        await new Promise(resolve => setTimeout(resolve, delay));
+        delay = Math.min(1000, delay * 2);
+      }
+    }
+  } finally {
+    updatingPixels = false;
+  }
+}
+export function watchStudioPixels(ipc: StudioIpc, target: StudioTargetArgs, object: Hex32, visit: Hex32): () => void {
+  if (!target.expectedContext) return () => {};
+  const next = { ipc, target, object, visit };
+  desiredPixels = next;
+  void updatePixelVisit();
+  return () => {
+    if (desiredPixels === next) desiredPixels = null;
+    void updatePixelVisit();
+  };
+}
+export function studioMediaTarget(target: number | StudioTargetArgs) {
+  if (typeof target === "number") return { server: target };
+  return target.expectedContext
+    ? { server: target.server, channel: target.channel, expectedContext: target.expectedContext }
+    : { server: target.server };
+}
+function studioMember(target: StudioTargetArgs) {
+  return target.expectedContext ? { expectedContext: target.expectedContext } : {};
+}
 
 export async function studioList(ipc: StudioIpc, target: StudioTargetArgs): Promise<IndexView> {
-  const raw = await ipc.invoke<unknown>("studio_list", { server: target.server, channel: target.channel });
+  const raw = await ipc.invoke<unknown>("studio_list", { server: target.server, channel: target.channel, ...studioMember(target) });
   if (raw === null || raw === undefined) fail("studio_list returned nothing");
   return parseIndexView(raw);
 }
@@ -1235,21 +1296,21 @@ function parseObjectView<K extends StudioObjectKind>(raw: unknown, kind: K | und
   return (kind === "score" ? parseScoreView(raw) : parseFlipnoteView(raw)) as ObjectViewFor<K>;
 }
 export async function studioRead<K extends StudioObjectKind = "flipnote">(ipc: StudioIpc, target: StudioTargetArgs, object: Hex32, objectKind?: K): Promise<ObjectViewFor<K> | null> {
-  const raw = await ipc.invoke<unknown>("studio_read", { server: target.server, channel: target.channel, object, ...objectKindArgs(objectKind) });
+  const raw = await ipc.invoke<unknown>("studio_read", { server: target.server, channel: target.channel, ...studioMember(target), object, ...objectKindArgs(objectKind) });
   return raw === null || raw === undefined ? null : parseObjectView(raw, objectKind);
 }
 
 export type CreateRequest<K extends StudioObjectKind = "flipnote"> = { object: Hex32; nonce: Hex32; title: string; createdAtMs: number; objectKind?: K };
 export async function studioCreate<K extends StudioObjectKind = "flipnote">(ipc: StudioIpc, target: StudioTargetArgs, req: CreateRequest<K>): Promise<ObjectViewFor<K>> {
   if (!Number.isSafeInteger(req.createdAtMs) || req.createdAtMs < 0) fail("createdAtMs must be a non-negative safe integer");
-  const raw = await ipc.invoke<unknown>("studio_create", { server: target.server, channel: target.channel, object: req.object, nonce: req.nonce, title: req.title, createdAtMs: req.createdAtMs, ...objectKindArgs(req.objectKind) });
+  const raw = await ipc.invoke<unknown>("studio_create", { server: target.server, channel: target.channel, ...studioMember(target), object: req.object, nonce: req.nonce, title: req.title, createdAtMs: req.createdAtMs, ...objectKindArgs(req.objectKind) });
   if (raw === null || raw === undefined) fail("studio_create returned nothing");
   return parseObjectView(raw, req.objectKind);
 }
 
 export type ApplyRequest<K extends StudioObjectKind = "flipnote"> = { object: Hex32; epochId: Hex32; nonce: Hex32; body: string; objectKind?: K };
 export async function studioApply<K extends StudioObjectKind = "flipnote">(ipc: StudioIpc, target: StudioTargetArgs, req: ApplyRequest<K>): Promise<ObjectViewFor<K>> {
-  const raw = await ipc.invoke<unknown>("studio_apply", { server: target.server, channel: target.channel, object: req.object, epochId: req.epochId, nonce: req.nonce, body: req.body, ...objectKindArgs(req.objectKind) });
+  const raw = await ipc.invoke<unknown>("studio_apply", { server: target.server, channel: target.channel, ...studioMember(target), object: req.object, epochId: req.epochId, nonce: req.nonce, body: req.body, ...objectKindArgs(req.objectKind) });
   if (raw === null || raw === undefined) fail("studio_apply returned nothing");
   return parseObjectView(raw, req.objectKind);
 }
@@ -1265,7 +1326,7 @@ export type ApplyBatchRequest = { object: Hex32; epochId: Hex32; operations: rea
 /// item native refuses leaves the items before it saved, and the error names it. Score only.
 export async function studioApplyBatch(ipc: StudioIpc, target: StudioTargetArgs, req: ApplyBatchRequest): Promise<ScoreView> {
   if (req.operations.length < 1 || req.operations.length > STUDIO_APPLY_BATCH_MAX) fail(`studio_apply_batch holds 1 to ${STUDIO_APPLY_BATCH_MAX} operations`);
-  const raw = await ipc.invoke<unknown>("studio_apply_batch", { server: target.server, channel: target.channel, object: req.object, epochId: req.epochId,
+  const raw = await ipc.invoke<unknown>("studio_apply_batch", { server: target.server, channel: target.channel, ...studioMember(target), object: req.object, epochId: req.epochId,
     objectKind: "score", operations: req.operations.map((o) => ({ nonce: o.nonce, body: o.body })) });
   if (raw === null || raw === undefined) fail("studio_apply_batch returned nothing");
   return parseScoreView(raw);
@@ -1273,26 +1334,26 @@ export async function studioApplyBatch(ipc: StudioIpc, target: StudioTargetArgs,
 
 export type ApplyIndexRequest = { epochId: Hex32; nonce: Hex32; body: string };
 export async function studioApplyIndex(ipc: StudioIpc, target: StudioTargetArgs, req: ApplyIndexRequest): Promise<IndexView> {
-  const raw = await ipc.invoke<unknown>("studio_apply_index", { server: target.server, channel: target.channel, epochId: req.epochId, nonce: req.nonce, body: req.body });
+  const raw = await ipc.invoke<unknown>("studio_apply_index", { server: target.server, channel: target.channel, ...studioMember(target), epochId: req.epochId, nonce: req.nonce, body: req.body });
   if (raw === null || raw === undefined) fail("studio_apply_index returned nothing");
   return parseIndexView(raw);
 }
 
 /// Stage, promote, publish. The returned cid is the only name these bytes have; a frontend hash
 /// is never a cid. `bytes` must echo the exact encoded length.
-export async function publishPix(ipc: StudioIpc, server: number, pix: Uint8Array): Promise<PixPublication> {
+export async function publishPix(ipc: StudioIpc, target: number | StudioTargetArgs, pix: Uint8Array): Promise<PixPublication> {
   if (pix.length > PIX_MAX_BYTES) fail("pix over 64 KiB");
-  const published = parsePixPublication(await ipc.invoke<unknown>("publish_pix", { server, bytesB64: bytesToBase64(pix) }));
+  const published = parsePixPublication(await ipc.invoke<unknown>("publish_pix", { ...studioMediaTarget(target), bytesB64: bytesToBase64(pix) }));
   if (published.bytes !== pix.length) fail("publish_pix reported a different length than the bytes sent");
   return published;
 }
 
 /// Bounded by the record's declared size; `null` is unavailable (or still fetching), and a body of
 /// any other length than declared is rejected before decoding.
-export async function requestBlobBounded(ipc: StudioIpc, server: number, cid: Hex64, maxBytes: number): Promise<Uint8Array | null> {
+export async function requestBlobBounded(ipc: StudioIpc, target: number | StudioTargetArgs, cid: Hex64, maxBytes: number): Promise<Uint8Array | null> {
   if (!isHex64(cid)) fail("cid is not 64 lowercase hex");
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 0) fail("maxBytes is not a safe integer");
-  const raw = await ipc.invoke<unknown>("request_blob_bounded", { server, cid, maxBytes });
+  const raw = await ipc.invoke<unknown>("request_blob_bounded", { ...studioMediaTarget(target), cid, maxBytes });
   if (raw === null || raw === undefined) return null;
   const r = record(raw, "blob");
   const declared = count(r.bytes, "blob.bytes");

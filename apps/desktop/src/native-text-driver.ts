@@ -12,6 +12,12 @@ export type NativeTextDriverDependencies = {
   current(): boolean;
   mayDispatch?(intent: NativeTextIntent): boolean;
   sealed?(intent: NativeTextIntent): void;
+  /** A background history owner can finish before this sealed Create is signed.
+   * The retry scheduler dispatches the same token after that owner retires. */
+  deferCreate?(intent: NativeTextCreateIntent): boolean;
+  reuseCreate?(intent: NativeTextCreateIntent): boolean;
+  beforeCreateSeal?(intent: NativeTextCreateIntent): void;
+  createSealFailed?(intent: NativeTextCreateIntent): void;
   token(): string;
   invoke: (command: "found_server" | "send_message" | "edit_message" | "delete_message" | "decide_native_chat_held_post", args: Record<string, unknown>) => Promise<unknown>;
 };
@@ -34,7 +40,12 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
   async function prepare(intent: NativeTextIntent): Promise<boolean> {
     if (!permitted(intent)) return false;
     deps.replace(retainNativeTextIntent(deps.read(), intent));
-    await deps.seal(); // failed seal means ZERO native invocation
+    if (intent.kind === "create") deps.beforeCreateSeal?.(intent);
+    try { await deps.seal(); }
+    catch (failure) {
+      if (intent.kind === "create" && deps.current()) deps.createSealFailed?.(intent);
+      throw failure; // failed seal means ZERO native invocation
+    }
     return true;
   }
   function ready(intent: NativeTextIntent): boolean {
@@ -53,8 +64,9 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
       return true;
     }
   }
-  async function dispatch(intent: ActionIntent): Promise<NativeSavedMessage | { disposition: "uncertain" } | null> {
+  async function dispatch(intent: ActionIntent): Promise<NativeSavedMessage | { disposition: "uncertain" | "queued" } | null> {
     if (!await prepare(intent) || !ready(intent)) return null;
+    if (intent.kind === "create" && deps.deferCreate?.(intent)) return { disposition: "queued" };
     const common = { server: intent.server, channel: intent.channel, expectedContext: intent.expectedContext, retryToken: intent.token };
     const mutation = intent.kind === "create" ? null : { messageId: intent.messageId, expectedRevision: intent.expectedRevision };
     const result = intent.kind === "create"
@@ -115,7 +127,8 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
     async send(server: number, channel: string, expectedContext: string, text: string, replyTo: string | null = null) {
       if (!deps.current()) return null;
       const existing = Object.values(deps.read()).find((item): item is NativeTextCreateIntent => item.kind === "create" && item.server === server
-        && item.channel === channel && item.expectedContext === expectedContext && item.text === text && (item.replyTo ?? null) === replyTo);
+        && item.channel === channel && item.expectedContext === expectedContext && item.text === text && (item.replyTo ?? null) === replyTo
+        && (deps.reuseCreate?.(item) ?? true));
       const intent: NativeTextCreateIntent = existing ?? { kind: "create", token: deps.token(), server, channel, expectedContext, text,
         ...(replyTo === null ? {} : { replyTo }) };
       return dispatch(intent);

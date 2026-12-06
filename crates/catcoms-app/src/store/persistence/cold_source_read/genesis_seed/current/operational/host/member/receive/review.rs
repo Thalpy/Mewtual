@@ -107,7 +107,7 @@ pub(super) fn run_warm_removed_review<T: MeshTransport, R: CryptoRngCore>(
         FounderReviewCommand::Start(admission, contact) => {
             let fee = pay(SWEEP_FEE)?;
             let (_, observation) =
-                owner.prepare_governed_member_subscription(store, verifier, channel)?;
+                owner.prepare_governed_member_subscription(store, verifier, channel, false)?;
             FounderReviewOutcome::Sweep(intake.start(
                 (channel, admission, *contact),
                 route,

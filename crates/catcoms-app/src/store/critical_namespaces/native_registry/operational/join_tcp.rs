@@ -18,6 +18,7 @@ pub(super) struct Transport {
 struct Attempt {
     original: NativeTcpPreparation,
     state: State,
+    workspace: Option<catcoms_net::NativeWorkspaceIngress>,
     members: Option<NativeChatMemberIngress>,
     dependencies: Option<NativeChatMemberDependencies>,
     governing: Option<NativeChatJoinIngress>,
@@ -102,6 +103,7 @@ impl Transport {
             *slot = Some(Attempt {
                 original,
                 state: State::Starting,
+                workspace: None,
                 members: None,
                 dependencies: None,
                 governing: None,
@@ -122,6 +124,7 @@ impl Transport {
                     {
                         attempt.peer_name = Some(public_peer.to_string());
                     }
+                    attempt.workspace = service.native_workspace_ingress();
                     attempt.members = service.native_chat_member_ingress();
                     attempt.dependencies = service.native_chat_member_dependencies();
                     attempt.governing = service.native_chat_governing_ingress();
@@ -163,6 +166,17 @@ impl Transport {
             .as_ref()
             .filter(|attempt| matches!(attempt.state, State::Attached | State::Loaned))
             .and_then(|attempt| attempt.members.clone())
+            .ok_or_else(refused)
+    }
+    pub(super) fn capture_workspace_ingress(
+        &self,
+    ) -> Result<catcoms_net::NativeWorkspaceIngress, AppError> {
+        self.attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Attached | State::Loaned))
+            .and_then(|attempt| attempt.workspace.clone())
             .ok_or_else(refused)
     }
 

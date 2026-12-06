@@ -6391,6 +6391,9 @@ button.call-start {
        Ruled line under the whole strip, accent underline on the active surface. --- */
 .surface-bar {
   display: flex;
+  /* Keep the last tabs inside the channel when both sidebars are open. */
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 0.1rem;
   flex: none;
@@ -6399,6 +6402,7 @@ button.call-start {
 }
 .surface-bar button {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 0.35rem;
   background: transparent;

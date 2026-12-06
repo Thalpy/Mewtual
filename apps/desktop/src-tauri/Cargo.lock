@@ -695,6 +695,7 @@ dependencies = [
  "catcoms-wire",
  "hex",
  "rustix",
+ "serde",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",
@@ -776,6 +777,8 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "catcoms-crypto",
+ "catcoms-discovery",
  "catcoms-rt",
  "either",
  "futures",
@@ -786,9 +789,11 @@ dependencies = [
  "libp2p-gossipsub",
  "portmapper",
  "rustls-pki-types",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -4612,7 +4617,7 @@ dependencies = [
 
 [[package]]
 name = "mewtual-desktop"
-version = "0.3.0-alpha.22"
+version = "0.3.0-alpha.23"
 dependencies = [
  "aes-gcm 0.10.3",
  "async-trait",

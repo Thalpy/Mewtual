@@ -5,6 +5,7 @@
   // across retries. Score/Sound and immutable media reuse the native Studio, patch validator,
   // bounded blob fetch and App's existing JamEngine; neither a second store nor a synth lives here.
   import { onDestroy, onMount, untrack } from "svelte";
+  import { watchStudioPixels } from "./studio-native.ts";
   import { animationFrameAt } from "./pixa-media.ts";
   import { DARK_INK, inkOn } from "./accent-ink.ts";
   import { decodePix, pixToRgba } from "./pix.ts";
@@ -67,12 +68,13 @@
   import { decodePixa, type Pixa } from "./pixa.ts";
   import { JAM_TAKE_MIME } from "./jukebox.ts";
 
-  let { me, server, channel, nameOf, colorOf, adapt = true, onnotice, claims = null, claimActions = null,
+  let { me, server, channel, expectedContext, nameOf, colorOf, adapt = true, onnotice, claims = null, claimActions = null,
     patchLibrary = [], patchShelves = [], libraryCount = 0, serverName = "", onsavePatch, onsharePatch,
     audioActions = null, audioState = { state: "stopped", elapsedMs: 0 }, onshareScore, onsharePixa, onpostPixa, onpostScore, onnavigate } = $props<{
     me: string;
     server: number | null;
     channel: string;
+    expectedContext?: string;
     nameOf: (identity: string) => string;
     colorOf: (identity: string) => string;
     adapt?: boolean;
@@ -114,11 +116,11 @@
   // While the previous channel's edits are still saving, the session stays on that channel and this
   // surface shows their progress instead of an editor. `scopeWaiting` flips back once they have
   // landed, which re-runs the effect and makes the switch.
-  const scopeWaiting = $derived.by(() => { void studio.rev; return studioScopeWaiting(server, channel); });
+  const scopeWaiting = $derived.by(() => { void studio.rev; return studioScopeWaiting(server, channel, expectedContext); });
   const waitTally = $derived.by(() => { void studio.rev; return scopeWaiting ? session.saveTally() : null; });
   $effect(() => {
-    const s = server, c = channel; void scopeWaiting;
-    untrack(() => setStudioScope(s, c));
+    const s = server, c = channel, context = expectedContext; void scopeWaiting;
+    untrack(() => setStudioScope(s, c, context));
   });
   // The sidebar selects; the surface follows the selection (and re-opens after a remount).
   $effect(() => {
@@ -141,6 +143,14 @@
     return m ? [...m.entries, ...m.overflow].find((e) => e.id === objectId) ?? null : null;
   });
   const isScore = $derived(doc?.objectKind === "score" || (!doc && entry?.kind === "score"));
+  const pixelObject = $derived(!scopeWaiting && !isScore && model ? objectId : null);
+  // Only the mounted drawing owns PIX downloads. Reading a linked score,
+  // refreshing the index, or leaving Studio cannot start another media visit.
+  $effect(() => {
+    const context = expectedContext, object = pixelObject, selectedServer = server, selectedChannel = channel;
+    if (!context || !object) return;
+    return untrack(() => watchStudioPixels(session.ipc, { server: selectedServer, channel: selectedChannel, expectedContext: context }, object, session.newId()));
+  });
   const score = $derived.by(() => { void studio.rev; return session.doc?.object === objectId ? session.buffering ? session.workingScore : session.doc.score : null; });
   const selectionOwner = $derived.by(() => {
     void studio.rev;
@@ -1660,7 +1670,7 @@
       {#if doc?.error}
         <div class="st-banner danger">could not read this flipnote: {doc.error} <button type="button" class="st-btn" onclick={() => session.open(objectId)}>retry</button></div>
       {:else if doc?.absent && !pending.some((s) => s.kind === "create")}
-        <p class="muted">This flipnote is not on this device yet. Absence is not a deletion: it may still arrive from another member.</p>
+        <p class="muted">{expectedContext ? "This flipnote is unavailable on this device." : "This flipnote is not on this device yet. Absence is not a deletion: it may still arrive from another member."}</p>
         <button type="button" class="st-btn" onclick={() => session.open(objectId)}>read again</button>
       {:else}
         <p class="muted">{pending.some((s) => s.kind === "create") ? "Creating…" : "Reading…"}</p>

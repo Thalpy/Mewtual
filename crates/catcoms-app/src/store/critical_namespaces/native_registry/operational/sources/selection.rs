@@ -21,6 +21,7 @@ pub(super) struct Selection<T: MeshTransport, R: CryptoRngCore> {
     pub(super) request: [u8; 32],
     pub(super) join_ingress: Option<catcoms_net::NativeChatJoinIngress>,
     pub(super) governing_ingress: Option<catcoms_net::NativeChatJoinIngress>,
+    pub(super) workspace_ingress: Option<catcoms_net::NativeWorkspaceIngress>,
     pub(super) member_ingress: Option<catcoms_net::NativeChatMemberIngress>,
     pub(super) dependency_lane: Option<catcoms_net::NativeChatMemberDependencies>,
     pub(super) member_discovery: Option<FounderDiscoveryListener>,
@@ -67,6 +68,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
                     .network
                     .as_ref()
                     .and_then(|network| network.governing_ingress.clone()),
+                workspace_ingress: body
+                    .network
+                    .as_ref()
+                    .and_then(|network| network.workspace_ingress.clone()),
                 member_ingress: body
                     .network
                     .as_ref()

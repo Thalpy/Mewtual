@@ -6,6 +6,7 @@
   import NativeTextFounderRoute from "./NativeTextFounderRoute.svelte";
   import type { LedgerReads } from "./chat-admin-ledger.ts";
   import { memberRole, identityForRoleLabel } from "./member-role.ts";
+  import { nativeWikiRequests, retryWorkspaceRequest } from "./native-wiki-requests.ts";
   import { invoke } from "@tauri-apps/api/core";
   import { fileAvailability, keptCopyLabel, keptTransferLabel, keptAllocationCount, keptTransferRows, fileInventoryRequests, mutateFileInventory, type KeptFiles, type KeptTransfer } from "./file-availability";
   import { listen as tauriListen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -14,7 +15,7 @@
   import { relaunch } from "@tauri-apps/plugin-process";
   import { onDestroy, onMount, tick, untrack } from "svelte";
   import { CallMappingSession } from "./call-mappings.ts";
-  import { renderMessage, renderTextDocument, renderWiki, parseRedirect, tocDirective } from "./render";
+  import { renderMessage, nativeMessagePreview, renderTextDocument, renderWiki, parseRedirect, tocDirective } from "./render";
   import {
     TEXT_PREVIEW_MAX_BYTES, decodeTextFile, lineCountLabel, textFileKind,
     type TextFileKind,
@@ -221,6 +222,9 @@
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
   import NativeSavedChat from "./NativeSavedChat.svelte";
+  import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
+  import { NativeRemovalRecovery } from "./native-removal-recovery";
+  import { mergeNativeOriginalWindow, nativeInboxEntries } from "./native-text-history";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
   } from "./window-close";
@@ -343,7 +347,7 @@
   } from "./debug-console";
 
   type Reaction = { emoji: string; by: string[] };
-  type Msg = { id: string; author: string; text: string; ts: number; edited: number; reactions: Reaction[]; reply_to: string; pinned: boolean };
+  type Msg = { mine?: boolean; privateDraft?: boolean; withdrawn?: boolean; target?: string | null; id: string; author: string; text: string; ts: number; edited: number; reactions: Reaction[]; reply_to: string; pinned: boolean };
   // One row of `get_message_tail`: the backend resolves "addressed to me" (an @-mention of my
   // profile name, or a reply to my own message) against the WHOLE channel document, so a reply
   // whose parent is older than the tail is still recognised without shipping the history.
@@ -362,7 +366,7 @@
   type Prof = { fingerprint: string; name: string; color: string; font: string; effect: string; description: string; bubble: string; avatar: string; banner: string };
   // `expires`: ms-epoch deadline for this listing's CIRCULATION, or null. `expires_known` tells
   // "explicitly kept forever" (known + null) from "recorded before expiry existed" (!known).
-  type UiFile = { name: string; size: number; mime: string; cid: string; author: string; author_identity: string; author_verified: boolean; path: string; held: number; total: number; expires: number | null; expires_known: boolean };
+  type UiFile = { listing_id?: number[]; manifest_version?: number[]; name: string; size: number; mime: string; cid: string; author: string; author_identity: string; author_verified: boolean; path: string; held: number; total: number; expires: number | null; expires_known: boolean };
   // Where a file is referenced across the server (Properties → "Used in"). `pinned` mirrors
   // `wiki_pages.length > 0`: a wiki-embedded file never drops out of circulation.
   type UiFileUsage = { wiki_pages: string[]; status_count: number; chat_count: number; event_count: number; pinned: boolean };
@@ -372,6 +376,9 @@
   // One server in the rail (each its own encrypted group). Per-server UI state lives here;
   // messages/roster/profiles/files are loaded for the active server on switch + events.
   type ServerState = {
+    // Renderer-only. Immutable display updates copy this value. Installing a
+    // new row, including one with the same numeric ID, starts without it.
+    leaveScope?: symbol;
     backend?: "text-v2";
     context?: string;
     displayName?: string;
@@ -397,6 +404,10 @@
   let rejoinRestart = $state(false);
   let nativeOriginals = $state.raw<NativeOriginal[]>([]);
   let nativeOwnMessages = $state.raw<Record<string, NativeOwnMessage>>({});
+  // History refresh and a receipt notification may select the same revision concurrently.
+  const nativeOwnSelections = new Map<string, symbol>();
+  const nativeOwnReceiptReads = new Map<string, () => Promise<void>>();
+  let nativeOwnReceiptPump: Promise<void> | null = null;
   let nativeOwnLoading = $state(false);
   let nativeReceived = $state.raw<NativeReceived[]>([]);
   let nativeReceivedScope = $state.raw<{ server: number; channel: string; context: string } | null>(null);
@@ -406,13 +417,19 @@
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
-    loading: boolean; note: string | null;
+    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean;
   } | null>(null);
   let nativeArchiveRevision = 0;
   let nativeArchiveFirstPage = $state(false);
   let nativeArchiveReading = $state(false);
+  let nativeChatDebug = $state(false);
+  let nativeChatDiagnostic = $state("");
+  let nativeSettingsContext = $state<string | null>(null);
+  let nativeSettingsInvite = $state("");
+  let nativeInviteError = $state("");
+  let nativeFailedDirection: "latest" | "forward" | "earlier" = "latest";
   let nativeArchiveReadChanges: Set<string> | null = null;
-  let nativeCursor = $state<{next:string;end:string}|null>(null);
+  let nativeCursor = $state<{start:string;next:string;end:string}|null>(null);
   let nativeHistoryLoading = $state(false);
   let nativeHistoryLoaded = $state(false);
   let nativeHistoryError = $state<string|null>(null);
@@ -600,7 +617,7 @@
   $effect(() => {
     const server = activeServerId;
     const generation = viewGeneration;
-    if (locked || !showServerSettings || serverSettingsPage !== "overview" || server === null) return;
+    if (locked || !showServerSettings || cur?.backend === "text-v2" || serverSettingsPage !== "overview" || server === null) return;
     let cancelled = false;
     communicationMode = null;
     communicationModeError = "";
@@ -733,6 +750,8 @@
   });
 
   function openFeatureTarget(target: FeatureTarget) {
+    // The legacy News tab aggregates announcements and events through V1 commands.
+    if (chatBackend === "text-v2" && target === "news") return;
     if (target.startsWith("settings:")) {
       settingsPage = target.slice("settings:".length);
       setSearch = "";
@@ -784,7 +803,6 @@
   }
 
   function openServerSettings(id: number | null = null, page: string = serverSettingsPage) {
-    if(chatBackend==="text-v2" || (id===null?cur:servers.find(server=>server.id===id))?.backend==="text-v2")return;
     // Every settings request owns navigation, including one for the server already on screen. A
     // newer request thereby retires an older one still waiting on a Studio Save to switch servers:
     // that switch then never commits, so it can neither close this dialog (clearServerView) nor
@@ -808,6 +826,16 @@
     seedServerSettings(id, page);
   }
   function seedServerSettings(id: number | null, page: string) {
+    if (chatBackend === "text-v2") {
+      if (locked || !uiStateReady || !cur?.context || cur.backend !== "text-v2" || nativeSelectedRemoved) return;
+      nativeSettingsContext = cur.context;
+      // A founder may arrive at Invites before the first roster read returns.
+      // The page waits for that read before it can offer a mint.
+      selectServerSettingsPage(page === "invites" || nativeSettingsPages.some(entry => entry.id === page) ? page : "overview");
+      setSearch = "";
+      showServerSettings = true;
+      return;
+    }
     communicationMode = null;
     communicationModeError = "";
     const targetServer = id ?? activeServerId;
@@ -2662,9 +2690,14 @@
     expires_at_ms: number;
     communication_mode: CommunicationMode;
     approved_host_required?: boolean;
+    join_generation?: string;
   };
   let joinPreview = $state<InvitePreview | null>(null);
   let joinPreviewCode = $state("");
+  // One read can finish after its form is retired. Hold its slot until it
+  // returns, so repeatedly editing an invite cannot fan out native work.
+  let nativeInviteReview = $state.raw<AbortController | null>(null);
+  let nativeJoinAttempt = $state.raw<AbortController | null>(null);
   // The member fallback is on by default: the consent card still names what the helping member
   // learns (your IP address and timing), and unticking it is one click, but the common case is
   // "I want in", and a join that fails for want of a box nobody noticed is the worse default.
@@ -2688,13 +2721,34 @@
   // Whether the connection check fold on the start surface is open; the failure verdict's
   // "open connection check" button sets it, since that is where the addresses live.
   let startConnOpen = $state(false);
+  function clearJoinForm() {
+    nativeJoinAttempt?.abort();
+    nativeJoinAttempt = null;
+    joinInvite = "";
+    joinServerName = "";
+    joinReplyReady = null;
+    resetJoinAttempt();
+  }
   function resetJoinAttempt() {
+    nativeInviteReview?.abort();
     joinPreview = null;
     joinPreviewCode = "";
     approvedJoinHost = "";
     joinSwitchboardConsent = true;
     joinSteps = [];
     joinError = "";
+  }
+  function waitForJoinRetry(signal: AbortSignal, delay: number): Promise<void> {
+    if (signal.aborted) return Promise.resolve();
+    return new Promise(resolve => {
+      function resume() {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", resume);
+        resolve();
+      }
+      const timer = setTimeout(resume, delay);
+      signal.addEventListener("abort", resume, {once:true});
+    });
   }
   // One arc per route in the join diagram: the rows fan out between "you" and "them", the first
   // bowing highest. Returns the path and where its label sits (a hair above the curve's middle).
@@ -3622,6 +3676,8 @@
   let pendingSends = $state<PendingSends>({});
   let uiContinuityVersion: 1 | 2 | 3 | 4 = 1;
   let nativeTextIntents = $state<NativeTextIntents>({});
+  const nativeComposer = new NativeComposer();
+  let nativeUnsealedCreates = $state<Record<string, boolean>>({});
   let recoveredSendDrafts = $state<PendingSends>({});
   // Holds submissions/result mutations while a user's explicit resolution crosses the vault barrier.
   let pendingSendResolution = $state<string | null>(null);
@@ -3686,7 +3742,7 @@
   function continuityJson(): string {
     if (Object.keys(nativeTextIntents).length && uiContinuityVersion !== 4) throw new Error("Native chat requests require continuity version 4.");
     return JSON.stringify({ version: uiContinuityVersion, drafts, readMarks, statusCursors, fileTrustPolicies, latePast, embedAutoLoad, pendingSends, recoveredSendDrafts,
-      ...(uiContinuityVersion === 4 ? { nativeTextIntents } : {}),
+      ...(uiContinuityVersion === 4 ? { nativeTextIntents, drafts:nativeComposer.snapshot(nativeTextIntents, drafts) } : {}),
       studioDraft: studioSnapshot?.() ?? restoredStudioDraft });
   }
   /**
@@ -3796,6 +3852,8 @@
       uiContinuityVersion = next.version;
       recoveredSendDrafts = next.recoveredSendDrafts;
       nativeTextIntents = next.nativeTextIntents ?? {};
+      nativeComposer.clear();
+      nativeUnsealedCreates = {};
       drafts = next.drafts;
       readMarks = next.readMarks;
       statusCursors = next.statusCursors;
@@ -3990,7 +4048,7 @@
   let savedLimitForgets = $state<number | null>(null);
   let savedLimitBusy = $state(false);
   // Leave confirmation: what leaving will permanently delete from this device, loaded on request.
-  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null; context?: string } | null>(null);
+  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null; context?: string; current(): boolean } | null>(null);
   // Second review R2-M1: the Pause/Remove/Keep (and pre-acquisition Resume) owner of each row, by
   // download ID. Native removal can wait indefinitely on an external folder, so one row's pending
   // mutation must never disable or refuse actions on another row; native also claims per download.
@@ -4002,7 +4060,7 @@
   // `savedCheckVisit` counts Transfers visits, so each visit checks every Saved row once again.
   let savedChecks = $state<Record<string, { intent: string; result: SavedCheck; visit: number }>>({});
   let savedChecking: Record<string, symbol> = {};
-  let savedCheckVisit = 0;
+  let savedCheckVisit = $state(0);
   let privateDownloadError = $state("");
   // PR #56: this server's saved-files list on this device (display data only; native keeps the
   // folders), the latest check of each entry keyed by ID and name (`savedFileCheckKey`) with the
@@ -4332,7 +4390,7 @@
   function setTextEffectValue(target: TextEffectTarget, value: string) {
     if (target === "chat") { draft = value; saveDraftFor(chanKey()); }
     else if (target === "chat-edit") { editDraft = value; editRevision += 1; }
-    else if (target === "announcement") statusDraft = value;
+    else if (target === "announcement") setStatusDraft(value);
     else if (target === "wiki") { wikiBody = value; wikiDirty = true; }
     else if (target === "bio") pDescription = value;
     else if (target === "event-title") evTitle = value;
@@ -4551,10 +4609,28 @@
   }
   type NativeRosterMember = Member & { admission: string; founder: boolean };
   type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
-  type NativeRosterSnapshot = NativeRoster & { server: number; mount: number; failure: string; loading: boolean };
+  type NativeRosterSnapshot = NativeRoster & { server: number; context: string; mount: number; failure: string; loading: boolean };
   let nativeRoster = $state<NativeRosterSnapshot | null>(null);
+  const nativeSettingsSnapshot = $derived(nativeRoster?.server === activeServerId && nativeRoster.mount === chatLedgerMount ? nativeRoster : null);
+  const nativeSettingsRoster = $derived(nativeSettingsSnapshot && !nativeSettingsSnapshot.loading
+    && !nativeSettingsSnapshot.failure && !nativeSettingsSnapshot.pendingRemoval ? nativeSettingsSnapshot : null);
+  const nativeSettingsSelf = $derived(nativeSettingsRoster?.members.find(member => member.you));
+  const nativeSettingsPages = $derived(SRV_SET_PAGES.filter(page =>
+    ["overview", "members", "leave"].includes(page.id) || (page.id === "invites" && nativeSettingsSelf?.founder)));
+  $effect(() => {
+    if (!showServerSettings || serverSettingsPage !== "invites" || !nativeSettingsSelf?.founder
+      || !nativeSettingsContext || cur?.context !== nativeSettingsContext || nativeSelectedRemoved) {
+      nativeSettingsInvite = "";
+      nativeInviteError = "";
+    }
+  });
   let nativeRosterRequest = 0;
-  let removingNativeAdmission = $state("");
+  const nativeRemovalRecovery = new NativeRemovalRecovery();
+  let nativeRemovalRun = $state.raw<{ admission: string; current: () => boolean } | null>(null);
+  let removingNativeAdmission = $derived(nativeRemovalRun?.current() ? nativeRemovalRun.admission : "");
+  let nativeRemovalDetail = $state("");
+  let nativeRemovalNotice = $state("");
+  let unconfirmedNativeRemoval: { admission: string; detail: string } | null = null;
   let confirmNativeRemoval = $state("");
   let nativeContactCode = $state("");
   let nativeContactInput = $state("");
@@ -4567,39 +4643,57 @@
     return !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight;
   }
   async function refreshNativeMembers(server: number, generation: number, mount = chatLedgerMount) {
-    if (cur?.backend !== "text-v2") return;
+    if (cur?.backend !== "text-v2" || !cur.context || !nativeRosterWanted || !unlockedViewCurrent(generation, server)) return;
     const expectedContext = cur.context;
     const request = ++nativeRosterRequest;
-    nativeRoster = { server, mount, members: [], canRemove: false, failure: "", loading: true };
+    const scope = { server, mount, context: expectedContext };
+    nativeRoster = { ...scope, members: [], canRemove: false, failure: "", loading: true };
     try {
       const roster = await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext });
-      if (request === nativeRosterRequest && membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
+      if (request === nativeRosterRequest && nativeRosterWanted && unlockedViewCurrent(generation, server) && cur?.context === expectedContext) {
         const reviewRemovals = roster.members.some(member => member.you && member.founder)
           ? decodeNativeReviewRemovals(roster.reviewRemovals) : [];
-        nativeRoster = { ...roster, reviewRemovals, server, mount, failure: "", loading: false };
+        nativeRoster = { ...roster, reviewRemovals, ...scope, failure: "", loading: false };
+        if (!roster.pendingRemoval) {
+          if (unconfirmedNativeRemoval) {
+            const stillPresent = roster.members.some(member => member.admission === unconfirmedNativeRemoval?.admission);
+            nativeRemovalNotice = stillPresent ? "This member is still in the group." : "";
+            nativeRemovalDetail = stillPresent ? unconfirmedNativeRemoval.detail : "";
+            if (!stillPresent) unconfirmedNativeRemoval = null;
+          } else if (!nativeRemovalNotice) nativeRemovalDetail = "";
+        }
       }
     } catch (error) {
-      if (request === nativeRosterRequest && membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
-        nativeRoster = { server, mount, members: [], canRemove: false, failure: String(error), loading: false };
+      if (request === nativeRosterRequest && nativeRosterWanted && unlockedViewCurrent(generation, server) && cur?.context === expectedContext) {
+        nativeRoster = { ...scope, members: [], canRemove: false, failure: String(error), loading: false };
       }
     }
   }
-  async function removeNativeMember(admission: string) {
+  async function removeNativeMember(admission: string, pending: NativeRosterSnapshot | null = null) {
     const server = activeServerId;
     const generation = viewGeneration;
-    if (server === null || cur?.backend !== "text-v2" || removingNativeAdmission) return;
+    const mount = chatLedgerMount, context = cur?.context;
+    const current = () => canUseNativeMemberControls() && unlockedViewCurrent(generation, server)
+      && chatLedgerMount === mount && cur?.backend === "text-v2" && cur.context === context && !nativeSelectedRemoved;
+    if (server === null || !context || !current() || removingNativeAdmission) return;
+    if (pending && (nativeRoster !== pending || pending.pendingRemoval !== admission || pending.context !== context || pending.server !== server || pending.mount !== mount)) return;
     confirmNativeRemoval = "";
-    removingNativeAdmission = admission;
+    nativeRemovalNotice = "";
+    if (!pending) unconfirmedNativeRemoval = null;
+    const run = { admission, current };
+    nativeRemovalRun = run;
     try {
-      await invoke("remove_native_chat_member", { server, expectedContext: cur.context, expectedAdmission: admission });
-      if (membersOpen && unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") await refreshNativeMembers(server, generation);
+      await invoke("remove_native_chat_member", { server, expectedContext: context, expectedAdmission: admission, ...(pending ? { resumeOnly: true } : {}) });
     } catch (cause) {
-      if (unlockedViewCurrent(generation, server) && cur?.backend === "text-v2") {
-        error = String(cause);
-        if (membersOpen) await refreshNativeMembers(server, generation);
+      if (current()) {
+        if (pending) nativeRemovalDetail = String(cause);
+        else unconfirmedNativeRemoval = { admission, detail: String(cause) };
       }
     } finally {
-      removingNativeAdmission = "";
+      // The committed result may outlive its IPC reply. Always check the
+      // original roster, never remove a row based on a local success or error.
+      if (current()) await refreshNativeMembers(server, generation, mount);
+      if (nativeRemovalRun === run) nativeRemovalRun = null;
     }
   }
   async function useNativeContact(action: "share" | "connect" | "forget") {
@@ -4640,34 +4734,79 @@
     if (!notice || locked || uiSessionRetired || windowCloseInFlight
       || !servers.some(row => row.id === notice.server && row.backend === "text-v2" && row.context === notice.context)) return;
     if (notice.removed) {
+      if (leaveConfirm?.id === notice.server && leaveConfirm.context === notice.context) leaveConfirm = null;
       nativeRemovedContexts[notice.server] = notice.context;
       if (activeServerId === notice.server && cur?.context === notice.context) {
+        if (nativeSettingsContext === notice.context) closeServerSettings();
         resetNativeArchive();
         resetNativeReceived();
+        clearWikiView();
+        clearEventsView();
+        clearNativeAnnouncements();
+        clearFileView();
+        for (const [key,item] of Object.entries(uploads)) if (item.server===notice.server) delete uploads[key];
+        for (const [key,item] of Object.entries(downloads)) if (item.server===notice.server) delete downloads[key];
+        retireStudioServer?.(notice.server, false);
+        if (view === "files" || view === "downloads" || view === "studio") switchView("chat");
+        menu = null;
+        if (showInsert && insertTarget === "wiki") closeInsert();
       }
       return;
     }
-    if (uiStateReady && membersOpen && activeServerId === notice.server && !nativeConversationRemoved(notice.server, notice.context)) {
+    if (uiStateReady && nativeRosterWanted && activeServerId === notice.server && !nativeConversationRemoved(notice.server, notice.context)) {
       void refreshNativeMembers(notice.server, viewGeneration);
     }
   }
   $effect(() => {
     const server = activeServerId;
     const mount = chatLedgerMount;
+    const generation = viewGeneration, context = cur?.context;
+    nativeRemovalRecovery.reset();
+    nativeRemovalRun = null;
+    nativeRemovalDetail = "";
+    nativeRemovalNotice = "";
+    unconfirmedNativeRemoval = null;
     nativeContactCode = "";
     nativeContactInput = "";
     nativeContactHost = "";
     nativeContactRemember = false;
     nativeContactStatus = "";
-    if (membersOpen && !locked && uiStateReady && cur?.backend === "text-v2" && server !== null && !nativeSelectedRemoved) {
+    if (nativeRosterWanted && canUseNativeMemberControls() && context && server !== null && !nativeSelectedRemoved) {
       confirmNativeRemoval = "";
-      untrack(() => { void refreshNativeMembers(server, viewGeneration, mount); });
+      untrack(() => { void refreshNativeMembers(server, generation, mount); });
     } else {
       nativeRosterRequest++;
       nativeRoster = null;
     }
   });
+  $effect(() => {
+    if (!membersOpen) {
+      confirmNativeRemoval = "";
+      nativeContactCode = ""; nativeContactInput = ""; nativeContactHost = "";
+      nativeContactRemember = false; nativeContactStatus = "";
+    }
+  });
+  $effect(() => {
+    const snapshot = nativeRoster, admission = snapshot?.pendingRemoval;
+    if (!snapshot || !admission || snapshot.loading || snapshot.failure || removingNativeAdmission || !nativeRosterWanted) return;
+    const server = snapshot.server, mount = snapshot.mount, context = snapshot.context, generation = viewGeneration;
+    const current = () => nativeRoster === snapshot && canUseNativeMemberControls() && !nativeSelectedRemoved
+      && unlockedViewCurrent(generation, server) && chatLedgerMount === mount && cur?.context === context;
+    if (current()) return nativeRemovalRecovery.schedule(admission,
+      current, () => { void removeNativeMember(admission, snapshot); });
+  });
   $effect(() => { void loadRequestedNativeArchive(); });
+  $effect(() => {
+    const snapshot = nativeRoster;
+    if (!snapshot?.failure || !nativeRosterWanted || !canUseNativeMemberControls() || nativeSelectedRemoved) return;
+    const server = activeServerId, generation = viewGeneration, mount = chatLedgerMount;
+    if (cur?.backend !== "text-v2" || server === null || snapshot.server !== server || snapshot.mount !== mount) return;
+    const timer = setTimeout(() => {
+      if (nativeRoster === snapshot && canUseNativeMemberControls() && unlockedViewCurrent(generation, server))
+        void refreshNativeMembers(server, generation, mount);
+    }, 15000);
+    return () => clearTimeout(timer);
+  });
   type StorageHealth = {
     listed_files: number; referenced_chunks: number; verified_chunks: number;
     // `missing` = absent chunks of this device's own uploads (damage); `not_cached` = absent
@@ -4974,7 +5113,8 @@
   let wikiReviewOpen = $state(false);
   // The sidebar's nested page tree: `/`-separated names organise into collapsible folders.
   let wikiCollapsed = $state<Set<string>>(new Set());
-  let wikiTree = $derived(buildWikiTree(wikiPages));
+  let nativeRecoveryPages = $state<string[]>([]);
+  let wikiTree = $derived(buildWikiTree([...new Set([...wikiPages, ...nativeRecoveryPages])]));
   let wikiTreeRows = $derived(visibleRows(wikiTree, wikiCollapsed));
   function toggleWikiFolder(path: string) {
     const next = new Set(wikiCollapsed);
@@ -5755,19 +5895,49 @@
 
   let cur = $derived(servers.find((s) => s.id === activeServerId) ?? null);
   let nativeSelectedRemoved = $derived(activeServerId !== null && cur?.backend === "text-v2" && nativeConversationRemoved(activeServerId, cur.context));
-  let myFp = $derived(roster.find((r) => r.you)?.fingerprint ?? "");
+  // Read once on mount even with Members closed. An interrupted founder
+  // operation must recover on unlock without anyone visiting a settings page.
+  const nativeRosterWanted = $derived(cur?.backend === "text-v2" && !!cur.context && !nativeSelectedRemoved);
+  // No copy survives removal, lock or a selection change. Live and archive
+  // notices update the same scoped projections while the Inbox is open.
+  let nativeInbox = $derived.by(() => {
+    if (locked || !uiStateReady || uiSessionRetired || windowCloseInFlight || nativeSelectedRemoved
+      || activeServerId === null || cur?.backend !== "text-v2") return [];
+    const archive = nativeArchive?.server === activeServerId && nativeArchive.context === cur.context
+      && nativeArchive.channel === cur.active ? [...nativeArchive.reviewed, ...nativeArchive.items] : [];
+    const live = nativeReceivedScope?.server === activeServerId && nativeReceivedScope.context === cur.context
+      && nativeReceivedScope.channel === cur.active ? nativeReceived : [];
+    return nativeInboxEntries(nativeOriginals, [...archive, ...live], mentionName(cur.displayName ?? ""));
+  });
+  async function jumpToNativeInboxMessage(action: string) {
+    if (!nativeInbox.some(entry => entry.message.action === action)) return;
+    const session = uiStateLoadGeneration, server = activeServerId, context = cur?.context, channel = cur?.active;
+    nativeInboxJump = action;
+    inboxView = false;
+    await tick();
+    if (!locked && !nativeSelectedRemoved && session === uiStateLoadGeneration && activeServerId === server
+      && cur?.context === context && cur?.active === channel && nativeInbox.some(entry => entry.message.action === action)) {
+      document.getElementById("native-message-" + action)?.scrollIntoView({ block: "center" });
+    }
+    if (nativeInboxJump === action) nativeInboxJump = null;
+  }
+  let nativeInboxJump = $state<string | null>(null);
+  let selectedMembers = $derived(cur?.backend === "text-v2"
+    ? (nativeSettingsSnapshot?.context === cur.context && !nativeSelectedRemoved ? nativeSettingsSnapshot?.members ?? [] : [])
+    : roster);
+  let myFp = $derived(selectedMembers.find((r) => r.you)?.fingerprint ?? "");
   // The full device identity, as the studio's native views name authors. A fingerprint is
   // display only and never compared against an author field.
-  let myIdentity = $derived(roster.find((r) => r.you)?.identity ?? "");
+  let myIdentity = $derived(selectedMembers.find((r) => r.you)?.identity ?? "");
   // Viewed-server members whose fingerprint another member shares: their labels say so, because
   // names are fingerprint-keyed and would otherwise let one device pass as the other.
-  let rosterSharedIds = $derived(sharedFingerprints(roster));
+  let rosterSharedIds = $derived(sharedFingerprints(selectedMembers));
   function nameOfIdentity(identity: string): string {
-    const m = roster.find((r) => r.identity === identity);
+    const m = selectedMembers.find((r) => r.identity === identity);
     return identityLabel(m ? nameOf(m.fingerprint) : identity.slice(0, 8), identity, rosterSharedIds);
   }
   function colorOfIdentity(identity: string): string {
-    const m = roster.find((r) => r.identity === identity);
+    const m = selectedMembers.find((r) => r.identity === identity);
     return (m && profiles[m.fingerprint]?.color) || "var(--muted)";
   }
   // My display name in the active server (per-server identity): drives @mention self-highlight
@@ -5881,7 +6051,7 @@
   }
 
   // Server events (the calendar doc): any member creates; author or owner/admin deletes.
-  type UiEvent = { id: string; title: string; body: string; start_ts: number; end_ts: number; author: string; image: string };
+  type UiEvent = { version?: string; mine?: boolean; id: string; title: string; body: string; start_ts: number; end_ts: number; author: string; image: string };
   let events = $state<UiEvent[]>([]);
   let evTitle = $state("");
   let evBody = $state("");
@@ -5890,72 +6060,119 @@
   let evImage = $state(""); // cid of the poster image for the event being composed ("" = none)
   let evImageBusy = $state(false);
   let confirmDeleteEventId = $state("");
+  let eventSaving = $state(false);
+  let eventRead = 0;
+  let eventVersion = 0;
+  let eventImageRequest = 0;
+  function clearEventsView() {
+    ++eventRead; ++eventVersion; ++eventImageRequest;
+    evImageBusy = false;
+    events = [];
+    evTitle = ""; evBody = ""; evStart = ""; evEnd = ""; evImage = "";
+    eventSaving = false; confirmDeleteEventId = ""; flashEventId = "";
+  }
+  function canDeleteEvent(event: UiEvent) {
+    return cur?.backend === "text-v2" ? !!event.mine || !!nativeSettingsSelf?.founder : event.author === myFp || canModerate;
+  }
   async function refreshEvents() {
-    const gen = viewGeneration;
-    const srv = activeServerId;
-    if (srv === null) {
-      events = [];
-      return;
-    }
+    const gen = viewGeneration, srv = activeServerId, context = cur?.context, serial = ++eventRead;
+    const current = () => srv !== null && viewCurrent(gen, srv) && cur?.context === context && serial === eventRead;
+    if (srv === null || nativeSelectedRemoved) { events = []; return; }
     try {
       const knownEvents = new Set(events.map((e) => e.id));
       const hadEvents = events.length > 0;
-      const next = await invoke<UiEvent[]>("get_events", { server: srv });
-      if (!viewCurrent(gen, srv)) return;
+      const next = cur?.backend === "text-v2"
+        ? await nativeWikiJobs.read(JSON.stringify(["calendar",srv,context,gen,eventVersion]), () =>
+            nativeWikiRequest(srv, expectedContext => invoke<UiEvent[]>("get_native_workspace_events", { server: srv, expectedContext })))
+        : await invoke<UiEvent[]>("get_events", { server: srv });
+      if (!current() || nativeSelectedRemoved) return;
       events = next;
-      if (hadEvents) {
+      // Native local edits are already visible here. The global ticker outlives a membership.
+      if (hadEvents && cur?.backend !== "text-v2") {
         for (const ev of events) {
           if (knownEvents.has(ev.id)) continue;
           pushTicker("event", srv, `event:${srv}:${ev.id}`, msgSnippet(ev.title, 60), () => void goSurface(srv, "events"));
         }
       }
-    } catch {
-      if (viewCurrent(gen, srv)) events = [];
+    } catch (failure) {
+      if (current() && !nativeSelectedRemoved) {
+        if (cur?.backend === "text-v2") error = String(failure);
+        else events = [];
+      }
     }
   }
   async function createEvent() {
-    if (activeServerId === null) return;
+    const server = activeServerId, gen = viewGeneration, context = cur?.context;
+    if (server === null || eventSaving || nativeSelectedRemoved) return;
+    const current = () => viewCurrent(gen,server) && cur?.context === context && !nativeSelectedRemoved;
     const startTs = evStart ? new Date(evStart).getTime() : 0;
     const endTs = evEnd ? new Date(evEnd).getTime() : 0;
-    if (!evTitle.trim() || !startTs) return;
+    if (!evTitle.trim() || !startTs || !Number.isFinite(endTs)) return;
+    const startInput = evStart, endInput = evEnd;
+    const args = {server, title:evTitle, body:evBody, startTs, endTs, image:evImage};
+    eventSaving = true;
     try {
-      await invokeDebugged("create_event", { server: activeServerId, title: evTitle, body: evBody, startTs, endTs, image: evImage });
-      evTitle = ""; evBody = ""; evStart = ""; evEnd = ""; evImage = "";
+      if (cur?.backend === "text-v2") {
+        const token = crypto.randomUUID().replaceAll("-", "");
+        await nativeWikiRequest(server, expectedContext => invoke("create_native_workspace_event", {...args,expectedContext,token}));
+      } else await invokeDebugged("create_event", args);
+      if (!current()) return;
+      ++eventVersion;
+      // The effects picker can still change a draft while its original save finishes.
+      if (evTitle === args.title && evBody === args.body && evStart === startInput && evEnd === endInput && evImage === args.image) {
+        evTitle = ""; evBody = ""; evStart = ""; evEnd = ""; evImage = "";
+      }
       await refreshEvents();
-    } catch (e) {
-      error = String(e);
+    } catch (failure) {
+      if (current()) error = String(failure);
+    } finally {
+      if (current()) eventSaving = false;
     }
   }
   // The poster for the event being composed: uploaded like any other share (so it circulates the
   // same way), then referenced by address. Replacing it just points the draft at the new blob.
   async function pickEventImage(fileList: FileList | null) {
     const file = fileList?.[0];
-    if (!file || activeServerId === null) return;
+    if (!file || activeServerId === null || nativeSelectedRemoved) return;
     if (!file.type.startsWith("image/")) {
       toast("Drop an image to use it as the event poster", "err", 3500);
       return;
     }
+    const server=activeServerId, gen=viewGeneration, request=++eventImageRequest, context=cur?.context;
+    const current=()=>unlockedViewCurrent(gen,server) && request===eventImageRequest && cur?.context===context && !nativeSelectedRemoved;
     evImageBusy = true;
     const tid = toast(`Uploading ${file.name}…`, "info", 0);
     try {
-      evImage = await addSharedFile(file, myEmbedFolder, file.name, file.type || "image/png");
+      const image = await addSharedFile(file, myEmbedFolder, file.name, file.type || "image/png");
+      if (!current()) { dismissToast(tid); return; }
+      evImage = image;
       updateToast(tid, `Event image set: ${file.name}`, "ok");
       await refreshFiles();
     } catch (e) {
+      if (!current()) { dismissToast(tid); return; }
       updateToast(tid, `Upload of ${file.name} failed: ${e}`, "err", 9000);
     } finally {
-      evImageBusy = false;
+      if (current()) evImageBusy = false;
     }
   }
 
-  async function deleteEvent(id: string) {
-    if (activeServerId === null) return;
+  function eventDeleteKey(event: UiEvent) {
+    return event.version ? event.id + "/" + event.version : event.id;
+  }
+  async function deleteEvent({id,version}: UiEvent) {
+    const server = activeServerId, gen = viewGeneration, context = cur?.context;
+    if (server === null || nativeSelectedRemoved) return;
+    const current = () => viewCurrent(gen,server) && cur?.context === context && !nativeSelectedRemoved;
     try {
-      await invoke("delete_event", { server: activeServerId, id });
+      if (cur?.backend === "text-v2")
+        await nativeWikiRequest(server, expectedContext => invoke("delete_native_workspace_event", {server,expectedContext,id,version}));
+      else await invoke("delete_event", {server,id});
+      if (!current()) return;
+      ++eventVersion;
       confirmDeleteEventId = "";
       await refreshEvents();
-    } catch (e) {
-      error = String(e);
+    } catch (failure) {
+      if (current()) error = String(failure);
     }
   }
   // "Still relevant": hasn't ended yet (or, with no end, started less than an hour ago).
@@ -5996,6 +6213,7 @@
   let newsUnseen = $state(false);
   let newsGeneration = 0;
   async function loadNews() {
+    if (chatBackend === "text-v2") return;
     // The News tab button, "status-updated" and "events-changed" all call this, so concurrent
     // loads are routine: without a generation the first to finish clears the spinner for the rest.
     const generation = ++newsGeneration;
@@ -6813,6 +7031,7 @@
     const firstServer = servers.find((s) => !s.isDm) ?? servers[0];
     // Drafts/read boundaries must land before switchServer restores the active composer and
     // snapshots its divider. The native actors are already running, so this is only local UI state.
+    clearJoinForm();
     const continuityGeneration = ++uiStateLoadGeneration;
     if (nativeRejoinRequired) return true;
     // Claim AFTER establishing this UI generation, still before the first
@@ -6948,6 +7167,8 @@
   // passphrase again. Re-entering calls `unlock`, which no-ops on an already-open vault and hands
   // back the registered servers, so no actor or transport is duplicated.
   function lockScreen(nativeAlreadyLocked = false) {
+    clearJoinForm();
+    leaveConfirm = null;
     departedArchive = null;
     resetNativeRejoin();
     unlockAttempt += 1;
@@ -7043,7 +7264,7 @@
     showPinned = false;
     profileCard = null;
     verifyFor = null;
-    fileInfo = null;
+    closeFileInfo();
     // The image viewer holds the decoded <img> it was opened from (its fit copy is resampled from
     // it), so it must not survive the lock and pop back up, pixels and all, after unlock.
     closeLightbox();
@@ -7141,11 +7362,16 @@
   }
 
   function resetNativeTextForLock() {
+    nativeChatDebug = false;
+    nativeChatDiagnostic = "";
+    nativeSettingsContext = null;
     // A lost old Found reply must not keep the next unlocked UI busy. Its
     // generation-owned finally is separately forbidden from releasing a new
     // Found after this synchronous redaction has retired the original owner.
     if(chatBackend==="text-v2")busy=false;
     nativeTextIntents = {};
+    nativeComposer.clear();
+    nativeUnsealedCreates = {};
     nativeRemovedContexts = {};
     chatBackend = null;
     nativeOriginals = [];nativeCursor=null;nativeHistoryLoading=false;nativeHistoryRevision++;
@@ -7162,7 +7388,7 @@
     return intent.kind === "found" || (!nativeConversationRemoved(intent.server, intent.expectedContext)
       && servers.some(row => row.id === intent.server && row.backend === "text-v2" && row.context === intent.expectedContext));
   }
-  function nativeTextDriver(session:number, sealed:()=>void=()=>{}) {
+  function nativeTextDriver(session:number, press: ComposerPress | undefined = undefined) {
     const current=()=>!uiSessionRetired && chatBackend==="text-v2" && !locked && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration;
     return createNativeTextDriver({
       read:()=>nativeTextIntents,
@@ -7170,6 +7396,10 @@
       seal:()=>queueUiStateSave(()=>{if(!current())throw new Error("The chat session changed.");return continuityJson();}),
       current,
       mayDispatch: intent => nativeIntentCanRetry(intent) && (intent.kind !== "review" || nativeReviewCurrent(intent.server, intent.channel, intent.expectedContext)),
+      deferCreate: intent => nativeHistoryLoading || nativeOwnLoading || earlierCreatePending(nativeTextIntents, intent),
+      reuseCreate: intent => nativeComposer.mayReuse(intent.token),
+      beforeCreateSeal: intent => nativeComposer.capture(intent.token, press, nativeTextIntents),
+      createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
       invoke:async(command,args)=>{
         if(command==="found_server")return(await invokeDebugged<unknown>("found_server",args)).value;
@@ -7179,7 +7409,12 @@
         if(command==="decide_native_chat_held_post")return await invoke<unknown>("decide_native_chat_held_post",args);
         throw new Error("Unsupported native chat request.");
       },
-      sealed:()=>sealed?.(),
+      sealed: intent => {
+        if (intent.kind === "create") {
+          delete nativeUnsealedCreates[intent.token];
+          nativeComposer.acknowledge(intent.token);
+        }
+      },
     });
   }
   function nativeReviewCurrent(server: number, channel: string, context: string): boolean {
@@ -7230,15 +7465,15 @@
   function nativeDraftRetirement(server:number,channel:string,context:string,text:string,replyTo:string|null=null) {
     const key=chatScopeKey(server,channel),revision=draftRevisions[key]??0;
     const original=activeServerId===server && cur?.active===channel ? draft : drafts[key]??"";
-    return ()=>{
-      if(original.trim()!==text || (draftRevisions[key]??0)!==revision || servers.find(row=>row.id===server)?.context!==context)return;
+    const current=()=>{
+      if(original.trim()!==text || (draftRevisions[key]??0)!==revision || servers.find(row=>row.id===server)?.context!==context)return false;
       const active=activeServerId===server && cur?.active===channel && cur?.context===context;
-      if(active && (draft!==original || (replyingTo || null)!==replyTo))return;
-      if(!active && replyTo!==null)return;
-      if(!active && drafts[key]!==original)return;
-      drafts={...drafts,[key]:""};draftRevisions[key]=revision+1;
-      if(active){draft="";replyingTo="";}
+      return active ? draft===original && (replyingTo || null)===replyTo : replyTo===null && drafts[key]===original;
     };
+    return { key, current, retire:()=>{
+      drafts={...drafts,[key]:""};draftRevisions[key]=revision+1;
+      if(activeServerId===server && cur?.active===channel && cur?.context===context){draft="";replyingTo="";}
+    }};
   }
   async function retryNativeTextRequests() {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
@@ -7257,10 +7492,9 @@
             if(result){installNativeServer(result.server);if(route?.current()&&activeServerId===null&&!showAdd){await switchServer(result.server.server,()=>{},route);}}
           }
           else {
-            const retireDraft=intent.kind==="create"
-              ? nativeDraftRetirement(intent.server,intent.channel,intent.expectedContext,intent.text,intent.replyTo??null)
-              : undefined;
-            await nativeTextDriver(session,retireDraft).retry(intent);
+            // Only the original press can retire its captured draft. An older
+            // v4 vault may legitimately hold an independent draft with identical text.
+            await nativeTextDriver(session).retry(intent);
           }
         }catch { /* Keep exact custody; a later scheduled retry reuses it. */ }
       }
@@ -7273,7 +7507,7 @@
       }
     }
   }
-  async function refreshNativeHistory(append=false, retryBusy=false) {
+  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false) {
     const selected=cur,server=activeServerId;
     if(selected?.backend!=="text-v2" || !selected.context || server===null || locked || !uiStateReady || nativeConversationRemoved(server, selected.context))return;
     // Reads and writes share native admission. The write owner always refreshes
@@ -7284,6 +7518,10 @@
     const session=uiStateLoadGeneration,viewToken=viewGeneration,revision=++nativeHistoryRevision,channel=selected.active,context=selected.context;
     const current=()=>!locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration && viewToken===viewGeneration && revision===nativeHistoryRevision && activeServerId===server && cur?.active===channel && cur?.context===context && !nativeConversationRemoved(server, context);
     nativeHistoryLoading=true;nativeHistoryError=null;
+    const start = BigInt(nativeCursor?.start ?? "0");
+    const cursor = earlier && nativeCursor
+      ? {next: String(start > 128n ? start - 128n : 0n), end: nativeCursor.end}
+      : append ? nativeCursor : null;
     try {
       const result=await readNativeOriginals(async (_command,args) => {
         for (let attempt=0; current(); attempt++) {
@@ -7295,35 +7533,50 @@
           }
         }
         return null;
-      },{server,channel,context},current,append?nativeCursor:null);
+      },{server,channel,context},current,cursor,!cursor);
       if(!result || !current())return;
       // This is a local original list. Do not populate Legacy pageTotal,
       // unread/version anchors or derive full-group absence from this subset.
-      nativeOriginals=append?[...nativeOriginals,...result.items].slice(-256):result.items;
-      nativeCursor={next:result.next,end:result.end};
+      const previous = (append || earlier) && nativeCursor ? {...nativeCursor, items: nativeOriginals} : null;
+      const window = mergeNativeOriginalWindow(previous, result, earlier);
+      nativeOriginals = window.items;
+      nativeCursor = {start: window.start, next: window.next, end: window.end};
       nativeHistoryLoaded=true;
       const visible = new Set(nativeOriginals.filter(row => row.body.kind === "create").map(row => row.action));
-      nativeOwnMessages = append ? Object.fromEntries(Object.entries(nativeOwnMessages).filter(([action]) => visible.has(action))) : {};
+      nativeOwnMessages = previous ? Object.fromEntries(Object.entries(nativeOwnMessages).filter(([action]) => visible.has(action))) : {};
       const recent = result.items.filter(row => row.body.kind === "create").slice(-8).reverse();
       for (const row of recent) {
         if (!current()) return;
         await selectNativeOwnMessage({ server, channel, context }, row.action, current);
       }
-    }catch(failure){if(current()){nativeHistoryError="Saved messages could not be loaded. Try again.";error=errorText(failure);}}
+    }catch(failure){if(current()){
+      nativeFailedDirection = earlier ? "earlier" : append ? "forward" : "latest";
+      nativeHistoryError="Saved messages could not be loaded. Try again.";nativeChatDiagnostic=errorText(failure).slice(0,512);
+    }}
     finally{if(revision===nativeHistoryRevision)nativeHistoryLoading=false;}
   }
 
   async function selectNativeOwnMessage(target: {server: number; channel: string; context: string}, action: string, current: () => boolean) {
+    const key = JSON.stringify([target.server, target.channel, target.context, action]);
+    const request = Symbol();
+    nativeOwnSelections.set(key, request);
+    const latest = () => current() && nativeOwnSelections.get(key) === request;
     try {
-      const result = await readNativeOwnMessage((_command, args) => invoke<unknown>("get_message_page", args), target, action, current);
-      if (result && current()) nativeOwnMessages = { ...nativeOwnMessages, [action]: result };
+      const result = await readNativeOwnMessage((_command, args) => invoke<unknown>("get_message_page", args), target, action, latest);
+      if (result && latest()) nativeOwnMessages = { ...nativeOwnMessages, [action]: result };
     } catch {
-      if (current()) {
+      if (latest()) {
         const next = { ...nativeOwnMessages };
         delete next[action];
         nativeOwnMessages = next;
       }
+    } finally {
+      if (nativeOwnSelections.get(key) === request) nativeOwnSelections.delete(key);
     }
+  }
+
+  function retryFailedNativeHistory() {
+    return refreshNativeHistory(nativeFailedDirection === "forward", true, nativeFailedDirection === "earlier");
   }
 
   async function refreshNativeOwnMessage(action: string) {
@@ -7355,12 +7608,14 @@
     sending = true;
     error = "";
     try {
-      const result = await nativeTextDriver(session).change(data);
-      if (!locked && session === uiStateLoadGeneration && view === viewGeneration && result?.disposition === "uncertain") {
-        error = "The change is waiting to be confirmed.";
-      }
+      await nativeTextDriver(session).change(data);
     } catch (failure) {
-      if (!locked && session === uiStateLoadGeneration && view === viewGeneration) error = errorText(failure);
+      if (!locked && session === uiStateLoadGeneration && view === viewGeneration) {
+        // Only a retained, exact operation has an automatic retry owner.
+        if (Object.values(nativeTextIntents).some(intent => intent.kind === data.kind && intent.expectedContext === target.expectedContext && intent.messageId === action && intent.expectedRevision === revision))
+          nativeChatDiagnostic = errorText(failure).slice(0,512);
+        else error = errorText(failure);
+      }
     } finally {
       if (pendingSendNonce === operation) {
         sending = false;
@@ -7385,6 +7640,28 @@
       resetNativeReceived();
       requestNativeArchive();
       return;
+    }
+    // Only an already loaded own Create can enqueue a receipt read. Keep this
+    // bounded by the timeline window, separately from the incoming archive queue:
+    // its overflow rescan cannot reselect our outbox. Include a first read in flight.
+    if (nativeOriginals.some(row => row.action === action && row.body.kind === "create")) {
+      const snapshot = nativeHistoryRevision;
+      nativeOwnReceiptReads.set(action, async () => {
+        const valid = () => current() && snapshot === nativeHistoryRevision
+          && nativeOriginals.some(row => row.action === action && row.body.kind === "create");
+        if (valid()) await selectNativeOwnMessage({server, channel, context}, action, valid);
+      });
+      nativeOwnReceiptPump ??= Promise.resolve().then(async () => {
+        try {
+          while (nativeOwnReceiptReads.size) {
+            const [target, read] = nativeOwnReceiptReads.entries().next().value!;
+            nativeOwnReceiptReads.delete(target);
+            await read();
+          }
+        } finally {
+          nativeOwnReceiptPump = null;
+        }
+      });
     }
     if (nativeArchive) {
       // Preserve unaffected results in the current page. The targeted read
@@ -7414,7 +7691,6 @@
       // No targeted read can own this invalidation. Rescan one guarded
       // archive page after the current reader retires.
       requestNativeArchive();
-      error = "Too many live messages arrived at once.";
       return;
     }
     const work = {
@@ -7422,7 +7698,7 @@
       current,
       async read() {
         const raw = await invoke<unknown>("get_message_page", {
-          server, channel, expectedContext: context, receivedAction: action,
+          server, channel, expectedContext: context, receivedAction: action, presentation: "signed-reply",
         });
         if (!current() || work.dirty || nativeReceivedReads.get(action) !== work) return;
         const sameScope = nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel
@@ -7465,6 +7741,7 @@
     nativeReceived = [];
     nativeReceivedScope = null;
     nativeReceivedReads.clear();
+    nativeOwnReceiptReads.clear();
   }
 
   function resetNativeArchive() {
@@ -7549,30 +7826,35 @@
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
         nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
       }
+      const retryPage = !!(page?.blocked || page?.incomplete);
+      const retryReview = !!(reviewFailed || reviewed?.blocked || reviewed?.incomplete || reviewed?.status === "stale");
       const note = page?.blocked ? "Saved received messages could not be loaded. Try again."
-        : page && !page.available ? "Saved received messages are unavailable for this group."
         : page?.incomplete ? "Some saved received messages could not be loaded."
         : reviewFailed || reviewed?.blocked || reviewed?.incomplete ? "Some approved posts could not be loaded."
+        : page && !page.available ? "This group has no received-message archive available."
         : null;
       const reviewedBase = resetReviewed || reviewed?.status === "unavailable" ? [] : previous.reviewed;
       const reviewedAfter = reviewed?.status === "unavailable" ? undefined
-        : reviewed?.status === "current" && !reviewed.blocked ? reviewed.next ?? undefined
+        : reviewed?.status === "current" && !retryReview ? reviewed.next ?? undefined
         : resetReviewed ? null : previous.reviewedAfter;
+      const items = [...previous.items.filter(item => !ordinaryCovered.has(item.action)), ...(page?.items ?? [])]
+        .filter(item => !changed.has(item.action));
+      const approved = [...reviewedBase.filter(item => !reviewedCovered.has(item.action) && !ordinaryCovered.has(item.action)), ...(reviewed?.items ?? [])]
+        .filter(item => !changed.has(item.action));
       nativeArchive = {
         ...previous,
-        items: [...previous.items.filter(item => !ordinaryCovered.has(item.action)), ...(page?.items ?? [])]
-          .filter(item => !changed.has(item.action)).slice(-64),
-        reviewed: [...reviewedBase.filter(item => !reviewedCovered.has(item.action) && !ordinaryCovered.has(item.action)), ...(reviewed?.items ?? [])]
-          .filter(item => !changed.has(item.action)).slice(-64),
+        items: items.slice(-64), reviewed: approved.slice(-64),
+        truncated: base?.truncated || items.length > 64 || approved.length > 64,
         reviewedAfter,
-        after: !page || page.blocked ? previous.after : page.ids.at(-1) ?? previous.after,
-        more: !page || page.blocked ? previous.more : page.more,
-        note,
+        after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,
+        more: retryPage || (!page ? previous.more : page.more),
+        note, retry: retryPage || retryReview,
         loading: false,
       };
     } catch {
       if (current()) nativeArchive = { ...previous, items: previous.items.filter(item => !changed.has(item.action)),
-        reviewed: previous.reviewed.filter(item => !changed.has(item.action)), note: "Saved received messages could not be loaded. Try again.", loading: false };
+        reviewed: previous.reviewed.filter(item => !changed.has(item.action)), more: !base || previous.more, truncated: base?.truncated,
+        retry: true, note: "Saved received messages could not be loaded. Try again.", loading: false };
     } finally {
       if (nativeArchiveReadChanges === changed) nativeArchiveReadChanges = null;
       nativeArchiveReading = false;
@@ -7587,9 +7869,16 @@
     try {
       const result=await nativeTextDriver(session,retireDraft).send(server,channel,context,text,replyTo);
       if(!result)return "uncertain";
-      if(result.disposition==="uncertain")return "uncertain";
+      if(result.disposition!=="saved-local")return "uncertain";
       return "sent"; // press outcome only; UI status remains Saved here
-    }catch(failure){if(!locked && session===uiStateLoadGeneration)error=errorText(failure);return "uncertain";}
+    }catch(failure){
+      if(!locked && session===uiStateLoadGeneration && activeServerId===server && cur?.context===context && cur.active===channel) {
+        if(Object.values(nativeTextIntents).some(intent => intent.kind==="create" && intent.expectedContext===context && intent.channel===channel && intent.text===text && (intent.replyTo ?? null)===replyTo))
+          nativeChatDiagnostic=errorText(failure).slice(0,512);
+        else error=errorText(failure);
+      }
+      return "uncertain";
+    }
     finally{
       if(pendingSendNonce===operation){sending=false;if(!locked && session===uiStateLoadGeneration)await refreshNativeHistory();}
     }
@@ -7598,6 +7887,7 @@
   async function found() {
     if(uiSessionRetired)return;
     if(chatBackend === "text-v2" && (!uiStateReady || locked || windowCloseInFlight || nativeHistoryLoading || nativeRetryGeneration===uiStateLoadGeneration || busy)) return;
+    nativeInviteReview?.abort();
     busy = true;
     error = "";
     const operationGeneration = viewGeneration;
@@ -7652,26 +7942,78 @@
     const invite = joinInvite.trim();
     const current = () => session === uiStateLoadGeneration && sessionContinuationCurrent(generation, viewGeneration, locked);
     if (!invite) return;
+    if (nativeInviteReview) return;
+    if (joinPreviewCode !== invite || !joinPreview?.approved_host_required) {
+      const review = new AbortController();
+      nativeInviteReview = review;
+      joinError = "";
+      // A preview only authenticates metadata. It never dials, and editing
+      // or leaving the form retires the original request and its late answer.
+      const previewCurrent = () => !review.signal.aborted && current() && !showSettings
+        && (showAdd || servers.length === 0) && !uiSessionRetired && !windowCloseInFlight
+        && joinInvite.trim() === invite;
+      let delay = 50;
+      try {
+        while (previewCurrent()) {
+          try {
+            const preview = await invoke<InvitePreview>("preview_invite", { inviteHex: invite });
+            if (!previewCurrent()) return;
+            if (!preview.approved_host_required) throw new Error("Enter a Chat V2 invitation.");
+            joinPreview = preview;
+            joinPreviewCode = invite;
+            return;
+          } catch (failure) {
+            if (!previewCurrent()) return;
+            const reason = failure instanceof Error ? failure.message : failure;
+            if (reason !== "Invite preview is busy. Try again.") throw failure;
+            await waitForJoinRetry(review.signal, delay);
+            delay = Math.min(1500, delay * 2);
+          }
+        }
+      } catch (failure) {
+        if (previewCurrent()) joinError = errorText(failure);
+      } finally {
+        if (nativeInviteReview === review) nativeInviteReview = null;
+      }
+      return;
+    }
+    const attempt = new AbortController();
+    const reviewed = joinPreview;
+    nativeJoinAttempt = attempt;
     busy = true;
     joinError = "";
     let refreshHistory = false;
     try {
-      if (joinPreviewCode !== invite || !joinPreview?.approved_host_required) {
-        const preview = await invoke<InvitePreview>("preview_invite", { inviteHex: invite });
-        if (current() && joinInvite.trim() === invite) {
-          if (!preview.approved_host_required) throw new Error("Enter a Chat V2 invitation.");
-          joinPreview = preview;
-          joinPreviewCode = invite;
-        }
-        return;
-      }
       const approvedHost = approvedJoinHost.trim();
       if (!approvedHost) return;
       const route = studioExit.begin();
-      const row = await invoke<unknown>("join_server", {
+      const input = {
         inviteHex: invite, approvedHost, displayName: displayName.trim(),
         isDm: false, allowSwitchboards: false, serverName: joinServerName.trim() || "New group",
-      });
+        ...(reviewed.join_generation ? {expectedJoinGeneration: reviewed.join_generation} : {}),
+      };
+      // The pre-admission refusal proves there was no worker, dial or write.
+      // A refusal after that cut can be ambiguous. Only the first kind can
+      // repeat this click, using the same inputs and native vault generation.
+      let row: unknown;
+      let delay = 50;
+      const deadline = performance.now() + 30_000;
+      for (;;) {
+        if (attempt.signal.aborted || !current() || uiSessionRetired || windowCloseInFlight ||
+            showSettings || !(showAdd || servers.length === 0) || joinPreview !== reviewed ||
+            approvedJoinHost.trim() !== approvedHost || joinInvite.trim() !== invite) return;
+        try {
+          row = await invoke<unknown>("join_server", input);
+          break;
+        } catch (failure) {
+          const reason = failure instanceof Error ? failure.message : failure;
+          const remaining = deadline - performance.now();
+          if (reason !== "Chat is busy preparing to join." || !reviewed.join_generation) throw failure;
+          if (remaining > 0) await waitForJoinRetry(attempt.signal, Math.min(delay, remaining));
+          if (performance.now() >= deadline) throw new Error("Joining hasn't started. You can try again.");
+          delay = Math.min(1500, delay * 2);
+        }
+      }
       if (!current() || joinInvite.trim() !== invite) return;
       const restored = decodeRestoredChatSession({ backend: "text-v2", servers: [row] });
       if (restored?.backend !== "text-v2" || restored.servers.length !== 1) throw new Error("The joined group could not be opened.");
@@ -7683,8 +8025,9 @@
       if (!await switchServer(restored.servers[0].server, () => {}, route)) return;
       refreshHistory = true;
     } catch (failure) {
-      if (current()) joinError = errorText(failure);
+      if (current() && !attempt.signal.aborted) joinError = errorText(failure);
     } finally {
+      if (nativeJoinAttempt === attempt) nativeJoinAttempt = null;
       if (!locked && session === uiStateLoadGeneration) {
         busy = false;
         if (refreshHistory && uiStateReady && !uiSessionRetired && !windowCloseInFlight) await refreshNativeHistory(false, true);
@@ -8066,7 +8409,64 @@
   // is no active group (the empty DM-home placeholder) and at the top of every switch: without it
   // the previous group's messages, roster, files and branding stay on screen for the whole
   // round-trip, which reads as the switch not having taken.
+  function clearWikiView() {
+    nativeWikiJobs.retire();
+    for (const tab of Object.values(nativeTabUpdates)) tab.retire();
+    remoteWikiDirty=false;
+    nativeWikiTargets={}; nativeWikiModerator=false;
+    nativeWikiVersion++;
+    newWikiPage = "";
+    wikiFilter = "";
+    wikiRenameTo = "";
+    wikiReviewOpen = false;
+    wikiPinned = new Set();
+    wikiPages = [];
+    wikiMap = {}; // name -> body: the previous server's page CONTENT, not just its names
+    wikiMapFor = null;
+    wikiPending = [];
+    wikiReviewDays = WIKI_REVIEW_UNKNOWN; // NOT 0: see the constant, zero is a real policy
+    wikiHistory = [];
+    showWikiHistory = false;
+    wikiHistorySel = "";
+    activeWikiPage = "";
+    wikiPaneSerial++;
+    wikiBody = "";
+    wikiDirty = false;
+    wikiEdit = false;
+    wikiMeta = {};
+    wikiToc = [];
+    wikiPreview = false;
+    wikiRedirectedFrom = "";
+    wikiRenaming = false;
+    wikiDeleteArmed = false;
+    nativeDraftTargets.clear(); nativeRecoveryPages=[]; nativeEditor=newWikiEditor(null);
+    wikiDrafts.clear(); // wiki drafts are per-server (page names collide across servers)
+  }
+
+  function clearFileView() {
+    closeFileInfo();
+    files = [];
+    hasPeers = false;
+    keptFiles = null;
+    privateDownloads = [];
+    privateDownloadError = "";
+    privateDownloadBusy = {};
+    privateDownloadSaves = {};
+    savedChecks = {};
+    savedChecking = {};
+    confirmRemove = {};
+    revealingSaved = {};
+    // PR #56: another server's saved files must never mark this server's files or rows.
+    savedFiles = { state: "ok", files: [] };
+    savedFileChecks = {};
+    savedFilesChecking = null;
+    savedFileBusy = {};
+    fileInventoryGate.invalidate();
+    cancelKeptTransfer();
+  }
+
   function clearServerView() {
+    leaveConfirm = null;
     // Inline edit plaintext belongs to this view. Lock/switch/removal must drop it
     // and invalidate old admission callbacks, including after a failed first seal.
     cancelEdit();
@@ -8114,34 +8514,9 @@
     roles = {};
     badges = {};
     deviceMap = {};
-    files = [];
-    hasPeers = false;
-    keptFiles = null;
-    privateDownloads = [];
-    privateDownloadError = "";
-    privateDownloadBusy = {};
-    privateDownloadSaves = {};
-    savedChecks = {};
-    savedChecking = {};
-    confirmRemove = {};
-    revealingSaved = {};
-    // PR #56: another server's saved files must never mark this server's files or rows.
-    savedFiles = { state: "ok", files: [] };
-    savedFileChecks = {};
-    savedFilesChecking = null;
-    savedFileBusy = {};
-    fileInventoryGate.invalidate();
-    cancelKeptTransfer();
-    wikiPinned = new Set();
-    wikiPages = [];
-    wikiMap = {}; // name -> body: the previous server's page CONTENT, not just its names
-    wikiMapFor = null;
-    wikiPending = [];
-    wikiReviewDays = WIKI_REVIEW_UNKNOWN; // NOT 0: see the constant, zero is a real policy
-    wikiHistory = [];
-    showWikiHistory = false;
-    wikiHistorySel = "";
-    statuses = [];
+    clearFileView();
+    clearWikiView();
+    clearNativeAnnouncements();
     // The policy is this server's, and so is anything half-done to a post of its feed. The
     // composer draft included: it has no per-server home the way a channel draft does, so left
     // alone it follows you into the next server's noticeboard and sits behind the lock screen,
@@ -8151,7 +8526,7 @@
     statusEditingId = "";
     statusEditDraft = "";
     statusReactionPickerFor = "";
-    events = [];
+    clearEventsView();
     moderation = { events: [], votes: [] };
     moderationMessages = [];
     moderationLoading = false;
@@ -8178,18 +8553,6 @@
     // The wiki editor and the chat/fileshare affordances below used to be reset only by
     // switchServer, so the paths that end with no active group (leaving your last server, empty
     // DM-home, locking) kept a page body and its drafts in memory as plaintext.
-    activeWikiPage = "";
-    wikiPaneSerial++;
-    wikiBody = "";
-    wikiDirty = false;
-    wikiEdit = false;
-    wikiMeta = {};
-    wikiToc = [];
-    wikiPreview = false;
-    wikiRedirectedFrom = "";
-    wikiRenaming = false;
-    wikiDeleteArmed = false;
-    wikiDrafts.clear(); // wiki drafts are per-server (page names collide across servers)
     folder = "";
     newFolder = "";
     reactionPickerFor = "";
@@ -8243,6 +8606,8 @@
     messagesLoading = true;
     const s = servers.find((x) => x.id === id);
     if(s?.backend==="text-v2") {
+      nativeChatDiagnostic="";
+      nativeSettingsContext=null;
       dmHome=s.isDm;showNewDm=false;showAddFriend=false;notice="";
       nativeOriginals=[];nativeCursor=null;nativeHistoryLoading=false;nativeHistoryLoaded=false;nativeHistoryError=null;nativeHistoryRevision++;
       resetNativeReceived();
@@ -8383,7 +8748,7 @@
     catch { return null; }
   }
 
-  async function leaveServer(id: number, expectedContext: string | undefined) {
+  async function leaveServer(id: number, expectedContext: string | undefined, confirmed = () => true) {
     if (windowCloseInFlight || locked || !uiStateReady) return;
     const session = uiStateLoadGeneration;
     const current = () => !locked && uiStateReady && session === uiStateLoadGeneration;
@@ -8407,9 +8772,9 @@
     }
     // A Save gate may have waited through lock/unlock. It cannot authorize a native leave in
     // the replacement session, even if the same server is selected there again.
-    if (!current() || windowCloseInFlight || leavingServers.get(id)?.session === session) return;
+    if (!current() || !confirmed() || windowCloseInFlight || leavingServers.get(id)?.session === session) return;
     const original = servers.find((server) => server.id === id);
-    if ((original?.backend === "text-v2" ? original.context : undefined) !== expectedContext) return;
+    if (!original || (original.backend === "text-v2" ? original.context : undefined) !== expectedContext) return;
     // Leaving a server is also a privacy boundary. End its independent WebRTC session before the
     // native request can hang or fail so a forgotten server can never retain a hot mic, display or
     // separately granted application-audio source.
@@ -8467,21 +8832,30 @@
    * this device (Keep copies and unfinished Downloads, by name) and ask before leaving. */
   async function requestLeave(id: number) {
     const server = servers.find((item) => item.id === id);
-    const name = server?.name ?? "this server";
-    if (server?.backend === "text-v2") {
-      leaveConfirm = { id, name, loss: null, context: server.context };
+    if (!server || locked || !uiStateReady || windowCloseInFlight) return;
+    const session = uiStateLoadGeneration, view = viewGeneration, name = server.name;
+    const scope = server.leaveScope ??= Symbol();
+    // A confirmation is authority for one displayed row in one unlock. The
+    // inventory read and any Studio save must both retire with that choice.
+    const current = () => !locked && uiStateReady && !windowCloseInFlight && uiStateLoadGeneration === session
+      && viewGeneration === view && servers.some(item => item.id === id && item.leaveScope === scope);
+    if (server.backend === "text-v2") {
+      if (!server.context || nativeConversationRemoved(id, server.context)) return;
+      const context = server.context;
+      leaveConfirm = { id, name, loss: null, context, current: () => current() && !nativeConversationRemoved(id, context) };
       return;
     }
-    leaveConfirm = { id, name, loss: null };
+    leaveConfirm = { id, name, loss: null, current };
     const [kept, downloads, listed] = await Promise.allSettled([
       invoke<KeptFiles>("get_kept_files", { server: id }),
       invoke<unknown>("get_private_downloads", { server: id }).then(checkedPrivateDownloads),
       invoke<UiFile[]>("get_files", { server: id }),
     ]);
-    if (leaveConfirm?.id !== id || leaveConfirm.context !== undefined) return;
+    if (leaveConfirm?.current !== current || !current()) return;
     leaveConfirm = {
       id,
       name,
+      current,
       // An inventory that could not be read is passed as null, so the dialog says it could not
       // check instead of claiming there is nothing to lose.
       loss: leaveLoss(
@@ -8494,10 +8868,10 @@
 
   function confirmLeave() {
     const target = leaveConfirm;
-    if (!target) return;
     leaveConfirm = null;
+    if (!target || !target.current() || (target.context === undefined && !target.loss)) return;
     showServerSettings = false;
-    void leaveServer(target.id, target.context);
+    void leaveServer(target.id, target.context, target.current);
   }
 
   /** This server's cache status (cheap natively). A stale reply for another server is dropped. */
@@ -8627,6 +9001,7 @@
   /// left server's are dropped, since leaveServer saved what it could beforehand. A later event for
   /// a server already gone finds nothing to do.
   function serverGone(id: number, left: boolean) {
+    if (leaveConfirm?.id === id) leaveConfirm = null;
     const name = servers.find((s) => s.id === id)?.name || "A server";
     servers = servers.filter((s) => s.id !== id);
     // Lock already cleared all of this. A window close may be under way: the Studio keeps its
@@ -9179,12 +9554,52 @@
       if (inCall && callServer === server && callChannel === channel && activeCallLease === lease) callFiles = [];
     }
   }
+  function nativeTransfersVisible() {
+    return view === "downloads" && !locked && !dmHome && !inboxView && !spaceOpen && !nativeSelectedRemoved;
+  }
+
+  // Returning from Inbox or Orbit can reveal the same Transfers tab without a tab click.
+  $effect(() => {
+    if (!nativeTransfersVisible() || cur?.backend !== "text-v2" || !cur.context) return;
+    void savedCheckVisit; // clicking the selected tab also requests a fresh inventory
+    untrack(() => void refreshFiles());
+  });
+
   async function refreshFiles() {
-    if(cur?.backend==="text-v2")return;
     const gen = viewGeneration;
     const server = activeServerId;
     if (server === null) return;
     const request = fileInventoryGate.begin();
+    if (cur?.backend === "text-v2") {
+      const context = cur.context;
+      const current = () => fileInventoryGate.current(request, unlockedViewCurrent(gen,server))
+        && cur?.context === context && !nativeSelectedRemoved;
+      if (!context || !current()) return;
+      let wanted = current;
+      try {
+        // Reopening Files or Transfers replaces this entire inventory request. Stop
+        // its busy retries too, so a discarded snapshot cannot compete with the new one.
+        const listing = await nativeWikiRequest(server, expectedContext => invoke<{files: UiFile[];has_peers:boolean}>(
+          "get_native_workspace_files", {server,expectedContext}), current);
+        if (!current()) return;
+        files = listing.files;
+        hasPeers = listing.has_peers;
+        reconcileNativeFileInfo(listing.files);
+        if (nativeTransfersVisible()) {
+          const visit = savedCheckVisit;
+          wanted = () => current() && nativeTransfersVisible() && savedCheckVisit === visit;
+          const transfers = await nativeWikiRequest(server, expectedContext => invoke<{downloads:unknown;saved:unknown}>(
+            "get_native_workspace_transfers", {server,expectedContext}), wanted);
+          if (!wanted()) return;
+          privateDownloads = checkedPrivateDownloads(transfers.downloads);
+          savedFiles = checkedSavedFiles(transfers.saved);
+          privateDownloadError = "";
+        }
+      } catch (e) {
+        if (wanted()) { nativeChatDiagnostic = errorText(e).slice(0,512); privateDownloadError = "Transfer details are unavailable."; }
+      }
+      return;
+    }
     try {
       // Wiki-pinned content addresses are derived fresh from the wiki on the backend each call: a
       // file embedded in a live page never drops out of circulation, whatever its expiry says. It
@@ -9291,15 +9706,105 @@
     if (dl && (dl.status === "downloading" || dl.status === "verifying"))
       return { cls: "downloading", icon: "↓", label: `Downloading ${Math.round(dl.progress * 100)}%` };
     if (dl && (dl.status === "queued" || dl.status === "waiting"))
-      return hasPeers
+      return hasPeers || cur?.backend === "text-v2"
         ? { cls: "downloading", icon: "↓", label: "Waiting for source" }
         : { cls: "offline", icon: "○", label: "No proven member path" };
-    return fileAvailability(f.held, f.total, hasPeers);
+    return fileAvailability(f.held, f.total, cur?.backend === "text-v2" ? null : hasPeers);
+  }
+  type StatusChange = {kind:"post";text:string;postingGrant?:string} | {kind:"edit";id:string;text:string;expectedTarget:string} | {kind:"delete";id:string;expectedTarget:string} |
+    {kind:"reaction";id:string;expectedTarget:string;emoji:string;on:boolean} | {kind:"pin";id:string;on:boolean} | {kind:"policy";on:boolean};
+  type NewsSession = { version:number; pending:number; writes:Promise<void>; reading?:Promise<void>; savedFounderEdit?: {row:Msg;text:string} };
+  let nativeNews:NewsSession = {version:0, pending:0, writes:Promise.resolve()};
+  let nativeStatusControls = $state<Record<string, boolean>>({});
+  let nativeStatusAdmin = $state(false), nativeStatusIdentity = $state("");
+  let nativeStatusGrant = $state<string | null>(null);
+  let nativeComposerGrant = $state<string | null>(null);
+  let nativeEditingRow = $state.raw<Msg | null>(null);
+  let detachedAnnouncement = $derived(nativeEditingRow && !statuses.some(row => row.id === nativeEditingRow?.id && row.target === nativeEditingRow?.target) ? nativeEditingRow : null);
+  // Capture permission on the first text entry. A concurrent close and reopen
+  // cannot silently publish a draft under the next permission.
+  function setStatusDraft(text: string) {
+    if (!text.trim()) nativeComposerGrant = null;
+    else if (!statusDraft.trim()) nativeComposerGrant = cur?.backend === "text-v2" && !nativeStatusAdmin ? nativeStatusGrant : null;
+    statusDraft = text;
+  }
+  let statusModerator = $derived(cur?.backend === "text-v2" ? nativeStatusAdmin : canModerate);
+  function ownsAnnouncement(post:Msg) { return cur?.backend === "text-v2" ? !!post.mine : post.author===myFp; }
+  function clearNativeAnnouncements() {
+    nativeNews = {version:0, pending:0, writes:Promise.resolve()};
+    nativeStatusControls={}; nativeStatusAdmin=false; nativeStatusIdentity="";
+    nativeStatusGrant=null; nativeComposerGrant=null; nativeEditingRow=null;
+    statuses=[]; statusPolicy=false; statusPolicyBusy=false; statusPosting=false;
+    statusDraft=""; statusEditingId=""; statusEditDraft=""; statusReactionPickerFor="";
+    flashStatusId="";
+  }
+  async function refreshNativeAnnouncements(server:number) {
+    const scope=nativeNews, context=cur?.context, gen=viewGeneration;
+    const current=()=>scope===nativeNews && !!context && unlockedViewCurrent(gen,server) &&
+      cur?.context===context && !nativeSelectedRemoved;
+    if (!current()) return;
+    if (scope.reading) return scope.reading;
+    // One outstanding read per selected feed. If a write completes while that
+    // read is waiting, reread the latest version before publishing any rows.
+    scope.reading=(async()=>{
+      while (current()) {
+        const version=scope.version;
+        const snapshot=await nativeWikiRequest(server,expectedContext=>invoke<{rows:Msg[];membersMayPost:boolean;postingGrant:string|null;moderator:boolean;identity:string}>(
+          "get_native_workspace_announcements",{server,expectedContext}));
+        if (!current()) return;
+        if (scope.version!==version) continue;
+        statuses=snapshot.rows;statusPolicy=snapshot.membersMayPost;
+        nativeStatusGrant=snapshot.postingGrant ?? null; nativeStatusAdmin=snapshot.moderator;nativeStatusIdentity=snapshot.identity;
+        // A deleted target can acknowledge an edit as unchanged. Keep the editor until a
+        // successful read, including a later background refresh, establishes what survived.
+        const saved = scope.savedFounderEdit;
+        if (saved) {
+          scope.savedFounderEdit = undefined;
+          if (nativeEditingRow === saved.row && statusEditDraft.trim() === saved.text) {
+            if (!snapshot.rows.some(row => row.id === saved.row.id && row.target === saved.row.target)) {
+              setStatusDraft(statusDraft ? `${statusDraft}\n\n${saved.text}` : saved.text);
+            }
+            cancelStatusEdit();
+          }
+        }
+        return;
+      }
+    })().catch(failure=>{if(current())error=errorText(failure);}).finally(()=>{scope.reading=undefined;});
+    return scope.reading;
+  }
+  /// A member can react and then post before the reaction finishes. Keep their
+  /// original actions ordered and retain each token through lost-reply retries.
+  function changeNativeAnnouncement(server:number,edit:StatusChange) {
+    const scope=nativeNews, context=cur?.context, gen=viewGeneration;
+    const current=()=>scope===nativeNews && !!context && unlockedViewCurrent(gen,server) && cur?.context===context && !nativeSelectedRemoved;
+    if (!current() || scope.pending>=16) return Promise.reject(new Error("The announcement request could not be queued."));
+    const control=edit.kind==="reaction"?JSON.stringify([edit.id,edit.emoji]):edit.kind==="pin"?JSON.stringify([edit.id,"pin",true]):"";
+    if (control && nativeStatusControls[control]) return Promise.resolve();
+    if (control) nativeStatusControls[control]=true;
+    const founderEditor = edit.kind === "edit" && nativeStatusAdmin ? nativeEditingRow : null;
+    const token=crypto.randomUUID().replaceAll("-","");
+    scope.pending++;
+    const committed=scope.writes.then(async()=>{
+      if (!current()) throw new Error("The selected workspace changed.");
+      await nativeWikiRequest(server,expectedContext=>invoke("apply_native_workspace_announcement",{server,expectedContext,edit,token}));
+      if (!current()) throw new Error("The selected workspace changed.");
+      if (founderEditor && edit.kind === "edit" && nativeEditingRow === founderEditor) {
+        scope.savedFounderEdit = {row:founderEditor, text:edit.text};
+      }
+      scope.version++;
+    }).finally(()=>{scope.pending--;});
+    // A slow projection never delays the next committed write. Keep its
+    // switch disabled until the updated state is visible to another click.
+    scope.writes=committed.catch(()=>{});
+    return committed.then(()=>refreshNativeAnnouncements(server)).finally(()=>{
+      if(control && scope===nativeNews) delete nativeStatusControls[control];
+    });
   }
   async function refreshStatuses() {
     const gen = viewGeneration;
     const srv = activeServerId;
     if (srv === null) return;
+    if (cur?.backend === "text-v2") return refreshNativeAnnouncements(srv);
     try {
       // Read the "what we already knew" set before the await, and note that a switch empties it:
       // arriving at a server must not announce its whole status wall as if it had just landed.
@@ -9323,7 +9828,7 @@
   // --- the Announcements surface's own reads ----------------------------------------------------
   // The composer is offered to whoever the backend would accept: owner/admin always, everyone else
   // only while this server's policy is open. It decides what is drawn, never what is allowed.
-  let canPostStatus = $derived(canModerate || statusPolicy);
+  let canPostStatus = $derived(statusModerator || statusPolicy);
   // This person's news cue for this server: a local preference, nothing replicated and nothing any
   // other member can see. The chip reads the EFFECTIVE answer (master switch, then the global
   // category, then this server's override) so it can never claim a cue the master switch has
@@ -9798,19 +10303,24 @@
     if (!text || activeServerId === null || statusPosting || locked || !uiStateReady || windowCloseInFlight) return "refused";
     const session = uiStateLoadGeneration, gen = viewGeneration, server = activeServerId;
     const current = () => !locked && uiStateReady && !windowCloseInFlight && session === uiStateLoadGeneration && viewCurrent(gen, server);
+    const newsScope=nativeNews;
     statusPosting = true;
     // Kept until the invoke returns, not cleared on the way in: a member posting into a feed that
     // is closed to them is now refused natively, and clearing first would take the words with it.
     // Cleared only if it is still what was posted: text typed meanwhile is the next announcement.
     try {
-      await invokeDebugged("post_status", { server, text });
-      if (current() && statusDraft.trim() === text) statusDraft = "";
+      if (cur?.backend === "text-v2") {
+        if (!nativeStatusAdmin && !nativeComposerGrant) return "refused";
+        await changeNativeAnnouncement(server, nativeStatusAdmin ? {kind:"post",text} :
+          {kind:"post",text,postingGrant:nativeComposerGrant!});
+      } else await invokeDebugged("post_status", { server, text });
+      if (newsScope===nativeNews && current() && statusDraft.trim() === text) setStatusDraft("");
       return "sent";
     } catch (e) {
-      if (current()) error = errorText(e);
+      if (newsScope===nativeNews && current()) error = errorText(e);
       return "failed";
     } finally {
-      statusPosting = false;
+      if (newsScope===nativeNews) statusPosting = false;
     }
   }
   // Who may post here. The read rides the feed document, so a policy someone else changed arrives
@@ -9819,6 +10329,7 @@
     const gen = viewGeneration;
     const server = activeServerId;
     if (server === null) return;
+    if (cur?.backend === "text-v2") return refreshNativeAnnouncements(server);
     try {
       const next = await invoke<boolean>("get_status_policy", { server });
       if (!viewCurrent(gen, server)) return; // a late answer would gate the feed you opened instead
@@ -9830,17 +10341,20 @@
   async function toggleStatusPolicy() {
     if (activeServerId === null || statusPolicyBusy) return;
     statusPolicyBusy = true;
+    const newsScope=nativeNews;
     try {
-      await invokeDebugged("set_status_policy", { server: activeServerId, membersMayPost: !statusPolicy });
+      if (cur?.backend === "text-v2") await changeNativeAnnouncement(activeServerId,{kind:"policy",on:!statusPolicy});
+      else await invokeDebugged("set_status_policy", { server: activeServerId, membersMayPost: !statusPolicy });
       await refreshStatusPolicy();
     } catch (e) {
-      error = errorText(e);
+      if (newsScope===nativeNews) error = errorText(e);
     } finally {
-      statusPolicyBusy = false;
+      if (newsScope===nativeNews) statusPolicyBusy = false;
     }
   }
   async function startStatusEdit(s: Msg) {
     statusEditingId = s.id;
+    nativeEditingRow = cur?.backend === "text-v2" ? {...s} : null;
     statusEditDraft = s.text;
     // A card's edit box replaces prose in the middle of a scrolled list, so the caret goes to it
     // rather than leaving the person to find where the thing they just asked to edit ended up.
@@ -9848,6 +10362,7 @@
     statusEditEl?.focus();
   }
   function cancelStatusEdit() {
+    nativeEditingRow = null;
     statusEditingId = "";
     statusEditDraft = "";
   }
@@ -9857,20 +10372,33 @@
       cancelStatusEdit();
       return;
     }
-    cancelStatusEdit();
-    if (text === s.text) return; // no change
+    if (text === s.text) { cancelStatusEdit(); return; } // no change
+    const newsScope=nativeNews;
     try {
-      await invokeDebugged("edit_status", { server: activeServerId, msgId: s.id, text });
+      if (cur?.backend === "text-v2") {
+        const target = nativeEditingRow?.target;
+        if (!target) return;
+        await changeNativeAnnouncement(activeServerId,{kind:"edit",id:s.id,text,expectedTarget:target});
+        // Founder saves settle from the confirmed feed snapshot, including after a failed read.
+        if (nativeStatusAdmin) return;
+      }
+      else await invokeDebugged("edit_status", { server: activeServerId, msgId: s.id, text });
+      if(newsScope===nativeNews && statusEditingId===s.id && statusEditDraft.trim()===text) cancelStatusEdit();
     } catch (e) {
-      error = errorText(e);
+      if (newsScope===nativeNews) error = errorText(e);
     }
   }
   async function deleteStatus(s: Msg) {
     if (activeServerId === null || !s.id) return;
+    const newsScope=nativeNews;
     try {
-      await invokeDebugged("delete_status", { server: activeServerId, msgId: s.id });
+      if (cur?.backend === "text-v2") {
+        if (!s.target) return;
+        await changeNativeAnnouncement(activeServerId,{kind:"delete",id:s.id,expectedTarget:s.target});
+      }
+      else await invokeDebugged("delete_status", { server: activeServerId, msgId: s.id });
     } catch (e) {
-      error = errorText(e);
+      if (newsScope===nativeNews) error = errorText(e);
     }
   }
   function toggleStatusReactionPicker(s: Msg) {
@@ -9879,18 +10407,26 @@
   async function toggleStatusReaction(s: Msg, emoji: string) {
     statusReactionPickerFor = "";
     if (activeServerId === null || !s.id) return;
+    const newsScope=nativeNews;
     try {
-      await invokeDebugged("toggle_status_reaction", { server: activeServerId, msgId: s.id, emoji });
+      if (cur?.backend === "text-v2") {
+        if (!s.target) return;
+        await changeNativeAnnouncement(activeServerId, {kind:"reaction", id:s.id, expectedTarget:s.target,
+          emoji, on:!s.reactions.some(r=>r.emoji===emoji && r.by.includes(nativeStatusIdentity))});
+      }
+      else await invokeDebugged("toggle_status_reaction", { server: activeServerId, msgId: s.id, emoji });
     } catch (e) {
-      error = errorText(e);
+      if (newsScope===nativeNews) error = errorText(e);
     }
   }
   async function toggleStatusPin(s: Msg) {
     if (activeServerId === null || !s.id) return;
+    const newsScope=nativeNews;
     try {
-      await invokeDebugged("set_status_pin", { server: activeServerId, msgId: s.id, pinned: !s.pinned });
+      if (cur?.backend === "text-v2") await changeNativeAnnouncement(activeServerId,{kind:"pin",id:s.id,on:!s.pinned});
+      else await invokeDebugged("set_status_pin", { server: activeServerId, msgId: s.id, pinned: !s.pinned });
     } catch (e) {
-      error = errorText(e);
+      if (newsScope===nativeNews) error = errorText(e);
     }
   }
   // The ⋯ menu on an announcement card. Every entry here is also gated natively; this decides what
@@ -9901,17 +10437,19 @@
       { label: "Copy text", icon: "copy", onSelect: () => copyText(s.text) },
     ];
     if (s.id) {
-      items.push({ label: "Copy link", icon: "link", onSelect: () => copyText(statusMarker(s.text, s.id)) });
-      items.push({ label: "React…", icon: "cat", onSelect: () => (statusReactionPickerFor = s.id) });
-      if (canModerate) {
+      if (!s.withdrawn && !s.privateDraft) {
+        items.push({ label: "Copy link", icon: "link", onSelect: () => copyText(statusMarker(s.text, s.id)) });
+        items.push({ label: "React…", icon: "cat", onSelect: () => (statusReactionPickerFor = s.id) });
+      }
+      if (statusModerator && !nativeStatusControls[JSON.stringify([s.id,"pin",true])]) {
         items.push({ label: s.pinned ? "Unpin" : "Pin to the top", icon: "pin", hint: "mod", onSelect: () => toggleStatusPin(s) });
       }
-      if (s.author === myFp) {
+      if (ownsAnnouncement(s)) {
         items.push({ divider: true });
         items.push({ label: "Edit", icon: "edit", onSelect: () => startStatusEdit(s) });
       }
-      if (s.author === myFp || canModerate) {
-        if (s.author !== myFp) items.push({ divider: true });
+      if (ownsAnnouncement(s) || statusModerator) {
+        if (!ownsAnnouncement(s)) items.push({ divider: true });
         items.push({
           label: "Delete",
           icon: "trash",
@@ -10122,7 +10660,7 @@
   /// is never the test; the gate's own `mustLeave` is, for callers arriving with a route that has
   /// already left (review of 13792739, P1: re-checking "has work" looped forever without yielding).
   function switchView(v: Tab, route: StudioRoute = studioExit.begin(), released = false) {
-    if(chatBackend==="text-v2" && v!=="chat")return;
+    if (chatBackend === "text-v2" && v !== "chat" && ((v !== "wiki" && v !== "events" && v !== "status" && v !== "files" && v !== "downloads" && v !== "studio") || nativeSelectedRemoved)) return;
     if (windowCloseInFlight || !route.current()) return;
     if (!released && view === "studio" && v !== "studio" && studioExit.mustLeave()) {
       void route.leave().then((ok) => { if (ok) switchView(v, route, true); }); return;
@@ -10143,13 +10681,13 @@
     view = v;
     if (v === "wiki") refreshWiki();
     if (v === "downloads") savedCheckVisit++; // each visit checks every Saved row's file again
-    if (v === "files" || v === "downloads") refreshFiles(); // includes saved private progress after restart
+    if (v === "files" || (v === "downloads" && cur?.backend !== "text-v2")) refreshFiles();
     // The policy is read with the surface rather than with the server, because it is only ever
     // needed by the surface and a server switch already carries enough round-trips.
     if (v === "status") { refreshStatuses(); void refreshStatusPolicy(); } // a read that failed during the switch gets a retry here
     if (v === "events") refreshEvents();
     if (v === "moderation") refreshModeration();
-    if (v === "storage" || v === "downloads") refreshStorageHealth();
+    if (cur?.backend !== "text-v2" && (v === "storage" || v === "downloads")) refreshStorageHealth();
     if (v === "connectivity") {
       void Promise.all([refreshConnectivity(), refreshMemberRoutes(), refreshSwitchboards()]);
     }
@@ -11043,12 +11581,14 @@
   }
 
   function wikiPageMenu(p: string): MenuItem[] {
-    return [
+    const items: MenuItem[] = [
       { head: true, kind: "wiki", title: p },
       { label: "Open page", icon: "ext", onSelect: () => openWikiPage(p) },
       { label: "Post link to chat", icon: "reply", onSelect: () => appendToDraft(`[[${p}]]`) },
       { label: "Copy link", icon: "link", onSelect: () => copyText(`[[${p}]]`) },
-      { divider: true },
+    ];
+    if (cur?.backend === "text-v2") return items;
+    return [...items, { divider: true },
       {
         label: "Rename page…",
         icon: "edit",
@@ -11065,7 +11605,12 @@
   }
 
   function serverMenu(s: ServerState): MenuItem[] {
-    if(s.backend==="text-v2")return [{head:true,kind:"server",title:s.name},{label:"Open saved messages",onSelect:()=>{void switchServer(s.id);}}];
+    if (s.backend === "text-v2") return [
+      { head: true, kind: "server", title: s.name },
+      { label: "Open chat", onSelect: () => { void switchServer(s.id); } },
+      { label: "Server settings", icon: "gear", onSelect: () => openServerSettings(s.id, "overview") },
+      { label: "Server space", icon: "orbit", onSelect: () => toggleSpace() },
+    ];
     const items: MenuItem[] = [{ head: true, kind: s.isDm ? "dm" : "server", title: s.name }];
     if (s.invite) items.push({ label: "Copy invite", icon: "link", onSelect: () => void copyFreshInvite(s.id) });
     items.push({
@@ -11439,10 +11984,175 @@
   // Two things outside that tab read them: the ref cards in chat, which say "not created yet" for a
   // name the list lacks, and openWikiPage, which opens a page in EDIT mode when the list lacks it.
   // An empty list therefore does not merely look wrong, it drops a [[link]] click into the editor.
+  const nativeWikiJobs = nativeWikiRequests();
+  const nativeTabUpdates = { files: nativeWikiRequests(), events: nativeWikiRequests(), announcements: nativeWikiRequests() };
+  let nativeWikiVersion = 0;
+  let nativeWikiTargets = $state<Record<string,string>>({});
+  let nativeWikiModerator = $state(false);
+  const wikiModerator = $derived(cur?.backend === "text-v2" ? nativeWikiModerator : canModerate);
+  let remoteWikiDirty = $state(false);
+  // Closing Inbox or Orbit may expose the same Wiki again without a tab switch.
+  // Keep only the invalidation while it is covered, then read the newest version.
+  $effect(() => {
+    if (!remoteWikiDirty || view !== "wiki" || inboxView || spaceOpen || locked ||
+        !uiStateReady || cur?.backend !== "text-v2" || !cur.context || nativeSelectedRemoved) return;
+    const server=activeServerId, context=cur.context;
+    if (server===null) return;
+    remoteWikiDirty=false;
+    void nativeWikiJobs.changed(
+      () => view === "wiki" && !inboxView && !spaceOpen && !locked && activeServerId === server &&
+        cur?.context === context && !nativeSelectedRemoved,
+      () => refreshNativeWiki(server)
+    );
+  });
+  type NativeWikiSnapshot = {
+    pages: Record<string, string>; meta: Record<string, string>; reviewDays: number;
+    targets: Record<string,string>; moderator: boolean;
+    pending: UiWikiPending[]; history: UiWikiRev[];
+  };
+
+  // Capture the full row before yielding. A queued retry can only return to the
+  // same page on the same mounted vault. A save keeps its token across retries.
+  async function nativeWikiRequest<T>(
+    server: number, request: (context: string) => Promise<T>, stillWanted: () => boolean = () => true,
+  ): Promise<T> {
+    const context = cur?.context, generation = viewGeneration;
+    const current = () => !!context && unlockedViewCurrent(generation, server) &&
+      cur?.backend === "text-v2" && cur.context === context && !nativeSelectedRemoved && stillWanted();
+    return retryWorkspaceRequest(current, () => request(context!));
+  }
+
+  function readNativeWiki(server: number, page: string | undefined = undefined) {
+    return nativeWikiJobs.read(JSON.stringify([server, cur?.context, viewGeneration, nativeWikiVersion, page]),
+      () => nativeWikiRequest(server, expectedContext => invoke<NativeWikiSnapshot>("get_native_workspace_wiki",
+      { server, expectedContext, ...(page === undefined ? {} : { page }) })));
+  }
+
+  function wikiFeedbackCurrent(server: number) {
+    const generation=viewGeneration, context=cur?.context;
+    return () => unlockedViewCurrent(generation,server) && !windowCloseInFlight &&
+      (!context || (cur?.context===context && !nativeSelectedRemoved));
+  }
+
+  // Capture the page incarnation before IPC. Recreating a deleted name or
+  // reopening a different vault cannot redirect an outstanding management action.
+  async function manageNativeWiki(server: number, edit: Record<string, unknown>, page: string | undefined = undefined,
+    renamed: ((target: string | null) => void) | undefined = undefined) {
+    const token = crypto.randomUUID().replaceAll("-", "");
+    const target = page === undefined ? undefined : nativeWikiTargets[page];
+    if (page !== undefined && !target) throw new Error("This page changed.");
+    const command = page === undefined ? edit : { ...edit, page, target };
+    const current = wikiFeedbackCurrent(server);
+    const run = async () => {
+      if (!current()) throw new Error("The selected workspace changed.");
+      if (renamed) {
+        const receipt = await nativeWikiRequest(server, expectedContext =>
+          invoke<{ proposed: boolean; target: string | null }>("apply_native_workspace_wiki",
+            { server, expectedContext, edit: command, token, returnRenameTarget: true }));
+        renamed(receipt.target);
+        return receipt.proposed;
+      }
+      return nativeWikiRequest(server, expectedContext => invoke<boolean>("apply_native_workspace_wiki",
+        { server, expectedContext, edit: command, token }));
+    };
+    // Serialize preference changes by original page incarnation or review policy.
+    // Its reserved key cannot coincide with a user page name in the save queue.
+    const result = edit.kind==="format" || edit.kind==="reviewDays"
+      ? await nativeWikiJobs.save("\0"+JSON.stringify([edit.kind,target]), JSON.stringify(command), run)
+      : await run();
+    nativeWikiVersion++;
+    return result;
+  }
+
+  // An opened editor and its stashed draft keep their original identity across inventory
+  // updates. A same-name replacement does not inherit the text or a queued save.
+  type NativeWikiEditor = { id: number; target: string | null; creating: boolean };
+  let wikiEditorSerial = 0;
+  function newWikiEditor(target: string | null): NativeWikiEditor {
+    return {id: ++wikiEditorSerial,target,creating:false};
+  }
+  let nativeEditor = $state.raw<NativeWikiEditor>(newWikiEditor(null));
+  const nativeDraftTargets = new Map<string,NativeWikiEditor>();
+  // A remote delete is authoritative. Keep unsaved text under a separate local title so
+  // Save remains usable and can never revive a deleted page or modify its replacement.
+  function preserveReplacedWikiDraft(currentTarget: string | null) {
+    if (!wikiDirty || !activeWikiPage || nativeEditor.creating || nativeEditor.target === currentTarget) return;
+    const oldName = activeWikiPage;
+    const name = "Recovered draft " + crypto.randomUUID();
+    if (wikiDrafts.get(oldName) === wikiBody || nativeDraftTargets.get(oldName) === nativeEditor) {
+      wikiDrafts.delete(oldName);
+      nativeDraftTargets.delete(oldName);
+    }
+    nativeRecoveryPages = nativeRecoveryPages.filter(p=>p!==oldName).concat(name);
+    activeWikiPage = name; nativeEditor = newWikiEditor(null);
+    wikiDrafts.set(name,wikiBody); nativeDraftTargets.set(name,nativeEditor);
+    wikiPaneSerial++; wikiEdit=true; wikiRenaming=false; wikiDeleteArmed=false; showWikiHistory=false;
+    toast('Kept your edits to "' + oldName + '" as a local draft.', "info", 4500);
+  }
+  function wikiTarget(targets: Record<string,string>, page: string): string | null {
+    return Object.hasOwn(targets,page) ? targets[page] : null;
+  }
+  function saveNativeWiki(server: number, page: string, body: string, editor: NativeWikiEditor) {
+    const token = crypto.randomUUID().replaceAll("-", "");
+    return nativeWikiJobs.save(page, JSON.stringify([editor.id,body]), async () => {
+      // A second Save for this exact draft may be waiting behind its first creation. Read
+      // the target at dispatch, then freeze it for every retry of these specific bytes.
+      const target = editor.target;
+      editor.creating = target === null;
+      try {
+        const receipt = await nativeWikiRequest(server, expectedContext =>
+          invoke<{proposed:boolean;target:string|null}>("save_native_workspace_wiki",
+            {server,expectedContext,page,target,body,token}));
+        if (receipt.target) editor.target = receipt.target;
+        nativeWikiVersion++;
+        return receipt.proposed;
+      } finally {
+        editor.creating = false;
+      }
+    });
+  }
+
+  async function refreshNativeWiki(server: number) {
+    const gen = viewGeneration, pane = wikiPane(), version = nativeWikiVersion;
+    try {
+      const snapshot = await readNativeWiki(server, showWikiHistory && pane.page ? pane.page : undefined);
+      if (!unlockedViewCurrent(gen, server) || nativeSelectedRemoved || version !== nativeWikiVersion) return;
+      wikiMap = snapshot.pages;
+      wikiMapFor = server;
+      wikiPages = Object.keys(snapshot.pages).sort();
+      wikiMeta = snapshot.meta;
+      const changedTarget = nativeWikiTargets[activeWikiPage] !== snapshot.targets[activeWikiPage];
+      nativeWikiTargets = snapshot.targets;
+      if (changedTarget) { wikiRenaming=false; wikiDeleteArmed=false; }
+      nativeWikiModerator = snapshot.moderator;
+      wikiReviewDays = snapshot.reviewDays;
+      wikiPending = snapshot.pending;
+      if (wikiPaneCurrent(pane)) {
+        if (wikiDirty && pane.page) preserveReplacedWikiDraft(wikiTarget(snapshot.targets,pane.page));
+        else if (pane.page) {
+          const target = wikiTarget(snapshot.targets,pane.page);
+          const missing = !Object.hasOwn(snapshot.pages, pane.page);
+          if (missing && !target && pendingNativeWikiRename?.()) return;
+          const removed = missing && (changedTarget || nativeEditor.target !== null);
+          if (!nativeEditor.creating && nativeEditor.target !== target) nativeEditor = newWikiEditor(target);
+          if (!missing) wikiBody = snapshot.pages[pane.page];
+          else if (removed) { wikiPaneSerial++; activeWikiPage=""; wikiBody=""; wikiEdit=false; showWikiHistory=false; }
+        }
+        if (showWikiHistory) wikiHistory = snapshot.history;
+      }
+    } catch (failure) {
+      if (unlockedViewCurrent(gen, server) && !nativeSelectedRemoved && version === nativeWikiVersion) {
+        nativeChatDiagnostic = errorText(failure).slice(0, 512);
+        error = "Could not open this Wiki.";
+      }
+    }
+  }
+
   async function refreshWikiPages() {
     const gen = viewGeneration;
     const srv = activeServerId;
     if (srv === null) return;
+    if (cur?.backend === "text-v2") return refreshNativeWiki(srv);
     try {
       const knownPages = wikiPages;
       // The review policy rides along with the page list. It gates the rename/delete controls and
@@ -11477,6 +12187,7 @@
     const gen = viewGeneration;
     const srv = activeServerId;
     if (srv === null) return;
+    if (cur?.backend === "text-v2") return refreshNativeWiki(srv);
     await refreshWikiPages();
     if (!viewCurrent(gen, srv)) return;
     // Four independent reads, applied independently: one failing (an older backend without
@@ -11522,12 +12233,24 @@
     // a lock that arrived while they were in flight.
     const pane = wikiPane();
     try {
-      const history = await invoke<UiWikiRev[]>("get_wiki_history", { server: pane.server, page: pane.page });
-      if (!unlockedViewCurrent(pane.gen, pane.server) || !wikiPaneCurrent(pane)) return;
-      wikiHistory = history;
-      wikiHistorySel = wikiHistory.length ? wikiHistory[wikiHistory.length - 1].id : "";
-      showWikiHistory = true;
-      wikiEdit = false;
+      const nativeContext = cur?.backend === "text-v2" ? cur.context : null;
+      if (cur?.backend === "text-v2" && !nativeContext) return;
+      while (true) {
+        const version = nativeContext ? nativeWikiVersion : 0;
+        const history = nativeContext && pane.server !== null
+          ? (await readNativeWiki(pane.server, pane.page)).history
+          : await invoke<UiWikiRev[]>("get_wiki_history", { server: pane.server, page: pane.page });
+        if (!unlockedViewCurrent(pane.gen, pane.server) || !wikiPaneCurrent(pane)) return;
+        if (nativeContext) {
+          if (nativeSelectedRemoved || cur?.context !== nativeContext) return;
+          if (version !== nativeWikiVersion) continue;
+        }
+        wikiHistory = history;
+        wikiHistorySel = wikiHistory.length ? wikiHistory[wikiHistory.length - 1].id : "";
+        showWikiHistory = true;
+        wikiEdit = false;
+        break;
+      }
     } catch (e) {
       toast(`Loading history failed: ${e}`, "err", 9000);
     }
@@ -11538,16 +12261,21 @@
     // The restore names the page it was chosen for; after the await, the toast names that page and
     // only that pane's history view closes (a newer page's history, or another server's, stays).
     const pane = wikiPane(), { server, gen, page } = pane;
+    if (server === null) return;
+    const showFeedback = wikiFeedbackCurrent(server);
     try {
-      const queued = await invoke<boolean>("restore_wiki_page", { server, page, rev: revId });
+      const queued = cur?.backend === "text-v2" ? await manageNativeWiki(server,{kind:"restore",rev:revId},page) : await invoke<boolean>("restore_wiki_page", { server, page, rev: revId });
+      if (!showFeedback()) return;
       if (wikiPaneCurrent(pane)) showWikiHistory = false;
       if (viewCurrent(gen, server)) await refreshWiki();
+      if (!showFeedback()) return;
       if (queued) {
-        toast(`Restore submitted for review: it publishes when approved, or automatically in ${wikiReviewDays} day${wikiReviewDays === 1 ? "" : "s"}`, "info", 6000);
+        toast(cur?.backend==="text-v2" ? "Restore proposal saved on this device." : "Restore submitted for review.", "info", 6000);
       } else {
         toast(`Restored "${page}" to the selected revision`, "ok", 4000);
       }
     } catch (e) {
+      if (!showFeedback()) return;
       toast(`Restore failed: ${e}`, "err", 9000);
     }
   }
@@ -11569,22 +12297,30 @@
 
   async function approveWikiEdit(p: UiWikiPending) {
     if (activeServerId === null) return;
+    const showFeedback = wikiFeedbackCurrent(activeServerId);
     try {
-      await invoke("approve_wiki_edit", { server: activeServerId, id: p.id });
+      if (cur?.backend === "text-v2") await manageNativeWiki(activeServerId,{kind:"approve",id:p.id});
+      else await invoke("approve_wiki_edit", { server: activeServerId, id: p.id });
+      if (!showFeedback()) return;
       toast(`Approved the edit to "${p.page}"`, "ok", 4000);
       await refreshWiki();
     } catch (e) {
+      if (!showFeedback()) return;
       toast(`Approve failed: ${e}`, "err", 9000);
     }
   }
 
   async function declineWikiEdit(p: UiWikiPending) {
     if (activeServerId === null) return;
+    const showFeedback = wikiFeedbackCurrent(activeServerId);
     try {
-      await invoke("reject_wiki_edit", { server: activeServerId, id: p.id });
+      if (cur?.backend === "text-v2") await manageNativeWiki(activeServerId,{kind:"reject",id:p.id});
+      else await invoke("reject_wiki_edit", { server: activeServerId, id: p.id });
+      if (!showFeedback()) return;
       toast(`Declined the edit to "${p.page}"`, "info", 4000);
       await refreshWiki();
     } catch (e) {
+      if (!showFeedback()) return;
       // Declining races the deadline: once a proposal auto-accepts the backend refuses it.
       toast(`Decline failed: ${e}`, "err", 9000);
       await refreshWiki();
@@ -11593,8 +12329,11 @@
 
   async function setWikiReviewWindow(days: number) {
     if (activeServerId === null) return;
+    const showFeedback = wikiFeedbackCurrent(activeServerId);
     try {
-      await invoke("set_wiki_review_days", { server: activeServerId, days });
+      if (cur?.backend === "text-v2") await manageNativeWiki(activeServerId,{kind:"reviewDays",days});
+      else await invoke("set_wiki_review_days", { server: activeServerId, days });
+      if (!showFeedback()) return;
       toast(
         days === 0
           ? "Edits now publish immediately"
@@ -11604,6 +12343,7 @@
       );
       await refreshWiki();
     } catch (e) {
+      if (!showFeedback()) return;
       toast(`Changing the review window failed: ${e}`, "err", 9000);
       await refreshWiki(); // snap the control back to the value the server actually holds
     }
@@ -11628,35 +12368,61 @@
   /// Resolves true only when it opened a page (`activeWikiPage` names what it opened, which a
   /// redirect may have changed). A continuation that acts on "the open page" (rename, delete,
   /// edit) must check that, or a retired request would arm it on whatever page is still shown.
-  async function openWikiPage(name: string, opts: { noRedirect?: boolean } = {}, route: StudioRoute = studioExit.begin()): Promise<boolean> {
+  async function openWikiPage(name: string, opts: { noRedirect?: boolean; renamed?: { target: string; current: () => boolean } } = {}, route: StudioRoute = studioExit.begin()): Promise<boolean> {
     if (!(await route.leave()) || !route.current() || windowCloseInFlight) return false;
     const gen = viewGeneration;
     const server = activeServerId;
     if (server === null) return false;
-    if (wikiDirty && activeWikiPage && activeWikiPage !== name) wikiDrafts.set(activeWikiPage, wikiBody);
+    if (opts.renamed && !opts.renamed.current()) return false;
+    if (wikiDirty && activeWikiPage && activeWikiPage !== name) {
+      wikiDrafts.set(activeWikiPage, wikiBody);
+      if (cur?.backend === "text-v2") nativeDraftTargets.set(activeWikiPage,nativeEditor);
+    }
     if (showInsert && insertTarget === "wiki") closeInsert();
     try {
-      let body = await invoke<string>("get_wiki_page", { server, name });
-      // Follow #REDIRECT [[Target]] pages Wikipedia-style (bounded; only to pages that exist),
-      // remembering where we came from so the notice can link back to the redirect itself.
-      let from = "";
-      if (!opts.noRedirect) {
-        for (let hops = 0; hops < 3; hops++) {
-          const target = parseRedirect(body);
-          if (!target || target === name || !wikiPages.includes(target)) break;
-          from = from || name;
-          name = target;
-          if (!viewCurrent(gen, server)) return false; // do not follow one server's redirect into another
-          body = await invoke<string>("get_wiki_page", { server, name });
+      const nativeContext = cur?.backend === "text-v2" ? cur.context : null;
+      if (cur?.backend === "text-v2" && !nativeContext) return false;
+      const requested = name;
+      let from = "", body = "", openedTarget: string | null = null;
+      while (true) {
+        const version = nativeContext ? nativeWikiVersion : 0;
+        if (nativeContext && (!unlockedViewCurrent(gen, server) || cur?.context !== nativeContext || nativeSelectedRemoved)) return false;
+        name = requested;
+        const snapshot = nativeContext ? await readNativeWiki(server) : null;
+        const pageText = (name: string) => snapshot
+          ? (Object.hasOwn(snapshot.pages, name) ? snapshot.pages[name] : "")
+          : invoke<string>("get_wiki_page", { server, name });
+        body = await pageText(name);
+        // Follow #REDIRECT [[Target]] pages Wikipedia-style (bounded; only to pages that exist),
+        // remembering where we came from so the notice can link back to the redirect itself.
+        from = "";
+        if (!opts.noRedirect) {
+          for (let hops = 0; hops < 3; hops++) {
+            const target = parseRedirect(body);
+            if (!target || target === name || !wikiPages.includes(target)) break;
+            from = from || name;
+            name = target;
+            if (!viewCurrent(gen, server)) return false; // do not follow one server's redirect into another
+            body = await pageText(name);
+          }
         }
+        // The same action, asked again (never a fresh claim, which would revive a retired request);
+        // a superseded response is discarded here, before it can replace the screen.
+        if (!(await route.leave()) || !route.current() || windowCloseInFlight) return false;
+        // The whole point of the guard: without it this page's text lands in the editor of whatever
+        // server you moved to, and because that server's wikiPages lacks the name it opens in EDIT
+        // mode, one Ctrl+S from publishing one server's wiki content into another's.
+        if (!viewCurrent(gen, server)) return false;
+        if (nativeContext) {
+          if (!unlockedViewCurrent(gen, server) || cur?.context !== nativeContext || nativeSelectedRemoved) return false;
+          if (version !== nativeWikiVersion) continue;
+          openedTarget = wikiTarget(snapshot!.targets,name);
+          // The automatic follow may only replace its original clean editor with the
+          // Text created by this rename. A user edit or a concurrent deletion wins.
+          if (opts.renamed && (openedTarget !== opts.renamed.target || !opts.renamed.current())) return false;
+        }
+        break;
       }
-      // The same action, asked again (never a fresh claim, which would revive a retired request);
-      // a superseded response is discarded here, before it can replace the screen.
-      if (!(await route.leave()) || !route.current() || windowCloseInFlight) return false;
-      // The whole point of the guard: without it this page's text lands in the editor of whatever
-      // server you moved to, and because that server's wikiPages lacks the name it opens in EDIT
-      // mode, one Ctrl+S from publishing one server's wiki content into another's.
-      if (!viewCurrent(gen, server)) return false;
       wikiRedirectedFrom = from;
       wikiBody = body;
       activeWikiPage = name;
@@ -11670,90 +12436,145 @@
       revealWikiPage(name); // expand ancestor folders so the tree shows where you are
       view = "wiki";
       // Existing pages open in read mode; a not-yet-created page (e.g. a [[link]] target) in edit.
-      wikiEdit = !wikiPages.includes(name);
+      wikiEdit = nativeContext ? openedTarget === null : !wikiPages.includes(name);
       const draft = wikiDrafts.get(name);
-      if (draft !== undefined && draft !== body) {
+      if (nativeContext) nativeEditor = newWikiEditor(openedTarget);
+      const stashed = nativeContext && draft !== undefined && nativeDraftTargets.has(name);
+      if (draft !== undefined && (draft !== body || (stashed && nativeDraftTargets.get(name)?.target!==openedTarget))) {
+        if (stashed) nativeEditor = nativeDraftTargets.get(name)!;
         wikiBody = draft;
         wikiDirty = true;
         wikiEdit = true;
       } else if (draft !== undefined) {
+        if (nativeContext) nativeDraftTargets.delete(name);
         wikiDrafts.delete(name); // draft caught up with the saved page
       }
+      if (nativeContext) preserveReplacedWikiDraft(openedTarget);
       return true;
     } catch (e) {
-      error = String(e);
+      if (!opts.renamed || opts.renamed.current()) error = String(e);
       return false;
     }
   }
 
   // The per-page Markdown/Wikitext toggle: a shared page property (CRDT meta), not a local view.
   async function setWikiPageFormat(fmt: "md" | "wiki") {
-    if (activeServerId === null || !activeWikiPage || wikiFormat === fmt) return;
+    if (activeServerId === null || !activeWikiPage || (cur?.backend !== "text-v2" && wikiFormat === fmt)) return;
     // The format is set on the page it was chosen for: a shared setting every member sees, so a
     // switch during the first Save must not move it onto another server's same-named page.
     const server = activeServerId, gen = viewGeneration, page = activeWikiPage;
+    const nativeContext = cur?.backend === "text-v2" ? cur.context : null;
+    let originalTarget = nativeContext ? nativeWikiTargets[page] : null;
+    const showFeedback = wikiFeedbackCurrent(activeServerId);
     try {
       // A brand-new page (opened via a red link) has nothing saved yet; save it so the meta
       // has a page to describe.
       if (!wikiPages.includes(page)) await saveWikiPage();
-      await invoke("set_wiki_format", { server, name: page, format: fmt });
-      if (viewCurrent(gen, server)) wikiMeta = { ...wikiMeta, [page]: fmt };
-      toast(`Page format set to ${fmt === "wiki" ? "wikitext" : "markdown"} for everyone`, "info", 2500);
+      if (nativeContext) {
+        if (!unlockedViewCurrent(gen,server) || cur?.context !== nativeContext || !wikiPages.includes(page)) return;
+        if (originalTarget && nativeWikiTargets[page] !== originalTarget) return;
+        originalTarget = nativeWikiTargets[page];
+        await manageNativeWiki(server,{kind:"format",format:fmt},page);
+      } else await invoke("set_wiki_format", { server, name: page, format: fmt });
+      if (!showFeedback()) return;
+      if (viewCurrent(gen, server) && (!nativeContext || originalTarget === nativeWikiTargets[page])) wikiMeta = { ...wikiMeta, [page]: fmt };
+      toast(`Page format set to ${fmt === "wiki" ? "wikitext" : "markdown"}`, "info", 2500);
     } catch (e) {
+      if (!showFeedback()) return;
       toast(`Setting the page format failed: ${e}`, "err", 9000);
     }
   }
 
+  let wikiRenameGuard: (()=>boolean) | undefined;
+  // A successful rename briefly looks like a remote delete of the open name.
+  // Only its original clean editor may stay selected while awaiting the reply.
+  let pendingNativeWikiRename: (() => boolean) | undefined;
+  let wikiDeleteGuard: (()=>boolean) | undefined;
+  function wikiStructureGuard() {
+    const pane=wikiPane(), context=cur?.context, native=cur?.backend==="text-v2";
+    const target=native ? wikiTarget(nativeWikiTargets,pane.page) : null;
+    return () => wikiPaneCurrent(pane) && unlockedViewCurrent(pane.gen,pane.server) &&
+      (!native || (!!target && cur?.context===context && !nativeSelectedRemoved && wikiTarget(nativeWikiTargets,pane.page)===target));
+  }
+
   function startWikiRename() {
+    wikiRenameGuard = wikiStructureGuard();
     wikiRenameTo = activeWikiPage;
     wikiRenaming = true;
   }
   async function commitWikiRename() {
     const to = wikiRenameTo.trim();
     wikiRenaming = false;
+    if (cur?.backend === "text-v2" && !wikiRenameGuard?.()) return;
     if (!to || to === activeWikiPage || activeServerId === null || !activeWikiPage) return;
     // One action: if the member moved on while the rename and the page list ran, the renamed page
     // does not pull them back (the rename itself has landed and the toast still says so).
     const route = studioExit.begin(), from = activeWikiPage;
+    const originalTarget = cur?.backend==="text-v2" ? wikiTarget(nativeWikiTargets,from) : null;
+    const nativeCurrent = originalTarget ? wikiFeedbackCurrent(activeServerId) : null;
     const gen = viewGeneration, server = activeServerId, pageGeneration = wikiPaneSerial;
     // A retired navigation can still reconcile the exact original page's new name. It cannot
     // adopt a same-name page opened later, another server or an authenticated replacement session.
     const ownsPage = () => unlockedViewCurrent(gen, server) && !windowCloseInFlight &&
-      wikiPaneSerial === pageGeneration && activeWikiPage === from;
+      wikiPaneSerial === pageGeneration && activeWikiPage === from &&
+      (!originalTarget || (nativeCurrent?.() === true && nativeEditor.target === originalTarget &&
+        (!wikiTarget(nativeWikiTargets,from) || wikiTarget(nativeWikiTargets,from) === originalTarget)));
+    const canFollow = () => !!ownsPage() && !wikiDirty;
+    if (originalTarget) pendingNativeWikiRename = ownsPage;
+    let destination: string | null = null;
     try {
-      await invoke("rename_wiki_page", { server, from, to });
+      if (originalTarget) await manageNativeWiki(server,{kind:"rename",to},from, target => { destination = target; });
+      else await invoke("rename_wiki_page", { server, from, to });
       if (!ownsPage()) return;
       await refreshWiki();
       if (!ownsPage()) return;
       // A retired open leaves the pane on a name that no longer exists, where Edit and Save would
       // recreate the old page. Reconcile only the unchanged original page, preserving local edits.
-      if (!(await openWikiPage(to, { noRedirect: true }, route))) {
+      if (originalTarget) {
+        if (destination && canFollow()) await openWikiPage(to,
+          { noRedirect: true, renamed: { target: destination, current: canFollow } }, route);
+      } else if (!(await openWikiPage(to, { noRedirect: true }, route))) {
         if (!ownsPage()) return;
         activeWikiPage = to;
         wikiPaneSerial++;
       }
-      if (unlockedViewCurrent(gen, server) && !windowCloseInFlight) toast(`Renamed to "${to}" · links to the old name go red`, "ok", 5000);
+      if ((!nativeCurrent || nativeCurrent()) && unlockedViewCurrent(gen, server) && !windowCloseInFlight) toast(`Renamed to "${to}" · links to the old name go red`, "ok", 5000);
     } catch (e) {
-      if (unlockedViewCurrent(gen, server) && !windowCloseInFlight) toast(`Rename failed: ${e}`, "err", 9000);
+      if ((!nativeCurrent || nativeCurrent()) && unlockedViewCurrent(gen, server) && !windowCloseInFlight) toast(`Rename failed: ${e}`, "err", 9000);
+    } finally {
+      if (originalTarget && pendingNativeWikiRename === ownsPage) {
+        pendingNativeWikiRename = undefined;
+        // A concurrent deletion can win while Rename is waiting. Once our
+        // request settles, let the normal inventory close that missing page.
+        if (ownsPage() && !wikiTarget(nativeWikiTargets,from)) await refreshWiki();
+      }
     }
   }
 
   function armWikiDelete() {
+    const guard=wikiStructureGuard();
+    wikiDeleteGuard=guard;
     wikiDeleteArmed = true;
-    setTimeout(() => (wikiDeleteArmed = false), 4000); // disarm if not confirmed promptly
+    setTimeout(() => {if(wikiDeleteGuard===guard) wikiDeleteArmed=false;}, 4000); // disarm if not confirmed promptly
   }
   async function deleteWikiPage(name: string) {
-    if (activeServerId === null) return;
+    if (activeServerId === null || (cur?.backend==="text-v2" &&
+        (!wikiDeleteArmed || !wikiDeleteGuard?.() || name!==activeWikiPage))) return;
     // The delete names this server's page; after the await, only this server's pane on it is cleared
     // (another server's "Shared" being edited meanwhile keeps its unsaved text).
-    const pane = wikiPane(), { server, gen } = pane;
+    const pane = wikiPane(), { server } = pane;
+    const originalTarget=cur?.backend==="text-v2" ? nativeWikiTargets[name] : null;
+    if (server === null) return;
+    const showFeedback = wikiFeedbackCurrent(server);
     try {
-      await invoke("delete_wiki_page", { server, name });
-      if (!viewCurrent(gen, server)) { toast(`Deleted "${name}"`, "ok"); return; }
+      if (cur?.backend === "text-v2") await manageNativeWiki(server,{kind:"delete"},name);
+      else await invoke("delete_wiki_page", { server, name });
+      if (!showFeedback()) return;
       wikiDeleteArmed = false;
       // Only the pane that showed the page when the delete began: a fresh reopen of the name during
       // the round trip is a new (empty) page whose typing is the member's, not the deleted page's.
-      if (wikiPaneCurrent(pane) && activeWikiPage === name) {
+      if (wikiPaneCurrent(pane) && activeWikiPage === name &&
+          (!originalTarget || !nativeWikiTargets[name] || nativeWikiTargets[name] === originalTarget)) {
         activeWikiPage = ""; wikiPaneSerial++;
         wikiBody = "";
         wikiDirty = false;
@@ -11761,8 +12582,10 @@
         wikiRedirectedFrom = "";
       }
       await refreshWiki();
+      if (!showFeedback()) return;
       toast(`Deleted "${name}"`, "ok");
     } catch (e) {
+      if (!showFeedback()) return;
       toast(`Deleting "${name}" failed: ${e}`, "err", 9000);
     }
   }
@@ -11881,8 +12704,9 @@
       // With review on, a member's save queues as a proposal; creating the page eagerly here
       // would queue an EMPTY proposal that eventually auto-creates a blank page. So members
       // under review just open the editor; their first real save becomes the proposal.
-      if (!wikiPages.includes(name) && mayEditWikiStructure(wikiReviewDays, canModerate)) {
-        await invokeDebugged("save_wiki_page", { server: activeServerId, name, body: "" });
+      if (!wikiPages.includes(name) && mayEditWikiStructure(wikiReviewDays, wikiModerator)) {
+        if (cur?.backend === "text-v2") await saveNativeWiki(activeServerId, name, "", newWikiEditor(null));
+        else await invokeDebugged("save_wiki_page", { server: activeServerId, name, body: "" });
         await refreshWiki();
       }
       // Edit mode only for the page this request opened, never for whatever page is still shown.
@@ -11919,6 +12743,7 @@
   // `embedMedia`: a file uploaded after the person moved on is shared under the page it was meant
   // for, but not inserted into whatever page is open now.
   async function wikiEmbed(fileList: FileList | null, asIs = false) {
+    if (nativeSelectedRemoved) return;
     if (!fileList || !activeWikiPage || !canStartUpload(fileList.length)) return;
     const files = Array.from(fileList);
     const review = videoReviewPlan(files, asIs);
@@ -11980,30 +12805,49 @@
     // page opened, more typing, another server). Only what the saved bytes actually cover is
     // marked clean: the same pane, and only if its text is still the text that was sent.
     const pane = wikiPane(), { server, gen, page } = pane, body = wikiBody;
+    const native = cur?.backend === "text-v2" && server !== null, context = cur?.context;
+    const canShow = () => !native || (unlockedViewCurrent(gen, server) && cur?.context === context && !nativeSelectedRemoved);
+    const originTarget = native ? nativeEditor : null;
     try {
-      const { value: queued } = await invokeDebugged<boolean>("save_wiki_page", { server, name: page, body });
+      const queued = native ? await saveNativeWiki(server, page, body, originTarget!)
+        : (await invokeDebugged<boolean>("save_wiki_page", { server, name: page, body })).value;
+      if (!canShow()) return;
+      if (native && !queued) nativeRecoveryPages = nativeRecoveryPages.filter(name=>name!==page);
       if (wikiPaneCurrent(pane)) {
         if (wikiBody === body) {
           wikiDirty = false;
+          if (native) nativeDraftTargets.delete(page);
           wikiDrafts.delete(page); // the saved bytes cover both the pane and its older stash
         } else {
           // An outgoing page read may already have stashed newer typing while this pane remains
           // visible. Preserve its current text now: that read can replace the pane as soon as
           // this Save returns, without another opportunity to stash the edits it did not cover.
           wikiDrafts.set(page, wikiBody);
+          if (native) nativeDraftTargets.set(page,nativeEditor);
         }
-      } else if (viewCurrent(gen, server) && wikiDrafts.get(page) === body) wikiDrafts.delete(page);
+      } else if (viewCurrent(gen, server) && wikiDrafts.get(page) === body && (!native || nativeDraftTargets.get(page)===originTarget)) {
+        wikiDrafts.delete(page);
+        if (native) nativeDraftTargets.delete(page);
+      }
       if (queued) {
         // Review mode: the save became a proposal. The page itself is unchanged until an
         // admin approves it (or the window lapses), so reload rather than pretend.
         if (viewCurrent(gen, server)) await refreshWiki();
         if (wikiPaneCurrent(pane)) wikiEdit = false;
-        toast(`Edit submitted for review: it publishes when approved, or automatically in ${wikiReviewDays} day${wikiReviewDays === 1 ? "" : "s"}`, "info", 6000);
+        if (!canShow()) return;
+        if (native) toast("Edit saved for review on this device.", "info", 4000);
+        else toast(`Edit submitted for review: it publishes when approved, or automatically in ${wikiReviewDays} day${wikiReviewDays === 1 ? "" : "s"}`, "info", 6000);
       } else {
-        toast(`Saved "${page}"`, "ok", 2500);
+        if (native && viewCurrent(gen, server)) await refreshNativeWiki(server);
+        if (canShow()) toast(native ? `Saved "${page}" on this device` : `Saved "${page}"`, "ok", 2500);
       }
     } catch (e) {
-      toast(`Saving "${page}" failed: ${e}`, "err", 9000);
+      // The IPC rejection can arrive before the invalidation event for the replaced page.
+      if (native && canShow() && wikiPaneCurrent(pane)) {
+        await refreshNativeWiki(server);
+        if (!wikiPaneCurrent(pane)) return;
+      }
+      if (canShow() && !String(e).includes("A newer Wiki save replaced")) toast('Saving "' + page + '" failed: ' + e, "err", 9000);
     }
   }
   const inviteRefreshGeneration = new Map<number, number>();
@@ -12011,22 +12855,17 @@
   async function updateInviteFor(
     server: number,
     mintFresh = false,
-    expectedContext: string | undefined = undefined,
   ): Promise<string | undefined> {
     const generation = (inviteRefreshGeneration.get(server) ?? 0) + 1;
     inviteRefreshGeneration.set(server, generation);
-    const session = uiStateLoadGeneration;
-    const current = () => generation === (inviteRefreshGeneration.get(server) ?? 0)
-      && (expectedContext === undefined || (!locked && !uiSessionRetired && !windowCloseInFlight
-        && session === uiStateLoadGeneration
-        && servers.some(row => row.id === server && row.backend === "text-v2" && row.context === expectedContext)));
+    const current = () => generation === (inviteRefreshGeneration.get(server) ?? 0);
     if (!current()) return undefined;
     try {
       // Keep both command names as static literals. Besides making the security boundary easy to
       // audit, this lets the command-ledger test prove every frontend IPC call is registered.
       const invite = (
         mintFresh
-          ? await invoke<string | null>("mint_invite_fresh", { server, ...(expectedContext === undefined ? {} : { expectedContext }) })
+          ? await invoke<string | null>("mint_invite_fresh", { server })
           : await invoke<string | null>("get_invite", { server })
       ) ?? "";
       const latest = inviteRefreshGeneration.get(server) ?? 0;
@@ -12325,7 +13164,7 @@
         (
           await invokeDebugged<unknown>(
             "begin_file_upload",
-            { server, uploadId, mime, size: file.size },
+            { server, uploadId, mime, size: file.size, ...(cur?.backend === "text-v2" ? { expectedContext:cur.context } : {}) },
             { trace: upload, fields: { size: file.size } },
           )
         ).value,
@@ -12515,7 +13354,7 @@
           const alt = uploadName.replace(/[[\]]/g, " ");
           const marker = `![${alt}](cid:${cid})`;
           if (target === "chat") { draft = draft ? `${draft} ${marker}` : marker; saveDraftFor(chanKey()); }
-          else statusDraft = statusDraft ? `${statusDraft} ${marker}` : marker;
+          else setStatusDraft(statusDraft ? `${statusDraft} ${marker}` : marker);
           if (!post) {
             updateToast(tid, `Attached ${uploadName}`, "ok");
           } else if (!unchanged) {
@@ -12584,7 +13423,7 @@
   // elsewhere the tab offers music files from disk alone. The editor closes on any change of
   // server or channel (`videoEditorScope`), so a review never reads another channel's songs.
   const videoEditorMusic = $derived(activeServerId !== null && cur?.active && /^[0-9a-f]{64}$/.test(myIdentity)
-    ? studioMusic({ invoke, listen: (name, handler) => tauriListen(name, handler) }, { server: activeServerId, channel: cur.active }, myIdentity)
+    ? studioMusic({ invoke, listen: (name, handler) => tauriListen(name, handler) }, { server: activeServerId, channel: cur.active, ...(cur.backend === "text-v2" ? { expectedContext: cur.context } : {}) }, myIdentity)
     : null);
   // Bumped by the effect below every time `videoEditorScope` changes; see `embedMedia`.
   let videoScopeEpoch = 0;
@@ -12807,7 +13646,7 @@
       const file = filesByCid.get(cid);
       if (!file || !mayAutoLoadSharedFile(file, server)) continue;
       const mime = safeMime(button.dataset.loadMime ?? file.mime);
-      if (mime) button.replaceWith(buildMediaEl(mime, mediaUrl(server, cid), button.dataset.loadAlt ?? file.name, cid));
+      if (mime) button.replaceWith(buildMediaEl(mime, sharedMediaUrl(cid, server), button.dataset.loadAlt ?? file.name, cid));
     }
     if (mayAutoLoadRemoteUrl(fileTrustFor(server))) {
       for (const button of Array.from(document.querySelectorAll<HTMLButtonElement>("button.media-load-chip[data-remote-url]"))) {
@@ -12879,7 +13718,7 @@
     button.dataset.loadMime = mime;
     button.dataset.loadAlt = alt;
     button.dataset.loadServer = String(server);
-    button.onclick = () => button.replaceWith(buildMediaEl(mime, mediaUrl(server, file.cid), alt, file.cid));
+    button.onclick = () => button.replaceWith(buildMediaEl(mime, sharedMediaUrl(file.cid, server,file.manifest_version), alt, file.cid));
     return button;
   }
 
@@ -12889,8 +13728,9 @@
   // enough to freeze the window, and no user action was needed beyond scrolling past the message.
   // The protocol handler answers Range requests off the vault (fetching from a peer when a chunk
   // is missing, exactly as before), so the element streams and the bytes never become a JS string.
-  function sharedMediaUrl(cid: string, server: number): string {
-    return mediaUrl(server, cid);
+  function sharedMediaUrl(cid: string, server: number, manifest: number[] | undefined = undefined): string {
+    const row = servers.find(row => row.id === server);
+    return mediaUrl(server, cid, undefined, row?.backend === "text-v2" ? row.context : undefined,manifest);
   }
 
   // Stream URLs for markup that binds a `src` (the events tab's poster images) rather than
@@ -12954,7 +13794,7 @@
         span.replaceWith(mediaLoadChip(file, mime, alt, server));
         continue;
       }
-      span.replaceWith(buildMediaEl(mime, mediaUrl(server, cid), alt, cid));
+      span.replaceWith(buildMediaEl(mime, sharedMediaUrl(cid, server), alt, cid));
     }
   }
 
@@ -13483,7 +14323,8 @@
     };
     try {
       // PR #56: the "Replace my older saved copy" preference travels as a flag; native decides.
-      const saved = await saveGroupFile(invoke, server, f.cid, f.name, { operation, saveAs, replaceOlder });
+      const saved = await saveGroupFile(invoke, server, f.cid, f.name, { operation, saveAs, replaceOlder,
+        expectedContext: cur?.id === server && cur.backend === "text-v2" ? cur.context : undefined, manifestVersion: f.manifest_version });
       if (!unlockedViewCurrent(gen, server)) return;
       if (downloads[key]?.operation === operation) {
         Object.assign(downloads[key], completedDownload(downloads[key], saved, Date.now()));
@@ -13684,14 +14525,21 @@
       return;
     }
     const server = activeServerId, gen = viewGeneration;
-    if (server === null || locked || savedFileBusy[file.id]) return;
-    savedFileBusy[file.id] = true;
+    // A reopened Transfers view owns a different map, even for this same row.
+    const busy = savedFileBusy;
+    if (server === null || locked || busy[file.id]) return;
+    busy[file.id] = true;
     try {
-      await invoke("forget_saved_file", { server, entry: file.id });
+      if (cur?.backend === "text-v2") {
+        await nativeWikiRequest(server, expectedContext =>
+          invoke("forget_saved_file", { server, entry: file.id, expectedContext }));
+      } else {
+        await invoke("forget_saved_file", { server, entry: file.id });
+      }
     } catch (e) {
       if (unlockedViewCurrent(gen, server)) toast(String(e), "warn", 6000);
     } finally {
-      delete savedFileBusy[file.id];
+      delete busy[file.id];
       if (unlockedViewCurrent(gen, server)) await refreshFiles();
     }
   }
@@ -13700,8 +14548,10 @@
    * checked again so it says what is there now. */
   async function revealSavedListRow(file: SavedFile) {
     const server = activeServerId, gen = viewGeneration;
-    if (server === null || locked || savedFileBusy[file.id]) return;
-    savedFileBusy[file.id] = true;
+    // A reopened Transfers view owns a different map, even for this same row.
+    const busy = savedFileBusy;
+    if (server === null || locked || busy[file.id]) return;
+    busy[file.id] = true;
     try {
       await invoke("reveal_saved_file", { server, entry: file.id });
     } catch (e) {
@@ -13710,7 +14560,7 @@
       delete savedFileChecks[savedFileCheckKey(file)];
       void checkSavedListRows();
     } finally {
-      delete savedFileBusy[file.id];
+      delete busy[file.id];
     }
   }
   /** "Start a new list": only offered for a damaged record; native refuses anything else. */
@@ -14217,36 +15067,65 @@
     return { kind: "date", text: `${fmtDay(f.expires)} · ${relDay(f.expires, nowTick)}` };
   });
   // Expiry is per listing and the gate is uploader / owner / admin, matching the backend.
-  let canSetExpiry = $derived(
-    !!fileInfo && (fileInfo.author === myFp || myRole === "owner" || myRole === "admin")
-  );
+  let canManageFileListings = $derived(cur?.backend === "text-v2"
+    ? !nativeSelectedRemoved && nativeSettingsSnapshot?.context === cur.context && !!nativeSettingsSnapshot?.members.some(m => m.you && m.founder)
+    : myRole === "owner" || myRole === "admin");
+  let canSetExpiry = $derived(!!fileInfo && (canManageFileListings || (cur?.backend === "text-v2"
+    ? !!myIdentity && fileInfo.author_verified && fileInfo.author_identity === myIdentity : fileInfo.author === myFp)));
+  function fileMenuTarget(file: UiFile) {
+    return cur?.backend === "text-v2" ? {expectedContext:cur.context,manifestVersion:file.manifest_version} : {};
+  }
   let neverExpires = $derived(!!fileInfo && fileInfo.expires_known && fileInfo.expires === null);
 
   /** Toggle this listing between "never expires" and a fresh 30-day circulation window. */
+  let fileInfoVisit = 0;
+  function sameNativeListing(a: UiFile, b: UiFile) {
+    return a.cid === b.cid && a.listing_id?.length === 32 && a.manifest_version?.length === 32 &&
+      String(a.listing_id) === String(b.listing_id) && String(a.manifest_version) === String(b.manifest_version);
+  }
+  function reconcileNativeFileInfo(listing: UiFile[]) {
+    const inspected = fileInfo;
+    if (!inspected) return;
+    // An alias can be removed and recreated for identical bytes. Retire the old visit and
+    // its outstanding previews before a completion can publish into the replacement.
+    const fresh = listing.find(row => sameNativeListing(inspected, row));
+    if (!fresh) { closeFileInfo(); return; }
+    fileInfo = fresh;
+    fileInfoAvail = fresh.total > 0 && fresh.held >= fresh.total;
+  }
+  function currentFileMenu(f: UiFile, server: number) {
+    const visit=fileInfoVisit, generation=viewGeneration, context=cur?.context;
+    return () => fileInfoVisit===visit && unlockedViewCurrent(generation,server) && cur?.context===context &&
+      fileInfo?.cid===f.cid && fileInfo.path===f.path && fileInfo.name===f.name && fileInfo.author_identity===f.author_identity &&
+      (cur?.backend !== "text-v2" || sameNativeListing(fileInfo, f));
+  }
   async function toggleNeverExpires() {
     if (activeServerId === null || !fileInfo) return;
-    const f = fileInfo;
+    const f = fileInfo, server=activeServerId, current=currentFileMenu(f,server);
     const forever = !neverExpires; // the state we're moving TO
     const expires = forever ? null : Date.now() + FILE_EXPIRY_DEFAULT_MS;
     fileInfoExpiryBusy = true;
     const tid = toast(forever ? "Marking it never expires…" : "Restoring 30-day expiry…", "info", 0);
     try {
-      await invoke("set_file_expiry", { server: activeServerId, cid: f.cid, path: f.path, expires });
+      await invoke("set_file_expiry", { server, cid: f.cid, path: f.path, expires, listingId:f.listing_id, ...fileMenuTarget(f) });
+      if(!current())return;
       await refreshFiles();
+      if(!current())return;
       // Re-point the open pane at the refreshed listing so the row repaints.
-      const fresh = files.find((x) => x.cid === f.cid && x.path === f.path);
+      const fresh = files.find((x) => x.cid === f.cid && x.path === f.path && x.name === f.name && x.author_identity === f.author_identity && String(x.listing_id) === String(f.listing_id));
       if (fresh && fileInfo?.cid === f.cid) fileInfo = fresh;
       updateToast(
         tid,
-        forever
+        cur?.backend === "text-v2" ? (forever ? "Listing expiry removed" : 'Listing expiry set for ' + fmtDay(expires as number)) : forever
           ? `${f.name} never expires from circulation`
           : `${f.name} circulates until ${fmtDay(expires as number)}`,
         "ok"
       );
     } catch (e) {
-      updateToast(tid, `Couldn't change the expiry: ${e}`, "err", 9000);
+      if(current()) updateToast(tid, `Couldn't change the expiry: ${e}`, "err", 9000);
     } finally {
-      fileInfoExpiryBusy = false;
+      if(current()) fileInfoExpiryBusy = false;
+      else dismissToast(tid);
     }
   }
   // Tracked downloads keyed by file cid, for the Transfers tab + the file-info progress bar. Driven
@@ -14398,7 +15277,8 @@
 
   function transferTone(t: TransferRow): string {
     if (t.status === "done") return "complete";
-    if (t.status === "failed" || !transferConnected(t)) return "error";
+    if (t.status === "failed") return "error";
+    if (!transferConnected(t)) return cur?.backend === "text-v2" ? "waiting" : "error";
     if (t.status === "downloading" && !transferIsActive(t)) return "waiting";
     if (t.status === "queued" || t.status === "waiting" || t.status === "reading" ||
         t.status === "publishing" || t.status === "verifying") return "waiting";
@@ -14409,14 +15289,14 @@
     const pct = Math.round(t.progress * 100);
     if (t.status === "done") return t.direction === "upload" ? "✓ Available" : "✓ Saved";
     if (t.status === "failed") {
-      return t.direction === "download" && !hasPeers ? "No proven member path" : "✕ Failed";
+      return t.direction === "download" && cur?.backend !== "text-v2" && !hasPeers ? "No proven member path" : "✕ Failed";
     }
     if (t.direction === "upload") {
       if (t.status === "reading") return `Preparing ${pct}%`;
       if (t.status === "publishing") return "Publishing…";
       return `Processing ${pct}%`;
     }
-    if (!transferConnected(t)) return "No connection";
+    if (!transferConnected(t)) return cur?.backend === "text-v2" ? "Waiting for source" : "No connection";
     if (t.status === "queued" || t.status === "waiting") return "Waiting for source…";
     if (t.status === "verifying") return "Verifying…";
     if (!transferIsActive(t)) return "Waiting for next chunk…";
@@ -14431,7 +15311,9 @@
     if (t.direction === "download") {
       lines.push(`Data ready: ${formatBytes(t.bytesDone)} / ${formatBytes(t.bytesTotal)}`);
       if (t.savedPath) lines.push(`Saved to: ${t.savedPath}`);
-      lines.push(`Source: ${t.provider ? `${nameOf(t.provider)}${transferConnected(t) ? "" : " (last source; no proven path now)"}` : transferConnected(t) ? "finding an authenticated source" : "no proven member path"}`);
+      if (cur?.backend === "text-v2" && !transferConnected(t)) {
+        lines.push(t.provider ? `Last source: ${nameOf(t.provider)}` : "Source: unconfirmed");
+      } else lines.push(`Source: ${t.provider ? `${nameOf(t.provider)}${transferConnected(t) ? "" : " (last source; no proven path now)"}` : transferConnected(t) ? "finding an authenticated source" : "no proven member path"}`);
       if (t.speed > 0 && t.status === "downloading") lines.push(`Speed: ${formatRate(t.speed)}`);
       if (t.heldBefore > 0) lines.push(`Already held when started: ${t.heldBefore} chunk${t.heldBefore === 1 ? "" : "s"}`);
     } else {
@@ -14451,11 +15333,21 @@
     return activeServerId !== null && cur?.active ? { server: activeServerId, channel: cur.active,
       generation: uiStateLoadGeneration, membership: studioMembership, surface: view } : null;
   }
+  // PIXA viewers and the Studio patch shelf share the same scoped, bounded
+  // reader. A replacement view or a withdrawn trust decision also stops retries.
+  function readStudioShare(server: number, cid: string, maxBytes: number, _cancellation: string, current: () => boolean): Promise<string> | undefined {
+    if (!current() || server !== activeServerId || !cur) return Promise.reject(new Error("The selected file changed."));
+    if (cur.backend !== "text-v2") return undefined;
+    const context = cur.context, generation = viewGeneration;
+    return retryWorkspaceRequest(() => !!context && current() && unlockedViewCurrent(generation, server) &&
+      cur?.backend === "text-v2" && cur.context === context && !nativeSelectedRemoved,
+      () => invoke<string>("read_native_workspace_file", { server, expectedContext: context, cid, maxBytes }));
+  }
   function makePixaPreview(file: UiFile, explicit = false): HTMLElement {
     const scope = pixaPreviewScope();
     if (!scope) return downloadChip(file);
     if (!pixaPreviews) pixaPreviews = new PixaPreviewManager({
-      reader: new PixaFileReader(invoke, jamNonce()),
+      reader: new PixaFileReader(invoke, jamNonce(), readStudioShare),
       current: (target, expected) => {
         const current = pixaPreviewScope(), listed = filesByCid.get(expected.cid);
         return !locked && !!current && current.server === target.server && current.channel === target.channel &&
@@ -14504,7 +15396,7 @@
   // requests bytes explicitly; playback needs its own gesture and uses Studio's existing synth.
   let pixaViewer = $state.raw<{ generation: number; server: number; file: UiFile; pixa: Pixa | null; error: string } | null>(null);
   let pixaViewerGeneration = 0;
-  const pixaFileReader = new PixaFileReader(invoke, jamNonce());
+  const pixaFileReader = new PixaFileReader(invoke, jamNonce(), readStudioShare);
   function closePixaViewer() {
     pixaViewerGeneration++; pixaFileReader.cancel(); pixaViewer = null; stopStudioAudio();
   }
@@ -14544,6 +15436,7 @@
 
   async function openFileInfo(f: UiFile) {
     if (activeServerId === null) return;
+    fileInfoVisit++; fileInfoBusy=false; fileInfoExpiryBusy=false;
     cancelKeptTransfer();
     fileInfo = f;
     fileInfoAvail = null;
@@ -14558,34 +15451,52 @@
     // "Loading…" line from the first frame rather than an empty frame until the fetch starts.
     fileTextState = fileTextKind ? "loading" : "none";
     const id = activeServerId;
+    const current = currentFileMenu(f, id);
+    if (cur?.backend === "text-v2") {
+      // Presence comes from the captured index. Reading the file verifies its
+      // plaintext address and the authentication of each original chunk.
+      fileInfoAvail = f.total > 0 && f.held === f.total;
+      if (fileTextKind) await loadFileText(f);
+      else if (safeMime(f.mime)) fileInfoPreview = sharedMediaUrl(f.cid,id,f.manifest_version);
+      return;
+    }
     // Where the file is used (wiki pages + status/chat counts). Async like the availability row,
     // and guarded against the pane being switched while the scan is in flight.
     invoke<UiFileUsage>("get_file_usage", { server: id, cid: f.cid })
       .then((u) => {
-        if (fileInfo?.cid === f.cid) fileInfoUsage = u;
+        if (current()) fileInfoUsage = u;
       })
       .catch(() => {
-        if (fileInfo?.cid === f.cid) fileInfoUsage = { wiki_pages: [], status_count: 0, chat_count: 0, event_count: 0, pinned: false };
+        if (current()) fileInfoUsage = { wiki_pages: [], status_count: 0, chat_count: 0, event_count: 0, pinned: false };
       });
     // Report whether the blob is held locally *before* a preview fetch would pull it. Guard the
     // assignment against a race where the user clicked another file while this was in flight.
     try {
       const ok = await invoke<boolean>("file_available", { server: id, cid: f.cid });
-      if (fileInfo?.cid === f.cid) fileInfoAvail = ok;
+      if (current()) fileInfoAvail = ok;
     } catch {
-      if (fileInfo?.cid === f.cid) fileInfoAvail = false;
+      if (current()) fileInfoAvail = false;
     }
     // Media previews stream from the protocol handler, so opening the properties of a large file
     // costs a first chunk rather than the whole file as a string. The element reports its own
     // failure through `on:error`, which is where "nobody is sharing this" now surfaces.
-    if (safeMime(f.mime) && fileInfo?.cid === f.cid) {
+    if (safeMime(f.mime) && current()) {
       fileInfoPreview = sharedMediaUrl(f.cid, id);
     }
     // Documents, config and source read inline the same way media plays inline.
-    if (fileTextKind && fileInfo?.cid === f.cid) await loadFileText(f);
+    if (fileTextKind && current()) await loadFileText(f);
+  }
+
+  // Streaming a preview can acquire just its first chunk. Re-read verified
+  // presence after the media element loads instead of guessing the whole file is cached.
+  function filePreviewLoaded(event: Event) {
+    const media = event.currentTarget;
+    if (cur?.backend === "text-v2" && fileInfoAvail === false && media instanceof HTMLElement &&
+        media.isConnected && media.getAttribute("src") === fileInfoPreview) void refreshFiles();
   }
 
   function closeFileInfo() {
+    fileInfoVisit++; fileInfoBusy=false; fileInfoExpiryBusy=false;
     cancelKeptTransfer();
     fileInfo = null;
     fileInfoPreview = "";
@@ -14608,15 +15519,17 @@
 
   async function removeFile(f: UiFile) {
     if (activeServerId === null) return;
+    const server=activeServerId, current=currentFileMenu(f,server);
     fileInfoBusy = true;
     try {
-      await invoke("delete_file", { server: activeServerId, cid: f.cid });
+      await invoke("delete_file", { server, cid: f.cid, ...fileMenuTarget(f) });
+      if(!current())return;
       closeFileInfo();
       await refreshFiles();
     } catch (e) {
-      error = String(e);
+      if(current())error = String(e);
     } finally {
-      fileInfoBusy = false;
+      if(current())fileInfoBusy = false;
     }
   }
 
@@ -14648,15 +15561,19 @@
   async function loadFileText(f: UiFile, force = false) {
     const id = activeServerId;
     if (id === null) return;
+    const current = currentFileMenu(f, id);
     if (!force && f.size > TEXT_PREVIEW_MAX_BYTES) {
       fileTextState = "too-big";
       return;
     }
     fileTextState = "loading";
     try {
-      const { value: base64 } = await invokeDebugged<string>("download_file", { server: id, cid: f.cid });
+      const base64 = cur?.backend === "text-v2"
+        ? await nativeWikiRequest(id, expectedContext => invoke<string>("read_native_workspace_file", {server:id,expectedContext,cid:f.cid,...(f.manifest_version ? {manifestVersion:f.manifest_version} : {}),maxBytes:force ? 16*1024*1024 : TEXT_PREVIEW_MAX_BYTES}))
+        : (await invokeDebugged<string>("download_file", { server: id, cid: f.cid })).value;
       // Guard against the pane being closed or switched while the fetch was in flight.
-      if (fileInfo?.cid !== f.cid) return;
+      if (!current()) return;
+      if (cur?.backend === "text-v2") void refreshFiles();
       const decoded = decodeTextFile(Uint8Array.from(atob(base64), (c) => c.charCodeAt(0)));
       if (!decoded.ok) {
         fileTextState = "binary";
@@ -14667,7 +15584,7 @@
       fileTextState = "ready";
     } catch {
       // Not held locally and no peer sharing it right now: say so instead of spinning forever.
-      if (fileInfo?.cid === f.cid) fileTextState = "error";
+      if (current()) fileTextState = "error";
     }
   }
 
@@ -14887,6 +15804,7 @@
   // An event chip in a message: jump to the Events surface and briefly flash the event.
   let flashEventId = $state("");
   function openEventRef(id: string) {
+    if (nativeSelectedRemoved) return;
     switchView("events");
     flashEventId = id;
     setTimeout(() => {
@@ -14897,6 +15815,7 @@
   // Follow a `[…](file:CID)` chip: the index may be stale (the file was added after this tab last
   // loaded), so refresh once before giving up.
   async function openFileRef(cid: string) {
+    if (cur?.backend === "text-v2") return;
     let f = files.find((x) => x.cid.toLowerCase() === cid);
     if (!f) {
       await refreshFiles();
@@ -14908,6 +15827,9 @@
   // Follow a `[…](status:ID)` chip: switch to the Status tab and flash the post.
   let flashStatusId = $state("");
   async function openStatusRef(id: string, route: StudioRoute = studioExit.begin()) {
+    const native=cur?.backend==="text-v2", server=activeServerId, context=cur?.context, gen=viewGeneration;
+    const current=()=>!native || (!!context && server!==null && unlockedViewCurrent(gen,server) && cur?.context===context && !nativeSelectedRemoved);
+    if (!current()) return;
     if (!id) return;
     // The one route to this surface that does not pass through switchView, so it carries the same
     // refusal: a `status:` chip pasted into a DM names a noticeboard a DM does not have, and
@@ -14917,10 +15839,12 @@
       return;
     }
     if (!(await route.leave()) || !route.current() || windowCloseInFlight) return; // nor through switchView's Studio Save, so it runs its own
+    if (!current()) return;
     view = "status";
     void refreshStatusPolicy(); // this route reaches the surface without going through switchView
     if (!statuses.some((s) => s.id === id)) await refreshStatuses();
     await tick();
+    if (!current() || !route.current()) return;
     if (!statuses.some((s) => s.id === id)) {
       error = "That announcement is no longer in this server's feed.";
       return;
@@ -15077,10 +16001,12 @@
   /// The inbox replaces the main pane, so opening it takes the Studio off screen. `then` runs only
   /// once the inbox actually opened (never after a refused Studio Save).
   function openInbox(then: () => void = () => {}) {
-    if(chatBackend==="text-v2")return;
+    if (chatBackend === "text-v2" && (activeServerId === null || locked || !uiStateReady || nativeSelectedRemoved)) return;
     leaveStudioThen(() => {
+      if (chatBackend === "text-v2" && (activeServerId === null || locked || !uiStateReady || nativeSelectedRemoved)) return;
       inboxView = true;
       dmHome = false;
+      if (chatBackend === "text-v2") { then(); return; }
       if (newsUnseen) {
         inboxMode = "news";
         newsUnseen = false;
@@ -16518,7 +17444,7 @@
     (server, candidate, scope) => !locked && uiStateReady && !windowCloseInFlight && view === "studio" && activeServerId === server &&
       scope === `${server}:${cur?.active}:${studioMembership}` && files.some(f => f.cid === candidate.cid && f.name === candidate.name &&
         JSON.stringify([f.size, f.mime, f.author_identity, f.author_verified]) === candidate.binding &&
-        isJamPatchFile(f.name, f.mime) && mayFetchJamPatch(f.size) && mayAutoLoadSharedFile(f, server)));
+        isJamPatchFile(f.name, f.mime) && mayFetchJamPatch(f.size) && mayAutoLoadSharedFile(f, server)), readStudioShare);
   onDestroy(() => studioSharedShelf.update(null, null, []));
   $effect(() => {
     const server = activeServerId;
@@ -18141,7 +19067,6 @@
     tweenSpaceCamera(spaceClusterAnchor(id), fxMotionOff ? 1 : duration);
   }
   function toggleSpace() {
-    if(chatBackend==="text-v2")return;
     clearTimeout(spaceEnterTimer);
     stopSpaceCameraTween();
     spaceEntering = null;
@@ -18166,6 +19091,9 @@
         spaceMinSeparation(),
       );
       saveSpace();
+      // The layout and server switcher work with either session. Presence,
+      // livery and news still require a legacy server actor.
+      if (chatBackend === "text-v2") return;
       refreshSpaceAccents();
       void refreshSpacePresence();
       void loadInbox();
@@ -18995,7 +19923,7 @@
   function jukeElOn(cid: string): HTMLVideoElement | null {
     const el = jukeAudio;
     if (!el || !cid || callServer === null) return null;
-    return el.getAttribute("src") === mediaUrl(callServer, cid) ? el : null;
+    return el.getAttribute("src") === sharedMediaUrl(cid, callServer) ? el : null;
   }
   // Where the deck is right now. As DJ that is my own element (see deckPosition: projecting a
   // wall clock over a buffering element is what made a pressed track chase itself and never
@@ -19293,7 +20221,7 @@
     // more: playback starts on the first chunk instead of the last, and a seek costs one chunk.
     // A track nobody can serve now surfaces as an element error rather than a thrown fetch,
     // which is what jukeFail below is for.
-    const url = mediaUrl(server, cid);
+    const url = sharedMediaUrl(cid, server);
     const el = jukeEl();
     if (!sameTrack || el.getAttribute("src") !== url) {
       if (el.getAttribute("src") !== url) {
@@ -22119,7 +23047,7 @@
   // Resolves to what the press came to (`SendOutcome`), for "post now" to report; every other
   // caller ignores it.
   async function send(): Promise<SendOutcome> {
-    if(cur?.backend==="text-v2" && (nativeHistoryLoading || nativeOwnLoading || busy || nativeRetryGeneration===uiStateLoadGeneration))return "refused";
+    if(cur?.backend==="text-v2" && (busy || nativeRetryGeneration===uiStateLoadGeneration))return "refused";
     const text = draft.trim();
     if (!text || !cur?.active || activeServerId === null || sending || retryingPendingSends || locked || !uiStateReady || windowCloseInFlight || pendingSendResolution !== null || pendingManagerOpen) return "refused";
     const server = activeServerId;
@@ -22527,6 +23455,24 @@
   // Which server's invite the user generated this panel visit. The stored invite is never shown
   // on page open: generating one is the deliberate act, so the panel starts with the button.
   let inviteRevealed = $state<number | null>(null);
+  let nativeSettingsVisit = 0;
+  function selectServerSettingsPage(page: string) {
+    if (cur?.backend === "text-v2") {
+      nativeSettingsVisit++;
+      nativeSettingsInvite = "";
+      nativeInviteError = "";
+    }
+    serverSettingsPage = page;
+  }
+  function closeServerSettings() {
+    if (nativeSettingsContext) {
+      nativeSettingsVisit++;
+      nativeSettingsInvite = "";
+      nativeInviteError = "";
+      nativeSettingsContext = null;
+    }
+    showServerSettings = false;
+  }
   // The backend's router-mapping window is 25s; give the bar a beat past it.
   const INVITE_CHECK_MS = 26_000;
 
@@ -22569,14 +23515,22 @@
     if (cur.backend === "text-v2") {
       const context = cur.context;
       const view = viewGeneration;
-      if (!context || nativeConversationRemoved(server, context)) return;
+      const visit = nativeSettingsVisit;
+      const current = () => !!context && showServerSettings && serverSettingsPage === "invites"
+        && nativeSettingsContext === context && visit === nativeSettingsVisit && !windowCloseInFlight
+        && unlockedViewCurrent(view, server) && cur?.context === context
+        && !nativeConversationRemoved(server, context) && nativeSettingsSelf?.founder === true;
+      if (!current() || mintingInvite) return;
+      nativeSettingsInvite = "";
+      nativeInviteError = "";
       mintingInvite = true;
       try {
-        const invite = await updateInviteFor(server, true, context);
-        if (invite !== undefined && unlockedViewCurrent(view, server) && cur?.context === context) {
-          copied = false;
-          inviteRevealed = server;
-        }
+        // This bearer belongs to this visit. Storing it in the legacy rail's
+        // server-wide invite cache would retain it after leaving this page.
+        const invite = await invoke<string>("mint_invite_fresh", { server, expectedContext: context });
+        if (current()) nativeSettingsInvite = invite;
+      } catch (failure) {
+        if (current()) nativeInviteError = nativeChatDebug ? errorText(failure) : "Couldn’t create an invitation. Try again.";
       } finally {
         mintingInvite = false;
       }
@@ -23585,6 +24539,32 @@
         /* locked, or an older backend: the tracker falls back to its first sighting */
       });
     const subs: Promise<UnlistenFn>[] = [
+      tauriListen<{server:number;context:string;document:"wiki"|"announcements"|"events"|"files"}>("chat-v2-workspace-document",({payload})=>{
+        if(!locked && uiStateReady && activeServerId===payload.server && cur?.backend==="text-v2" &&
+            !!cur.context && cur.context===payload.context && !nativeSelectedRemoved){
+          const visible = () => !inboxView && !spaceOpen && !locked && !nativeSelectedRemoved &&
+            activeServerId === payload.server && cur?.context === payload.context;
+          switch (payload.document) {
+            case "wiki":
+              nativeWikiVersion++;
+              remoteWikiDirty = true;
+              break;
+            case "announcements":
+              nativeNews.version++;
+              void nativeTabUpdates.announcements.changed(() => visible() && view === "status", () => refreshNativeAnnouncements(payload.server));
+              break;
+            case "events":
+              eventVersion++;
+              ++eventRead;
+              void nativeTabUpdates.events.changed(() => visible() && view === "events", refreshEvents);
+              break;
+            case "files":
+              fileInventoryGate.invalidate();
+              void nativeTabUpdates.files.changed(() => visible() && (view === "files" || view === "downloads"), refreshFiles);
+              break;
+          }
+        }
+      }),
       tauriListen<unknown>("chat-v2-received", ({ payload }) => void refreshNativeReceived(payload)),
       tauriListen<unknown>("chat-v2-membership", ({ payload }) => receiveNativeMembership(payload)),
       appWindow.onResized(() => syncMaximized()),
@@ -24237,7 +25217,7 @@
         else if (showWikiHelp) showWikiHelp = false;
         else if (showFeedback) showFeedback = false;
         else if (showDebugConsole) closeDebugConsole();
-        else if (showServerSettings) showServerSettings = false;
+        else if (showServerSettings) closeServerSettings();
         else if (showSettings) showSettings = false;
         else if (showSearch) closeSearch();
         // A card over the dock: it goes before the surface it was opened from folds away.
@@ -24434,6 +25414,7 @@
     // Already-submitted native work retains its own ordering/custody. Do not
     // lock/close the vault or submit an empty continuity snapshot on remount.
     uiSessionRetired=true;
+    clearJoinForm();
     uiStateLoadGeneration++;
     uiStateHydrationAttempt++;
     unlockAttempt++;
@@ -27341,7 +28322,7 @@
 
 {#snippet contextNav(dm: boolean)}
   {#if view === "wiki"}
-    {#if canModerate}
+    {#if wikiModerator}
       <!-- Admin-only: the edit-review queue opener and the review-window setting. Members
            never see this section; their pending edits surface as a banner on the page. -->
       <h3 class="ctx-h"><span>Review</span></h3>
@@ -27458,7 +28439,7 @@
     <button class="ghost small ctx-action" disabled={finishedTransfers === 0} onclick={clearFinishedTransfers}>Clear finished</button>
   {:else if view === "studio"}
     {#if StudioNav}
-      <StudioNav me={myIdentity} server={activeServerId} channel={cur?.active ?? ""} onopen={() => (view = "studio")} onnavigate={noteStudioNavigation} onnotice={studioNotice} />
+      <StudioNav expectedContext={cur?.backend === "text-v2" ? cur.context : undefined} me={myIdentity} server={activeServerId} channel={cur?.active ?? ""} onopen={() => (view = "studio")} onnavigate={noteStudioNavigation} onnotice={studioNotice} />
     {:else}
       <h3><span>Studio</span></h3>
       <div class="studio-loading" role="status" aria-live="polite">
@@ -27526,7 +28507,13 @@
 
 <!-- Your identity on this server, pinned to the sidebar's bottom edge → opens the profile editor. -->
 {#snippet youPanel()}
-  {#if myFp}
+  {#if cur?.backend === "text-v2" && cur.displayName}
+    <button type="button" class="you-panel" title="Personal settings" onclick={() => openSettings()}>
+      <span class="avatar fallback">{monogram(cur.displayName)}</span>
+      <span class="who"><span class="nm">{cur.displayName}</span><span class="st">You</span></span>
+      <span class="you-edit">☰</span>
+    </button>
+  {:else if myFp}
     <button type="button" class="you-panel" title="Edit your profile & name style on this server" onclick={() => switchView("profile")}>
       {@render avatarTag(myFp)}
       <span class="who">
@@ -28138,10 +29125,11 @@
     <section class="start gate" aria-label="Find or create a group">
       {@render brandMark("your vault is ready")}
       <h2>Find or create a group</h2>
-      <label class="field"><span>Your name</span><input bind:value={displayName} /></label>
-      <h3>Create a group</h3>
+      <label class="field"><span>Your name</span><input bind:value={displayName} disabled={busy} /></label>
+      <h3>Create a peer-to-peer group</h3>
+      <p class="muted small">You approve new members. Connected members can chat and share files while you are offline.</p>
       <label class="field"><span>Group name</span><input bind:value={newServerName} placeholder="Optional" /></label>
-      <button onclick={found} disabled={busy || nativeRetryGeneration !== null || !displayName.trim()}>{busy ? "Creating…" : "Create group"}</button>
+      <button onclick={found} disabled={busy || nativeRetryGeneration !== null || !displayName.trim()}>{busy && nativeJoinAttempt === null ? "Creating…" : "Create group"}</button>
       <h3>Join with an invite</h3>
       <label class="field"><span>Chat V2 invite</span><textarea bind:value={joinInvite} oninput={resetJoinAttempt} rows="3" disabled={busy}></textarea></label>
       {#if joinPreview?.approved_host_required}
@@ -28149,11 +29137,11 @@
         <label class="field"><span>Founder’s IP address</span><input bind:value={approvedJoinHost} maxlength="45" autocomplete="off" disabled={busy} /></label>
         <label class="field"><span>Group name</span><input bind:value={joinServerName} placeholder="Optional" disabled={busy} /></label>
       {/if}
-      <button onclick={joinNative} disabled={busy || !joinInvite.trim() || (!!joinPreview && (!approvedJoinHost.trim() || !displayName.trim()))}>
-        {joinPreview ? "Join directly" : "Review invite"}
+      <button onclick={joinNative} disabled={busy || !!nativeInviteReview || !joinInvite.trim() || (!!joinPreview && (!approvedJoinHost.trim() || !displayName.trim()))}>
+        {nativeJoinAttempt !== null ? "Joining…" : nativeInviteReview ? "Reviewing invite…" : joinPreview ? "Join directly" : "Review invite"}
       </button>
       {#if joinError}<p role="status">{joinError}</p>{/if}
-      {#if servers.length}<button class="ghost" onclick={() => showAdd=false}>Back to saved messages</button>{/if}
+      {#if servers.length}<button class="ghost" onclick={() => { clearJoinForm(); showAdd=false; }}>Back to saved messages</button>{/if}
       {#if error}<p role="status">{error}</p>{/if}
     </section>
   {:else if (servers.length === 0 || showAdd) && !showSettings}
@@ -28677,12 +29665,12 @@
            the middle (however many servers you join), and feedback/settings pinned at the
            bottom. Only the middle band scrolls, so the fixed destinations never slide away. -->
       <nav class="rail">
-        {#if chatBackend !== "text-v2"}
         <div class="rail-fixed">
           <button
             class="server-icon dm-circle"
             class:active={dmHome}
-            title="Direct messages & friends"
+            disabled={chatBackend === "text-v2"}
+            title={chatBackend === "text-v2" ? "Direct messages are unavailable in this preview" : "Direct messages & friends"}
             onclick={enterDmHome}
           >
             {@render icoDm()}
@@ -28695,7 +29683,8 @@
           <button
             class="server-icon inbox-circle"
             class:active={inboxView}
-            title="Inbox: mentions, replies & server news"
+            disabled={chatBackend === "text-v2" && (activeServerId === null || nativeSelectedRemoved)}
+            title={chatBackend === "text-v2" ? "Inbox: mentions and replies" : "Inbox: mentions, replies & server news"}
             onclick={() => openInbox()}
           >
             {@render icoInbox()}
@@ -28705,7 +29694,6 @@
           </button>
           <div class="rail-sep"></div>
         </div>
-        {/if}
         <div class="rail-scroll">
           {#each railServers as s}
             <button
@@ -28729,13 +29717,32 @@
         </div>
         <div class="rail-fixed rail-foot">
           <div class="rail-sep"></div>
-          {#if chatBackend !== "text-v2"}<button class="server-icon orbit-btn" class:active={spaceOpen} title="Server space (Ctrl+O)" aria-label="Open the 360 server space" onclick={toggleSpace}>{@render icoOrbit()}</button>{/if}
+          <button class="server-icon orbit-btn" class:active={spaceOpen} title="Server space (Ctrl+O)" aria-label="Open the 360 server space" onclick={toggleSpace}>{@render icoOrbit()}</button>
           <button class="server-icon feedback-btn" title="Send feedback (bug / feature request)" aria-label="Send feedback" onclick={() => (showFeedback = true)}>{@render icoFeedback()}</button>
           <button class="server-icon gear" title="Settings" aria-label="Settings" onclick={() => openSettings()}>{@render icoGear()}</button>
         </div>
       </nav>
 
-      {#if inboxView}
+      {#if inboxView && chatBackend === "text-v2"}
+        <section class="inbox-screen" aria-label="Inbox">
+          <div class="inbox-head"><h2>Inbox</h2><span class="muted">Mentions and replies in the loaded messages from {cur?.name}.</span></div>
+          {#if nativeInbox.length}
+            <ul class="inbox-list">
+              {#each nativeInbox as entry (entry.message.action)}
+                <li class="inbox-item"><button class="inbox-jump" onclick={() => jumpToNativeInboxMessage(entry.message.action)}>
+                  <span class="inbox-meta">
+                    {#if entry.mention}<span class="inbox-tag mention-tag">@ mention</span>{/if}
+                    {#if entry.reply}<span class="inbox-tag reply-tag">↰ reply</span>{/if}
+                    <span class="inbox-where">{cur?.name} · #{activeName()}</span>
+                  </span>
+                  <span class="inbox-body"><strong class="inbox-author">{entry.message.presentation?.signer.slice(0, 12) ?? "Member"}</strong>
+                    <span class="inbox-text">{nativeMessagePreview(entry.message.text, 180)}</span></span>
+                </button></li>
+              {/each}
+            </ul>
+          {:else}<p class="muted inbox-empty">No mentions or replies in the loaded messages.</p>{/if}
+        </section>
+      {:else if inboxView}
         <section class="inbox-screen">
           <div class="inbox-head">
             <h2>Inbox</h2>
@@ -28958,11 +29965,13 @@
         {/if}
         <div class="server-head">
           <strong class="server-title" title={cur?.name}>{cur?.name ?? ""}</strong>
-          {#if chatBackend !== "text-v2"}<button class="ghost icon-btn" title="Server settings" onclick={() => openServerSettings()}>{@render icoWrench()}</button>{/if}
+          {#if chatBackend !== "text-v2" || (cur?.context && !nativeSelectedRemoved)}
+            <button type="button" class="ghost icon-btn" title="Server settings" aria-label="Server settings" onclick={() => openServerSettings(null, cur?.backend === "text-v2" ? "overview" : serverSettingsPage)}>{@render icoWrench()}</button>
+          {/if}
         </div>
-        {@render contextNav(false)}
+        {#if !nativeSelectedRemoved}{@render contextNav(false)}{/if}
 
-        {#if canInvite || cur?.invite}
+        {#if chatBackend !== "text-v2" && (canInvite || cur?.invite)}
           <button class="ghost invite-quick" onclick={() => openServerSettings(null, "invites")}>＋ Invite someone</button>
         {/if}
         <div class="sidebar-utility" aria-label="Server safety and operations">
@@ -28988,7 +29997,8 @@
             <p class="muted">Pick a conversation on the left, or start a <strong>New DM</strong> / <strong>Add a friend</strong> with their code. A DM is a private, end-to-end-encrypted 1:1: your identity here stays unlinkable to your servers.</p>
           </div>
         {:else}
-        {#if cur && cur.backend !== "text-v2"}
+        {#if cur}
+          {@const native = cur.backend === "text-v2"}
           <!-- Surface strip: the content column's own nav. The sidebar is contextual to whatever
                is selected here (channels for chat, pages for the wiki, folders for files, …). -->
           <nav class="surface-bar" aria-label="Surfaces">
@@ -29002,31 +30012,31 @@
                 {/if}
               {/if}
             </button>
-            <button type="button" class:active={view === "files"} onclick={() => switchView("files")}>
+            <button type="button" disabled={native && nativeSelectedRemoved} class:active={view === "files"} onclick={() => switchView("files")}>
               <span class="sb-ico">▤</span>files
               {#if files.length}<span class="tab-count">{files.length}</span>{/if}
             </button>
             <!-- Servers only: a DM has no noticeboard to read or post to, which is why the insert
                  picker hides the same tab and the News aggregation skips DM feeds entirely. -->
             {#if !cur.isDm}
-              <button type="button" class:active={view === "status"} onclick={() => switchView("status")}>
+              <button type="button" disabled={native && nativeSelectedRemoved} class:active={view === "status"} onclick={() => switchView("status")}>
                 <span class="sb-ico">◇</span>announcements
                 {#if statusUnreadNow}<span class="tab-count unread" title={`${statusUnreadNow} unread announcement${statusUnreadNow === 1 ? "" : "s"}`}>{statusUnreadNow}</span>{/if}
               </button>
             {/if}
-            <button type="button" class:active={view === "wiki"} onclick={() => switchView("wiki")}>
+            <button type="button" disabled={native && nativeSelectedRemoved} class:active={view === "wiki"} onclick={() => switchView("wiki")}>
               <span class="sb-ico">✎</span>wiki
             </button>
-            <button type="button" class:active={view === "events"} onclick={() => switchView("events")}>
+            <button type="button" disabled={native && nativeSelectedRemoved} class:active={view === "events"} onclick={() => switchView("events")}>
               <span class="sb-ico">⧗</span>events
               {#if upcomingEvents.length}<span class="tab-count">{upcomingEvents.length}</span>{/if}
             </button>
             <!-- Pointing at or focusing the tab starts loading the Studio code, so the click finds
                  it ready instead of waiting for the import before the channel's list is read. -->
-            <button type="button" class:active={view === "studio"} onclick={() => switchView("studio")} onpointerenter={() => void loadStudio(true)} onfocus={() => void loadStudio(true)} title="Flipnotes made together in this channel">
+            <button type="button" disabled={native && nativeSelectedRemoved} class:active={view === "studio"} onclick={() => switchView("studio")} onpointerenter={() => void loadStudio(true)} onfocus={() => void loadStudio(true)} title="Flipnotes and scores in this channel">
               <span class="sb-ico">◫</span>studio
             </button>
-            <button type="button" class:active={view === "downloads"} onclick={() => switchView("downloads")}>
+            <button type="button" disabled={native && nativeSelectedRemoved} class:active={view === "downloads"} onclick={() => switchView("downloads")}>
               <span class="sb-ico">↓</span>transfers
               {#if activeTransfers}<span class="tab-count">{activeTransfers}</span>{/if}
             </button>
@@ -29038,6 +30048,7 @@
                 type="button"
                 class="sb-members"
                 aria-expanded={membersOpen}
+                aria-controls={native ? "native-member-list" : undefined}
                 title={membersOpen ? "Hide the member list" : "Show the member list"}
                 aria-label={membersOpen ? "Hide the member list" : "Show the member list"}
                 onclick={toggleMembers}
@@ -29047,22 +30058,47 @@
         {/if}
         {#if cur?.backend === "text-v2" && nativeSelectedRemoved}
           <p class="muted" role="status">You were removed from this conversation.</p>
-        {:else if cur?.backend === "text-v2"}
+        {:else if cur?.backend === "text-v2" && view === "chat"}
           {@const archive = nativeArchive !== null && nativeArchive.server === activeServerId && nativeArchive.channel === cur.active && nativeArchive.context === cur.context
             ? { ...nativeArchive, more: nativeArchive.more || nativeArchive.reviewedAfter !== undefined,
                 items: [...new Map([...nativeArchive.reviewed, ...nativeArchive.items].map(item => [item.action, item])).values()] }
             : null}
-          <button type="button" class="ghost small sb-members" aria-expanded={membersOpen} aria-controls="native-member-list" onclick={toggleMembers}>
-            {membersOpen ? "Hide members" : "Show members"}
-          </button>
+          <h2 class="chan-head">
+            <span class="chan-title"><span class="ch-hash">#</span>{activeName()}</span>
+          </h2>
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
             <NativeSavedChat rows={nativeOriginals} own={nativeOwnMessages}
-              readOwn={(action) => {void refreshNativeOwnMessage(action);}}
+              roster={nativeSettingsRoster?.context === cur.context ? nativeSettingsRoster?.members : undefined}
+              inboxJump={nativeInboxJump}
+              composerBusy={busy || sending || nativeRetryGeneration !== null}
+              author={cur.displayName || "You"} channel={activeName()} formatTime={fmtTime}
+              mentionName={mentionName(cur.displayName ?? "")} openLink={url => {
+                void invoke("open_external_url", { url }).catch(() => toast("Couldn’t open that link", "err"));
+              }}
+              openFile={async cid => {
+                const server = activeServerId, context = cur?.context, generation = viewGeneration;
+                if (server === null || !context || nativeSelectedRemoved) return;
+                await refreshFiles();
+                if (!unlockedViewCurrent(generation,server) || cur?.context !== context || nativeSelectedRemoved) return;
+                const file = filesByCid.get(cid);
+                if (file) await openFileInfo(file);
+                else toast("This file is no longer listed in the group.", "info");
+              }}
+              diagnostic={nativeChatDiagnostic}
+              saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
+              pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).length}
+              earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
+              readEarlier={async () => {
+                if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, true, true);
+                else if (archive?.truncated) requestNativeArchive();
+              }}
+              retryFailed={retryFailedNativeHistory}
+              debug={nativeChatDebug} ownCursor={nativeCursor?.next} readOwn={refreshNativeOwnMessage}
               mutate={(action, revision, text) => {void changeNativeOwnMessage(action, revision, text);}}
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
-              {archive} readArchive={(append)=>{void refreshNativeArchive(append);}}
-              text={draft} busy={sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send();}} refresh={()=>{void refreshNativeHistory();}} loadMore={()=>{void refreshNativeHistory(true);}}
+              {archive} readArchive={refreshNativeArchive}
+              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send();}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />
           {/key}
@@ -30124,18 +31160,20 @@
                 {@render avatarTag(s.author)}
                 {@render nameTag(s.author)}
                 <span class="time" title={new Date(s.ts).toLocaleString()}>{fmtTime(s.ts)}</span>
+                {#if s.privateDraft}<span class="muted small">Private draft</span>
+                {:else if s.withdrawn}<span class="muted small" title="Members who received this announcement may still have its original text.">Withdrawn from feed</span>{/if}
                 {#if s.pinned}<span class="status-pinned" title="Pinned to the top of this feed">{@render icoPin()}</span>{/if}
-                {#if s.id && statusEditingId !== s.id}
+                {#if s.id && (statusEditingId !== s.id || (nativeEditingRow && nativeEditingRow.target !== s.target))}
                   <span class="status-actions">
-                    <button class="msg-action" type="button" title="Add reaction" aria-label="Add reaction" onclick={() => toggleStatusReactionPicker(s)}>{@render icoCat()}</button>
-                    {#if s.author === myFp}
+                    {#if !s.privateDraft && !s.withdrawn}<button class="msg-action" type="button" title="Add reaction" aria-label="Add reaction" onclick={() => toggleStatusReactionPicker(s)}>{@render icoCat()}</button>{/if}
+                    {#if ownsAnnouncement(s)}
                       <button class="msg-action" type="button" title="Edit" aria-label="Edit announcement" onclick={() => startStatusEdit(s)}>✎</button>
                     {/if}
                     <button class="msg-action" type="button" title="More actions" aria-label="More actions" onclick={(e) => openMenu(e, statusMenu(s))}>⋯</button>
                   </span>
                 {/if}
               </span>
-              {#if s.id && statusEditingId === s.id}
+              {#if s.id && statusEditingId === s.id && (!nativeEditingRow || nativeEditingRow.target === s.target)}
                 <div class="msg-edit">
                   <textarea
                     bind:this={statusEditEl}
@@ -30154,16 +31192,17 @@
                   {@html renderMessage(s.text, myMentionName)}{#if s.edited}<span class="edited-tag muted" title={"edited " + new Date(s.edited).toLocaleString()}> (edited)</span>{/if}
                 </span>
               {/if}
-              {#if s.reactions.length || (s.id && statusReactionPickerFor === s.id)}
+              {#if !s.privateDraft && !s.withdrawn && (s.reactions.length || (s.id && statusReactionPickerFor === s.id))}
                 <div class="reactions">
                   {#each s.reactions as r (r.emoji)}
                     {@const rcode = customEmojiCode(r.emoji)}
                     <button
                       class="reaction"
-                      class:mine={r.by.includes(myFp)}
-                      title={r.by.map(nameOf).join(", ")}
-                      aria-pressed={r.by.includes(myFp)}
-                      aria-label={`${r.emoji}, ${r.by.length}, ${r.by.includes(myFp) ? "remove your reaction" : "react"}`}
+                      disabled={!!nativeStatusControls[JSON.stringify([s.id,r.emoji])]}
+                      class:mine={r.by.includes(cur?.backend === "text-v2" ? nativeStatusIdentity : myFp)}
+                      title={r.by.map(fp=>nameOf(cur?.backend==="text-v2" ? fp.slice(0,8) : fp)).join(", ")}
+                      aria-pressed={r.by.includes(cur?.backend === "text-v2" ? nativeStatusIdentity : myFp)}
+                      aria-label={`${r.emoji}, ${r.by.length}, ${r.by.includes(cur?.backend === "text-v2" ? nativeStatusIdentity : myFp) ? "remove your reaction" : "react"}`}
                       onclick={() => toggleStatusReaction(s, r.emoji)}
                     >
                       {#if rcode && emojiUrls[rcode]}
@@ -30197,7 +31236,8 @@
                reading it: who is allowed to post to it, and whether it will make a sound. -->
           <h2 class="status-topline">
             <span class="status-title">Announcements</span>
-            {#if canModerate}
+            {#if cur?.backend === "text-v2"}<span class="small muted">Saved on this device</span>{/if}
+            {#if statusModerator}
               <button
                 type="button"
                 class="status-chip"
@@ -30205,9 +31245,9 @@
                 disabled={statusPolicyBusy}
                 title={statusPolicy ? "Members may post here: click to close the feed to the owner and admins" : "Only the owner and admins post here: click to open the feed to every member"}
                 onclick={toggleStatusPolicy}
-              >◈ {statusPolicy ? "anyone may post" : "owner & admins post"}</button>
+              >◈ {statusPolicy ? "anyone may post" : (cur?.backend==="text-v2" ? "founder posts" : "owner & admins post")}</button>
             {:else}
-              <span class="status-chip" class:on={statusPolicy} title="Who may post to this feed">◈ {statusPolicy ? "anyone may post" : "owner & admins post"}</span>
+              <span class="status-chip" class:on={statusPolicy} title="Who may post to this feed">◈ {statusPolicy ? "anyone may post" : (cur?.backend==="text-v2" ? "founder posts" : "owner & admins post")}</span>
             {/if}
             <button
               type="button"
@@ -30222,7 +31262,7 @@
               onclick={toggleStatusCue}
             >♪ {soundOn && statusCueOn ? "news cue on" : "news cue off"}</button>
           </h2>
-          {#if canPostStatus}
+          {#if canPostStatus || nativeComposerGrant}
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <form
               class="composer"
@@ -30243,13 +31283,18 @@
                 />
               </label>
               {@render textEffectButton("announcement", "Announcement text effects")}
-              <textarea bind:this={announcementInputEl} bind:value={statusDraft} rows="1" onselect={() => onTextEffectSelection("announcement")} onpaste={(e) => onComposerPaste("status", e)} placeholder={uploading ? "Uploading…" : dragOver ? "Drop to embed…" : "Write an announcement…"}></textarea>
-              <button type="submit" disabled={uploading}>Post</button>
+              <textarea bind:this={announcementInputEl} bind:value={() => statusDraft, setStatusDraft} rows="1" onselect={() => onTextEffectSelection("announcement")} onpaste={(e) => onComposerPaste("status", e)} placeholder={uploading ? "Uploading…" : dragOver ? "Drop to embed…" : "Write an announcement…"}></textarea>
+              <button type="submit" disabled={uploading}>{nativeComposerGrant && nativeComposerGrant !== nativeStatusGrant ? "Save draft" : "Post"}</button>
             </form>
           {:else}
-            <p class="muted small status-closed">Only the owner and admins post here.</p>
+            <p class="muted small status-closed">{cur?.backend==="text-v2" ? "Only the founder posts here." : "Only the owner and admins post here."}</p>
           {/if}
           <div class="status-board tab-pane" bind:this={statusEl} use:richClicks>
+            {#if detachedAnnouncement}
+              <ul class="status-list">
+                {@render statusCard(detachedAnnouncement)}
+              </ul>
+            {/if}
             {#if pinnedStatuses.length}
               <h3 class="ev-h"><span>Pinned</span></h3>
               <ul class="status-list status-pins">
@@ -30274,7 +31319,7 @@
                   <li class="status-divider" aria-label="New announcements above"><span>NEW</span></li>
                 {/if}
               {/each}
-              {#if !statusFeed.length && !pinnedStatuses.length}
+              {#if !statusFeed.length && !pinnedStatuses.length && !detachedAnnouncement}
                 <li class="muted">No announcements yet.</li>
               {/if}
             </ul>
@@ -30288,7 +31333,7 @@
             ondragleave={() => (dragOver = false)}
             ondrop={onWikiDrop}
           >
-            {#if wikiReviewOpen && canModerate}
+            {#if wikiReviewOpen && wikiModerator}
               <!-- The admin review surface replaces the article area: every pending member
                    edit on this server, oldest first, each diffed against the live page. -->
               <div class="wiki-review">
@@ -30322,7 +31367,7 @@
                           {@render avatarTag(p.author)}
                           {@render nameTag(p.author)}
                           <span class="muted small">submitted {fmtTime(p.ts)}</span>
-                          <span class="wiki-review-deadline">auto-accepts {fmtTime(p.expires_ts)}</span>
+                          <span class="wiki-review-deadline">{p.expires_ts === Number.MAX_SAFE_INTEGER ? "Awaiting review" : "auto-accepts " + fmtTime(p.expires_ts)}</span>
                         </div>
                         <pre class="wiki-diff wiki-review-diff">{#each lines as l}<span class="dl {l.kind}">{l.kind === "add" ? "+" : l.kind === "del" ? "-" : " "} {l.text}
 </span>{/each}</pre>
@@ -30359,7 +31404,7 @@
                   <div class="wiki-head-tools">
                     {#if !wikiRenaming && wikiPages.includes(activeWikiPage)}
                       <button class="ghost small" class:active={showWikiHistory} title="Every revision of this page: who changed what, when; restore any of them" onclick={() => (showWikiHistory ? (showWikiHistory = false) : openWikiHistory())}>history</button>
-                      {#if mayEditWikiStructure(wikiReviewDays, canModerate)}
+                      {#if mayEditWikiStructure(wikiReviewDays, wikiModerator)}
                         <button class="ghost small" title="Rename this page (links to the old name go red; they aren't rewritten)" onclick={startWikiRename}>rename</button>
                         {#if wikiDeleteArmed}
                           <button class="ghost small wiki-del armed" title="This deletes the page for every member" onclick={() => deleteWikiPage(activeWikiPage)}>confirm delete</button>
@@ -30480,7 +31525,7 @@
                     </div>
                     {#if myWikiPendingHere.length}
                       <div class="wiki-pending-note">
-                        ⧗ Your edit is awaiting review: it publishes when an admin approves it, or automatically by {fmtTime(myWikiPendingHere[myWikiPendingHere.length - 1].expires_ts)}.
+                        ⧗ Your edit is awaiting review.{#if myWikiPendingHere[myWikiPendingHere.length - 1].expires_ts !== Number.MAX_SAFE_INTEGER} It publishes automatically by {fmtTime(myWikiPendingHere[myWikiPendingHere.length - 1].expires_ts)} unless reviewed first.{/if}
                       </div>
                     {/if}
                     {#if showWikiToc}
@@ -30534,7 +31579,7 @@
           </div>
         {:else if view === "studio"}
           {#if StudioSurface}
-            <StudioSurface me={myIdentity} server={activeServerId} channel={cur?.active ?? ""} nameOf={nameOfIdentity} colorOf={colorOfIdentity} onnotice={studioNotice} claims={studioClaimScope ? drawClaimSnapshot : null} claimActions={studioClaimActions} patchLibrary={studioPatchLibrary} patchShelves={studioPatchShelves} libraryCount={jamSaved.length} serverName={cur?.name ?? ""} onsavePatch={saveStudioPatch} onsharePatch={shareStudioPatch} audioActions={studioAudioActions} audioState={studioAudioState} onshareScore={shareStudioScore} onsharePixa={shareStudioPixa} onpostPixa={postStudioPixa} onpostScore={postStudioScore} onnavigate={noteStudioNavigation} />
+            <StudioSurface expectedContext={cur?.backend === "text-v2" ? cur.context : undefined} me={myIdentity} server={activeServerId} channel={cur?.active ?? ""} nameOf={nameOfIdentity} colorOf={colorOfIdentity} onnotice={studioNotice} claims={studioClaimScope ? drawClaimSnapshot : null} claimActions={studioClaimActions} patchLibrary={studioPatchLibrary} patchShelves={studioPatchShelves} libraryCount={jamSaved.length} serverName={cur?.name ?? ""} onsavePatch={saveStudioPatch} onsharePatch={shareStudioPatch} audioActions={studioAudioActions} audioState={studioAudioState} onshareScore={shareStudioScore} onsharePixa={shareStudioPixa} onpostPixa={postStudioPixa} onpostScore={postStudioScore} onnavigate={noteStudioNavigation} />
           {:else}
             <h2>Studio</h2>
             <div class="studio-loading wide" role="status" aria-live="polite">
@@ -30554,12 +31599,12 @@
               ondrop={onEventDrop}
               onsubmit={(e) => { e.preventDefault(); createEvent(); }}
             >
-              <div class="text-fx-input-row"><input bind:this={eventTitleEl} bind:value={evTitle} maxlength="120" placeholder="Event title" onselect={() => onTextEffectSelection("event-title")} />{@render textEffectButton("event-title", "Event title effects")}</div>
+              <div class="text-fx-input-row"><input disabled={eventSaving} bind:this={eventTitleEl} bind:value={evTitle} maxlength="120" placeholder="Event title" onselect={() => onTextEffectSelection("event-title")} />{@render textEffectButton("event-title", "Event title effects")}</div>
               <div class="event-times">
-                <label><span class="muted small">Starts</span><input type="datetime-local" bind:value={evStart} /></label>
-                <label><span class="muted small">Ends (optional)</span><input type="datetime-local" bind:value={evEnd} /></label>
+                <label><span class="muted small">Starts</span><input disabled={eventSaving} type="datetime-local" bind:value={evStart} /></label>
+                <label><span class="muted small">Ends (optional)</span><input disabled={eventSaving} type="datetime-local" bind:value={evEnd} /></label>
               </div>
-              <div class="text-fx-input-row"><textarea bind:this={eventBodyEl} bind:value={evBody} rows="2" maxlength="1024" placeholder="Details (optional)" onselect={() => onTextEffectSelection("event-body")}></textarea>{@render textEffectButton("event-body", "Event detail effects")}</div>
+              <div class="text-fx-input-row"><textarea disabled={eventSaving} bind:this={eventBodyEl} bind:value={evBody} rows="2" maxlength="1024" placeholder="Details (optional)" onselect={() => onTextEffectSelection("event-body")}></textarea>{@render textEffectButton("event-body", "Event detail effects")}</div>
               <div class="ev-image-row">
                 {#if evImage}
                   <span class="ev-image-pick">
@@ -30583,7 +31628,7 @@
                   <span class="muted small">Shown on the event and on every link to it.</span>
                 {/if}
               </div>
-              <button disabled={!evTitle.trim() || !evStart}>Create event</button>
+              <button disabled={eventSaving || !evTitle.trim() || !evStart}>Create event</button>
             </form>
             <h3 class="ev-h"><span>Upcoming: {upcomingEvents.length}</span></h3>
             <ul class="event-list" use:richClicks>
@@ -30598,11 +31643,11 @@
                   {#if e.image && preparedMedia(e.image)}
                     <img class="ev-poster" src={preparedMedia(e.image)} alt={`Poster for ${plainSummary(e.title, 100)}`} />
                   {/if}
-                  {#if e.author === myFp || canModerate}
-                    {#if confirmDeleteEventId === e.id}
-                      <button class="ghost small danger-btn" onclick={() => deleteEvent(e.id)}>Confirm</button>
+                  {#if canDeleteEvent(e)}
+                    {#if confirmDeleteEventId === eventDeleteKey(e)}
+                      <button class="ghost small danger-btn" onclick={() => deleteEvent(e)}>Confirm</button>
                     {:else}
-                      <button class="ghost small danger-btn" onclick={() => (confirmDeleteEventId = e.id)}>Delete</button>
+                      <button class="ghost small danger-btn" onclick={() => (confirmDeleteEventId = eventDeleteKey(e))}>Delete</button>
                     {/if}
                   {/if}
                 </li>
@@ -30621,11 +31666,11 @@
                       {#if e.body}<div class="ev-body">{@html renderMessage(e.body, "")}</div>{/if}
                       <div class="ev-meta">by {@render nameTag(e.author)}</div>
                     </div>
-                    {#if e.author === myFp || canModerate}
-                      {#if confirmDeleteEventId === e.id}
-                        <button class="ghost small danger-btn" onclick={() => deleteEvent(e.id)}>Confirm</button>
+                    {#if canDeleteEvent(e)}
+                      {#if confirmDeleteEventId === eventDeleteKey(e)}
+                        <button class="ghost small danger-btn" onclick={() => deleteEvent(e)}>Confirm</button>
                       {:else}
-                        <button class="ghost small danger-btn" onclick={() => (confirmDeleteEventId = e.id)}>Delete</button>
+                        <button class="ghost small danger-btn" onclick={() => (confirmDeleteEventId = eventDeleteKey(e))}>Delete</button>
                       {/if}
                     {/if}
                   </li>
@@ -30922,15 +31967,25 @@
           {#if !snapshot || snapshot.loading}
             <p class="muted small" role="status">Loading members…</p>
           {:else if snapshot.failure}
-            <p class="muted small" role="status">{snapshot.failure}</p>
+            <p class="muted small" role="status">{nativeChatDebug ? snapshot.failure : "Waiting for the member list…"}</p>
           {:else if snapshot.pendingRemoval}
-            {@const admission = snapshot.pendingRemoval}
-            <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(admission)}>Finish member removal</button>
+            <p class="muted small" role="status">Updating members…</p>
+            {#if nativeChatDebug && nativeRemovalDetail}<p class="muted small">{nativeRemovalDetail}</p>{/if}
           {:else}
+            {#if nativeRemovalNotice}<p class="muted small" role="status">{nativeRemovalNotice}</p>
+              {#if nativeChatDebug && nativeRemovalDetail}<p class="muted small">{nativeRemovalDetail}</p>{/if}
+            {/if}
             <ul>
               {#each snapshot.members as member (member.admission)}
-                <li>
-                  <span title={member.identity}>{member.fingerprint}{member.you ? " (you)" : ""}{member.founder ? " · Founder" : ""}</span>
+                {@const memberName = member.you && cur.displayName ? cur.displayName : member.fingerprint}
+                <li class="member-row" class:is-you={member.you}>
+                  <span class="member-link" title={member.identity}>
+                    <span class="member-face" class:is-you={member.you}>
+                      <span class="avatar fallback">{monogram(memberName)}</span>
+                      {#if member.founder}<span class="role-crown owner" title="Founder">{@render icoCrown()}</span>{/if}
+                    </span>
+                    <span class="member-name">{memberName}{member.you ? " (you)" : ""}</span>
+                  </span>
                   {#if snapshot.canRemove && !member.founder}
                     {#if confirmNativeRemoval === member.admission}
                       <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member.admission)}>Confirm removal</button>
@@ -30942,7 +31997,7 @@
                 </li>
               {/each}
             </ul>
-            {#if snapshot.members.some((member) => member.you && member.founder)
+            {#if nativeChatDebug && snapshot.members.some((member) => member.you && member.founder)
               && cur.context && activeServerId !== null && canUseNativeMemberControls()}
               {#key `${activeServerId}:${cur.context}:${cur.active}:${chatLedgerMount}`}
                 <NativeTextAudit server={activeServerId} channel={cur.active} context={cur.context}
@@ -30977,7 +32032,7 @@
               {/key}
             {/if}
           {/if}
-          <button type="button" class="ghost small" disabled={snapshot?.loading || !!removingNativeAdmission} onclick={() => { if (activeServerId !== null) void refreshNativeMembers(activeServerId, viewGeneration); }}>Refresh members</button>
+          {#if nativeChatDebug}<button type="button" class="ghost small" disabled={snapshot?.loading || !!removingNativeAdmission} onclick={() => { if (activeServerId !== null) void refreshNativeMembers(activeServerId, viewGeneration); }}>Refresh members</button>{/if}
         </aside>
       {:else if !dmHome && cur && !cur.isDm && membersOpen && view !== "studio" && cur.backend !== "text-v2"}
         <aside class="members-col" aria-label="Members">
@@ -31013,7 +32068,7 @@
 
     <footer class="statusbar">
       <span class="seg"><span class="sb-dot"></span><span class="ok-t">node online</span></span>
-      {#if cur && !dmHome && !inboxView}
+      {#if cur && cur.backend !== "text-v2" && !dmHome && !inboxView}
         <span class="seg">claimed paths <span><span class="ok-t">{Math.max(onlineCount - 1, 0)}</span>/{Math.max(members - 1, 0)}</span></span>
       {/if}
       <button class="seg sb-lock" title="Lock now (Ctrl+L): clears everything on screen and asks for your passphrase again. The node stays online." onclick={() => lockScreen()}>
@@ -32065,7 +33120,7 @@
 
           <div class="sp-icons">
             {#each spacePlaced as it (it.s.id)}
-              {@const online = spaceOnlineCounts[it.s.id] ?? 1}
+              {@const online = it.s.backend === "text-v2" ? 0 : spaceOnlineCounts[it.s.id] ?? 1}
               {@const mentions = spaceMentionCounts[it.s.id] ?? 0}
               {@const voice = spaceVoiceCount(it.s.id)}
               {@const recent = it.s.unread.length > 0 || (spaceActivityAt[it.s.id] ?? 0) > nowTick - 5 * 60_000}
@@ -32081,7 +33136,7 @@
                 class:sp-search-dim={!!spaceSearch && !spaceSearchMatches.some((s) => s.id === it.s.id)}
                 style={`left:${spaceVw / 2 + it.x}px; top:${spaceVh / 2 + it.y}px; --sp-s:${it.scale.toFixed(3)}; --sp-delay:${-((it.s.id % 13) * 0.17).toFixed(2)}s;${spaceAccents[it.s.id] ? ` --sp-a:${spaceAccents[it.s.id]};` : ""}`}
                 data-name={it.s.name}
-                title={`${it.s.name} · ${online} claimed path${online === 1 ? "" : "s"} here${mentions ? ` · ${mentions} mention${mentions === 1 ? "" : "s"}` : ""}${voice ? ` · ${voice} in voice` : ""}${heralds ? ` · ${heralds} unread announcement${heralds === 1 ? "" : "s"}` : ""}`}
+                title={it.s.backend === "text-v2" ? it.s.name : `${it.s.name} · ${online} claimed path${online === 1 ? "" : "s"} here${mentions ? ` · ${mentions} mention${mentions === 1 ? "" : "s"}` : ""}${voice ? ` · ${voice} in voice` : ""}${heralds ? ` · ${heralds} unread announcement${heralds === 1 ? "" : "s"}` : ""}`}
                 onpointerdown={(e) => onSpaceServerDown(e, it.s.id)}
                 onclick={() => spaceIconClick(it.s.id)}
                 onmouseenter={() => (spaceHeraldHover = it.s.id)}
@@ -33430,6 +34485,7 @@
     {/if}
 
     {#if showServerSettings}
+      {@const native = cur?.backend === "text-v2"}
       <div class="stx" role="dialog" aria-label="Server settings">
         <div class="stx-nav-zone">
           <nav class="stx-nav">
@@ -33439,29 +34495,79 @@
               {:else}
                 <span class="avatar fallback">{monogram(cur?.name ?? "")}</span>
               {/if}
-              <span class="srv-meta"><b>{cur?.name ?? ""}</b> <span class="role-badge {myRole}">{myRole}</span></span>
+              <span class="srv-meta"><b>{cur?.name ?? ""}</b>
+                {#if !native}<span class="role-badge {myRole}">{myRole}</span>
+                {:else if nativeSettingsSelf}<span class="role-badge" class:owner={nativeSettingsSelf.founder}>{nativeSettingsSelf.founder ? "Founder" : "Member"}</span>{/if}
+              </span>
             </div>
             <label class="stx-search">
               <input bind:value={setSearch} placeholder="Search settings" />
             </label>
             {#each ["Overview", "People", "Content", "Voice", "Danger"] as cat (cat)}
-              {@const pages = filterPages(SRV_SET_PAGES, setSearch).filter((p) => p.cat === cat)}
+              {@const pages = filterPages(native ? nativeSettingsPages : SRV_SET_PAGES, setSearch).filter((p) => p.cat === cat)}
               {#if pages.length}
                 <div class="stx-cat">{cat}</div>
                 {#each pages as p (p.id)}
-                  <button type="button" class="stx-item" class:active={serverSettingsPage === p.id} class:danger={p.danger} onclick={() => (serverSettingsPage = p.id)}>{p.label}</button>
+                  <button type="button" class="stx-item" class:active={serverSettingsPage === p.id} class:danger={p.danger} onclick={() => selectServerSettingsPage(p.id)}>{p.label}</button>
                 {/each}
               {/if}
             {/each}
             <div class="stx-foot">
-              <span>{roster.length} MEMBERS</span>
-              {#if canModerate}<span>YOU CAN MODERATE</span>{/if}
+              {#if !native || nativeSettingsRoster}
+                {@const count = native ? nativeSettingsRoster?.members.length : roster.length}
+                <span>{count} {count === 1 ? "MEMBER" : "MEMBERS"}</span>
+              {/if}
+              {#if !native && canModerate}<span>YOU CAN MODERATE</span>{/if}
             </div>
           </nav>
         </div>
         <div class="stx-content-zone">
           <div class="stx-content">
-            {#if serverSettingsPage === "overview"}
+            {#if native}
+              {#if cur?.context === nativeSettingsContext && !nativeSelectedRemoved}
+                {#if serverSettingsPage === "invites"}
+                  <h1>Invites</h1>
+                  {#if nativeSettingsSelf?.founder}
+                    <section class="set-section">
+                      <button class="ghost small" disabled={mintingInvite} onclick={generateInvite}>Create invitation</button>
+                      {#if nativeSettingsInvite}
+                        <label>Single-use invitation <input readonly value={nativeSettingsInvite} onfocus={(event) => event.currentTarget.select()} /></label>
+                      {/if}
+                      {#if nativeInviteError}<p class="muted" role="status">{nativeInviteError}</p>{/if}
+                    </section>
+                  {:else if nativeSettingsRoster}<p class="muted">Only the founder can create invitations.</p>
+                  {:else if nativeSettingsSnapshot?.pendingRemoval}<p class="muted">A member removal is in progress.</p>
+                  {:else}<p class="muted" role="status">Waiting for the member list…</p>{/if}
+                {:else if serverSettingsPage === "members"}
+                  <h1>Members</h1>
+                  <section class="set-section">
+                    {#if nativeSettingsRoster}
+                      <ul class="member-list">
+                        {#each nativeSettingsRoster.members as member (member.admission)}
+                          <li class="member-row">
+                            <span class="member-name">{member.you ? (cur?.displayName || member.fingerprint) + " (you)" : member.fingerprint}</span>
+                            {#if member.founder}<span class="role-badge owner">Founder</span>{/if}
+                          </li>
+                        {/each}
+                      </ul>
+                    {:else if nativeSettingsSnapshot?.pendingRemoval}
+                      <p class="muted small" role="status">Updating members…</p>
+                      {#if nativeChatDebug && nativeRemovalDetail}<p class="muted small">{nativeRemovalDetail}</p>{/if}
+                    {:else}<p class="muted" role="status">{nativeChatDebug && nativeSettingsSnapshot?.failure ? nativeSettingsSnapshot.failure : "Waiting for the member list…"}</p>{/if}
+                  </section>
+                {:else if serverSettingsPage === "leave"}
+                  <h1>Leave Server</h1>
+                  <section class="set-section danger">
+                    <button class="ghost leave" onclick={() => { const id = activeServerId; if (id !== null) { closeServerSettings(); void requestLeave(id); } }}>Leave this server</button>
+                  </section>
+                {:else}
+                  <h1>Overview</h1>
+                  <section class="set-section"><h3>{cur?.name}</h3>
+                    <label class="toggle"><input type="checkbox" bind:checked={nativeChatDebug} /><span>Chat debug details</span></label>
+                  </section>
+                {/if}
+              {/if}
+            {:else if serverSettingsPage === "overview"}
               <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // OVERVIEW</div>
               <h1>Overview</h1>
               <section class="set-section">
@@ -34114,7 +35220,7 @@
               {@render liveryPreview("settings")}
             </aside>
           {/if}
-          <button type="button" class="stx-esc" onclick={() => (showServerSettings = false)} title="Close (Esc)">
+          <button type="button" class="stx-esc" onclick={closeServerSettings} title="Close (Esc)">
             <span class="stx-esc-ring">✕</span>
             <span>ESC</span>
           </button>
@@ -34205,12 +35311,12 @@
                 {:else if !fileInfoPreview}
                   <p class="muted small">Loading preview…</p>
                 {:else if previewKind === "image"}
-                  <img src={fileInfoPreview} alt={fileInfo.name} onerror={() => (fileInfoPreviewError = true)} />
+                  <img src={fileInfoPreview} alt={fileInfo.name} onload={filePreviewLoaded} onerror={() => (fileInfoPreviewError = true)} />
                 {:else if previewKind === "video"}
                   <!-- svelte-ignore a11y_media_has_caption -->
-                  <video controls src={fileInfoPreview} onerror={() => (fileInfoPreviewError = true)}></video>
+                  <video controls src={fileInfoPreview} onloadeddata={filePreviewLoaded} onerror={() => (fileInfoPreviewError = true)}></video>
                 {:else if previewKind === "audio"}
-                  <audio controls src={fileInfoPreview} onerror={() => (fileInfoPreviewError = true)}></audio>
+                  <audio controls src={fileInfoPreview} onloadeddata={filePreviewLoaded} onerror={() => (fileInfoPreviewError = true)}></audio>
                 {/if}
               </div>
             {/if}
@@ -34284,7 +35390,7 @@
                 {:else if fileInfoAvail}
                   <span class="avail yes">● Cached here; checked when opened</span>
                 {:else}
-                  <span class="avail no">○ {hasPeers ? "Remote copy unconfirmed; a fetch can be attempted" : "Not cached; no connected provider"}</span>
+                  <span class="avail no">○ {cur?.backend === "text-v2" ? "Not cached here" : hasPeers ? "Remote copy unconfirmed; a fetch can be attempted" : "Not cached; no connected provider"}</span>
                 {/if}
               </dd>
               <dt>Kept copy</dt>
@@ -34310,12 +35416,13 @@
               <dd>{fileInfo.mime || "unknown"}</dd>
               <dt>Folder</dt>
               <dd>{fileInfo.path === "" ? "(root)" : fileInfo.path}</dd>
-              <dt>Circulates until</dt>
+              <dt>{cur?.backend === "text-v2" ? "Listing expiry" : "Circulates until"}</dt>
               <dd>
                 <span class="expiry {fileInfoExpiry.kind}">
                   {#if fileInfoExpiry.kind === "pinned"}📌{/if}{fileInfoExpiry.text}
                 </span>
               </dd>
+              {#if cur?.backend !== "text-v2"}
               <dt>Used in</dt>
               <dd>
                 {#if fileInfoUsage === null}
@@ -34339,13 +35446,16 @@
                   </span>
                 {/if}
               </dd>
+              {/if}
               <dt>Address</dt>
               <dd class="cid" title={fileInfo.cid}>{fileInfo.cid.slice(0, 16)}…</dd>
             </dl>
+            {#if cur?.backend !== "text-v2"}
             <p class="muted small expiry-note">
               Expiry only stops the file being <strong>auto-circulated</strong> to members. Nothing is deleted from
               anyone's device, and the file stays fetchable by address for as long as any member still holds it.
             </p>
+            {/if}
 
             {#if activeServerId !== null && downloads[dlKey(activeServerId, fileInfo.cid)] && downloads[dlKey(activeServerId, fileInfo.cid)].status !== "done" && downloads[dlKey(activeServerId, fileInfo.cid)].status !== "failed"}
               {@const di = downloads[dlKey(activeServerId, fileInfo.cid)]}
@@ -34373,12 +35483,12 @@
                   class="ghost"
                   disabled={fileInfoExpiryBusy}
                   onclick={toggleNeverExpires}
-                  title={neverExpires ? "Give this listing a fresh 30-day circulation window" : "Keep this listing in circulation for everyone with no end date. Devices can still drop it from their cache; use Keep to hold a copy here."}
+                  title={cur?.backend === "text-v2" ? "Change the expiry date recorded on this listing" : neverExpires ? "Give this listing a fresh 30-day circulation window" : "Keep this listing in circulation for everyone with no end date. Devices can still drop it from their cache; use Keep to hold a copy here."}
                 >
                   {fileInfoExpiryBusy ? "Saving…" : neverExpires ? "Restore 30-day expiry" : "♾ Never expires"}
                 </button>
               {/if}
-              {#if myRole === "owner" || myRole === "admin"}
+              {#if canManageFileListings}
                 {#if confirmDeleteCid === fileInfo.cid}
                   <button class="danger-btn" disabled={fileInfoBusy} onclick={() => fileInfo && removeFile(fileInfo)}>
                     {fileInfoBusy ? "Deleting…" : "Confirm delete"}
@@ -34389,7 +35499,7 @@
                 {/if}
               {/if}
             </div>
-            {#if myRole === "owner" || myRole === "admin"}
+            {#if canManageFileListings}
               <p class="muted small">Deleting unlists the file for everyone. Members who already downloaded it keep their copy.</p>
             {/if}
           </div>

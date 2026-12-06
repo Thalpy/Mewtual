@@ -121,6 +121,8 @@ export function retainNativeTextIntent(current: NativeTextIntents, intent: Nativ
   const validated = decodeNativeTextIntents({ [intent.token]: intent }, 4)[intent.token];
   const validatedCurrent = decodeNativeTextIntents(current, 4);
   const existing = validatedCurrent[intent.token];
+  if (!existing && Object.keys(validatedCurrent).length >= MAX_NATIVE_TEXT_INTENTS)
+    throw new Error("There are 16 chat changes waiting to be saved. Your draft is still here.");
   if (existing && JSON.stringify(existing) !== JSON.stringify(validated)) throw new Error("This message token already belongs to a different request.");
   return decodeNativeTextIntents({ ...validatedCurrent, [intent.token]: validated }, 4);
 }

@@ -25,7 +25,7 @@ pub use v2::{
     ClosedV2JoinedNode, CompletedV2JoinCandidate, NativeV2JoinKeyEntry, NativeV2RejoinFailure,
     NativeV2RejoinInputs, PreparedV2JoinRequest, PreparedV2JoinedAdd, PreparedV2JoinedEviction,
     PreparedV2JoinedMembership, PreparedV2JoinedPrefix, RecoveredV2JoinedOutcome,
-    RecoveredV2PendingJoinSource, RetiredV2JoinedAdd, RetiredV2JoinedEviction,
+    RecoveredV2PendingJoinSource, RetiredV2JoinedAdd, RetiredV2JoinedEviction, RouteContactRoster,
     SealedV2JoinedOutcome, SealedV2PendingJoinSource, SelectedRejoinRemoval, V2AdmissionStepData,
     V2FirstAddProofData, V2FirstJoinDeliveryData, V2JoinRequestPacketData, V2JoinResponseData,
     V2JoinResponsePacketData, V2JoinedRuntimeInputs, V2MemberAddFrameData, V2MemberAddRequestData,

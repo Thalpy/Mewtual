@@ -32,6 +32,8 @@ function app(files: ReturnType<typeof entry>[], listed: string[] = []) {
     let activeServerId = 1, viewGeneration = 1, locked = false, savedCheckVisit = 3;
     let savedFiles = { state: "ok", files: filesValue }, savedFileChecks = {}, savedFilesChecking = null;
     let savedFileBusy = {}, replaceOlder = false, savedCids = new Set(filesValue.map((f) => f.cid));
+    let cur = { backend: "legacy", context: "" };
+    const nativeWikiRequest = (_server, send) => send(cur.context);
     const REPLACE_OLDER_KEY = "catcoms.saves.replaceOlder";
     const store = new Map();
     const localStorage = { getItem: (k) => store.has(k) ? store.get(k) : null, setItem: (k, v) => store.set(k, String(v)),
@@ -54,7 +56,8 @@ function app(files: ReturnType<typeof entry>[], listed: string[] = []) {
       check: checkSavedListRows, checkFor: savedFileCheckFor, act: runSavedListAction, reveal: revealSavedListRow,
       reset: resetSavedList, mark: markSavedCards, readPref: readReplaceOlder, setPref: setReplaceOlder,
       visit() { savedCheckVisit++; }, lock() { locked = true; viewGeneration++; },
-      server(value) { activeServerId = value; viewGeneration++; },
+      server(value) { activeServerId = value; viewGeneration++; savedFileBusy = {}; },
+      native(context) { cur = { backend: "text-v2", context }; },
       list(value) { savedFiles = value; }, saved(value) { savedCids = value; },
       state: () => ({ refreshes, savedFileChecks, savedFileBusy, replaceOlder, store }) };
   `)(files, listed, savedFileCheckKey, checkedSavedFileChecks, replaceOlderFrom, SAVED_MARK_LABEL, SAVED_MARK_TITLE);
@@ -205,6 +208,30 @@ test("a check answered after the view changed claims nothing, and an unreadable 
   v.lock();
   await v.check();
   assert.equal(v.calls.length, 0);
+});
+
+test("V2 Clear uses the original context and a late response cannot release a reopened row", async () => {
+  const a = entry(1), t = app([a]);
+  const clear = { kind: "forget", label: "Clear", disabled: false };
+  const replies: Array<() => void> = [];
+  t.replies.set("forget_saved_file", () => new Promise<void>(resolve => replies.push(resolve)));
+  t.native("first");
+  const first = t.act(a, clear);
+  await t.act(a, clear);
+  t.server(2);
+  t.server(1);
+  t.native("reopened");
+  const reopened = t.act(a, clear);
+  assert.deepEqual(t.calls.map(([, args]: [string, {expectedContext: string}]) => args.expectedContext),
+    ["first", "reopened"]);
+  replies[0]();
+  await first;
+  assert.equal(t.state().savedFileBusy[a.id], true);
+  assert.equal(t.state().refreshes, 0);
+  replies[1]();
+  await reopened;
+  assert.deepEqual(t.state().savedFileBusy, {});
+  assert.equal(t.state().refreshes, 1);
 });
 
 test("Clear forgets the entry by its ID only and refreshes; Save again is the ordinary save", async () => {

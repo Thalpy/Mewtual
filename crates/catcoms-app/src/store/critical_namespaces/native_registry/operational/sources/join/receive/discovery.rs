@@ -4,6 +4,9 @@
 use super::dependencies::{ReplyPayment, ScopeAuthority};
 use super::history_discovery::HistoryContactScope;
 use super::*;
+use crate::store::persistence::v2_member_transport::founder_history::workspace_files::{
+    FilePeer, PageRate,
+};
 use catcoms_net::{
     NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatMemberDependencyIncoming,
     NativeChatMemberDependencyRequests,
@@ -24,6 +27,10 @@ type DiscoveryRefusal = V2MemberSaveRefusal;
 pub(in crate::store) struct PassiveHistoryPeers {
     entries: [Option<PassiveHistoryEntry>; PASSIVE_DISCOVERY_PEERS],
     founder_outbox: Option<PassiveHistoryEntry>,
+    // A cold row can lack its historical founder transport pin. The current
+    // signed genesis holder can still exchange workspace traffic on its own
+    // live connection. Archive, copy and governing lookups never see this slot.
+    workspace_founder: Option<PassiveHistoryEntry>,
 }
 
 impl Default for PassiveHistoryPeers {
@@ -31,6 +38,7 @@ impl Default for PassiveHistoryPeers {
         Self {
             entries: std::array::from_fn(|_| None),
             founder_outbox: None,
+            workspace_founder: None,
         }
     }
 }
@@ -48,19 +56,45 @@ impl Drop for PassiveHistoryEntry {
 }
 
 struct PassiveHistoryGrant {
+    copy_generation: Arc<()>,
+    pages: Mutex<PageRate>,
+    studio_pages: Mutex<PageRate>,
+    copy_pages: Mutex<PageRate>,
     remote: DiscoveredV2Member,
     local: V2MemberPublicationObservation,
     connection: ConnectionLease,
     original: Arc<PassiveDiscoverySession>,
+    // Valid only while this exact mounted row has no historical Noise pin.
+    // Acquiring a pin retires the provisional grant before the next fresh proof.
+    absent_pin: Option<Weak<OnceLock<PeerId>>>,
     active: AtomicBool,
 }
 
 catcoms_rt::redacted_debug! { PassiveHistoryGrant; }
 
+impl FilePeer for PassiveHistoryGrant {
+    fn remote(&self) -> &DiscoveredV2Member {
+        &self.remote
+    }
+    fn copy_pages(&self) -> &Mutex<PageRate> {
+        &self.copy_pages
+    }
+    fn studio_pages(&self) -> &Mutex<PageRate> {
+        &self.studio_pages
+    }
+    fn pages(&self) -> &Mutex<PageRate> {
+        &self.pages
+    }
+}
+
 #[async_trait::async_trait]
 impl RequestAuthority for PassiveHistoryGrant {
     fn authorized(&self) -> bool {
         self.active.load(Ordering::SeqCst)
+            && self
+                .absent_pin
+                .as_ref()
+                .is_none_or(|pin| pin.upgrade().is_some_and(|pin| pin.get().is_none()))
             && self.connection.is_live()
             && self.local.is_current_cached()
             && self.remote.is_live_cached()
@@ -134,6 +168,13 @@ pub struct NativeTextJoinedDiscovery {
 }
 
 impl NativeTextJoinedDiscovery {
+    pub(super) fn for_file_row(&self, row: &NativeTextJoinedRowSelection) -> bool {
+        self.original.authorized() && self.original.row.ptr_eq(&Arc::downgrade(&row.original))
+    }
+    pub(super) fn file_authority(&self) -> Arc<dyn RequestAuthority> {
+        self.original.clone()
+    }
+
     pub fn next_connected_after(&self, peer: Option<PeerId>) -> Option<PeerId> {
         self.original
             .authorized()
@@ -378,6 +419,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         }))
     }
 
+    /// Reports the first outbound confirmation on this exact grant. Its remote
+    /// endpoint installed the requester before answering, so the caller may
+    /// wake delayed document replay. Routine refreshes retain their original grant.
     pub fn accept_discovery_reply(
         self,
         selection: &NativeTextJoinedRowSelection,
@@ -385,7 +429,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         reply: NativeTextJoinedDiscoveryReply,
         caller: &RequestCancellation,
         now_ms: u64,
-    ) -> Result<(), DiscoveryRefusal> {
+    ) -> Result<bool, DiscoveryRefusal> {
         let query = &reply.query;
         session.require_row(selection)?;
         if !Arc::ptr_eq(&query.discovery, &session.original)
@@ -416,15 +460,19 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         })?;
         // The exact received reply passed the final physical check. An
         // incoming probe alone cannot postpone a confirmation of our own.
-        if let Ok(mut peers) = selection.original.passive_history_peers.try_lock() {
-            peers.note_outbound_confirmation(
-                &session.original,
-                query.route.provider,
-                &query.connection,
-                now_ms,
-            );
-        }
-        Ok(())
+        let first = selection
+            .original
+            .passive_history_peers
+            .try_lock()
+            .is_ok_and(|mut peers| {
+                peers.note_outbound_confirmation(
+                    &session.original,
+                    query.route.provider,
+                    &query.connection,
+                    now_ms,
+                )
+            });
+        Ok(first)
     }
 
     pub fn serve_discovery_probe(
@@ -552,15 +600,9 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .map_err(|_| DiscoveryRefusal::Stale)?;
         let spec = selected.admission_data().spec();
         let founder = self.founder.or(self.founder_hint.get().copied());
-        let matches_founder_peer = founder == Some(peer);
         let matches_founder_admission = spec.subject == profile.founder
             && matches!(spec.origin, AdmissionOrigin::Founder { creation } if creation == profile.creation);
-        if matches_founder_peer != matches_founder_admission {
-            // A missing pinned peer hint disables only this automatic
-            // founder route. A card cannot replace the original route, and
-            // its founder Admission cannot become a generic passive peer.
-            return Err(DiscoveryRefusal::Stale);
-        }
+        let kind = DiscoveryHolder::from_proof(founder, peer, matches_founder_admission)?;
         let explicit = selection
             .original
             .governing_peers
@@ -580,14 +622,44 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .map_err(|_| DiscoveryRefusal::Busy)?
             .install(
                 PassiveHistoryGrant {
+                    copy_generation: Arc::new(()),
+                    pages: Mutex::default(),
+                    studio_pages: Mutex::default(),
+                    copy_pages: Mutex::default(),
                     remote,
                     local,
                     connection,
                     original: session.original.clone(),
+                    absent_pin: (kind == DiscoveryHolder::WorkspaceFounder)
+                        .then(|| Arc::downgrade(self.founder_hint)),
                     active: AtomicBool::new(true),
                 },
-                matches_founder_admission,
+                kind,
             )
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DiscoveryHolder {
+    Ordinary,
+    PinnedFounder,
+    WorkspaceFounder,
+}
+
+impl DiscoveryHolder {
+    /// The genesis admission was verified against this exact MLS profile and
+    /// creation. It never enters the ordinary archive slots or replaces a pin.
+    fn from_proof(
+        pin: Option<PeerId>,
+        peer: PeerId,
+        genesis: bool,
+    ) -> Result<Self, DiscoveryRefusal> {
+        match (pin, genesis) {
+            (None, true) => Ok(Self::WorkspaceFounder),
+            (Some(expected), true) if expected == peer => Ok(Self::PinnedFounder),
+            (expected, false) if expected != Some(peer) => Ok(Self::Ordinary),
+            _ => Err(DiscoveryRefusal::Stale),
+        }
     }
 }
 
@@ -595,7 +667,7 @@ impl PassiveHistoryPeers {
     fn install(
         &mut self,
         authority: PassiveHistoryGrant,
-        founder_outbox: bool,
+        kind: DiscoveryHolder,
     ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         if !authority.authorized() {
@@ -604,7 +676,12 @@ impl PassiveHistoryPeers {
         self.prune();
         let peer = authority.remote.peer_data();
         let admission = authority.remote.admission_data();
-        for original in self.entries.iter().chain([&self.founder_outbox]).flatten() {
+        for original in self
+            .entries
+            .iter()
+            .chain([&self.founder_outbox, &self.workspace_founder])
+            .flatten()
+        {
             let old = &original.authority;
             if old.remote.peer_data() == peer || old.remote.admission_data() == admission {
                 // An exact repeat leaves the original grant and all existing
@@ -619,12 +696,16 @@ impl PassiveHistoryPeers {
                 };
             }
         }
-        let slot = if founder_outbox {
-            self.founder_outbox
+        let slot = match kind {
+            DiscoveryHolder::Ordinary => self.entries.iter_mut().find(|slot| slot.is_none()),
+            DiscoveryHolder::PinnedFounder => self
+                .founder_outbox
                 .is_none()
-                .then_some(&mut self.founder_outbox)
-        } else {
-            self.entries.iter_mut().find(|slot| slot.is_none())
+                .then_some(&mut self.founder_outbox),
+            DiscoveryHolder::WorkspaceFounder => self
+                .workspace_founder
+                .is_none()
+                .then_some(&mut self.workspace_founder),
         }
         .ok_or(Refusal::Busy)?;
         let lifetime = authority.original.life.clone();
@@ -644,19 +725,23 @@ impl PassiveHistoryPeers {
         peer: PeerId,
         connection: &ConnectionLease,
         now_ms: u64,
-    ) {
+    ) -> bool {
         if let Some(entry) = self
             .entries
             .iter_mut()
-            .chain([&mut self.founder_outbox])
+            .chain([&mut self.founder_outbox, &mut self.workspace_founder])
             .flatten()
             .find(|entry| {
                 entry.matches_session_peer(session, peer)
                     && entry.authority.connection.is_same(connection)
             })
         {
-            entry.last_outbound_confirmation_ms = Some(now_ms);
+            return entry
+                .last_outbound_confirmation_ms
+                .replace(now_ms)
+                .is_none();
         }
+        false
     }
 
     fn has_recent_outbound_confirmation(
@@ -667,7 +752,7 @@ impl PassiveHistoryPeers {
     ) -> bool {
         self.entries
             .iter()
-            .chain([&self.founder_outbox])
+            .chain([&self.founder_outbox, &self.workspace_founder])
             .flatten()
             .any(|entry| {
                 entry.matches_session_peer(session, peer)
@@ -678,6 +763,45 @@ impl PassiveHistoryPeers {
             })
     }
 
+    pub(super) fn workspace_contact(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+    ) -> Option<Arc<dyn RequestAuthority>> {
+        // A cold subscription can predate its founder hint. The founder must
+        // still have proved the exact current carrier, like every ordinary peer.
+        self.entries
+            .iter()
+            .chain([&self.founder_outbox, &self.workspace_founder])
+            .flatten()
+            .find_map(|entry| {
+                let grant = &entry.authority;
+                (grant.remote.peer_data() == peer
+                    && grant.connection.is_same(connection)
+                    && grant.authorized())
+                .then(|| grant.clone() as Arc<dyn RequestAuthority>)
+            })
+    }
+    /// File bytes require the live signed Discovery proof even on a manually approved route.
+    pub(super) fn file_holder(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+        replay: &ReplayMath,
+    ) -> Option<(OwnerBodyId, RequestCancellation, Arc<dyn FilePeer>)> {
+        self.entries
+            .iter()
+            .chain([&self.founder_outbox])
+            .flatten()
+            .find_map(|entry| {
+                let (admission, signal) = entry.approves(peer, connection, replay)?;
+                Some((
+                    admission,
+                    signal,
+                    entry.authority.clone() as Arc<dyn FilePeer>,
+                ))
+            })
+    }
     pub(in crate::store) fn approved(
         &self,
         peer: PeerId,
@@ -706,6 +830,45 @@ impl PassiveHistoryPeers {
         (!grant.signal.is_cancelled()).then(|| grant.authority.remote.peer_data())
     }
 
+    pub(in crate::store) fn copy_holders(&self) -> Vec<crate::store::NativeTextCopyHolder> {
+        self.entries
+            .iter()
+            .chain([&self.founder_outbox])
+            .flatten()
+            .filter(|entry| !entry.signal.is_cancelled())
+            .map(|entry| {
+                crate::store::NativeTextCopyHolder::current(
+                    entry.authority.remote.peer_data(),
+                    *entry.authority.remote.admission_data().as_bytes(),
+                    &entry.authority.copy_generation,
+                )
+            })
+            .collect()
+    }
+
+    pub(super) fn copy_grant(
+        &self,
+        selected: &crate::store::NativeTextCopyHolder,
+        connection: &ConnectionLease,
+        replay: &ReplayMath,
+    ) -> Option<Arc<dyn FilePeer>> {
+        self.entries
+            .iter()
+            .chain([&self.founder_outbox])
+            .flatten()
+            .find_map(|entry| {
+                let (admission, _) = entry.approves(selected.peer, connection, replay)?;
+                let actual = crate::store::NativeTextCopyHolder::current(
+                    selected.peer,
+                    *admission.as_bytes(),
+                    &entry.authority.copy_generation,
+                );
+                selected
+                    .same_grant(&actual)
+                    .then(|| entry.authority.clone() as Arc<dyn FilePeer>)
+            })
+    }
+
     pub(in crate::store) fn live_peers(&self) -> impl Iterator<Item = PeerId> + '_ {
         self.entries
             .iter()
@@ -715,7 +878,11 @@ impl PassiveHistoryPeers {
     }
 
     pub(in crate::store) fn prune(&mut self) {
-        for slot in self.entries.iter_mut().chain([&mut self.founder_outbox]) {
+        for slot in self
+            .entries
+            .iter_mut()
+            .chain([&mut self.founder_outbox, &mut self.workspace_founder])
+        {
             if slot
                 .as_ref()
                 .is_some_and(|entry| entry.signal.is_cancelled())
@@ -726,7 +893,11 @@ impl PassiveHistoryPeers {
     }
 
     pub(in crate::store) fn retire_conflicts(&mut self, peer: PeerId, admission: OwnerBodyId) {
-        for slot in self.entries.iter_mut().chain([&mut self.founder_outbox]) {
+        for slot in self
+            .entries
+            .iter_mut()
+            .chain([&mut self.founder_outbox, &mut self.workspace_founder])
+        {
             if slot.as_ref().is_some_and(|entry| {
                 let remote = &entry.authority.remote;
                 (remote.peer_data() == peer)
@@ -763,5 +934,30 @@ impl PassiveHistoryEntry {
         let admission = OwnerBodyId::from_bytes(*proof.remote.admission_data().as_bytes());
         replay.slot(admission)?;
         Some((admission, self.signal.clone()))
+    }
+}
+
+#[cfg(test)]
+mod discovery_holder_tests {
+    use super::*;
+
+    #[test]
+    fn genesis_member_without_a_pin_gets_only_connection_local_workspace_access() {
+        let founder = PeerId::from_u64(1);
+        let other = PeerId::from_u64(2);
+        assert_eq!(
+            DiscoveryHolder::from_proof(None, founder, true).unwrap(),
+            DiscoveryHolder::WorkspaceFounder
+        );
+        assert_eq!(
+            DiscoveryHolder::from_proof(Some(founder), founder, true).unwrap(),
+            DiscoveryHolder::PinnedFounder
+        );
+        assert_eq!(
+            DiscoveryHolder::from_proof(Some(founder), other, false).unwrap(),
+            DiscoveryHolder::Ordinary
+        );
+        assert!(DiscoveryHolder::from_proof(Some(founder), founder, false).is_err());
+        assert!(DiscoveryHolder::from_proof(Some(founder), other, true).is_err());
     }
 }

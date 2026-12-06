@@ -206,7 +206,7 @@ pub(super) fn encode_answer(
     encode_scoped_answer(outcome, DocType::DocRegistry, doc_id, epoch)
 }
 
-pub(super) fn encode_scoped_answer(
+pub(crate) fn encode_scoped_answer(
     outcome: &RegistryPageOutcome,
     doc_type: DocType,
     doc_id: u128,
@@ -264,7 +264,7 @@ pub(super) fn decode_answer(
     decode_scoped_answer(bytes, DocType::DocRegistry, doc_id, epoch)
 }
 
-pub(super) fn decode_scoped_answer(
+pub(crate) fn decode_scoped_answer(
     bytes: &[u8],
     doc_type: DocType,
     doc_id: u128,

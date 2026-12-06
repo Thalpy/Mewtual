@@ -637,6 +637,11 @@ try {
   });
   console.log(`flow processes: runner=${process.pid} vite=${vite.pid}`);
   await waitForOwnedVite(vite, PORT);
+  // Vite announces its listening port before it finishes transforming the app.
+  // Pay for the cold transform here, outside CDP's navigation deadline.
+  const appModule = await fetch(new URL("/src/App.svelte", URL_UNDER_TEST), { signal: AbortSignal.timeout(180000) });
+  if (!appModule.ok) throw new Error(`App.svelte warmup failed with HTTP ${appModule.status}`);
+  await appModule.arrayBuffer();
   edge = spawn(
     await findEdge(),
     [
@@ -660,16 +665,320 @@ try {
   connected = await Cdp.connect(profileDir, () => browserFailure);
   const cdp = connected;
   // A private debugger endpoint plus our exact navigation prevents touching an existing app.
-  await cdp.navigate(URL_UNDER_TEST);
+  // The native scenario opens its own fixture URL below. Starting the legacy
+  // app only to interrupt its first load races the cold Svelte transform.
+  if (!["native-text", "native-invite", "workspace-parity", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
 
-  if (process.env.FLOW_SCENARIO === "native-text") {
+  if (process.env.FLOW_SCENARIO === "workspace-parity") {
+    // Run one contract on both actual renderers. A painted or selected tab
+    // is insufficient: it has to mount the original feature surface.
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 900, height: 640, deviceScaleFactor: 1, mobile: false,
+    });
+    const panels = {
+      files: ".files-head", announcements: ".status-board", wiki: ".wiki", events: ".events-tab",
+      studio: ".studio[role=application]", transfers: ".downloads-tab", chat: "form.composer",
+    };
+    for (const [workspace, suffix] of [["v0.20 workspace", "&studio=1"], ["V2 workspace", "&nativeText=1"]]) {
+      await cdp.navigate(URL_UNDER_TEST + suffix);
+      await cdp.waitReady();
+      const result = {};
+      for (const [name, panel] of Object.entries(panels)) {
+        const target = `[...document.querySelectorAll(".surface-bar button")].find(node =>
+          [...node.childNodes].some(child => child.nodeType === Node.TEXT_NODE &&
+          child.textContent.trim().toLowerCase() === ${JSON.stringify(name)}))`;
+        const point = await cdp.eval(`(() => {
+          const button = ${target};
+          if (!button || button.disabled) return button ? "disabled" : "missing";
+          const rect = button.getBoundingClientRect(), x = rect.x + rect.width/2, y = rect.y + rect.height/2;
+          return button.contains(document.elementFromPoint(x,y)) ? {x,y} : "obscured";
+        })()`);
+        if (typeof point === "string") { result[name] = point; continue; }
+        // Real pointer input catches overlays and clipped hit targets that element.click() bypasses.
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await cdp.send("Input.dispatchMouseEvent", {type, ...point, button:"left", clickCount:1});
+        }
+        result[name] = await cdp.eval(`(async () => {
+          const opened = () => (${target})?.classList.contains("active") &&
+            !!document.querySelector(${JSON.stringify(".channel " + panel)});
+          const end = performance.now() + 5500;
+          while (!opened() && performance.now() < end) await new Promise(resolve => setTimeout(resolve, 25));
+          return opened() ? "open" : "did not open";
+        })()`);
+      }
+      failed |= !assertEqual(workspace + " feature tabs", result, Object.fromEntries(Object.keys(panels).map(name => [name, "open"])));
+      if (workspace === "V2 workspace") {
+        // Closing the Orbit overlay reveals Transfers without another tab click. A
+        // fresh scoped native read must run even though the selected tab stayed put.
+        const restored = await cdp.eval(`(async () => {
+          const wait = async test => {
+            const until = performance.now() + 9000;
+            while (!test() && performance.now() < until) await new Promise(r => setTimeout(r, 25));
+            return !!test();
+          };
+          const api = window.__TAURI_INTERNALS__, original = api.invoke;
+          const reads = [];
+          api.invoke = async function(command, payload, ...args) {
+            const value = await original.call(this, command, payload, ...args);
+            if (command === "get_native_workspace_transfers")
+              reads.push({server: payload.server, context: payload.expectedContext});
+            return value;
+          };
+          try {
+            [...document.querySelectorAll(".surface-bar button")].find(b => b.textContent.toLowerCase().includes("transfers")).click();
+            if (!await wait(() => reads.length > 0 && document.querySelector(".downloads-tab [data-sdl-remove]"))) return false;
+            document.querySelector(".server-icon.orbit-btn").click();
+            if (!await wait(() => document.querySelector('[aria-label="Server Space"]'))) return false;
+            const before = reads.length, first = reads[0];
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            return await wait(() => !document.querySelector('[aria-label="Server Space"]') &&
+              document.querySelector(".downloads-tab") && reads.slice(before).some(read =>
+                read.server === first.server && read.context === first.context));
+          } finally { api.invoke = original; }
+        })()`);
+        failed |= !assertEqual("V2 Transfers refreshes when returning from Orbit", restored, true);
+      }
+    }
+  } else if (process.env.FLOW_SCENARIO === "native-studio") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async () => {
+      const wait = async (get,label) => {
+        const end=performance.now()+15000;
+        while (performance.now()<end) {const v=get();if(v)return v;await new Promise(r=>setTimeout(r,30));}
+        throw Error("Studio did not open "+label);
+      };
+      const draft = "A drawing from Studio";
+      const composer = await wait(() => document.querySelector(".composer textarea"), "the chat composer");
+      composer.value = draft;
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("studio"));
+      tab.click();
+      const open=async title=>(await wait(()=>[...document.querySelectorAll("button.studio-obj")].find(b=>b.textContent.includes(title)),title)).click();
+      await open("Moonwalk melody");
+      await wait(()=>document.querySelector(".st-score"),"the score editor");
+      await open("Moon cat");
+      await wait(()=>document.querySelector(".st-canvas"),"the Flipnote canvas");
+      const post = await wait(() => [...document.querySelectorAll(".st-btn")].find(
+        button => !button.disabled && button.textContent.trim() === "Post to chat"), "Post to chat");
+      post.click();
+      // The Files CID must enter the existing V2 draft. Publishing the package
+      // alone would leave the sender in Studio or silently discard their text.
+      const attached = await wait(() => {
+        const text = document.querySelector(".composer textarea")?.value;
+        const error = document.querySelector(".toast.warn .toast-text, .toast.err .toast-text");
+        if (error) throw Error("Posting the drawing: " + error.textContent);
+        return text?.includes("cid:") && text;
+      }, "the attached drawing in chat");
+      return attached.startsWith(draft + " ") && attached.includes("Mewtual-flipnote.pixa");
+    })()`);
+    failed |= !assertEqual("V2 Studio opens both editors and attaches the drawing to the existing chat draft",result,true);
+  } else if (process.env.FLOW_SCENARIO === "native-files") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result=await cdp.eval(`(async()=>{
+      const wait=async(read,label)=>{const until=performance.now()+12000;while(performance.now()<until){const value=read();if(value)return value;await new Promise(r=>setTimeout(r,25));}throw Error("Files did not reach "+label);};
+      const tab=name=>[...document.querySelectorAll(".surface-bar button")].find(b=>!b.disabled && b.textContent.toLowerCase().includes(name));
+      (await wait(()=>tab("files"),"Files tab")).click();
+      const picker=await wait(()=>document.querySelector(".sidebar input[type=file],input[type=file][multiple]"),"upload input");
+      const transfer=new DataTransfer();transfer.items.add(new File(["Notes in the original Files pane."],"workspace-notes.txt",{type:"text/plain"}));
+      picker.files=transfer.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
+      (await wait(()=>[...document.querySelectorAll(".file-name")].find(b=>b.textContent.includes("workspace-notes.txt")),"published listing")).click();
+      await wait(()=>[...document.querySelectorAll(".file-text-body")].some(n=>n.textContent.includes("Notes in the original Files pane.")),"verified text preview");
+      const expiry=()=>[...document.querySelectorAll(".file-info-actions button")].find(b=>!b.disabled&&b.textContent.includes("Restore 30-day expiry"));
+      (await wait(expiry,"file properties expiry action")).click();
+      await wait(()=>document.querySelector(".file-meta .expiry.date"),"updated listing expiry");
+      document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+      (await wait(()=>tab("transfers"),"Transfers tab")).click();
+      await wait(()=>document.querySelector(".downloads-tab")?.textContent.includes("workspace-notes.txt"),"completed upload");
+      const clear=[...document.querySelectorAll("button")].find(b=>!b.disabled && b.textContent.trim()==="Clear finished");
+      if (!clear) throw Error("completed transfer cannot be cleared");clear.click();
+      await wait(()=>!document.querySelector(".downloads-tab")?.textContent.includes("workspace-notes.txt"),"cleared transfer");
+      const savedRow=()=>[...document.querySelectorAll(".downloads-tab li")].find(row=>row.textContent.includes("brand-kit-2026.zip"));
+      const saved=await wait(savedRow,"saved file row");
+      const forget=saved.querySelector("[data-sdl-remove]");
+      if(!forget)throw Error("saved file row has no Clear action");
+      forget.click();
+      await wait(()=>!savedRow(),"removed saved file entry");
+      return true;
+    })()`);
+    failed |= !assertEqual("V2 Files upload, text preview, and completed Transfers row", result, true);
+  } else if (process.env.FLOW_SCENARIO === "native-announcements") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result=await cdp.eval(`(async()=>{
+      const wait=async(get,label)=>{const until=performance.now()+9000;while(performance.now()<until){const item=get();if(item)return item;await new Promise(r=>setTimeout(r,20))}throw Error("Announcements did not reach "+label);};
+      const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("announcements"));
+      if(!tab||tab.disabled)throw Error("Announcements disabled");tab.click();
+      const input=await wait(()=>document.querySelector('textarea[placeholder*="announcement"]'),"composer");
+      input.value="Meet at noon";input.dispatchEvent(new Event("input",{bubbles:true}));input.form.requestSubmit();
+      const row=await wait(()=>document.querySelector(".status-board [data-sid]"),"posted announcement");
+      const seen=row.textContent.includes("Meet at noon");
+      const edit=await wait(()=>[...row.querySelectorAll("button")].find(b=>b.textContent.trim().toLowerCase()==="edit"||b.title.toLowerCase().includes("edit")),"edit action");
+      edit.click();
+      const field=await wait(()=>row.querySelector("textarea"),"editor");
+      field.value="Meet at one";field.dispatchEvent(new Event("input",{bubbles:true}));
+      const save=[...row.querySelectorAll("button")].find(b=>b.textContent.trim().toLowerCase()==="save");
+      if(!save) throw Error("Save not found");save.click();
+      await wait(()=>row.textContent.includes("Meet at one")&&!row.querySelector("textarea"),"saved edit");
+      const policy=document.querySelector("button.status-chip");
+      policy.click();await wait(()=>policy.textContent.includes("anyone may post"),"changed posting policy");
+      return {seen,edited:true,policy:true,local:document.querySelector(".status-topline").textContent.includes("Saved on this device")};
+    })()`);
+    failed |= !assertEqual("V2 Announcements posts, edits and changes posting policy",result,{seen:true,edited:true,policy:true,local:true});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=joined");
+    await cdp.waitReady();
+    const member=await cdp.eval(`(async()=>{
+      const wait=async(get)=>{const until=performance.now()+12000;while(performance.now()<until){const v=get();if(v)return v;await new Promise(r=>setTimeout(r,30))}throw Error("Joined noticeboard did not save the post");};
+      (await wait(()=>[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("announcements")))).click();
+      const input=await wait(()=>document.querySelector('textarea[placeholder*="announcement"]'));
+      input.value="From another member";input.dispatchEvent(new Event("input",{bubbles:true}));input.form.requestSubmit();
+      const row=await wait(()=>[...document.querySelectorAll(".status-board [data-sid]")].find(el=>el.textContent.includes("From another member")));
+      return !row.textContent.includes("Private draft") && !!row.querySelector('button[aria-label="Edit announcement"]') && !document.querySelector("button.status-chip[title*='close the feed']");
+    })()`);
+    failed |= !assertEqual("Joined member posts on an open V2 board",member,true);
+  } else if (process.env.FLOW_SCENARIO === "native-events") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async()=>{
+      const wait=async(get)=>{const until=performance.now()+9000;while(performance.now()<until){const item=get();if(item)return item;await new Promise(r=>setTimeout(r,20))}throw Error("Calendar operation timed out");};
+      const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("events"));
+      if(!tab||tab.disabled)throw Error("Events disabled");
+      tab.click();
+      const form=await wait(()=>document.querySelector(".event-form"));
+      for(const [selector,value] of [['input[placeholder="Event title"]','Tea at noon'],['input[type=datetime-local]','2035-08-20T12:00'],['textarea','Bring a mug']]){
+        const input=form.querySelector(selector);input.value=value;input.dispatchEvent(new Event("input",{bubbles:true}));
+      }
+      const picker=form.querySelector("input[type=file]");
+      const media=new DataTransfer();
+      const pixel=Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmZkAAAAASUVORK5CYII="),c=>c.charCodeAt(0));
+      media.items.add(new File([pixel],"picnic.png",{type:"image/png"}));
+      picker.files=media.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
+      await wait(()=>[...form.querySelectorAll("button")].find(b=>b.textContent==="Remove image"));
+      form.requestSubmit();
+      const row=await wait(()=>document.querySelector(".event-row"));
+      await wait(()=>row.querySelector(".ev-poster")?.getAttribute("src"));
+      const shown=row.textContent.includes("Tea at noon")&&row.textContent.includes("Bring a mug");
+      const button=label=>[...row.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+      (await wait(()=>button("Delete"))).click();
+      (await wait(()=>button("Confirm"))).click();
+      await wait(()=>!document.querySelector(".event-row"));
+      const chat=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("chat"));
+      chat.click();
+      await wait(()=>!document.querySelector(".events-tab"));
+      tab.click();
+      await wait(()=>document.querySelector(".event-form"));
+      return {shown,emptyOnReopen:!document.querySelector(".event-row")};
+    })()`);
+    failed |= !assertEqual("V2 Events creates, displays and deletes through the calendar",result,{shown:true,emptyOnReopen:true});
+  } else if (process.env.FLOW_SCENARIO === "native-wiki") {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async () => {
+      const wait = async (get, label) => {
+        const end = performance.now() + 9000;
+        while (performance.now() < end) { const item = get(); if (item) return item; await new Promise(r => setTimeout(r, 20)); }
+        throw Error("Wiki flow did not reach " + label);
+      };
+      const button = (root, label) => [...document.querySelectorAll(root + " button")].find(el =>
+        !el.disabled && el.textContent.trim().toLowerCase() === label);
+      const tab = [...document.querySelectorAll(".surface-bar button")].find(el => el.textContent.toLowerCase().includes("wiki"));
+      if (!tab || tab.disabled) throw Error("Wiki disabled");
+      tab.click();
+      const input = await wait(() => document.querySelector(".new-page input"), "page list");
+      input.value = "Field notes"; input.dispatchEvent(new Event("input", {bubbles:true}));
+      input.form.requestSubmit();
+      const text = await wait(() => document.querySelector(".wiki-edit textarea"), "editor");
+      text.value = "One solo revision"; text.dispatchEvent(new Event("input", {bubbles:true}));
+      text.setSelectionRange(text.value.length,text.value.length);
+      const attach=document.querySelector(".wiki-toolbar input[type=file]");
+      const media=new DataTransfer();media.items.add(new File(["a"],"notes.mp3",{type:"audio/mpeg"}));
+      attach.files=media.files;attach.dispatchEvent(new Event("change",{bubbles:true}));
+      await wait(()=>text.value.includes("![notes.mp3](cid:"),"embedded shared attachment");
+      (await wait(() => button(".wiki", "save page"), "save button")).click();
+      await wait(() => document.querySelector(".wiki-edit") && !button(".wiki", "save page"), "saved draft");
+      (await wait(() => button(".wiki","history"), "history button")).click();
+      const rows = await wait(() => document.querySelectorAll(".wiki-hist-row").length === 2 && document.querySelectorAll(".wiki-hist-row"), "two saved revisions");
+      return { revisions: rows.length, page: document.querySelector(".wiki-head-name")?.textContent,
+        body: document.querySelector(".wiki-diff")?.textContent.includes("One solo revision") ?? false };
+    })()`);
+    failed |= !assertEqual("V2 Wiki old pane creates, edits and shows history", result,
+      { revisions: 2, page: "Field notes", body: true });
+    const capture = await cdp.send("Page.captureScreenshot", { format: "png" });
+    if (capture.result?.data) writeFileSync(new URL("../../../target/chat-v2-wiki.png", import.meta.url), Buffer.from(capture.result.data, "base64"));
+    const managed=await cdp.eval(`(async()=>{
+      const wait=async get=>{const end=performance.now()+9000;while(performance.now()<end){
+        const item=get();if(item)return item;await new Promise(r=>setTimeout(r,20));}throw Error("Wiki management did not settle");};
+      const button=label=>[...document.querySelectorAll(".wiki button")].find(b=>!b.disabled && b.textContent.trim().toLowerCase()===label);
+      (await wait(()=>button("rename"))).click();
+      const input=await wait(()=>document.querySelector(".wiki-rename"));
+      input.value="Cookbook";input.dispatchEvent(new Event("input",{bubbles:true}));
+      input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
+      await wait(()=>document.querySelector(".wiki-head-name")?.textContent==="Cookbook");
+      (await wait(()=>button("edit"))).click();
+      (await wait(()=>button("wiki"))).click();
+      await wait(()=>document.querySelector(".wiki-fmt")?.textContent==="wikitext");
+      (await wait(()=>button("delete"))).click();
+      (await wait(()=>button("confirm delete"))).click();
+      await wait(()=>!document.querySelector(".wiki-head-name"));
+      return true;
+    })()`);
+    failed |= !assertEqual("V2 Wiki renames, changes format and deletes the selected page",managed,true);
+  } else if (process.env.FLOW_SCENARIO === "native-invite") {
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=empty");
+    await cdp.waitReady();
+    const reviewed = await cdp.eval(`(async()=>{
+      const form=document.querySelector('[aria-label="Find or create a group"]');
+      const field=form.querySelector("textarea");
+      const button=label=>[...form.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+      const wait=async check=>{const deadline=performance.now()+8000;while(!check()){if(performance.now()>deadline)throw Error("Invite form did not settle");await new Promise(r=>setTimeout(r,10));}};
+      const type=code=>{field.value=code;field.dispatchEvent(new Event("input",{bubbles:true}));};
+      const native=window.__TAURI_INTERNALS__, original=native.invoke;
+      const calls=[];let admissions=0, connects=0, finishJoin;
+      native.invoke=async function(cmd,args,...rest){
+        if(cmd==="join_server"){
+          if(args.expectedJoinGeneration!=="12")throw Error("Missing reviewed session");
+          if(++admissions===1)throw "Chat is busy preparing to join.";
+          connects++;await new Promise(resolve=>{finishJoin=resolve});throw Error("Fixture join ended");
+        }
+        if(cmd!=="preview_invite")return original.call(this,cmd,args,...rest);
+        calls.push(args.inviteHex);
+        if(args.inviteHex==="old")throw "Invite preview is busy. Try again.";
+        return {approved_host_required:true,join_generation:"12",expires_at_ms:2000000000000,communication_mode:"peer_to_peer",direct_routes:0,switchboards:0,rendezvous_routes:0};
+      };
+      try {
+        type("old");await wait(()=>button("Review invite")&&!button("Review invite").disabled);
+        button("Review invite").click();
+        await wait(()=>calls.length>=2);
+        const peerGroup=[...form.querySelectorAll("h3")].some(h=>h.textContent==="Create a peer-to-peer group");
+        const editable=!!button("Reviewing invite\u2026") && !field.disabled && !!button("Create group")&&!button("Create group").disabled;
+        type("new");await wait(()=>button("Review invite")&&!button("Review invite").disabled);
+        button("Review invite").click();await wait(()=>!!button("Join directly"));
+        const automaticDials=connects;
+        const host=form.querySelector('input[maxlength="45"]');
+        host.value="127.0.0.1";host.dispatchEvent(new Event("input",{bubbles:true}));
+        await wait(()=>!button("Join directly").disabled);
+        button("Join directly").click();
+        await wait(()=>!!button("Joining\u2026") && !!finishJoin);
+        const joining=!!button("Create group") && button("Create group").disabled;
+        finishJoin();await wait(()=>!!button("Join directly"));
+        return {peerGroup, editable, reviewed:calls.at(-1)==="new", automaticDials, admissions, connects, joining};
+      } finally {native.invoke=original;}
+    })()`);
+    failed |= !assertEqual("A busy invite preview stays editable and reviewing its replacement never dials",reviewed,{peerGroup:true,editable:true,reviewed:true,automaticDials:0,admissions:2,connects:1,joining:true});
+  } else if (process.env.FLOW_SCENARIO === "native-text") {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
     for (const mode of ["1", "empty"]) {
       await cdp.navigate(URL_UNDER_TEST + "&nativeText=" + mode);
       await cdp.waitReady();
       const result = await cdp.eval(nativeTextFlowExpression);
       failed |= !assertEqual("Native Text local save and entry: " + mode, result, mode === "empty"
-        ? { localEntry:true, created:true, ownHistory:true, noLegacy:true, noUnavailableControls:true }
+        ? { localEntry:true, created:true, ownHistory:true, quietSolo:true, noLegacy:true, noUnavailableControls:true }
         : { localScope:true, saved:true, sealedFirst:true, composerRetired:true, noLegacy:true, noUnavailableControls:true, noOverflow:true, founderContact:true, ownerAudit:true, heldAudit:true, heldCheck:true, decisionControl:true, pendingRemovalControl:true });
       if(mode==="1"){
         const remount=await cdp.eval(nativeTextRemountFlowExpression);

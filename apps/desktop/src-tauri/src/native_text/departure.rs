@@ -468,6 +468,7 @@ async fn run(state: &AppState, call: &Arc<Call>, original: &Original) -> Result<
         table.take_native_departure(call.server)
     };
     drop(removed);
+    upload_session::retire_native(state, call.server, original.instance).await;
     completion.finish(Outcome::Durable);
     Ok(Outcome::Durable)
 }

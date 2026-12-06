@@ -63,33 +63,33 @@ export function ensureStudio(me: string): StudioSession {
   return session;
 }
 
-function sameScope(server: number | null, channel: string): boolean {
-  const next = server === null || !channel ? null : { server, channel };
+function sameScope(server: number | null, channel: string, expectedContext?: string): boolean {
+  const next = server === null || !channel ? null : { server, channel, ...(expectedContext ? {expectedContext} : {}) };
   const cur = session?.scope ?? null;
-  return (cur === null && next === null) || (cur !== null && next !== null && cur.server === next.server && cur.channel === next.channel);
+  return (cur === null && next === null) || (cur !== null && next !== null && cur.server === next.server && cur.channel === next.channel && cur.expectedContext === next.expectedContext);
 }
 
 /// Point the session at the channel on screen. A change closes the open document; the same scope
 /// is a no-op. An external prop change cannot replace a scope with retained work. The normal
 /// App departure saves first; this fallback waits without sending restored/held edits merely
 /// because another surface mounted. A later save/discard wakes the surfaces to try again.
-export function setStudioScope(server: number | null, channel: string): boolean {
+export function setStudioScope(server: number | null, channel: string, expectedContext?: string): boolean {
   if (!session) return false;
-  if (sameScope(server, channel)) return true;
+  if (sameScope(server, channel, expectedContext)) return true;
   // While the window closes, the close owns the session: a switch now would throw inside the
   // surfaces' effects. Wait like a draining queue does; a cancelled close re-asks.
   if (session.closing) return false;
   if (session.retainsWork) return false;
-  session.setScope(server === null || !channel ? null : { server, channel });
+  session.setScope(server === null || !channel ? null : { server, channel, ...(expectedContext ? {expectedContext} : {}) });
   studio.selected = "";
   return true;
 }
 
 /// The Studio is waiting to show this channel until the previous channel's edits have saved (or
 /// until a window close in progress lets go of the session).
-export function studioScopeWaiting(server: number | null, channel: string): boolean {
+export function studioScopeWaiting(server: number | null, channel: string, expectedContext?: string): boolean {
   // The readiness edge wakes the surfaces to re-ask once the queue/close drains.
-  return !!session && !sameScope(server, channel) && (session.retainsWork || session.closing);
+  return !!session && !sameScope(server, channel, expectedContext) && (session.retainsWork || session.closing);
 }
 
 /// Lock or session end: forget everything held in the webview, including unsaved pixels.

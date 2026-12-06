@@ -99,6 +99,7 @@ pub struct BlobReadPlan {
 /// Authenticated bytes plus the storage epoch that authorized their capture. Keep this result
 /// and its prepaid scratch owner together through actor revalidation and page construction.
 pub struct BlobReadResult {
+    cid: Cid,
     bytes: Vec<u8>,
     guard: ReadGuard,
 }
@@ -113,6 +114,10 @@ impl std::fmt::Debug for BlobReadResult {
     }
 }
 impl BlobReadResult {
+    /// The ciphertext address verified by the paid reader before returning these bytes.
+    pub fn cid(&self) -> Cid {
+        self.cid
+    }
     pub fn is_current(&self) -> bool {
         self.guard.current()
     }
@@ -293,6 +298,7 @@ impl BlobReadPlan {
                 Ok(Some(bytes)) if bytes.len() <= self.max && Cid::of(&bytes) == self.cid => {
                     if candidate.guard.current() {
                         return Ok(Some(BlobReadResult {
+                            cid: self.cid,
                             bytes,
                             guard: candidate.guard,
                         }));

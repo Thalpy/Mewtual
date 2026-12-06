@@ -17,11 +17,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { renderMessage, renderTextDocument, renderWiki } from "./render.ts";
+import { nativeMessagePreview, renderMessage, renderNativeMessage, renderTextDocument, renderWiki } from "./render.ts";
 
 /** Every renderer, so a hole cannot be opened in one surface and missed in the others. */
 const RENDERERS: Array<[string, (s: string) => string]> = [
   ["renderMessage", (s) => renderMessage(s)],
+  ["renderNativeMessage", (s) => renderNativeMessage(s)],
   ["renderWiki/markdown", (s) => renderWiki(s)],
   ["renderWiki/wikitext", (s) => renderWiki(s, "wiki")],
   ["renderTextDocument", (s) => renderTextDocument(s)],
@@ -216,11 +217,46 @@ test("ordinary formatting is not collateral damage", () => {
   assert.match(renderWiki("> quoted"), /<blockquote>/);
 });
 
+test("large native pastes bound their elements and keep the complete ending readable", () => {
+  const source = "[fx:neon]word[/fx]".repeat(800) + " ||secret|| " + "end";
+  const tree = parsed(renderNativeMessage(source));
+  assert.ok(tree.querySelectorAll("*").length < 5);
+  assert.ok(tree.textContent?.endsWith("end"));
+  assert.equal(tree.querySelector("[data-spoiler]")?.getAttribute("aria-label"), "Reveal this section, including all hidden text");
+  const repeated = parsed(renderNativeMessage("||s|| ".repeat(900) + "end"));
+  assert.equal(repeated.querySelectorAll("[data-spoiler]").length, 1);
+  repeated.querySelector("[data-spoiler]")!.remove();
+  assert.ok(repeated.textContent?.endsWith("end"));
+  assert.doesNotMatch(nativeMessagePreview("before `||` ||secret|| and [fx:censor]another secret[/fx]", 180), /secret/);
+  const ambiguous = "before `||` ||secret||" + " after".repeat(400);
+  const plain = parsed(renderNativeMessage(ambiguous));
+  plain.querySelector("[data-spoiler]")!.remove();
+  assert.doesNotMatch(plain.textContent!, /secret/);
+  assert.ok(plain.textContent?.endsWith(" after"));
+  assert.doesNotMatch(nativeMessagePreview(ambiguous, 180), /secret/);
+  assert.equal(parsed(renderNativeMessage("[docs](HTTPS://example.test)")).querySelector("a")?.dataset.externalUrl, "https://example.test");
+  assert.equal(parsed(renderNativeMessage("[docs](https:///" + "path)")).querySelector("a"), null);
+});
+
 test("empty and absent input render to nothing rather than throwing", () => {
   for (const [name, render] of RENDERERS) {
     for (const input of ["", undefined as unknown as string, null as unknown as string]) {
       assert.doesNotThrow(() => render(input), `${name} threw on ${String(input)}`);
       assert.equal(render(input).trim(), "", `${name} invented output for ${String(input)}`);
     }
+  }
+});
+
+test("a sent native file marker can only request its full CID through an explicit control", () => {
+  const cid = "ed".repeat(32);
+  for (const marker of ["![clip.pixa](cid:" + cid + ")", "[score.jamtake](file:" + cid + ")"]) {
+    const body = parsed(renderNativeMessage(marker));
+    const link = body.querySelector("[data-native-file]");
+    assert.equal(link?.getAttribute("data-native-file"), cid);
+    assert.equal(link?.getAttribute("role"), "link");
+    assert.equal(body.querySelector("[href],[src],img,[data-external-url]"), null);
+  }
+  for (const marker of ["![x](cid:ed)", "<a data-native-file='" + cid + "'>fake</a>"]) {
+    assert.equal(parsed(renderNativeMessage(marker)).querySelector("[data-native-file]"),null);
   }
 });

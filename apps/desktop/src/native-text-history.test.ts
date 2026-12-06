@@ -2,6 +2,42 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { checkNativeRemovedPosts, decodeNativeReviewRemovals, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
+import { mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeReceived } from "./native-text-history.ts";
+
+test("moving the native history window in either direction preserves overlap, bounds and filtered gaps", () => {
+  function page(start: number, next: number) {
+    const items: NativeOriginal[] = Array.from({length: next - start}, (_, i) => ({
+      ordinal: String(start + i), action: (start + i + 1).toString(16).padStart(64, "0"),
+      signer: "02".repeat(32), channel: "1", presented_ms: "0", status: "submitted",
+      body: {kind: "create", text: String(start + i), reply_to: null},
+    }));
+    return {start: String(start), next: String(next), end: "600", items};
+  }
+  const latest = page(344, 600);
+  const earlier = mergeNativeOriginalWindow(latest, page(220, 348), true);
+  assert.deepEqual(earlier, page(220, 476));
+  assert.deepEqual(mergeNativeOriginalWindow(earlier, page(476, 600), false), latest);
+  const gap = {...page(100, 140), items: []};
+  assert.deepEqual(mergeNativeOriginalWindow(latest, gap, true), gap);
+  const newSnapshot = {...page(400, 450), end: "601"};
+  assert.deepEqual(mergeNativeOriginalWindow(latest, newSnapshot, true), newSnapshot);
+});
+test("native Inbox matches current scoped replies and bracketed mentions after merging visible projections", () => {
+  const own: NativeOriginal = { ordinal:"0", action:"01".repeat(32), signer:"02".repeat(32), channel:"1",
+    presented_ms:"0", status:"pending", body:{kind:"create",reply_to:null,text:"My message"} };
+  const received = (action:string, text:string, reply_to:string|null, time:string): NativeReceived => ({
+    action:action.repeat(32), text, certainty:"proven", presentation:{signer:"93".repeat(32),reply_to,presented_ms:time},
+  });
+  const archived = received("a1","Hi @[Rowan]",null,"5");
+  const edit = {...archived,text:"A changed message"};
+  const reply = received("a2","Answer",own.action,"9");
+  const mention = received("a3","Hello @[Rowan]",null,"10");
+  const echo = {...mention,action:own.action};
+  assert.deepEqual(nativeInboxEntries([own],[archived,edit,reply,mention,echo,received("a4","Rowan",null,"15")],"Rowan"),
+    [{message:mention,mention:true,reply:false},{message:reply,mention:false,reply:true}]);
+  assert.deepEqual(nativeInboxEntries([], [reply], "Rowan"), []);
+  assert.deepEqual(nativeInboxEntries([own], [], "Rowan"), []);
+});
 const item={ordinal:"0",action:"01".repeat(32),signer:"02".repeat(32),channel:"9",presented_ms:"18446744073709551615",status:"pending",body:{kind:"create",text:"original",reply_to:null}};
 test("departed audit binds the original native lock generation and discards late history", async () => {
   const archive = { generation: "18446744073709551615", canAudit: true };
@@ -170,6 +206,47 @@ test("a live received projection binds its action and remains within the native 
   assert.equal(updateNativeReceived(inserted, item.action, null).some(row => row.action === item.action), false);
 });
 
+test("delivery disclosure requires an ordinary reply with a valid admission", () => {
+  const source = "ba".repeat(32);
+  const read = (meta: Record<string,unknown>, only = false) => decodeNativeReceived({
+    backend:"text-v2",scope:"received-archive",item:{
+      action:source,text:"response",certainty:"proven",presentation:meta,...(only ? {replyAllowed:false} : {}),
+    }
+  }, source, "received-archive");
+  const meta = {signer:source,presented_ms:"10",reply_to:"11".repeat(32),reply_admission:"ab".repeat(32)};
+  assert.equal(read(meta)?.presentation?.reply_admission,meta.reply_admission);
+  assert.throws(() => read({...meta,reply_admission:"truncated"}));
+  assert.throws(() => read({...meta,reply_to:null}));
+  assert.throws(() => read(meta,true));
+});
+
+test("message presentation accepts canonical signed metadata and preserves review-only decisions", () => {
+  const presentation = { signer: "2a".repeat(32), presented_ms: "18446744073709551615", reply_to: item.action };
+  const read = (metadata: unknown) => decodeNativeReceived({backend: "text-v2", scope: "received-archive",
+    item: { action: item.action, text: "post", certainty: "proven", replyAllowed: false, presentation: metadata }}, item.action, "received-archive");
+  assert.deepEqual(read(presentation)?.presentation, presentation);
+  assert.equal(read(presentation)?.replyAllowed, false);
+  for (const invalid of [{...presentation, signer:"short"}, {...presentation, reply_to:1}, {...presentation, presented_ms:"18446744073709551616"}]) {
+    assert.throws(() => read(invalid));
+  }
+});
+
+test("opening a long outbox reads its newest saved message and can revisit older pages", async () => {
+  const starts: number[] = [];
+  const read = async (_command: string, args: Record<string, unknown>) => {
+    const start = Number(args.start), next = Math.min(300, start + 8);
+    starts.push(start);
+    return {backend:"text-v2",scope:"own-saved-originals",next:String(next),end_exclusive:"300",
+      items: Array.from({length:next-start}, (_,i) => ({ ...item, ordinal:String(start+i), action:(start+i).toString(16).padStart(64,"0") })) };
+  };
+  const target = {server:1,channel:item.channel,context:"03".repeat(32)};
+  const tail = await readNativeOriginals(read, target, () => true, null, true);
+  assert.equal(tail?.items.at(-1)?.ordinal,"299");
+  assert.equal(starts.length,16);
+  const older = await readNativeOriginals(read, target, () => true, {next:"52",end:"300"});
+  assert.equal(older?.next,tail?.start);
+});
+
 test("own message reads bind the Create and keep partial and retired plaintext out of the UI", async () => {
   const target = { server: 1, channel: "9", context: "03".repeat(32) };
   const selected = { backend: "text-v2", scope: "own-message-revision", action: item.action, scanning: false,
@@ -177,10 +254,15 @@ test("own message reads bind the Create and keep partial and retired plaintext o
   assert.deepEqual(decodeNativeOwnMessage(selected, item.action), { scanning: false, item: selected.item });
   assert.throws(() => decodeNativeOwnMessage(selected, item.signer));
   assert.throws(() => decodeNativeOwnMessage({ ...selected, scanning: true }, item.action));
+  const holder = "bb".repeat(32);
+  assert.deepEqual(decodeNativeOwnMessage({ ...selected, item:{...selected.item, holders:[holder]} }, item.action).item?.holders, [holder]);
+  for (const holders of [[holder,holder],["bad"], Array(65).fill(holder),null]) {
+    assert.throws(() => decodeNativeOwnMessage({...selected,item:{...selected.item,holders}},item.action));
+  }
   let calls = 0;
   const scanning = await readNativeOwnMessage(async (_command, args) => {
     calls++;
-    assert.deepEqual(args, { server: 1, channel: "9", expectedContext: target.context, ownAction: item.action });
+    assert.deepEqual(args, { server: 1, channel: "9", expectedContext: target.context, ownAction: item.action, presentation: "confirmed-copies" });
     return { ...selected, scanning: true, item: null };
   }, target, item.action, () => true);
   assert.equal(calls, 16);

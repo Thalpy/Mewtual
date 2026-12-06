@@ -11,10 +11,11 @@
   import { affectedObject, reason, type KnownView, type SaveRecord } from "./studio-session.ts";
   import { base64ToBytes, type NativeExpiry } from "./studio-native.ts";
 
-  let { me, server, channel, onopen, onnavigate, onnotice } = $props<{
+  let { me, server, channel, expectedContext, onopen, onnavigate, onnotice } = $props<{
     me: string;
     server: number | null;
     channel: string;
+    expectedContext?: string;
     onopen: () => void;
     /// Called the moment a document navigation is decided, before its departure Save can wait.
     /// The app counts these as routes: an App route (Back, a channel, a server) that was already
@@ -29,10 +30,10 @@
   const session = ensureStudio(me);
   // Tracked on the props, and on whether the switch is still waiting for the previous channel's
   // edits to save (studio-state); the scope change itself runs untracked.
-  const scopeWaiting = $derived.by(() => { void studio.rev; return studioScopeWaiting(server, channel); });
+  const scopeWaiting = $derived.by(() => { void studio.rev; return studioScopeWaiting(server, channel, expectedContext); });
   $effect(() => {
-    const s = server, c = channel; void scopeWaiting;
-    untrack(() => setStudioScope(s, c));
+    const s = server, c = channel, context = expectedContext; void scopeWaiting;
+    untrack(() => setStudioScope(s, c, context));
   });
 
   const model = $derived.by(() => { void studio.rev; return session.workingIndex; });

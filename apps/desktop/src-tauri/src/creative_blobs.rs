@@ -25,7 +25,7 @@ pub(crate) struct BlobBytes {
     bytes: usize,
 }
 
-fn decode_pix_input(encoded: &str) -> Result<Vec<u8>, String> {
+pub(super) fn decode_pix_input(encoded: &str) -> Result<Vec<u8>, String> {
     // IPC has already parsed its string. Refuse before base64 allocates the decoded blob.
     if encoded.len() > PIX_MAX_BYTES.div_ceil(3) * 4 {
         return Err("PIX blob exceeds 64 KiB".into());
@@ -37,7 +37,7 @@ fn decode_pix_input(encoded: &str) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn parse_bounded_request(cid: &str, max_bytes: usize) -> Result<Cid, String> {
+pub(super) fn parse_bounded_request(cid: &str, max_bytes: usize) -> Result<Cid, String> {
     if max_bytes > MAX_BOUNDED_BLOB_BYTES {
         return Err("blob limit exceeds 9 MiB".into());
     }

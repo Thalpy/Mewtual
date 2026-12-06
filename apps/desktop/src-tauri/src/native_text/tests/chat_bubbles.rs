@@ -35,6 +35,1214 @@ struct Desktop {
     row: Value,
 }
 
+async fn upload_member_text(member: &Desktop, name: &str, contents: &[u8]) -> String {
+    let server = member.row["server"].as_u64().unwrap();
+    let upload = begin_file_upload(
+        member.app.state(),
+        server,
+        Some(member.row["context"].as_str().unwrap().into()),
+        "share".into(),
+        "text/plain".into(),
+        contents.len() as u64,
+        None,
+    )
+    .await
+    .unwrap();
+    push_file_chunk(
+        member.app.handle().clone(),
+        member.app.state(),
+        server,
+        upload.token.clone(),
+        0,
+        B64.encode(contents),
+        None,
+    )
+    .await
+    .unwrap();
+    finish_file_upload(
+        member.app.handle().clone(),
+        member.app.state(),
+        server,
+        upload.token,
+        name.into(),
+        "".into(),
+        None,
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_empty_founder_receives_its_members_first_upload() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "First member upload";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
+    let cid = upload_member_text(&member, "first.txt", b"Only the member holds this").await;
+    timeout(Duration::from_secs(120), async {
+        loop {
+            let files = founder
+                .member_command("get_native_workspace_files", membership::BUSY, json!({}))
+                .await;
+            if files["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["cid"] == cid && f["author_verified"] == true)
+            {
+                return;
+            }
+            SystemClock.sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .expect("an idle founder receives its member's first verified listing");
+    let opened = founder
+        .member_command(
+            "read_native_workspace_file",
+            membership::BUSY,
+            json!({"cid":cid,"maxBytes":512}),
+        )
+        .await;
+    assert_eq!(
+        B64.decode(opened.as_str().unwrap()).unwrap(),
+        b"Only the member holds this"
+    );
+    member.close().await;
+    founder.close().await;
+}
+
+/// Found before joining and publish a second edit afterwards. No archive,
+/// manual refresh action, shared store, or mock transport connects the apps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_workspace_founder_wiki_reaches_joined_desktop_over_original_mesh() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Workspace Wiki delivery";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let save = |page: &str, body: &str, token: u8| json!({"page":page,"target":null,"body":body,"token":format!("{token:02x}").repeat(16)});
+    // Exactly 64 KiB of deterministic, high-entropy UTF-8 must travel on the
+    // unchanged 64 KiB mesh RPC. A smaller successor proves the cursor advanced.
+    let mut random = <rand_chacha::ChaCha20Rng as rand_core::SeedableRng>::seed_from_u64(84731);
+    let large: String = (0..16384)
+        .map(|_| {
+            char::from_u32(0x20000 + (rand_core::RngCore::next_u32(&mut random) % 0x80000)).unwrap()
+        })
+        .collect();
+    founder
+        .member_command(
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save("Large page", &large, 71),
+        )
+        .await;
+    founder.member_command("create_native_workspace_event",membership::BUSY,
+        json!({"title":"Picnic","body":"Bring tea","startTs":1000,"endTs":0,"image":"","token":"15".repeat(16)})).await;
+    let server = founder.row["server"].as_u64().unwrap();
+    // More than a wire window: the second page reuses the same verified
+    // source read and must continue on the same Discovery grant and connection.
+    let shared = b"Picnic provisions. ".repeat(16_000);
+    let ticket = begin_file_upload(
+        founder.app.state(),
+        server,
+        Some(founder.row["context"].as_str().unwrap().into()),
+        "share".into(),
+        "text/plain".into(),
+        shared.len() as u64,
+        None,
+    )
+    .await
+    .unwrap();
+    push_file_chunk(
+        founder.app.handle().clone(),
+        founder.app.state(),
+        server,
+        ticket.token.clone(),
+        0,
+        B64.encode(&shared),
+        None,
+    )
+    .await
+    .unwrap();
+    let file_cid = finish_file_upload(
+        founder.app.handle().clone(),
+        founder.app.state(),
+        server,
+        ticket.token,
+        "picnic.txt".into(),
+        "".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
+    founder
+        .member_command(
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save("Shared Wiki", "After joining", 72),
+        )
+        .await;
+    founder
+        .member_command(
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            json!({"edit":{"kind":"post","text":"Picnic is on"},"token":"12".repeat(16)}),
+        )
+        .await;
+    let mut observed = [false; 5];
+    let settled = timeout(std::time::Duration::from_secs(180), async {
+        loop {
+            let wiki = member
+                .member_command("get_native_workspace_wiki", membership::BUSY, json!({}))
+                .await;
+            let events = member
+                .member_command("get_native_workspace_events", membership::BUSY, json!({}))
+                .await;
+            let news = member
+                .member_command(
+                    "get_native_workspace_announcements",
+                    membership::BUSY,
+                    json!({}),
+                )
+                .await;
+            let files = member
+                .member_command("get_native_workspace_files", membership::BUSY, json!({}))
+                .await;
+            observed = [
+                wiki["pages"]["Large page"] == large,
+                wiki["pages"]["Shared Wiki"] == "After joining",
+                events[0]["title"] == "Picnic",
+                news["rows"][0]["text"] == "Picnic is on",
+                files["files"][0]["cid"] == file_cid,
+            ];
+            if observed.iter().all(|v| *v) {
+                assert_eq!(events[0]["mine"], false);
+                assert_eq!(news["rows"][0]["mine"], false);
+                assert_eq!(files["files"][0]["author_verified"], true);
+                break;
+            }
+            catcoms_rt::Clock::sleep(&SystemClock, std::time::Duration::from_secs(2)).await;
+        }
+    })
+    .await;
+    assert!(
+        settled.is_ok(),
+        "founder revisions present [large wiki, new wiki, event, announcement, file]: {observed:?}"
+    );
+    let fetched = member
+        .member_command(
+            "read_native_workspace_file",
+            membership::BUSY,
+            json!({"cid":file_cid,"maxBytes":shared.len()}),
+        )
+        .await;
+    assert_eq!(B64.decode(fetched.as_str().unwrap()).unwrap(), shared);
+    let files = member
+        .member_command("get_native_workspace_files", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(files["files"][0]["held"], files["files"][0]["total"]);
+
+    // Only the former reader holds these two windows after the founder closes.
+    // The final member has the attested manifest but must fetch from a joined holder.
+    let reader = governing::join_desktop(&founder, &root.path().join("reader"), group).await;
+    member
+        .await_epoch("holder selects the reader's admission", 2)
+        .await;
+    reader.await_epoch("reader selects the same epoch", 2).await;
+    timeout(Duration::from_secs(120), async {
+        loop {
+            let index = reader
+                .member_command("get_native_workspace_files", membership::BUSY, json!({}))
+                .await;
+            if let Some(row) = index["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|f| f["cid"] == file_cid)
+            {
+                assert_eq!(row["held"], 0);
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the new reader has only the verified listing");
+    let contact = member.share().await;
+    reader.connect_once(&contact).await;
+    founder.close().await;
+    let copy = reader
+        .member_command(
+            "read_native_workspace_file",
+            membership::BUSY,
+            json!({"cid":file_cid,"maxBytes":shared.len()}),
+        )
+        .await;
+    assert_eq!(B64.decode(copy.as_str().unwrap()).unwrap(), shared);
+    let verified = reader
+        .member_command("get_native_workspace_files", membership::BUSY, json!({}))
+        .await;
+    assert_eq!(verified["files"][0]["held"], verified["files"][0]["total"]);
+    // A member can also introduce a completely new listing after the founder
+    // has gone. The final byte read must originate at the new uploader.
+    let contents = b"Member upload while founder is offline";
+    let new_cid = upload_member_text(&member, "member.txt", contents).await;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let items = reader
+                .member_command("get_native_workspace_files", membership::BUSY, json!({}))
+                .await;
+            if items["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|f| f["cid"] == new_cid && f["author_verified"] == true)
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(750)).await;
+        }
+    })
+    .await
+    .expect("the new member-authored listing reached the other desktop");
+    let read = reader
+        .member_command(
+            "read_native_workspace_file",
+            membership::BUSY,
+            json!({"cid":new_cid,"maxBytes":contents.len()}),
+        )
+        .await;
+    assert_eq!(B64.decode(read.as_str().unwrap()).unwrap(), contents);
+    // Each ordinary member creates directly while the founder is closed.
+    let add_event = |title: &str, token: &str| json!({"title":title,"body":"","startTs":2000,"endTs":0,"image":"","token":token.repeat(16)});
+    member
+        .member_command(
+            "create_native_workspace_event",
+            membership::BUSY,
+            add_event("Practice", "16"),
+        )
+        .await;
+    reader
+        .member_command(
+            "create_native_workspace_event",
+            membership::BUSY,
+            add_event("Concert", "17"),
+        )
+        .await;
+    let mut deletion = serde_json::Value::Null;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let mut ready = true;
+            for (desktop, own) in [(&member, "Practice"), (&reader, "Concert")] {
+                let events = desktop
+                    .member_command("get_native_workspace_events", membership::BUSY, json!({}))
+                    .await;
+                let rows = events.as_array().unwrap();
+                for title in ["Practice", "Concert"] {
+                    if let Some(row) = rows.iter().find(|e| e["title"] == title) {
+                        assert_eq!(row["mine"], title == own);
+                        if title == "Practice" {
+                            deletion = json!({"id":row["id"],"version":row["version"]});
+                        }
+                    } else {
+                        ready = false;
+                    }
+                }
+            }
+            if ready {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("both peers see both events with the founder offline");
+    member
+        .member_command("delete_native_workspace_event", membership::BUSY, deletion)
+        .await;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let events = reader
+                .member_command("get_native_workspace_events", membership::BUSY, json!({}))
+                .await;
+            let rows = events.as_array().unwrap();
+            if rows.iter().all(|e| e["title"] != "Practice")
+                && rows.iter().any(|e| e["title"] == "Concert")
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the creator's delete reaches the other peer");
+    let page = "Member notebook";
+    let first = member
+        .member_command(
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save(page, "Written with the founder offline", 80),
+        )
+        .await;
+    let target = first["target"].as_str().unwrap();
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let wiki = reader
+                .member_command("get_native_workspace_wiki", membership::BUSY, json!({}))
+                .await;
+            if wiki["pages"][page] == "Written with the founder offline" {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("reader sees a new ordinary Wiki page with founder offline");
+    reader.member_command("save_native_workspace_wiki",membership::BUSY,
+        json!({"page":page,"target":target,"body":"Updated by its reader","token":"51".repeat(16)})).await;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let wiki = member
+                .member_command("get_native_workspace_wiki", membership::BUSY, json!({}))
+                .await;
+            if wiki["pages"][page] == "Updated by its reader" {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("the original writer sees the reader's edit while founder is offline");
+    reader.close().await;
+    member.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_members_exchange_announcement_posts_and_reactions_while_the_founder_is_offline() {
+    async fn observed(d: &Desktop, owners: &[&str]) -> (String, String, String) {
+        timeout(Duration::from_secs(150), async {
+            loop {
+                let view = d
+                    .member_command(
+                        "get_native_workspace_announcements",
+                        membership::BUSY,
+                        json!({}),
+                    )
+                    .await;
+                if let Some(row) = view["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|r| r["text"] == "Meet at noon")
+                {
+                    let by = row["reactions"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .find(|r| r["emoji"] == "tea")
+                        .and_then(|r| r["by"].as_array())
+                        .into_iter()
+                        .flatten()
+                        .map(|v| v.as_str().unwrap())
+                        .collect::<std::collections::BTreeSet<_>>();
+                    if by == owners.iter().copied().collect() {
+                        return (
+                            row["id"].as_str().unwrap().to_owned(),
+                            row["target"].as_str().unwrap().to_owned(),
+                            view["identity"].as_str().unwrap().to_owned(),
+                        );
+                    }
+                }
+                SystemClock.sleep(Duration::from_millis(600)).await;
+            }
+        })
+        .await
+        .expect("selected member received the announcement and expected reaction owners")
+    }
+    let root = tempfile::tempdir().unwrap();
+    async fn find_post(d: &Desktop, text: &str, present: bool) -> serde_json::Value {
+        timeout(Duration::from_secs(150), async {
+            loop {
+                let board = d
+                    .member_command(
+                        "get_native_workspace_announcements",
+                        membership::BUSY,
+                        json!({}),
+                    )
+                    .await;
+                let post = board["rows"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|row| row["text"] == text);
+                if post.is_some() == present {
+                    return post.cloned().unwrap_or(serde_json::Value::Null);
+                }
+                SystemClock.sleep(Duration::from_millis(300)).await;
+            }
+        })
+        .await
+        .expect("member noticeboard reached requested state")
+    }
+    let group = "Member announcement posts and reactions";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let a = governing::join_desktop(&founder, &root.path().join("a"), group).await;
+    let b = governing::join_desktop(&founder, &root.path().join("b"), group).await;
+    a.await_epoch("first reader sees second admission", 2).await;
+    b.await_epoch("second reader sees first admission", 2).await;
+    founder
+        .member_command(
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            json!({
+                "edit":{"kind":"post","text":"Meet at noon"},"token":"28".repeat(16)
+            }),
+        )
+        .await;
+    founder
+        .member_command(
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            json!({"edit":{"kind":"policy","on":true},"token":"32".repeat(16)}),
+        )
+        .await;
+    let grant = timeout(Duration::from_secs(150), async {
+        loop {
+            let board = a
+                .member_command(
+                    "get_native_workspace_announcements",
+                    membership::BUSY,
+                    json!({}),
+                )
+                .await;
+            if let Some(grant) = board["postingGrant"].as_str() {
+                break grant.to_owned();
+            }
+            SystemClock.sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (id, target, alice) = observed(&a, &[]).await;
+    let (bid, btarget, bob) = observed(&b, &[]).await;
+    assert_eq!((&id, &target), (&bid, &btarget));
+    assert_ne!(alice, bob);
+    b.connect_once(&a.share().await).await;
+    founder.close().await;
+    let create = json!({"edit":{"kind":"post","text":"Ordinary member notice","postingGrant":grant},"token":"33".repeat(16)});
+    for _ in 0..2 {
+        a.member_command(
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            create.clone(),
+        )
+        .await;
+    }
+    let notice = find_post(&b, "Ordinary member notice", true).await;
+    assert_eq!(notice["mine"], false);
+    assert_eq!(notice["privateDraft"], false);
+    a.member_command("apply_native_workspace_announcement",membership::BUSY,json!({"edit":{"kind":"edit",
+        "id":notice["id"],"expectedTarget":notice["target"],"text":"Updated ordinary notice"},"token":"34".repeat(16)})).await;
+    find_post(&b, "Updated ordinary notice", true).await;
+    a.member_command(
+        "apply_native_workspace_announcement",
+        membership::BUSY,
+        json!({"edit":{"kind":"delete",
+        "id":notice["id"],"expectedTarget":notice["target"]},"token":"35".repeat(16)}),
+    )
+    .await;
+    find_post(&b, "Updated ordinary notice", false).await;
+    let reaction = |on, token: &str, shown: &str| json!({"edit":{"kind":"reaction","id":id,"expectedTarget":shown,"emoji":"tea","on":on},"token":token.repeat(16)});
+    a.member_command(
+        "apply_native_workspace_announcement",
+        membership::BUSY,
+        reaction(true, "27", &"00".repeat(32)),
+    )
+    .await;
+    observed(&a, &[]).await;
+    for _ in 0..2 {
+        a.member_command(
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            reaction(true, "29", &target),
+        )
+        .await;
+    }
+    observed(&b, &[&alice]).await;
+    b.member_command(
+        "apply_native_workspace_announcement",
+        membership::BUSY,
+        reaction(true, "30", &target),
+    )
+    .await;
+    observed(&a, &[&alice, &bob]).await;
+    a.member_command(
+        "apply_native_workspace_announcement",
+        membership::BUSY,
+        reaction(false, "31", &target),
+    )
+    .await;
+    observed(&b, &[&bob]).await;
+    let rows = [("a", a.row.clone()), ("b", b.row.clone())];
+    a.close().await;
+    b.close().await;
+    for (dir, row) in rows {
+        let cold = Desktop::reopen(&root.path().join(dir), None, &row).await;
+        assert_eq!(observed(&cold, &[&bob]).await.0, id);
+        find_post(&cold, "Updated ordinary notice", false).await;
+        cold.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_departed_studio_requester_cancels_an_already_detached_workspace_turn() {
+    use catcoms_app::store::{NativeStudioRequest, NativeWikiAction};
+    struct Paused {
+        original: Arc<NativeStudioRequest>,
+        edge: Arc<BlockingIoBarrier>,
+    }
+    impl files::WorkspaceJob for Paused {
+        fn completed(&self) -> bool {
+            self.original.completed()
+        }
+        fn action(&self) -> NativeWikiAction<'_> {
+            self.edge.wait_once();
+            NativeWikiAction::Studio(&self.original)
+        }
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    let mut desktop = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&desktop.window, 1, "Scoped Studio reply");
+    run(&desktop.queue).await;
+    desktop.row = found_value(found.await.unwrap());
+    let state = desktop.app.state::<AppState>();
+    let source = desktop
+        .installed_source(&state, state.ui_session_generation.load(Ordering::SeqCst))
+        .await;
+    let (depart, signal) = tokio::sync::watch::channel(false);
+    let scope = source
+        .negative()
+        .require_also(Arc::new(catcoms_rt::RequestCancellation::new(signal, None)));
+    let (edge, release) = BlockingIoBarrier::new();
+    let original = Arc::new(NativeStudioRequest::prepare());
+    let job = Paused {
+        original: original.clone(),
+        edge: edge.clone(),
+    };
+    let mut waiting = Box::pin(files::workspace_turn_scoped(
+        &source, true, &state, job, scope,
+    ));
+    tokio::select! {
+        _ = edge.arrived.notified() => {}
+        _ = &mut waiting => panic!("workspace turn returned before its blocking worker entered"),
+    }
+    // Dropping the async waiter cannot abort spawn_blocking. Its original
+    // cancellation must travel into the store before authorization or graph work.
+    depart.send_replace(true);
+    drop(waiting);
+    drop(release);
+    let turn = timeout(
+        LOCAL_SELECTION,
+        source.member_work().foreground(source.negative()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(!original.completed());
+    drop(turn);
+    drop(source);
+    drop(state);
+    desktop.close().await;
+}
+
+/// Exercise the same guarded own-history read the timeline requests. A read
+/// selects the revision to watch and only returns evidence the background
+/// recovery worker has already obtained from a real silent holder.
+async fn await_silent_copies(
+    author: &Desktop,
+    create: ActionId,
+    revision: ActionId,
+    expected: &[String],
+) {
+    let original = id_hex(create);
+    let revision = id_hex(revision);
+    let mut last = Value::Null;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            last = author
+                .row_command(
+                    "get_message_page",
+                    history::BUSY,
+                    json!({"ownAction": original, "presentation":"confirmed-copies"}),
+                )
+                .await;
+            if last["item"]["revision"] == revision
+                && last["item"]["holders"].as_array().is_some_and(|holders| {
+                    holders.len() == expected.len()
+                        && expected.iter().all(|admission| {
+                            holders
+                                .iter()
+                                .any(|holder| holder.as_str() == Some(admission))
+                        })
+                })
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("silent peers did not confirm {revision}: {last:?}"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn automatic_discovery_reconnects_two_members_without_the_founder_or_saved_contacts() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Automatic member discovery";
+    let a = root.path().join("author");
+    let b = root.path().join("reader");
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let author = governing::join_desktop(&founder, &a, group).await;
+    let reader = governing::join_desktop(&founder, &b, group).await;
+    author.await_epoch("author selects reader", 2).await;
+    reader.await_epoch("reader selects author", 2).await;
+    let founder_row = founder.row.clone();
+    founder.close().await;
+    async fn exchange(author: &Desktop, reader: &Desktop, page: &str, token: &str) {
+        use tauri::Listener;
+        // The renderer subscribes once and reads the projection on native
+        // change. Require that very wake: repeated refresh IPC must not be
+        // what drives peer discovery or a cold reader's catch-up.
+        let changed = Arc::new(tokio::sync::Notify::new());
+        let notify = changed.clone();
+        let listener = reader
+            .app
+            .listen_any("chat-v2-workspace-document", move |event| {
+                if serde_json::from_str::<Value>(event.payload())
+                    .is_ok_and(|event| event["document"] == "wiki")
+                {
+                    notify.notify_one();
+                }
+            });
+        let saved = author
+            .member_command(
+                "save_native_workspace_wiki",
+                membership::BUSY,
+                json!({
+                    "page":page,"target":null,"body":"Direct member edit","token":token.repeat(16)
+                }),
+            )
+            .await;
+        assert!(
+            saved["target"].is_string(),
+            "author must commit {page}: {saved}"
+        );
+        let local = author
+            .member_command("get_native_workspace_wiki", membership::BUSY, json!({}))
+            .await;
+        assert_eq!(
+            local["pages"][page], "Direct member edit",
+            "author's durable projection for {page}"
+        );
+        eprintln!("automatic discovery: waiting for native notification for {page}");
+        let result = timeout(Duration::from_secs(100), async {
+            loop {
+                changed.notified().await;
+                let wiki = reader
+                    .member_command("get_native_workspace_wiki", membership::BUSY, json!({}))
+                    .await;
+                if wiki["pages"][page] == "Direct member edit" {
+                    break;
+                }
+            }
+        })
+        .await;
+        reader.app.unlisten(listener);
+        if result.is_err() {
+            // The writer in the last phase is the returned founder. Only the
+            // receiving ordinary member owns a joined-row diagnostic.
+            let holders = reader
+                .inspect_joined(|_, row, _, _| row.copy_holders().map(|peers| peers.len()))
+                .await;
+            panic!(
+                "automatic discovery missed {page}. Receiving member's live grants: {holders:?}"
+            );
+        }
+    }
+    exchange(&author, &reader, "After founder closed", "61").await;
+    let rows = (author.row.clone(), reader.row.clone());
+    author.close().await;
+    reader.close().await;
+    let reader = Desktop::reopen(&b, None, &rows.1).await;
+    let author = Desktop::reopen(&a, None, &rows.0).await;
+    exchange(&reader, &author, "After both restarted", "62").await;
+    let returned = Desktop::reopen(&root.path().join("founder"), None, &founder_row).await;
+    exchange(&returned, &reader, "After founder returns", "63").await;
+    returned.close().await;
+    author.close().await;
+    reader.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replies() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Silent delivery";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let author = governing::join_desktop(&founder, &root.path().join("author"), group).await;
+    let reader = governing::join_desktop(&founder, &root.path().join("reader"), group).await;
+    author.await_epoch("author selects reader", 2).await;
+    reader.await_epoch("reader selects author", 2).await;
+    reader.connect_once(&author.share().await).await;
+    let mut holders = Vec::new();
+    for member in [&author, &reader] {
+        let roster = member
+            .member_command("get_native_chat_members", membership::BUSY, json!({}))
+            .await;
+        holders.push(
+            roster["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["you"] == true)
+                .unwrap()["admission"]
+                .as_str()
+                .unwrap()
+                .to_owned(),
+        );
+    }
+    let create = founder
+        .save(
+            "send_message",
+            91,
+            json!({"text":"Two silent holders","replyTo":null}),
+        )
+        .await;
+    await_silent_copies(&founder, create, create, &holders).await;
+    // B just proved possession of F's post. Asking B for exactly that same ID
+    // from A must produce the successful empty response, never F's bytes.
+    let target_peer = reader.share().await.peer;
+    let stale = author
+        .inspect_joined(move |ready, row, channel, scope| {
+            let holders = row.copy_holders().expect("current Discovery contacts");
+            let mut old = holders
+                .iter()
+                .find(|h| h.peer == target_peer)
+                .unwrap()
+                .clone();
+            old.generation = holders
+                .iter()
+                .find(|h| h.peer != target_peer)
+                .unwrap()
+                .generation
+                .clone();
+            ready.prepare_author_copy_exchange(&row, channel, old, create, scope, &mut OsCryptoRng)
+        })
+        .await;
+    assert!(
+        matches!(stale, Err(V2MemberSaveRefusal::Stale)),
+        "a replaced grant cannot transmit the selected ActionId"
+    );
+    timeout(LOCAL_SELECTION, async {
+        loop {
+            let prepared = author
+                .inspect_joined(move |ready, row, channel, scope| {
+                    let holder = row
+                        .copy_holders()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .find(|h| h.peer == target_peer)
+                        .ok_or(V2MemberSaveRefusal::Stale)?;
+                    ready.prepare_author_copy_exchange(
+                        &row,
+                        channel,
+                        holder,
+                        create,
+                        scope,
+                        &mut OsCryptoRng,
+                    )
+                })
+                .await;
+            if let Ok(exchange) = prepared {
+                if let Ok(response) = exchange.receive().await {
+                    if let Ok(page) = author
+                        .inspect_joined(move |ready, row, _, scope| {
+                            ready.open_history_response(&row, response, &scope)
+                        })
+                        .await
+                    {
+                        assert!(page.is_current_cached() && page.author_copy().is_none());
+                        break;
+                    }
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(650)).await;
+        }
+    })
+    .await
+    .expect("third-party archive record receives an authenticated negative answer");
+    let founder_contact = founder.share().await;
+    let founder_admission = hex::encode(founder_contact.admission.as_bytes());
+    let post = author
+        .save(
+            "send_message",
+            92,
+            json!({"text":"Original","replyTo":null}),
+        )
+        .await;
+    let busy_open = Arc::new(super::super::copy_receipts::OpenProbe {
+        revision: post,
+        peer: founder_contact.peer,
+        received: Default::default(),
+        attempts: Default::default(),
+    });
+    *author
+        .app
+        .state::<AppState>()
+        .native_text
+        .copy_reply_probe
+        .lock()
+        .unwrap() = Some(busy_open.clone());
+    await_silent_copies(
+        &author,
+        post,
+        post,
+        &[founder_admission, holders[1].clone()],
+    )
+    .await;
+    assert_eq!(
+        busy_open.received.load(Ordering::SeqCst),
+        1,
+        "one physical founder reply"
+    );
+    assert!(
+        busy_open.attempts.load(Ordering::SeqCst) >= 2,
+        "the busy opener replayed that reply"
+    );
+    founder.close().await;
+    let edit = author
+        .save(
+            "edit_message",
+            93,
+            json!({"messageId":id_hex(post),"expectedRevision":id_hex(post),"text":"Changed"}),
+        )
+        .await;
+    await_silent_copies(&author, post, edit, &holders[1..]).await;
+    reader.close().await;
+    author.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_studio_two_members_share_new_score_without_founder_and_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Studio member collaboration";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
+    let reader = governing::join_desktop(&founder, &root.path().join("reader"), group).await;
+    member
+        .await_epoch("Studio writer selects the reader's admission", 2)
+        .await;
+    reader
+        .await_epoch("Studio reader selects the writer's epoch", 2)
+        .await;
+    let contact = member.share().await;
+    reader.connect_once(&contact).await;
+    let founder_row = founder.row.clone();
+    founder.close().await;
+    const TITLE: &str = "/content/title/selected/value";
+    let object = "9c".repeat(16);
+    let list = |d: &Desktop| json!({"channel":d.row["channel"]});
+    let read =
+        |d: &Desktop| json!({"channel":d.row["channel"],"object":object,"objectKind":"score"});
+    let score=member.member_command("studio_create",membership::BUSY,json!({
+        "channel":member.row["channel"],"object":object,"objectKind":"score","title":"Created without founder",
+        "nonce":"7a".repeat(16),"createdAtMs":840})).await;
+    assert_eq!(score["content"]["kind"], "score");
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let index = reader
+                .member_command("studio_list", membership::BUSY, list(&reader))
+                .await;
+            if index["content"]["objects"].get(&object).is_some() {
+                let held = reader
+                    .member_command("studio_read", membership::BUSY, read(&reader))
+                    .await;
+                if held.pointer(TITLE).and_then(|v| v.as_str()) == Some("Created without founder") {
+                    break;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(700)).await;
+        }
+    })
+    .await
+    .expect("second joined desktop discovered and opened the first member's Score");
+    let mut edit = read(&reader);
+    edit["nonce"] = "6c".repeat(16).into();
+    edit["epochId"] = score["epochId"].clone();
+    edit["body"] = json!({"op":"set_header","field":"title","value":"From the other member"})
+        .to_string()
+        .into();
+    reader
+        .member_command("studio_apply", membership::BUSY, edit)
+        .await;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            if member
+                .member_command("studio_read", membership::BUSY, read(&member))
+                .await
+                .pointer(TITLE)
+                .and_then(|v| v.as_str())
+                == Some("From the other member")
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(700)).await;
+        }
+    })
+    .await
+    .expect("the first desktop receives the second member's edit while founder remains offline");
+    let returned = Desktop::reopen(&root.path().join("founder"), None, &founder_row).await;
+    // Re-establish one approved connection to the returning founder. The Studio
+    // tab must find the ordinary member's state without re-authoring the score.
+    let founder_contact = returned.share().await;
+    member.connect_once(&founder_contact).await;
+    let mut found_index = false;
+    let mut last_title = serde_json::Value::Null;
+    let recovered = timeout(Duration::from_secs(150), async {
+        loop {
+            found_index = returned
+                .member_command("studio_list", membership::BUSY, list(&returned))
+                .await["content"]["objects"]
+                .get(&object)
+                .is_some();
+            if found_index {
+                let object = returned
+                    .member_command("studio_read", membership::BUSY, read(&returned))
+                    .await;
+                last_title = object
+                    .pointer(TITLE)
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                if last_title.as_str() == Some("From the other member") {
+                    break;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(700)).await;
+        }
+    })
+    .await;
+    assert!(
+        recovered.is_ok(),
+        "returning founder's Studio index contains Score: {found_index}, last title: {last_title}"
+    );
+    returned.close().await;
+    let reader_row = reader.row.clone();
+    let member_row = member.row.clone();
+    reader.close().await;
+    member.close().await;
+    for (path, row) in [("reader", reader_row), ("member", member_row)] {
+        let cold = Desktop::reopen(&root.path().join(path), None, &row).await;
+        let held = cold
+            .member_command("studio_read", membership::BUSY, read(&cold))
+            .await;
+        assert_eq!(
+            held.pointer(TITLE).and_then(|v| v.as_str()),
+            Some("From the other member")
+        );
+        cold.close().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_studio_frame_pixels_reach_another_member_with_founder_offline_and_survive_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Studio frame collaboration";
+    let mut founder = Desktop::unlock(&root.path().join("founder"), None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let author = governing::join_desktop(&founder, &root.path().join("artist"), group).await;
+    let reader = governing::join_desktop(&founder, &root.path().join("viewer"), group).await;
+    author.await_epoch("artist knows reader", 2).await;
+    reader.await_epoch("viewer knows artist", 2).await;
+    reader.connect_once(&author.share().await).await;
+    founder.close().await;
+
+    let object = "9b".repeat(16);
+    let mut pix = b"PIX1".to_vec();
+    pix.extend([
+        191, 143, 3, 0, 0, 0, 0, 1, 16, 16, 16, 2, 64, 64, 64, 3, 255, 255, 255,
+    ]);
+    for _ in 0..108 {
+        pix.extend([255, 0]);
+    }
+    let cid = Cid::of(&pix).to_hex();
+    let create = json!({"channel":author.row["channel"],"object":object,"objectKind":"flipnote","title":"Peer drawing","nonce":"21".repeat(16),"createdAtMs":841});
+    let note = author
+        .member_command("studio_create", membership::BUSY, create)
+        .await;
+    let upload = json!({"channel":author.row["channel"],"bytesB64":B64.encode(&pix)});
+    let published = author
+        .member_command("publish_pix", membership::BUSY, upload)
+        .await;
+    assert_eq!(published["cid"], cid);
+    let read =
+        |d: &Desktop| json!({"channel":d.row["channel"],"object":object,"objectKind":"flipnote"});
+    let lookup = |d: &Desktop| json!({"channel":d.row["channel"],"cid":cid,"maxBytes":pix.len()});
+    // Upload alone is private. No Studio selection licenses a request for it.
+    assert!(reader
+        .member_command("request_blob_bounded", membership::BUSY, lookup(&reader))
+        .await
+        .is_null());
+    let mut frame = read(&author);
+    frame["epochId"] = note["epochId"].clone();
+    frame["nonce"] = "22".repeat(16).into();
+    frame["body"]=json!({"op":"insert_frame","frame":"55".repeat(16),"after":null,"cid":cid,"bytes":pix.len()}).to_string().into();
+    // The signed operation reaches disk but the process loses the follow-up
+    // receipt. A reopened author must repair precisely this request on demand.
+    author
+        .app
+        .state::<AppState>()
+        .native_text
+        .interrupt_pixel_receipt
+        .store(true, Ordering::SeqCst);
+    frame["expectedContext"] = author.row["context"].clone();
+    frame["server"] = author.row["server"].clone();
+    assert!(matches!(
+        command_after_busy(
+            &author.window,
+            &author.queue,
+            "studio_apply",
+            membership::BUSY,
+            frame
+        )
+        .await,
+        tauri::ipc::InvokeResponse::Err(_)
+    ));
+    let author_row = author.row.clone();
+    author.close().await;
+    let author = Desktop::reopen(&root.path().join("artist"), None, &author_row).await;
+    assert!(author
+        .member_command("studio_read", membership::BUSY, read(&author))
+        .await
+        .to_string()
+        .contains(&cid));
+    reader.connect_once(&author.share().await).await;
+    timeout(Duration::from_secs(240), async {
+        loop {
+            let installed = reader
+                .member_command(
+                    "studio_list",
+                    membership::BUSY,
+                    json!({"channel":reader.row["channel"]}),
+                )
+                .await;
+            if installed.to_string().contains(&object) {
+                let frame = reader
+                    .member_command("studio_read", membership::BUSY, read(&reader))
+                    .await;
+                if frame.to_string().contains(&cid) {
+                    break;
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(650)).await;
+        }
+    })
+    .await
+    .expect("peer opened the signed frame with the founder offline");
+    let (edge, release) = BlockingIoBarrier::new();
+    *reader
+        .app
+        .state::<AppState>()
+        .native_text
+        .pixel_disk_probe
+        .lock()
+        .unwrap() = Some(edge.clone());
+    let mut visit = json!({"channel":reader.row["channel"],"object":object,"visit":"71".repeat(16),"active":true});
+    reader
+        .member_command(
+            "watch_native_studio_pixels",
+            membership::BUSY,
+            visit.clone(),
+        )
+        .await;
+    timeout(Duration::from_secs(160), edge.arrived.notified())
+        .await
+        .expect("peer staged the frame outside the member turn");
+    let roster = reader
+        .member_command("get_native_chat_members", membership::BUSY, json!({}))
+        .await;
+    assert!(!roster.is_null());
+    visit["active"] = false.into();
+    reader
+        .member_command(
+            "watch_native_studio_pixels",
+            membership::BUSY,
+            visit.clone(),
+        )
+        .await;
+    drop(release);
+    assert!(reader
+        .member_command("request_blob_bounded", membership::BUSY, lookup(&reader))
+        .await
+        .is_null());
+    visit["active"] = true.into();
+    visit["visit"] = "72".repeat(16).into();
+    reader
+        .member_command("watch_native_studio_pixels", membership::BUSY, visit)
+        .await;
+    // A read for a linked score does not take the drawing's active media visit.
+    reader
+        .member_command(
+            "studio_read",
+            membership::BUSY,
+            json!({"channel":reader.row["channel"],"object":"19".repeat(16),"objectKind":"score"}),
+        )
+        .await;
+    timeout(Duration::from_secs(160), async {
+        loop {
+            let bytes = reader
+                .member_command("request_blob_bounded", membership::BUSY, lookup(&reader))
+                .await;
+            if !bytes.is_null() {
+                assert_eq!(bytes["bytes_b64"], B64.encode(&pix));
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(700)).await;
+        }
+    })
+    .await
+    .expect("the open viewer automatically fetched the author's exact pixels");
+    let row = reader.row.clone();
+    author.close().await;
+    reader.close().await;
+    let cold = Desktop::reopen(&root.path().join("viewer"), None, &row).await;
+    assert_eq!(
+        cold.member_command("request_blob_bounded", membership::BUSY, lookup(&cold))
+            .await["bytes_b64"],
+        B64.encode(&pix)
+    );
+    cold.close().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn legacy_leave_refuses_a_live_native_text_row() {
     let root = tempfile::tempdir().unwrap();
@@ -147,7 +1355,18 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
 
 impl Desktop {
     async fn unlock(path: &Path, pause: Option<&Arc<AdmissionBarrier>>) -> Self {
+        Self::start(path, pause, false).await
+    }
+
+    async fn start(
+        path: &Path,
+        pause: Option<&Arc<AdmissionBarrier>>,
+        isolated_link: bool,
+    ) -> Self {
         let (app, window, queue) = app(path.to_owned(), None, true);
+        if isolated_link {
+            app.manage(super::super::workspace_delivery::IsolatedPeerNetwork);
+        }
         if let Some(pause) = pause {
             *app.state::<AppState>()
                 .native_text
@@ -165,9 +1384,12 @@ impl Desktop {
     }
 
     async fn reopen(path: &Path, pause: Option<&Arc<AdmissionBarrier>>, prior: &Value) -> Self {
-        let mut desktop = Self::unlock(path, pause).await;
-        let resume = resume_request(&desktop.window);
-        run(&desktop.queue).await;
+        Self::unlock(path, pause).await.resume_row(prior).await
+    }
+
+    async fn resume_row(mut self, prior: &Value) -> Self {
+        let resume = resume_request(&self.window);
+        run(&self.queue).await;
         let resumed = found_value(resume.await.unwrap());
         let [row] = resumed["servers"].as_array().unwrap().as_slice() else {
             panic!("a cold bubble holder has its one original Chat V2 row");
@@ -175,8 +1397,8 @@ impl Desktop {
         for field in ["server", "context", "channel"] {
             assert_eq!(row[field], prior[field]);
         }
-        desktop.row = row.clone();
-        desktop
+        self.row = row.clone();
+        self
     }
 
     async fn close(self) {
@@ -835,6 +2057,20 @@ async fn write_bubble(
         )
         .await;
     let retained = holder.await_original(holder_name, "reply", survivor).await;
+    // The desktop's delivery mark consumes the authenticated admission and the
+    // exact parent from this read, including when the founder is unreachable.
+    let projected = holder
+        .row_command(
+            "get_message_page",
+            history::BUSY,
+            json!({"archivedAction": id_hex(survivor), "presentation": "signed-reply"}),
+        )
+        .await;
+    assert_eq!(projected["item"]["presentation"]["reply_to"], id_hex(base));
+    assert_eq!(
+        projected["item"]["presentation"]["reply_admission"],
+        hex::encode(admission.as_bytes())
+    );
     let originals = [
         (removed, first),
         (edit, revised),
@@ -923,23 +2159,9 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
     timeout(LOCAL_SELECTION, idle.arrived.notified())
         .await
         .expect("the founder's real Join wake produced one idle scan");
-    timeout(
-        LOCAL_SELECTION,
-        founder
-            .app
-            .state::<AppState>()
-            .native_text
-            .founder_discovery_omitted
-            .notified(),
-    )
-    .await
-    .expect("the original founder omitted Discovery before its first save");
-    assert_ne!(
-        joined
-            .inspect_joined(|_, row, _, _| row.founder_own_history_peer())
-            .await,
-        Some(founder_peer),
-    );
+    // Even an empty warm founder verifies a joined member's Discovery so
+    // that member can publish the group's first workspace document.
+    joined.require_founder_outbox_only(founder_peer).await;
 
     let turn = Arc::new(PublicationTurnProbe {
         before: AdmissionBarrier::new(),
@@ -1088,7 +2310,9 @@ async fn native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_par
 async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
-    let mut founder = Desktop::unlock(&root.join("founder"), None).await;
+    // The devices can use the explicit TCP routes below. The host's shared
+    // loopback LAN must not short-circuit the network partition proof.
+    let mut founder = Desktop::start(&root.join("founder"), None, true).await;
     let request = found_request(&founder.window, 1, "Offline bubbles");
     run(&founder.queue).await;
     founder.row = found_value(request.await.unwrap());
@@ -1098,7 +2322,7 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
         let invite = founder
             .member_command("mint_invite_fresh", invite_mint::BUSY, json!({}))
             .await;
-        let mut joined = Desktop::unlock(&root.join(name), None).await;
+        let mut joined = Desktop::start(&root.join(name), None, true).await;
         joined.row = timeout(
             LOCAL_SELECTION,
             command_value_after_busy(
@@ -1192,8 +2416,14 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     holder_right.close().await;
     let park_left = AdmissionBarrier::new();
     let park_right = AdmissionBarrier::new();
-    let holder_left = Desktop::reopen(&left_path, Some(&park_left), &left_row).await;
-    let holder_right = Desktop::reopen(&right_path, Some(&park_right), &right_row).await;
+    let holder_left = Desktop::start(&left_path, Some(&park_left), true)
+        .await
+        .resume_row(&left_row)
+        .await;
+    let holder_right = Desktop::start(&right_path, Some(&park_right), true)
+        .await
+        .resume_row(&right_row)
+        .await;
     timeout(LOCAL_SELECTION, async {
         tokio::join!(park_left.arrived.notified(), park_right.arrived.notified());
     })
@@ -1277,7 +2507,10 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     );
 
     rollback::check_with_pinned_main(&left_path).await;
-    let solo = Desktop::reopen(&left_path, None, &left_row).await;
+    let solo = Desktop::start(&left_path, None, true)
+        .await
+        .resume_row(&left_row)
+        .await;
     require_union(&solo, &left, &right, (base_id, base)).await;
     solo.close().await;
 }

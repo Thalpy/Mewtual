@@ -20,6 +20,7 @@ function reopen(reloaded: object[]) {
     const warnings = [];
     let callControllerClaims = 0;
     const callMappingSession = { claimController() { callControllerClaims++; return Promise.resolve(null); } };
+    const clearJoinForm = () => {};
     const sessionStorage = { removeItem() {} };
     const toast = (...args) => warnings.push(args);
     const loadUiContinuity = () => new Promise(() => {});

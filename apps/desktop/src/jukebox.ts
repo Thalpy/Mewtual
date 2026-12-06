@@ -77,8 +77,11 @@ export function mediaOrigin(userAgent: string = ua()): string {
  * because that helper percent-encodes the whole path into one segment, and the backend routes on
  * `/<server>/<cid>` as two.
  */
-export function mediaUrl(server: number, cid: string, userAgent: string = ua()): string {
-  return `${mediaOrigin(userAgent)}/${server}/${encodeURIComponent(cid)}`;
+export function mediaUrl(server: number, cid: string, userAgent: string = ua(), context?: string, manifest?: number[]): string {
+  // The V2 handler binds the request to the original membership even if the numeric slot is reused.
+  const route = context === undefined ? String(server) : `v2/${server}/${encodeURIComponent(context)}`;
+  const suffix = context && manifest?.length === 32 ? "/" + manifest.map(b => b.toString(16).padStart(2, "0")).join("") : "";
+  return `${mediaOrigin(userAgent)}/${route}/${encodeURIComponent(cid)}` + suffix;
 }
 
 const VIDEO_EXT = new Set(["mp4", "m4v", "webm", "mkv", "mov", "avi", "ogv"]);

@@ -1,5 +1,142 @@
 # Threat model; client integrity & enforcement boundaries
 
+## Automatic V2 route discovery
+
+The native row derives a dedicated LAN AEAD key from the selected MLS metadata
+exporter, group, profile, governing head and epoch. A one-member group cannot
+enable this protocol. Network input cannot select the row or transfer a route
+between groups. The receiving client verifies the current admission's signed
+contact card and the proposed Noise key. LAN response packets also prove
+possession of that Noise key on fresh challenges at the observed on-link UDP
+source. Only the TCP port in the signed contact is eligible on this path.
+
+A recovered member can lack the historical founder transport pin. Its workspace
+can accept the genesis holder on a live connection after verifying the holder's
+signed contact, the current genesis admission and the original profile and
+creation. This provisional grant lives in a separate slot, confers no archive,
+copy, or governing authority, and expires on disconnect, membership change,
+or installation of a historical pin. A conflicting known pin rejects the proof.
+
+Public introductions accept a single direct numeric public TCP socket.
+A currently authorized introducer checks the subject's signed public offer
+against the IP observed on their own authenticated stream. The recipient relies
+on that introducer's observation. Colluding admitted peers can nominate a
+third-party public socket within the shared dial budget. No history, file or
+workspace grant follows from a route. Normal bilateral Discovery must succeed
+on the resulting authenticated connection.
+
+Each sender consents to recent referrals for three minutes and reconnects by
+previously connected members for up to one day. An endpoint only enters the
+bounded vault-encrypted restart cache after an exact outbound Noise connection
+and current-group authorization. Locking the row, changing membership or
+passing the signed expiry retires its authority. Private, loopback and
+relay addresses cannot enter that cache. These mechanisms do not create a
+publicly reachable endpoint through a restrictive NAT.
+
+## Joined chat publication and source retirement
+
+An admitted joined device can hold one paid outbound chat publication per
+original source. Reserving it requires a live local preparation and a real
+outbox item. The frame charge precedes sealing. The transport keeps the
+charge, physical source custody and publication reservation while it owns
+the operation. A stalled send leaves two local preparation slots available.
+Closing the source atomically prevents new reservations. The source can
+finish retiring only when both local preparations and the publication drain.
+
+An archive inventory is only an offer of action IDs. To credit a silent holder,
+the sender must open an exact response bound to the holder's original live grant
+and connection. It compares the original signed bytes, including the signature,
+to the digest of the selected local revision. The admission counted is the
+authenticated holder's. The evidence means the holder could return that revision
+at that time. The sender's current row retains at most 64 revisions and 64 holders
+per revision in memory. An author-copy request deliberately reveals the queried
+ActionId to that connected current peer even if it missed the message. It
+carries neither the original signature nor its digest. Both endpoints verify
+the exact Discovery grant, channel, live admission and original connection.
+Before disk access the provider charges a separate per-grant and process budget.
+Missing and foreign records yield the same empty encrypted answer. A positive
+response also requires a valid current signing delegation for the requester's
+admission and the exact revision. The grant confers no inventory or forwarding
+rights and never opens review-only history.
+
+## Workspace document and Studio boundaries
+
+A Flipnote pixel reply requires a current peer grant, the playable selected frame
+in an open document and an encrypted publication receipt for that exact reference.
+A local edit reserves its receipt slot after validating the actual PIX. That
+pending record carries the digest of the full local operation and cannot serve
+pixels. A successful signed commit promotes it. Following interruption, a
+request can finish promotion only with the original admission's matching local
+intent and the identical signed operation in the current open document. Receiving the complete,
+verified pixels from a peer can also earn it. A private upload and a remote
+declaration with the same CID cannot create this receipt. Graph mutations revoke
+prepared replies and the original peer grant fences egress. The recipient checks
+the live selection, the 64 KiB limit, exact length, hash, format and 192 by 144
+dimensions before storing the bytes. Content and receipts share one bounded
+physical inventory. A crash between their writes leaves the frame eligible for retry.
+
+
+An encrypted workspace frame can select four original document types. The
+receiver checks the live V2 epoch, inner and outer type and ID, author signature,
+signed group and profile origin, and bounded Automerge change before
+choosing the current admission's journal. The workspace subscription has its
+own resources on the existing mesh connection. Admitting a member makes the
+founder's shared workspace revisions available to that member. Chat history
+continues to follow its separate membership and history rules.
+
+A calendar creation binds its full device, admission, group, profile, token and
+normalized event fields. A member removal names exact creation hashes. Receivers
+reconstruct the signed operation and check each observed creator and admission
+before applying it. Missing creations can arrive on a later journal pass.
+Independent creations with a reused token can coexist, and a removal only
+covers the versions its author observed. A founder may certify an accepted
+operation for later historical replay.
+
+An ordinary member's file ADD or Wiki body save requires the current MLS signing key
+and its exact Admission. Ordinary publishers need a signed Discovery grant on the physical
+connection. The receiver reconstructs the restricted change before inserting it. The
+founder's signed receipt can subsequently prove historical authorship after a departure.
+For reviewed Wiki changes the founder signs the observation time, bound to the exact
+original. An editor-supplied timestamp cannot start or shorten that review interval.
+
+Studio borrows the selected member's original MLS device for a typed P1 operation.
+The encrypted physical Studio store derives its keys from the authenticated parent
+vault. It verifies the child identity, the member map and the native directory
+identities. One account-wide inventory covers all original epoch families and
+retired admissions. Creative media names and encryption keys are scoped to the
+full admission. The account-wide limit includes unpublished media, with one
+additional fixed crash-recovery staging slot. Reading a known content ID requires
+the matching admission. A frame edit needs verified 192 by 144 PIX bytes. Signed
+references and durable media are independent operations. The storage worker checks
+membership again before publishing results to the window.
+
+V2 file uploads and exports use the selected device and group file key. Decryption
+checks each original reference and the full plaintext CID before external publication.
+A member list, a signed listing and a local message submission each prove different
+facts. File availability and compact message status indicators report only their
+respective evidence.
+
+A source accepts connected file reads only on the original live Discovery grant.
+Every window binds the group and governing scope, both parties, manifest version,
+chunk CID, index and offset. The reply key also binds the request. A physical read
+pins the original vault and blob owner. Replacing the index, losing the selected
+membership, or disconnecting invalidates its publication authority. One cached chunk
+can serve successive windows for 30 seconds of inactivity and at most two minutes
+total. The source admits at most 16 sealed pages per second per grant and 64 per
+process. Rejected per-grant requests consume no aggregate egress allowance.
+
+Automatic member removal recovery uses the current founder's exclusive
+runtime loan to check the saved writer and its original admission before
+continuing that same writer. A roster entry alone cannot authorize a fresh
+removal through this recovery operation. Session and row retirement still
+invalidate the native command. A settled or missing writer refuses.
+
+The native Text V2 timeline can request a received post's signer, presentation
+timestamp and reply reference alongside its text. The bridge releases these
+fields inside the same publication guard as a visible live or archived body.
+The timestamp sorts the display only. Reply, edit, review and membership
+authority still come from the selected native context and revision.
+
 Default native Text V2 startup can finish a local departure when an
 authenticated claim binds both catalog frames and the original paid
 registry. It selects the closure only for the matching original founder
@@ -89,6 +226,20 @@ recipient still has to prove the membership anchor, selected case and
 original Remove before selecting an effect. Version 1 private headers
 provide no public case transition evidence.
 
+A portable announcement binds the founder's unique open-policy write, the current member's signing identity and admission, and the request token. Edit and delete additionally bind the original post object and its creating admission. Each receiver checks the exact signed change against its shared causal parents. At the first closure, the feed retains the creations that the founder had observed. Reopening the feed or witnessing a late creation cannot retroactively admit that post. Its original signed bytes can remain with peers and in historical catch-up. Only the creating admission sees it marked withdrawn. Subsequent local draft text stays in the origin vault. The journal reserves storage for member deletion, its future certificate and founder moderation.
+
+A portable V2 announcement reaction authenticates the original member's admission
+and restricts a change to that device's emoji on the exact post object it observed.
+The receiving member reconstructs the expected change on authenticated, shareable
+parents and compares its bytes with the signed original. Old private edits cannot
+be used as dependencies. Concurrent deletion or replacement keeps the reaction
+attached to its original object. A portable desired state takes precedence over an older
+private reaction from that same signer on that object and emoji. Concurrent signed intents
+from one equivocating device can change its own reaction. A retry token does not prove
+that device issued only one intent. A founder may sign a historical witness for this
+one accepted change. The vault reserves space for outstanding witnesses and feed
+moderation before committing another edit.
+
 Chat V2 history discovery can reveal IDs and the scanned ordinal range of a
 current member's outbox to an authorized current peer with the channel
 exporter. Authorization can come from an explicitly approved contact or a
@@ -161,20 +312,17 @@ still recover history from other verified members. A remote inventory
 cannot initialize or settle an outbox. Local publication or authoring
 must open the selected outbox first.
 
-An idle original warm founder can omit publication and its own-outbox
-Discovery preparation after acquiring its row turn if the governing
-Head has yet to install, or if
-its existing member lane has never been bound to an outbox. Every save
-must bind that lane before final admission, including a save whose
-caller later stops waiting. The founder's Discovery grant only serves its
-own outbox. Once the lane has been bound, publication and Discovery use
-their full proof paths. Cold recovery and publication checkpointing also
-keep their full storage checks.
+A warm founder answers signed Discovery after its governing Head installs,
+including before it sends chat or creates any workspace documents. A fresh
+outbox stays idle until authoring or publication binds the member lane.
+The founder's own-outbox inventory still requires its original stored data.
+Cold recovery and publication checkpoints retain their full storage checks.
 
-Sharing the original founder's signed contact starts its ordinary archive
-checks in the current warm UI session. A recovered founder can also
-start those checks after signed Discovery proves an exact connected
-holder. The holder still needs its own ordinary contact approval.
+Warm and reopened founders automatically look for eligible archive holders.
+An empty group makes no archive request. A holder's denial or repeated quiet
+sweeps back off to one minute. A fresh grant starts immediately and a live loss
+can bring that publisher's next attempt forward. The holder independently
+authorizes access to archived conversations.
 The original session, exact Noise connection and current governing
 membership fence each page, original and dependency. Optional archive
 requests alternate on the existing inventory slot. Live ancestry keeps

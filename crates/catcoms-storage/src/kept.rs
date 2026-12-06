@@ -1669,6 +1669,13 @@ impl<R: CryptoRngCore> BlobStore for KeptBlobStore<R> {
     fn is_persistent(&self) -> bool {
         self.primary.is_persistent()
     }
+    fn put_guarded(
+        &mut self,
+        bytes: &[u8],
+        publish: &mut crate::blob::BlobPublication<'_>,
+    ) -> Result<Cid, StorageError> {
+        self.primary.put_guarded(bytes, publish)
+    }
     fn put(&mut self, bytes: &[u8]) -> Result<Cid, StorageError> {
         self.primary.put(bytes)
     }

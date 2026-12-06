@@ -6,6 +6,12 @@ Mewtual is a **peer-to-peer, end-to-end-encrypted, invite-only** group chat. The
 
 This guide covers the **desktop app** (`apps/desktop`).
 
+The Chat V2 preview creates peer-to-peer groups. The founder approves membership changes. For chat, files and workspace edits, the founder is another peer. Two members with a direct connection can continue working together while the founder is offline. Dedicated server mode is unavailable in this preview.
+
+If Alice and Bob each join through the founder, both learn how to reach the founder. The preview does not automatically introduce Alice to Bob. If the founder closes the app before they establish another route, they lose contact with each other.
+
+The founder can open the Announcements board to everyone. If the board closes while you are typing, saving keeps your words as a private draft. An announcement shared during a network split can later appear as **Withdrawn from feed**. Members who received it earlier may still have its original text.
+
 ---
 
 ## 1. Running the app
@@ -24,8 +30,9 @@ trigger a Windows SmartScreen warning. The recipient needs the **WebView2 runtim
 Windows 11; a free installer for older Windows). Use `--no-bundle` instead only when you
 specifically need a local portable executable.
 
-> **Don't share a debug build** (`target/debug/…`). A debug build loads its UI from a local
-> dev server and shows a "can't reach the page" error on any other machine.
+Opening a development executable directly can show **localhost refused to connect**. It expects
+Vite on port 1420. The packaged desktop app and the standalone **Mewtual-Chat-V2.exe** preview
+include the UI and open without Vite.
 
 **For development:**
 
@@ -109,6 +116,9 @@ You're now in a shared, encrypted `#general` channel. Type and send.
 ---
 
 ## 4. The layout
+
+The Chat V2 preview opens these seven tabs in one group per vault. Private DMs and
+multi-group navigation still need V2 support. Hover over a message tick to see its delivery state.
 
 - **Left rail**; your servers (one icon each), **DMs**, the cross-server **Inbox / News** feed,
   **Server Space** (the orbit icon), **＋** to add one, and **💬** to send feedback
@@ -366,14 +376,13 @@ and two desktop UI release observations need separate evidence. See the
 
 ### Who carries the traffic (step 2 of founding)
 
-Founding asks this and will not proceed until you have answered it. Step 2 of the found pane is a
-choice between two shapes, and neither is the safer one; they guard against different people.
+The v0.20 founding form offers two ways for group members to reach each other.
+The Chat V2 alpha.21 preview creates a Friend mesh.
 
-- **Friend mesh** (peer to peer, no server); everyone connects to everyone, and every member's
-  device keeps the encrypted history, so any one of them can catch the others up. It requires
-  nothing: no machine to run, no address to paste. Members may see each other's IP addresses, a
-  ban depends on every member's app playing fair, and catch-up waits until another member is
-  online. Works on a LAN with no internet at all. Best for friend circles and small crews.
+- **Friend mesh** lets reachable members connect to one another. A member that holds missed
+  messages can help another catch up after the founder goes offline. The group can keep working
+  with a partial mesh. Direct connections expose the peers' IP addresses to each other.
+  Devices on the same LAN can connect using a reachable LAN address.
 - **Community node** (a decentralised server you run); everyone connects through an always-on
   machine of yours. It forwards encrypted traffic, keeps members' addresses from each other, and
   serves signed snapshots so catch-up works when nobody else is online. It holds no group keys,
@@ -383,6 +392,15 @@ choice between two shapes, and neither is the safer one; they guard against diff
 Picking **Community node** reveals **Your node's address** and the **Found server** button stays
 disabled until you fill it in; set the node up with `catcomsctl relay` (below) and paste the line
 it prints. If you don't have a node yet, the pane says so itself: pick Friend mesh instead.
+
+**Chat V2 alpha.21 preview.** In Friend mesh, the founder approves membership
+changes. Connected members can talk, exchange files and calendar events, and edit the same Wiki or
+Studio score while the founder is offline. Two members who have only connected
+to the founder still need a route to each other. This preview currently requires
+the contact controls for that first direct connection. Once connected, members
+catch up automatically on the data their sharing settings allow. Members can also add
+or remove their own emoji on a shared announcement while the founder is offline.
+A group with just its founder can work locally.
 
 ### Addresses (Advanced: connectivity)
 
@@ -419,7 +437,7 @@ invite after the previous one is consumed, or whenever you want to deliberately 
 Ordinary founder invites expire after one hour; standing switchboard routes inside an assisted
 invite expire much sooner.
 
-After joining, the original inviter is no longer the only route. Mewtual keeps the newest signed
+In v0.20 Friend mesh, the original inviter is one of several possible routes. Mewtual keeps the newest signed
 IPv4/IPv6 candidate record for each member, polls a bounded sample of known connections through
 authenticated peer exchange, and retries unavailable members with increasing randomized delays.
 A newly signed address update is tried immediately. Any reachable member can supply the current

@@ -18,6 +18,7 @@ use super::{to_ident, Command};
 /// This excludes already-admitted gossip-cache/handler state and caller-owned input allocations.
 pub(super) const MAX_IN_FLIGHT: usize = 16;
 
+#[derive(Clone)]
 pub(super) struct Outbound {
     pub(super) commands: mpsc::WeakSender<Command>,
     pub(super) slots: Arc<Semaphore>,
