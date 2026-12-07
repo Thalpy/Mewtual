@@ -20,6 +20,12 @@ Studio reads of an already bound child need one membership turn. A first open
 still verifies the original vault and membership files, and mutations still run
 storage accounting before committing. An ordinary Studio Save can project its
 durable result directly. Moving between tabs never needs a manual refresh.
+The Studio transport follows the device identity from the selected membership
+roster, including when it arrives after the editor opens. A delayed first tick
+or a seek starts each note at its elapsed envelope level on the local audio
+clock. In a score with a fresh sound rack, the first pitched note adds the
+Triangle instrument. Reopening a flattened PIX frame selects its base layer
+so saved pixels can be erased.
 
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and

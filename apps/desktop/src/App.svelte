@@ -4647,10 +4647,12 @@
     const expectedContext = cur.context;
     const request = ++nativeRosterRequest;
     const scope = { server, mount, context: expectedContext };
+    const current = () => request === nativeRosterRequest && nativeRosterWanted && chatLedgerMount === mount
+      && unlockedViewCurrent(generation, server) && cur?.context === expectedContext;
     nativeRoster = { ...scope, members: [], canRemove: false, failure: "", loading: true };
     try {
-      const roster = await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext });
-      if (request === nativeRosterRequest && nativeRosterWanted && unlockedViewCurrent(generation, server) && cur?.context === expectedContext) {
+      const roster = await retryWorkspaceRequest(current, () => invoke<NativeRoster>("get_native_chat_members", { server, expectedContext }));
+      if (current()) {
         const reviewRemovals = roster.members.some(member => member.you && member.founder)
           ? decodeNativeReviewRemovals(roster.reviewRemovals) : [];
         nativeRoster = { ...roster, reviewRemovals, ...scope, failure: "", loading: false };
@@ -4664,7 +4666,7 @@
         }
       }
     } catch (error) {
-      if (request === nativeRosterRequest && nativeRosterWanted && unlockedViewCurrent(generation, server) && cur?.context === expectedContext) {
+      if (current()) {
         nativeRoster = { ...scope, members: [], canRemove: false, failure: String(error), loading: false };
       }
     }

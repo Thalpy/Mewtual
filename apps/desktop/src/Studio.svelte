@@ -119,8 +119,8 @@
   const scopeWaiting = $derived.by(() => { void studio.rev; return studioScopeWaiting(server, channel, expectedContext); });
   const waitTally = $derived.by(() => { void studio.rev; return scopeWaiting ? session.saveTally() : null; });
   $effect(() => {
-    const s = server, c = channel, context = expectedContext; void scopeWaiting;
-    untrack(() => setStudioScope(s, c, context));
+    const s = server, c = channel, context = expectedContext, identity = me; void scopeWaiting;
+    untrack(() => setStudioScope(s, c, context, identity));
   });
   // The sidebar selects; the surface follows the selection (and re-opens after a remount).
   $effect(() => {
@@ -228,7 +228,7 @@
   let penSeen = $state(false);
   let mirror = $state<Mirror>({ h: false, v: false });
   let color = $state(1); // palette index
-  let layer = $state(2);
+  let layer = $state(0);
   let layerVisible = $state([true, true, true]);
   let onion = $state(true);
   let grid = $state(true);
@@ -363,6 +363,10 @@
     try { img = decodePix(bytes); } catch (e) { raster = null; rasterRef = ""; onnotice(`frame pixels rejected: ${reason(e)}`, "warn"); return; }
     const r = new PixRaster(img.w, img.h, img.palette);
     r.loadFlat(img.pixels);
+    // PIX stores a single flattened image. When opening it, put the tools on the
+    // layer that owns those pixels. An acknowledged local save keeps its layers.
+    layer = 0;
+    if (!layerVisible[0]) layerVisible = [true, ...layerVisible.slice(1)];
     raster = r;
     rasterOwner = objectId ? { generation: session.generation, object: objectId, frame: frameId } : null;
     rasterRef = unsaved ? "unsaved" : rec ? refKey(objectId, frameId, rec.cid, rec.bytes) : "";
@@ -868,11 +872,12 @@
     }
   });
 
+  const canPrepareAudio = $derived(!!audioActions && /^[0-9a-f]{64}$/.test(me) && !scopeWaiting);
   /// `offsetMs` lets the score composer start from its selected step. Button handlers pass a
   /// MouseEvent here, and the space hotkey nothing: both read as "from the start".
   function toggleStudioPlay(offsetMs: number | Event | undefined = undefined) {
     if (playing) { audioActions?.stop(); return; }
-    if (!audioActions || !objectId) { onnotice("audio playback is unavailable on this surface", "warn"); return; }
+    if (!canPrepareAudio || !audioActions || !objectId) { onnotice("audio playback is unavailable on this surface", "warn"); return; }
     if (!commit()) return;
     // Document playback replacing a sounding audition: the session goes straight from
     // "playing" to "preparing" without the UI ever observing "stopped", so the flag must be
@@ -914,7 +919,7 @@
     playAudition((group) => auditionPadPlayback({ group, exporter: me }, pad));
   }
   function playAudition(build: (group: string) => ScorePlayback) {
-    if (!audioActions) { onnotice("audio playback is unavailable on this surface", "warn"); return; }
+    if (!canPrepareAudio || !audioActions) return;
     const group = view?.group;
     if (!group) { onnotice("reopen this document before listening: its group is not known yet", "warn"); return; }
     let playback;
@@ -1657,8 +1662,8 @@
         <ScoreEditor model={score} readonlyReason={readOnlyWhy} loading={doc?.loading ?? false} error={doc?.error ?? ""} {patchLibrary} library={patchShelves} {who} {tint}
           onop={(op, gesture) => guard(() => session.applyScoreOp(objectId, op, gesture))} onroom={() => session.draftRoom()} onaddpatch={addStudioPatch}
           selection={writer?.recall() ?? null} onselection={writer?.remember}
-          onplay={audioActions ? toggleStudioPlay : undefined} onstop={() => audioActions?.stop()} {playing} nextPass={playing && !!audioState.nextPass} refused={playing ? audioState.refused ?? 0 : 0} positionMs={playing ? audioState.elapsedMs : null}
-          {loop} onloop={(next) => { loop = next; }} onaudition={audioActions ? auditionSound : undefined} onauditionpad={audioActions ? auditionPad : undefined} onnew={openSoundfont}
+          onplay={canPrepareAudio ? toggleStudioPlay : undefined} onstop={() => audioActions?.stop()} {playing} nextPass={playing && !!audioState.nextPass} refused={playing ? audioState.refused ?? 0 : 0} positionMs={playing ? audioState.elapsedMs : null}
+          {loop} onloop={(next) => { loop = next; }} onaudition={canPrepareAudio ? auditionSound : undefined} onauditionpad={canPrepareAudio ? auditionPad : undefined} onnew={openSoundfont}
           onexport={() => downloadMedia()} onshare={onshareScore ? () => downloadMedia("share") : undefined} onpost={onpostScore ? () => downloadMedia("post") : undefined} {mediaBusy}
           history={scoreHistory} onnotice={(text, kind) => onnotice(text, kind === "error" ? "error" : "info")} />
           {/snippet}
@@ -1691,7 +1696,7 @@
       {#if inflight}<span class="st-chip"><span class="micro">{pending.some(s => s.status === "inflight") ? "Saving…" : "Unsaved changes"}</span></span>{/if}
       <button type="button" class="st-btn" onclick={() => void session.saveDocument(objectId).catch(e => onnotice(reason(e), "warn"))}>Save</button>
       <span class="grow"></span>
-      <button type="button" class="st-btn" disabled={!audioActions} onclick={toggleStudioPlay}>{playing ? "stop" : "play"}</button>
+      <button type="button" class="st-btn" disabled={!playing && !canPrepareAudio} onclick={toggleStudioPlay}>{playing ? "stop" : "play"}</button>
       <button type="button" class="st-btn" title="Attach this flipnote to a chat message" disabled={mediaBusy || playing || !onpostPixa} onclick={() => downloadMedia("post")}>
         <svg viewBox="0 0 16 16" style="width: 11px; height: 11px"><path d="M2 8l12-6-4 12-2.5-4.5z"></path></svg>
         Post to chat
@@ -2000,7 +2005,7 @@
       <div class="st-transport">
         <button type="button" class="st-tool sm" title="first frame" onclick={() => frameIds[0] && openFrame(frameIds[0])}><svg viewBox="0 0 16 16" class="solid"><path d="M8 3 2 8l6 5zM14 3 8 8l6 5z"></path></svg></button>
         <button type="button" class="st-tool sm" title="previous frame [,]" onclick={() => step(-1)}><svg viewBox="0 0 16 16" class="solid"><path d="M3 3h1.5v10H3zM12.5 3 6 8l6.5 5z"></path></svg></button>
-        <button type="button" class="st-tool play" class:on={playing} disabled={!audioActions} title={playing ? "stop [space]" : "play [space]"} onclick={toggleStudioPlay}>
+        <button type="button" class="st-tool play" class:on={playing} disabled={!playing && !canPrepareAudio} title={playing ? "stop [space]" : "play [space]"} onclick={toggleStudioPlay}>
           {#if playing}<svg viewBox="0 0 16 16" class="solid"><path d="M3.5 2.5h3.5v11H3.5zM9 2.5h3.5v11H9z"></path></svg>{:else}<svg viewBox="0 0 16 16" class="solid"><path d="M4 2.5 13 8 4 13.5z"></path></svg>{/if}
         </button>
         <button type="button" class="st-tool sm" title="next frame [.]" onclick={() => step(1)}><svg viewBox="0 0 16 16" class="solid"><path d="M3.5 3 10 8l-6.5 5zM11.5 3H13v10h-1.5z"></path></svg></button>

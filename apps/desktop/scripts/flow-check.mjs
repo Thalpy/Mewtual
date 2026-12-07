@@ -743,23 +743,60 @@ try {
     await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
     await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
     await cdp.waitReady();
-    const result = await cdp.eval(`(async () => {
+    const studio = (body) => cdp.eval(`(async () => {
       const wait = async (get,label) => {
         const end=performance.now()+15000;
-        while (performance.now()<end) {const v=get();if(v)return v;await new Promise(r=>setTimeout(r,30));}
-        throw Error("Studio did not open "+label);
+        while (performance.now()<end) {const v=get();if(v)return v;
+          const error=document.querySelector(".toast.warn .toast-text, .toast.err .toast-text");
+          if(error) throw Error(label+": "+error.textContent);
+          await new Promise(r=>setTimeout(r,30));}
+        throw Error("Studio did not open "+label+"; "+[...document.querySelectorAll(".toast-text,.st-banner,.sc-tool.play,.st-tool.play,.st-score .micro,.sc-banner")].map(el => el.title || el.textContent).slice(0,32).join(" | "));
       };
       const draft = "A drawing from Studio";
+      const open=async title=>(await wait(()=>[...document.querySelectorAll("button.studio-obj")].find(b=>b.textContent.includes(title)),title)).click();
+      ${body}
+    })()`);
+    // Resume Web Audio in the initiating gesture. Watch the clock in the same
+    // page task so the entire short song cannot finish between CDP round trips.
+    const playDocument = async (play, stop, progress) => {
+      const expression = `(async () => {
+        const play = document.querySelector(${JSON.stringify(play)});
+        if (!play || play.disabled) throw Error("Studio transport is unavailable");
+        play.click();
+        const until = performance.now() + 15000;
+        while (performance.now() < until) {
+          const stop = document.querySelector(${JSON.stringify(stop)});
+          if (stop && (${progress})) { stop.click(); return true; }
+          const notice = document.querySelector(".toast.warn .toast-text, .toast.err .toast-text");
+          if (notice) throw Error(notice.textContent);
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw Error("No playback progress from " + play.outerHTML);
+      })()`;
+      const reply = await cdp.send("Runtime.evaluate", {expression, userGesture:true, awaitPromise:true, returnByValue:true});
+      if (reply.result?.exceptionDetails || reply.result?.result?.value !== true) {
+        throw Error(reply.result?.exceptionDetails?.exception?.description ?? "Studio playback did not advance");
+      }
+    };
+    await studio(`
       const composer = await wait(() => document.querySelector(".composer textarea"), "the chat composer");
       composer.value = draft;
       composer.dispatchEvent(new Event("input", { bubbles: true }));
       const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("studio"));
       tab.click();
-      const open=async title=>(await wait(()=>[...document.querySelectorAll("button.studio-obj")].find(b=>b.textContent.includes(title)),title)).click();
       await open("Moonwalk melody");
       await wait(()=>document.querySelector(".st-score"),"the score editor");
-      await open("Moon cat");
+    `);
+    await studio(`await wait(() => document.querySelector('.sc-tool[aria-label="play"]:not(:disabled)'), "the score transport");`);
+    await playDocument('.sc-tool[aria-label="play"]', '.sc-tool[aria-label="stop"]',
+      'Number(document.querySelector(".sc-transport .mono.strong")?.textContent?.split("/")[0]?.trim()) > 1');
+    await studio(`await open("Moon cat");
       await wait(()=>document.querySelector(".st-canvas"),"the Flipnote canvas");
+    `);
+    await studio(`await wait(() => document.querySelector('.st-tool.play:not(:disabled)'), "the Flipnote transport");`);
+    await playDocument('.st-tool[title="play [space]"]', '.st-tool[title="stop [space]"]',
+      'Number(document.querySelector(".st-transport .mono.strong")?.textContent?.split("/")[0]?.trim()) > 1');
+    const result = await studio(`
       const post = await wait(() => [...document.querySelectorAll(".st-btn")].find(
         button => !button.disabled && button.textContent.trim() === "Post to chat"), "Post to chat");
       post.click();
@@ -772,8 +809,8 @@ try {
         return text?.includes("cid:") && text;
       }, "the attached drawing in chat");
       return attached.startsWith(draft + " ") && attached.includes("Mewtual-flipnote.pixa");
-    })()`);
-    failed |= !assertEqual("V2 Studio opens both editors and attaches the drawing to the existing chat draft",result,true);
+    `);
+    failed |= !assertEqual("V2 Studio plays both documents and attaches the drawing to the existing chat draft",result,true);
   } else if (process.env.FLOW_SCENARIO === "native-files") {
     await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
     await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");

@@ -32,8 +32,8 @@
   // edits to save (studio-state); the scope change itself runs untracked.
   const scopeWaiting = $derived.by(() => { void studio.rev; return studioScopeWaiting(server, channel, expectedContext); });
   $effect(() => {
-    const s = server, c = channel, context = expectedContext; void scopeWaiting;
-    untrack(() => setStudioScope(s, c, context));
+    const s = server, c = channel, context = expectedContext, identity = me; void scopeWaiting;
+    untrack(() => setStudioScope(s, c, context, identity));
   });
 
   const model = $derived.by(() => { void studio.rev; return session.workingIndex; });
