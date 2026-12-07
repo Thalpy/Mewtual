@@ -657,7 +657,7 @@ test("Send seals the draft during a stalled history read and the scheduler dispa
  assert.equal(queued.text,"New message");
  app.type("Next draft");
  gate.resolve({backend:"text-v2",scope:"own-saved-originals",next:"0",end_exclusive:"0",items:[]});await read;
- app.answer(async args=>saved(args));app.syncRetry();assert.deepEqual(app.retryTimers(),[5000]);app.fireRetry();await settle();await settle();
+ app.answer(async args=>saved(args));app.syncRetry();await settle();await settle();
  assert.equal(app.state().submissions.length,1);assert.equal(app.state().submissions[0].args.retryToken,queued.token);
  assert.equal(app.state().draft,"Next draft");app.done();
 });
@@ -832,5 +832,118 @@ test("an old-generation founder reply cannot release a new generation's exact de
   replacement.resolve(receipt);
   assert.equal(await second, "saved");
   assert.deepEqual(app.state().sealed.nativeTextIntents, {});
+  app.done();
+});
+
+test("a send at a loaded tail reads only the appended original and its selected revision", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const page = (next: string, items: typeof row[]) => ({
+    backend: "text-v2", scope: "own-saved-originals", next, end_exclusive: next, items,
+  });
+  const revision = (item: typeof row) => ({
+    backend: "text-v2", scope: "own-message-revision", action: item.action, scanning: false,
+    item: { revision: item.action, text: item.body.text, status: "submitted" },
+  });
+  const second = { ...row, ordinal: "1", action: "0a".repeat(32), body: { ...row.body, text: "second" } };
+  app.nativeHistory(page("1", [row]));
+  app.nativeOwnHistory(revision(row));
+  await app.nativeRefresh();
+  app.type("second");
+  app.answer(async args => ({ ...saved(args), message_id: second.action, ordinal: "1" }));
+  app.nativeHistory(page("2", [second]));
+  app.nativeOwnHistory(revision(second));
+  assert.equal(await app.send(), "sent");
+  assert.deepEqual(app.state().nativeHistoryCalls.map((call: {start: string}) => call.start), ["0", "1"]);
+  assert.deepEqual(app.nativeOwn().calls.map((call: { ownAction: string }) => call.ownAction), [row.action, second.action]);
+  assert.deepEqual(app.state().nativeOriginals.map((item: typeof row) => item.action), [row.action, second.action]);
+  assert.equal(app.nativeOwn().messages[row.action].item.text, "original");
+  assert.equal(app.nativeOwn().messages[second.action].item.text, "second");
+  app.done();
+});
+
+test("a first send queued behind a history read extends that tail as soon as the reader retires", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const gate = deferred<unknown>();
+  const second = { ...row, ordinal: "1", action: "0b".repeat(32) };
+  app.nativeHistory(gate.promise, { backend: "text-v2", scope: "own-saved-originals", next: "2", end_exclusive: "2", items: [second] });
+  const reading = app.nativeRefresh();
+  app.type("original");
+  assert.equal(await app.send(), "uncertain");
+  const [token] = Object.keys(app.state().sealed.nativeTextIntents);
+  app.answer(async args => ({ ...saved(args), message_id: second.action, ordinal: "1" }));
+  gate.resolve({ backend: "text-v2", scope: "own-saved-originals", next: "1", end_exclusive: "1", items: [row] });
+  await reading;
+  app.syncRetry();
+  await settle(); await settle();
+  assert.deepEqual(app.state().submissions.map((call: {args: {retryToken: string}}) => call.args.retryToken), [token]);
+  assert.deepEqual(app.state().nativeHistoryCalls.map((call: {start: string}) => call.start), ["0", "1"]);
+  assert.deepEqual(app.nativeOwn().calls.map((call: {ownAction: string}) => call.ownAction), [second.action]);
+  assert.equal(app.state().nativeRetryGeneration, null);
+  app.done();
+});
+
+test("a failed first attempt returns to backoff without waking another unresolved send early", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const gate = deferred<unknown>();
+  app.nativeHistory(gate.promise);
+  const read = app.nativeRefresh();
+  for (const text of ["first", "second"]) { app.type(text); await app.send(); }
+  app.answer(async args => ({ backend: "text-v2", retry_token: args.retryToken, disposition: "uncertain" }));
+  gate.resolve({ backend: "text-v2", scope: "own-saved-originals", next: "0", end_exclusive: "0", items: [] });
+  await read;
+  app.syncRetry(); await settle(); await settle();
+  app.syncRetry(); await settle();
+  assert.deepEqual(app.state().submissions.map((call: {args: {text: string}}) => call.args.text), ["first"]);
+  assert.deepEqual(app.retryTimers(), [5000]);
+  app.answer(async args => saved(args)); app.fireRetry(); await settle(); await settle(); await settle();
+  assert.deepEqual(app.state().submissions.map((call: {args: {text: string}}) => call.args.text), ["first", "first", "second"]);
+  assert.equal(app.state().submissions[0].args.retryToken, app.state().submissions[1].args.retryToken);
+  app.done();
+});
+
+test("appending the tenth message leaves a visible recheck for an older pending tick", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate(); app.nativeConversation(7, "9", context);
+  const makeRow = (n: number) => ({...row, action: (n + 1).toString(16).padStart(64, "0"), ordinal:String(n)});
+  const rows = Array.from({length:10}, (_, i) => makeRow(i));
+  const page = (next: number, end: number, items: typeof rows) => ({
+    backend:"text-v2",scope:"own-saved-originals",next:String(next),end_exclusive:String(end),items,
+  });
+  const selection = (i: number) => ({ backend:"text-v2",scope:"own-message-revision",action:rows[i].action,scanning:false,
+    item:{revision:rows[i].action,text:"verified text",status:i === 0 ? "pending" : "submitted"} });
+  app.nativeHistory(page(8,8,rows.slice(0,8)));
+  app.nativeOwnHistory(...Array.from({length:8},(_,i) => selection(7-i)));
+  await app.nativeRefresh();
+  for (const i of [8,9]) {
+    app.type("original");
+    app.answer(async args => ({...saved(args),message_id:rows[i].action,ordinal:String(i)}));
+    app.nativeHistory(page(i+1,i+1,[rows[i]])); app.nativeOwnHistory(selection(i));
+    assert.equal(await app.send(),"sent");
+  }
+  const own = app.nativeOwn();
+  assert.equal(own.calls.length,10);
+  assert.equal(own.messages[rows[0].action].refreshPending,true);
+  assert.equal(own.messages[rows[0].action].item.text,"verified text");
+  assert.equal(own.messages[rows[1].action].refreshPending,undefined);
+  app.nativeOwnHistory(new Error("Chat history is busy. Try again."));
+  await app.nativeReadOwn(rows[0].action);
+  assert.deepEqual(app.nativeOwn().messages[rows[0].action],own.messages[rows[0].action]);
+  const receipt = deferred<unknown>();
+  app.nativeOwnHistory(receipt.promise);
+  const received = app.receiveNotice({server:7,channel:"9",context,action:rows[0].action});
+  await settle();
+  const callsAtReceipt = app.nativeOwn().calls.length;
+  await app.nativeReadOwn(rows[0].action);
+  assert.equal(app.nativeOwn().calls.length, callsAtReceipt, "a viewport recheck leaves an active receipt read in charge");
+  receipt.resolve({...selection(0),item:{...selection(0).item,status:"submitted"}});
+  await received; await settle();
+  assert.equal(app.nativeOwn().messages[rows[0].action].item.status,"submitted");
+  assert.equal(app.nativeOwn().messages[rows[0].action].refreshPending,undefined);
   app.done();
 });

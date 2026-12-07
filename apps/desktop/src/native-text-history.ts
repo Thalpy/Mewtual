@@ -34,6 +34,19 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
   }
   return {start, next, end, items};
 }
+/** A local receipt supplies a candidate ordinal, never message text or delivery
+ * evidence. Reuse the old window only if the native page proves the sole new
+ * entry is precisely that Create. A concurrent edit, delete or other ordinal
+ * requires the normal tail read and fresh selection of the affected messages. */
+export function extendNativeCreateWindow(previous: OriginalWindow, page: NativeOriginalPage,
+  receipt: { action: string; ordinal: string }): OriginalWindow | null {
+  const [row] = page.items;
+  if (previous.next !== previous.end || previous.end !== receipt.ordinal || page.items.length !== 1
+    || page.next !== page.end_exclusive || BigInt(page.next) !== BigInt(previous.end) + 1n
+    || row.ordinal !== receipt.ordinal || row.action !== receipt.action || row.body.kind !== "create") return null;
+  return mergeNativeOriginalWindow({ ...previous, end: page.next },
+    { start: previous.end, next: page.next, end: page.next, items: page.items }, false);
+}
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
   presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string } };
@@ -65,7 +78,10 @@ export function signedReplyCounts(roster: readonly { admission: string; you: boo
   return confirmed;
 }
 export type NativeOwnRevision = { revision: string; text: string; status: NativeOriginal["status"]; holders?: string[] };
-export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null };
+export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null;
+  /** Renderer-only hint. A visible, previously pending tick needs a fresh native selection. */
+  refreshPending?: true;
+};
 /** Activity in already-published projections. Later lanes supersede earlier
  * ones before matching, so a live edit can also remove an archived mention. */
 export function nativeInboxEntries(own: NativeOriginal[], incoming: NativeReceived[], mentionName: string) {

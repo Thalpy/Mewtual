@@ -1,5 +1,19 @@
 # Mewtual: message flow and micelle convergence
 
+## Sending from the V2 desktop composer
+
+Pressing Enter seals the exact message, reply target and retry token in the vault.
+If a history read already owns the native operation, the open view starts the
+first send as soon as that read finishes. Earlier Creates in the same conversation
+keep their order. An uncertain reply, failed save or restart uses the regular
+retry schedule with the original token.
+
+When a save adds exactly one Create to the open conversation’s loaded tail, the
+desktop reads the appended ordinal and selects its current revision. Earlier text
+stays visible. A previously pending tick is rechecked when its row comes into
+view. A gap, concurrent mutation or changed view uses the normal history read.
+The save receipt itself supplies no evidence of peer delivery.
+
 ## Chat V2 connection bootstrap
 
 On an active multi-member native row, peer discovery runs beside workspace

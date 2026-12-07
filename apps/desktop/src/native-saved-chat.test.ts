@@ -466,3 +466,33 @@ test("own message controls use the selected revision and hide original and delet
   await unmount(app);
   target.remove();
 });
+
+test("a visible pending tick rechecks its native selection while keeping the message readable", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const action = "de".repeat(32);
+  const row: NativeOriginal = {action, ordinal:"0", channel:"3", signer:"ab".repeat(32), presented_ms:"0",
+    status:"pending",body:{kind:"create",text:"original",reply_to:null}};
+  const own = writable<Record<string, NativeOwnMessage>>({[action]: {refreshPending:true, scanning:false,
+    item:{revision:action, text:"visible text", status:"pending"}}});
+  const state = fromStore(own);
+  const calls: string[] = [];
+  const target = document.createElement("div"); document.body.append(target);
+  const app = mount(NativeSavedChat, {target, props:{
+    rows:[row], get own(){return state.current;}, readOwn(key) { calls.push(key);
+      own.set({[action]:{scanning:false,item:{revision:action,text:"visible text",status:calls.length === 4 ? "submitted" : "pending"}}}); },
+    loading:false,loaded:true,failure:null,more:false,text:"",busy:false,send(){},refresh(){},loadMore(){},change(){},
+  }});
+  flushSync();
+  assert.equal(target.querySelector(".text")?.textContent, "visible text");
+  for (let i = 0; i < 4; i++) {
+    if (i) { own.update(rows => ({[action]:{...rows[action],refreshPending:true}})); flushSync(); }
+    t.mock.timers.tick(160);
+    for (let n=0; n<5; n++) await Promise.resolve();
+    flushSync();
+    assert.equal(calls.length,i+1);
+  }
+  assert.match(target.querySelector(".dtick")?.getAttribute("title") ?? "", /Sent from this device/);
+  t.mock.timers.tick(3200); await Promise.resolve(); flushSync();
+  assert.deepEqual(calls,Array(4).fill(action));
+  await unmount(app); target.remove();
+});

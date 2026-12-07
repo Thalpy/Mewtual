@@ -17,10 +17,18 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     const entry = document.querySelector('[aria-label="Find or create a group"]');
     const localEntry = !!entry && !document.querySelector('#start-tab-join') && !!entry.querySelector('textarea');
     const calls = [], base = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
-    let holdMint = false, releaseMint;
+    let holdMint = false, releaseMint, releaseFirstSelection;
+    let holdFirstSelection = true, dispatched = 0;
+    const starts = [];
     window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
       calls.push(command);
+      if (command === 'send_message') dispatched++;
+      if (command === 'get_message_page' && args.start !== undefined) starts.push(args.start);
       const result = await base(command, args, options);
+      if (command === 'get_message_page' && args.ownAction && dispatched === 1 && holdFirstSelection) {
+        holdFirstSelection = false;
+        await new Promise(resolve => { releaseFirstSelection = resolve; });
+      }
       if (command === 'mint_invite_fresh' && holdMint) await new Promise(resolve => { releaseMint = resolve; });
       return result;
     };
@@ -32,6 +40,19 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     const compose = document.querySelector('form[aria-label="Compose message"]');
     input(compose.querySelector('textarea'), 'Just me for now');
     compose.requestSubmit();
+    await wait(() => releaseFirstSelection, 'first saved message is being selected');
+    // Exercise a real Enter while native still owns the previous read. The
+    // next, independent draft must remain editable through automatic dispatch.
+    const field = compose.querySelector('textarea');
+    input(field, 'One more');
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await wait(() => field.value === '', 'second message sealed during earlier read');
+    if (dispatched !== 1) throw new Error('second native send overlapped the first read');
+    input(field, 'Still typing');
+    releaseFirstSelection();
+    await wait(() => [...document.querySelectorAll('.own-message .text')].some(node => node.textContent === 'One more'), 'automatic second send');
+    if (field.value !== 'Still typing' || dispatched !== 2 || starts.at(-1) !== '1') throw new Error('second send lost draft, duplicated dispatch, or reloaded history');
+    input(field, '');
     await wait(() => document.querySelector('.own-message .text')?.textContent === 'Just me for now', 'solo send');
     const soloMark = document.querySelector('.own-message .author .dtick');
     if (!soloMark?.title || soloMark.title !== soloMark.getAttribute('aria-label') ||

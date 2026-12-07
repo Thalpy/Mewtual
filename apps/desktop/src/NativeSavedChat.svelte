@@ -193,20 +193,32 @@
 
   // Fetch selected revisions only for rows near the viewport. Never render a raw
   // original as a placeholder: an edit or deletion may already supersede it.
-  function observe(node: HTMLElement, key: string) {
-    function mark(value: boolean) {
-      const next = new Set(visible);
-      if (value) next.add(key); else next.delete(key);
-      visible = next;
+  function needsSelection(action: string) {
+    const selected = own[action];
+    return !selected || selected.scanning || selected.refreshPending;
+  }
+
+  function observe(node: HTMLElement, initial: string | null) {
+    let stop: (() => void) | undefined;
+    function update(key: string | null) {
+      stop?.();
+      stop = undefined;
+      if (key === null) return;
+      let active = true;
+      const mark = (value: boolean) => {
+        if (visible.has(key) === value) return;
+        const next = new Set(visible);
+        if (value) next.add(key); else next.delete(key);
+        visible = next;
+      };
+      const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(([entry]) => {
+        if (active) mark(entry.isIntersecting);
+      }, { root: node.closest(".native-saved-rows"), rootMargin: "100px" });
+      if (observer) observer.observe(node); else mark(true);
+      stop = () => { active = false; observer?.disconnect(); mark(false); };
     }
-    if (typeof IntersectionObserver === "undefined") {
-      mark(true);
-      return { destroy() { mark(false); } };
-    }
-    const observer = new IntersectionObserver(([entry]) => mark(entry.isIntersecting),
-      { root: node.closest(".native-saved-rows"), rootMargin: "100px" });
-    observer.observe(node);
-    return { destroy() { observer.disconnect(); mark(false); } };
+    update(initial);
+    return { update, destroy() { stop?.(); } };
   }
 
   // Keep physical requests serial. An unchanged cursor/revision gets three
@@ -215,7 +227,7 @@
     const jobs: { key: string; run: () => void; page?: boolean }[] = [];
     if (failure) jobs.push({ key: "originals:" + (ownCursor ?? ""), run: retryFailed ?? refresh });
     for (const row of shownOwn) {
-      if (visible.has(row.action) && readOwn && (!own[row.action] || own[row.action].scanning)) {
+      if (visible.has(row.action) && readOwn && needsSelection(row.action)) {
         jobs.push({ key: row.action, run: () => readOwn?.(row.action) });
       }
     }
@@ -263,7 +275,16 @@
       if (job.page) pageBudget--;
       try {
         await job.run();
-        if (!retired) scanning = own[job.key]?.scanning ? job.key : "";
+        if (!retired) {
+          scanning = own[job.key]?.scanning ? job.key : "";
+          // A later append can request another poll of the same pending tick.
+          // Each successful selection finishes its own retry budget.
+          if (own[job.key] && !needsSelection(job.key)) {
+            const remaining = new Map(attempts);
+            remaining.delete(job.key);
+            attempts = remaining;
+          }
+        }
       } finally { if (!retired) reading = false; }
     }, [160, 800, 3200][Math.min(2, count)]);
     return () => clearTimeout(timer);
@@ -323,7 +344,8 @@
       {@const signer = row.item?.presentation?.signer}
       {@const name = row.original ? author : signer?.slice(0, 12) ?? "Member"}
       {@const parent = row.original?.body.kind === "create" ? row.original.body.reply_to : row.item?.presentation?.reply_to}
-      <li id={"native-message-" + row.action} class:own-message={!!row.original}>
+      <li id={"native-message-" + row.action} class:own-message={!!row.original}
+        use:observe={row.original && readOwn && needsSelection(row.action) ? row.action : null}>
         <span class="t t-head"><span class="gutter-avatar"><span class="avatar fallback">{name.slice(0,1).toUpperCase()}</span></span></span>
         <div class="m-body">
           <span class="author"><strong title={signer}>{name}</strong>
@@ -346,7 +368,7 @@
                 <button class="msg-action" title="Delete" aria-label="Delete" onclick={() => begin(row.action, view.revision, null)} disabled={busy}>×</button>
               {/if}
             </div>
-          {:else if readOwn}<small use:observe={row.action}>Loading message…</small>{/if}
+          {:else if readOwn}<small>Loading message…</small>{/if}
         </div>
       </li>
     {/each}
