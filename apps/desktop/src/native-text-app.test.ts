@@ -947,3 +947,99 @@ test("appending the tenth message leaves a visible recheck for an older pending 
   assert.equal(app.nativeOwn().messages[rows[0].action].refreshPending,undefined);
   app.done();
 });
+
+test("a second manual Enter seals during native signing without taking the writer or swallowing the next draft", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate(); app.nativeConversation(7,"9",context);
+  const firstSeal = deferred(), nativeReply = deferred<unknown>(), secondSeal = deferred();
+  app.holdSave(firstSeal.promise);
+  app.answer(async () => nativeReply.promise);
+  app.type("repeat"); const first = app.manualSend();
+  await settle();
+  assert.equal(await app.manualSend(), "refused", "one press owns its original draft until sealed");
+  firstSeal.resolve(); await settle();
+  const original = app.state().submissions[0].args;
+  assert.equal(app.nativeManualBusy(),false);
+  app.type("repeat"); app.holdSave(secondSeal.promise);
+  const second = app.manualSend();
+  await settle();
+  assert.equal(await app.manualSend(), "refused");
+  app.type("still typing");
+  nativeReply.resolve(saved(original)); await settle();
+  app.syncRetry();
+  assert.equal(app.state().submissions.length,1);
+  secondSeal.resolve(); assert.equal(await second,"uncertain");
+  await first; app.answer(async args => saved(args)); app.syncRetry();
+  await settle(); await settle();
+  const calls = app.state().submissions;
+  assert.deepEqual(calls.map((call:{args:{text:string}}) => call.args.text), ["repeat","repeat"]);
+  assert.notEqual(calls[0].args.retryToken,calls[1].args.retryToken);
+  assert.equal(app.state().draft,"still typing");
+  assert.deepEqual(app.state().nativeTextIntents,{});
+  app.done();
+});
+
+test("a full journal reserves the prior writer's slot while its cleanup can still fail", async () => {
+  const held = Object.fromEntries(Array.from({length:15},(_,i) => {
+    const token=(i+1).toString(16).padStart(64,"0");
+    return [token,{kind:"create",token,server:8,channel:"9",expectedContext:"ff".repeat(32),text:"older"}];
+  }));
+  const app=pendingManagerApp({version:4,nativeTextIntents:held});
+  await app.hydrate(); app.nativeConversation(7,"9",context);
+  const nativeReply=deferred<unknown>(), cleanup=deferred();
+  app.answer(async () => nativeReply.promise);
+  app.type("the sixteenth"); const outgoing=app.manualSend(); await settle();
+  const first=app.state().submissions[0].args;
+  app.holdSave(cleanup.promise); nativeReply.resolve(saved(first)); await settle();
+  assert.equal(Object.keys(app.state().nativeTextIntents).length,15);
+  app.type("another"); assert.equal(await app.manualSend(),"refused");
+  assert.equal(app.state().draft,"another");
+
+  // The audit panel can submit a different operation against the same journal.
+  const heldPost = { caseId: "21".repeat(32), action: row.action, originalDigest: "22".repeat(32),
+    removalHeader: "23".repeat(32), removalEpoch: "4", decision: { status: "undecided" } };
+  const decision = app.nativeDecide({server:7,channel:"9",context},heldPost,"reject");
+  const rejected = assert.rejects(decision, /16 chat changes/);
+  await settle();
+  assert.equal(Object.keys(app.state().nativeTextIntents).length,15, "the review cannot claim a retiring send's slot");
+  cleanup.reject(new Error("disk busy")); await outgoing; await rejected;
+  assert.equal(Object.keys(app.state().nativeTextIntents).length,16);
+  assert.ok(app.state().nativeTextIntents[first.retryToken]); app.done();
+});
+
+test("fresh echoes start on the press, clear on a failed seal or ambiguous send, and never reappear on automatic retry", async () => {
+  const app=pendingManagerApp({});
+  await app.hydrate(); app.nativeConversation(7,"9",context);
+  const starts: string[]=[], finishes: [string,string|null][]=[];
+  app.mountNativeChat({startEcho(token:string) {starts.push(token);}, finishEcho(token:string,action:string|null){finishes.push([token,action]);},reconcileEchoWindow(){},dismissEchoAction(){}});
+  const seal=deferred(); app.holdSave(seal.promise); app.type("with a draft");
+  const first=app.manualSend();
+  assert.equal(starts.length,1,"feedback in the same turn as Enter");
+  assert.equal(app.state().submissions.length,0);
+  seal.reject(new Error("drive busy")); assert.equal(await first,"uncertain");
+  assert.deepEqual(finishes,[[starts[0],null]]); assert.equal(app.state().draft,"with a draft");
+  app.answer(async args=>({backend:"text-v2",disposition:"uncertain",retry_token:args.retryToken}));
+  assert.equal(await app.manualSend(),"uncertain");
+  assert.deepEqual(starts,[starts[0],starts[0]],"the failed seal retained its original token");
+  assert.deepEqual(finishes[1],[starts[0],null]);
+  assert.equal(app.state().draft,"");
+  app.answer(async args=>saved(args)); await app.nativeRetry();
+  assert.equal(starts.length,2,"recovery cannot create a fresh visual press");
+  assert.equal(app.state().submissions[1].args.retryToken,starts[0]); app.done();
+});
+
+test("a transient selection failure keeps a saved echo for its viewport retry", async () => {
+  const app=pendingManagerApp({});
+  await app.hydrate(); app.nativeConversation(7,"9",context);
+  let bound: string|null=null, dismissed=false;
+  app.mountNativeChat({startEcho(){},finishEcho(_token:string,action:string|null){bound=action;},
+    reconcileEchoWindow(rows: typeof row[]){if(bound && !rows.some(item=>item.action === bound)) dismissed=true;},
+    dismissEchoAction(){dismissed=true;}});
+  const page={backend:"text-v2",scope:"own-saved-originals",next:"1",end_exclusive:"1",items:[row]};
+  app.nativeHistory(page); app.nativeOwnHistory(new Error("Chat history is busy. Try again."));
+  app.type("original"); app.answer(async args=>saved(args)); assert.equal(await app.manualSend(),"sent");
+  assert.equal(bound,row.action); assert.equal(dismissed,false);
+  app.nativeOwnHistory({backend:"text-v2",scope:"own-message-revision",action:row.action,scanning:false,
+    item:{revision:row.action,status:"submitted",text:"original"}});
+  await app.nativeReadOwn(row.action); assert.equal(app.nativeOwn().messages[row.action].item.text,"original"); app.done();
+});

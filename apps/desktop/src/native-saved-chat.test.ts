@@ -496,3 +496,33 @@ test("a visible pending tick rechecks its native selection while keeping the mes
   assert.deepEqual(calls,Array(4).fill(action));
   await unmount(app); target.remove();
 });
+
+test("a mounted press shows an immediate provisional echo, preserves spoilers and yields only to its own selected action", async () => {
+  type View = {rows:NativeOriginal[];own:Record<string, NativeOwnMessage>};
+  const data=writable<View>({rows:[],own:{}}), current=fromStore(data);
+  const target=document.createElement("div"); document.body.append(target);
+  const app=mount(NativeSavedChat,{target,props:{ get rows(){return current.current.rows;},get own(){return current.current.own;},
+    readOwn(){},loaded:true,loading:false,failure:null,more:false,text:"",busy:false,send(){},refresh(){},loadMore(){},change(){} }});
+  const tokens=["aa".repeat(32),"bb".repeat(32)], action="cc".repeat(32);
+  const body="Hi ||hidden words|| <img src=x> [file](cid:" + action + ")";
+  const first={ordinal:"0",action,signer:"ee".repeat(32),channel:"1",presented_ms:"1",status:"pending",
+    body:{kind:"create",text:body,reply_to:null}} satisfies NativeOriginal;
+  app.startEcho(tokens[0],body); app.startEcho(tokens[1],body); flushSync();
+  const echoRows=()=>[...target.querySelectorAll(".outgoing-echo")];
+  assert.equal(echoRows().length,2);
+  assert.equal(echoRows()[0].querySelector(".dtick")?.textContent,"~");
+  assert.match(echoRows()[0].textContent??"",/Hidden text/);
+  assert.doesNotMatch(echoRows()[0].textContent??"",/hidden words/);
+  assert.equal(echoRows()[0].querySelector("img,button,a,[data-native-file]"),null);
+  assert.doesNotMatch(target.textContent??"",/No messages on this device/);
+  app.finishEcho(tokens[0],action); data.set({rows:[first],own:{}}); flushSync();
+  assert.equal(target.querySelectorAll(".own-message").length,2,"an unresolved selected row never duplicates its echo");
+  app.reconcileEchoWindow([first]);
+  data.set({rows:[first],own:{[action]:{scanning:true,item:null}}}); flushSync();
+  assert.equal(echoRows().length,2,"an unfinished scan leaves the local text readable");
+  data.set({rows:[first],own:{[action]:{scanning:false,item:null}}}); flushSync();
+  assert.equal(echoRows().length,1,"native deletion supersedes original input immediately");
+  data.set({rows:[],own:{}}); flushSync(); assert.equal(echoRows().length,1,"a verified deletion cannot resurrect on a later read");
+  app.finishEcho(tokens[1],null); flushSync(); assert.equal(echoRows().length,0);
+  await unmount(app); target.remove();
+});

@@ -115,13 +115,19 @@ export function decodeNativeTextIntents(value: unknown, version: number): Native
   }
   return result;
 }
+/** A token removed for an in-flight cleanup still owns its slot until the vault
+ * acknowledges the removal. All operations share this capacity. */
+export function nativeTextJournalFull(current: NativeTextIntents, retiring?: ReadonlySet<string>): boolean {
+  return new Set([...Object.keys(current), ...(retiring ?? [])]).size >= MAX_NATIVE_TEXT_INTENTS;
+}
+
 /** Immutable insertion: the same token can only retain the same exact request.
  * Caller must seal the returned collection before any native dispatch. */
-export function retainNativeTextIntent(current: NativeTextIntents, intent: NativeTextIntent): NativeTextIntents {
+export function retainNativeTextIntent(current: NativeTextIntents, intent: NativeTextIntent, retiring?: ReadonlySet<string>): NativeTextIntents {
   const validated = decodeNativeTextIntents({ [intent.token]: intent }, 4)[intent.token];
   const validatedCurrent = decodeNativeTextIntents(current, 4);
   const existing = validatedCurrent[intent.token];
-  if (!existing && Object.keys(validatedCurrent).length >= MAX_NATIVE_TEXT_INTENTS)
+  if (!existing && nativeTextJournalFull(validatedCurrent, retiring))
     throw new Error("There are 16 chat changes waiting to be saved. Your draft is still here.");
   if (existing && JSON.stringify(existing) !== JSON.stringify(validated)) throw new Error("This message token already belongs to a different request.");
   return decodeNativeTextIntents({ ...validatedCurrent, [intent.token]: validated }, 4);

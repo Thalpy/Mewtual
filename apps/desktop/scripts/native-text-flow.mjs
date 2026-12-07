@@ -17,7 +17,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     const entry = document.querySelector('[aria-label="Find or create a group"]');
     const localEntry = !!entry && !document.querySelector('#start-tab-join') && !!entry.querySelector('textarea');
     const calls = [], base = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
-    let holdMint = false, releaseMint, releaseFirstSelection;
+    let holdMint = false, releaseMint, releaseFirstSelection, releaseFirstSend;
     let holdFirstSelection = true, dispatched = 0;
     const starts = [];
     window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
@@ -25,6 +25,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
       if (command === 'send_message') dispatched++;
       if (command === 'get_message_page' && args.start !== undefined) starts.push(args.start);
       const result = await base(command, args, options);
+      if (command === 'send_message' && dispatched === 1) await new Promise(resolve => { releaseFirstSend = resolve; });
       if (command === 'get_message_page' && args.ownAction && dispatched === 1 && holdFirstSelection) {
         holdFirstSelection = false;
         await new Promise(resolve => { releaseFirstSelection = resolve; });
@@ -40,7 +41,8 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     const compose = document.querySelector('form[aria-label="Compose message"]');
     input(compose.querySelector('textarea'), 'Just me for now');
     compose.requestSubmit();
-    await wait(() => releaseFirstSelection, 'first saved message is being selected');
+    await wait(() => releaseFirstSend && document.querySelector('.outgoing-echo .text')?.textContent === 'Just me for now', 'immediate echo before native acknowledgement');
+    if (document.querySelector('.outgoing-echo .dtick')?.textContent !== '~' || document.querySelector('.outgoing-echo button')) throw new Error('provisional echo claims a receipt or has message actions');
     // Exercise a real Enter while native still owns the previous read. The
     // next, independent draft must remain editable through automatic dispatch.
     const field = compose.querySelector('textarea');
@@ -48,9 +50,12 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
     await wait(() => field.value === '', 'second message sealed during earlier read');
     if (dispatched !== 1) throw new Error('second native send overlapped the first read');
+    await wait(() => document.querySelectorAll('.outgoing-echo').length === 2, 'two distinct provisional presses');
     input(field, 'Still typing');
+    releaseFirstSend();
+    await wait(() => releaseFirstSelection, 'first saved message is being selected');
     releaseFirstSelection();
-    await wait(() => [...document.querySelectorAll('.own-message .text')].some(node => node.textContent === 'One more'), 'automatic second send');
+    await wait(() => [...document.querySelectorAll('.own-message .text')].some(node => node.textContent === 'One more' && !node.closest('.outgoing-echo')), 'automatic second send');
     if (field.value !== 'Still typing' || dispatched !== 2 || starts.at(-1) !== '1') throw new Error('second send lost draft, duplicated dispatch, or reloaded history');
     input(field, '');
     await wait(() => document.querySelector('.own-message .text')?.textContent === 'Just me for now', 'solo send');
@@ -155,7 +160,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
   };
   const composer = root.querySelector('textarea'); input(composer, 'Browser Native Text save');
   root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-  await wait(() => [...root.querySelectorAll('.own-message')].some(row => row.textContent.includes('Browser Native Text save')), 'new original rendered');
+  await wait(() => [...root.querySelectorAll('.own-message:not(.outgoing-echo)')].some(row => row.textContent.includes('Browser Native Text save')), 'new original rendered');
   const send = calls.find(call => call.command === 'send_message');
   const newMark = () => document.getElementById('native-message-' + send.args.retryToken)?.querySelector('.dtick');
   await wait(() => calls.some(call => call.args?.ownAction === send.args.retryToken) && newMark(), 'selected own revision');
@@ -263,7 +268,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
   await wait(() => form.getAttribute('aria-busy') === 'false', 'composer ready after roster update');
   input(form.querySelector('textarea'), Array(50).fill('Long newer message').join('\n'));
   form.requestSubmit();
-  const longRow = () => [...document.querySelectorAll('.own-message')].find(row => row.querySelector('.text')?.textContent.startsWith('Long newer message'));
+  const longRow = () => [...document.querySelectorAll('.own-message:not(.outgoing-echo)')].find(row => row.querySelector('.text')?.textContent.startsWith('Long newer message'));
   await wait(() => longRow(), 'longer conversation');
   scroller().scrollTop = scroller().scrollHeight;
   await wait(() => document.getElementById(messageId).getBoundingClientRect().bottom <= scroller().getBoundingClientRect().top, 'old reply offscreen');

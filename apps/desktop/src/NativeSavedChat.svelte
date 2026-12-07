@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
   import { nativeMessagePreview, renderNativeMessage } from "./render.ts";
+  import { MAX_NATIVE_TEXT_INTENTS } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
   import { currentOtherAdmissions, signedReplyCounts } from "./native-text-history.ts";
   import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
@@ -16,14 +17,14 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  let { rows, roster, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = 0, inboxJump = null, saveFailed = false }: {
+  let { rows, roster, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false }: {
     roster?: readonly { admission: string; you: boolean }[];
     rows: NativeOriginal[]; received?: NativeReceived[]; loading: boolean; loaded:boolean;failure:string|null;more: boolean; text: string; busy: boolean;
     debug?: boolean; ownCursor?: string;
     author?: string; channel?: string; formatTime?: (ms: number) => string;
     mentionName?: string; openLink?: (url: string) => void; openFile?: (cid: string) => void;
     earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: () => void; retryFailed?: () => void;
-    diagnostic?: string; pending?: number;
+    diagnostic?: string; pending?: string[];
     inboxJump?: string | null;
     composerBusy?: boolean;
     saveFailed?: boolean;
@@ -60,11 +61,44 @@
       node.removeEventListener("keydown", activateText);
     } };
   }
+  // Echoes belong only to this mounted conversation. The token correlates a
+  // local press with its checked native result; it is never a reply/edit ID.
+  type Echo = { token: string; text: string; action: string | null };
+  let echoes = $state.raw<Echo[]>([]);
+  export function startEcho(token: string, text: string) {
+    if (retired || echoes.some(echo => echo.token === token)) return;
+    echoes = [...echoes, {token, text, action:null}].slice(-MAX_NATIVE_TEXT_INTENTS);
+  }
+  export function finishEcho(token: string, action: string | null) {
+    if (retired || !echoes.some(echo => echo.token === token)) return;
+    echoes = action === null ? echoes.filter(echo => echo.token !== token)
+      : echoes.map(echo => echo.token === token ? {...echo, action} : echo);
+  }
+  export function reconcileEchoWindow(rows: NativeOriginal[]) {
+    if (retired || !echoes.some(echo => echo.action !== null)) return;
+    // A successful window may no longer contain a saved Create (e.g. paging
+    // into older history). Keep the provisional text only for covered Creates.
+    const creates = new Set(rows.filter(row => row.body.kind === "create").map(row => row.action));
+    echoes = echoes.filter(echo => !echo.action || creates.has(echo.action));
+  }
+  export function dismissEchoAction(action: string) {
+    if (!retired && echoes.some(echo => echo.action === action)) echoes = echoes.filter(echo => echo.action !== action);
+  }
+
   const ownRows = $derived(rows.filter(row => row.body.kind === "create"));
   const shownOwn = $derived(ownRows.filter(row => !own[row.action] || own[row.action].scanning || own[row.action].item));
   // The same authenticated Create may arrive live while its archive page is open.
   const incoming = $derived([...new Map([...(archive?.items ?? []), ...received].map(item => [item.action, item])).values()]
     .filter(item => !rows.some(row => row.action === item.action)));
+  const visibleEchoes = $derived(echoes.filter(echo => !echo.action || (
+    (!own[echo.action] || own[echo.action].scanning) && !incoming.some(message => message.action === echo.action)
+    && !rows.some(row => (row.body.kind === "edit" || row.body.kind === "delete") && row.body.create === echo.action)
+  )));
+  // A selected edit, deletion or received copy permanently supersedes the
+  // local preview. A Busy response or an unfinished scan carries no such fact.
+  $effect(() => { if (visibleEchoes.length !== echoes.length) echoes = visibleEchoes; });
+  const otherPending = $derived(pending.filter(token => !visibleEchoes.some(echo => echo.token === token)).length);
+  const echoActions = $derived(new Set(visibleEchoes.map(echo => echo.action)));
   const replyCounts = $derived(signedReplyCounts(roster, incoming));
   const otherAdmissions = $derived(currentOtherAdmissions(roster));
   function ownMark(revision: string, status: keyof typeof outboxMarks, holders: readonly string[] = []) {
@@ -89,7 +123,7 @@
   // Timestamps order the display only. The native owner alone chooses revisions,
   // permissions and reply targets. Historical replies with no clock sort last.
   const timeline = $derived([
-    ...shownOwn.map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms })),
+    ...shownOwn.filter(row => !echoActions.has(row.action)).map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms })),
     ...incoming.map(item => ({ action: item.action, original: null, item, stamp: item.presentation?.presented_ms })),
   ].sort((a, b) => {
     if (a.stamp === b.stamp) return a.action < b.action ? -1 : Number(a.action !== b.action);
@@ -107,7 +141,7 @@
   let searchedEnd = $state<string | null>(null);
   const searchedBack = $derived(searchedEnd === (ownEnd ?? ""));
   let retired = false;
-  onDestroy(() => { retired = true; clearTimeout(gestureTimer); });
+  onDestroy(() => { retired = true; echoes = []; clearTimeout(gestureTimer); });
   let followTail = true;
   type Edge = "earlier" | "newer";
   let edgeRequest = $state<Edge | null>(null);
@@ -184,7 +218,7 @@
   $effect.pre(() => {
     // Keep the conversation at its latest message until the reader scrolls away.
     // A historical page arriving must not move someone who is reading upthread.
-    void timeline;
+    void timeline; void visibleEchoes;
     // Opening an Inbox reply owns the scroll position until the reader returns to the tail.
     if (inboxJump) { followTail = false; gesture = null; }
     const list = viewport;
@@ -335,9 +369,9 @@
     ontouchmove={(e) => { const y = e.touches[0]?.clientY; if (y !== undefined && y !== touchY) { noteDirection(y > touchY ? "earlier" : "newer"); touchY = y; } }}
     onscroll={scrolled}>
     {#if earlier && readEarlier}<li class="message-window-edge"><button class="ghost small" disabled={busy || archive?.loading} onclick={() => { resume(); edgeRequest = "earlier"; }}>Earlier messages</button></li>{/if}
-    {#if failure && !timeline.length}<li class="muted" role="status">Couldn’t load your messages.</li>
-    {:else if !timeline.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
-    {:else if !timeline.length && !earlier && !more && !archive?.more && !archive?.retry && loaded}<li class="muted">No messages on this device yet.</li>{/if}
+    {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
+    {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
+    {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && loaded}<li class="muted">No messages on this device yet.</li>{/if}
     {#each timeline as row (row.action)}
       {@const view = row.original ? own[row.action]?.item : null}
       {@const mark = view ? ownMark(view.revision, view.status, view.holders) : row.item ? receivedMarks[row.item.certainty] : null}
@@ -372,6 +406,16 @@
         </div>
       </li>
     {/each}
+    {#each visibleEchoes as echo (echo.token)}
+      {@const detail = echo.action ? "Saved on this device. Loading the message." : "Sending from this device…"}
+      <li class="own-message outgoing-echo" use:observe={echo.action && needsSelection(echo.action) ? echo.action : null}>
+        <span class="t t-head"><span class="gutter-avatar"><span class="avatar fallback">{author.slice(0,1).toUpperCase()}</span></span></span>
+        <div class="m-body">
+          <span class="author"><strong>{author}</strong><span class="dtick d-part" role="img" aria-label={detail} title={detail}>~</span></span>
+          <span class="text">{nativeMessagePreview(echo.text, echo.text.length)}</span>
+        </div>
+      </li>
+    {/each}
     {#if more || archive?.more}<li class="page-end message-window-edge" use:observe={"next"}>
       {#if more && searchedBack && timeline.length}<button class="ghost small" disabled={busy || loading} onclick={() => { resume(); edgeRequest = "newer"; }}>Newer messages</button>{/if}
     </li>{/if}
@@ -380,7 +424,7 @@
     {/if}
   </ul>
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>
-  {:else if pending}<small class="muted" role="status">{pending === 1 ? "One message change awaiting confirmation" : `${pending} message changes awaiting confirmation`}</small>{/if}
+  {:else if otherPending}<small class="muted" role="status">{otherPending === 1 ? "One message change awaiting confirmation" : `${otherPending} message changes awaiting confirmation`}</small>{/if}
   {#if replyTo && reply}
     <div class="native-reply" role="status">
       <span>{replyText ? `Replying to ${nativeMessagePreview(replyText, 80)}` : "Replying to a message"}</span>

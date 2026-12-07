@@ -14,6 +14,7 @@
   import { check, type Update } from "@tauri-apps/plugin-updater";
   import { relaunch } from "@tauri-apps/plugin-process";
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { CallMappingSession } from "./call-mappings.ts";
   import { renderMessage, nativeMessagePreview, renderTextDocument, renderWiki, parseRedirect, tocDirective } from "./render";
   import {
@@ -220,7 +221,7 @@
   import NativeLabelSetting from "./NativeLabelSetting.svelte";
   import { changeNativeLabel, type NativeLocalLabels, type NativeLabelField } from "./native-local-labels";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
-  import type { NativeReviewChoice, NativeTextIntent, NativeTextIntents, NativeTextReviewIntent } from "./native-text-intents";
+  import { nativeTextJournalFull, type NativeReviewChoice, type NativeTextIntent, type NativeTextIntents, type NativeTextReviewIntent } from "./native-text-intents";
   import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
@@ -3781,6 +3782,13 @@
   let uiContinuityVersion: 1 | 2 | 3 | 4 = 1;
   let nativeTextIntents = $state<NativeTextIntents>({});
   const nativeComposer = new NativeComposer();
+  let nativeChatPane: ReturnType<typeof NativeSavedChat> | undefined = $state();
+  // A second manual press may seal a new intent while the first Create owns
+  // native signing. Only the original writer and its ordered pump may dispatch.
+  // Releasing a slot can re-enable Send while another native writer is still busy.
+  let nativeRetiringTokens = new SvelteSet<string>();
+  let nativeWritingToken = $state<string | null>(null);
+  let nativeQueueSeal = $state<symbol | null>(null);
   let nativeUnsealedCreates = $state<Record<string, boolean>>({});
   let recoveredSendDrafts = $state<PendingSends>({});
   // Holds submissions/result mutations while a user's explicit resolution crosses the vault barrier.
@@ -3805,10 +3813,10 @@
     pendingSendRetry.update(
       !locked && uiStateReady && !windowCloseInFlight ? uiStateLoadGeneration : null,
       chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
-      sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
+      sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
     );
     if (chatBackend === "text-v2" && uiStateReady && !locked && !uiSessionRetired && !windowCloseInFlight
-      && !sending && !busy && !nativeHistoryLoading && !nativeOwnLoading && nativeRetryGeneration === null
+      && !sending && !busy && nativeQueueSeal === null && !nativeHistoryLoading && !nativeOwnLoading && nativeRetryGeneration === null
       && Object.values(nativeTextIntents).some(freshNativeCreateReady)) {
       untrack(() => void retryNativeTextRequests(true));
     }
@@ -7494,6 +7502,7 @@
     if(chatBackend==="text-v2")busy=false;
     nativeTextIntents = {};
     nativeComposer.clear();
+    nativeWritingToken = null; nativeQueueSeal = null; nativeRetiringTokens = new SvelteSet();
     nativeUnsealedCreates = {};
     nativeRemovedContexts = {};
     chatBackend = null;
@@ -7511,26 +7520,47 @@
     return intent.kind === "found" || (!nativeConversationRemoved(intent.server, intent.expectedContext)
       && servers.some(row => row.id === intent.server && row.backend === "text-v2" && row.context === intent.expectedContext));
   }
-  function nativeTextDriver(session:number, press: ComposerPress | undefined = undefined) {
+  type NativePress = { draft: ComposerPress; manual: boolean; queueOnly: boolean };
+  function nativeManualSendBusy() {
+    if (busy || nativeQueueSeal !== null) return true;
+    if (!sending && nativeRetryGeneration === null) return false;
+    if (nativeWritingToken === null) return true;
+    // A cleanup save temporarily removes its token. Its slot remains reserved
+    // until success, since a failed acknowledgement must be able to restore it.
+    return nativeTextJournalFull(nativeTextIntents, nativeRetiringTokens);
+  }
+  function nativeTextDriver(session:number, press: NativePress | undefined = undefined, freshPass = false) {
     const current=()=>!uiSessionRetired && chatBackend==="text-v2" && !locked && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration;
     return createNativeTextDriver({
+      retiring: nativeRetiringTokens,
       read:()=>nativeTextIntents,
       replace:next=>{if(!current())throw new Error("The chat session changed.");nativeTextIntents=next;uiContinuityVersion=4;},
       seal:()=>queueUiStateSave(()=>{if(!current())throw new Error("The chat session changed.");return continuityJson();}),
       current,
       mayDispatch: intent => nativeIntentCanRetry(intent) && (intent.kind !== "review" || nativeReviewCurrent(intent.server, intent.channel, intent.expectedContext)),
       deferCreate: intent => {
-        const deferred = nativeHistoryLoading || nativeOwnLoading || earlierCreatePending(nativeTextIntents, intent);
+        const deferred = press?.queueOnly || nativeHistoryLoading || nativeOwnLoading || earlierCreatePending(nativeTextIntents, intent);
         if (deferred && press) nativeComposer.deferFirst(intent.token);
         return deferred;
       },
       reuseCreate: intent => nativeComposer.mayReuse(intent.token),
-      beforeCreateSeal: intent => nativeComposer.capture(intent.token, press, nativeTextIntents),
+      beforeCreateSeal: intent => {
+        nativeComposer.capture(intent.token, press?.draft, nativeTextIntents);
+        if (press?.manual) nativeChatPane?.startEcho(intent.token, intent.text);
+      },
+      createFinished: (intent, action) => {
+        if (session !== uiStateLoadGeneration || uiSessionRetired) return;
+        if (nativeWritingToken === intent.token) nativeWritingToken = null;
+        nativeChatPane?.finishEcho(intent.token, action);
+      },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
       invoke:async(command,args)=>{
         if(command==="found_server")return(await invokeDebugged<unknown>("found_server",args)).value;
-        if(command==="send_message")return(await invokeDebugged<unknown>("send_message",args)).value;
+        if(command==="send_message") {
+          if (press?.manual || freshPass) nativeWritingToken = String(args.retryToken);
+          return (await invokeDebugged<unknown>("send_message",args)).value;
+        }
         if(command==="edit_message")return(await invokeDebugged<unknown>("edit_message",args)).value;
         if(command==="delete_message")return(await invokeDebugged<unknown>("delete_message",args)).value;
         if(command==="decide_native_chat_held_post")return await invoke<unknown>("decide_native_chat_held_post",args);
@@ -7608,7 +7638,7 @@
     return intent.kind === "create" && nativeComposer.readyFirst(intent, nativeTextIntents) && nativeIntentCanRetry(intent);
   }
   async function retryNativeTextRequests(firstAttemptsOnly = false) {
-    if(nativeRetryGeneration===uiStateLoadGeneration || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
+    if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
     const session=uiStateLoadGeneration;nativeRetryGeneration=session;
     let attempts = 0, saved: SavedCreateAtView | undefined;
     try {
@@ -7633,7 +7663,7 @@
           else {
             // Only the original press can retire its captured draft. An older
             // v4 vault may legitimately hold an independent draft with identical text.
-            const result = await nativeTextDriver(session).retry(intent);
+            const result = await nativeTextDriver(session, undefined, firstAttemptsOnly).retry(intent);
             if (firstAttemptsOnly && intent.kind === "create" && result?.disposition === "saved-local") {
               saved = { view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
                 action: result.action, ordinal: result.ordinal };
@@ -7708,12 +7738,16 @@
       }
     }catch(failure){if(current()){
       nativeFailedDirection = earlier ? "earlier" : append ? "forward" : "latest";
+      if (!isNativeHistoryBusy(failure)) nativeChatPane?.reconcileEchoWindow([]);
       nativeHistoryError="Saved messages could not be loaded. Try again.";nativeChatDiagnostic=errorText(failure).slice(0,512);
     }}
-    finally{if(revision===nativeHistoryRevision)nativeHistoryLoading=false;}
+    finally {
+      if (revision === nativeHistoryRevision) nativeHistoryLoading = false;
+    }
 
     function installWindow(window: ReturnType<typeof mergeNativeOriginalWindow>, retain: boolean, appendedCreate = false) {
       nativeOriginals = window.items;
+      nativeChatPane?.reconcileEchoWindow(window.items);
       nativeCursor = {start: window.start, next: window.next, end: window.end};
       nativeHistoryLoaded = true;
       const visible = new Set(window.items.filter(row => row.body.kind === "create").map(row => row.action));
@@ -7744,7 +7778,9 @@
       if (latest()) {
         // This viewport-only poll has no evidence the displayed revision changed.
         // Keep it readable through contention; a receipt invalidation still clears it.
-        if (refreshTick && nativeOwnMessages[action]?.refreshPending && isNativeHistoryBusy(failure)) return;
+        const busy = isNativeHistoryBusy(failure);
+        if (refreshTick && nativeOwnMessages[action]?.refreshPending && busy) return;
+        if (!busy) nativeChatPane?.dismissEchoAction(action);
         const next = { ...nativeOwnMessages };
         delete next[action];
         nativeOwnMessages = next;
@@ -8039,17 +8075,21 @@
       nativeArchiveReading = false;
     }
   }
-  async function sendNativeText(text:string,server:number,channel:string):Promise<SendOutcome> {
+  async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {
     const selected=cur;if(selected?.backend!=="text-v2" || !selected.context || nativeConversationRemoved(server, selected.context))return "refused";
-    const session=uiStateLoadGeneration,context=selected.context,operation=++pendingSendNonce;
+    const session=uiStateLoadGeneration,context=selected.context;
+    const queueOnly = sending || nativeRetryGeneration !== null;
+    const operation = queueOnly ? null : ++pendingSendNonce;
+    const seal = queueOnly ? Symbol() : null;
+    if (seal) nativeQueueSeal = seal;
     const replyTo=replyingTo || null;
     const view = viewGeneration;
     let saved: SavedCreateAtView | undefined;
     let queued = false;
     const retireDraft=nativeDraftRetirement(server,channel,context,text,replyTo);
-    sending=true;
+    if (!queueOnly) sending=true;
     try {
-      const result=await nativeTextDriver(session,retireDraft).send(server,channel,context,text,replyTo);
+      const result=await nativeTextDriver(session,{draft:retireDraft,manual,queueOnly}).send(server,channel,context,text,replyTo);
       if(!result)return "uncertain";
       queued = result.disposition === "queued";
       if(result.disposition!=="saved-local")return "uncertain";
@@ -8064,6 +8104,7 @@
       return "uncertain";
     }
     finally{
+      if (seal && nativeQueueSeal === seal) nativeQueueSeal = null;
       if (pendingSendNonce === operation) {
         sending = false;
         // A queued first attempt has changed no history. The active reader or
@@ -23290,13 +23331,14 @@
 
   // Resolves to what the press came to (`SendOutcome`), for "post now" to report; every other
   // caller ignores it.
-  async function send(): Promise<SendOutcome> {
-    if(cur?.backend==="text-v2" && (busy || nativeRetryGeneration===uiStateLoadGeneration))return "refused";
+  async function send(manual = false): Promise<SendOutcome> {
+    const native = cur?.backend === "text-v2";
+    if (native && (manual ? nativeManualSendBusy() : busy || sending || nativeQueueSeal !== null || nativeRetryGeneration !== null)) return "refused";
     const text = draft.trim();
-    if (!text || !cur?.active || activeServerId === null || sending || retryingPendingSends || locked || !uiStateReady || windowCloseInFlight || pendingSendResolution !== null || pendingManagerOpen) return "refused";
+    if (!text || !cur?.active || activeServerId === null || (!native && sending) || retryingPendingSends || locked || !uiStateReady || windowCloseInFlight || pendingSendResolution !== null || pendingManagerOpen) return "refused";
     const server = activeServerId;
     const channel = cur.active;
-    if(cur.backend==="text-v2")return sendNativeText(text,server,channel);
+    if(cur.backend==="text-v2")return sendNativeText(text,server,channel,manual);
     const session = uiStateLoadGeneration;
     const sessionCurrent = () => !locked && !windowCloseInFlight && session === uiStateLoadGeneration;
     const reply_to = replyingTo;
@@ -30382,10 +30424,10 @@
             <span class="chan-title"><span class="ch-hash">#</span>{activeName()}</span>
           </h2>
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
-            <NativeSavedChat rows={nativeOriginals} own={nativeOwnMessages}
+            <NativeSavedChat bind:this={nativeChatPane} rows={nativeOriginals} own={nativeOwnMessages}
               roster={nativeSettingsRoster?.context === cur.context ? nativeSettingsRoster?.members : undefined}
               inboxJump={nativeInboxJump}
-              composerBusy={busy || sending || nativeRetryGeneration !== null}
+              composerBusy={nativeManualSendBusy()}
               author={cur.displayName || "You"} channel={activeName()} formatTime={fmtTime}
               mentionName={mentionName(cur.admissionNames?.personal ?? cur.displayName ?? "")} openLink={url => {
                 void invoke("open_external_url", { url }).catch(() => toast("Couldn’t open that link", "err"));
@@ -30401,7 +30443,7 @@
               }}
               diagnostic={nativeChatDiagnostic}
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
-              pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).length}
+              pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
               readEarlier={async () => {
                 if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, true, true);
@@ -30413,7 +30455,7 @@
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
               {archive} readArchive={refreshNativeArchive}
-              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send();}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
+              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />
           {/key}
