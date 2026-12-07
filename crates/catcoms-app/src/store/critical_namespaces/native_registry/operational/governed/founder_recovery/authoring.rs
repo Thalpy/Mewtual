@@ -46,10 +46,29 @@ impl NativeTextColdFounderSource {
             return Err(refused());
         }
         let genesis = self.genesis.is_some();
-        if genesis {
-            self.restore_promoted_genesis_sdk(budget, caller)?;
-        } else {
+        if !genesis {
             self.restore_first_add(caller)?;
+        } else if self.genesis_sdk.is_none() {
+            // This mounted workspace already owns its original genesis proof. Restore
+            // the graph once, inside one physical registry check. The store checks
+            // that proof before and after SDK decode. A separate checked turn below
+            // binds the result to the current member before reading or writing data.
+            let held = self.genesis.as_deref_mut().ok_or_else(refused)?;
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    if caller.is_cancelled() {
+                        return Err(refused());
+                    }
+                    self.genesis_sdk = Some(Box::new(store.restore_promoted_genesis_sdk(
+                        held,
+                        &self.source,
+                        budget,
+                    )?));
+                    Ok(())
+                })?;
+            if caller.is_cancelled() {
+                return Err(refused());
+            }
         }
         let original = self.source.data().genesis_public_data();
         let profile = original.profile_data();
@@ -70,11 +89,18 @@ impl NativeTextColdFounderSource {
                      _: &[catcoms_replication::chat::V2FrozenAdmission],
                      require_files: &mut dyn FnMut() -> Result<(), AppError>| {
                         let sdk = if genesis {
+                            let sdk = self.genesis_sdk.as_deref_mut().ok_or_else(refused)?;
+                            // The enclosing store turn checks the mounted physical source on
+                            // entry and exit. Its held member proof verifies the named genesis
+                            // before use, including a staged Add or a replaced head. Compare the
+                            // SDK against that exact header before lending it the current key.
+                            if sdk.require_source(&self.source)?
+                                != verifier.replay_data().header().id()
+                            {
+                                return Err(refused());
+                            }
                             V2RecoveredFounderMember::Genesis(
-                                self.genesis_sdk
-                                    .as_deref_mut()
-                                    .ok_or_else(refused)?
-                                    .bind_member(verifier, native, member_cut)?,
+                                sdk.bind_member(verifier, native, member_cut)?,
                             )
                         } else {
                             let sdk = self.sdk.as_mut().ok_or_else(refused)?;

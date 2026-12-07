@@ -75,3 +75,31 @@ test("busy workspace requests retry the original operation and stop when its mem
     throw new Error("invalid Studio frame");
   }, async () => assert.fail("invalid input must not retry")), /invalid Studio frame/);
 });
+
+test("opening pages reuses only the current completed Wiki summary", async () => {
+  const jobs = nativeWikiRequests();
+  let count = 0;
+  const load = async () => ++count;
+  assert.equal(await jobs.read("vault/1", load, "refresh"), 1);
+  assert.equal(await jobs.read("vault/1", load, "reuse"), 1);
+  assert.equal(await jobs.read("vault/1", load, "refresh"), 2);
+  assert.equal(await jobs.read("vault/2", load, "reuse"), 3);
+  await jobs.read("vault/3", load, "refresh", () => false);
+  assert.equal(await jobs.read("vault/3", load, "reuse"), 5, "pending review requires a live clock projection");
+  await assert.rejects(jobs.read("vault/3", async () => { throw Error("changed"); }, "refresh"));
+  assert.equal(await jobs.read("vault/3", load, "reuse"), 6);
+  jobs.retire();
+  assert.equal(await jobs.read("vault/3", load, "reuse"), 7);
+});
+
+test("a lost peer notice cannot extend a completed summary across subsequent visits", async () => {
+  let now = 100, body = "first";
+  const jobs = nativeWikiRequests(() => now);
+  const read = () => Promise.resolve(body);
+  assert.equal(await jobs.read("same generation", read, "refresh"), "first");
+  body = "peer edit";
+  now += 4_999;
+  assert.equal(await jobs.read("same generation", read, "reuse"), "first");
+  now++;
+  assert.equal(await jobs.read("same generation", read, "reuse"), "peer edit");
+});

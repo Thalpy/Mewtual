@@ -4,11 +4,12 @@ All notable changes to Mewtual are documented here.
 
 ## [Unreleased]
 
-## [0.3.0-alpha.23] - 2026-12-06
+## [0.3.0-alpha.23] - 2026-12-07
 
 - **Founder went AFK?** Group members can find each other on the same LAN and reconnect after a restart. Online, a connected member can introduce a peer with a verified, reachable public address.
 - **The tabs are back.** Files, Announcements, Wiki, Events, Studio and Transfers open in the familiar layout. Members can trade files, edit the Wiki and swap Flipnote frames while the founder is offline.
 - **Tiny ticks, fewer chores.** Hover a message tick for delivery details. History catches up in the background, and a party of one stays quiet.
+- **Less loading screen.** Open another Wiki page from the list without fetching the whole Wiki again. Flipnotes and scores reuse the open Studio store.
 - Includes the Snow 0.10.2 transport security fix.
 
 **Known issues.** V2 voice and private DMs are still on the bench. A returning founder can see a Studio score listed with its notes missing. Joining or replacing a device can still time out or ask for a retry.

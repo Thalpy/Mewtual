@@ -893,6 +893,7 @@ pub(crate) fn native_document(
             Ok(access.restore(target, Some(bytes))?)
         })
     };
+    let mut written = None;
     if request.changes_state() {
         let inv = inventory.ok_or_else(|| invalid("Studio inventory unavailable"))?;
         let mut budget =
@@ -990,17 +991,15 @@ pub(crate) fn native_document(
         }
         let actor = access.device_id();
         let mut apply = |target, epoch, nonce, body| {
-            store
-                .edit_native_studio_epoch(
-                    server,
-                    access,
-                    target,
-                    epoch,
-                    domain(target, nonce, body),
-                    now,
-                    &mut budget,
-                )
-                .map(drop)
+            store.edit_native_studio_epoch(
+                server,
+                access,
+                target,
+                epoch,
+                domain(target, nonce, body),
+                now,
+                &mut budget,
+            )
         };
         match request {
             StudioRequest::Read { .. } => unreachable!(),
@@ -1009,20 +1008,24 @@ pub(crate) fn native_document(
                 epoch_id,
                 nonce,
                 body,
-            } => apply(*target, *epoch_id, *nonce, body.clone())?,
+            } => written = Some(apply(*target, *epoch_id, *nonce, body.clone())?),
             StudioRequest::ApplyBatch {
                 target,
                 epoch_id,
                 operations,
             } => {
                 for (i, op) in operations.iter().enumerate() {
-                    apply(*target, *epoch_id, op.nonce, op.body.clone()).map_err(|e| {
-                        invalid(format!(
-                            "batched Apply item {} of {} was refused ({e})",
-                            i + 1,
-                            operations.len()
-                        ))
-                    })?;
+                    let state =
+                        apply(*target, *epoch_id, op.nonce, op.body.clone()).map_err(|e| {
+                            invalid(format!(
+                                "batched Apply item {} of {} was refused ({e})",
+                                i + 1,
+                                operations.len()
+                            ))
+                        })?;
+                    if i + 1 == operations.len() {
+                        written = Some(state);
+                    }
                 }
             }
             StudioRequest::Create {
@@ -1066,7 +1069,14 @@ pub(crate) fn native_document(
             }
         }
     }
-    if let Some(state) = load(store, access, target)? {
+    // Apply already returns the exact signed state after its durable write or
+    // duplicate flush. Reopening and replaying it again adds a full document
+    // load to every Save. Create also writes the Index, so reread its object.
+    let state = match written {
+        Some(state) => Some(state),
+        None => load(store, access, target)?,
+    };
+    if let Some(state) = state {
         Ok(Some(StudioView {
             epoch_id: state.doc_id(),
             epoch: state.epoch(),

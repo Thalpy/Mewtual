@@ -8439,6 +8439,7 @@
     wikiRedirectedFrom = "";
     wikiRenaming = false;
     wikiDeleteArmed = false;
+    creatingWikiEditors.clear();
     nativeDraftTargets.clear(); nativeRecoveryPages=[]; nativeEditor=newWikiEditor(null);
     wikiDrafts.clear(); // wiki drafts are per-server (page names collide across servers)
   }
@@ -12022,10 +12023,13 @@
     return retryWorkspaceRequest(current, () => request(context!));
   }
 
-  function readNativeWiki(server: number, page: string | undefined = undefined) {
+  function readNativeWiki(server: number, page: string | undefined = undefined, reuseSummary = false) {
     return nativeWikiJobs.read(JSON.stringify([server, cur?.context, viewGeneration, nativeWikiVersion, page]),
       () => nativeWikiRequest(server, expectedContext => invoke<NativeWikiSnapshot>("get_native_workspace_wiki",
-      { server, expectedContext, ...(page === undefined ? {} : { page }) })));
+      { server, expectedContext, ...(page === undefined ? {} : { page }) })),
+      page === undefined ? (reuseSummary ? "reuse" : "refresh") : undefined,
+      // Review deadlines can change the effective body without a peer event.
+      snapshot => snapshot.pending.length === 0);
   }
 
   function wikiFeedbackCurrent(server: number) {
@@ -12073,6 +12077,9 @@
   }
   let nativeEditor = $state.raw<NativeWikiEditor>(newWikiEditor(null));
   const nativeDraftTargets = new Map<string,NativeWikiEditor>();
+  // A clean, just-created page has no stashed draft yet. Keep its exact editor
+  // reachable during its first dispatched Save, including a round trip via another page.
+  const creatingWikiEditors = new Map<string, NativeWikiEditor>();
   // A remote delete is authoritative. Keep unsaved text under a separate local title so
   // Save remains usable and can never revive a deleted page or modify its replacement.
   function preserveReplacedWikiDraft(currentTarget: string | null) {
@@ -12099,6 +12106,7 @@
       // the target at dispatch, then freeze it for every retry of these specific bytes.
       const target = editor.target;
       editor.creating = target === null;
+      if (editor.creating) creatingWikiEditors.set(page, editor);
       try {
         const receipt = await nativeWikiRequest(server, expectedContext =>
           invoke<{proposed:boolean;target:string|null}>("save_native_workspace_wiki",
@@ -12108,6 +12116,7 @@
         return receipt.proposed;
       } finally {
         editor.creating = false;
+        if (creatingWikiEditors.get(page) === editor) creatingWikiEditors.delete(page);
       }
     });
   }
@@ -12388,7 +12397,7 @@
         const version = nativeContext ? nativeWikiVersion : 0;
         if (nativeContext && (!unlockedViewCurrent(gen, server) || cur?.context !== nativeContext || nativeSelectedRemoved)) return false;
         name = requested;
-        const snapshot = nativeContext ? await readNativeWiki(server) : null;
+        const snapshot = nativeContext ? await readNativeWiki(server, undefined, true) : null;
         const pageText = (name: string) => snapshot
           ? (Object.hasOwn(snapshot.pages, name) ? snapshot.pages[name] : "")
           : invoke<string>("get_wiki_page", { server, name });
@@ -12438,7 +12447,10 @@
       // Existing pages open in read mode; a not-yet-created page (e.g. a [[link]] target) in edit.
       wikiEdit = nativeContext ? openedTarget === null : !wikiPages.includes(name);
       const draft = wikiDrafts.get(name);
-      if (nativeContext) nativeEditor = newWikiEditor(openedTarget);
+      if (nativeContext) {
+        const pending = creatingWikiEditors.get(name);
+        nativeEditor = pending && pending.target === openedTarget ? pending : newWikiEditor(openedTarget);
+      }
       const stashed = nativeContext && draft !== undefined && nativeDraftTargets.has(name);
       if (draft !== undefined && (draft !== body || (stashed && nativeDraftTargets.get(name)?.target!==openedTarget))) {
         if (stashed) nativeEditor = nativeDraftTargets.get(name)!;
@@ -12464,20 +12476,22 @@
     // switch during the first Save must not move it onto another server's same-named page.
     const server = activeServerId, gen = viewGeneration, page = activeWikiPage;
     const nativeContext = cur?.backend === "text-v2" ? cur.context : null;
-    let originalTarget = nativeContext ? nativeWikiTargets[page] : null;
+    const editor = nativeContext ? nativeEditor : null;
     const showFeedback = wikiFeedbackCurrent(activeServerId);
     try {
       // A brand-new page (opened via a red link) has nothing saved yet; save it so the meta
       // has a page to describe.
-      if (!wikiPages.includes(page)) await saveWikiPage();
+      if (!wikiPages.includes(page) && !editor?.target) await saveWikiPage();
       if (nativeContext) {
-        if (!unlockedViewCurrent(gen,server) || cur?.context !== nativeContext || !wikiPages.includes(page)) return;
-        if (originalTarget && nativeWikiTargets[page] !== originalTarget) return;
-        originalTarget = nativeWikiTargets[page];
+        if (!showFeedback() || !editor?.target) return;
+        // The Save receipt precedes the refreshed page list. Join that refresh only
+        // for this dependent operation, then compare against the original editor.
+        if (!Object.hasOwn(nativeWikiTargets, page)) await refreshNativeWiki(server);
+        if (!showFeedback() || nativeWikiTargets[page] !== editor.target) return;
         await manageNativeWiki(server,{kind:"format",format:fmt},page);
       } else await invoke("set_wiki_format", { server, name: page, format: fmt });
       if (!showFeedback()) return;
-      if (viewCurrent(gen, server) && (!nativeContext || originalTarget === nativeWikiTargets[page])) wikiMeta = { ...wikiMeta, [page]: fmt };
+      if (viewCurrent(gen, server) && (!nativeContext || editor?.target === nativeWikiTargets[page])) wikiMeta = { ...wikiMeta, [page]: fmt };
       toast(`Page format set to ${fmt === "wiki" ? "wikitext" : "markdown"}`, "info", 2500);
     } catch (e) {
       if (!showFeedback()) return;
@@ -12700,19 +12714,33 @@
     if (!name || activeServerId === null) return;
     newWikiPage = "";
     const route = studioExit.begin();
+    const current = wikiFeedbackCurrent(activeServerId);
     try {
       // With review on, a member's save queues as a proposal; creating the page eagerly here
       // would queue an EMPTY proposal that eventually auto-creates a blank page. So members
       // under review just open the editor; their first real save becomes the proposal.
+      if (cur?.backend === "text-v2") {
+        const server = activeServerId;
+        if (!(await openWikiPage(name, {}, route)) || !current() || activeWikiPage !== name) return;
+        wikiEdit = true;
+        const editor = nativeEditor;
+        // The editor and its first Save share an incarnation and per-page queue.
+        // Typing can start while the empty page commits, and a following Save
+        // picks up its creation receipt before it sends the edited body.
+        if (editor.target === null && !wikiDirty && mayEditWikiStructure(wikiReviewDays, wikiModerator)) {
+          await saveNativeWiki(server, name, "", editor);
+          if (current()) void refreshNativeWiki(server);
+        }
+        return;
+      }
       if (!wikiPages.includes(name) && mayEditWikiStructure(wikiReviewDays, wikiModerator)) {
-        if (cur?.backend === "text-v2") await saveNativeWiki(activeServerId, name, "", newWikiEditor(null));
-        else await invokeDebugged("save_wiki_page", { server: activeServerId, name, body: "" });
+        await invokeDebugged("save_wiki_page", { server: activeServerId, name, body: "" });
         await refreshWiki();
       }
       // Edit mode only for the page this request opened, never for whatever page is still shown.
       if ((await openWikiPage(name, {}, route)) && activeWikiPage === name) wikiEdit = true;
     } catch (e) {
-      error = String(e);
+      if (current() && (cur?.backend !== "text-v2" || activeWikiPage === name)) error = String(e);
     }
   }
 
@@ -12832,13 +12860,20 @@
       if (queued) {
         // Review mode: the save became a proposal. The page itself is unchanged until an
         // admin approves it (or the window lapses), so reload rather than pretend.
-        if (viewCurrent(gen, server)) await refreshWiki();
-        if (wikiPaneCurrent(pane)) wikiEdit = false;
+        if (native) {
+          if (wikiPaneCurrent(pane) && !wikiDirty) wikiEdit = false;
+          if (viewCurrent(gen, server)) void refreshNativeWiki(server);
+        } else {
+          if (viewCurrent(gen, server)) await refreshWiki();
+          if (wikiPaneCurrent(pane) && !wikiDirty) wikiEdit = false;
+        }
         if (!canShow()) return;
         if (native) toast("Edit saved for review on this device.", "info", 4000);
         else toast(`Edit submitted for review: it publishes when approved, or automatically in ${wikiReviewDays} day${wikiReviewDays === 1 ? "" : "s"}`, "info", 6000);
       } else {
-        if (native && viewCurrent(gen, server)) await refreshNativeWiki(server);
+        // The native receipt already confirms this exact local revision. Inventory
+        // refresh can finish after feedback and independently preserves newer typing.
+        if (native && viewCurrent(gen, server)) void refreshNativeWiki(server);
         if (canShow()) toast(native ? `Saved "${page}" on this device` : `Saved "${page}"`, "ok", 2500);
       }
     } catch (e) {

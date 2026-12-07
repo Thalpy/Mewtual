@@ -356,26 +356,41 @@ async fn perform_studio(
     };
     let mut last = None;
     for input in inputs {
-        let (gate, prepare) =
-            files::workspace_turn(source, founder, state, NativeStudioRequest::prepare()).await?;
-        let NativeStudioResult::Preparation(receipt) = gate
-            .with_publication(|_| prepare.take())
-            .map_err(refusal)?
-            .map_err(classify)?
-        else {
-            return Err(FAILED);
-        };
-        let request = tauri::async_runtime::spawn_blocking(move || match input {
-            StudioInput::Document(request) => receipt.document(request, &mut OsCryptoRng),
-            StudioInput::Media(channel, request) => {
-                receipt.media(channel, request, &mut OsCryptoRng)
+        // A completed batch prefix needs no renderer reply. Release its bounded
+        // payment before admitting the next slice; only the last result is shown.
+        drop(last.take());
+        let initial = match &input {
+            StudioInput::Document(StudioRequest::Read { target }) => {
+                NativeStudioRequest::read_or_prepare(*target)
             }
-        })
-        .await
-        .map_err(|_| FAILED)?
-        .map_err(classify)?;
-        let (gate, job) = files::workspace_turn(source, founder, state, request).await?;
-        let result = job.take().map_err(classify)?;
+            _ => NativeStudioRequest::prepare(),
+        };
+        let (gate, prepared) = files::workspace_turn(source, founder, state, initial).await?;
+        let (gate, result) = match prepared.take().map_err(classify)? {
+            view @ NativeStudioResult::View(_) => (gate, view),
+            NativeStudioResult::Preparation(receipt) => {
+                #[cfg(test)]
+                if matches!(&input, StudioInput::Document(StudioRequest::Read { .. })) {
+                    state
+                        .native_text
+                        .studio_read_preparations
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                let receipt = gate.with_publication(|_| receipt).map_err(refusal)?;
+                let request = tauri::async_runtime::spawn_blocking(move || match input {
+                    StudioInput::Document(request) => receipt.document(request, &mut OsCryptoRng),
+                    StudioInput::Media(channel, request) => {
+                        receipt.media(channel, request, &mut OsCryptoRng)
+                    }
+                })
+                .await
+                .map_err(|_| FAILED)?
+                .map_err(classify)?;
+                let (gate, job) = files::workspace_turn(source, founder, state, request).await?;
+                (gate, job.take().map_err(classify)?)
+            }
+            _ => return Err(FAILED),
+        };
         #[cfg(test)]
         if matches!(&result, NativeStudioResult::Physical(_))
             && state

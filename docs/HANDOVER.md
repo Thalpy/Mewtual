@@ -13,6 +13,14 @@ of restrictive NATs are separate. Desktop voice call admission still opens a
 legacy server actor. A native Text V2 group needs its own call admission and
 signaling integration before members can use voice there.
 
+The desktop reuses the Wiki list's page bodies within its selected row and
+document generation for up to five seconds. A known change or pending review
+proposal forces a fresh read.
+Studio reads of an already bound child need one membership turn. A first open
+still verifies the original vault and membership files, and mutations still run
+storage accounting before committing. An ordinary Studio Save can project its
+durable result directly. Moving between tabs never needs a manual refresh.
+
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and
 Studio objects have their own transfer and storage checks. In the Studio Score

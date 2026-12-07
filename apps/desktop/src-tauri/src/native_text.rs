@@ -67,6 +67,8 @@ pub(super) struct Registry {
     #[cfg(test)]
     interrupt_pixel_receipt: std::sync::atomic::AtomicBool,
     #[cfg(test)]
+    studio_read_preparations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
     pixel_disk_probe: StdMutex<Option<Arc<tests::BlockingIoBarrier>>>,
     #[cfg(test)]
     share_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
@@ -263,6 +265,8 @@ impl Default for Registry {
             share_prepare_busy: StdMutex::new(None),
             #[cfg(test)]
             interrupt_pixel_receipt: Default::default(),
+            #[cfg(test)]
+            studio_read_preparations: Default::default(),
             #[cfg(test)]
             pixel_disk_probe: StdMutex::new(None),
             #[cfg(test)]

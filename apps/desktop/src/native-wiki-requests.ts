@@ -1,14 +1,20 @@
 /** One mounted Wiki. Bound concurrent reads, and keep the last pressed Save
  * behind an in-flight save of the same page so contention cannot reorder them. */
-export function nativeWikiRequests() {
+export function nativeWikiRequests(now = () => performance.now()) {
   type Job = { body: string; run: () => Promise<boolean>; result: Promise<boolean>; resolve: (v: boolean) => void; reject: (e: unknown) => void };
   type Lane = { current: Job; next?: Job };
   const lanes = new Map<string, Lane>();
   const reads = new Map<string, Promise<unknown>>();
+  // A summary already contains every page body and incarnation. Keep at most one
+  // per mount. Its key includes the native context, view generation and revision.
+  // Local change events can be missed. A click never extends the five-second
+  // window, so later navigation will revalidate even without a notification.
+  let summary: { key: string; result: Promise<unknown>; until: number } | undefined;
   let generation = 0;
   let refresh: { pending: boolean; result: Promise<void> } | undefined;
   function retire() {
     generation++;
+    summary = undefined;
     refresh = undefined;
     for (const lane of lanes.values()) lane.next?.reject(new Error("The selected Wiki changed."));
     lanes.clear();
@@ -44,12 +50,23 @@ export function nativeWikiRequests() {
       }).finally(() => { if (refresh === job) refresh = undefined; });
       return job.result;
     },
-    read<T>(key: string, run: () => Promise<T>): Promise<T> {
+    read<T>(key: string, run: () => Promise<T>, summaryMode?: "refresh" | "reuse",
+      reusable: (result: T) => boolean = () => true): Promise<T> {
       const same = reads.get(key);
       if (same) return same as Promise<T>;
+      if (summaryMode === "reuse" && summary?.key === key && now() < summary.until) return summary.result as Promise<T>;
       if (reads.size >= 16) return Promise.reject(new Error("Too many Wiki pages are opening."));
       const start = generation;
       const job = run().finally(() => { if (start === generation && reads.get(key) === job) reads.delete(key); });
+      if (summaryMode) {
+        const entry = { key, result: job, until: 0 };
+        summary = entry;
+        const forget = () => { if (summary === entry) summary = undefined; };
+        void job.then(value => {
+          if (reusable(value)) entry.until = now() + 5_000;
+          else forget();
+        }, forget);
+      }
       reads.set(key, job);
       return job;
     },

@@ -656,7 +656,7 @@ function productionOpenWikiPage() {
   const state = {
     view: "chat", viewGeneration: 1, activeServerId: 7 as number | null, error: "", windowCloseInFlight: false,
     wikiDirty: false, activeWikiPage: "", wikiPaneSerial: 0, wikiDrafts: new Map<string, string>(), wikiBody: "studio was here", wikiPages: ["Page"],
-    nativeEditor:{target:null,creating:false,id:1}, wikiEditorSerial:1,nativeDraftTargets:new Map(),nativeRecoveryPages:[],
+    nativeEditor:{target:null,creating:false,id:1}, wikiEditorSerial:1,creatingWikiEditors:new Map(),nativeDraftTargets:new Map(),nativeRecoveryPages:[],
     showInsert: false, insertTarget: "", closeInsert: () => {}, parseRedirect: () => null, revealWikiPage: () => {},
     wikiRedirectedFrom: "", wikiRenaming: false, wikiDeleteArmed: false, showWikiHistory: false, wikiReviewOpen: false, wikiHistorySel: "", wikiEdit: false,
     viewCurrent: (gen: number, server: number | null) => gen === state.viewGeneration && server === state.activeServerId,
@@ -1245,7 +1245,7 @@ test("native Wiki rename follows its committed Text only while the original edit
       nativeWikiTargets:{[original]:"original"} as Record<string,string>, nativeWikiVersion:1, nativeSelectedRemoved:false,
       nativeEditor:{id:1,target:"original" as string|null,creating:false}, pendingNativeWikiRename:undefined,
       nativeWikiModerator:true, wikiMap:{}, wikiMapFor:1, wikiPages:[original], wikiMeta:{}, wikiPending:[], wikiReviewDays:0,
-      nativeRecoveryPages:[] as string[], wikiDrafts:new Map<string,string>(), nativeDraftTargets:new Map(),
+      nativeRecoveryPages:[] as string[], wikiDrafts:new Map<string,string>(), creatingWikiEditors:new Map(),nativeDraftTargets:new Map(),
       wikiRedirectedFrom:"", wikiReviewOpen:false, wikiHistorySel:"", showInsert:false, view:"wiki", error:"",
       windowCloseInFlight:false, viewCurrent:()=>true, unlockedViewCurrent:()=>true, revealWikiPage:()=>{},
       studioExit:{begin:()=>({current:()=>outcome !== "retired", leave:async()=>true})},
@@ -1306,7 +1306,7 @@ test("a dirty native Wiki editor keeps its original target during a queued save 
   let dispatch:()=>Promise<boolean> = async()=>{throw Error("save was not queued");};
   const state={
     activeWikiPage:"Home",wikiBody:"private local changes",wikiDirty:true,nativeEditor:{target:"original" as string|null,creating:false,id:1},wikiEditorSerial:1,
-    wikiDrafts:new Map<string,string>(),nativeDraftTargets:new Map(),nativeRecoveryPages:[] as string[],
+    wikiDrafts:new Map<string,string>(),creatingWikiEditors:new Map(),nativeDraftTargets:new Map(),nativeRecoveryPages:[] as string[],
     wikiPaneSerial:1,wikiEdit:true,wikiRenaming:false,wikiDeleteArmed:false,showWikiHistory:false,
     nativeWikiVersion:1,toast:()=>{},crypto:{randomUUID:()=>"unique"},
     nativeWikiJobs:{save:(_p:string,_b:string,job:()=>Promise<boolean>)=>{dispatch=job;return Promise.resolve(false);}},
@@ -1335,7 +1335,7 @@ test("a queued second Save follows only the page created by its own first receip
     const editor={id:1,target:null as string|null,creating:false};
     const state={
       nativeEditor:editor,wikiEditorSerial:1,nativeWikiVersion:0,nativeWikiJobs:nativeWikiRequests(),
-      nativeDraftTargets:new Map(),nativeRecoveryPages:[] as string[],wikiDrafts:new Map(),
+      creatingWikiEditors:new Map(),nativeDraftTargets:new Map(),nativeRecoveryPages:[] as string[],wikiDrafts:new Map(),
       wikiDirty:true,wikiBody:"more typing",activeWikiPage:"Notes",wikiPaneSerial:1,wikiEdit:true,
       wikiRenaming:false,wikiDeleteArmed:false,showWikiHistory:false,toast:()=>{},
       nativeWikiRequest:(_s:number,fn:(c:string)=>Promise<unknown>)=>fn("group"),
@@ -1360,4 +1360,95 @@ test("a queued second Save follows only the page created by its own first receip
     assert.equal(state.wikiBody,"more typing");
     assert.equal(state.wikiPaneSerial,replacement?2:1);
   }
+});
+
+
+test("reopening a clean page while its first Save runs keeps only the original creation editor", async () => {
+  for (const replacement of [false, true]) {
+    const { state: base } = productionOpenWikiPage();
+    const first = deferred<{ proposed: boolean; target: string }>();
+    const targets: Record<string, string> = {};
+    const sent: (string | null)[] = [];
+    const state = Object.assign(base, {
+      cur: { backend: "text-v2", context: "vault" }, nativeWikiVersion: 0,
+      unlockedViewCurrent: () => true, nativeSelectedRemoved: false, newWikiPage: "A", wikiReviewDays: 0,
+      wikiModerator: true, mayEditWikiStructure: () => true, wikiFeedbackCurrent: () => () => true,
+      nativeWikiJobs: nativeWikiRequests(), refreshNativeWiki: async () => {},
+      readNativeWiki: async () => ({ targets: { ...targets }, pages: Object.hasOwn(targets, "A") ? { A: "peer text" } : {} }),
+      nativeWikiRequest: (_server: number, call: (ctx: string) => Promise<unknown>) => call("vault"),
+      invoke: async (_cmd: string, req: { target: string | null }) => {
+        sent.push(req.target);
+        return sent.length === 1 ? first.promise : { proposed: false, target: req.target };
+      },
+    });
+    const app = production<{ createWikiPage(): Promise<void>; openWikiPage(n: string): Promise<boolean>;
+      saveNativeWiki(s: number, n: string, body: string, editor: typeof state.nativeEditor): Promise<boolean> }>(
+      ["createWikiPage", "openWikiPage", "wikiTarget", "newWikiEditor", "saveNativeWiki", "preserveReplacedWikiDraft"], state);
+    const creating = app.createWikiPage();
+    await flush();
+    const original = state.nativeEditor;
+    await app.openWikiPage("B");
+    if (replacement) targets.A = "different";
+    await app.openWikiPage("A");
+    assert.equal(state.nativeEditor === original, !replacement);
+    state.wikiBody = "new typing"; state.wikiDirty = true;
+    const saving = app.saveNativeWiki(7, "A", state.wikiBody, state.nativeEditor);
+    first.resolve({ proposed: false, target: "created" });
+    await Promise.all([creating, saving]);
+    assert.deepEqual(sent, [null, replacement ? "different" : "created"]);
+    assert.equal(state.creatingWikiEditors.size, 0);
+  }
+});
+
+test("formatting a new Wiki page follows its creation receipt across a delayed inventory refresh", async () => {
+  for (const listed of ["original", "replacement"]) {
+    const refreshed = deferred<void>();
+    const formatted: string[] = [];
+    const state = {
+      activeServerId: 3, activeWikiPage: "Notes", viewGeneration: 1, wikiPages: [],
+      cur: { backend: "text-v2", context: "group" }, nativeEditor: { target: null as string | null },
+      nativeWikiTargets: {} as Record<string, string>, wikiMeta: {}, wikiFeedbackCurrent: () => () => true,
+      viewCurrent: () => true, toast: () => {},
+      saveWikiPage: async () => { state.nativeEditor.target = "original"; },
+      refreshNativeWiki: async () => { await refreshed.promise; state.nativeWikiTargets.Notes = listed; },
+      manageNativeWiki: async () => { formatted.push(state.nativeWikiTargets.Notes); },
+    };
+    const app = production<{ setWikiPageFormat(fmt: string): Promise<void> }>(["setWikiPageFormat"], state);
+    const setting = app.setWikiPageFormat("wiki");
+    await flush();
+    assert.deepEqual(formatted, []);
+    refreshed.resolve();
+    await setting;
+    assert.deepEqual(formatted, listed === "original" ? ["original"] : []);
+  }
+});
+
+test("a new native Wiki editor accepts typing while its blank-page creation is on disk", async () => {
+  const writing = deferred<boolean>();
+  const editor = { target: null, creating: false, id: 17 };
+  let refreshed = 0;
+  const state = {
+    newWikiPage: "Notes", activeServerId: 7, activeWikiPage: "", wikiEdit: false,
+    wikiBody: "", wikiDirty: false, wikiReviewDays: 0, wikiModerator: true,
+    cur: { backend: "text-v2" }, nativeEditor: editor, error: "",
+    studioExit: { begin: () => ({}) }, wikiFeedbackCurrent: () => () => true,
+    mayEditWikiStructure: () => true,
+    openWikiPage: async (name: string) => { state.activeWikiPage = name; return true; },
+    saveNativeWiki: (_server: number, _name: string, body: string, identity: typeof editor) => {
+      assert.equal(body, ""); assert.equal(identity, editor);
+      return writing.promise;
+    },
+    refreshNativeWiki: () => { refreshed++; },
+  };
+  const app = production<{ createWikiPage(): Promise<void> }>(["createWikiPage"], state);
+  const creating = app.createWikiPage();
+  await flush();
+  assert.equal(state.activeWikiPage, "Notes");
+  assert.equal(state.wikiEdit, true);
+  state.wikiBody = "Typed while saving";
+  state.wikiDirty = true;
+  writing.resolve(false);
+  await creating;
+  assert.equal(refreshed, 1);
+  assert.equal(state.wikiBody, "Typed while saving");
 });

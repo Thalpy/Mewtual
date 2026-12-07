@@ -88,6 +88,7 @@ pub struct NativeStudioPreparation {
 }
 catcoms_rt::redacted_debug! {NativeStudioPreparation; NativeStudioRequest; NativeStudioResult; StudioJob<'_>;}
 enum Command {
+    ReadOrPrepare(catcoms_replication::studio::StudioTarget),
     Peer(Box<peers::PeerJob>),
     Prepare(
         Option<(
@@ -160,6 +161,11 @@ impl NativeStudioRequest {
     }
     pub fn prepare() -> Self {
         Self::new(Command::Prepare(None))
+    }
+    /// A mounted document can be read in the same authenticated turn. A cold
+    /// physical store still opens off the member turn and returns for authorization.
+    pub fn read_or_prepare(target: catcoms_replication::studio::StudioTarget) -> Self {
+        Self::new(Command::ReadOrPrepare(target))
     }
     pub fn prepare_peer(action: &NativeStudioPeerAction) -> Self {
         match action {
@@ -522,6 +528,31 @@ pub(super) struct StudioJob<'a> {
     pub(super) now: u64,
 }
 impl StudioJob<'_> {
+    fn physical_preparation(
+        &self,
+        access: &StudioAccess<'_>,
+        id: [u8; 32],
+        approved_query: Option<(
+            Arc<catcoms_sync::owner_v2::OpenedWorkspaceStudioQuery>,
+            Arc<NativeStudioPager>,
+        )>,
+    ) -> Result<NativeStudioResult, AppError> {
+        let parent_key = Zeroizing::new(self.store.keys.db_key()?);
+        Ok(NativeStudioResult::Preparation(NativeStudioPreparation {
+            approved_query,
+            context: access.member_context()?,
+            slot: self.store.workspace_studio.clone(),
+            root: HeldDirectory::open(self.store.dir.clone())?,
+            seed: Zeroizing::new(blake3::derive_key(
+                "mewtual/studio/physical-scope/v1",
+                &*parent_key,
+            )),
+            binding: id,
+            mount: self.store.chat_mount.observer(),
+            caller: self.caller.clone(),
+            _physical: self.store._session.retain_for_physical_work(),
+        }))
+    }
     fn run_typed(&self, access: &mut StudioAccess<'_>) -> Result<NativeStudioResult, AppError> {
         if self.binding.group != access.group() || self.binding.device != access.device_id() {
             return Err(refused());
@@ -529,6 +560,34 @@ impl StudioJob<'_> {
         let id = blake3::derive_key("mewtual/studio/admission/v1", &self.binding.id);
         match &self.request.command {
             Command::Peer(peer) => peer.run(self, id, access),
+            Command::ReadOrPrepare(target) => {
+                // A read has no inventory scan, blob write, or membership-map update.
+                // Never wait for disk preparation while holding a member turn.
+                let mut slot = self.before_use.lock(&self.store.workspace_studio)?;
+                let number = u64::from_be_bytes(id[..8].try_into().unwrap());
+                if let Some(child) = slot.as_mut() {
+                    if child.members.get(&number) == Some(&id) {
+                        // A missing object has no snapshot to authenticate via restore().
+                        // Check the live Studio member even for that negative answer.
+                        access.member_context()?;
+                        child.current_members()?;
+                        let request = StudioRequest::Read { target: *target };
+                        let view = crate::studio::native_document(
+                            &mut child.store,
+                            number,
+                            &request,
+                            None,
+                            access,
+                            self.now,
+                            false,
+                        )?;
+                        child.current_members()?;
+                        return Ok(NativeStudioResult::View(view));
+                    }
+                }
+                drop(slot);
+                self.physical_preparation(access, id, None)
+            }
             Command::Prepare(preflight) => {
                 if let Some((query, pager)) = preflight {
                     if !pager.preflight(access, query, &self.before_use)? {
@@ -542,21 +601,7 @@ impl StudioJob<'_> {
                         )));
                     }
                 }
-                let parent_key = Zeroizing::new(self.store.keys.db_key()?);
-                Ok(NativeStudioResult::Preparation(NativeStudioPreparation {
-                    approved_query: preflight.clone(),
-                    context: access.member_context()?,
-                    slot: self.store.workspace_studio.clone(),
-                    root: HeldDirectory::open(self.store.dir.clone())?,
-                    seed: Zeroizing::new(blake3::derive_key(
-                        "mewtual/studio/physical-scope/v1",
-                        &*parent_key,
-                    )),
-                    binding: id,
-                    mount: self.store.chat_mount.observer(),
-                    caller: self.caller.clone(),
-                    _physical: self.store._session.retain_for_physical_work(),
-                }))
+                self.physical_preparation(access, id, preflight.clone())
             }
             Command::Media(media) => {
                 let prepared = &media.original;
@@ -664,6 +709,7 @@ impl StudioJob<'_> {
 impl StudioOperation for StudioJob<'_> {
     fn channel(&self) -> [u8; 16] {
         match &self.request.command {
+            Command::ReadOrPrepare(target) => target.channel(),
             Command::Peer(peer) => peer.channel(),
             Command::Document(_, r, ..) => r.target().channel(),
             Command::Media(media) => media.channel,

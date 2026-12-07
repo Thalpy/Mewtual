@@ -199,7 +199,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     ${production("  function resetNativeTextForLock(", "  function nativeTextDriver(")}
     ${production("  function clearNativeAnnouncements()", "  async function refreshNativeAnnouncements(")}
     ${production("  function clearEventsView()", "  function canDeleteEvent(")}
-    let nativeWikiTargets={}, nativeWikiModerator=false, nativeEditor=null, nativeRecoveryPages=[]; const newWikiEditor=(target)=>({target}); const nativeDraftTargets=new Map();
+    let nativeWikiTargets={}, nativeWikiModerator=false, nativeEditor=null, nativeRecoveryPages=[]; const newWikiEditor=(target)=>({target}); const nativeDraftTargets=new Map(), creatingWikiEditors=new Map();
     ${production("  function clearWikiView()", "  function clearFileView()")}
     let uploads = {}, downloads = {}, view = "chat";
     const retireStudioServer = null;

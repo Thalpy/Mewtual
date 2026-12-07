@@ -1752,6 +1752,18 @@ async fn command_value_after_busy(
     }
 }
 
+fn workspace_unavailable(reply: tauri::ipc::InvokeResponse) {
+    let tauri::ipc::InvokeResponse::Err(error) = reply else {
+        panic!("a changed physical workspace must refuse the read");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some(membership::refusal(
+            catcoms_app::store::V2MemberSaveRefusal::Failed
+        ))
+    );
+}
+
 async fn command_after_busy(
     window: &tauri::WebviewWindow<MockRuntime>,
     queue: &Queue,
@@ -2290,6 +2302,49 @@ async fn native_workspace_wiki_solo_save_retry_history_and_cold_reopen() {
         false,
         "the original boolean receipt remains available"
     );
+
+    // This SDK was restored and used repeatedly. A warm editor must still check the
+    // physical genesis even if the replacement has exactly the same file contents.
+    let group = first_add_fixture_directory(root.path(), 0).expect("selected founder");
+    let head = group.join("head.bin");
+    let parked = root.path().join("head.test-original");
+    let fence = group.join("text.wal.stage.v1");
+    let read = serde_json::json!({"server":row["server"], "expectedContext":row["context"]});
+    std::fs::write(&fence, b"interrupted membership change").unwrap();
+    workspace_unavailable(
+        command_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_wiki",
+            membership::BUSY,
+            read.clone(),
+        )
+        .await,
+    );
+    std::fs::remove_file(fence).unwrap();
+    std::fs::rename(&head, &parked).unwrap();
+    std::fs::copy(&parked, &head).unwrap();
+    workspace_unavailable(
+        command_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_wiki",
+            membership::BUSY,
+            read.clone(),
+        )
+        .await,
+    );
+    std::fs::remove_file(&head).unwrap();
+    std::fs::rename(parked, head).unwrap();
+    let original = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read,
+    )
+    .await;
+    assert_eq!(original["pages"]["Book"], "Replacement body");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2813,12 +2868,26 @@ async fn workspace_studio_editor_creates_edits_and_reopens_the_original_score() 
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
-    let reopened =
-        command_value_after_busy(&window, &queue, "studio_read", membership::BUSY, read).await;
+    let reopened = command_value_after_busy(
+        &window,
+        &queue,
+        "studio_read",
+        membership::BUSY,
+        read.clone(),
+    )
+    .await;
+    let cold_state = cold.state::<AppState>();
+    let preparations = &cold_state.native_text.studio_read_preparations;
+    let after_open = preparations.load(Ordering::Relaxed);
     let restored_frame =
         command_value_after_busy(&window, &queue, "studio_read", membership::BUSY, frame_read)
             .await;
     assert_eq!(restored_frame, drawn);
+    assert_eq!(
+        preparations.load(Ordering::Relaxed),
+        after_open,
+        "opening another document on the mounted child needs no second membership turn"
+    );
     let pixels = command_value_after_busy(
         &window,
         &queue,
@@ -2841,6 +2910,17 @@ async fn workspace_studio_editor_creates_edits_and_reopens_the_original_score() 
     let index =
         command_value_after_busy(&window, &queue, "studio_list", membership::BUSY, scope).await;
     assert!(index.to_string().contains("First score"));
+
+    // A fast read must still observe a same-byte replacement of the membership
+    // map after the Studio child has been opened. On Unix even renaming the
+    // original changes its pinned ctime, so a changed mount must be retired.
+    let members = root.path().join("studio").join("studio-v2").join("members");
+    let held = root.path().join("members.test-original");
+    std::fs::rename(&members, &held).unwrap();
+    std::fs::copy(&held, &members).unwrap();
+    workspace_unavailable(
+        command_after_busy(&window, &queue, "studio_read", membership::BUSY, read).await,
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
