@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { changeNativeLabel } from "./native-local-labels.ts";
 import { NativeComposer, earlierCreatePending } from "./native-composer.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
@@ -44,12 +45,16 @@ function productionRetryUpdate(){
 export function pendingManagerBackend(initial:unknown){return{sealed:JSON.stringify(sanitizeUiContinuity(initial)),nativeWrites:Promise.resolve(),nativeLocked:false,nativeGeneration:1};}
 /** Shared test fixture for real App save queue, hydration, decisions and submit/retry. */
 export function pendingManagerApp(initial: unknown, backend=pendingManagerBackend(initial)) {
-  const dependencies = { initial, backend, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
+  const dependencies = { initial, backend, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
     MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, mergeNativeOriginalWindow, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
   return new Function("NativeComposer","earlierCreatePending",...Object.keys(dependencies), `
     const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {};
     let locked = false, uiStateReady = false, uiStateLoadGeneration = 1, uiStateHydrationAttempt = 0, uiStateSaveTimer,uiSessionRetired=false;
     let uiStateSaveChain = Promise.resolve(), uiStateSaveFailed = false, uiStateFailureToast = 0;
+    class NativeLiveAlerts {}
+    let nativeSelectedRemoved = false;
+    let nativeLiveAlerts = new NativeLiveAlerts(), nativeLocalLabels = {}, nativeSoundKeys = {}, nativeSoundLoadError = "";
+    ${production("  function applyNativeLabels(", "  let chatBackend = ")}
     let pendingSends = {}, recoveredSendDrafts = {}, nativeTextIntents = {}, pendingSendErrors = {}, pendingSendResolution = null, uiContinuityVersion = 1;
     let retryingPendingSends = false, pendingManagerOpen = false, sending = false;
     let chatBackend = "legacy", nativeRejoinRequired = false, nativeOriginals = [], nativeCursor = null, nativeHistoryLoading = false, nativeHistoryLoaded = false, nativeHistoryError = null, nativeHistoryRevision = 0, nativeRetryGeneration = null, viewGeneration = 1;
@@ -228,6 +233,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     ${productionCloseCallback()}
     return {
       hydrate: () => loadUiContinuity(uiStateLoadGeneration),
+      label: saveNativeLabel, labels: () => structuredClone(nativeLocalLabels),
       resolve: resolvePendingMessage, remove: removeRecoveredSendDraft, use: useRecoveredSendDraft,
       submit: token => submitPendingSend(pendingSends[token], uiStateLoadGeneration), retry: retryPendingSends, send,
       save: () => queueUiStateSave(continuityJson),

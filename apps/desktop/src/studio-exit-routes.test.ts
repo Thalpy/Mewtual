@@ -926,7 +926,7 @@ async function productionServerRemoval(opts: { applyFails?: boolean; whileLeavin
   st.setStudioScope(SERVER, CHANNEL); session.flush(); session.open(DOC); await settle(8);
   const state = {
     servers: [{ id: SERVER, name: "Alpha" }, { id: OTHER, name: "Beta" }], activeServerId: SERVER as number | null, view: "studio", leaveConfirm: null,
-    windowCloseInFlight: false, locked: false, uiStateReady: true, uiStateLoadGeneration: 1, inCall: false, callServer: null, error: "", fileTrustPolicies: {},
+    windowCloseInFlight: false, locked: false, uiStateReady: true, uiStateLoadGeneration: 1, inCall: false, callServer: null, error: "", fileTrustPolicies: {}, nativeLocalLabels: {},
     restoredStudioDraft: null as string | null, leavingServers: new Map<number, { session: number; closed: boolean }>(),
     leaveVoice: () => {}, saveUiStateImmediately: async () => {}, beginViewSwitch: () => {},
     toast: (text: string) => { (text.startsWith("LEFT:") ? left : toasts).push(text); },
@@ -954,6 +954,33 @@ async function productionServerRemoval(opts: { applyFails?: boolean; whileLeavin
     ["restoredDraftServer", "serverGone", "serverClosed", "leaveServer"], state);
   return { st, session, state, calls, toasts, left, app, stop: () => { stopped = true; } };
 }
+
+test("only a confirmed native leave erases the original group's label and stored sound", async () => {
+  const context = "ab".repeat(32), other = "cd".repeat(32);
+  for (const fail of [true, false]) {
+    const removed: string[] = [];
+    const state = {
+      locked: false, windowCloseInFlight: false, uiStateReady: true, uiStateLoadGeneration: 1,
+      leavingServers: new Map(), restoredStudioDraft: null, studioWork: null, inCall: false,
+      servers: [{ id: SERVER, context, backend: "text-v2", name: "Private" }], fileTrustPolicies: {},
+      nativeLocalLabels: { [context]: {server: "Private"}, [other]: {server: "Keep"} },
+      nativeSoundKeys: { [context]: "own-sound-key", [other]: "other-sound-key" },
+      localStorage: { removeItem: (key: string) => removed.push(key) }, error: "",
+      invoke: async (command: string, args: unknown) => {
+        assert.equal(command, "leave_native_chat_server");
+        assert.deepEqual(args, {server: SERVER, expectedContext: context});
+        if (fail) throw Error("injected refusal");
+      },
+      saveUiStateImmediately: async () => {}, serverGone() {}, toast() {},
+    };
+    const app = production<{leaveServer: (id: number, context: string) => Promise<void>}>(["leaveServer", "forgetNativeServerSounds"], state);
+    await app.leaveServer(SERVER, context);
+    assert.deepEqual(removed, fail ? [] : ["own-sound-key"]);
+    assert.equal(state.nativeLocalLabels[context]?.server, fail ? "Private" : undefined);
+    assert.equal(state.nativeSoundKeys[other], "other-sound-key");
+    assert.equal(state.nativeLocalLabels[other].server, "Keep");
+  }
+});
 
 test("a removed server is moved off without a Save to its stopped actor, and the Studio scope follows", async () => {
   assert.match(source, /listen<\{ server: number \}>\("server-closed", \(e\) => serverClosed\(e\.payload\.server\)\)/,

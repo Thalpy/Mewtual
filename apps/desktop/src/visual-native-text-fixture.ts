@@ -285,10 +285,10 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
       return result({proposed:false,target});
     }
     if (command === "get_native_chat_members" && args.server === 1 && args.expectedContext === server.context && servers.length) {
-      return result({ canRemove: false, canRememberFounderRoute: joined,
+      return result({ ownSigner: "c1".repeat(32), canRemove: false, canRememberFounderRoute: joined,
         reviewRemovals: joined || empty ? [] : [{ admission: held.admission, epoch: held.removalEpoch, fingerprint: "dc".repeat(8) }], members: [
-        { admission: "b3".repeat(32), identity: "c1".repeat(32), fingerprint: "c1c1c1c1", you: true, founder: !joined },
-        ...(empty ? [] : [{ admission: "b4".repeat(32), identity: "d2".repeat(32), fingerprint: "d2d2d2d2", you: false, founder: joined }]),
+        { admission: "b3".repeat(32), identity: "cfdf1729d2a105065f6451a28012ee0eb5aecf1696bef3880a609f01800fb2d4", fingerprint: "cfdf1729d2a10506", you: true, founder: !joined },
+        ...(empty ? [] : [{ admission: "b4".repeat(32), identity: "431611662315b44d15429a3ed18e69f230e292012fa05ed63c9ef4e67466cef0", fingerprint: "431611662315b44d", you: false, founder: joined }]),
       ] });
     }
     if (command === "mint_invite_fresh") {

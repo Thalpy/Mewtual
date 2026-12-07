@@ -56,7 +56,16 @@ contention. Neither of these persistent cases is proof that every member has the
 The preview loads local and received messages when a group opens and pages
 as the reader scrolls. A new group can contain just its founder and have
 no received-message archive. The server wrench opens the desktop Settings
-dialog. Members can inspect the current roster or leave on this device.
+dialog. My Profile opens from the sidebar identity or Ctrl+5. It can save a
+device-local display name for the selected group. Overview can save or reset
+a private server label. Both follow the original admission in sealed vault UI
+state. Other peers still see the identifying information available to their
+client. V2 does not yet publish rich profiles or server branding. Global
+Notifications links to the selected group's message and mention sound overrides. Direct
+live Creates can ring outside the visible chat after a scoped projection read.
+History replay and edits stay quiet. Members can
+inspect the current roster or leave on this device. A founder with removal
+permission can remove a member from the roster in Server Settings.
 Founders can create a single-use invitation from **Invites**. The roster
 also works with the chat sidebar collapsed. A founder's reopened removal
 journal resumes automatically for its original member admission after unlock.

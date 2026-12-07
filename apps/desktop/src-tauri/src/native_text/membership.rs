@@ -1259,7 +1259,16 @@ fn encode(
             })
         })
         .collect();
+    // The signed message projection identifies its author by Ed25519 public key. A
+    // roster identity is the DeviceId derived from that key. Return only our selected
+    // public signer for client-side self filtering; removal continues to use admissions.
+    let own_signer = roster
+        .members()
+        .iter()
+        .find(|member| member.you)
+        .map(|member| hex::encode(member.signer));
     let body = serde_json::to_string(&serde_json::json!({
+        "ownSigner": own_signer,
         "members": data,
         "canRemove": roster.can_remove(),
         "pendingRemoval": roster.pending_removal().map(|id| hex::encode(id.as_bytes())),

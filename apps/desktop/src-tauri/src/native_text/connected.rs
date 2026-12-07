@@ -420,6 +420,18 @@ impl Source {
         state: &AppState,
         action: Option<catcoms_replication::chat::ActionId>,
     ) {
+        self.notify_chat_change(app, state, action, false).await;
+    }
+
+    /// Direct gossip can also wake the local sound policy for an incoming Create. Archive
+    /// catch-up, receipts and transient invalidations use only the ordinary cache notice.
+    pub(super) async fn notify_chat_change<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        action: Option<catcoms_replication::chat::ActionId>,
+        live_create: bool,
+    ) {
         let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
             return;
         };
@@ -430,16 +442,16 @@ impl Source {
         }
         let server = self.selection.id_data();
         if let Some(row) = table.native(&server) {
-            let _ = app.emit_to(
-                "main",
-                "chat-v2-received",
-                serde_json::json!({
+            let notice = serde_json::json!({
                     "server": server,
                     "channel": self.channel.to_string(),
                     "context": hex::encode(row.data().request),
                     "action": action.map(|action| hex::encode(action.as_bytes())),
-                }),
-            );
+            });
+            let _ = app.emit_to("main", "chat-v2-received", &notice);
+            if live_create && action.is_some() {
+                let _ = app.emit_to("main", "chat-v2-live-create", &notice);
+            }
         }
     }
 

@@ -94,7 +94,7 @@
   import { scheduleNewsChime } from "./news-chime";
   import { acceptTickerReceipt, messageTickerId } from "./ticker";
   import {
-    MAX_CUSTOM_TONE_BYTES, MAX_CUSTOM_TONE_SECONDS, NOTIFICATION_SOUND_KINDS,
+    MAX_CUSTOM_TONE_BYTES, MAX_CUSTOM_TONE_SECONDS, NOTIFICATION_SOUND_KINDS, nativeSoundStorageKey,
     customToneError, customToneMime, defaultGlobalSoundPrefs, defaultServerSoundPrefs,
     parseGlobalSoundPrefs, parseServerSoundPrefs, resolveNotificationSound,
     type GlobalSoundPrefs, type NotificationSoundKind, type ServerSoundPrefs, type SoundOverride,
@@ -216,6 +216,9 @@
     selectTimelineRows, timelineIdentities, voteTally, warningMap,
     type ModerationEvent, type ModerationState, type TimelineMessage,
   } from "./moderation";
+  import { NativeLiveAlerts, incomingAlertKind } from "./native-live-alerts";
+  import NativeLabelSetting from "./NativeLabelSetting.svelte";
+  import { changeNativeLabel, type NativeLocalLabels, type NativeLabelField } from "./native-local-labels";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
   import type { NativeReviewChoice, NativeTextIntent, NativeTextIntents, NativeTextReviewIntent } from "./native-text-intents";
   import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
@@ -382,6 +385,7 @@
     backend?: "text-v2";
     context?: string;
     displayName?: string;
+    admissionNames?: { server: string; personal: string };
     id: number;
     name: string;
     channels: Channel[];
@@ -395,6 +399,31 @@
   };
 
   let servers = $state<ServerState[]>([]);
+  let nativeLocalLabels = $state.raw<NativeLocalLabels>({});
+  function applyNativeLabels(row: ServerState): ServerState {
+    if (!row.context || !row.admissionNames) return row;
+    const labels = nativeLocalLabels[row.context];
+    return { ...row, name: labels?.server ?? row.admissionNames.server,
+      displayName: labels?.personal ?? row.admissionNames.personal };
+  }
+  async function saveNativeLabel(context: string, field: NativeLabelField, name: string) {
+    const current = () => !locked && uiStateReady && cur?.context === context
+      && cur.backend === "text-v2" && !nativeSelectedRemoved;
+    if (!current()) throw Error("Open this server again to change its name.");
+    // Build inside the serial vault queue, so two saves cannot overwrite one another.
+    // Commit only after the seal, and always to the original admission, even if the user navigated.
+    await queueUiStateSave(() => {
+      if (!current()) throw Error("The selected server changed before saving.");
+      const next = changeNativeLabel(nativeLocalLabels, context, field, name);
+      return JSON.stringify({ ...JSON.parse(continuityJson()), nativeLocalLabels: next });
+    }, () => {
+      // A confirmed leave may have completed during the seal. Reapply only this edit to
+      // the still-mounted row, so it cannot resurrect another admission's forgotten labels.
+      if (!servers.some(row => row.context === context)) return;
+      nativeLocalLabels = changeNativeLabel(nativeLocalLabels, context, field, name);
+      servers = servers.map(row => row.context === context ? applyNativeLabels(row) : row);
+    });
+  }
   let chatBackend = $state<"legacy" | "text-v2" | null>(null);
   let nativeRejoinRequired = $state(false);
   let rejoinInvite = $state("");
@@ -951,13 +980,24 @@
   // to peers or changing any server document.
   let soundOn = $state(typeof localStorage !== "undefined" ? localStorage.getItem("catcoms.sound") !== "off" : true);
   const GLOBAL_SOUND_PREFS_KEY = "catcoms.sound.preferences.v1";
-  const serverSoundPrefsKey = (server: number) => `catcoms.sound.server.${server}.v1`;
+  // A V2 row number can be reused after reopening a different vault. Local
+  // sound preferences follow the original conversation context across mounts.
+  let nativeLiveAlerts = new NativeLiveAlerts();
+  let nativeSoundKeys = $state.raw<Record<string, string>>({});
+  let nativeSoundLoadError = $state("");
+  function serverSoundPrefsKey(server: number): string | null {
+    const row = servers.find(entry => entry.id === server);
+    return row?.backend === "text-v2"
+      ? nativeSoundKeys[row.context ?? ""] ?? null
+      : `catcoms.sound.server.${server}.v1`;
+  }
   function loadGlobalSoundPrefs(): GlobalSoundPrefs {
     try { return parseGlobalSoundPrefs(localStorage.getItem(GLOBAL_SOUND_PREFS_KEY)); }
     catch { return defaultGlobalSoundPrefs(); }
   }
   function readServerSoundPrefs(server: number): ServerSoundPrefs {
-    try { return parseServerSoundPrefs(localStorage.getItem(serverSoundPrefsKey(server))); }
+    const key = serverSoundPrefsKey(server);
+    try { return key ? parseServerSoundPrefs(localStorage.getItem(key)) : defaultServerSoundPrefs(); }
     catch { return defaultServerSoundPrefs(); }
   }
   let globalSoundPrefs = $state<GlobalSoundPrefs>(loadGlobalSoundPrefs());
@@ -978,10 +1018,36 @@
   function loadServerSoundPreferences(server: number | null) {
     serverSoundPrefs = server === null ? defaultServerSoundPrefs() : readServerSoundPrefs(server);
   }
+  async function loadNativeSoundPreferences(server: number, context: string, generation: number) {
+    const current = () => unlockedViewCurrent(generation, server) && cur?.context === context;
+    nativeSoundLoadError = "";
+    loadServerSoundPreferences(server);
+    if (nativeSoundKeys[context]) return;
+    try {
+      const key = await nativeSoundStorageKey(context);
+      if (!current()) return;
+      nativeSoundKeys = { ...nativeSoundKeys, [context]: key };
+      loadServerSoundPreferences(server);
+    } catch {
+      if (current()) nativeSoundLoadError = "Could not open the sound preferences for this server.";
+    }
+  }
+  async function forgetNativeServerSounds(context: string) {
+    const { [context]: key, ...remaining } = nativeSoundKeys;
+    nativeSoundKeys = remaining;
+    try { localStorage.removeItem(key ?? await nativeSoundStorageKey(context)); }
+    catch { /* Device storage may be unavailable. The retired admission cannot use it. */ }
+  }
   function saveServerSoundPrefs() {
     if (activeServerId === null) return;
-    try { localStorage.setItem(serverSoundPrefsKey(activeServerId), JSON.stringify(serverSoundPrefs)); }
-    catch { toast("Could not save this server's sound settings", "err", 4500); }
+    const key = serverSoundPrefsKey(activeServerId);
+    if (!key) return false;
+    try { localStorage.setItem(key, JSON.stringify(serverSoundPrefs)); return true; }
+    catch {
+      loadServerSoundPreferences(activeServerId);
+      toast("Could not save this server's sound settings", "err", 4500);
+      return false;
+    }
   }
   function setGlobalSoundEnabled(kind: NotificationSoundKind, enabled: boolean) {
     globalSoundPrefs[kind].enabled = enabled;
@@ -1000,6 +1066,43 @@
     if (tone === "custom" && !serverSoundPrefs[kind].custom) return;
     serverSoundPrefs[kind].tone = tone;
     saveServerSoundPrefs();
+  }
+  function notifyNativeCreate(payload: unknown) {
+    const session = uiStateLoadGeneration;
+    void nativeLiveAlerts.receive(payload, {
+      now: () => performance.now(),
+      current: ({ server, context, channel }) => soundOn && !locked && uiStateReady && !uiSessionRetired && !windowCloseInFlight
+        && session === uiStateLoadGeneration && !nativeConversationRemoved(server, context)
+        && servers.some(row => row.id === server && row.context === context && row.backend === "text-v2" && row.active === channel)
+        && (!nativeSoundKeys[context] || soundPolicy("message", server).enabled || soundPolicy("mention", server).enabled)
+        && !(activeServerId === server && cur?.active === channel && chatOnScreenNow()),
+      classify: async ({ server, context, channel, action }) => {
+        const address = { server, channel, expectedContext: context };
+        const localRow = servers.find(row => row.context === context);
+        const current = () => !locked && !uiSessionRetired && !windowCloseInFlight && session === uiStateLoadGeneration
+          && servers.some(row => row.id === server && row.context === context) && !nativeConversationRemoved(server, context);
+        // A group can receive its first live event before it has ever been selected on this device.
+        if (!nativeSoundKeys[context]) {
+          const key = await nativeSoundStorageKey(context);
+          if (!current()) return null;
+          nativeSoundKeys = { ...nativeSoundKeys, [context]: key };
+          if (activeServerId === server) loadServerSoundPreferences(server);
+        }
+        if (!soundPolicy("message", server).enabled && !soundPolicy("mention", server).enabled) return null;
+        const raw = await invoke("get_message_page", { ...address, receivedAction: action, presentation: "signed-reply" });
+        const message = decodeNativeReceived(raw, action);
+        if (!message?.presentation || !current()) return null;
+        const roster = nativeSettingsRoster?.context === context ? nativeSettingsRoster
+          : await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext: context });
+        const selfSigner = roster.ownSigner;
+        if (!selfSigner || !current() || message.presentation.signer === selfSigner) return null;
+        const parent = message.presentation.reply_to;
+        const mine = parent && (activeServerId === server && nativeOriginals.some(row => row.action === parent && row.body.kind === "create")
+          || !!(await readNativeOwnMessage(invoke, {server, channel, context}, parent, current))?.item);
+        return incomingAlertKind(message, selfSigner, mentionName(localRow?.admissionNames?.personal ?? ""), !!mine);
+      },
+      play: (kind, target) => playConfiguredSound(kind, target.server),
+    });
   }
   function soundPolicy(kind: NotificationSoundKind, server: number | null) {
     const local = server === null
@@ -1061,8 +1164,9 @@
    * The last of those used to be the only one, and it defaulted to the display name of whoever
    * was looking, so every group was named after its reader.
    */
-  function serverLabel(entry: { id: number; name: string; isDm: boolean }): string {
+  function serverLabel(entry: { id: number; name: string; isDm: boolean; backend?: "text-v2" }): string {
     void railNameTick; // a rename is a localStorage write, which no rune would otherwise see
+    if (entry.backend === "text-v2") return entry.name; // Already resolved against its own admission.
     if (entry.isDm) return entry.name; // a DM's label is the friend, and is never published
     return resolveServerLabel({
       local: loadLocalName(entry.id),
@@ -1080,7 +1184,7 @@
    */
   function applyServerLabels() {
     void railNameTick; // a rename is a localStorage write, which no rune would otherwise see
-    const changed = settleServerLabels(servers, (s) => ({
+    const changed = settleServerLabels(servers.filter(s => s.backend !== "text-v2"), (s) => ({
       local: loadLocalName(s.id),
       published: serverPublishedNames[s.id] ?? "",
       created: s.name,
@@ -3742,6 +3846,7 @@
   function continuityJson(): string {
     if (Object.keys(nativeTextIntents).length && uiContinuityVersion !== 4) throw new Error("Native chat requests require continuity version 4.");
     return JSON.stringify({ version: uiContinuityVersion, drafts, readMarks, statusCursors, fileTrustPolicies, latePast, embedAutoLoad, pendingSends, recoveredSendDrafts,
+      ...(Object.keys(nativeLocalLabels).length && { nativeLocalLabels }),
       ...(uiContinuityVersion === 4 ? { nativeTextIntents, drafts:nativeComposer.snapshot(nativeTextIntents, drafts) } : {}),
       studioDraft: studioSnapshot?.() ?? restoredStudioDraft });
   }
@@ -3852,6 +3957,12 @@
       uiContinuityVersion = next.version;
       recoveredSendDrafts = next.recoveredSendDrafts;
       nativeTextIntents = next.nativeTextIntents ?? {};
+      nativeLocalLabels = next.nativeLocalLabels ?? {};
+      if (Object.keys(nativeLocalLabels).length && chatBackend === "text-v2") {
+        const mounted = new Set(servers.map(row => row.context));
+        nativeLocalLabels = Object.fromEntries(Object.entries(nativeLocalLabels).filter(([context]) => mounted.has(context)));
+      }
+      if (Object.keys(nativeLocalLabels).length) servers = servers.map(applyNativeLabels);
       nativeComposer.clear();
       nativeUnsealedCreates = {};
       drafts = next.drafts;
@@ -4608,7 +4719,7 @@
     }
   }
   type NativeRosterMember = Member & { admission: string; founder: boolean };
-  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
+  type NativeRoster = { ownSigner?: string | null; members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
   type NativeRosterSnapshot = NativeRoster & { server: number; context: string; mount: number; failure: string; loading: boolean };
   let nativeRoster = $state<NativeRosterSnapshot | null>(null);
   const nativeSettingsSnapshot = $derived(nativeRoster?.server === activeServerId && nativeRoster.mount === chatLedgerMount ? nativeRoster : null);
@@ -4616,7 +4727,7 @@
     && !nativeSettingsSnapshot.failure && !nativeSettingsSnapshot.pendingRemoval ? nativeSettingsSnapshot : null);
   const nativeSettingsSelf = $derived(nativeSettingsRoster?.members.find(member => member.you));
   const nativeSettingsPages = $derived(SRV_SET_PAGES.filter(page =>
-    ["overview", "members", "leave"].includes(page.id) || (page.id === "invites" && nativeSettingsSelf?.founder)));
+    ["overview", "notifications", "members", "leave"].includes(page.id) || (page.id === "invites" && nativeSettingsSelf?.founder)));
   $effect(() => {
     if (!showServerSettings || serverSettingsPage !== "invites" || !nativeSettingsSelf?.founder
       || !nativeSettingsContext || cur?.context !== nativeSettingsContext || nativeSelectedRemoved) {
@@ -5909,7 +6020,7 @@
       && nativeArchive.channel === cur.active ? [...nativeArchive.reviewed, ...nativeArchive.items] : [];
     const live = nativeReceivedScope?.server === activeServerId && nativeReceivedScope.context === cur.context
       && nativeReceivedScope.channel === cur.active ? nativeReceived : [];
-    return nativeInboxEntries(nativeOriginals, [...archive, ...live], mentionName(cur.displayName ?? ""));
+    return nativeInboxEntries(nativeOriginals, [...archive, ...live], mentionName(cur.admissionNames?.personal ?? cur.displayName ?? ""));
   });
   async function jumpToNativeInboxMessage(action: string) {
     if (!nativeInbox.some(entry => entry.message.action === action)) return;
@@ -7015,6 +7126,7 @@
     startTab = restored.backend === "text-v2" ? "found" : "join";
     servers = reloaded.map((r) => ({
       backend:r.backend,context:r.context,displayName:r.display_name,
+      ...(r.backend === "text-v2" && { admissionNames: { server: r.name, personal: r.display_name || "" } }),
       id: r.server,
       name: r.name,
       channels: r.channels?.length ? r.channels : [{ id: r.channel, name: "general" }],
@@ -7364,6 +7476,10 @@
   }
 
   function resetNativeTextForLock() {
+    nativeLiveAlerts = new NativeLiveAlerts();
+    nativeSoundKeys = {};
+    nativeSoundLoadError = "";
+    nativeLocalLabels = {};
     nativeChatDebug = false;
     nativeChatDiagnostic = "";
     nativeSettingsContext = null;
@@ -7462,7 +7578,9 @@
     if(previous && (previous.backend!=="text-v2" || previous.context!==row.context)) throw new Error("The group changed. Unlock again.");
     const entry:ServerState={id:row.server,name:row.name,backend:"text-v2",context:row.context,displayName:row.display_name,
       channels:[{id:row.channel,name:"general"}],active:row.channel,unread:[],invite:"",isDm:row.is_dm};
-    servers=previous?servers.map(server=>server.id===row.server?entry:server):[...servers,entry];
+    entry.admissionNames = { server: row.name, personal: row.display_name };
+    const labeled = applyNativeLabels(entry);
+    servers=previous?servers.map(server=>server.id===row.server?labeled:server):[...servers,labeled];
   }
   function nativeDraftRetirement(server:number,channel:string,context:string,text:string,replyTo:string|null=null) {
     const key=chatScopeKey(server,channel),revision=draftRevisions[key]??0;
@@ -8609,6 +8727,7 @@
     messagesLoading = true;
     const s = servers.find((x) => x.id === id);
     if(s?.backend==="text-v2") {
+      if (s.context) void loadNativeSoundPreferences(id, s.context, gen);
       nativeChatDiagnostic="";
       nativeSettingsContext=null;
       dmHome=s.isDm;showNewDm=false;showAddFriend=false;notice="";
@@ -8810,6 +8929,15 @@
     if (!owns || !current()) return;
     const { [id]: _removedTrust, ...remainingTrust } = fileTrustPolicies;
     fileTrustPolicies = remainingTrust;
+    if (expectedContext) {
+      // Use the departed admission even if another row now owns the numeric ID. This also
+      // frees large custom tone files for groups that will never appear in this vault again.
+      void forgetNativeServerSounds(expectedContext);
+    }
+    if (expectedContext && nativeLocalLabels[expectedContext]) {
+      const { [expectedContext]: forgotten, ...remaining } = nativeLocalLabels;
+      nativeLocalLabels = remaining;
+    }
     serverGone(id, true); // first, so the continuity saved next no longer carries its Studio work
     void saveUiStateImmediately();
     toast(
@@ -10663,6 +10791,10 @@
   /// is never the test; the gate's own `mustLeave` is, for callers arriving with a route that has
   /// already left (review of 13792739, P1: re-checking "has work" looped forever without yielding).
   function switchView(v: Tab, route: StudioRoute = studioExit.begin(), released = false) {
+    if (chatBackend === "text-v2" && v === "profile") {
+      if (route.current() && !windowCloseInFlight && !nativeSelectedRemoved) openSettings("profile");
+      return;
+    }
     if (chatBackend === "text-v2" && v !== "chat" && ((v !== "wiki" && v !== "events" && v !== "status" && v !== "files" && v !== "downloads" && v !== "studio") || nativeSelectedRemoved)) return;
     if (windowCloseInFlight || !route.current()) return;
     if (!released && view === "studio" && v !== "studio" && studioExit.mustLeave()) {
@@ -13096,12 +13228,15 @@
   ) {
     const file = files?.[0];
     if (!file) return;
+    const server = activeServerId, context = cur?.context, generation = viewGeneration;
+    const current = () => scope === "global" || (server !== null && unlockedViewCurrent(generation, server) && cur?.context === context);
     const mime = customToneMime(file.type, file.name);
     // Reject obvious type/size failures before asking the decoder to touch the bytes.
     const earlyError = customToneError(mime, file.size, 1);
     if (earlyError) { toast(earlyError, "err", 4500); return; }
     try {
       const duration = await customToneDuration(file);
+      if (!current()) return;
       const validationError = customToneError(mime, file.size, duration);
       if (validationError || !mime) {
         toast(validationError ?? "Unsupported audio file", "err", 4500);
@@ -13112,6 +13247,7 @@
         mime,
         dataUrl: `data:${mime};base64,${await readBase64(file)}`,
       };
+      if (!current()) return;
       if (scope === "global") {
         globalSoundPrefs[kind].custom = stored;
         globalSoundPrefs[kind].tone = "custom";
@@ -13119,11 +13255,11 @@
       } else {
         serverSoundPrefs[kind].custom = stored;
         serverSoundPrefs[kind].tone = "custom";
-        saveServerSoundPrefs();
+        if (!saveServerSoundPrefs()) return;
       }
       toast(`${SOUND_LABELS[kind].title} tone set to ${stored.name}`, "ok", 2600);
     } catch (e) {
-      toast(`Could not import tone: ${String(e)}`, "err", 4500);
+      if (current()) toast(`Could not import tone: ${String(e)}`, "err", 4500);
     }
   }
 
@@ -24602,6 +24738,7 @@
           }
         }
       }),
+      tauriListen<unknown>("chat-v2-live-create", ({ payload }) => notifyNativeCreate(payload)),
       tauriListen<unknown>("chat-v2-received", ({ payload }) => void refreshNativeReceived(payload)),
       tauriListen<unknown>("chat-v2-membership", ({ payload }) => receiveNativeMembership(payload)),
       appWindow.onResized(() => syncMaximized()),
@@ -28542,10 +28679,80 @@
   {/if}
 {/snippet}
 
+{#snippet nativeRemovalButtons(admission: string)}
+  {#if confirmNativeRemoval === admission}
+    <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(admission)}>Confirm removal</button>
+    <button type="button" class="ghost small" onclick={() => (confirmNativeRemoval = "")}>Cancel</button>
+  {:else}
+    <button type="button" class="ghost small" disabled={!!removingNativeAdmission} onclick={() => (confirmNativeRemoval = admission)}>Remove</button>
+  {/if}
+{/snippet}
+
+{#snippet serverNotificationSettings()}
+  <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // NOTIFICATIONS</div>
+  <h1>Notifications</h1>
+  <section class="set-section">
+    <h3>Sound overrides</h3>
+    <p class="muted small">Inherit follows Settings → Notifications. “On” or “Off” overrides that category for this server; the device-wide master switch can still silence everything.</p>
+    <div class="sound-settings-list">
+      {#each NOTIFICATION_SOUND_KINDS.filter(kind => cur?.backend !== "text-v2" || kind !== "news") as kind (kind)}
+        {@const pref = serverSoundPrefs[kind]}
+        {@const effective = soundPolicy(kind, activeServerId)}
+        <article class="sound-setting-row">
+          <div class="sound-setting-head">
+            <div><strong>{SOUND_LABELS[kind].title}</strong><span>{SOUND_LABELS[kind].detail}</span></div>
+            <span class="sound-effective" class:on={effective.enabled}>{effective.enabled ? "Enabled" : "Disabled"} · {effective.source}</span>
+          </div>
+          <div class="sound-setting-controls">
+            <label>
+              <span>Enabled</span>
+              <select value={pref.enabled} onchange={(e) => setServerSoundEnabled(kind, e.currentTarget.value as SoundOverride)}>
+                <option value="inherit">Inherit global</option>
+                <option value="on">On for this server</option>
+                <option value="off">Off for this server</option>
+              </select>
+            </label>
+            <label>
+              <span>Tone</span>
+              <select value={pref.tone} onchange={(e) => setServerToneMode(kind, e.currentTarget.value as ToneOverride)}>
+                <option value="inherit">Inherit global</option>
+                <option value="default">Built-in chime</option>
+                <option value="crunch">Paper scrunch</option>
+                <option value="custom" disabled={!pref.custom}>Custom{pref.custom ? ` · ${pref.custom.name}` : ""}</option>
+              </select>
+            </label>
+            <button type="button" class="ghost small" disabled={!effective.enabled} onclick={() => playConfiguredSound(kind, activeServerId)}>Test</button>
+            <label class="ghost small sound-file">
+              {pref.custom ? "Replace custom…" : "Choose custom…"}
+              <input type="file" accept="audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4,audio/aac,audio/flac,.mp3,.wav,.ogg,.webm,.m4a,.aac,.flac" onchange={(e) => { const input = e.currentTarget; void importCustomTone("server", kind, input.files).finally(() => (input.value = "")); }} />
+            </label>
+            {#if pref.custom}
+              <button type="button" class="ghost small" onclick={() => removeCustomTone("server", kind)}>Remove custom</button>
+            {/if}
+          </div>
+        </article>
+      {/each}
+    </div>
+  </section>
+  {#if cur?.backend !== "text-v2"}
+    <section class="set-section">
+      <h3>Voice calls</h3>
+      <label class="toggle">
+        <input type="checkbox" checked={acceptCallsHere} onchange={toggleAcceptCalls} />
+        <span>Notify me when a voice room becomes active on this server</span>
+      </label>
+      <p class="muted small">The voice banner uses the effective Mentions &amp; replies tone. Turning this off suppresses the banner and its sound.</p>
+    </section>
+  {/if}
+  <section class="set-section">
+    <button type="button" class="ghost small" onclick={() => { closeServerSettings(); openSettings("notifications"); }}>Open global sound defaults</button>
+  </section>
+{/snippet}
+
 <!-- Your identity on this server, pinned to the sidebar's bottom edge → opens the profile editor. -->
 {#snippet youPanel()}
   {#if cur?.backend === "text-v2" && cur.displayName}
-    <button type="button" class="you-panel" title="Personal settings" onclick={() => openSettings()}>
+    <button type="button" class="you-panel" title="Personal settings" onclick={() => openSettings("profile")}>
       <span class="avatar fallback">{monogram(cur.displayName)}</span>
       <span class="who"><span class="nm">{cur.displayName}</span><span class="st">You</span></span>
       <span class="you-edit">☰</span>
@@ -30109,7 +30316,7 @@
               inboxJump={nativeInboxJump}
               composerBusy={busy || sending || nativeRetryGeneration !== null}
               author={cur.displayName || "You"} channel={activeName()} formatTime={fmtTime}
-              mentionName={mentionName(cur.displayName ?? "")} openLink={url => {
+              mentionName={mentionName(cur.admissionNames?.personal ?? cur.displayName ?? "")} openLink={url => {
                 void invoke("open_external_url", { url }).catch(() => toast("Couldn’t open that link", "err"));
               }}
               openFile={async cid => {
@@ -32023,13 +32230,8 @@
                     </span>
                     <span class="member-name">{memberName}{member.you ? " (you)" : ""}</span>
                   </span>
-                  {#if snapshot.canRemove && !member.founder}
-                    {#if confirmNativeRemoval === member.admission}
-                      <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member.admission)}>Confirm removal</button>
-                      <button type="button" class="ghost small" onclick={() => (confirmNativeRemoval = "")}>Cancel</button>
-                    {:else}
-                      <button type="button" class="ghost small" disabled={!!removingNativeAdmission} onclick={() => (confirmNativeRemoval = member.admission)}>Remove</button>
-                    {/if}
+                  {#if snapshot.canRemove && !member.founder && !member.you}
+                    {@render nativeRemovalButtons(member.admission)}
                   {/if}
                 </li>
               {/each}
@@ -33467,12 +33669,25 @@
             {:else if settingsPage === "profile"}
               <div class="stx-crumb">SETTINGS // ACCOUNT // MY PROFILE</div>
               <h1>My Profile</h1>
-              {#if cur && !cur.isDm}
-                <p class="muted small">Editing your identity on <strong>{cur.name}</strong>: profiles are per server, by design. Other servers never see this one.</p>
+              {#if chatBackend === "text-v2"}
+                {#if cur?.context && cur.admissionNames && !nativeSelectedRemoved && uiStateReady}
+                  {@const context = cur.context}
+                  <section class="set-section">
+                    <h3>Your display name on {cur.name}</h3>
+                    <p class="muted small">This name appears in your chat and member list on this device.</p>
+                    {#key context}
+                      <NativeLabelSetting fieldLabel="Your display name" current={cur.displayName ?? cur.admissionNames.personal} original={cur.admissionNames.personal} save={(name) => saveNativeLabel(context, "personal", name)} />
+                    {/key}
+                  </section>
+                {:else}<p class="muted small">Open a server to edit your display name.</p>{/if}
               {:else}
-                <p class="muted small">Open a server to edit the profile you use there: profiles are per server, by design.</p>
+                {#if cur && !cur.isDm}
+                  <p class="muted small">Editing your identity on <strong>{cur.name}</strong>: profiles are per server, by design. Other servers never see this one.</p>
+                {:else}
+                  <p class="muted small">Open a server to edit the profile you use there: profiles are per server, by design.</p>
+                {/if}
+                {@render profileEditor()}
               {/if}
-              {@render profileEditor()}
             {:else if settingsPage === "devices"}
               <div class="stx-crumb">SETTINGS // ACCOUNT // DEVICES</div>
               <h1>Devices</h1>
@@ -33998,7 +34213,7 @@
                   <input type="checkbox" checked={soundOn} onchange={toggleSound} />
                   <span>Play app sounds on this device</span>
                 </label>
-                <p class="muted small">This master switch silences notification tones and Server Space effects. Each server can inherit or override the three notification categories below.</p>
+                <p class="muted small">This master switch silences notification tones and Server Space effects. Each server can inherit or override its supported notification categories.</p>
               </section>
               <section class="set-section">
                 <h3>Notification tones</h3>
@@ -34040,11 +34255,11 @@
                 <h3>Current server</h3>
                 {#if activeServerId !== null && cur}
                   <div class="sound-effective-list">
-                    {#each NOTIFICATION_SOUND_KINDS as kind (kind)}
+                    {#each NOTIFICATION_SOUND_KINDS.filter(kind => cur?.backend !== "text-v2" || kind !== "news") as kind (kind)}
                       {@const effective = soundPolicy(kind, activeServerId)}
                       <span><b>{SOUND_LABELS[kind].title}</b><i class:on={effective.enabled}>{effective.enabled ? "enabled" : "disabled"}</i><small>{effective.source}</small></span>
                     {/each}
-                    <span><b>Voice-call banner</b><i class:on={acceptCallsHere}>{acceptCallsHere ? "enabled" : "disabled"}</i><small>server setting</small></span>
+                    {#if cur.backend !== "text-v2"}<span><b>Voice-call banner</b><i class:on={acceptCallsHere}>{acceptCallsHere ? "enabled" : "disabled"}</i><small>server setting</small></span>{/if}
                   </div>
                   <button type="button" class="ghost small" onclick={() => { showSettings = false; openServerSettings(null, "notifications"); }}>Open {cur.name} overrides</button>
                 {:else}
@@ -34484,7 +34699,7 @@
               </div>
               <p class="muted small stx-pnote">Updates as you tweak: theme, accent, text size, clock.</p>
             </aside>
-          {:else if settingsPage === "profile"}
+          {:else if settingsPage === "profile" && chatBackend !== "text-v2"}
             <aside class="stx-prev">
               {@render profilePreview()}
             </aside>
@@ -34562,7 +34777,14 @@
           <div class="stx-content">
             {#if native}
               {#if cur?.context === nativeSettingsContext && !nativeSelectedRemoved}
-                {#if serverSettingsPage === "invites"}
+                {#if serverSettingsPage === "notifications"}
+                  {#if cur?.context && nativeSoundKeys[cur.context]}
+                    {@render serverNotificationSettings()}
+                  {:else}
+                    <h1>Notifications</h1>
+                    <p class="muted small" role="status">{nativeSoundLoadError || "Loading sound preferences…"}</p>
+                  {/if}
+                {:else if serverSettingsPage === "invites"}
                   <h1>Invites</h1>
                   {#if nativeSettingsSelf?.founder}
                     <section class="set-section">
@@ -34584,6 +34806,9 @@
                           <li class="member-row">
                             <span class="member-name">{member.you ? (cur?.displayName || member.fingerprint) + " (you)" : member.fingerprint}</span>
                             {#if member.founder}<span class="role-badge owner">Founder</span>{/if}
+                            {#if nativeSettingsRoster.canRemove && !member.founder && !member.you}
+                              {@render nativeRemovalButtons(member.admission)}
+                            {/if}
                           </li>
                         {/each}
                       </ul>
@@ -34599,7 +34824,17 @@
                   </section>
                 {:else}
                   <h1>Overview</h1>
-                  <section class="set-section"><h3>{cur?.name}</h3>
+                  {#if cur?.context && cur.admissionNames}
+                    {@const context = cur.context}
+                    <section class="set-section">
+                      <h3>Rename it for yourself</h3>
+                      <p class="muted small">Choose the server name shown on this device.</p>
+                      {#key context}
+                        <NativeLabelSetting fieldLabel="Your server label" current={cur.name} original={cur.admissionNames.server} save={(name) => saveNativeLabel(context, "server", name)} />
+                      {/key}
+                    </section>
+                  {/if}
+                  <section class="set-section"><h3>Diagnostics</h3>
                     <label class="toggle"><input type="checkbox" bind:checked={nativeChatDebug} /><span>Chat debug details</span></label>
                   </section>
                 {/if}
@@ -34681,62 +34916,7 @@
                 </section>
               {/if}
             {:else if serverSettingsPage === "notifications"}
-              <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // NOTIFICATIONS</div>
-              <h1>Notifications</h1>
-              <section class="set-section">
-                <h3>Sound overrides</h3>
-                <p class="muted small">Inherit follows Settings → Notifications. “On” or “Off” overrides that category for this server; the device-wide master switch can still silence everything.</p>
-                <div class="sound-settings-list">
-                  {#each NOTIFICATION_SOUND_KINDS as kind (kind)}
-                    {@const pref = serverSoundPrefs[kind]}
-                    {@const effective = soundPolicy(kind, activeServerId)}
-                    <article class="sound-setting-row">
-                      <div class="sound-setting-head">
-                        <div><strong>{SOUND_LABELS[kind].title}</strong><span>{SOUND_LABELS[kind].detail}</span></div>
-                        <span class="sound-effective" class:on={effective.enabled}>{effective.enabled ? "Enabled" : "Disabled"} · {effective.source}</span>
-                      </div>
-                      <div class="sound-setting-controls">
-                        <label>
-                          <span>Enabled</span>
-                          <select value={pref.enabled} onchange={(e) => setServerSoundEnabled(kind, e.currentTarget.value as SoundOverride)}>
-                            <option value="inherit">Inherit global</option>
-                            <option value="on">On for this server</option>
-                            <option value="off">Off for this server</option>
-                          </select>
-                        </label>
-                        <label>
-                          <span>Tone</span>
-                          <select value={pref.tone} onchange={(e) => setServerToneMode(kind, e.currentTarget.value as ToneOverride)}>
-                            <option value="inherit">Inherit global</option>
-                            <option value="default">Built-in chime</option>
-                            <option value="crunch">Paper scrunch</option>
-                            <option value="custom" disabled={!pref.custom}>Custom{pref.custom ? ` · ${pref.custom.name}` : ""}</option>
-                          </select>
-                        </label>
-                        <button type="button" class="ghost small" disabled={!effective.enabled} onclick={() => playConfiguredSound(kind, activeServerId)}>Test</button>
-                        <label class="ghost small sound-file">
-                          {pref.custom ? "Replace custom…" : "Choose custom…"}
-                          <input type="file" accept="audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4,audio/aac,audio/flac,.mp3,.wav,.ogg,.webm,.m4a,.aac,.flac" onchange={(e) => { const input = e.currentTarget; void importCustomTone("server", kind, input.files).finally(() => (input.value = "")); }} />
-                        </label>
-                        {#if pref.custom}
-                          <button type="button" class="ghost small" onclick={() => removeCustomTone("server", kind)}>Remove custom</button>
-                        {/if}
-                      </div>
-                    </article>
-                  {/each}
-                </div>
-              </section>
-              <section class="set-section">
-                <h3>Voice calls</h3>
-                <label class="toggle">
-                  <input type="checkbox" checked={acceptCallsHere} onchange={toggleAcceptCalls} />
-                  <span>Notify me when a voice room becomes active on this server</span>
-                </label>
-                <p class="muted small">The voice banner uses the effective Mentions &amp; replies tone. Turning this off suppresses the banner and its sound.</p>
-              </section>
-              <section class="set-section">
-                <button type="button" class="ghost small" onclick={() => { showServerSettings = false; openSettings("notifications"); }}>Open global sound defaults</button>
-              </section>
+              {@render serverNotificationSettings()}
             {:else if serverSettingsPage === "calls"}
               <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // CALLS &amp; RELAY</div>
               <h1>Calls &amp; Relay</h1>

@@ -667,7 +667,7 @@ try {
   // A private debugger endpoint plus our exact navigation prevents touching an existing app.
   // The native scenario opens its own fixture URL below. Starting the legacy
   // app only to interrupt its first load races the cold Svelte transform.
-  if (!["native-text", "native-invite", "workspace-parity", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
+  if (!["native-text", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
 
   if (process.env.FLOW_SCENARIO === "workspace-parity") {
     // Run one contract on both actual renderers. A painted or selected tab
@@ -739,6 +739,104 @@ try {
         failed |= !assertEqual("V2 Transfers refreshes when returning from Orbit", restored, true);
       }
     }
+  } else if (process.env.FLOW_SCENARIO === "native-settings") {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async () => {
+      const find = async (read, label) => {
+        const end = performance.now() + 10000;
+        while (performance.now() < end) {
+          const element = read();
+          if (element) return element;
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        throw Error("Missing " + label);
+      };
+      const click = async (selector) => {
+        const element = await find(() => document.querySelector(selector), selector);
+        element.scrollIntoView({block: "nearest"});
+        const box = element.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        if (!element.contains(hit)) throw Error("Cannot click " + selector + " through " + hit?.outerHTML.slice(0, 180));
+        hit.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      };
+      const dialog = name => document.querySelector('[role="dialog"][aria-label="' + name + '"]');
+      const edit = async (label, value) => {
+        const input = await find(() => document.querySelector('[aria-label="' + label + '"]'), label);
+        input.value = value;
+        input.dispatchEvent(new Event("input", {bubbles:true}));
+        await find(() => !input.form.querySelector("button").disabled, "enabled Save");
+        await click('[aria-label="' + label + '"] + button');
+        await find(() => input.form.parentElement.querySelector('[role="status"]')?.textContent === "Saved", "durable save");
+      };
+      const close = name => click('[aria-label="' + name + '"][role="dialog"] .stx-esc');
+      const button = (panel, title) => [...panel.querySelectorAll("button")].find(b => b.textContent.trim() === title);
+      await click('.you-panel');
+      const account = await find(() => dialog("Settings"), "personal settings dialog");
+      const personal = account.querySelector("h1")?.textContent;
+      await edit("Your display name", "Captain Rowan");
+      await close("Settings");
+      const who = document.querySelector(".you-panel .nm")?.textContent;
+      await click('.you-panel');
+      const savedPersonal = dialog("Settings").querySelector('input[aria-label="Your display name"]').value;
+      await close("Settings");
+      const wrench = '.server-head [aria-label="Server settings"]';
+      await click(wrench);
+      const server = await find(() => dialog("Server settings"), "server settings dialog");
+      const overview = server.querySelector("h1")?.textContent;
+      await edit("Your server label", "Pocket Lantern");
+      await close("Server settings");
+      await click(wrench);
+      const reopened = dialog("Server settings");
+      const savedServer = reopened.querySelector('input[aria-label="Your server label"]').value;
+      button(reopened, "Notifications").click();
+      const control = await find(() => reopened.querySelector(".sound-settings-list select"), "server override");
+      control.value = "off";
+      control.dispatchEvent(new Event("change", {bubbles:true}));
+      button(reopened, "Open global sound defaults").click();
+      const globalPanel = await find(() => dialog("Settings"), "global notification defaults");
+      const overrides = await find(() => button(globalPanel, "Open Pocket Lantern overrides"), "the selected server's settings link");
+      overrides.click();
+      const back = await find(() => dialog("Server settings")?.querySelector(".sound-settings-list select"), "server notifications");
+      const override = back.value;
+      const context = "a1".repeat(32), live = "ed".repeat(32);
+      const bridge = window.__TAURI_INTERNALS__;
+      const base = bridge.invoke.bind(bridge);
+      const oscillator = AudioContext.prototype.createOscillator;
+      let chimes = 0, reads = 0;
+      AudioContext.prototype.createOscillator = function (...args) { chimes++; return oscillator.apply(this, args); };
+      bridge.invoke = async (command, args, options) => {
+        if (command === "get_message_page" && args?.receivedAction === live && args.expectedContext === context) {
+          reads++;
+          return { backend:"text-v2", scope:"received-live", item: { action:live, text:"Hi @[Rowan]", certainty:"proven",
+            presentation:{signer:"d2".repeat(32), presented_ms:"1787227200000", reply_to:null} } };
+        }
+        return base(command,args,options);
+      };
+      try {
+        const event = {event:"chat-v2-live-create", payload:{server:1,context,channel:"1",action:live}};
+        await base("plugin:event|emit", event);
+        await find(() => chimes === 3, "three-note mention cue through the original admission name");
+        await base("plugin:event|emit", event);
+      } finally {
+        AudioContext.prototype.createOscillator = oscillator;
+        bridge.invoke = base;
+      }
+      const {replaceNativeFixtureApp} = await import("/scripts/native-text-remount-fixture.ts");
+      await replaceNativeFixtureApp();
+      await find(() => document.documentElement.dataset.visualReady === "chat" && document.querySelector(".you-panel .nm")?.textContent === "Captain Rowan", "saved name on a new App mount");
+      await click(wrench);
+      const remounted = dialog("Server settings");
+      const coldLabel = remounted.querySelector('input[aria-label="Your server label"]')?.value;
+      button(remounted, "Notifications").click();
+      const coldOverride = (await find(() => remounted.querySelector(".sound-settings-list select"), "saved sound override on new mount")).value;
+      return {personal, who, savedPersonal, overview, savedServer, override, coldLabel, coldOverride, reads, chimes};
+    })()`);
+    failed |= !assertEqual("V2 settings open, save, reopen and follow the selected server", result, {
+      personal: "My Profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
+      savedServer: "Pocket Lantern", override: "off", coldLabel: "Pocket Lantern", coldOverride: "off", reads: 1, chimes: 3,
+    });
   } else if (process.env.FLOW_SCENARIO === "native-studio") {
     await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
     await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");

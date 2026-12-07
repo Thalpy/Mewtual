@@ -1,3 +1,4 @@
+import { readNativeLabels, type NativeLocalLabels } from "./native-local-labels.ts";
 import { sanitizeStatusCursor, type StatusCursors } from "./statusread.ts";
 import { MAX_LATE_PAST, type LatePast, type ReadMark } from "./unread.ts";
 import { sanitizeFileTrustPolicies, type FileTrustPolicies } from "./file-trust.ts";
@@ -9,6 +10,7 @@ export type UiContinuity = {
   version: 1 | 2 | 3 | 4;
   /** Exact native requests; never sanitized into Legacy pending-send tokens. */
   nativeTextIntents?: NativeTextIntents;
+  nativeLocalLabels?: NativeLocalLabels;
   pendingSends: PendingSends;
   /** Explicitly recovered text, independent of whether its original conversation still exists. */
   recoveredSendDrafts: PendingSends;
@@ -123,7 +125,8 @@ export function sanitizeUiContinuity(value: unknown): UiContinuity {
   if (root.studioDraft !== undefined && root.studioDraft !== null && typeof root.studioDraft !== "string") throw new Error("Saved Studio edits have an invalid format. The sealed copy has been kept.");
   const studioDraft = typeof root.studioDraft === "string" ? root.studioDraft : null;
   if (studioDraft !== null) decodeStudioDraft(studioDraft);
-  return { version, drafts, readMarks, statusCursors, fileTrustPolicies, latePast, embedAutoLoad, pendingSends, recoveredSendDrafts, studioDraft,
+  const nativeLocalLabels = readNativeLabels(root.nativeLocalLabels);
+  return { version, ...(Object.keys(nativeLocalLabels).length && { nativeLocalLabels }), drafts, readMarks, statusCursors, fileTrustPolicies, latePast, embedAutoLoad, pendingSends, recoveredSendDrafts, studioDraft,
     ...(version === 4 ? { nativeTextIntents } : {}) };
 }
 
@@ -173,6 +176,7 @@ export function planLegacyReadMarkMigration(
     // carried across unchanged rather than being dropped by the migration that adopts them.
     const migrated = sanitizeUiContinuity({
       version: current.version,
+      nativeLocalLabels: current.nativeLocalLabels,
       drafts: current.drafts,
       readMarks: parsed,
       statusCursors: current.statusCursors,

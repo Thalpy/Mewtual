@@ -3007,6 +3007,10 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     assert_eq!(original["founder"], true);
     assert_eq!(original["you"], true);
     assert_eq!(roster["canRemove"], false);
+    let signer = hex::decode(roster["ownSigner"].as_str().unwrap()).unwrap();
+    let device = catcoms_crypto::DeviceId::from_public_key_bytes(&signer);
+    assert_eq!(original["identity"], hex::encode(device.as_bytes()));
+    assert_ne!(roster["ownSigner"], original["identity"]);
     assert_eq!(original["admission"].as_str().unwrap().len(), 64);
     let saved = native_send_request(&main, &found, 45, "Saved before the first Add");
     run(&queue).await;
