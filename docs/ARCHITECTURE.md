@@ -10,10 +10,12 @@ retry, or an accepted change schedules only its slot. A new subscriber and
 periodic catch-up replay the bounded set of records without a profile-specific
 connection or founder service.
 
-A workspace receiver retains the original guarded result while final
-publication is temporarily busy. It can then invalidate the profile view and
-schedule that slot without reapplying the received record. An equal revision
-on its own does not trigger either action.
+A workspace receiver reserves space in its bounded completion lane before
+writing. A successful receive passes the invalidation, any profile slot and
+the original publication observation to that lane, releasing the frame and
+read reservation. A busy guard delays completion past the receive deadline
+while the original scope remains live. An equal revision on its own has no
+completion to enqueue.
 
 ## V2 membership and peer connections
 

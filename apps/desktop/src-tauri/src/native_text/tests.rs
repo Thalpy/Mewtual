@@ -81,6 +81,7 @@ impl MembershipReplyProbe {
 /// Observe the receive and targeted export of an already persisted profile.
 pub(super) struct ProfileReceiveProbe {
     pub(super) slot: std::sync::OnceLock<u8>,
+    pub(super) receive_deadline: std::sync::OnceLock<u64>,
     pub(super) saved: Arc<AdmissionBarrier>,
     pub(super) busy: Notify,
     pub(super) relayed: Notify,
@@ -93,6 +94,7 @@ impl ProfileReceiveProbe {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             slot: std::sync::OnceLock::new(),
+            receive_deadline: std::sync::OnceLock::new(),
             saved: AdmissionBarrier::new(),
             busy: Notify::new(),
             relayed: Notify::new(),

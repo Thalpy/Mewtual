@@ -4,7 +4,7 @@
 use super::{connected::Source, AppState};
 use crate::server_table::NativeMemberWork;
 use catcoms_app::store::{
-    NativeWikiAction, NativeWikiReply, NativeWorkspaceSender, NativeWorkspaceSession,
+    NativeWikiAction, NativeWorkspaceChange, NativeWorkspaceSender, NativeWorkspaceSession,
     V2MemberSaveRefusal,
 };
 use catcoms_net::{NativeWorkspaceEvent, NativeWorkspaceFrame};
@@ -26,6 +26,7 @@ pub(super) struct IsolatedPeerNetwork;
 const IDLE: Duration = Duration::from_secs(60);
 const BACKOFF: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(250);
+const RECEIVE_TURN_MS: u64 = 10_000;
 
 /// Only a local mutation makes empty journal tails due. Peer arrivals retain
 /// their own coalesced flag until the publisher has a live subscriber.
@@ -288,6 +289,14 @@ async fn publish(
         } else {
             cursors[index]
         };
+        #[cfg(test)]
+        let relay_probe = if targeted {
+            profile_receive_probe(state, kind).filter(|probe| {
+                probe.slot.get() == Some(&(cursor as u8)) && probe.wakes.load(Ordering::SeqCst) != 0
+            })
+        } else {
+            None
+        };
         let pass = journals[kind.index()].clone();
         let retained = source.clone();
         let result = if founder {
@@ -399,18 +408,8 @@ async fn publish(
             continue;
         }
         #[cfg(test)]
-        if targeted {
-            if let Some(probe) = state
-                .native_text
-                .profile_receive_probe
-                .lock()
-                .unwrap()
-                .as_ref()
-            {
-                if probe.slot.get() == Some(&(cursor as u8)) {
-                    probe.relayed.notify_one();
-                }
-            }
+        if let Some(probe) = relay_probe {
+            probe.relayed.notify_one();
         }
         drop(reply);
         if kind == WorkspaceDocument::Profiles {
@@ -454,6 +453,9 @@ async fn synchronize<R: tauri::Runtime>(
         // selected member or disk. Completed frames retain their original
         // mesh byte credit and their exact live carrier through persistence.
         let (tx, mut rx) = tokio::sync::mpsc::channel(WorkspaceDocument::ON_MESH.len());
+        // Reserve space before writing. A busy row can have one queued and
+        // one publishing completion, neither of which retains the paid frame.
+        let (committed_tx, committed_rx) = tokio::sync::mpsc::channel(1);
         let sending = publish(
             source,
             &state,
@@ -473,6 +475,7 @@ async fn synchronize<R: tauri::Runtime>(
             session.scope.clone(),
         );
         let mut receiver_life = session.scope.clone();
+        let completion_life = session.scope.clone();
         let ingest = async {
             while let Some(event) = session.next().await {
                 if let NativeWorkspaceEvent::Frame(frame) = event {
@@ -485,15 +488,39 @@ async fn synchronize<R: tauri::Runtime>(
         };
         let persist = async {
             loop {
-                let frame = tokio::select! {biased; _=receiver_life.cancelled()=>break, next=rx.recv()=>match next{Some(frame)=>frame,None=>break}};
-                if let Some(kind) = receive(&state, source, founder, &journals, frame).await {
-                    source.notify_workspace_document(app, &state, kind).await;
+                let ticket = tokio::select! {
+                    biased;
+                    _ = receiver_life.cancelled() => break,
+                    ticket = committed_tx.reserve() => match ticket {
+                        Ok(ticket) => ticket,
+                        Err(_) => break,
+                    },
+                };
+                let frame = tokio::select! {
+                    biased;
+                    _ = receiver_life.cancelled() => break,
+                    next = rx.recv() => match next {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                if let Some(change) = receive(&state, source, founder, &journals, frame).await {
+                    ticket.send(change);
                 }
             }
+            drop(committed_tx);
             rx.close();
         };
-        tokio::select! {_=sending=>{},_=discovery=>{},_=async{tokio::join!(ingest,persist);}=>{}}
+        let finish = publish_received(app, &state, source, committed_rx, completion_life);
+        tokio::select! {_=sending=>{},_=discovery=>{},_=async{tokio::join!(ingest,persist,finish);}=>{}}
     }
+}
+
+struct ReceivedWorkspaceChange {
+    kind: WorkspaceDocument,
+    change: NativeWorkspaceChange,
+    #[cfg(test)]
+    probe: Option<Arc<super::tests::ProfileReceiveProbe>>,
 }
 
 async fn receive(
@@ -502,12 +529,12 @@ async fn receive(
     founder: bool,
     journals: &Arc<[catcoms_app::store::NativeWorkspaceJournal; WorkspaceDocument::ON_MESH.len()]>,
     frame: NativeWorkspaceFrame,
-) -> Option<WorkspaceDocument> {
+) -> Option<ReceivedWorkspaceChange> {
     let frame = Arc::new(frame);
-    let mut scope = frame.constrain(source.negative());
+    let scope = frame.constrain(source.negative());
     // A busy vault gets another full journal pass. Release a paid frame after
     // one bounded turn so unrelated authors and tabs can continue meanwhile.
-    let end = SystemClock.monotonic_ms().saturating_add(10_000);
+    let end = SystemClock.monotonic_ms().saturating_add(RECEIVE_TURN_MS);
     let (kind, reply) = loop {
         if scope.is_cancelled() || SystemClock.monotonic_ms() >= end {
             return None;
@@ -593,97 +620,110 @@ async fn receive(
         }
         SystemClock.sleep(PACE).await;
     };
-    // Persistence left one paid reply with its original carrier, vault mount
-    // and membership observation. Retrying the write here would turn a saved
-    // change into an unchanged duplicate and lose its invalidation and relay.
-    // The foreground permit has already been returned to the member lane.
+    // A successful write passes only its effects and exact publication
+    // observation to the reserved lane. Release both allocations before a
+    // busy publication can wait, even if persistence used the entire turn.
     #[cfg(test)]
-    let probe = (kind == WorkspaceDocument::Profiles)
-        .then(|| {
-            state
-                .native_text
-                .profile_receive_probe
-                .lock()
-                .unwrap()
-                .clone()
-        })
-        .flatten();
+    let slot = reply.profile_publication_slot();
+    let change = reply.into_received_change();
+    drop(frame);
     #[cfg(test)]
-    if let (Some(probe), Some(slot)) = (&probe, reply.profile_publication_slot()) {
-        if probe.slot.set(slot).is_ok() {
+    let probe = profile_receive_probe(state, kind).filter(|probe| {
+        if change.is_some() {
+            if slot.is_some_and(|slot| probe.slot.set(slot).is_ok()) {
+                probe.receive_deadline.set(end).unwrap();
+                return true;
+            }
+        } else if probe.watch_duplicate.load(Ordering::SeqCst) {
+            probe.duplicate.notify_one();
+        }
+        false
+    });
+    change.map(|change| ReceivedWorkspaceChange {
+        kind,
+        change,
+        #[cfg(test)]
+        probe,
+    })
+}
+
+#[cfg(test)]
+fn profile_receive_probe(
+    state: &AppState,
+    kind: WorkspaceDocument,
+) -> Option<Arc<super::tests::ProfileReceiveProbe>> {
+    if kind != WorkspaceDocument::Profiles {
+        return None;
+    }
+    state
+        .native_text
+        .profile_receive_probe
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+async fn publish_received<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: &Source,
+    mut inbox: tokio::sync::mpsc::Receiver<ReceivedWorkspaceChange>,
+    mut scope: RequestCancellation,
+) {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = scope.cancelled() => return,
+            next = inbox.recv() => next,
+        };
+        let Some(next) = next else { return };
+        let ReceivedWorkspaceChange {
+            kind,
+            change,
+            #[cfg(test)]
+            probe,
+        } = next;
+        #[cfg(test)]
+        if let Some(probe) = &probe {
             tokio::select! {
                 biased;
-                _ = scope.cancelled() => return None,
+                _ = scope.cancelled() => return,
                 _ = probe.saved.wait_once() => {}
             }
         }
-    }
-    publish_received(
-        source.member_work(),
-        kind,
-        &reply,
-        &mut scope,
-        end,
-        #[cfg(test)]
-        probe.as_deref(),
-    )
-    .await
-}
-
-async fn publish_received(
-    work: &NativeMemberWork,
-    kind: WorkspaceDocument,
-    reply: &NativeWikiReply,
-    scope: &mut RequestCancellation,
-    end: u64,
-    #[cfg(test)] probe: Option<&super::tests::ProfileReceiveProbe>,
-) -> Option<WorkspaceDocument> {
-    loop {
-        match reply.with_publication_ref(|changed| {
-            if changed != "true" {
-                return None;
-            }
-            if let Some(slot) = reply.profile_publication_slot() {
-                #[cfg(test)]
-                if let Some(probe) = probe {
-                    probe.wakes.fetch_add(1, Ordering::SeqCst);
+        // This is already durable. A temporary fence conflict can defer the
+        // effects to a later turn until the original publication scope retires.
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                result = source.publish_workspace_change(app, state, kind, &change) => result,
+            };
+            match result {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if let Some(probe) = &probe {
+                        probe.wakes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    break;
                 }
-                work.wake_profile(slot);
-            }
-            Some(kind)
-        }) {
-            Ok(changed) => {
-                #[cfg(test)]
-                if let Some(probe) = probe {
-                    if changed.is_none() && probe.watch_duplicate.load(Ordering::SeqCst) {
-                        probe.duplicate.notify_one();
+                Err(V2MemberSaveRefusal::Busy) =>
+                {
+                    #[cfg(test)]
+                    if let Some(probe) = &probe {
+                        probe.busy.notify_one();
                     }
                 }
-                return changed;
-            }
-            Err(V2MemberSaveRefusal::Busy) =>
-            {
-                #[cfg(test)]
-                if let Some(probe) = probe {
-                    probe.busy.notify_one();
+                Err(_) => {
+                    tracing::debug!(?kind, "saved workspace receive lost its publication scope");
+                    break;
                 }
             }
-            Err(_) => {
-                tracing::debug!(?kind, "saved workspace receive lost its publication scope");
-                return None;
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                _ = SystemClock.sleep(PACE) => {}
             }
-        }
-        let remaining = Duration::from_millis(end.saturating_sub(SystemClock.monotonic_ms()));
-        if remaining.is_zero() {
-            return None;
-        }
-        tokio::select! {
-            biased;
-            _ = scope.cancelled() => return None,
-            _ = SystemClock.sleep(PACE.min(remaining)) => {}
-        }
-        if SystemClock.monotonic_ms() >= end {
-            return None;
         }
     }
 }

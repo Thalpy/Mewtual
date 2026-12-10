@@ -232,6 +232,7 @@ impl ServerStore {
         let mut network = None;
         let mut persist = None;
         let mut profile_slot = None;
+        let mut received_change = false;
         let reply_json = |r: &ProfileRevision| {
             serde_json::json!({
             "admission":hex::encode(r.admission), "signer":hex::encode(&r.original().author_pubkey),
@@ -317,6 +318,7 @@ impl ServerStore {
                 };
                 if changed {
                     persist = Some(rev);
+                    received_change = true;
                 }
                 json = changed.to_string();
             }
@@ -371,6 +373,7 @@ impl ServerStore {
         require()?;
         Ok(NativeWikiReply {
             profile_slot,
+            received_change,
             network,
             json,
             read: None,

@@ -1197,13 +1197,14 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
         .unwrap() = Some(probe.clone());
     let invalidated = Arc::new(Notify::new());
     let notice_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watch_notice = Arc::new(AtomicBool::new(false));
     let listener = reader.app.listen_any("chat-v2-workspace-document", {
         let invalidated = invalidated.clone();
         let notice_count = notice_count.clone();
-        let probe = probe.clone();
+        let watch_notice = watch_notice.clone();
         let context = reader.row["context"].clone();
         move |event| {
-            if probe.slot.get().is_some()
+            if watch_notice.load(Ordering::SeqCst)
                 && serde_json::from_str::<Value>(event.payload()).is_ok_and(|event| {
                     event["document"] == "profiles" && event["context"] == context
                 })
@@ -1223,7 +1224,16 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
     assert_eq!(latest, settled, "the retry reuses the settled revision");
     timeout(Duration::from_secs(120), probe.saved.arrived.notified())
         .await
-        .expect("the joined receiver persisted the retry before periodic replay");
+        .expect("the joined receiver persisted the retry and reached its completion turn");
+    watch_notice.store(true, Ordering::SeqCst);
+    // Cross the original receive deadline after the write. The competing
+    // publication fence below is only held for the actual Busy attempt.
+    let receive_deadline = *probe.receive_deadline.get().unwrap();
+    SystemClock
+        .sleep(Duration::from_millis(
+            receive_deadline.saturating_sub(SystemClock.monotonic_ms()),
+        ))
+        .await;
     let (fence, release) = BlockingIoBarrier::new();
     let holder = tokio::spawn({
         let fence = fence.clone();
@@ -1251,6 +1261,7 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
     timeout(Duration::from_secs(5), fence.arrived.notified())
         .await
         .expect("the earlier reply owns the real publication fence");
+    assert!(SystemClock.monotonic_ms() >= receive_deadline);
     probe.saved.release.notify_one();
     timeout(Duration::from_secs(5), probe.busy.notified())
         .await

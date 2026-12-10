@@ -831,6 +831,7 @@ mod tests {
         let (_owner, signal) = tokio::sync::watch::channel(false);
         let original = super::super::NativeWikiReply {
             profile_slot: None,
+            received_change: false,
             network: None,
             json: String::new(),
             read: None,
@@ -878,6 +879,7 @@ mod tests {
         let pool = CriticalCatalogReadPool::new(FETCH_WORK).unwrap();
         let original = super::super::NativeWikiReply {
             profile_slot: None,
+            received_change: false,
             network: None,
             json: String::new(),
             read: None,
