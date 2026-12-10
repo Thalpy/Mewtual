@@ -25,7 +25,7 @@ const source = readFileSync(fileURLToPath(new URL("./App.svelte", import.meta.ur
 const ROUTE = new RegExp([
   String.raw`\bview = "(?!studio")[a-z]+"`, String.raw`\bview = v;`, String.raw`\binboxView = true\b`, String.raw`\bdmHome = true\b`,
   String.raw`\bactiveServerId = null\b`, String.raw`\bshowAdd = true\b`, String.raw`\bvaultChangeStep = "current"`, String.raw`\buiStateReady = false\b`,
-  String.raw`\blocked = true\b`, String.raw`(?<!function )\bclearServerView\(\)`,
+  String.raw`\blocked = true\b`, String.raw`(?<!function )\bclearServerView\([^()\n]*\)`,
 ].join("|"), "g");
 // Accepted guards: the gate on the same line, or earlier in the enclosing function in a checked
 // form (a result that is ignored is not a guard), with NO await between that guard and the site.
@@ -236,6 +236,28 @@ function production<T>(names: string[], state: object): T {
   const parts = names.map(name => `const ${name} = (${stripTypeScriptTypes(functionText(name), { mode: "strip" }).trim()});`);
   return new Function("state", "cur", `with (state) { ${parts.join("\n")} return { ${names.join(", ")} }; }`)(state, null) as T;
 }
+
+test("a native profile draft can only survive selection of its current server and context", async () => {
+  const cleared: boolean[] = [];
+  const server = {id: 1, backend: "text-v2", context: "original", isDm: false};
+  const state = {
+    servers: [server, {...server, id: 2}], activeServerId: 1, nativeProfileDraftScope: "1:original:admission",
+    windowCloseInFlight: false, studioHasWork: null, studioExit: {begin: () => ({current: () => true})},
+    nativeConversationRemoved: () => false, saveDraftFor() {}, chanKey: () => "", beginViewSwitch: () => 1,
+    inboxView: false, spaceOpen: false, clearServerView: (keep: boolean) => cleared.push(keep),
+    groupLoading: false, messagesLoading: false, loadNativeSoundPreferences() {},
+    nativeChatDiagnostic: "", nativeSettingsContext: null, dmHome: false, showNewDm: false, showAddFriend: false,
+    notice: "", nativeOriginals: [], nativeCursor: null, nativeHistoryLoading: false, nativeHistoryLoaded: false,
+    nativeHistoryError: null, nativeHistoryRevision: 0, resetNativeReceived() {}, requestNativeArchive() {},
+    loadDraftFor() {}, async refreshNativeHistory() {}, viewCurrent: () => true,
+  };
+  const {switchServer} = production<{switchServer: (id: number) => Promise<boolean>}>(["switchServer"], state);
+  assert.equal(await switchServer(1), true);
+  server.context = "replacement";
+  assert.equal(await switchServer(1), true);
+  assert.equal(await switchServer(2), true);
+  assert.deepEqual(cleared, [true, false, false]);
+});
 
 test("App's direct Inbox route stays put while window close is draining state", async () => {
   for (const view of ["studio", "chat"]) {

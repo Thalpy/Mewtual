@@ -199,7 +199,7 @@ impl ServerStore {
             )?;
             Ok((record, slot_key))
         };
-        let read = |id: &[u8; 32]| -> Result<Option<ProfileRevision>, AppError> {
+        let read = |id: &[u8; 32]| -> Result<Option<(usize, ProfileRevision)>, AppError> {
             let Some((slot, entry)) = directory
                 .iter()
                 .enumerate()
@@ -226,7 +226,7 @@ impl ServerStore {
             {
                 return Err(refused());
             }
-            Ok(Some(rev))
+            Ok(Some((slot, rev)))
         };
         let mut json = String::from("null");
         let mut network = None;
@@ -253,21 +253,24 @@ impl ServerStore {
                 if b.profile_subject(&id).is_none() {
                     return Err(refused());
                 }
-                if let Some(rev) = read(&id)? {
+                if let Some((_, rev)) = read(&id)? {
                     json = reply_json(&rev);
                 }
             }
             NativeWikiAction::SetProfile(content) => {
                 let old = read(&b.admission)?;
-                if let Some(rev) = old.as_ref().filter(|r| &r.content == content) {
+                if let Some((slot, rev)) = old.as_ref().filter(|(_, r)| &r.content == content) {
                     sync_directory(&self.dir)
                         .map_err(|e| AppError::CommittedButNotDurable(e.to_string()))?;
+                    // The index rename may have succeeded before the previous call failed.
+                    // Wake the original physical slot after settlement without re-signing it.
+                    profile_slot = Some(*slot as u8);
                     json = reply_json(rev);
                 } else {
                     // A solo author can save again after losing their one media bank.
                     // Never reset a known admission's revision or trust a renderer counter.
                     let last = match old {
-                        Some(rev) => rev.sequence,
+                        Some((_, rev)) => rev.sequence,
                         None => match directory
                             .iter()
                             .flatten()
@@ -304,7 +307,7 @@ impl ServerStore {
                     return Err(refused());
                 }
                 let changed = match read(&rev.admission) {
-                    Ok(Some(old)) => old.order() < rev.order(),
+                    Ok(Some((_, old))) => old.order() < rev.order(),
                     Ok(None) => directory
                         .iter()
                         .flatten()
@@ -320,7 +323,7 @@ impl ServerStore {
             NativeWikiAction::ExportFounderDocument(WorkspaceDocument::Profiles, _, cursor) => {
                 // Stable physical slots let a sender publish one replaced profile.
                 // Holes are skipped on full catch-up and never expose a departed record.
-                let record = export_slot(&directory, cursor, read);
+                let record = export_slot(&directory, cursor, read).map(|(_, rev)| rev);
                 network = issue(
                     None,
                     WorkspaceEdit::Profile(ProfileTurn::Export(record.as_ref(), directory.len())),

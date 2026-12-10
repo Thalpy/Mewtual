@@ -1071,18 +1071,19 @@
   }
   function notifyNativeCreate(payload: unknown) {
     const session = uiStateLoadGeneration;
-    void nativeLiveAlerts.receive(payload, {
-      now: () => performance.now(),
-      current: ({ server, context, channel }) => soundOn && !locked && uiStateReady && !uiSessionRetired && !windowCloseInFlight
-        && session === uiStateLoadGeneration && !nativeConversationRemoved(server, context)
-        && servers.some(row => row.id === server && row.context === context && row.backend === "text-v2" && row.active === channel)
-        && (!nativeSoundKeys[context] || soundPolicy("message", server).enabled || soundPolicy("mention", server).enabled)
-        && !(activeServerId === server && cur?.active === channel && chatOnScreenNow()),
-      classify: async ({ server, context, channel, action }) => {
+    const eligible = ({server, context, channel}: {server: number; context: string; channel: string}) =>
+      soundOn && !locked && uiStateReady && !uiSessionRetired && !windowCloseInFlight
+      && session === uiStateLoadGeneration && !nativeConversationRemoved(server, context)
+      && servers.some(row => row.id === server && row.context === context && row.backend === "text-v2" && row.active === channel)
+      && (!nativeSoundKeys[context] || soundPolicy("message", server).enabled || soundPolicy("mention", server).enabled)
+      && !(activeServerId === server && cur?.active === channel && chatOnScreenNow());
+    nativeLiveAlerts.receive(payload, {
+      current: eligible,
+      classify: async (target) => {
+        const {server, context, channel, action} = target;
         const address = { server, channel, expectedContext: context };
-        const localRow = servers.find(row => row.context === context);
-        const current = () => !locked && !uiSessionRetired && !windowCloseInFlight && session === uiStateLoadGeneration
-          && servers.some(row => row.id === server && row.context === context) && !nativeConversationRemoved(server, context);
+        const localRow = servers.find(row => row.id === server && row.context === context);
+        const current = () => eligible(target);
         // A group can receive its first live event before it has ever been selected on this device.
         if (!nativeSoundKeys[context]) {
           const key = await nativeSoundStorageKey(context);
@@ -1112,6 +1113,7 @@
           : memberProfile(await invoke<MemberProfile | undefined>("get_native_server_profile", {server,expectedContext:context,admission:self.admission}),self,selfSigner);
         return current() ? incomingAlertKind(message,selfSigner,mentionName(own?.name ?? ""),!!mine) : null;
       },
+      enabled: (kind, target) => soundPolicy(kind, target.server).enabled,
       play: (kind, target) => playConfiguredSound(kind, target.server),
     });
   }
@@ -4750,23 +4752,61 @@
     && !nativeSettingsSnapshot.failure && !nativeSettingsSnapshot.pendingRemoval ? nativeSettingsSnapshot : null);
   const nativeSettingsSelf = $derived(nativeSettingsRoster?.members.find(member => member.you));
   let nativeProfiles = $state.raw<Record<string, MemberProfile>>({});
-  let nativeOwnProfileReady = $state(false);
+  const nativeProfileSubject = $derived.by(() => {
+    const roster = nativeSettingsRoster, self = nativeSettingsSelf;
+    return roster && self && roster.context === cur?.context
+      ? `${roster.server}:${roster.context}:${self.admission}` : "";
+  });
+  let nativeProfileDraftScope = $state("");
+  const nativeOwnProfileReady = $derived(!!nativeProfileSubject && nativeProfileDraftScope === nativeProfileSubject);
   let nativeProfileSaving = $state(false);
   let nativeCardAdmission = $state("");
+  let nativeProfileDialog = $state<HTMLDialogElement>();
   let profileNotice = $state(0);
   let profileSaveEpoch = 0;
   const nativeOwnProfile = $derived(nativeSettingsSelf && memberProfile(nativeProfiles[nativeSettingsSelf.admission], nativeSettingsSelf, nativeSettingsRoster?.ownSigner ?? ""));
   function resetNativeProfiles() {
     profileSaveEpoch++;
     nativeProfiles = {};
-    nativeCardAdmission = "";
-    nativeOwnProfileReady = false;
+    closeNativeProfileCard();
+    nativeProfileDraftScope = "";
     nativeProfileSaving = false;
+    resetImageSelections();
     pName = ""; pColor = "#4f8cff"; pFont = "system"; pEffect = "none"; pEffects = [];
     pDescription = ""; pAvatar = ""; pBanner = ""; pBubble = "";
+    pBubA = "#41295a"; pBubB = "#1a2980";
     profileTab = "identity";
     styleUndo = []; styleRedo = []; lastStyleHistoryKey = "";
   }
+
+  function closeNativeProfileCard() {
+    // Close before removing the element, so the browser can return focus to the opener.
+    nativeProfileDialog?.close();
+    nativeCardAdmission = "";
+  }
+
+  function showNativeProfileCard(dialog: HTMLDialogElement) {
+    dialog.showModal();
+    return { destroy: () => dialog.close() };
+  }
+
+  function keepProfileFocus(event: KeyboardEvent) {
+    if (event.key !== "Tab" || !nativeProfileDialog) return;
+    const controls = [...nativeProfileDialog.querySelectorAll<HTMLElement>("button:enabled, a[href], [tabindex='0']")];
+    const first = controls[0], last = controls.at(-1);
+    // The native modal makes the background inert. Wrap at the edges so Tab
+    // also stays out of browser controls when the dialog is the only active surface.
+    if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  }
+
+  $effect.pre(() => {
+    if (nativeCardAdmission && !nativeSettingsRoster?.members.some(member => member.admission === nativeCardAdmission)) {
+      closeNativeProfileCard();
+    }
+  });
 
   // Read the small digest list first. Media is loaded once per changed admission,
   // with our own draft ready before other members' images are read.
@@ -4791,6 +4831,7 @@
       for (const member of [...roster.members].sort((a,b) => Number(b.you) - Number(a.you))) {
         if (!current() || epoch !== profileSaveEpoch) return;
         const id = member.admission, version = versions[id], old = nativeProfiles[id];
+        let next: MemberProfile | undefined = old;
         if (version && (!old || old.version !== version || old.identity !== member.identity)) {
           // One unavailable profile must not hide every member after it. The
           // next directory read retries it while healthy profiles stay usable.
@@ -4799,10 +4840,8 @@
             if (!current() || epoch !== profileSaveEpoch) return;
             if (record) {
               if (!memberProfile(record, member, member.you ? roster.ownSigner ?? "" : undefined)) throw Error("Profile changed.");
-              nativeProfiles = {...nativeProfiles, [id]:record};
-            } else if (old) {
-              const next = {...nativeProfiles}; delete next[id]; nativeProfiles = next;
             }
+            next = record ?? undefined;
             // A trusted directory can outlive its media bank. Use the admission
             // name until the next peer repair or an ordinary local Save.
           } catch {
@@ -4810,12 +4849,23 @@
             retryMember = true;
             continue;
           }
-        } else if (!version && old) {
-          const next = {...nativeProfiles}; delete next[id]; nativeProfiles = next;
+        } else if (!version) next = undefined;
+        if (next !== old) {
+          // Peer repair can restore our media while the editor is idle. Follow
+          // the new baseline if clean, leaving any in-flight image selection intact.
+          const followBaseline = member.you && nativeOwnProfileReady && !profileDirty.any;
+          const profiles = {...nativeProfiles};
+          if (next) profiles[id] = next;
+          else delete profiles[id];
+          nativeProfiles = profiles;
+          if (followBaseline) syncProfileEditor(true);
         }
-        if (member.you && !nativeOwnProfileReady) {
-          nativeOwnProfileReady = true;
-          if (view === "profile") syncProfileEditor();
+        if (member.you && nativeProfileSubject && !nativeOwnProfileReady) {
+          // Seed once for this admission, including when the user is still in Chat.
+          // Refreshes of the same roster and tab switches leave the draft alone.
+          syncProfileEditor();
+          profileTab = "identity";
+          nativeProfileDraftScope = nativeProfileSubject;
         }
       }
       if (retryMember && current()) retry = setTimeout(refresh, 3000);
@@ -4956,6 +5006,7 @@
       nativeRemovedContexts[notice.server] = notice.context;
       if (activeServerId === notice.server && cur?.context === notice.context) {
         if (nativeSettingsContext === notice.context) closeServerSettings();
+        resetNativeProfiles();
         resetNativeArchive();
         resetNativeReceived();
         clearWikiView();
@@ -4965,7 +5016,7 @@
         for (const [key,item] of Object.entries(uploads)) if (item.server===notice.server) delete uploads[key];
         for (const [key,item] of Object.entries(downloads)) if (item.server===notice.server) delete downloads[key];
         retireStudioServer?.(notice.server, false);
-        if (view === "files" || view === "downloads" || view === "studio") switchView("chat");
+        if (view === "files" || view === "downloads" || view === "studio" || view === "profile") switchView("chat");
         menu = null;
         if (showInsert && insertTarget === "wiki") closeInsert();
       }
@@ -5517,7 +5568,8 @@
     const savedFrame = parseMessageFrame(me?.bubble ?? "");
     const frameKey = (f: MessageFrame) => JSON.stringify([f.surface, f.opacity, f.edge, f.shape, f.effects]);
     const arrivalKey = (f: MessageFrame) => JSON.stringify([f.motion, f.arrival]);
-    // Mirrors syncProfileEditor, which keeps the draft's own value wherever the saved one is empty.
+    // Missing legacy values use the current editor defaults. Native drafts
+    // start from the selected admission's verified baseline.
     const identity = me
       ? pName.trim() !== (me.name || pName).trim() || pColor !== (me.color || pColor) ||
         pDescription.trim() !== (me.description ?? "").trim() || pAvatar !== (me.avatar || "") || pBanner !== (me.banner || "")
@@ -6113,7 +6165,12 @@
   let styleWarnings = $derived(nameStyleWarnings());
 
   let cur = $derived(servers.find((s) => s.id === activeServerId) ?? null);
-  const nativeProfileBaseline = $derived(nativeOwnProfile ?? initialServerProfile(cur?.admissionNames?.personal || "You"));
+  const nativeProfileBaseline = $derived.by(() => {
+    const initial = initialServerProfile(cur?.admissionNames?.personal || "You");
+    const saved = nativeOwnProfile;
+    return saved ? {...saved, font: saved.font || initial.font,
+      effect: saved.effect || initial.effect} : initial;
+  });
   // Earlier V2 builds explicitly kept local aliases private. The editor only
   // seeds from the admitted name; a sidebar alias never enters a signed save.
   const nativeSidebarName = $derived(nativeOwnProfile?.name || cur?.displayName || nativeProfileBaseline.name);
@@ -7496,7 +7553,7 @@
     showInsert = false;
     showPinned = false;
     profileCard = null;
-    nativeCardAdmission = "";
+    closeNativeProfileCard();
     verifyFor = null;
     closeFileInfo();
     // The image viewer holds the decoded <img> it was opened from (its fit copy is resampled from
@@ -7596,6 +7653,7 @@
   }
 
   function resetNativeTextForLock() {
+    nativeLiveAlerts.dispose();
     nativeLiveAlerts = new NativeLiveAlerts();
     nativeSoundKeys = {};
     nativeSoundLoadError = "";
@@ -8805,8 +8863,12 @@
     cancelKeptTransfer();
   }
 
-  function clearServerView() {
-    resetNativeProfiles();
+  function clearServerView(keepNativeProfile = false) {
+    if (keepNativeProfile) {
+      closeNativeProfileCard();
+      profileSaveEpoch++;
+      nativeProfileSaving = false;
+    } else resetNativeProfiles();
     leaveConfirm = null;
     // Inline edit plaintext belongs to this view. Lock/switch/removal must drop it
     // and invalidate old admission callbacks, including after a failed first seal.
@@ -8935,6 +8997,12 @@
     if (windowCloseInFlight) return false;
     if ((!route.current() || studioHasWork?.()) && !(await route.scope())) return false;
     if (!route.current() || windowCloseInFlight) return false;
+    const s = servers.find((x) => x.id === id);
+    // Selecting the current native rail entry also leads to Chat. Its draft
+    // keeps the same scope; the refreshed roster must still match its admission.
+    const keepNativeProfile = id === activeServerId && s?.backend === "text-v2"
+      && !!s.context && !nativeConversationRemoved(id, s.context)
+      && nativeProfileDraftScope.startsWith(`${id}:${s.context}:`);
     saveDraftFor(chanKey()); // stash the current channel's draft before switching servers
     const gen = beginViewSwitch(); // everything still in flight for the old group is now stale
     activeServerId = id;
@@ -8942,10 +9010,9 @@
     spaceOpen = false; // navigating anywhere leaves the orbit view behind
     // Drop the previous group's plaintext render artifacts, window anchors and every collection
     // the panes render, synchronously, before the scope of trust changes.
-    clearServerView();
+    clearServerView(keepNativeProfile);
     groupLoading = true;
     messagesLoading = true;
-    const s = servers.find((x) => x.id === id);
     if(s?.backend==="text-v2") {
       if (s.context) void loadNativeSoundPreferences(id, s.context, gen);
       nativeChatDiagnostic="";
@@ -9053,9 +9120,10 @@
 
   // Populate the Profile tab's editor from this member's own saved profile (so the tab shows
   // current values for the server you just switched to).
-  function syncProfileEditor() {
-    resetImageSelections();
-    const me = cur?.backend === "text-v2" ? nativeProfileBaseline : profiles[myFp];
+  function syncProfileEditor(keepImageSelection = false) {
+    if (!keepImageSelection) resetImageSelections();
+    const native = cur?.backend === "text-v2";
+    const me = native ? nativeProfileBaseline : profiles[myFp];
     if (me) {
       pName = me.name || pName;
       pColor = me.color || pColor;
@@ -9074,6 +9142,9 @@
       if (bg && !BUBBLE_PRESETS.some((b) => b.value === frame.surface)) {
         pBubA = bg[1];
         pBubB = bg[2];
+      } else if (native) {
+        pBubA = "#41295a";
+        pBubB = "#1a2980";
       }
     }
   }
@@ -11030,7 +11101,6 @@
       toast("Announcements are a server noticeboard; a DM does not have one", "info", 3500);
       v = "chat";
     }
-    if (v === "profile" && view !== "profile" && cur?.backend === "text-v2") syncProfileEditor();
     view = v;
     if (v === "wiki") refreshWiki();
     if (v === "downloads") savedCheckVisit++; // each visit checks every Saved row's file again
@@ -11062,6 +11132,7 @@
     const im = target?.closest("img.embed-image") as HTMLImageElement | null;
     if (im && !im.closest("a[href],[data-wikilink]")) {
       e.preventDefault();
+      if (nativeProfileDialog?.contains(im)) closeNativeProfileCard();
       openLightbox(im);
       return;
     }
@@ -11073,6 +11144,11 @@
       e.preventDefault();
       toast("Open the item's server first to follow its links", "info", 4000);
       return;
+    }
+    // Workspace references navigate or open another surface. Dismiss the
+    // top-layer profile first so the destination is immediately interactive.
+    if (nativeProfileDialog?.contains(target) && target?.closest("[data-wikilink],[data-file-cid],[data-event-id],[data-status-id]")) {
+      closeNativeProfileCard();
     }
     const el = target?.closest("[data-wikilink]") as HTMLElement | null;
     if (el) {
@@ -11574,6 +11650,7 @@
     if (items.length === 0) return;
     e.preventDefault();
     e.stopPropagation();
+    if (e.target instanceof Node && nativeProfileDialog?.contains(e.target)) closeNativeProfileCard();
     menuSub = -1;
     menuReactOpen = false;
     menuTypeahead = "";
@@ -13324,7 +13401,13 @@
   function profileImageScope(field: "avatar" | "banner") {
     const selection = ++imageSelections[field];
     const server = activeServerId, generation = viewGeneration, context = cur?.context;
-    return () => imageSelections[field] === selection && unlockedViewCurrent(generation, server) && cur?.context === context && !nativeSelectedRemoved;
+    const scope = nativeProfileDraftScope;
+    // A native rail click refreshes history in a new view generation even when
+    // the draft keeps the same admission. Follow the draft across that refresh.
+    return () => imageSelections[field] === selection && cur?.context === context
+      && (scope ? !locked && !uiSessionRetired && activeServerId === server && !nativeSelectedRemoved
+        && nativeProfileDraftScope === scope && (!nativeProfileSubject || nativeProfileSubject === scope)
+        : unlockedViewCurrent(generation, server));
   }
 
   async function loadAvatar(fileList: FileList | null) {
@@ -13383,9 +13466,11 @@
     if (cur?.backend === "text-v2") {
       const self = nativeSettingsSelf, server = activeServerId, expectedContext = cur.context, generation = viewGeneration;
       if (!expectedContext || !self || !nativeOwnProfileReady || nativeProfileSaving || nativeSelectedRemoved) return;
+      const scope = nativeProfileDraftScope;
       const epoch = ++profileSaveEpoch;
       const current = () => profileSaveEpoch === epoch && unlockedViewCurrent(generation, server)
-        && cur?.context === expectedContext && !nativeSelectedRemoved;
+        && cur?.context === expectedContext && !nativeSelectedRemoved && nativeProfileDraftScope === scope
+        && (!nativeProfileSubject || nativeProfileSubject === scope);
       const profile = {name:pName.trim() || nativeProfileBaseline.name, color:pColor, font:pFont, effect:pEffect,
         description:pDescription.trim(), bubble:pBubble, avatar:pAvatar, banner:pBanner};
       nativeProfileSaving = true;
@@ -13399,7 +13484,7 @@
         if (current()) toast(String(failure).includes("shorter profile")
           ? "Choose smaller images or shorten your profile." : "Couldn’t save your server profile.", "err");
       } finally {
-        if (current()) { nativeProfileSaving = false; profileNotice++; }
+        if (profileSaveEpoch === epoch) { nativeProfileSaving = false; profileNotice++; }
       }
       return;
     }
@@ -25504,6 +25589,15 @@
     // Global keyboard shortcuts: Escape closes the top-most overlay/menu; Ctrl/Cmd+1–5 switch
     // tabs; Ctrl/Cmd+K opens the quick switcher.
     const onKey = (e: KeyboardEvent) => {
+      // Native modality blocks background focus and clicks. This window
+      // listener still receives keys from inside the dialog.
+      if (nativeProfileDialog?.open) {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "l") {
+          e.preventDefault();
+          lockScreen();
+        }
+        return;
+      }
       // First, before any other binding can claim it: while the settings page is waiting for a
       // key to bind, the next press IS the answer and must reach nothing else.
       if (pttCapturing) {
@@ -25632,7 +25726,6 @@
         else if (scanOpen) closeScan(null);
         else if (showLinkDevice) closeLinkDevice();
         else if (verifyFor) verifyFor = null;
-        else if (nativeCardAdmission) nativeCardAdmission = "";
         else if (lightbox && fileInfo) closeFileInfo(); // Properties opened over the viewer
         else if (pixaViewer) closePixaViewer();
         else if (lightbox) closeLightbox();
@@ -25752,7 +25845,7 @@
       e.preventDefault();
       // The pre-upload video editor is modal: a thumb button must not navigate out from under it
       // (which would close it and discard the edit).
-      if (videoEditor) return;
+      if (videoEditor || nativeProfileDialog?.open) return;
       if (e.button === 3) navBack();
       else navForward();
     };
@@ -25807,6 +25900,7 @@
       if (changed) voiceRooms = next;
     }, 4000);
     return () => {
+      nativeLiveAlerts.dispose();
       retireUiSessionOnUnmount();
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", onFallbackContext);
@@ -33372,18 +33466,18 @@
       {#if member}
         {@const p = memberProfile(nativeProfiles[member.admission],member)}
         {@const name = p?.name || (member.you ? nativeProfileBaseline.name : member.fingerprint)}
-        <div class="overlay" role="presentation" use:dismissOnBackdrop={() => nativeCardAdmission = ""}>
-          <div class="overlay-card profile-card" role="dialog" aria-label="Server profile">
-            <header class="overlay-head"><h2>Profile</h2><button class="ghost" aria-label="Close profile" onclick={() => nativeCardAdmission = ""}>✕</button></header>
-            <div class="overlay-body">
-              {#if p?.banner}<img class="pc-banner" src={imgSrc(p.banner)} alt="" />{/if}
-              <div class="pc-top">{@render nativeFace(p,name)}<div class="pc-id"><div class="pc-name">{@render nativeName(p,name)}</div>
-                <span class="muted small">{member.founder ? "Founder" : "Member"} · {member.fingerprint}</span></div></div>
-              {#if p?.description}<p class="pc-desc" use:richClicks>{@html renderMessage(p.description, "")}</p>{:else}<p class="muted small">No description yet.</p>{/if}
-              {#if member.you}<button onclick={() => {nativeCardAdmission = ""; switchView("profile");}}>Edit your profile</button>{/if}
-            </div>
+        <dialog class="overlay-card profile-card native-profile-dialog" aria-label="Server profile" aria-modal="true"
+          bind:this={nativeProfileDialog} use:showNativeProfileCard use:dismissOnBackdrop={closeNativeProfileCard}
+          onkeydown={keepProfileFocus} oncancel={(event) => { event.preventDefault(); closeNativeProfileCard(); }}>
+          <header class="overlay-head"><h2>Profile</h2><button type="button" class="ghost" aria-label="Close profile" onclick={closeNativeProfileCard}>✕</button></header>
+          <div class="overlay-body">
+            {#if p?.banner}<img class="pc-banner" src={imgSrc(p.banner)} alt="" />{/if}
+            <div class="pc-top">{@render nativeFace(p,name)}<div class="pc-id"><div class="pc-name">{@render nativeName(p,name)}</div>
+              <span class="muted small">{member.founder ? "Founder" : "Member"} · {member.fingerprint}</span></div></div>
+            {#if p?.description}<p class="pc-desc" use:richClicks>{@html renderMessage(p.description, "")}</p>{:else}<p class="muted small">No description yet.</p>{/if}
+            {#if member.you}<button type="button" onclick={() => {closeNativeProfileCard(); switchView("profile");}}>Edit your profile</button>{/if}
           </div>
-        </div>
+        </dialog>
       {/if}
     {/if}
     {#if profileCard}

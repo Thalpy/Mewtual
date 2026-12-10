@@ -32,7 +32,8 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
   const ownSubject = {admission:"b3".repeat(32), signer:"c1".repeat(32), identity:"cfdf1729d2a105065f6451a28012ee0eb5aecf1696bef3880a609f01800fb2d4"};
   const peerSubject = {admission:"b4".repeat(32), signer:"d2".repeat(32), identity:"431611662315b44d15429a3ed18e69f230e292012fa05ed63c9ef4e67466cef0"};
   const serverProfiles:Record<string,MemberProfile> = empty ? {} : {
-    [peerSubject.admission]: {...peerSubject, version:"ab".repeat(32), profile:{...initialServerProfile("Ember"),description:"I make flipnotes."}},
+    [peerSubject.admission]: {...peerSubject, version:"ab".repeat(32), profile:{...initialServerProfile("Ember"),
+      description:privateAlias ? "I make ||flipnotes||." : "I make flipnotes."}},
   };
   let profileRevision = 0;
   let fileNumber = 0;

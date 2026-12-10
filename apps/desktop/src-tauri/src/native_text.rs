@@ -80,6 +80,8 @@ pub(super) struct Registry {
     list_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
     #[cfg(test)]
     review_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    profile_save_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
     bootstrap: Arc<StdMutex<Option<boot::Bootstrap>>>,
     retired_authorized: Arc<AtomicU64>,
     retired_lock_requested: Arc<AtomicBool>,
@@ -279,6 +281,8 @@ impl Default for Registry {
             list_reply_probe: StdMutex::new(None),
             #[cfg(test)]
             review_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            profile_save_reply_probe: StdMutex::new(None),
             bootstrap: Arc::new(StdMutex::new(Some(boot::Bootstrap::Fresh))),
             retired_authorized: Arc::new(AtomicU64::new(0)),
             retired_lock_requested: Arc::new(AtomicBool::new(true)),

@@ -56,7 +56,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
 
     let locked = false, uiStateReady = false, uiStateLoadGeneration = 1, uiStateHydrationAttempt = 0, uiStateSaveTimer,uiSessionRetired=false;
     let uiStateSaveChain = Promise.resolve(), uiStateSaveFailed = false, uiStateFailureToast = 0;
-    class NativeLiveAlerts {}
+    class NativeLiveAlerts { dispose() {} }
     let nativeSelectedRemoved = false;
     let nativeLiveAlerts = new NativeLiveAlerts(), nativeLocalLabels = {}, nativeSoundKeys = {}, nativeSoundLoadError = "";
     ${production("  function applyNativeLabels(", "  let chatBackend = ")}
@@ -214,6 +214,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     let uploads = {}, downloads = {}, view = "chat";
     const retireStudioServer = null;
     function clearFileView() {}
+    function resetNativeProfiles() {}
     function switchView(next) { view = next; }
     ${production("  function receiveNativeMembership(", "  $effect(")}
     ${production("  function nativeTextDriver(", "  async function found(")}

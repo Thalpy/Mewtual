@@ -1070,7 +1070,79 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
             json!({"profile":profile}),
         )
         .await;
+    let query = json!({"admission":first["admission"]});
+    timeout(Duration::from_secs(45), async {
+        loop {
+            if reader
+                .member_command("get_native_server_profile", membership::BUSY, query.clone())
+                .await
+                == first
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the reader sees the earlier profile before the retry scenario");
+
     profile["description"] = json!("Latest bio");
+    let settled = {
+        let state = member.app.state::<AppState>();
+        let probe = MembershipReplyProbe::new();
+        *state.native_text.profile_save_reply_probe.lock().unwrap() = Some(probe.clone());
+        let mut workers = tokio::task::JoinSet::new();
+        let save_once = command_after_busy_at(
+            &member.window,
+            &member.queue,
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"server": member.row["server"], "expectedContext": member.row["context"], "profile": profile}),
+            CommandCompletion::Reply(&mut workers),
+        );
+        let expired = timeout(Duration::from_secs(45), async {
+            let mut save_once = std::pin::pin!(save_once);
+            let table = tokio::select! {
+                _ = save_once.as_mut() => panic!("Profile returned before waiting for its result"),
+                table = async {
+                    probe.ready.arrived.notified().await;
+                    let table = state.servers.lock().await;
+                    probe.ready.release.notify_one();
+                    probe.waiting_for_table.notified().await;
+                    table
+                } => table,
+            };
+            let reply = save_once.await;
+            drop(table);
+            reply
+        })
+        .await
+        .expect("the completed save expires before it can wake publication");
+        let tauri::ipc::InvokeResponse::Err(expired) = expired else {
+            panic!("The original profile save unexpectedly returned success");
+        };
+        assert_eq!(
+            expired.0,
+            "The workspace view changed while the request was finishing."
+        );
+        while let Some(worker) = workers.join_next().await {
+            worker.unwrap();
+        }
+        *state.native_text.profile_save_reply_probe.lock().unwrap() = None;
+        member
+            .member_command("get_native_server_profile", membership::BUSY, query.clone())
+            .await
+    };
+    assert_ne!(settled["version"], first["version"]);
+    assert_eq!(settled["profile"], profile);
+    assert_eq!(
+        reader
+            .member_command("get_native_server_profile", membership::BUSY, query.clone())
+            .await,
+        first,
+        "the completed operation lost its publication wake"
+    );
+
     let latest = member
         .member_command(
             "set_native_server_profile",
@@ -1078,9 +1150,7 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
             json!({"profile":profile}),
         )
         .await;
-    assert_ne!(first["version"], latest["version"]);
-    assert_eq!(latest["profile"], profile);
-    let query = json!({"admission":latest["admission"]});
+    assert_eq!(latest, settled, "the retry reuses the settled revision");
     timeout(Duration::from_secs(120), async {
         loop {
             let remote = reader
@@ -1093,7 +1163,7 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
         }
     })
     .await
-    .expect("current members receive the full signed profile without founder or manual sync");
+    .expect("retry republishes before periodic replay, without the founder");
     member.close().await;
     let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
     reader.connect_once(&founder.share().await).await;

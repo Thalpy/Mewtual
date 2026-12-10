@@ -381,9 +381,9 @@ impl WikiRead {
     }
 }
 impl NativeWikiReply {
-    /// A local scheduling hint for a committed profile change. Export rechecks
+    /// A local scheduling hint for a settled profile save or accepted update. Export rechecks
     /// the current occupant and membership; the slot itself grants no access.
-    pub fn changed_profile_slot(&self) -> Option<u8> {
+    pub fn profile_publication_slot(&self) -> Option<u8> {
         self.profile_slot
     }
     /// Borrow ciphertext under its original ledger payment. The network lane

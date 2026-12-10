@@ -5,8 +5,10 @@
 Per-server appearance travels on the existing workspace mesh. Profiles have a
 dedicated nonzero document ID and a latest signed record per current admission.
 A sealed index selects one complete bank for each slot. Relays re-encrypt the
-original under the current group epoch. A save or accepted change schedules only its slot. A new subscriber and periodic
-catch-up replay the bounded set of records without a profile-specific connection or founder service.
+original under the current group epoch. A settled save, including an identical
+retry, or an accepted change schedules only its slot. A new subscriber and
+periodic catch-up replay the bounded set of records without a profile-specific
+connection or founder service.
 
 ## V2 membership and peer connections
 

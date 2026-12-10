@@ -524,7 +524,7 @@ async fn receive(
                     &current_scope,
                     &SystemClock,
                 )?;
-                let slot = reply.changed_profile_slot();
+                let slot = reply.profile_publication_slot();
                 reply.with_publication(|changed| (changed == "true").then_some((kind, slot)))
             })
             .await
@@ -554,7 +554,7 @@ async fn receive(
                     &SystemClock,
                     &mut OsCryptoRng,
                 )?;
-                let slot = reply.changed_profile_slot();
+                let slot = reply.profile_publication_slot();
                 reply.with_publication(|changed| (changed == "true").then_some((kind, slot)))
             })
             .await

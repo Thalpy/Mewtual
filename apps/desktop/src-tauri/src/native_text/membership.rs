@@ -755,6 +755,12 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Operation::Review { .. } => {
                 state.native_text.review_reply_probe.lock().unwrap().clone()
             }
+            Operation::Wiki(WikiInput::SetProfile(..)) => state
+                .native_text
+                .profile_save_reply_probe
+                .lock()
+                .unwrap()
+                .clone(),
             _ => None,
         };
         let downloads_folder =
@@ -823,7 +829,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 if source.still_installed(&state, &store, &table) =>
             {
                 if let Some(Retained::Wiki(reply, _)) = &held {
-                    if let Some(slot) = reply.changed_profile_slot() {
+                    if let Some(slot) = reply.profile_publication_slot() {
                         source.member_work().wake_profile(slot);
                     }
                 }
