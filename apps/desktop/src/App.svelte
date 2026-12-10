@@ -7642,8 +7642,11 @@
   }
   async function retryNativeTextRequests(firstAttemptsOnly = false) {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
-    const session=uiStateLoadGeneration;nativeRetryGeneration=session;
+    const session = uiStateLoadGeneration, retryView = viewGeneration;
+    nativeRetryGeneration = session;
     let attempts = 0, saved: SavedCreateAtView | undefined;
+    let refreshHistory = false;
+    const changedOwnActions = new Set<string>();
     try {
       for(const intent of Object.values(nativeTextIntents)) {
         if(locked || session!==uiStateLoadGeneration || windowCloseInFlight || chatBackend!=="text-v2")return;
@@ -7654,6 +7657,14 @@
         const alreadySealed = nativeComposer.takeAttempt(intent.token);
         attempts++;
         const view = viewGeneration;
+        if (intent.kind === "edit" || intent.kind === "delete") {
+          if (view === retryView && activeServerId === intent.server
+            && cur?.active === intent.channel && cur.context === intent.expectedContext) {
+            changedOwnActions.add(intent.messageId);
+          }
+        } else {
+          refreshHistory = true;
+        }
         try {
           if(intent.kind==="found") {
             // Only open a recovered first group while this original empty-view
@@ -7679,10 +7690,15 @@
     }finally{
       if(nativeRetryGeneration===session){
         nativeRetryGeneration=null;
-        // Navigation during a write selects immediately but defers its read.
-        // Once this owner retires, read the CURRENT view, including on refusal.
-        if(!locked && session===uiStateLoadGeneration && cur?.backend==="text-v2")
-          await refreshNativeHistory(false, true, false, attempts === 1 ? saved : undefined);
+        if (!locked && session === uiStateLoadGeneration && cur?.backend === "text-v2") {
+          // Navigation defers its initial read while this writer is active.
+          // Mutation-only retries keep an open window and recheck its affected Creates.
+          if (refreshHistory || retryView !== viewGeneration || !nativeHistoryLoaded) {
+            await refreshNativeHistory(false, true, false, attempts === 1 ? saved : undefined);
+          } else {
+            await refreshNativeOwnMessages(changedOwnActions, true);
+          }
+        }
       }
     }
   }
@@ -7769,8 +7785,12 @@
     }
   }
 
+  function nativeOwnSelectionKey(target: NativeHistoryTarget, action: string) {
+    return JSON.stringify([target.server, target.channel, target.context, action]);
+  }
+
   async function selectNativeOwnMessage(target: NativeHistoryTarget, action: string, current: () => boolean, refreshTick = false) {
-    const key = JSON.stringify([target.server, target.channel, target.context, action]);
+    const key = nativeOwnSelectionKey(target, action);
     // A receipt or page read already selecting this action has priority over a
     // speculative viewport poll. A retired generation must never block its replacement.
     if (refreshTick && nativeOwnSelections.get(key)?.current()) return;
@@ -7800,19 +7820,41 @@
     return refreshNativeHistory(nativeFailedDirection === "forward", true, nativeFailedDirection === "earlier");
   }
 
-  async function refreshNativeOwnMessage(action: string) {
+  function refreshNativeOwnMessage(action: string) {
+    return refreshNativeOwnMessages(new Set([action]));
+  }
+
+  async function refreshNativeOwnMessages(actions: ReadonlySet<string>, afterMutation = false) {
     const selected = cur, server = activeServerId;
     if (server === null || selected?.backend !== "text-v2" || !selected.context || locked || !uiStateReady
       || uiSessionRetired || windowCloseInFlight || busy || sending || nativeHistoryLoading
-      || nativeOwnLoading || nativeRetryGeneration !== null || !nativeOriginals.some(row => row.action === action && row.body.kind === "create")) return;
+      || nativeOwnLoading || nativeRetryGeneration !== null || nativeConversationRemoved(server, selected.context)) return;
+    const loadedActions = nativeOriginals.filter(row => row.body.kind === "create" && actions.has(row.action))
+      .map(row => row.action);
+    if (!loadedActions.length) return;
     const { active: channel, context } = selected;
+    const target = { server, channel, context };
     const session = uiStateLoadGeneration, view = viewGeneration, revision = nativeHistoryRevision;
     const current = () => !locked && !uiSessionRetired && !windowCloseInFlight && uiStateReady
       && session === uiStateLoadGeneration && view === viewGeneration && revision === nativeHistoryRevision
-      && activeServerId === server && cur?.active === channel && cur.context === context;
+      && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel && cur.context === context
+      && !nativeConversationRemoved(server, context);
     nativeOwnLoading = true;
     try {
-      await selectNativeOwnMessage({ server, channel, context }, action, current, true);
+      if (afterMutation) {
+        // Keep every Create as a row anchor. Retire all projections and older
+        // reads before awaiting any selection, even after an uncertain reply.
+        const next = { ...nativeOwnMessages };
+        for (const action of loadedActions) {
+          delete next[action];
+          nativeOwnSelections.delete(nativeOwnSelectionKey(target, action));
+        }
+        nativeOwnMessages = next;
+      }
+      for (const action of loadedActions) {
+        if (!current()) break;
+        await selectNativeOwnMessage(target, action, current, !afterMutation);
+      }
     } finally {
       if (revision === nativeHistoryRevision) nativeOwnLoading = false;
     }
@@ -7823,7 +7865,7 @@
     if (server === null || selected?.backend !== "text-v2" || !selected.context || locked || !uiStateReady
       || uiSessionRetired || windowCloseInFlight || busy || sending || nativeHistoryLoading || nativeOwnLoading
       || nativeConversationRemoved(server, selected.context) || nativeRetryGeneration !== null || nativeOwnMessages[action]?.item?.revision !== revision) return;
-    const session = uiStateLoadGeneration, view = viewGeneration, operation = ++pendingSendNonce;
+    const session = uiStateLoadGeneration, view = viewGeneration, history = nativeHistoryRevision, operation = ++pendingSendNonce;
     const target = { server, channel: selected.active, expectedContext: selected.context, messageId: action, expectedRevision: revision };
     const data = text === null ? { ...target, kind: "delete" as const } : { ...target, kind: "edit" as const, text };
     sending = true;
@@ -7840,7 +7882,13 @@
     } finally {
       if (pendingSendNonce === operation) {
         sending = false;
-        if (!locked && session === uiStateLoadGeneration) await refreshNativeHistory();
+        if (!locked && session === uiStateLoadGeneration) {
+          if (view !== viewGeneration || activeServerId !== server || cur?.active !== target.channel || cur.context !== target.expectedContext) {
+            await refreshNativeHistory();
+          } else if (history === nativeHistoryRevision) {
+            await refreshNativeOwnMessages(new Set([action]), true);
+          }
+        }
       }
     }
   }

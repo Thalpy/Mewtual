@@ -92,6 +92,142 @@ test("native App seals only a mutation for its displayed revision and discards r
   assert.deepEqual(app.nativeOwn().messages, {});
   app.done();
 });
+
+test("saving an edit keeps the oldest of eight loaded messages visible and selectable", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const creates = Array.from({ length: 8 }, (_, i) => ({
+    ...row, ordinal: String(i), action: (i + 1).toString(16).padStart(64, "0"),
+  }));
+  const first = creates[0];
+  const page = (end: string, items: unknown[]) => ({
+    backend: "text-v2", scope: "own-saved-originals", next: end, end_exclusive: end, items,
+  });
+  const selected = (revision: string, text: string) => ({
+    backend: "text-v2", scope: "own-message-revision", action: first.action,
+    scanning: false, item: { revision, text, status: "submitted" },
+  });
+  app.nativeHistory(page("8", creates));
+  await app.nativeRefresh();
+  app.nativeOwnHistory(selected(first.action, "original"));
+  await app.nativeReadOwn(first.action);
+  const before = app.state();
+
+  const edit = { ...first, ordinal: "8", action: "aa".repeat(32),
+    body: { kind: "edit", create: first.action, text: "The edited message" } };
+  app.answer(async args => ({ ...saved(args), message_id: edit.action, ordinal: edit.ordinal }));
+  // A replacement tail would contain the edit and omit its original message.
+  app.nativeHistory(page("9", [...creates.slice(1), edit]));
+  app.nativeOwnHistory(selected(edit.action, "The edited message"));
+  await app.nativeChange(first.action, first.action, "The edited message");
+  assert.deepEqual(app.state().nativeOriginals, before.nativeOriginals);
+  assert.deepEqual(app.state().nativeCursor, before.nativeCursor);
+  assert.equal(app.state().nativeHistoryCalls.length, 1);
+  assert.equal(app.nativeOwn().calls.at(-1).ownAction, first.action);
+  assert.equal(app.nativeOwn().messages[first.action].item.text, "The edited message");
+
+  // The edited revision is selectable as the basis of the next mutation.
+  app.answer(async args => ({ ...saved(args), message_id: "bb".repeat(32), ordinal: "9" }));
+  app.nativeOwnHistory({ ...selected(edit.action, ""), item: null });
+  await app.nativeChange(first.action, edit.action, null);
+  assert.equal(app.state().submissions.at(-1).args.expectedRevision, edit.action);
+  assert.deepEqual(app.nativeOwn().messages[first.action], { scanning: false, item: null });
+  assert.deepEqual(app.state().nativeOriginals, before.nativeOriginals);
+  assert.deepEqual(app.state().nativeCursor, before.nativeCursor);
+  app.done();
+});
+
+test("retrying two mutations retires both prior revisions before the first reselection finishes", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const second = { ...row, action: "12".repeat(32), ordinal: "1" };
+  const selected = (action: string, text: string) => ({
+    backend: "text-v2", scope: "own-message-revision", action,
+    scanning: false, item: { revision: action, text, status: "submitted" },
+  });
+  app.nativeHistory({ backend: "text-v2", scope: "own-saved-originals", next: "2", end_exclusive: "2", items: [row, second] });
+  app.nativeOwnHistory(selected(second.action, "second original"), selected(row.action, "first original"));
+  await app.nativeRefresh();
+  await app.nativeReadOwn(row.action);
+  const originals = app.state().nativeOriginals;
+
+  app.answer(async () => { throw new Error("uncertain save"); });
+  app.nativeOwnHistory(selected(row.action, "first original"));
+  await app.nativeChange(row.action, row.action, "new first message");
+  app.nativeOwnHistory(selected(second.action, "second original"));
+  await app.nativeChange(second.action, second.action, null);
+  assert.equal(Object.keys(app.state().nativeTextIntents).length, 2);
+
+  const firstRevision = "ab".repeat(32);
+  app.answer(async args => args.messageId === row.action
+    ? { ...saved(args), message_id: firstRevision, ordinal: "2" }
+    : { ...saved(args), message_id: "cd".repeat(32), ordinal: "3" });
+  const firstRead = deferred<unknown>();
+  app.nativeOwnHistory(firstRead.promise, { ...selected(second.action, ""), item: null });
+  const retry = app.nativeRetry();
+  // Let both writes and their journal cleanup settle while selection stays gated.
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(Object.keys(app.state().nativeTextIntents).length, 0);
+  assert.equal(app.nativeOwn().calls.at(-1).ownAction, row.action);
+  assert.deepEqual(app.nativeOwn().messages, {}, "neither stale revision is visible while the first read waits");
+
+  firstRead.resolve({ ...selected(row.action, "new first message"),
+    item: { revision: firstRevision, text: "new first message", status: "submitted" } });
+  await retry;
+  assert.equal(app.nativeOwn().messages[row.action].item.revision, firstRevision);
+  assert.deepEqual(app.nativeOwn().messages[second.action], { scanning: false, item: null });
+  assert.deepEqual(app.state().nativeOriginals, originals);
+  assert.equal(app.state().nativeHistoryCalls.length, 1);
+  app.done();
+});
+
+test("editing and retrying a mutation preserve the older window and reselect its target", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const creates = Array.from({ length: 16 }, (_, i) => ({
+    ...row, ordinal: String(i), action: (i + 1).toString(16).padStart(64, "0"),
+  }));
+  const first = creates[0];
+  const page = (next: string, items: typeof creates) => ({
+    backend: "text-v2", scope: "own-saved-originals", next, end_exclusive: "24", items,
+  });
+  const selected = (revision: string, text: string) => ({
+    backend: "text-v2", scope: "own-message-revision", action: first.action,
+    scanning: false, item: { revision, text, status: "submitted" },
+  });
+  app.nativeHistory(page("24", []), page("16", creates.slice(8)), page("8", creates.slice(0, 8)));
+  await app.nativeRefresh();
+  await app.nativeRefresh(false, true, true);
+  await app.nativeRefresh(false, true, true);
+  app.nativeOwnHistory(selected(first.action, "original"));
+  await app.nativeReadOwn(first.action);
+  const before = app.state();
+
+  app.answer(async args => ({ backend: "text-v2", retry_token: args.retryToken, disposition: "uncertain" }));
+  app.nativeOwnHistory(selected(first.action, "original"));
+  await app.nativeChange(first.action, first.action, "Retry this edit");
+  const retryToken = app.state().submissions[0].args.retryToken;
+  assert.deepEqual(app.state().nativeOriginals, before.nativeOriginals);
+  assert.equal(app.nativeOwn().messages[first.action].item.revision, first.action);
+
+  const edited = "bb".repeat(32);
+  app.answer(async args => ({ ...saved(args), message_id: edited, ordinal: "26" }));
+  app.nativeOwnHistory(new Error("Chat history is busy. Try again."));
+  await app.nativeRetry();
+  assert.equal(app.state().submissions[1].args.retryToken, retryToken);
+  assert.equal(app.nativeOwn().messages[first.action], undefined, "Busy cannot retain the old selected revision");
+  assert.deepEqual(app.state().nativeOriginals, before.nativeOriginals);
+  assert.deepEqual(app.state().nativeCursor, before.nativeCursor);
+  assert.equal(app.state().nativeHistoryCalls.length, 3);
+  app.nativeOwnHistory(selected(edited, "Retry this edit"));
+  await app.nativeReadOwn(first.action);
+  assert.equal(app.nativeOwn().messages[first.action].item.text, "Retry this edit");
+  app.done();
+});
+
 test("native composer and automatic retry carry the same sealed reply parent", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();

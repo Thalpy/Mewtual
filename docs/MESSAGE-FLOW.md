@@ -29,6 +29,10 @@ from the authenticated outbox tail. The newest Create gets an immediate
 selected-revision read when the send queue is idle. Other rows resolve their
 current revision as they enter the viewport. Earlier and later pages use the
 fixed end of the selected window and release the read lane between requests.
+A standalone edit or deletion in the open conversation keeps that window and
+cursor. The same applies when retrying only edits or deletions. The desktop
+reselects the affected Creates. The checked revision supplies the updated
+body, and a confirmed empty selection hides the row.
 Received archive rows appear as their individual guarded reads succeed. The
 archive cursor advances only after the full batch is checked.
 
