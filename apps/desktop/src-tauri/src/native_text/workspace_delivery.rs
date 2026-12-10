@@ -4,7 +4,8 @@
 use super::{connected::Source, AppState};
 use crate::server_table::NativeMemberWork;
 use catcoms_app::store::{
-    NativeWikiAction, NativeWorkspaceSender, NativeWorkspaceSession, V2MemberSaveRefusal,
+    NativeWikiAction, NativeWikiReply, NativeWorkspaceSender, NativeWorkspaceSession,
+    V2MemberSaveRefusal,
 };
 use catcoms_net::{NativeWorkspaceEvent, NativeWorkspaceFrame};
 use catcoms_rt::{Clock, OsCryptoRng, PublishSubmission, RequestCancellation, SystemClock};
@@ -397,6 +398,20 @@ async fn publish(
             ready_at[index] = now.saturating_add(BACKOFF.as_millis() as u64);
             continue;
         }
+        #[cfg(test)]
+        if targeted {
+            if let Some(probe) = state
+                .native_text
+                .profile_receive_probe
+                .lock()
+                .unwrap()
+                .as_ref()
+            {
+                if probe.slot.get() == Some(&(cursor as u8)) {
+                    probe.relayed.notify_one();
+                }
+            }
+        }
         drop(reply);
         if kind == WorkspaceDocument::Profiles {
             profile_dirty &= !(1u64 << cursor);
@@ -489,11 +504,14 @@ async fn receive(
     frame: NativeWorkspaceFrame,
 ) -> Option<WorkspaceDocument> {
     let frame = Arc::new(frame);
-    let scope = frame.constrain(source.negative());
+    let mut scope = frame.constrain(source.negative());
     // A busy vault gets another full journal pass. Release a paid frame after
     // one bounded turn so unrelated authors and tabs can continue meanwhile.
     let end = SystemClock.monotonic_ms().saturating_add(10_000);
-    while !scope.is_cancelled() && SystemClock.monotonic_ms() < end {
+    let (kind, reply) = loop {
+        if scope.is_cancelled() || SystemClock.monotonic_ms() >= end {
+            return None;
+        }
         // A fully assembled and budgeted frame gets one FIFO turn, including
         // when chat history is continuously active. Its original live carrier
         // and the selected row remain mandatory at every write.
@@ -524,8 +542,7 @@ async fn receive(
                     &current_scope,
                     &SystemClock,
                 )?;
-                let slot = reply.profile_publication_slot();
-                reply.with_publication(|changed| (changed == "true").then_some((kind, slot)))
+                Ok::<_, V2MemberSaveRefusal>((kind, reply))
             })
             .await
         } else {
@@ -554,26 +571,12 @@ async fn receive(
                     &SystemClock,
                     &mut OsCryptoRng,
                 )?;
-                let slot = reply.profile_publication_slot();
-                reply.with_publication(|changed| (changed == "true").then_some((kind, slot)))
+                Ok::<_, V2MemberSaveRefusal>((kind, reply))
             })
             .await
         };
         match result {
-            Ok(Ok(changed)) => {
-                #[cfg(test)]
-                eprintln!(
-                    "workspace received {} bytes, founder={founder}, changed {changed:?}",
-                    frame
-                        .current_data()
-                        .map(|(_, _, bytes)| bytes.len())
-                        .unwrap_or_default()
-                );
-                if let Some((_, Some(slot))) = changed {
-                    source.member_work().wake_profile(slot);
-                }
-                return changed.map(|(kind, _)| kind);
-            }
+            Ok(Ok(saved)) => break saved,
             Ok(Err(V2MemberSaveRefusal::Busy)) => {}
             _ => {
                 // Diagnostics carry no group, endpoint, contents, or retained
@@ -589,8 +592,100 @@ async fn receive(
             }
         }
         SystemClock.sleep(PACE).await;
+    };
+    // Persistence left one paid reply with its original carrier, vault mount
+    // and membership observation. Retrying the write here would turn a saved
+    // change into an unchanged duplicate and lose its invalidation and relay.
+    // The foreground permit has already been returned to the member lane.
+    #[cfg(test)]
+    let probe = (kind == WorkspaceDocument::Profiles)
+        .then(|| {
+            state
+                .native_text
+                .profile_receive_probe
+                .lock()
+                .unwrap()
+                .clone()
+        })
+        .flatten();
+    #[cfg(test)]
+    if let (Some(probe), Some(slot)) = (&probe, reply.profile_publication_slot()) {
+        if probe.slot.set(slot).is_ok() {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return None,
+                _ = probe.saved.wait_once() => {}
+            }
+        }
     }
-    None
+    publish_received(
+        source.member_work(),
+        kind,
+        &reply,
+        &mut scope,
+        end,
+        #[cfg(test)]
+        probe.as_deref(),
+    )
+    .await
+}
+
+async fn publish_received(
+    work: &NativeMemberWork,
+    kind: WorkspaceDocument,
+    reply: &NativeWikiReply,
+    scope: &mut RequestCancellation,
+    end: u64,
+    #[cfg(test)] probe: Option<&super::tests::ProfileReceiveProbe>,
+) -> Option<WorkspaceDocument> {
+    loop {
+        match reply.with_publication_ref(|changed| {
+            if changed != "true" {
+                return None;
+            }
+            if let Some(slot) = reply.profile_publication_slot() {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.wakes.fetch_add(1, Ordering::SeqCst);
+                }
+                work.wake_profile(slot);
+            }
+            Some(kind)
+        }) {
+            Ok(changed) => {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    if changed.is_none() && probe.watch_duplicate.load(Ordering::SeqCst) {
+                        probe.duplicate.notify_one();
+                    }
+                }
+                return changed;
+            }
+            Err(V2MemberSaveRefusal::Busy) =>
+            {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.busy.notify_one();
+                }
+            }
+            Err(_) => {
+                tracing::debug!(?kind, "saved workspace receive lost its publication scope");
+                return None;
+            }
+        }
+        let remaining = Duration::from_millis(end.saturating_sub(SystemClock.monotonic_ms()));
+        if remaining.is_zero() {
+            return None;
+        }
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = SystemClock.sleep(PACE.min(remaining)) => {}
+        }
+        if SystemClock.monotonic_ms() >= end {
+            return None;
+        }
+    }
 }
 
 // The outer type selects a bounded workspace domain. The issuing

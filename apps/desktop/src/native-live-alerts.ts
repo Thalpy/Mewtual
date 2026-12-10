@@ -40,8 +40,11 @@ export class NativeLiveAlerts {
   private reads = 0;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private disposed = false;
+  private readonly now: () => number;
 
-  constructor(private readonly now = () => performance.now()) {}
+  constructor(now = () => performance.now()) {
+    this.now = now;
+  }
 
   dispose() {
     this.disposed = true;

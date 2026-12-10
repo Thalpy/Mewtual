@@ -78,6 +78,31 @@ impl MembershipReplyProbe {
     }
 }
 
+/// Observe the receive and targeted export of an already persisted profile.
+pub(super) struct ProfileReceiveProbe {
+    pub(super) slot: std::sync::OnceLock<u8>,
+    pub(super) saved: Arc<AdmissionBarrier>,
+    pub(super) busy: Notify,
+    pub(super) relayed: Notify,
+    pub(super) wakes: std::sync::atomic::AtomicUsize,
+    pub(super) watch_duplicate: AtomicBool,
+    pub(super) duplicate: Notify,
+}
+
+impl ProfileReceiveProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: std::sync::OnceLock::new(),
+            saved: AdmissionBarrier::new(),
+            busy: Notify::new(),
+            relayed: Notify::new(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+            watch_duplicate: AtomicBool::new(false),
+            duplicate: Notify::new(),
+        })
+    }
+}
+
 pub(super) struct GoverningApplyProbe {
     pub(super) preparation_busy: Arc<AdmissionBarrier>,
     pub(super) short_capture: AtomicBool,

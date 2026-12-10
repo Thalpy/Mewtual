@@ -10,6 +10,11 @@ retry, or an accepted change schedules only its slot. A new subscriber and
 periodic catch-up replay the bounded set of records without a profile-specific
 connection or founder service.
 
+A workspace receiver retains the original guarded result while final
+publication is temporarily busy. It can then invalidate the profile view and
+schedule that slot without reapplying the received record. An equal revision
+on its own does not trigger either action.
+
 ## V2 membership and peer connections
 
 The native mesh owns member introductions, LAN challenges and bounded dial

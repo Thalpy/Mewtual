@@ -449,6 +449,16 @@ impl NativeWikiReply {
         let json = std::mem::take(&mut self.json);
         self.with_current(|| publish(json))
     }
+
+    /// Guard a response without consuming it. A receiver that has already
+    /// persisted an update can retry final publication after a transient Busy.
+    pub fn with_publication_ref<T>(
+        &self,
+        publish: impl FnOnce(&str) -> T,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        self.with_current(|| publish(&self.json))
+    }
+
     /// Use the same membership fence through the final OS reveal or other local
     /// publication while the caller holds the window generation's commit guard.
     pub fn with_current<T>(

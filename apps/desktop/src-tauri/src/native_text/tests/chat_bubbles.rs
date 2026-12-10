@@ -1058,6 +1058,24 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
         .await_epoch("profile reader sees the writer", 2)
         .await;
     reader.connect_once(&member.share().await).await;
+    // Drain the founder's earlier record before arming a probe for the joined
+    // author's change. A later relay of the founder's revision is then equal.
+    let founder_query = json!({"admission":solo["admission"]});
+    timeout(Duration::from_secs(60), async {
+        while reader
+            .member_command(
+                "get_native_server_profile",
+                membership::BUSY,
+                founder_query.clone(),
+            )
+            .await
+            != solo
+        {
+            SystemClock.sleep(Duration::from_millis(400)).await;
+        }
+    })
+    .await
+    .expect("the joined reader catches up to the founder's earlier profile");
     founder.close().await;
     // The founder is offline. A solo edit, including media, is readable locally
     // immediately and converges to the author's latest signed revision on the other member.
@@ -1143,6 +1161,58 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
         "the completed operation lost its publication wake"
     );
 
+    // Capture an actual joined UI reply before the next receive. It can enter
+    // the same publication fence after the foreground permit has been released.
+    let competing = timeout(Duration::from_secs(45), async {
+        loop {
+            match reader
+                .inspect_joined(|ready, row, _, scope| {
+                    ready.workspace_wiki(
+                        &row,
+                        &scope,
+                        catcoms_app::store::NativeWikiAction::Profiles,
+                        &SystemClock,
+                        &mut OsCryptoRng,
+                    )
+                })
+                .await
+            {
+                Ok(reply) => break reply,
+                Err(V2MemberSaveRefusal::Busy) => {
+                    SystemClock.sleep(Duration::from_millis(200)).await;
+                }
+                Err(other) => panic!("the competing profile reply was refused: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("capture the competing publication before the remote save");
+    let probe = ProfileReceiveProbe::new();
+    *reader
+        .app
+        .state::<AppState>()
+        .native_text
+        .profile_receive_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+    let invalidated = Arc::new(Notify::new());
+    let notice_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let listener = reader.app.listen_any("chat-v2-workspace-document", {
+        let invalidated = invalidated.clone();
+        let notice_count = notice_count.clone();
+        let probe = probe.clone();
+        let context = reader.row["context"].clone();
+        move |event| {
+            if probe.slot.get().is_some()
+                && serde_json::from_str::<Value>(event.payload()).is_ok_and(|event| {
+                    event["document"] == "profiles" && event["context"] == context
+                })
+            {
+                notice_count.fetch_add(1, Ordering::SeqCst);
+                invalidated.notify_one();
+            }
+        }
+    });
     let latest = member
         .member_command(
             "set_native_server_profile",
@@ -1151,19 +1221,83 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
         )
         .await;
     assert_eq!(latest, settled, "the retry reuses the settled revision");
-    timeout(Duration::from_secs(120), async {
-        loop {
-            let remote = reader
-                .member_command("get_native_server_profile", membership::BUSY, query.clone())
-                .await;
-            if remote == latest {
-                break;
+    timeout(Duration::from_secs(120), probe.saved.arrived.notified())
+        .await
+        .expect("the joined receiver persisted the retry before periodic replay");
+    let (fence, release) = BlockingIoBarrier::new();
+    let holder = tokio::spawn({
+        let fence = fence.clone();
+        async move {
+            let mut reply = competing;
+            let end = SystemClock.monotonic_ms().saturating_add(5_000);
+            loop {
+                let fence = fence.clone();
+                let (original, result) = tauri::async_runtime::spawn_blocking(move || {
+                    let result = reply.with_current(|| fence.wait_once());
+                    (reply, result)
+                })
+                .await
+                .unwrap();
+                if !matches!(result, Err(V2MemberSaveRefusal::Busy))
+                    || SystemClock.monotonic_ms() >= end
+                {
+                    return result;
+                }
+                reply = original;
+                SystemClock.sleep(Duration::from_millis(25)).await;
             }
-            SystemClock.sleep(Duration::from_millis(400)).await;
         }
-    })
-    .await
-    .expect("retry republishes before periodic replay, without the founder");
+    });
+    timeout(Duration::from_secs(5), fence.arrived.notified())
+        .await
+        .expect("the earlier reply owns the real publication fence");
+    probe.saved.release.notify_one();
+    timeout(Duration::from_secs(5), probe.busy.notified())
+        .await
+        .expect("final receive publication encountered Busy after persistence");
+    assert_eq!(notice_count.load(Ordering::SeqCst), 0);
+    drop(release);
+    holder.await.unwrap().unwrap();
+
+    timeout(Duration::from_secs(15), invalidated.notified())
+        .await
+        .expect("the guarded retry invalidates the existing renderer projection");
+    assert_eq!(
+        reader
+            .member_command("get_native_server_profile", membership::BUSY, query.clone())
+            .await,
+        latest,
+        "an event-driven profile read sees the exact saved revision"
+    );
+    timeout(Duration::from_secs(45), probe.relayed.notified())
+        .await
+        .expect("the joined receiver submits a targeted relay before periodic replay");
+
+    probe.watch_duplicate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        member
+            .member_command(
+                "set_native_server_profile",
+                membership::BUSY,
+                json!({"profile":profile}),
+            )
+            .await,
+        latest,
+        "the author republishes the same signed revision"
+    );
+    timeout(Duration::from_secs(45), probe.duplicate.notified())
+        .await
+        .expect("the receiver handles an equal profile quietly");
+    assert_eq!(notice_count.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
+    reader.app.unlisten(listener);
+    *reader
+        .app
+        .state::<AppState>()
+        .native_text
+        .profile_receive_probe
+        .lock()
+        .unwrap() = None;
     member.close().await;
     let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
     reader.connect_once(&founder.share().await).await;
