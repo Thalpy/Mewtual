@@ -950,21 +950,11 @@ fn native_history_request_with_reply(
     limit: usize,
     panic_on_reply: bool,
 ) -> Reply {
-    invoke_native_history(
-        window,
-        serde_json::json!({"server":found["server"],"channel":found["channel"],"expectedContext":found["context"],"start":start,"endExclusive":end,"limit":limit}),
-        panic_on_reply,
-    )
-}
-
-fn invoke_native_history(
-    window: &tauri::WebviewWindow<MockRuntime>,
-    body: serde_json::Value,
-    panic_on_reply: bool,
-) -> Reply {
     let mut request = request(window, "1", SECRET);
     request.cmd = "get_message_page".into();
-    request.body = InvokeBody::Json(body);
+    request.body = InvokeBody::Json(
+        serde_json::json!({"server":found["server"],"channel":found["channel"],"expectedContext":found["context"],"start":start,"endExclusive":end,"limit":limit}),
+    );
     let (tx, rx) = oneshot::channel();
     let view: &tauri::Webview<MockRuntime> = window.as_ref();
     view.clone().on_message(
@@ -987,35 +977,41 @@ async fn native_text_history_reads_actual_saved_originals_and_keeps_first_end_ac
     let found = found_request(&main, 1, "History");
     run(&queue).await;
     let found = found_value(found.await.unwrap());
-    let empty = native_history_request(&main, &found, "0", None, 8);
-    run(&queue).await;
-    let empty = found_value(empty.await.unwrap());
+    // Founder background work can briefly refuse admission. Drive the actual
+    // router and retry only Busy with the identical request.
+    let read = |mut args: serde_json::Value| {
+        args["server"] = found["server"].clone();
+        args["channel"] = found["channel"].clone();
+        args["expectedContext"] = found["context"].clone();
+        command_value_after_busy(&main, &queue, "get_message_page", history::BUSY, args)
+    };
+    let range = |start, end, limit| {
+        read(serde_json::json!({"start":start,"endExclusive":end,"limit":limit}))
+    };
+    let send = |token, text| {
+        command_value_after_busy(
+            &main,
+            &queue,
+            "send_message",
+            sending::BUSY,
+            native_send_args(&found, token, text),
+        )
+    };
+    let empty = range("0", None::<&str>, 8).await;
     assert_eq!(empty["scope"], "own-saved-originals");
     assert_eq!(empty["next"], "0");
     assert_eq!(empty["end_exclusive"], "0");
     let mut originals = Vec::new();
     for (token, text) in [(4, "First original"), (5, "Second original")] {
-        let saved = native_send_request(&main, &found, token, text);
-        run(&queue).await;
-        originals.push(found_value(saved.await.unwrap())["message_id"].clone());
+        let saved = send(token, text).await;
+        originals.push(saved["message_id"].clone());
     }
-    let latest = invoke_native_history(
-        &main,
-        serde_json::json!({
-            "server": found["server"], "channel": found["channel"],
-            "expectedContext": found["context"], "latest": true, "limit": 1
-        }),
-        false,
-    );
-    run(&queue).await;
-    let latest = found_value(latest.await.unwrap());
+    let latest = read(serde_json::json!({"latest":true,"limit":1})).await;
     assert_eq!(latest["next"], "2");
     assert_eq!(latest["end_exclusive"], "2");
     assert_eq!(latest["items"].as_array().unwrap().len(), 1);
     assert_eq!(latest["items"][0]["action"], originals[1]);
-    let first = native_history_request(&main, &found, "0", None, 1);
-    run(&queue).await;
-    let first = found_value(first.await.unwrap());
+    let first = range("0", None, 1).await;
     assert_eq!(first["backend"], "text-v2");
     assert_eq!(first["next"], "1");
     assert_eq!(first["end_exclusive"], "2");
@@ -1023,30 +1019,16 @@ async fn native_text_history_reads_actual_saved_originals_and_keeps_first_end_ac
     assert_eq!(first["items"][0]["status"], "pending");
     assert_eq!(first["items"][0]["channel"], found["channel"]);
     assert_eq!(first["items"][0]["body"]["text"], "First original");
-    let late = native_send_request(&main, &found, 6, "Later original");
-    run(&queue).await;
-    assert_eq!(found_value(late.await.unwrap())["ordinal"], "2");
-    let second = native_history_request(&main, &found, "1", Some("2"), 1);
-    run(&queue).await;
-    let second = found_value(second.await.unwrap());
+    let late = send(6, "Later original").await;
+    assert_eq!(late["ordinal"], "2");
+    let second = range("1", Some("2"), 1).await;
     assert_eq!(second["next"], "2");
     assert_eq!(second["end_exclusive"], "2");
     assert_eq!(second["items"][0]["action"], originals[1]);
-    let terminal = native_history_request(&main, &found, "2", Some("2"), 8);
-    run(&queue).await;
-    assert!(found_value(terminal.await.unwrap())["items"]
-        .as_array()
-        .unwrap()
-        .is_empty());
-    let current = native_history_request(&main, &found, "0", None, 8);
-    run(&queue).await;
-    assert_eq!(
-        found_value(current.await.unwrap())["items"]
-            .as_array()
-            .unwrap()
-            .len(),
-        3
-    );
+    let terminal = range("2", Some("2"), 8).await;
+    assert!(terminal["items"].as_array().unwrap().is_empty());
+    let current = range("0", None, 8).await;
+    assert_eq!(current["items"].as_array().unwrap().len(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
