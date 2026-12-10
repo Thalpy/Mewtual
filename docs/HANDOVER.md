@@ -1,5 +1,15 @@
 # Mewtual; Handover
 
+## Alpha 24 Chat V2 conversation responsiveness
+
+The preview opens recent local history with one bounded tail request and
+selects older revisions as the reader scrolls. Received archive bodies appear
+one by one as their existing native publication checks complete. Ordered
+sending reuses the first successful continuity seal for a queued press and
+shows its exact local save receipt while retry cleanup completes. Durable
+history and retry recovery use the existing vault. The change reduces serial
+UI work. Device and disk latency still depend on the vault and workload.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange

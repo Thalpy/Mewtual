@@ -247,6 +247,12 @@ temporary passive proof on the original attached native actor. The native
 Source binds the contact Admission and original authenticated peer lifetime
 into admission and revocation. The service reads one
 paid window and excludes other channels, Admissions and Held originals.
+The desktop's latest own-history request derives its end inside the original
+authenticated outbox and uses the same eight-entry and response-byte bounds.
+Received archive results pass their existing per-body publication checks before
+display. A matching invalidation retires an already displayed body and prevents
+an in-flight page from restoring it. A queued Create reuses its continuity
+seal only on first dispatch in the same mounted UI session.
 Staging a paid own-outbox reply can also read one bounded slice of the
 selected local ancestry. The first-admission path holds and rechecks its
 original registry files before releasing the private result. Rejoined rows

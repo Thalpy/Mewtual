@@ -141,8 +141,8 @@ test("an old native retry cannot block or finish a new generation's retry",async
 test("actual native history distinguishes a failed read and empty filtered progress from absence",async()=>{
  const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);app.nativeHistory(new Error("read failed"));await app.nativeRefresh();
  assert.equal(app.state().nativeHistoryLoaded,false);assert.match(app.state().nativeHistoryError!,/could not be loaded/);
- app.nativeHistory(...Array.from({length:16},(_,i)=>({backend:"text-v2",scope:"own-saved-originals",next:String(i === 0 ? 1 : 880 + i),end_exclusive:"1000",items:[]})));
- await app.nativeRefresh();assert.equal(app.state().nativeHistoryLoaded,true);assert.deepEqual(app.state().nativeCursor,{start:"880",next:"895",end:"1000"});assert.deepEqual(app.state().nativeOriginals,[]);app.done();
+ app.nativeHistory({backend:"text-v2",scope:"own-saved-originals",next:"1000",end_exclusive:"1000",items:[]});
+ await app.nativeRefresh();assert.equal(app.state().nativeHistoryLoaded,true);assert.deepEqual(app.state().nativeCursor,{start:"992",next:"1000",end:"1000"});assert.deepEqual(app.state().nativeOriginals,[]);app.done();
 });
 
 test("received text is fetched for the exact installed view and discarded after retirement", async () => {
@@ -185,17 +185,17 @@ test("received text is fetched for the exact installed view and discarded after 
 test("retrying a failed earlier window keeps its requested cursor and snapshot end", async () => {
   const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);
   const page=(next:number) => ({backend:"text-v2",scope:"own-saved-originals",next:String(next),end_exclusive:"300",items:[]});
-  app.nativeHistory(page(8), ...Array.from({length:15},(_,i)=>page(188+i*8)));
+  app.nativeHistory(page(300));
   await app.nativeRefresh();
-  assert.equal(app.state().nativeCursor.start,"180");
+  assert.equal(app.state().nativeCursor.start,"292");
   app.nativeHistory(new Error("Read temporarily failed"));
   await app.nativeRefresh(false,true,true);
-  assert.equal(app.state().nativeHistoryCalls.at(-1).start,"52");
-  app.nativeHistory(...Array.from({length:16},(_,i)=>page(60+i*8)));
+  assert.equal(app.state().nativeHistoryCalls.at(-1).start,"284");
+  app.nativeHistory(page(292));
   await app.retryFailedNativeHistory();
   // Both reads covered adjacent ordinal ranges, even though they contained
   // no originals in this channel. Returning toward the tail needn't re-read them.
-  assert.deepEqual(app.state().nativeCursor,{start:"52",next:"300",end:"300"});
+  assert.deepEqual(app.state().nativeCursor,{start:"284",next:"300",end:"300"});
   app.done();
 });
 
@@ -470,6 +470,31 @@ test("the requested first archive page waits for an active send to retire", asyn
   await app.loadRequestedNativeArchive();
   assert.equal(app.nativeArchiveCalls().length, 2);
   assert.ok(app.nativeArchiveCalls().every((args: Record<string, unknown>) => args.server === 8 && args.expectedContext === replacement));
+  app.done();
+});
+
+test("a verified archive body is visible before the next read and cannot reappear after invalidation", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const first = { action: row.action, text: "Verified saved body", certainty: "proven" };
+  const other = "11".repeat(32);
+  const waiting = deferred<unknown>();
+  app.nativeArchivePages(
+    { backend: "text-v2", scope: "received-archive-index", available: true, ids: [first.action, other], more: false },
+    { backend: "text-v2", scope: "received-archive", item: first },
+    waiting.promise,
+  );
+  const reading = app.nativeArchiveRefresh();
+  await settle();
+  assert.deepEqual(app.archive().items, [first]);
+  assert.equal(app.archive().after, null, "the page has not settled");
+  app.nativeHistory({ backend: "text-v2", scope: "received-live", item: null });
+  await app.receiveNotice({ server: 7, channel: "9", context, action: first.action });
+  waiting.resolve({ backend: "text-v2", scope: "received-archive", item: null });
+  await reading;
+  assert.deepEqual(app.archive().items, []);
+  assert.equal(app.archive().after, other);
   app.done();
 });
 
@@ -855,7 +880,7 @@ test("a send at a loaded tail reads only the appended original and its selected 
   app.nativeHistory(page("2", [second]));
   app.nativeOwnHistory(revision(second));
   assert.equal(await app.send(), "sent");
-  assert.deepEqual(app.state().nativeHistoryCalls.map((call: {start: string}) => call.start), ["0", "1"]);
+  assert.deepEqual(app.state().nativeHistoryCalls.map((call: {start?: string; latest?: true}) => call.latest ? "latest" : call.start), ["latest", "1"]);
   assert.deepEqual(app.nativeOwn().calls.map((call: { ownAction: string }) => call.ownAction), [row.action, second.action]);
   assert.deepEqual(app.state().nativeOriginals.map((item: typeof row) => item.action), [row.action, second.action]);
   assert.equal(app.nativeOwn().messages[row.action].item.text, "original");
@@ -877,10 +902,16 @@ test("a first send queued behind a history read extends that tail as soon as the
   app.answer(async args => ({ ...saved(args), message_id: second.action, ordinal: "1" }));
   gate.resolve({ backend: "text-v2", scope: "own-saved-originals", next: "1", end_exclusive: "1", items: [row] });
   await reading;
+  const retirement = deferred();
+  app.holdSave(retirement.promise);
   app.syncRetry();
   await settle(); await settle();
+  // The first dispatch already has a sealed intent. Its IPC must reach native
+  // while only the post-receipt retirement save is still blocked.
   assert.deepEqual(app.state().submissions.map((call: {args: {retryToken: string}}) => call.args.retryToken), [token]);
-  assert.deepEqual(app.state().nativeHistoryCalls.map((call: {start: string}) => call.start), ["0", "1"]);
+  retirement.resolve();
+  await settle(); await settle();
+  assert.deepEqual(app.state().nativeHistoryCalls.map((call: {start?: string; latest?: true}) => call.latest ? "latest" : call.start), ["latest", "1"]);
   assert.deepEqual(app.nativeOwn().calls.map((call: {ownAction: string}) => call.ownAction), [second.action]);
   assert.equal(app.state().nativeRetryGeneration, null);
   app.done();
@@ -918,8 +949,13 @@ test("appending the tenth message leaves a visible recheck for an older pending 
   const selection = (i: number) => ({ backend:"text-v2",scope:"own-message-revision",action:rows[i].action,scanning:false,
     item:{revision:rows[i].action,text:"verified text",status:i === 0 ? "pending" : "submitted"} });
   app.nativeHistory(page(8,8,rows.slice(0,8)));
-  app.nativeOwnHistory(...Array.from({length:8},(_,i) => selection(7-i)));
+  app.nativeOwnHistory(selection(7));
   await app.nativeRefresh();
+  assert.equal(app.nativeOwn().calls.length,1,"opening eagerly selects only the newest Create");
+  for (let i = 6; i >= 0; i--) {
+    app.nativeOwnHistory(selection(i));
+    await app.nativeReadOwn(rows[i].action);
+  }
   for (const i of [8,9]) {
     app.type("original");
     app.answer(async args => ({...saved(args),message_id:rows[i].action,ordinal:String(i)}));
@@ -987,11 +1023,15 @@ test("a full journal reserves the prior writer's slot while its cleanup can stil
   const app=pendingManagerApp({version:4,nativeTextIntents:held});
   await app.hydrate(); app.nativeConversation(7,"9",context);
   const nativeReply=deferred<unknown>(), cleanup=deferred();
+  const confirmations: (string | null)[] = [];
+  app.mountNativeChat({startEcho() {}, finishEcho(_token: string, action: string | null) { confirmations.push(action); },
+    reconcileEchoWindow() {}, dismissEchoAction() {}});
   app.answer(async () => nativeReply.promise);
   app.type("the sixteenth"); const outgoing=app.manualSend(); await settle();
   const first=app.state().submissions[0].args;
   app.holdSave(cleanup.promise); nativeReply.resolve(saved(first)); await settle();
   assert.equal(Object.keys(app.state().nativeTextIntents).length,15);
+  assert.deepEqual(confirmations, [saved(first).message_id], "the checked receipt confirms the echo before cleanup returns");
   app.type("another"); assert.equal(await app.manualSend(),"refused");
   assert.equal(app.state().draft,"another");
 

@@ -3,7 +3,7 @@
   import { nativeMessagePreview, renderNativeMessage } from "./render.ts";
   import { MAX_NATIVE_TEXT_INTENTS } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
-  import { currentOtherAdmissions, signedReplyCounts } from "./native-text-history.ts";
+  import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, signedReplyCounts } from "./native-text-history.ts";
   import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
 
   // Outgoing status describes the selected revision's local outbox entry.
@@ -134,6 +134,10 @@
   let visible = $state.raw(new Set<string>());
   let attempts = $state.raw(new Map<string, number>());
   let pageBudget = $state(16);
+  // Retain the previous 16 × 128 ordinal search reach for an empty timeline.
+  // Each smaller visit releases the native lane before scheduling another.
+  const sparseSearchLimit = Number(2048n / NATIVE_ORIGINAL_PAGE_SIZE);
+  let sparseSearchBudget = $state(sparseSearchLimit);
   let reading = $state(false);
   let scanning = $state("");
   // Remember which snapshot was searched. Replaying the scanned edits forward
@@ -258,7 +262,7 @@
   // Keep physical requests serial. An unchanged cursor/revision gets three
   // spaced attempts. A stream of advancing empty pages also has a finite budget.
   const work = $derived.by(() => {
-    const jobs: { key: string; run: () => void; page?: boolean }[] = [];
+    const jobs: { key: string; run: () => void; page?: boolean; sparseSearch?: boolean }[] = [];
     if (failure) jobs.push({ key: "originals:" + (ownCursor ?? ""), run: retryFailed ?? refresh });
     for (const row of shownOwn) {
       if (visible.has(row.action) && readOwn && needsSelection(row.action)) {
@@ -272,7 +276,7 @@
     } else if (!failure && edgeRequest === "newer" && more) {
       jobs.push({ key: "reader-newer:" + ownCursor, run: () => readEdge("newer"), page: true });
     } else if (!failure && !timeline.length && readEarlier && ownStart && ownStart !== "0") {
-      jobs.push({ key: "earlier:" + ownStart, run: () => { searchedEnd = ownEnd ?? ""; return readEarlier?.(); }, page: true });
+      jobs.push({ key: "earlier:" + ownStart, run: () => { searchedEnd = ownEnd ?? ""; return readEarlier?.(); }, sparseSearch: true });
     } else if (visible.has("next") && more && !failure && !searchedBack) {
       jobs.push({ key: "originals:" + ownCursor, run: loadMore, page: true });
     }
@@ -282,10 +286,12 @@
     return jobs;
   });
   const nextRead = $derived(work.find(job => job.key === scanning && own[job.key]?.scanning)
-    ?? work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0))
+    ?? work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0)
+      && (!job.sparseSearch || sparseSearchBudget > 0))
       .sort((a,b) => (attempts.get(a.key) ?? 0) - (attempts.get(b.key) ?? 0))[0]);
   function resume() {
     pageBudget = 16;
+    sparseSearchBudget = sparseSearchLimit;
     attempts = new Map();
   }
   $effect(() => {
@@ -307,6 +313,7 @@
       retained.set(job.key, count + 1);
       attempts = retained;
       if (job.page) pageBudget--;
+      if (job.sparseSearch) sparseSearchBudget--;
       try {
         await job.run();
         if (!retired) {
@@ -320,7 +327,7 @@
           }
         }
       } finally { if (!retired) reading = false; }
-    }, [160, 800, 3200][Math.min(2, count)]);
+    }, [job.sparseSearch ? 0 : 160, 800, 3200][Math.min(2, count)]);
     return () => clearTimeout(timer);
   });
   const replyText = $derived((replyTo && own[replyTo]?.item?.text)

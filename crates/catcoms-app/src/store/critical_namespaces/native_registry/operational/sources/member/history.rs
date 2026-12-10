@@ -101,6 +101,15 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
         )
     }
 
+    /// Read the latest bounded page directly from the selected outbox head.
+    pub fn prepare_member_history_tail(
+        self,
+        maximum: usize,
+        negative: &RequestCancellation,
+    ) -> Result<NativeTextMemberHistoryPage, V2MemberSaveRefusal> {
+        self.prepare_history(MemberHistoryRead::Latest { maximum }, negative)
+    }
+
     pub fn prepare_own_message_revision(
         self,
         channel: u128,

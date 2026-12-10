@@ -17,6 +17,46 @@ test("native local history renders absence only after a complete successful empt
  }
 });
 
+test("an edit-only tail searches more than sixteen earlier pages without hiding the Create", async () => {
+  const target = document.createElement("div");
+  const create: NativeOriginal = {
+    ordinal: "0", action: "10".repeat(32), signer: "20".repeat(32), channel: "1",
+    presented_ms: "1", status: "submitted", body: { kind: "create", text: "Original", reply_to: null },
+  };
+  const rows = [{ ...create, ordinal: "145", action: "30".repeat(32),
+    body: { kind: "edit", create: create.action, text: "Edited" } } satisfies NativeOriginal];
+  const cursor = writable(144);
+  const start = fromStore(cursor);
+  const requested: number[] = [];
+  let found!: () => void;
+  const reachedCreate = new Promise<void>(resolve => { found = resolve; });
+  const app = mount(NativeSavedChat, { target, props: {
+    get rows() { return start.current === 0 ? [create, ...rows] : rows; },
+    get ownStart() { return String(start.current); },
+    ownEnd: "152",
+    own: { [create.action]: { scanning: false, item: { revision: rows[0].action, text: "Selected earlier message", status: "submitted" } } },
+    loading: false, loaded: true, failure: null, more: false, earlier: true, text: "", busy: false,
+    send() {}, refresh() {}, loadMore() {}, change() {},
+    readEarlier() {
+      requested.push(start.current);
+      const next = start.current - 8;
+      cursor.set(next);
+      if (next === 0) found();
+    },
+  } });
+  const timeout = AbortSignal.timeout(5000);
+  try {
+    await Promise.race([reachedCreate, new Promise<void>((_, reject) => {
+      timeout.addEventListener("abort", () => reject(timeout.reason), { once: true });
+    })]);
+    flushSync();
+    assert.equal(requested.length, 18);
+    assert.match(target.textContent ?? "", /Selected earlier message/);
+  } finally {
+    await unmount(app);
+  }
+});
+
 test("native chat displays an authenticated live projection with provisional status", async () => {
   const target = document.createElement("div");
   document.body.append(target);

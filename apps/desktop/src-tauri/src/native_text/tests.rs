@@ -950,11 +950,21 @@ fn native_history_request_with_reply(
     limit: usize,
     panic_on_reply: bool,
 ) -> Reply {
+    invoke_native_history(
+        window,
+        serde_json::json!({"server":found["server"],"channel":found["channel"],"expectedContext":found["context"],"start":start,"endExclusive":end,"limit":limit}),
+        panic_on_reply,
+    )
+}
+
+fn invoke_native_history(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    body: serde_json::Value,
+    panic_on_reply: bool,
+) -> Reply {
     let mut request = request(window, "1", SECRET);
     request.cmd = "get_message_page".into();
-    request.body = InvokeBody::Json(
-        serde_json::json!({"server":found["server"],"channel":found["channel"],"expectedContext":found["context"],"start":start,"endExclusive":end,"limit":limit}),
-    );
+    request.body = InvokeBody::Json(body);
     let (tx, rx) = oneshot::channel();
     let view: &tauri::Webview<MockRuntime> = window.as_ref();
     view.clone().on_message(
@@ -989,6 +999,20 @@ async fn native_text_history_reads_actual_saved_originals_and_keeps_first_end_ac
         run(&queue).await;
         originals.push(found_value(saved.await.unwrap())["message_id"].clone());
     }
+    let latest = invoke_native_history(
+        &main,
+        serde_json::json!({
+            "server": found["server"], "channel": found["channel"],
+            "expectedContext": found["context"], "latest": true, "limit": 1
+        }),
+        false,
+    );
+    run(&queue).await;
+    let latest = found_value(latest.await.unwrap());
+    assert_eq!(latest["next"], "2");
+    assert_eq!(latest["end_exclusive"], "2");
+    assert_eq!(latest["items"].as_array().unwrap().len(), 1);
+    assert_eq!(latest["items"][0]["action"], originals[1]);
     let first = native_history_request(&main, &found, "0", None, 1);
     run(&queue).await;
     let first = found_value(first.await.unwrap());

@@ -175,15 +175,23 @@ test("removed-post device checks accept bounded counts and exact historical memb
   assert.equal(await checkNativeRemovedPosts(async () => assert.fail("retired view"),
     target, removal.admission, contact, () => false), null);
 });
-test("empty filtered pages advance the context cursor and reuse the exact first end",async()=>{
- const requests:Record<string,unknown>[]=[];
- const result=await readNativeOriginals(async(_cmd,args)=>{requests.push(args);return requests.length===1?{backend:"text-v2",scope:"own-saved-originals",next:"8",end_exclusive:"9",items:[]}:{backend:"text-v2",scope:"own-saved-originals",next:"9",end_exclusive:"9",items:[{...item,ordinal:"8"}]};},{server:1,channel:"9",context:"03".repeat(32)},()=>true);
- assert.equal(requests.length,2);assert.equal(requests[0].endExclusive,null);assert.equal(requests[1].endExclusive,"9");assert.equal(requests[1].start,"8");assert.equal(result?.items.length,1);assert.equal(result?.next,"9");
+test("one filtered range advances the context cursor without chasing the next page",async()=>{
+ const target = {server:1,channel:"9",context:"03".repeat(32)};
+ let calls = 0;
+ const result=await readNativeOriginals(async(_cmd,args)=>{
+   calls++;
+   assert.equal(args.endExclusive,"9");assert.equal(args.start,"0");
+   return {backend:"text-v2",scope:"own-saved-originals",next:"8",end_exclusive:"9",items:[]};
+ },target,()=>true,{next:"0",end:"9"});
+ assert.equal(calls,1);
+ assert.deepEqual(result,{start:"0",next:"8",end:"9",items:[]});
 });
-test("native history bounds each batch and discards a replaced view's late response",async()=>{
- let calls=0;const result=await readNativeOriginals(async(_cmd,args)=>{calls++;return{backend:"text-v2",scope:"own-saved-originals",next:(BigInt(args.start as string)+1n).toString(),end_exclusive:"1000",items:[]};},{server:1,channel:"9",context:"03".repeat(32)},()=>true);
- assert.equal(calls,16);assert.equal(result?.next,"16");assert.equal(result?.end,"1000");
- let current=true;assert.equal(await readNativeOriginals(async()=>{current=false;return{};},{server:1,channel:"9",context:"03".repeat(32)},()=>current),null);
+test("native tail rejects a partial window and discards a replaced view's late response",async()=>{
+ const target = {server:1,channel:"9",context:"03".repeat(32)};
+ await assert.rejects(readNativeOriginals(async()=>({
+   backend:"text-v2",scope:"own-saved-originals",next:"999",end_exclusive:"1000",items:[],
+ }),target,()=>true));
+ let current=true;assert.equal(await readNativeOriginals(async()=>{current=false;return{};},target,()=>current),null);
 });
 
 test("a live received projection binds its action and remains within the native view limit", () => {
@@ -234,16 +242,16 @@ test("message presentation accepts canonical signed metadata and preserves revie
 test("opening a long outbox reads its newest saved message and can revisit older pages", async () => {
   const starts: number[] = [];
   const read = async (_command: string, args: Record<string, unknown>) => {
-    const start = Number(args.start), next = Math.min(300, start + 8);
+    const start = args.latest === true ? 292 : Number(args.start), next = Math.min(300, start + 8);
     starts.push(start);
     return {backend:"text-v2",scope:"own-saved-originals",next:String(next),end_exclusive:"300",
       items: Array.from({length:next-start}, (_,i) => ({ ...item, ordinal:String(start+i), action:(start+i).toString(16).padStart(64,"0") })) };
   };
   const target = {server:1,channel:item.channel,context:"03".repeat(32)};
-  const tail = await readNativeOriginals(read, target, () => true, null, true);
+  const tail = await readNativeOriginals(read, target, () => true);
   assert.equal(tail?.items.at(-1)?.ordinal,"299");
-  assert.equal(starts.length,16);
-  const older = await readNativeOriginals(read, target, () => true, {next:"52",end:"300"});
+  assert.deepEqual(starts,[292]);
+  const older = await readNativeOriginals(read, target, () => true, {next:"284",end:"300"});
   assert.equal(older?.next,tail?.start);
 });
 

@@ -1,6 +1,6 @@
 # Releasing Mewtual
 
-On `release/chat-v2-alpha.23`, the release workflow prepares a draft
+On `release/chat-v2-alpha.24`, the release workflow prepares a draft
 of **Mewtual Chat V2 Preview** for Windows and Linux with Snow 0.10.2.
 It retains the Alpha 21 preview's application identity and vault path.
 Review the draft by release ID after the workflow passes. It has three

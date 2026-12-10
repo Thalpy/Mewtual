@@ -228,7 +228,7 @@
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
-  import { extendNativeCreateWindow, mergeNativeOriginalWindow, nativeInboxEntries, readNativeOriginalPage } from "./native-text-history";
+  import { extendNativeCreateWindow, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, nativeInboxEntries, readNativeOriginalPage } from "./native-text-history";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
   } from "./window-close";
@@ -7551,7 +7551,10 @@
       createFinished: (intent, action) => {
         if (session !== uiStateLoadGeneration || uiSessionRetired) return;
         if (nativeWritingToken === intent.token) nativeWritingToken = null;
-        nativeChatPane?.finishEcho(intent.token, action);
+        if (!action) nativeChatPane?.finishEcho(intent.token, null);
+      },
+      createSaved: (intent, action) => {
+        if (current()) nativeChatPane?.finishEcho(intent.token, action);
       },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
@@ -7648,7 +7651,7 @@
         if (firstAttemptsOnly && !freshNativeCreateReady(intent)) continue;
         // The prompt wake pays for one first attempt. Even a failed seal or
         // ambiguous invoke must fall back to the ordinary bounded retry timer.
-        nativeComposer.takeAttempt(intent.token);
+        const alreadySealed = nativeComposer.takeAttempt(intent.token);
         attempts++;
         const view = viewGeneration;
         try {
@@ -7663,7 +7666,9 @@
           else {
             // Only the original press can retire its captured draft. An older
             // v4 vault may legitimately hold an independent draft with identical text.
-            const result = await nativeTextDriver(session, undefined, firstAttemptsOnly).retry(intent);
+            const driver = nativeTextDriver(session, undefined, firstAttemptsOnly);
+            const result = alreadySealed && intent.kind === "create"
+              ? await driver.dispatchSealedCreate(intent) : await driver.retry(intent);
             if (firstAttemptsOnly && intent.kind === "create" && result?.disposition === "saved-local") {
               saved = { view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
                 action: result.action, ordinal: result.ordinal };
@@ -7701,7 +7706,7 @@
     nativeHistoryLoading=true;nativeHistoryError=null;
     const start = BigInt(nativeCursor?.start ?? "0");
     const cursor = earlier && nativeCursor
-      ? {next: String(start > 128n ? start - 128n : 0n), end: nativeCursor.end}
+      ? {next: String(start > NATIVE_ORIGINAL_PAGE_SIZE ? start - NATIVE_ORIGINAL_PAGE_SIZE : 0n), end: nativeCursor.end}
       : append ? nativeCursor : null;
     try {
       const readPage = async (_command: string, args: Record<string, unknown>) => {
@@ -7727,14 +7732,15 @@
         }
         revision = ++nativeHistoryRevision;
       }
-      const result = await readNativeOriginals(readPage, target, current, cursor, !cursor);
+      const result = await readNativeOriginals(readPage, target, current, cursor);
       if(!result || !current())return;
       const previous = (append || earlier) && nativeCursor ? {...nativeCursor, items: nativeOriginals} : null;
       installWindow(mergeNativeOriginalWindow(previous, result, earlier), previous !== null);
-      const recent = result.items.filter(row => row.body.kind === "create").slice(-8).reverse();
-      for (const row of recent) {
-        if (!current() || Object.values(nativeTextIntents).some(freshNativeCreateReady)) break;
-        await selectNativeOwnMessage(target, row.action, current);
+      // The viewport selects the other originals as they become visible.
+      // A pending first send gets the next turn after the page.
+      const newest = result.items.findLast(row => row.body.kind === "create");
+      if (newest && !cursor && !Object.values(nativeTextIntents).some(freshNativeCreateReady)) {
+        await selectNativeOwnMessage(target, newest.action, current);
       }
     }catch(failure){if(current()){
       nativeFailedDirection = earlier ? "earlier" : append ? "forward" : "latest";
@@ -8018,7 +8024,22 @@
       };
       const target = { server, channel, context };
       const page = !base || previous.more
-        ? await readNativeReceivedArchive(invokePage, target, current, previous.after)
+        ? await readNativeReceivedArchive(invokePage, target, current, previous.after, (action, item) => {
+          const visible = nativeArchive;
+          if (!current() || !visible || changed.has(action)) return;
+          // Each body has cleared its native publication guard. Publish it
+          // now and retire any older live result for the same action. The
+          // page cursor advances only after the full bounded page settles.
+          nativeReceivedReads.delete(action);
+          if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
+            nativeReceived = updateNativeReceived(nativeReceived, action, null);
+          }
+          nativeArchive = {
+            ...visible,
+            items: updateNativeReceived(visible.items, action, item),
+            reviewed: updateNativeReceived(visible.reviewed, action, null),
+          };
+        })
         : null;
       if (!current()) return;
       let reviewed: Awaited<ReturnType<typeof readNativeReviewedArchive>> = null;

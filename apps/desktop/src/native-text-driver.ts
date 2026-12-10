@@ -23,6 +23,8 @@ export type NativeTextDriverDependencies = {
   createSealFailed?(intent: NativeTextCreateIntent): void;
   /** Renderer feedback only. An ambiguous reply cannot identify a saved row. */
   createFinished?(intent: NativeTextCreateIntent, action: string | null): void;
+  /** The exact native receipt proves local durability before retry cleanup. */
+  createSaved?(intent: NativeTextCreateIntent, action: string): void;
   token(): string;
   invoke: (command: "found_server" | "send_message" | "edit_message" | "delete_message" | "decide_native_chat_held_post", args: Record<string, unknown>) => Promise<unknown>;
 };
@@ -76,18 +78,18 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
       retiring.delete(intent.token);
     }
   }
-  async function dispatch(intent: ActionIntent) {
+  async function dispatch(intent: ActionIntent, alreadySealed = false) {
     let result: Awaited<ReturnType<typeof persistAndDispatch>> | undefined;
     try {
-      result = await persistAndDispatch(intent);
+      result = await persistAndDispatch(intent, alreadySealed);
       return result;
     } finally {
       if (intent.kind === "create" && result?.disposition !== "queued")
         deps.createFinished?.(intent, result?.disposition === "saved-local" ? result.action : null);
     }
   }
-  async function persistAndDispatch(intent: ActionIntent): Promise<NativeSavedMessage | { disposition: "uncertain" | "queued" } | null> {
-    if (!await prepare(intent) || !ready(intent)) return null;
+  async function persistAndDispatch(intent: ActionIntent, alreadySealed: boolean): Promise<NativeSavedMessage | { disposition: "uncertain" | "queued" } | null> {
+    if ((!alreadySealed && !await prepare(intent)) || !ready(intent)) return null;
     if (intent.kind === "create" && deps.deferCreate?.(intent)) return { disposition: "queued" };
     const common = { server: intent.server, channel: intent.channel, expectedContext: intent.expectedContext, retryToken: intent.token };
     const mutation = intent.kind === "create" ? null : { messageId: intent.messageId, expectedRevision: intent.expectedRevision };
@@ -103,6 +105,7 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
     if (response.disposition !== "saved-local" || typeof response.message_id !== "string" || !/^[0-9a-f]{64}$/.test(response.message_id) || !decimal(response.ordinal)) {
       throw new Error("The message reply could not be confirmed. Retry the same message.");
     }
+    if (intent.kind === "create") deps.createSaved?.(intent, response.message_id);
     const cleanupPending = await complete(intent);
     return deps.current() ? { disposition: "saved-local", action: response.message_id, ordinal: response.ordinal, cleanupPending } : null;
   }
@@ -165,6 +168,11 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
       const original = deps.read()[intent.token];
       if (!deps.current() || !original || !same(original, intent)) return null;
       return dispatch(intent);
+    },
+    /** Only a first dispatch deferred after a successful seal in this mount
+     * can reuse that write. ready() checks that the exact intent still owns it. */
+    dispatchSealedCreate(intent: NativeTextCreateIntent) {
+      return dispatch(intent, true);
     },
     async decideReview(settings: NativeReviewSettings) {
       if (!deps.current()) return null;

@@ -13,14 +13,24 @@ receipt identifies the real action, whose selected revision supplies its text,
 message controls and delivery tick.
 If a history read already owns the native operation, the open view starts the
 first send as soon as that read finishes. Earlier Creates in the same conversation
-keep their order. An uncertain reply, failed save or restart uses the regular
+keep their order. That first dispatch reuses the successful seal from this
+mount. An uncertain reply, failed save or restart uses the regular
 retry schedule with the original token.
 
 When a save adds exactly one Create to the open conversation’s loaded tail, the
 desktop reads the appended ordinal and selects its current revision. Earlier text
 stays visible. A previously pending tick is rechecked when its row comes into
 view. A gap, concurrent mutation or changed view uses the normal history read.
-The save receipt itself supplies no evidence of peer delivery.
+The exact save receipt confirms the provisional row while the renderer
+retires its sealed retry request. The receipt supplies no evidence of peer delivery.
+
+Opening the conversation reads one page of up to eight saved originals directly
+from the authenticated outbox tail. The newest Create gets an immediate
+selected-revision read when the send queue is idle. Other rows resolve their
+current revision as they enter the viewport. Earlier and later pages use the
+fixed end of the selected window and release the read lane between requests.
+Received archive rows appear as their individual guarded reads succeed. The
+archive cursor advances only after the full batch is checked.
 
 ## Chat V2 connection bootstrap
 

@@ -186,6 +186,53 @@ fn member_history_keeps_settled_originals_and_a_fixed_prefix_across_appends_and_
 }
 
 #[test]
+fn member_history_tail_reads_the_selected_end_and_keeps_earlier_ranges_addressable() {
+    let mut fx = Fixture::new(189);
+    let mut owner = fx.open();
+    let empty = owner
+        .history_tail(&KEY, 2, fx.pay(MEMBER_OUTBOX_HISTORY_FEE))
+        .unwrap();
+    assert_eq!((empty.next(), empty.end_exclusive()), (0, 0));
+    assert!(empty.items().is_empty());
+    drop(empty);
+
+    for n in 1..=4 {
+        let action = fx.sign(&format!("message {n}"), n);
+        (owner, _) = fx.save(owner, token(n), action, admission(0xa1));
+    }
+    let tail = owner
+        .history_tail(&KEY, 2, fx.pay(MEMBER_OUTBOX_HISTORY_FEE))
+        .unwrap();
+    assert_eq!((tail.next(), tail.end_exclusive()), (4, 4));
+    assert_eq!(
+        tail.items()
+            .iter()
+            .map(|item| item.receipt().ordinal)
+            .collect::<Vec<_>>(),
+        [2, 3]
+    );
+    let end = tail.end_exclusive();
+    drop(tail);
+    let action = fx.sign("newer than both ranges", 5);
+    let (owner, _) = fx.save(owner, token(5), action, admission(0xa1));
+    let older = owner
+        .history_page(&KEY, 0, Some(end), 2, fx.pay(MEMBER_OUTBOX_HISTORY_FEE))
+        .unwrap();
+    assert_eq!((older.next(), older.end_exclusive()), (2, 4));
+    assert_eq!(
+        older
+            .items()
+            .iter()
+            .map(|item| item.receipt().ordinal)
+            .collect::<Vec<_>>(),
+        [0, 1]
+    );
+    assert!(owner
+        .history_tail(&KEY, 0, fx.pay(MEMBER_OUTBOX_HISTORY_FEE))
+        .is_err());
+}
+
+#[test]
 fn member_history_range_and_terminal_empty_boundaries_are_strict() {
     let mut fx = Fixture::new(182);
     let owner = fx.open();
