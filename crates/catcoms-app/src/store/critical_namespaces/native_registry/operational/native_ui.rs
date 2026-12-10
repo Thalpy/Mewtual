@@ -61,6 +61,14 @@ impl NativeUiInvocationBudget {
             catcoms_sync::workspace_wiki::MAX_PAGE_BYTES + INVOCATION_BYTES,
         )
     }
+    /// Covers the deserialized profile plus temporary image decoding before the
+    /// selected store acquires its separate signing and persistence credit.
+    pub fn prepare_profile_input(&self) -> Result<impl Send + Sync + use<>, AppError> {
+        Fee::reserve(
+            &self.pool,
+            2 * catcoms_replication::member_profile::MAX_RECORD,
+        )
+    }
     pub fn prepare_studio_input(&self, media: bool) -> Result<impl Send + Sync + use<>, AppError> {
         let bytes = if media {
             STUDIO_MEDIA_BYTES

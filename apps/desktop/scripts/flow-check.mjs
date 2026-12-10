@@ -741,7 +741,7 @@ try {
     }
   } else if (process.env.FLOW_SCENARIO === "native-settings") {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=profile");
     await cdp.waitReady();
     const result = await cdp.eval(`(async () => {
       const find = async (read, label) => {
@@ -773,14 +773,52 @@ try {
       const close = name => click('[aria-label="' + name + '"][role="dialog"] .stx-esc');
       const button = (panel, title) => [...panel.querySelectorAll("button")].find(b => b.textContent.trim() === title);
       await click('.you-panel');
-      const account = await find(() => dialog("Settings"), "personal settings dialog");
-      const personal = account.querySelector("h1")?.textContent;
-      await edit("Your display name", "Captain Rowan");
-      await close("Settings");
-      const who = document.querySelector(".you-panel .nm")?.textContent;
+      const account = await find(() => document.querySelector(".profile-workspace .profile-tab"), "server profile editor");
+      if (dialog("Settings")) throw Error("Avatar opened global settings");
+      const personal = document.querySelector(".profile-workspace")?.previousElementSibling?.textContent;
+      const field = account.querySelector('input[placeholder="display name"]');
+      if (field.value !== "Rowan" || document.querySelector(".you-panel .nm")?.textContent.trim() !== "Private Rowan") throw Error("Private alias entered the public draft");
+      const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+      const imageFiles = () => {
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([Uint8Array.from(atob(gif), c => c.charCodeAt(0))],"avatar.gif",{type:"image/gif"}));
+        return transfer.files;
+      };
+      // A late read from a replaced file must not replace the new avatar.
+      const slowFile = new File([Uint8Array.from(atob(gif), c => c.charCodeAt(0))],"slow.gif",{type:"image/gif"});
+      let release;
+      const originalBytes = slowFile.arrayBuffer.bind(slowFile);
+      slowFile.arrayBuffer = () => new Promise(resolve => {release = async () => resolve(await originalBytes());});
+      const delayed = new DataTransfer(); delayed.items.add(slowFile);
+      const avatarInput = account.querySelector('input[type="file"]');
+      avatarInput.files = delayed.files; avatarInput.dispatchEvent(new Event("change",{bubbles:true}));
+      for (const input of account.querySelectorAll('input[type="file"]')) {
+        input.files = imageFiles(); input.dispatchEvent(new Event("change",{bubbles:true}));
+      }
+      await find(() => account.querySelector(".banner-preview") && account.querySelector("img.avatar"),"avatar and banner previews");
+      button(account,"Save profile").click();
+      await find(() => document.querySelector(".you-panel img") && document.querySelector(".you-panel .nm")?.textContent.trim() === "Rowan","image-only save kept alias private");
+      const clearAvatar = avatarInput.closest(".avatar-row").querySelector("button");
+      clearAvatar.click();
+      await release(); await new Promise(resolve=>setTimeout(resolve,0));
+      if (account.querySelector(".avatar-row img.avatar")) throw Error("A stale image read restored a removed avatar");
+      const reopenedAvatar = account.querySelector('input[type="file"]');
+      reopenedAvatar.files = imageFiles(); reopenedAvatar.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => account.querySelector(".avatar-row img.avatar"),"chosen avatar");
+      field.value = "Captain Rowan"; field.dispatchEvent(new Event("input",{bubbles:true}));
+      const bio = account.querySelector("textarea"); bio.value = "Roll for snacks."; bio.dispatchEvent(new Event("input",{bubbles:true}));
+      const selectTab = name => [...account.querySelectorAll('[role="tab"]')].find(b => b.textContent.trim() === name).click();
+      selectTab("Name style"); selectTab("Arrival"); selectTab("Identity");
+      button(account,"Save profile").click();
+      const who = await find(() => document.querySelector(".you-panel .nm")?.textContent.trim() === "Captain Rowan" && "Captain Rowan","saved avatar panel name");
+      await click('.member-row.is-you .member-link');
+      const card = await find(() => dialog("Server profile"),"member profile card");
+      if (card.querySelector(".pc-desc")?.textContent !== "Roll for snacks.") throw Error("Saved member bio was lost");
+      button(card,"Edit your profile").click();
+      const savedPersonal = document.querySelector('.profile-workspace input[placeholder="display name"]').value;
+      await click(".surface-bar button:first-child");
+      await find(() => document.querySelector(".own-message .gutter-avatar img") && [...document.querySelectorAll(".author strong")].some(el => el.textContent.trim() === "Ember"), "own avatar and verified remote profile in chat");
       await click('.you-panel');
-      const savedPersonal = dialog("Settings").querySelector('input[aria-label="Your display name"]').value;
-      await close("Settings");
       const wrench = '.server-head [aria-label="Server settings"]';
       await click(wrench);
       const server = await find(() => dialog("Server settings"), "server settings dialog");
@@ -809,7 +847,7 @@ try {
       bridge.invoke = async (command, args, options) => {
         if (command === "get_message_page" && args?.receivedAction === live && args.expectedContext === context) {
           reads++;
-          return { backend:"text-v2", scope:"received-live", item: { action:live, text:"Hi @[Rowan]", certainty:"proven",
+          return { backend:"text-v2", scope:"received-live", item: { action:live, text:"Hi @[Captain Rowan]", certainty:"proven",
             presentation:{signer:"d2".repeat(32), presented_ms:"1787227200000", reply_to:null} } };
         }
         return base(command,args,options);
@@ -817,7 +855,7 @@ try {
       try {
         const event = {event:"chat-v2-live-create", payload:{server:1,context,channel:"1",action:live}};
         await base("plugin:event|emit", event);
-        await find(() => chimes === 3, "three-note mention cue through the original admission name");
+        await find(() => chimes === 3, "three-note mention cue through the published profile name");
         await base("plugin:event|emit", event);
       } finally {
         AudioContext.prototype.createOscillator = oscillator;
@@ -834,7 +872,7 @@ try {
       return {personal, who, savedPersonal, overview, savedServer, override, coldLabel, coldOverride, reads, chimes};
     })()`);
     failed |= !assertEqual("V2 settings open, save, reopen and follow the selected server", result, {
-      personal: "My Profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
+      personal: "Your profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
       savedServer: "Pocket Lantern", override: "off", coldLabel: "Pocket Lantern", coldOverride: "off", reads: 1, chimes: 3,
     });
   } else if (process.env.FLOW_SCENARIO === "native-studio") {

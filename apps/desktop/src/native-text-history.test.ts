@@ -35,6 +35,8 @@ test("native Inbox matches current scoped replies and bracketed mentions after m
   const echo = {...mention,action:own.action};
   assert.deepEqual(nativeInboxEntries([own],[archived,edit,reply,mention,echo,received("a4","Rowan",null,"15")],"Rowan"),
     [{message:mention,mention:true,reply:false},{message:reply,mention:false,reply:true}]);
+  const renamed = received("a4","Hi @[Captain Rowan]",null,"11");
+  assert.deepEqual(nativeInboxEntries([own],[mention,renamed,received("a5","Hi @[private]",null,"12")],["Rowan","Captain Rowan"]).map(entry=>entry.message),[renamed,mention]);
   assert.deepEqual(nativeInboxEntries([], [reply], "Rowan"), []);
   assert.deepEqual(nativeInboxEntries([own], [], "Rowan"), []);
 });

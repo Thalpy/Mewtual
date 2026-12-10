@@ -12,6 +12,7 @@ use catcoms_wire::{Decoder, Encoder};
 use zeroize::Zeroizing;
 
 mod files;
+mod profiles;
 mod studio;
 pub use files::{
     NativeFileRequest, NativeFileResult, NativeMissingFileChunk, NativeUploadOrigin,
@@ -33,6 +34,9 @@ const MAX_RECORD: usize = 1024 * 1024;
 /// must be performed through the selected native member runtime.
 #[derive(Clone, Copy)]
 pub enum NativeWikiAction<'a> {
+    Profiles,
+    Profile([u8; 32]),
+    SetProfile(&'a catcoms_replication::member_profile::ProfileContent),
     /// Vault-local restart hints, reachable only from the native discovery worker.
     PeerRoutes(&'a catcoms_net::MemberDiscovery),
     /// Background sender only. No renderer command accepts this action.
@@ -211,6 +215,7 @@ pub(in crate::store) struct WikiRequest<'a> {
 /// resolves the original window. A mounted-store close or a retired membership
 /// invalidates even an already rendered reply waiting on its window.
 pub struct NativeWikiReply {
+    profile_slot: Option<u8>,
     network: Option<catcoms_sync::workspace_wiki::FounderWikiPacket>,
     json: String,
     read: Option<WikiRead>,
@@ -376,6 +381,11 @@ impl WikiRead {
     }
 }
 impl NativeWikiReply {
+    /// A local scheduling hint for a committed profile change. Export rechecks
+    /// the current occupant and membership; the slot itself grants no access.
+    pub fn changed_profile_slot(&self) -> Option<u8> {
+        self.profile_slot
+    }
     /// Borrow ciphertext under its original ledger payment. The network lane
     /// must independently recheck its governing scope at physical submission.
     pub fn founder_packet(&self) -> Option<&catcoms_sync::workspace_wiki::FounderWikiPacket> {
@@ -483,6 +493,7 @@ impl<'a> NativeWikiAction<'a> {
             | Self::Read { .. }
             | Self::Manage(..)
             | Self::Save { .. } => WorkspaceDocument::Wiki,
+            Self::Profiles | Self::Profile(_) | Self::SetProfile(_) => WorkspaceDocument::Profiles,
             Self::Files | Self::File(_) => WorkspaceDocument::Files,
             Self::Announcements | Self::Announcement(..) => WorkspaceDocument::Announcements,
             _ => WorkspaceDocument::Calendar,
@@ -569,6 +580,7 @@ impl<'a> NativeWikiAction<'a> {
         let saved = save(&mut replica.doc, edit)?;
         Ok((
             NativeWikiReply {
+                profile_slot: None,
                 network: saved.network,
                 json: if target_receipt {
                     serde_json::json!({"proposed":saved.proposed,"target":saved.body_target})
@@ -592,6 +604,7 @@ impl<'a> NativeWikiAction<'a> {
 /// neither belongs in the filename. A same-key rejoin has a different Admission.
 #[derive(Clone)]
 pub(in crate::store) struct WikiBinding {
+    members: Vec<([u8; 32], [u8; 32])>,
     founder: bool,
     admission: [u8; 32],
     authority: [u8; 32],
@@ -619,7 +632,9 @@ impl WikiBinding {
 
     pub(in crate::store) fn for_document(mut self, kind: WorkspaceDocument) -> Self {
         self.kind = kind;
-        if kind == WorkspaceDocument::Files {
+        if kind == WorkspaceDocument::Profiles {
+            self.id = blake3::derive_key("mewtual/workspace/profiles/member/v1", &self.id);
+        } else if kind == WorkspaceDocument::Files {
             self.id = blake3::derive_key("mewtual/workspace/file-index/member/v1", &self.id);
         } else if kind == WorkspaceDocument::Announcements {
             self.id = blake3::derive_key("mewtual/workspace/announcements/member/v1", &self.id);
@@ -630,6 +645,7 @@ impl WikiBinding {
     }
     fn format(&self) -> &'static [u8] {
         match self.kind {
+            WorkspaceDocument::Profiles => b"mewtual/workspace/profiles/v1",
             WorkspaceDocument::Files => b"mewtual/workspace/file-index/v1",
             WorkspaceDocument::Wiki => FORMAT,
             WorkspaceDocument::Announcements => b"mewtual/workspace/announcements/v1",
@@ -651,6 +667,7 @@ impl WikiBinding {
             .update(signer)
             .update(group);
         Ok(Self {
+            members: vec![(*admission, *signer)],
             founder: false,
             admission: *admission,
             authority: *signer,
@@ -1008,6 +1025,9 @@ impl ServerStore {
             caller,
             now,
         } = request;
+        if binding.kind == WorkspaceDocument::Profiles {
+            return self.run_profile(binding, require, request, rng, issue);
+        }
         if let NativeWikiAction::PeerRoutes(config) = action {
             let pool = &self
                 .governance_layout_policy
@@ -1023,6 +1043,7 @@ impl ServerStore {
             )?;
             self.sync_peer_routes(binding, config, now, rng, &mut require)?;
             return Ok(NativeWikiReply {
+                profile_slot: None,
                 network: None,
                 json: String::new(),
                 read: None,
@@ -1068,6 +1089,7 @@ impl ServerStore {
             };
             require()?;
             return Ok(NativeWikiReply {
+                profile_slot: None,
                 network: None,
                 json: changed.to_string(),
                 read: None,
@@ -1108,6 +1130,7 @@ impl ServerStore {
                     rng,
                 )?;
                 Ok(NativeWikiReply {
+                    profile_slot: None,
                     network: saved.network,
                     json: String::new(),
                     read: None,
@@ -1178,6 +1201,7 @@ impl ServerStore {
                 return Err(AppError::ChatV2RegistryBusy);
             }
             return Ok(NativeWikiReply {
+                profile_slot: None,
                 network: None,
                 json: String::new(),
                 read: None,
@@ -1332,6 +1356,7 @@ impl ServerStore {
         let path = self.dir.join(format!(
             "workspace-{}-{}.bin",
             match binding.kind {
+                WorkspaceDocument::Profiles => "profiles",
                 WorkspaceDocument::Files => "files",
                 WorkspaceDocument::Wiki => "wiki",
                 WorkspaceDocument::Announcements => "announcements",
@@ -1380,6 +1405,7 @@ impl ServerStore {
         };
         require()?;
         Ok(NativeWikiReply {
+            profile_slot: None,
             network: None,
             json: String::new(),
             read: Some(WikiRead {

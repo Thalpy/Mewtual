@@ -1,5 +1,16 @@
 # Mewtual; Handover
 
+## V2 server profiles
+
+The bottom-left avatar opens the per-server profile editor. Save keeps the full
+profile in the selected vault and queues it for current peers. Any current member
+holding the signed revision can relay it while its author or founder is offline.
+A solo member can edit and save before inviting anyone. An older private sidebar alias remains local. The initial shared draft uses
+the original admission name. Peers need a profile-capable build
+to display the new records. A damaged media bank does not hold up other profiles.
+A verified peer copy can repair it, and a solo member can save a replacement
+using the previous revision number retained in the authenticated directory.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange

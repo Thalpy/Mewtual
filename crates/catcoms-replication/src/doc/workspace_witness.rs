@@ -47,8 +47,9 @@ pub struct WitnessedWorkspaceEdit {
     original: AuthenticatedEdit,
     certificate: SignedOp,
 }
-fn tags(kind: WorkspaceDocument) -> (&'static str, &'static str) {
-    match kind {
+fn tags(kind: WorkspaceDocument) -> Option<(&'static str, &'static str)> {
+    Some(match kind {
+        WorkspaceDocument::Profiles => return None,
         WorkspaceDocument::Calendar => (member_calendar::PREFIX, "mewtual/member-event/witness/1/"),
         WorkspaceDocument::Announcements => (member_reaction::PREFIX, member_reaction::WITNESS),
         WorkspaceDocument::Files => ("mewtual/file-add/1/", "mewtual/file-add/witness/1/"),
@@ -56,7 +57,7 @@ fn tags(kind: WorkspaceDocument) -> (&'static str, &'static str) {
             "mewtual/member-wiki/body/1/",
             "mewtual/member-wiki/witness/1/",
         ),
-    }
+    })
 }
 /// Exchange the paid future receipt allowance for the actual record when its
 /// signed hash appears. This scans only the verified, bounded vault journal.
@@ -67,7 +68,7 @@ pub(super) fn reserve_receipt(
     encoded_len: usize,
     pending: &mut std::collections::BTreeMap<[u8; 32], usize>,
 ) -> Result<(), ReplError> {
-    let (raw, witness) = tags(kind);
+    let (raw, witness) = tags(kind).ok_or(ReplError::Malformed)?;
     let tag = change.message().map(String::as_str).unwrap_or("");
     // Release the separately funded clock only for the exact review proposal.
     let clock_key = |id: &[u8; 32]| blake3::derive_key("mewtual/wiki/reserved-clock/v1", id);
@@ -104,6 +105,7 @@ impl WitnessedWorkspaceEdit {
         let hash = original.op().hash();
         let domain = match kind {
             WorkspaceDocument::Files => "mewtual/file-add/witness-actor/v1",
+            WorkspaceDocument::Profiles => return Err(ReplError::Malformed),
             WorkspaceDocument::Calendar => "mewtual/member-event/witness-actor/v1",
             WorkspaceDocument::Wiki => "mewtual/member-wiki/witness-actor/v1",
             WorkspaceDocument::Announcements => "mewtual/member-reaction/witness-actor/v1",
@@ -114,7 +116,7 @@ impl WitnessedWorkspaceEdit {
             AutoCommit::new().with_actor(ActorId::from(actor.finalize().as_bytes().as_slice()));
         doc.put(ROOT, "original", ScalarValue::Bytes(original.op().encode()))
             .map_err(|_| ReplError::Malformed)?;
-        let (_, prefix) = tags(kind);
+        let (_, prefix) = tags(kind).ok_or(ReplError::Malformed)?;
         doc.commit_with(
             CommitOptions::default()
                 .with_message(format!("{prefix}{}", blake3::Hash::from(hash).to_hex())),
@@ -135,7 +137,7 @@ impl WitnessedWorkspaceEdit {
         })
     }
     pub fn recognize(op: &SignedOp) -> bool {
-        let Some((_, prefix)) = WorkspaceDocument::from_doc_type(op.doc_type).map(tags) else {
+        let Some((_, prefix)) = WorkspaceDocument::from_doc_type(op.doc_type).and_then(tags) else {
             return false;
         };
         op.delta.len() <= 256 * 1024

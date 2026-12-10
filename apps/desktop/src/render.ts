@@ -90,7 +90,7 @@ const emoji: TokenizerAndRendererExtension = {
 // `@[Name]` → a member mention. The bracket form is self-contained (handles names with spaces and
 // needs no member list in the renderer); the composer's @-autocomplete inserts it. Renders as a
 // highlighted `@Name` chip, with an extra `mention-me` class when it names the local member.
-let selfMentionName = "";
+let selfMentionName: string | readonly string[] = "";
 const mention: TokenizerAndRendererExtension = {
   name: "mention",
   level: "inline",
@@ -317,7 +317,7 @@ const nativeText = new Marked({
 });
 
 /** Inline desktop chat formatting for a selected V2 message body. */
-export function renderNativeMessage(text: string, me = ""): string {
+export function renderNativeMessage(text: string, me: string | readonly string[] = ""): string {
   selfMentionName = me;
   const value = text ?? "";
   // Four maximum per-character effects still expand to hundreds of DOM nodes.

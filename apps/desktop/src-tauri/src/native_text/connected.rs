@@ -479,6 +479,7 @@ impl Source {
                     catcoms_replication::WorkspaceDocument::Calendar => "events",
                     catcoms_replication::WorkspaceDocument::Announcements => "announcements",
                     catcoms_replication::WorkspaceDocument::Files => "files",
+                    catcoms_replication::WorkspaceDocument::Profiles => "profiles",
                 }}),
             );
         }

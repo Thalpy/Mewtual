@@ -1,5 +1,15 @@
 # Mewtual; Interfaces & Hooks Schema
 
+## Native server profiles
+
+The main window opens the selected server’s profile editor from its sidebar avatar.
+Both commands take the mounted server and expected context. `get_native_server_profile`
+returns an admission-to-version map, or the current signed profile for one admission.
+`set_native_server_profile` takes only presentation fields and returns the durable
+local record. The selected device supplies the author. A received ordinary chat
+projection may include `author_admission` alongside its full signer. Reviewed
+history and older projections can omit it.
+
 ## Desktop V2 settings and notification hints
 
 The unlocked native roster includes `ownSigner`, the local admission's public

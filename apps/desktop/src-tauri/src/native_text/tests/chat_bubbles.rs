@@ -948,6 +948,173 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_server_profiles_cold_solo_save_after_its_only_media_bank_is_lost() {
+    fn first_bank(path: &Path, depth: u8) -> Option<std::path::PathBuf> {
+        assert!(depth < 12, "bounded isolated fixture tree");
+        std::fs::read_dir(path).unwrap().find_map(|entry| {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                first_bank(&entry.path(), depth + 1)
+            } else {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.starts_with("workspace-profiles-") && name.ends_with(".slot-0-1"))
+                    .then(|| entry.path())
+            }
+        })
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    // The normal first-launch path creates the vault itself.
+    let path = &root.path().join("solo");
+    let mut d = Desktop::unlock(path, None).await;
+    let found = found_request(&d.window, 1, "Solo");
+    run(&d.queue).await;
+    d.row = found_value(found.await.unwrap());
+    let row = d.row.clone();
+    let mut profile = json!({"name":"Meower","color":"#4488ff","font":"system","effect":"none",
+        "description":"First","bubble":"","avatar":"","banner":""});
+    let old = d
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    let get = json!({"admission":old["admission"]});
+    d.close().await;
+    // Damage just the media in our closed, isolated fixture, preserving its authenticated index.
+    std::fs::write(first_bank(path, 0).unwrap(), b"lost media").unwrap();
+    let d = Desktop::reopen(path, None, &row).await;
+    assert_eq!(
+        d.member_command("get_native_server_profile", membership::BUSY, get.clone())
+            .await,
+        Value::Null
+    );
+    profile["description"] = json!("New bio");
+    let saved = d
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_ne!(saved["version"], old["version"]);
+    assert_eq!(saved["profile"], profile);
+    d.close().await;
+    let d = Desktop::reopen(path, None, &row).await;
+    assert_eq!(
+        d.member_command("get_native_server_profile", membership::BUSY, get)
+            .await,
+        saved
+    );
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Server profiles";
+    let founder_path = root.path().join("founder");
+    let mut founder = Desktop::unlock(&founder_path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let profile = json!({"name":"Meower","color":"#4488ff","font":"system","effect":"none",
+        "description":"Founder bio","bubble":"","avatar":"","banner":""});
+    assert_eq!(
+        founder
+            .member_command("get_native_server_profile", membership::BUSY, json!({}))
+            .await,
+        json!({})
+    );
+    let solo = founder
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_eq!(solo["profile"], profile);
+    let founder_row = founder.row.clone();
+    founder.close().await;
+    let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    assert_eq!(
+        founder
+            .member_command(
+                "get_native_server_profile",
+                membership::BUSY,
+                json!({"admission":solo["admission"]})
+            )
+            .await,
+        solo
+    );
+    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
+    let reader = governing::join_desktop(&founder, &root.path().join("reader"), group).await;
+    member
+        .await_epoch("profile writer sees the reader", 2)
+        .await;
+    reader
+        .await_epoch("profile reader sees the writer", 2)
+        .await;
+    reader.connect_once(&member.share().await).await;
+    founder.close().await;
+    // The founder is offline. A solo edit, including media, is readable locally
+    // immediately and converges to the author's latest signed revision on the other member.
+    let mut profile = json!({"name":"Rowan","color":"#4488ff","font":"system","effect":"none",
+        "description":"First bio","bubble":"","avatar":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==","banner":""});
+    let first = member
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    profile["description"] = json!("Latest bio");
+    let latest = member
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_ne!(first["version"], latest["version"]);
+    assert_eq!(latest["profile"], profile);
+    let query = json!({"admission":latest["admission"]});
+    timeout(Duration::from_secs(120), async {
+        loop {
+            let remote = reader
+                .member_command("get_native_server_profile", membership::BUSY, query.clone())
+                .await;
+            if remote == latest {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(400)).await;
+        }
+    })
+    .await
+    .expect("current members receive the full signed profile without founder or manual sync");
+    member.close().await;
+    let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    reader.connect_once(&founder.share().await).await;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let relayed = founder
+                .member_command("get_native_server_profile", membership::BUSY, query.clone())
+                .await;
+            if relayed == latest {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("a current holder forwards the writer's last profile after the writer goes offline");
+    reader.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_studio_two_members_share_new_score_without_founder_and_reopen() {
     let root = tempfile::tempdir().unwrap();
     let group = "Studio member collaboration";

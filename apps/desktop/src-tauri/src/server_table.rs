@@ -112,6 +112,8 @@ pub(super) struct NativeMemberWork {
     pub(super) founder_workspace_contacts:
         Arc<std::sync::Mutex<Option<catcoms_app::store::NativeTextFounderArchivePeers>>>,
     pub(super) workspace_wake: tokio::sync::Notify,
+    /// One bit per durable profile slot. Every edit to the same slot coalesces.
+    pub(super) profile_changes: std::sync::atomic::AtomicU64,
     /// Coalesced first mutual confirmations on this row. A local save only
     /// wakes its journal tail. A new reader can also need earlier revisions.
     pub(super) workspace_peer_replay: AtomicBool,
@@ -193,6 +195,13 @@ impl NativeMemberWork {
         self.workspace_wake.notify_one();
     }
 
+    pub(super) fn wake_profile(&self, slot: u8) {
+        if let Some(bit) = 1u64.checked_shl(u32::from(slot)) {
+            self.profile_changes
+                .fetch_or(bit, std::sync::atomic::Ordering::Release);
+            self.workspace_wake.notify_one();
+        }
+    }
     pub(super) fn wake_workspace_tail(&self) {
         self.workspace_mutation
             .store(true, std::sync::atomic::Ordering::Release);
@@ -206,6 +215,7 @@ impl NativeMemberWork {
             founder_workspace_contacts: Default::default(),
             workspace_wake: tokio::sync::Notify::new(),
             workspace_peer_replay: AtomicBool::new(false),
+            profile_changes: std::sync::atomic::AtomicU64::new(0),
             workspace_mutation: AtomicBool::new(false),
             studio_watch: Default::default(),
             studio_wake: tokio::sync::Notify::new(),

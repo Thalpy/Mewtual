@@ -225,6 +225,7 @@
   import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
+  import { memberProfile, initialServerProfile, type MemberProfile, type ServerProfile } from "./native-server-profile.ts";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
@@ -1100,7 +1101,16 @@
         const parent = message.presentation.reply_to;
         const mine = parent && (activeServerId === server && nativeOriginals.some(row => row.action === parent && row.body.kind === "create")
           || !!(await readNativeOwnMessage(invoke, {server, channel, context}, parent, current))?.item);
-        return incomingAlertKind(message, selfSigner, mentionName(localRow?.admissionNames?.personal ?? ""), !!mine);
+        const original = mentionName(localRow?.admissionNames?.personal ?? "");
+        const initial = incomingAlertKind(message, selfSigner, original, !!mine);
+        if (initial !== "message" || !message.text.includes("@[")) return initial;
+        const self = roster.members.find(member => member.you);
+        if (!self) return initial;
+        // A background group's name must come from that exact group and signer.
+        // Ordinary messages and already classified mentions need no profile read.
+        const own = nativeSettingsRoster === roster && nativeOwnProfileReady ? nativeOwnProfile
+          : memberProfile(await invoke<MemberProfile | undefined>("get_native_server_profile", {server,expectedContext:context,admission:self.admission}),self,selfSigner);
+        return current() ? incomingAlertKind(message,selfSigner,mentionName(own?.name ?? ""),!!mine) : null;
       },
       play: (kind, target) => playConfiguredSound(kind, target.server),
     });
@@ -4739,6 +4749,88 @@
   const nativeSettingsRoster = $derived(nativeSettingsSnapshot && !nativeSettingsSnapshot.loading
     && !nativeSettingsSnapshot.failure && !nativeSettingsSnapshot.pendingRemoval ? nativeSettingsSnapshot : null);
   const nativeSettingsSelf = $derived(nativeSettingsRoster?.members.find(member => member.you));
+  let nativeProfiles = $state.raw<Record<string, MemberProfile>>({});
+  let nativeOwnProfileReady = $state(false);
+  let nativeProfileSaving = $state(false);
+  let nativeCardAdmission = $state("");
+  let profileNotice = $state(0);
+  let profileSaveEpoch = 0;
+  const nativeOwnProfile = $derived(nativeSettingsSelf && memberProfile(nativeProfiles[nativeSettingsSelf.admission], nativeSettingsSelf, nativeSettingsRoster?.ownSigner ?? ""));
+  function resetNativeProfiles() {
+    profileSaveEpoch++;
+    nativeProfiles = {};
+    nativeCardAdmission = "";
+    nativeOwnProfileReady = false;
+    nativeProfileSaving = false;
+    pName = ""; pColor = "#4f8cff"; pFont = "system"; pEffect = "none"; pEffects = [];
+    pDescription = ""; pAvatar = ""; pBanner = ""; pBubble = "";
+    profileTab = "identity";
+    styleUndo = []; styleRedo = []; lastStyleHistoryKey = "";
+  }
+
+  // Read the small digest list first. Media is loaded once per changed admission,
+  // with our own draft ready before other members' images are read.
+  $effect(() => {
+    const roster = nativeSettingsRoster, generation = viewGeneration, notice = profileNotice;
+    if (!roster || !nativeRosterWanted || !uiStateReady || locked) return;
+    let live = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const current = () => live && nativeSettingsRoster === roster && profileNotice === notice
+      && !nativeSelectedRemoved && unlockedViewCurrent(generation, roster.server) && cur?.context === roster.context;
+    const load = async () => {
+      if (nativeProfileSaving) return; // the durable reply schedules a fresh index read
+      const epoch = profileSaveEpoch;
+      // Drop media belonging to departed or replaced admissions before any I/O.
+      const allowed = new Map(roster.members.map(m => [m.admission,m.identity]));
+      if (Object.values(nativeProfiles).some(p => allowed.get(p.admission) !== p.identity)) {
+        nativeProfiles = Object.fromEntries(Object.entries(nativeProfiles).filter(([id,p]) => allowed.get(id) === p.identity));
+      }
+      const args = {server:roster.server, expectedContext:roster.context};
+      const versions = await retryWorkspaceRequest(current, () => invoke<Record<string,string>>("get_native_server_profile", args));
+      let retryMember = false;
+      for (const member of [...roster.members].sort((a,b) => Number(b.you) - Number(a.you))) {
+        if (!current() || epoch !== profileSaveEpoch) return;
+        const id = member.admission, version = versions[id], old = nativeProfiles[id];
+        if (version && (!old || old.version !== version || old.identity !== member.identity)) {
+          // One unavailable profile must not hide every member after it. The
+          // next directory read retries it while healthy profiles stay usable.
+          try {
+            const record = await retryWorkspaceRequest(current, () => invoke<MemberProfile | null>("get_native_server_profile", {...args, admission:id}));
+            if (!current() || epoch !== profileSaveEpoch) return;
+            if (record) {
+              if (!memberProfile(record, member, member.you ? roster.ownSigner ?? "" : undefined)) throw Error("Profile changed.");
+              nativeProfiles = {...nativeProfiles, [id]:record};
+            } else if (old) {
+              const next = {...nativeProfiles}; delete next[id]; nativeProfiles = next;
+            }
+            // A trusted directory can outlive its media bank. Use the admission
+            // name until the next peer repair or an ordinary local Save.
+          } catch {
+            if (!current() || epoch !== profileSaveEpoch) return;
+            retryMember = true;
+            continue;
+          }
+        } else if (!version && old) {
+          const next = {...nativeProfiles}; delete next[id]; nativeProfiles = next;
+        }
+        if (member.you && !nativeOwnProfileReady) {
+          nativeOwnProfileReady = true;
+          if (view === "profile") syncProfileEditor();
+        }
+      }
+      if (retryMember && current()) retry = setTimeout(refresh, 3000);
+    };
+    const refresh = () => { void load().catch(() => { if (current()) retry = setTimeout(refresh, 3000); }); };
+    untrack(refresh);
+    return () => { live = false; clearTimeout(retry); };
+  });
+
+  function nativeChatProfile(own: boolean, admission: string | undefined = undefined, signer: string | undefined = undefined) {
+    if (own) return !signer || signer === nativeSettingsRoster?.ownSigner ? nativeOwnProfile : undefined;
+    if (!admission || !signer) return undefined;
+    const member = nativeSettingsRoster?.members.find(m => m.admission === admission);
+    return memberProfile(nativeProfiles[admission], member, signer);
+  }
   const nativeSettingsPages = $derived(SRV_SET_PAGES.filter(page =>
     ["overview", "notifications", "members", "leave"].includes(page.id) || (page.id === "invites" && nativeSettingsSelf?.founder)));
   $effect(() => {
@@ -5421,7 +5513,7 @@
   ];
   let profileTab = $state<ProfileTabId>("identity");
   let profileDirty = $derived.by(() => {
-    const me = profiles[myFp];
+    const me = cur?.backend === "text-v2" ? nativeProfileBaseline : profiles[myFp];
     const savedFrame = parseMessageFrame(me?.bubble ?? "");
     const frameKey = (f: MessageFrame) => JSON.stringify([f.surface, f.opacity, f.edge, f.shape, f.effects]);
     const arrivalKey = (f: MessageFrame) => JSON.stringify([f.motion, f.arrival]);
@@ -5947,6 +6039,7 @@
     pEffects = decodeNameEffects(ident.effect);
     pDescription = ident.description;
     pBubble = ident.bubble;
+    resetImageSelections();
     pAvatar = ident.avatar;
     pBanner = ident.banner;
   }
@@ -6020,6 +6113,11 @@
   let styleWarnings = $derived(nameStyleWarnings());
 
   let cur = $derived(servers.find((s) => s.id === activeServerId) ?? null);
+  const nativeProfileBaseline = $derived(nativeOwnProfile ?? initialServerProfile(cur?.admissionNames?.personal || "You"));
+  // Earlier V2 builds explicitly kept local aliases private. The editor only
+  // seeds from the admitted name; a sidebar alias never enters a signed save.
+  const nativeSidebarName = $derived(nativeOwnProfile?.name || cur?.displayName || nativeProfileBaseline.name);
+  const nativeMentions = $derived([mentionName(cur?.admissionNames?.personal ?? ""),mentionName(nativeOwnProfile?.name ?? "")]);
   let nativeSelectedRemoved = $derived(activeServerId !== null && cur?.backend === "text-v2" && nativeConversationRemoved(activeServerId, cur.context));
   // Read once on mount even with Members closed. An interrupted founder
   // operation must recover on unlock without anyone visiting a settings page.
@@ -6033,7 +6131,7 @@
       && nativeArchive.channel === cur.active ? [...nativeArchive.reviewed, ...nativeArchive.items] : [];
     const live = nativeReceivedScope?.server === activeServerId && nativeReceivedScope.context === cur.context
       && nativeReceivedScope.channel === cur.active ? nativeReceived : [];
-    return nativeInboxEntries(nativeOriginals, [...archive, ...live], mentionName(cur.admissionNames?.personal ?? cur.displayName ?? ""));
+    return nativeInboxEntries(nativeOriginals, [...archive, ...live], nativeMentions);
   });
   async function jumpToNativeInboxMessage(action: string) {
     if (!nativeInbox.some(entry => entry.message.action === action)) return;
@@ -6058,11 +6156,19 @@
   // Viewed-server members whose fingerprint another member shares: their labels say so, because
   // names are fingerprint-keyed and would otherwise let one device pass as the other.
   let rosterSharedIds = $derived(sharedFingerprints(selectedMembers));
+  function profileByIdentity(identity: string) {
+    const m = nativeSettingsRoster?.members.find(member => member.identity === identity);
+    return m && memberProfile(nativeProfiles[m.admission],m);
+  }
   function nameOfIdentity(identity: string): string {
+    const profile = profileByIdentity(identity);
+    if (profile) return identityLabel(profile.name, identity, rosterSharedIds);
     const m = selectedMembers.find((r) => r.identity === identity);
     return identityLabel(m ? nameOf(m.fingerprint) : identity.slice(0, 8), identity, rosterSharedIds);
   }
   function colorOfIdentity(identity: string): string {
+    const profile = profileByIdentity(identity);
+    if (profile) return profile.color;
     const m = selectedMembers.find((r) => r.identity === identity);
     return (m && profiles[m.fingerprint]?.color) || "var(--muted)";
   }
@@ -7390,6 +7496,7 @@
     showInsert = false;
     showPinned = false;
     profileCard = null;
+    nativeCardAdmission = "";
     verifyFor = null;
     closeFileInfo();
     // The image viewer holds the decoded <img> it was opened from (its fit copy is resampled from
@@ -8699,6 +8806,7 @@
   }
 
   function clearServerView() {
+    resetNativeProfiles();
     leaveConfirm = null;
     // Inline edit plaintext belongs to this view. Lock/switch/removal must drop it
     // and invalidate old admission callbacks, including after a failed first seal.
@@ -8946,7 +9054,8 @@
   // Populate the Profile tab's editor from this member's own saved profile (so the tab shows
   // current values for the server you just switched to).
   function syncProfileEditor() {
-    const me = profiles[myFp];
+    resetImageSelections();
+    const me = cur?.backend === "text-v2" ? nativeProfileBaseline : profiles[myFp];
     if (me) {
       pName = me.name || pName;
       pColor = me.color || pColor;
@@ -9438,7 +9547,7 @@
   function chatCoveredByOverlay(): boolean {
     return (
       showSettings || showServerSettings || showFeedback || showQuickSwitch || showLinkDevice ||
-      showAdd || !!lightbox
+      showAdd || !!lightbox || !!nativeCardAdmission
     );
   }
   function chatSurfaceState(atBottom: boolean) {
@@ -10903,11 +11012,7 @@
   /// is never the test; the gate's own `mustLeave` is, for callers arriving with a route that has
   /// already left (review of 13792739, P1: re-checking "has work" looped forever without yielding).
   function switchView(v: Tab, route: StudioRoute = studioExit.begin(), released = false) {
-    if (chatBackend === "text-v2" && v === "profile") {
-      if (route.current() && !windowCloseInFlight && !nativeSelectedRemoved) openSettings("profile");
-      return;
-    }
-    if (chatBackend === "text-v2" && v !== "chat" && ((v !== "wiki" && v !== "events" && v !== "status" && v !== "files" && v !== "downloads" && v !== "studio") || nativeSelectedRemoved)) return;
+    if (chatBackend === "text-v2" && v !== "chat" && ((v !== "wiki" && v !== "events" && v !== "status" && v !== "files" && v !== "downloads" && v !== "studio" && v !== "profile") || nativeSelectedRemoved)) return;
     if (windowCloseInFlight || !route.current()) return;
     if (!released && view === "studio" && v !== "studio" && studioExit.mustLeave()) {
       void route.leave().then((ok) => { if (ok) switchView(v, route, true); }); return;
@@ -10925,6 +11030,7 @@
       toast("Announcements are a server noticeboard; a DM does not have one", "info", 3500);
       v = "chat";
     }
+    if (v === "profile" && view !== "profile" && cur?.backend === "text-v2") syncProfileEditor();
     view = v;
     if (v === "wiki") refreshWiki();
     if (v === "downloads") savedCheckVisit++; // each visit checks every Saved row's file again
@@ -13213,31 +13319,38 @@
     return btoa(s);
   }
 
+  const imageSelections = {avatar:0, banner:0};
+  function resetImageSelections() { imageSelections.avatar++; imageSelections.banner++; }
+  function profileImageScope(field: "avatar" | "banner") {
+    const selection = ++imageSelections[field];
+    const server = activeServerId, generation = viewGeneration, context = cur?.context;
+    return () => imageSelections[field] === selection && unlockedViewCurrent(generation, server) && cur?.context === context && !nativeSelectedRemoved;
+  }
+
   async function loadAvatar(fileList: FileList | null) {
-    const file = fileList?.[0];
+    const file = fileList?.[0], current = profileImageScope("avatar");
     if (!file) return;
     try {
       // Animated formats are kept byte-for-byte when they fit the backend's 64KiB cap:
       // the canvas path would freeze them to one JPEG frame. Everything else gets the
       // usual 128px-square normalization.
-      if ((file.type === "image/gif" || file.type === "image/webp") && file.size <= 64 * 1024) {
-        pAvatar = await fileToRawB64(file);
-      } else {
-        pAvatar = await fileToSquareJpegB64(file, 128);
-      }
+      const avatar = (file.type === "image/gif" || file.type === "image/webp") && file.size <= 64 * 1024
+        ? await fileToRawB64(file) : await fileToSquareJpegB64(file, 128);
+      if (current()) pAvatar = avatar;
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     }
   }
 
   // Downscale an image file to a wide banner JPEG (max 640px wide, aspect kept), raw base64.
   // Animated GIF/WebP under the backend's 256KiB banner cap ride byte-for-byte instead.
   async function loadBanner(fileList: FileList | null) {
-    const file = fileList?.[0];
+    const file = fileList?.[0], current = profileImageScope("banner");
     if (!file) return;
     try {
       if ((file.type === "image/gif" || file.type === "image/webp") && file.size <= 256 * 1024) {
-        pBanner = await fileToRawB64(file);
+        const banner = await fileToRawB64(file);
+        if (current()) pBanner = banner;
         return;
       }
       const url = URL.createObjectURL(file);
@@ -13248,8 +13361,10 @@
           img.onerror = () => reject(new Error("could not load image"));
           img.src = url;
         });
-        const w = Math.min(640, img.width);
-        const h = Math.max(1, Math.round((img.height / img.width) * w));
+        if (!current()) return;
+        const scale = Math.min(1, 640 / img.width, 2048 / img.height);
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
@@ -13259,12 +13374,35 @@
         URL.revokeObjectURL(url);
       }
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     }
   }
 
   async function saveProfile() {
     if (activeServerId === null) return;
+    if (cur?.backend === "text-v2") {
+      const self = nativeSettingsSelf, server = activeServerId, expectedContext = cur.context, generation = viewGeneration;
+      if (!expectedContext || !self || !nativeOwnProfileReady || nativeProfileSaving || nativeSelectedRemoved) return;
+      const epoch = ++profileSaveEpoch;
+      const current = () => profileSaveEpoch === epoch && unlockedViewCurrent(generation, server)
+        && cur?.context === expectedContext && !nativeSelectedRemoved;
+      const profile = {name:pName.trim() || nativeProfileBaseline.name, color:pColor, font:pFont, effect:pEffect,
+        description:pDescription.trim(), bubble:pBubble, avatar:pAvatar, banner:pBanner};
+      nativeProfileSaving = true;
+      try {
+        const row = await retryWorkspaceRequest(current, () => invoke<MemberProfile>("set_native_server_profile", {server,expectedContext,profile}));
+        if (current() && memberProfile(row, self, nativeSettingsRoster?.ownSigner ?? "")) {
+          nativeProfiles = {...nativeProfiles,[self.admission]:row};
+          if (pName.trim() === "" || pName.trim() === profile.name) pName = row.profile.name;
+        }
+      } catch (failure) {
+        if (current()) toast(String(failure).includes("shorter profile")
+          ? "Choose smaller images or shorten your profile." : "Couldn’t save your server profile.", "err");
+      } finally {
+        if (current()) { nativeProfileSaving = false; profileNotice++; }
+      }
+      return;
+    }
     const prevName = myName; // my name before this edit, to detect a rail that was tracking it
     const newName = pName.trim() || displayName;
     try {
@@ -24825,12 +24963,13 @@
         /* locked, or an older backend: the tracker falls back to its first sighting */
       });
     const subs: Promise<UnlistenFn>[] = [
-      tauriListen<{server:number;context:string;document:"wiki"|"announcements"|"events"|"files"}>("chat-v2-workspace-document",({payload})=>{
+      tauriListen<{server:number;context:string;document:"wiki"|"announcements"|"events"|"files"|"profiles"}>("chat-v2-workspace-document",({payload})=>{
         if(!locked && uiStateReady && activeServerId===payload.server && cur?.backend==="text-v2" &&
             !!cur.context && cur.context===payload.context && !nativeSelectedRemoved){
           const visible = () => !inboxView && !spaceOpen && !locked && !nativeSelectedRemoved &&
             activeServerId === payload.server && cur?.context === payload.context;
           switch (payload.document) {
+            case "profiles": profileNotice++; break;
             case "wiki":
               nativeWikiVersion++;
               remoteWikiDirty = true;
@@ -25493,6 +25632,7 @@
         else if (scanOpen) closeScan(null);
         else if (showLinkDevice) closeLinkDevice();
         else if (verifyFor) verifyFor = null;
+        else if (nativeCardAdmission) nativeCardAdmission = "";
         else if (lightbox && fileInfo) closeFileInfo(); // Properties opened over the viewer
         else if (pixaViewer) closePixaViewer();
         else if (lightbox) closeLightbox();
@@ -26115,7 +26255,7 @@
           <input type="file" accept="image/*" onchange={(e) => { const t = e.currentTarget; void loadAvatar(t.files).then(() => (t.value = "")); }} />
         </label>
         {#if pAvatar}
-          <button type="button" class="ghost small" onclick={() => (pAvatar = "")}>Remove</button>
+          <button type="button" class="ghost small" onclick={() => {imageSelections.avatar++; pAvatar = "";}}>Remove</button>
         {/if}
       </div>
       <span class="muted small">A GIF or WebP under 64KiB keeps its animation; anything else becomes a 128px square.</span>
@@ -26131,7 +26271,7 @@
           <input type="file" accept="image/*" onchange={(e) => { const t = e.currentTarget; void loadBanner(t.files).then(() => (t.value = "")); }} />
         </label>
         {#if pBanner}
-          <button type="button" class="ghost small" onclick={() => (pBanner = "")}>Remove</button>
+          <button type="button" class="ghost small" onclick={() => {imageSelections.banner++; pBanner = "";}}>Remove</button>
         {/if}
       </div>
       <span class="muted small">Tops your profile card. A small animated GIF or WebP stays animated.</span>
@@ -26659,12 +26799,13 @@
     {/if}
     <div class="psave">
       <span class="status">
-        {#if profileDirty.any}<span class="dirty" aria-hidden="true"></span>Unsaved changes in {dirtyTabLabels()}
+        {#if cur?.backend === "text-v2" && !nativeOwnProfile && !profileDirty.any}Visible to members of {cur.name} when saved
+        {:else if profileDirty.any}<span class="dirty" aria-hidden="true"></span>Unsaved changes in {dirtyTabLabels()}
         {:else if cur && !cur.isDm}Saved on {cur.name}
         {:else}Nothing to save yet{/if}
       </span>
       <button type="button" class="ghost small" disabled={!profileDirty.any} onclick={discardProfileDraft}>Discard</button>
-      <button type="button" class="primary" disabled={activeServerId === null} onclick={saveProfile}>Save profile</button>
+      <button type="button" class="primary" disabled={activeServerId === null || (cur?.backend === "text-v2" && (!nativeOwnProfileReady || nativeProfileSaving))} onclick={saveProfile}>{nativeProfileSaving ? "Saving…" : "Save profile"}</button>
     </div>
   </div>
 {/snippet}
@@ -28862,12 +29003,21 @@
   </section>
 {/snippet}
 
+{#snippet nativeFrameLayers(p: ServerProfile | undefined)}
+  {#if CHAT_MESSAGE_FRAMES_ENABLED && p?.bubble}{@render frameLayers(parseMessageFrame(p.bubble))}{/if}
+{/snippet}
+{#snippet nativeFace(p: ServerProfile | undefined, name:string)}
+  {#if p?.avatar}<img class="avatar" src={imgSrc(p.avatar)} alt="" />{:else}<span class="avatar fallback">{monogram(name)}</span>{/if}
+{/snippet}
+{#snippet nativeName(p: ServerProfile | undefined, name:string)}
+  {#if p}{@render styledName(p.name,p.color,p.font,p.effect)}{:else}{name}{/if}
+{/snippet}
 <!-- Your identity on this server, pinned to the sidebar's bottom edge → opens the profile editor. -->
 {#snippet youPanel()}
-  {#if cur?.backend === "text-v2" && cur.displayName}
-    <button type="button" class="you-panel" title="Personal settings" onclick={() => openSettings("profile")}>
-      <span class="avatar fallback">{monogram(cur.displayName)}</span>
-      <span class="who"><span class="nm">{cur.displayName}</span><span class="st">You</span></span>
+  {#if cur?.backend === "text-v2"}
+    <button type="button" class="you-panel" title="Edit your profile on this server" disabled={nativeSelectedRemoved} onclick={() => switchView("profile")}>
+      {@render nativeFace(nativeOwnProfile, nativeSidebarName)}
+      <span class="who"><span class="nm">{@render nativeName(nativeOwnProfile,nativeSidebarName)}</span><span class="st">You</span></span>
       <span class="you-edit">☰</span>
     </button>
   {:else if myFp}
@@ -30428,8 +30578,19 @@
               roster={nativeSettingsRoster?.context === cur.context ? nativeSettingsRoster?.members : undefined}
               inboxJump={nativeInboxJump}
               composerBusy={nativeManualSendBusy()}
-              author={cur.displayName || "You"} channel={activeName()} formatTime={fmtTime}
-              mentionName={mentionName(cur.admissionNames?.personal ?? cur.displayName ?? "")} openLink={url => {
+              profileFor={nativeChatProfile} face={nativeFace} displayAuthor={nativeName}
+              frameFor={(p, own, arriving) => {
+                const bubble = visibleMessageFrameStyle(p?.bubble, appearance.flat, own, CHAT_MESSAGE_FRAMES_ENABLED);
+                const motion = visibleMessageFrameMotion(p?.bubble, arriving, appearance.messageMotion === "off" || fxMotionOff);
+                return {bubble, motion, style:[bubble,messageFrameArrivalStyle(p?.bubble)].filter(Boolean).join(";")};
+              }}
+              layers={nativeFrameLayers}
+              openAuthor={(own, admission, signer) => {
+                if (own && nativeSettingsSelf) nativeCardAdmission = nativeSettingsSelf.admission;
+                else if (admission && nativeChatProfile(false,admission,signer)) nativeCardAdmission = admission;
+              }}
+              author={nativeProfileBaseline.name} channel={activeName()} formatTime={fmtTime}
+              mentionName={nativeMentions} openLink={url => {
                 void invoke("open_external_url", { url }).catch(() => toast("Couldn’t open that link", "err"));
               }}
               openFile={async cid => {
@@ -31929,10 +32090,14 @@
         {:else if view === "profile"}
           <h2>Your profile</h2>
           <div class="profile-workspace">
+            {#if cur?.backend === "text-v2" && (!nativeOwnProfileReady || !nativeSettingsSelf)}
+              <p class="muted" role="status">Loading your server profile…</p>
+            {:else}
             {@render profileEditor()}
             <aside class="stx-prev profile-surface-preview">
               {@render profilePreview()}
             </aside>
+            {/if}
           </div>
         {:else if view === "studio"}
           {#if StudioSurface}
@@ -32334,15 +32499,16 @@
             {/if}
             <ul>
               {#each snapshot.members as member (member.admission)}
-                {@const memberName = member.you && cur.displayName ? cur.displayName : member.fingerprint}
+                {@const profile = memberProfile(nativeProfiles[member.admission],member)}
+                {@const memberName = profile?.name || (member.you && cur.displayName ? cur.displayName : member.fingerprint)}
                 <li class="member-row" class:is-you={member.you}>
-                  <span class="member-link" title={member.identity}>
+                  <button type="button" class="member-link" title={member.identity} onclick={() => nativeCardAdmission = member.admission}>
                     <span class="member-face" class:is-you={member.you}>
-                      <span class="avatar fallback">{monogram(memberName)}</span>
+                      {@render nativeFace(profile, memberName)}
                       {#if member.founder}<span class="role-crown owner" title="Founder">{@render icoCrown()}</span>{/if}
                     </span>
-                    <span class="member-name">{memberName}{member.you ? " (you)" : ""}</span>
-                  </span>
+                    <span class="member-name">{@render nativeName(profile,memberName)}{member.you ? " (you)" : ""}</span>
+                  </button>
                   {#if snapshot.canRemove && !member.founder && !member.you}
                     {@render nativeRemovalButtons(member.admission)}
                   {/if}
@@ -33201,6 +33367,25 @@
       </div>
     {/if}
 
+    {#if nativeCardAdmission && nativeSettingsRoster}
+      {@const member = nativeSettingsRoster.members.find(m => m.admission === nativeCardAdmission)}
+      {#if member}
+        {@const p = memberProfile(nativeProfiles[member.admission],member)}
+        {@const name = p?.name || (member.you ? nativeProfileBaseline.name : member.fingerprint)}
+        <div class="overlay" role="presentation" use:dismissOnBackdrop={() => nativeCardAdmission = ""}>
+          <div class="overlay-card profile-card" role="dialog" aria-label="Server profile">
+            <header class="overlay-head"><h2>Profile</h2><button class="ghost" aria-label="Close profile" onclick={() => nativeCardAdmission = ""}>✕</button></header>
+            <div class="overlay-body">
+              {#if p?.banner}<img class="pc-banner" src={imgSrc(p.banner)} alt="" />{/if}
+              <div class="pc-top">{@render nativeFace(p,name)}<div class="pc-id"><div class="pc-name">{@render nativeName(p,name)}</div>
+                <span class="muted small">{member.founder ? "Founder" : "Member"} · {member.fingerprint}</span></div></div>
+              {#if p?.description}<p class="pc-desc" use:richClicks>{@html renderMessage(p.description, "")}</p>{:else}<p class="muted small">No description yet.</p>{/if}
+              {#if member.you}<button onclick={() => {nativeCardAdmission = ""; switchView("profile");}}>Edit your profile</button>{/if}
+            </div>
+          </div>
+        </div>
+      {/if}
+    {/if}
     {#if profileCard}
       {@const fp = profileCard}
       {@const p = profiles[fp]}
@@ -33784,14 +33969,7 @@
               <h1>My Profile</h1>
               {#if chatBackend === "text-v2"}
                 {#if cur?.context && cur.admissionNames && !nativeSelectedRemoved && uiStateReady}
-                  {@const context = cur.context}
-                  <section class="set-section">
-                    <h3>Your display name on {cur.name}</h3>
-                    <p class="muted small">This name appears in your chat and member list on this device.</p>
-                    {#key context}
-                      <NativeLabelSetting fieldLabel="Your display name" current={cur.displayName ?? cur.admissionNames.personal} original={cur.admissionNames.personal} save={(name) => saveNativeLabel(context, "personal", name)} />
-                    {/key}
-                  </section>
+                  <section class="set-section"><button onclick={() => { showSettings = false; switchView("profile"); }}>Edit your profile on {cur.name}</button></section>
                 {:else}<p class="muted small">Open a server to edit your display name.</p>{/if}
               {:else}
                 {#if cur && !cur.isDm}

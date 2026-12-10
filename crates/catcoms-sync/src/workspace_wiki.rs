@@ -16,6 +16,7 @@ use catcoms_wire::DocType;
 
 pub mod files;
 mod member_documents;
+pub mod profiles;
 pub use member_documents::{WorkspaceOriginal, MEMBER_FILE_LIFETIME_MS};
 pub mod studio;
 
@@ -70,6 +71,7 @@ catcoms_rt::redacted_debug! { FounderWikiPacket; }
 /// Only these original-schema mutations may borrow the selected member signer.
 #[derive(Clone, Copy, Debug)]
 pub enum WorkspaceEdit<'a> {
+    Profile(profiles::ProfileTurn<'a>),
     StudioOperation(&'a dyn studio::StudioOperation),
     FileOperation(&'a dyn files::FileOperation),
     ManageWiki(
@@ -115,6 +117,12 @@ impl WorkspaceEdit<'_> {
         };
         let (device, group, profile) = original_group;
         let plain_member = member_admission.is_some();
+        if let Self::Profile(turn) = self {
+            if replica.is_some() {
+                return Err(SyncError::Malformed);
+            }
+            return turn.run(original_group, member_admission, replay, keys, rng);
+        }
         if let Self::StudioOperation(job) = self {
             return studio::run(*job, device, group, keys, rng);
         }
@@ -431,7 +439,8 @@ impl WorkspaceEdit<'_> {
                 }
                 None
             }
-            Self::StudioOperation(_)
+            Self::Profile(_)
+            | Self::StudioOperation(_)
             | Self::FileOperation(_)
             | Self::ManageWiki(..)
             | Self::Wiki(_)

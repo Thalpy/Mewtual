@@ -93,6 +93,8 @@
     "allow-get-wiki-map",
     "allow-get-native-workspace-wiki",
     "allow-watch-native-studio-pixels",
+    "allow-get-native-server-profile",
+    "allow-set-native-server-profile",
     "allow-get-native-workspace-events",
     "allow-get-native-workspace-announcements",
     "allow-get-native-workspace-files",

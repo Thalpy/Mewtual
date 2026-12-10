@@ -49,7 +49,13 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             &me.signer,
         )?
         .for_document(action.kind())
-        .for_founder();
+        .for_founder()
+        .with_profile_members(
+            roster
+                .members()
+                .iter()
+                .map(|m| (*m.admission.as_bytes(), m.signer)),
+        );
         let prefix = self
             .governed_add
             .as_ref()
