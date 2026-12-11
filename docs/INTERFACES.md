@@ -1,13 +1,25 @@
 # Mewtual; Interfaces & Hooks Schema
 
+## Native server profiles
+
+The main window opens the selected server’s profile editor from its sidebar avatar.
+Both commands take the mounted server and expected context. `get_native_server_profile`
+returns an admission-to-version map, or the current signed profile for one admission.
+`set_native_server_profile` takes only presentation fields and returns the durable
+local record. The selected device supplies the author. A received ordinary chat
+projection may include `author_admission` alongside its full signer. Reviewed
+history and older projections can omit it.
+
 ## Desktop V2 settings and notification hints
 
 The unlocked native roster includes `ownSigner`, the local admission's public
 Ed25519 key. Its derived device ID remains the roster identity. A direct
 accepted Create can emit `chat-v2-live-create` to the main window with the
 same server, channel, context and action fields as a cache invalidation.
-The UI re-reads the guarded projection before choosing a local notification
-tone. This event carries no plaintext and records no delivery acknowledgement.
+The UI queues a bounded set of live hints and re-reads the guarded projection
+before choosing a local notification tone. An enabled mention or reply takes
+priority over ordinary traffic in the same sound window. This event carries
+no plaintext and records no delivery acknowledgement.
 
 ## Native V2 member introductions
 
@@ -168,6 +180,14 @@ In the selected native Chat V2 mode, the locked main window can open an
 already departed vault using its passphrase and the exact native Lock
 generation. The reply reports whether that vault can show founder audit.
 The founder can page through the selected message originals and revisions.
+An ordinary member can open the closed-conversation view. Their encrypted
+history stays on disk, and the app tells them before leaving that they lose
+in-app access to it. When the roster is unavailable, the confirmation states
+that only founders can reopen messages after leaving.
+
+`leave_native_chat_server` admits up to four IPC observers, including retries
+of the same departure. Additional observers receive Busy. Lock retires the
+original UI observer and waits separately for any already admitted departure.
 The archive uses the same bounded audit-page schema as the active founder
 view, with no server ID or filesystem path supplied by the renderer.
 Opening the archive leaves the ordinary vault session locked. Lock and

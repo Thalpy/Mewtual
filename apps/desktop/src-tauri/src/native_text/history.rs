@@ -810,6 +810,7 @@ fn received_body(
             presented_ms,
             reply_to,
             reply_admission,
+            author_admission,
             ..
         }),
     ) = (presentation != Presentation::None, projection)
@@ -818,6 +819,11 @@ fn received_body(
             "signer": hex::encode(author), "presented_ms": presented_ms.to_string(),
             "reply_to": reply_to.map(|action| hex::encode(action.as_bytes())),
         });
+        if let (Presentation::SignedReply, false, Some(admission)) =
+            (presentation, reviewed_only, author_admission)
+        {
+            item["presentation"]["author_admission"] = hex::encode(admission.as_bytes()).into();
+        }
         if let (Presentation::SignedReply, false, Some(admission)) =
             (presentation, reviewed_only, reply_admission)
         {
@@ -1490,6 +1496,9 @@ mod tests {
             author: [6; 32],
             presented_ms: u64::MAX,
             reply_to: Some(id),
+            author_admission: Some(
+                catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes([8; 32]),
+            ),
             reply_admission: Some(
                 catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes([8; 32]),
             ),
@@ -1528,6 +1537,12 @@ mod tests {
                 Presentation::SignedReply,
             );
             let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                result["item"]["presentation"].get("author_admission"),
+                (!reviewed)
+                    .then(|| serde_json::json!(hex::encode([8; 32])))
+                    .as_ref()
+            );
             let admission = result["item"]["presentation"].get("reply_admission");
             assert_eq!(
                 admission.and_then(|value| value.as_str()),

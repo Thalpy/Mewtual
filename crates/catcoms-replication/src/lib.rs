@@ -28,6 +28,7 @@ pub mod doc;
 pub mod document_fields;
 pub mod epoch;
 pub mod history_inspection;
+pub mod member_profile;
 pub mod op;
 pub mod registry;
 pub mod registry_epoch;
@@ -41,11 +42,21 @@ pub enum WorkspaceDocument {
     Calendar,
     Announcements,
     Files,
+    Profiles,
 }
 impl WorkspaceDocument {
     /// A peer cannot use the workspace subscription to request chat, governance or Studio keys.
     pub const REPLICATED: [Self; 4] =
         [Self::Wiki, Self::Calendar, Self::Announcements, Self::Files];
+
+    /// Profiles use replaceable signed records on the same mesh as the four CRDT journals.
+    pub const ON_MESH: [Self; 5] = [
+        Self::Wiki,
+        Self::Calendar,
+        Self::Announcements,
+        Self::Files,
+        Self::Profiles,
+    ];
 
     /// Index into per-document delivery cursors and paid journal caches.
     pub fn index(self) -> usize {
@@ -54,6 +65,7 @@ impl WorkspaceDocument {
             Self::Calendar => 1,
             Self::Announcements => 2,
             Self::Files => 3,
+            Self::Profiles => 4,
         }
     }
 
@@ -66,6 +78,7 @@ impl WorkspaceDocument {
     pub fn doc_type(self) -> catcoms_wire::DocType {
         match self {
             Self::Files => catcoms_wire::DocType::FileIndex,
+            Self::Profiles => catcoms_wire::DocType::Profile,
             Self::Wiki => catcoms_wire::DocType::Wiki,
             Self::Announcements => catcoms_wire::DocType::Status,
             Self::Calendar => catcoms_wire::DocType::Calendar,
@@ -79,6 +92,7 @@ impl WorkspaceDocument {
                     Self::Calendar => "mewtual/workspace/calendar/origin/v1",
                     Self::Announcements => "mewtual/workspace/announcements/origin/v1",
                     Self::Files => "mewtual/workspace/file-index/origin/v1",
+                    Self::Profiles => "mewtual/workspace/server-profile/origin/v1",
                     Self::Wiki => unreachable!(),
                 };
                 let mut hash = blake3::Hasher::new_derive_key(domain);

@@ -58,8 +58,8 @@ test("the DM surface exposes fresh reply codes and both repair paths", () => {
   assert.match(app, /Direct messages[\s\S]*@render outboundJoinReplyPanel\(\)/);
   assert.match(app, /class="dm-connection-repair"[\s\S]*applyJoinReply/);
   assert.match(app, /class="dm-connection-repair"[\s\S]*@render memberRecoveryPanel\(\)/);
-  assert.match(app, /function clearServerView\(\)[\s\S]*memberRecoveryOperation \+= 1;[\s\S]*memberRecoveryInput = "";[\s\S]*memberRecoveryBusy = false/);
-  assert.match(app, /function clearServerView\(\)[\s\S]*joinReplyOperation \+= 1;[\s\S]*joinReplyInput = "";[\s\S]*joinReplyApplying = false;[\s\S]*joinReplyNeedsReplace = false/);
+  assert.match(app, /function clearServerView\(keepNativeProfile = false\)[\s\S]*memberRecoveryOperation \+= 1;[\s\S]*memberRecoveryInput = "";[\s\S]*memberRecoveryBusy = false/);
+  assert.match(app, /function clearServerView\(keepNativeProfile = false\)[\s\S]*joinReplyOperation \+= 1;[\s\S]*joinReplyInput = "";[\s\S]*joinReplyApplying = false;[\s\S]*joinReplyNeedsReplace = false/);
   assert.match(app, /async function addFriend\(\)[\s\S]*await invokeDebugged<Found>\("join_server"[\s\S]*joinReplyReady = null;[\s\S]*addServer/);
   assert.match(app, /async function acceptDmRequest\(req: DmRequest\)[\s\S]*await invokeDebugged<Found>\("join_server"[\s\S]*joinReplyReady = null;[\s\S]*addServer/);
 });

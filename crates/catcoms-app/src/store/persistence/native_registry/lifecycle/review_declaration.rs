@@ -45,6 +45,23 @@ impl ReviewDeclarationInventory {
         Ok((inventory, layout))
     }
 
+    /// The warm ActionV1 recipient authenticates the held layout between its
+    /// original inventory check and the caller's complete first-write proof.
+    pub(in crate::store) fn capture_warm_recipient(
+        store: &ServerStore,
+        pool: &critical::read_pool::CriticalCatalogReadPool,
+    ) -> Result<
+        (
+            Self,
+            critical::archive_current_namespace_codec::CurrentLayoutData,
+        ),
+        AppError,
+    > {
+        let inventory = Self::capture(store, pool)?;
+        let layout = inventory.expected.authenticate_held_bytes(store)?;
+        Ok((inventory, layout))
+    }
+
     fn capture_base(
         store: &ServerStore,
         pool: &critical::read_pool::CriticalCatalogReadPool,

@@ -1,5 +1,26 @@
 # Mewtual; Architecture
 
+## Native server profiles
+
+Per-server appearance travels on the existing workspace mesh. Profiles have a
+dedicated nonzero document ID and a latest signed record per current admission.
+A sealed index selects one complete bank for each slot. Relays re-encrypt the
+original under the current group epoch. A settled save, including an identical
+retry, or an accepted change schedules only its slot. A new subscriber and
+periodic catch-up replay the bounded set of records without a profile-specific
+connection or founder service.
+
+A workspace receiver reserves space in its bounded completion lane before
+writing. A successful receive passes the invalidation, any profile slot and
+the original publication observation to that lane, releasing the frame and
+read reservation. A busy guard delays completion past the receive deadline
+while the original scope remains live. An equal revision on its own has no
+completion to enqueue. If a received profile's index rename becomes visible
+before its directory flush fails, the mounted row remembers that exact signed
+revision in memory. A later authenticated replay of the still-selected revision
+settles the directory before enqueuing its invalidation and slot. Another flush
+failure leaves that work pending.
+
 ## V2 membership and peer connections
 
 The native mesh owns member introductions, LAN challenges and bounded dial

@@ -32,18 +32,22 @@ struct Parent {
 }
 
 impl Parent {
+    /// Hold and authenticate the declaration inputs. The warm caller uses
+    /// these only for in-memory preparation until it checks the live names
+    /// at the first-write boundary. Cold callers also check at capture.
     fn capture(
         store: &ServerStore,
         inventory: GovernanceInventory,
         key: &[u8; 32],
         fee: CatalogReadReservation,
+        warm: bool,
     ) -> Result<Self, AppError> {
         review_hold::require_no_scratch(store)?;
         review_hold::require_absent(store)?;
         review_decision::require_absent(store)?;
         let current = inventory.current.ok_or_else(denied)?;
         let governance = inventory.marker.ok_or_else(denied)?;
-        let native = VerifiedRecipientReviewParent::capture(store)?;
+        let native = VerifiedRecipientReviewParent::capture_action(store, warm)?;
         if native.current() != (current.1.as_slice(), session_id(&current.0).map_err(io)?) {
             return Err(denied());
         }
@@ -63,7 +67,7 @@ impl Parent {
         JoinedPinIndex::open(key, native.layout, &pins.1)?
             .require_original_context(&native.group, native.context)?;
         let root = HeldDirectory::open(store.dir.clone())?;
-        let parent = Self {
+        Ok(Self {
             current,
             pins,
             governance,
@@ -72,7 +76,16 @@ impl Parent {
             directory: inventory.directory,
             root,
             _fee: fee,
-        };
+        })
+    }
+
+    fn capture_checked(
+        store: &ServerStore,
+        inventory: GovernanceInventory,
+        key: &[u8; 32],
+        fee: CatalogReadReservation,
+    ) -> Result<Self, AppError> {
+        let parent = Self::capture(store, inventory, key, fee, false)?;
         parent.require_current(store)?;
         Ok(parent)
     }
@@ -206,7 +219,11 @@ impl ServerStore {
             return Ok(None);
         }
         require_absent(self)?;
-        let parent = Parent::capture(self, inventory, &key, fee)?;
+        let parent = if warm.is_some() {
+            Parent::capture(self, inventory, &key, fee, true)?
+        } else {
+            Parent::capture_checked(self, inventory, &key, fee)?
+        };
         let prepared = PreparedReceiverDeclaration::prepare(
             &key,
             &parent.data(),
@@ -225,6 +242,8 @@ impl ServerStore {
                 SelectedReviewReceiver::reserve_mount(self).map_err(|_| AppError::ChatV2ArchiveBusy)
             })
             .transpose()?;
+        // Warm preparation only used the retained inputs and provisional
+        // funding. Reprove every live role before authorizing the scratch.
         parent.require_current(self)?;
         before_write(data.candidate.len())?;
         // The following local transaction owns its exact original Current
@@ -271,7 +290,7 @@ pub(in crate::store::persistence::governance_layout::joined) fn recover(
         if inventory.stage.is_some() {
             return Err(denied());
         }
-        let parent = Parent::capture(store, inventory, &key, fee)?;
+        let parent = Parent::capture_checked(store, inventory, &key, fee)?;
         let plain = Zeroizing::new(unseal(&key, &unframe(&parent.current.1)?)?);
         if store
             .parse_joined_catalog_descriptors(&plain)?
@@ -291,7 +310,7 @@ pub(in crate::store::persistence::governance_layout::joined) fn recover(
         return Ok(None);
     }
     let seed = ReceiverDeclarationSeed::open(&key, &original.1)?;
-    let parent = Parent::capture(store, inventory, &key, fee)?;
+    let parent = Parent::capture_checked(store, inventory, &key, fee)?;
     let data = seed.validate(&key, &parent.data())?;
     finish(store, &parent, (&key, data), original, scratch, None).map(|(current, _)| Some(current))
 }

@@ -694,6 +694,7 @@ name = "catcoms-replication"
 version = "0.0.0"
 dependencies = [
  "automerge",
+ "base64 0.22.1",
  "blake3",
  "catcoms-crypto",
  "catcoms-mls",
@@ -701,8 +702,10 @@ dependencies = [
  "catcoms-storage",
  "catcoms-wire",
  "hmac 0.12.1",
+ "imagesize",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -2511,6 +2514,12 @@ dependencies = [
  "url",
  "xmltree",
 ]
+
+[[package]]
+name = "imagesize"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 
 [[package]]
 name = "indexmap"

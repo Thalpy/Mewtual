@@ -51,6 +51,7 @@ COHORTS = (
     ("governance-mount", "critical_namespaces::governance_layout::tests::member_outbox", 8),
     # Include the bounded tail read that keeps earlier ranges addressable.
     ("outbox-engine", "v2_member_outbox", 41),
+    ("profile-index-recovery", "profiles::tests::uncertain_received_profile_index_recovers_one_publication_after_flush", 1),
 )
 
 # The last commit before namespace5. Its source is never modified by this gate. The annotated

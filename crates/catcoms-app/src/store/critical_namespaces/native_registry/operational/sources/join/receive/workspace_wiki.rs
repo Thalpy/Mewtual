@@ -471,7 +471,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .map_err(|_| Refusal::Stale)?;
             let binding = binding
                 .with_authority(replay.profile().spec().founder)
-                .for_document(kind);
+                .for_document(kind)
+                .with_profile_members(
+                    replay
+                        .slots()
+                        .map(|s| (*s.image.admission.as_bytes(), s.image.subject)),
+                );
             let (mount, _fee) = source
                 .metadata
                 .joined_transport_resources(1024)

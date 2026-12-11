@@ -1,5 +1,24 @@
 # Mewtual; Handover
 
+## Combined Chat V2 integration
+
+The combined branch includes the reviewed Alpha 23 follow-ups and uses the
+enabled Chat V2 Preview bundle and its isolated vault. The Alpha 24 release
+branch owns its own build and publication. Leave bounds UI observers separately
+from the admitted departure. Founders can reopen saved messages after leaving.
+Members keep their encrypted history and lose in-app access after leaving.
+
+## V2 server profiles
+
+The bottom-left avatar opens the per-server profile editor. Save keeps the full
+profile in the selected vault and queues it for current peers. Any current member
+holding the signed revision can relay it while its author or founder is offline.
+A solo member can edit and save before inviting anyone. An older private sidebar alias remains local. The initial shared draft uses
+the original admission name. Peers need a profile-capable build
+to display the new records. A damaged media bank does not hold up other profiles.
+A verified peer copy can repair it, and a solo member can save a replacement
+using the previous revision number retained in the authenticated directory.
+
 ## Alpha 24 Chat V2 conversation responsiveness
 
 The preview opens recent local history with one bounded tail request and
@@ -67,11 +86,13 @@ The preview loads local and received messages when a group opens and pages
 as the reader scrolls. A new group can contain just its founder and have
 no received-message archive. The server wrench opens the desktop Settings
 dialog. My Profile opens from the sidebar identity or Ctrl+5. It can save a
-device-local display name for the selected group. Overview can save or reset
-a private server label. Both follow the original admission in sealed vault UI
-state. Other peers still see the identifying information available to their
-client. V2 does not yet publish rich profiles or server branding. Global
-Notifications links to the selected group's message and mention sound overrides. Direct
+signed profile for the selected admission, including the name, bio, images and
+styling members with a profile-capable build can see. Edits stay in the draft
+while navigating within the mounted server, until saved, discarded, or the
+mount ends. Overview saves a private server label in sealed vault UI state.
+Older private sidebar aliases also stay on this device. Shared server branding
+is still pending. Global Notifications links to the selected group's message
+and mention sound overrides. Direct
 live Creates can ring outside the visible chat after a scoped projection read.
 History replay and edits stay quiet. Members can
 inspect the current roster or leave on this device. A founder with removal
@@ -389,11 +410,90 @@ responder still pay through lower retirement. The founder still handles
 one request at a time. One later request can wait and enter by the
 ordinary FIFO, within the original transport limits.
 
-The Windows 50-member run at `5c98cf68` passed in 1,452 seconds with the
-standard test profile. All vaults verified the governing history and
+The local Windows 50-member run at `a5fb5271` passed in 1,452 seconds
+with the standard test profile. All vaults verified the governing history and
 signed common parent. Both partitions selected their own changes and
 recovered all missing operations through the two restarted holders.
 Each holder verified the full archive after reopening alone.
+
+The standard hosted Windows run at `a5fb5271` received `member-19`'s
+Welcome within its original receive window. The review catalogue took
+9.083 seconds to cover. Opening the replacement readers took 3
+milliseconds. The receiver selection reached its final timed checkpoint
+181 milliseconds before the 45-second cutoff, and the joined row was
+published 2.440 seconds after the cutoff. The trace does not attribute
+the gap to a particular file operation or scheduler delay. Scale tests
+now write directly to their archived log with the same profile,
+deadline and signed-history assertions, removing live console forwarding
+from the measurement.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642046)
+
+The selective Windows run at the same revision received `member-22`'s
+Welcome on the bounded retry and published its row 1.678 seconds after
+the fixture cutoff. The standard Linux run recovered `member-31`'s
+Welcome with its final exact request. The review catalogue completed
+531 milliseconds before the cutoff, and the fixture timed out before
+it observed a joined row. Neither run reached the partition.
+[Selective Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253082/job/142719641806)
+· [Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642679)
+
+All 34 focused Linux membership cases passed at `a5fb5271`. Windows
+passed 32 of 34. The stale-roster case got an expected Busy reply before
+scheduling, then the fixture panicked because it tried to poll a task
+that did not exist. The test now forces that Busy reply, retries the
+same read under its original generation, and closes the vault before
+polling the admitted task. It requires the exact stale-session reply.
+The nested-history case durably selected its last reply 515 milliseconds
+after the cutoff. Its wire response and first staging slice were timely.
+The new selection trace distinguishes the replay attempt, capture poll,
+dispatch and blocking start at the same deadline.
+[Windows membership](https://github.com/Thalpy/Mewtual/actions/runs/46669220287/job/142719666012)
+
+With direct artifact logging, hosted Windows completed 26 joins. It
+received the next Welcome on the third exact request. The warm review
+catalogue took 8.579 seconds and completed 1.037 seconds after the
+fixture cutoff. Receiver selection completed 3.748 seconds after it.
+The run ended during enrolment. Removing the console tee did not remove
+the observed catalogue delay.
+[Windows direct-log trace](https://github.com/Thalpy/Mewtual/actions/runs/46686273513/job/142781001949)
+
+The Linux direct-log run also completed 26 joins and received the next
+Welcome on the third exact request. Catalogue cover finished 1.535
+seconds before the cutoff. The full receiver selection finished 582
+milliseconds after it, before any partition checks.
+[Linux direct-log trace](https://github.com/Thalpy/Mewtual/actions/runs/46686273513/job/142781002301)
+
+Warm ActionV1 receiver declaration performs one full parent check
+before the first write after preparing its seed from held authenticated inputs.
+It keeps the original complete first-write check and each post-write
+proof. Cold recovery and RangesV2 keep their checks. The warm fixture
+replaces the original native Index with an equal-byte file at preflight,
+checks refusal before any receiver write, and restores the same Index
+for the subsequent successful selection.
+All five focused Windows App cases passed, including both Ranges cases
+and the existing selected-catalogue and warm-adoption cuts.
+
+At `459450a1`, the next standard Linux run completed 22 joins. The
+next member received its signed Welcome. Catalogue cover took 11.419
+seconds and finished with 1.747 seconds left. The fixture timed out
+before it observed the joined row. The native reader still checked
+the layout markers more than once while decoding the same held bytes.
+Warm ActionV1 now authenticates those held marker bytes after its original
+native inventory check. The complete first-write proof rechecks those
+same files. Cold and Ranges captures keep their existing checks. The
+warm replacement case checks the current layout marker as well as the
+native Index. The warm replacement case, cold receiver recovery and
+Ranges enrolment all passed on Windows. The existing optimized Linux
+lane compares the same 50-member graph, deadline and signed readback.
+[Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
+· [Optimized Linux comparison](https://github.com/Thalpy/Mewtual/actions/runs/46714331554)
+
+The standard Windows run at the same revision completed 21 joins. The
+next member received the original Welcome, then its review catalogue
+finished 3.738 seconds after the fixture cutoff. A reopen refusal was
+logged after the test had already timed out. The trace leaves its cause
+open. The run ended before partition recovery.
+[Standard Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058290)
 
 The local Windows 50-member run at `e69c191c` enrolled all members and
 verified epoch 49 on the oldest member. The second member received six

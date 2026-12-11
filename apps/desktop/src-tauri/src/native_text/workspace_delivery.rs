@@ -4,7 +4,8 @@
 use super::{connected::Source, AppState};
 use crate::server_table::NativeMemberWork;
 use catcoms_app::store::{
-    NativeWikiAction, NativeWorkspaceSender, NativeWorkspaceSession, V2MemberSaveRefusal,
+    NativeWikiAction, NativeWorkspaceChange, NativeWorkspaceSender, NativeWorkspaceSession,
+    V2MemberSaveRefusal,
 };
 use catcoms_net::{NativeWorkspaceEvent, NativeWorkspaceFrame};
 use catcoms_rt::{Clock, OsCryptoRng, PublishSubmission, RequestCancellation, SystemClock};
@@ -25,6 +26,7 @@ pub(super) struct IsolatedPeerNetwork;
 const IDLE: Duration = Duration::from_secs(60);
 const BACKOFF: Duration = Duration::from_secs(2);
 const PACE: Duration = Duration::from_millis(250);
+const RECEIVE_TURN_MS: u64 = 10_000;
 
 /// Only a local mutation makes empty journal tails due. Peer arrivals retain
 /// their own coalesced flag until the publisher has a live subscriber.
@@ -37,7 +39,11 @@ async fn wait(work: &NativeMemberWork, delay: Duration, scope: &mut RequestCance
     }
 }
 
-fn schedule_peer_replay(cursors: [usize; 4], pending: &mut [bool; 4], ready_at: &mut [u64; 4]) {
+fn schedule_peer_replay<const N: usize>(
+    cursors: [usize; N],
+    pending: &mut [bool; N],
+    ready_at: &mut [u64; N],
+) {
     for (index, cursor) in cursors.into_iter().enumerate() {
         if cursor > 0 {
             pending[index] = true;
@@ -191,17 +197,28 @@ async fn publish(
     session: NativeWorkspaceSender,
     mut scope: RequestCancellation,
 ) {
-    let journals = WorkspaceDocument::REPLICATED
+    let journals = WorkspaceDocument::ON_MESH
         .map(|_| Arc::new(catcoms_app::store::NativeWorkspaceJournal::default()));
-    let mut cursors = [0; 4];
+    let mut cursors = [0; WorkspaceDocument::ON_MESH.len()];
     let mut slot = 0;
-    let mut ready_at = [0u64; 4];
-    let mut replay_at = [None; 4];
-    let mut replay_for_peer = [false; 4];
+    let mut ready_at = [0u64; WorkspaceDocument::ON_MESH.len()];
+    let mut replay_at = [None; WorkspaceDocument::ON_MESH.len()];
+    let mut replay_for_peer = [false; WorkspaceDocument::ON_MESH.len()];
     let mut next_peer_replay = 0;
+    let mut profile_dirty = 0u64;
+    let mut next_profile = 0;
+    let mut prefer_change = true;
     #[cfg(test)]
     let mut last_interest = None;
     while !scope.is_cancelled() {
+        let changed = source
+            .member_work()
+            .profile_changes
+            .swap(0, Ordering::AcqRel);
+        if changed != 0 {
+            profile_dirty |= changed;
+            ready_at[WorkspaceDocument::Profiles.index()] = 0;
+        }
         let interested = session.has_subscriber();
         #[cfg(test)]
         if last_interest.replace(interested) != Some(interested)
@@ -262,8 +279,24 @@ async fn publish(
         let original = scope.clone();
         // Give each document one bounded turn. A full or damaged journal cannot
         // keep the other tabs from catching up with this membership.
-        let kind = WorkspaceDocument::REPLICATED[index];
-        let cursor = cursors[kind.index()];
+        let kind = WorkspaceDocument::ON_MESH[index];
+        // Alternate a targeted update with ordinary catch-up when both are due.
+        // Rotation keeps a repeatedly edited slot from starving another writer.
+        let targeted = kind == WorkspaceDocument::Profiles && prefer_change && profile_dirty != 0;
+        let cursor = if targeted {
+            ((profile_dirty.rotate_right(next_profile).trailing_zeros() + next_profile) % 64)
+                as usize
+        } else {
+            cursors[index]
+        };
+        #[cfg(test)]
+        let relay_probe = if targeted {
+            profile_receive_probe(state, kind).filter(|probe| {
+                probe.slot.get() == Some(&(cursor as u8)) && probe.wakes.load(Ordering::SeqCst) != 0
+            })
+        } else {
+            None
+        };
         let pass = journals[kind.index()].clone();
         let retained = source.clone();
         let result = if founder {
@@ -325,6 +358,14 @@ async fn publish(
         let Some(frame) = reply.founder_packet() else {
             break;
         };
+        if kind == WorkspaceDocument::Profiles {
+            prefer_change = !targeted;
+        }
+        if targeted && frame.packet.is_none() {
+            profile_dirty &= !(1u64 << cursor);
+            ready_at[index] = 0;
+            continue;
+        }
         if cursor >= frame.log_len {
             drop(reply);
             if std::mem::take(&mut replay_for_peer[index]) {
@@ -335,9 +376,18 @@ async fn publish(
             }
             // A save wakes the tail immediately. The slower full pass covers
             // peers which subscribed later or lost an earlier revision.
-            let deadline =
-                replay_at[index].get_or_insert_with(|| now.saturating_add(IDLE.as_millis() as u64));
-            ready_at[index] = *deadline;
+            let deadline = replay_at[index].get_or_insert_with(|| {
+                now.saturating_add(if kind == WorkspaceDocument::Profiles {
+                    600_000
+                } else {
+                    IDLE.as_millis() as u64
+                })
+            });
+            ready_at[index] = if kind == WorkspaceDocument::Profiles && profile_dirty != 0 {
+                0
+            } else {
+                *deadline
+            };
             continue;
         }
         // The old preview saved some member-only operations with no remote
@@ -357,8 +407,18 @@ async fn publish(
             ready_at[index] = now.saturating_add(BACKOFF.as_millis() as u64);
             continue;
         }
+        #[cfg(test)]
+        if let Some(probe) = relay_probe {
+            probe.relayed.notify_one();
+        }
         drop(reply);
-        cursors[kind.index()] += 1;
+        if kind == WorkspaceDocument::Profiles {
+            profile_dirty &= !(1u64 << cursor);
+            next_profile = (cursor as u32 + 1) % 64;
+        }
+        if !targeted {
+            cursors[index] += 1;
+        }
         if wait(source.member_work(), PACE, &mut scope).await {
             ready_at.fill(0);
         }
@@ -386,13 +446,16 @@ async fn synchronize<R: tauri::Runtime>(
             continue;
         };
         let journals =
-            Arc::new(WorkspaceDocument::REPLICATED.map(|_| {
+            Arc::new(WorkspaceDocument::ON_MESH.map(|_| {
                 catcoms_app::store::NativeWorkspaceJournal::with_notices(notices.clone())
             }));
         // Drain fragments even while a previous document is waiting on the
         // selected member or disk. Completed frames retain their original
         // mesh byte credit and their exact live carrier through persistence.
-        let (tx, mut rx) = tokio::sync::mpsc::channel(WorkspaceDocument::REPLICATED.len());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(WorkspaceDocument::ON_MESH.len());
+        // Reserve space before writing. A busy row can have one queued and
+        // one publishing completion, neither of which retains the paid frame.
+        let (committed_tx, committed_rx) = tokio::sync::mpsc::channel(1);
         let sending = publish(
             source,
             &state,
@@ -412,6 +475,7 @@ async fn synchronize<R: tauri::Runtime>(
             session.scope.clone(),
         );
         let mut receiver_life = session.scope.clone();
+        let completion_life = session.scope.clone();
         let ingest = async {
             while let Some(event) = session.next().await {
                 if let NativeWorkspaceEvent::Frame(frame) = event {
@@ -424,30 +488,57 @@ async fn synchronize<R: tauri::Runtime>(
         };
         let persist = async {
             loop {
-                let frame = tokio::select! {biased; _=receiver_life.cancelled()=>break, next=rx.recv()=>match next{Some(frame)=>frame,None=>break}};
-                if let Some(kind) = receive(&state, source, founder, &journals, frame).await {
-                    source.notify_workspace_document(app, &state, kind).await;
+                let ticket = tokio::select! {
+                    biased;
+                    _ = receiver_life.cancelled() => break,
+                    ticket = committed_tx.reserve() => match ticket {
+                        Ok(ticket) => ticket,
+                        Err(_) => break,
+                    },
+                };
+                let frame = tokio::select! {
+                    biased;
+                    _ = receiver_life.cancelled() => break,
+                    next = rx.recv() => match next {
+                        Some(frame) => frame,
+                        None => break,
+                    },
+                };
+                if let Some(change) = receive(&state, source, founder, &journals, frame).await {
+                    ticket.send(change);
                 }
             }
+            drop(committed_tx);
             rx.close();
         };
-        tokio::select! {_=sending=>{},_=discovery=>{},_=async{tokio::join!(ingest,persist);}=>{}}
+        let finish = publish_received(app, &state, source, committed_rx, completion_life);
+        tokio::select! {_=sending=>{},_=discovery=>{},_=async{tokio::join!(ingest,persist,finish);}=>{}}
     }
+}
+
+struct ReceivedWorkspaceChange {
+    kind: WorkspaceDocument,
+    change: NativeWorkspaceChange,
+    #[cfg(test)]
+    probe: Option<Arc<super::tests::ProfileReceiveProbe>>,
 }
 
 async fn receive(
     state: &AppState,
     source: &Arc<Source>,
     founder: bool,
-    journals: &Arc<[catcoms_app::store::NativeWorkspaceJournal; 4]>,
+    journals: &Arc<[catcoms_app::store::NativeWorkspaceJournal; WorkspaceDocument::ON_MESH.len()]>,
     frame: NativeWorkspaceFrame,
-) -> Option<WorkspaceDocument> {
+) -> Option<ReceivedWorkspaceChange> {
     let frame = Arc::new(frame);
     let scope = frame.constrain(source.negative());
     // A busy vault gets another full journal pass. Release a paid frame after
     // one bounded turn so unrelated authors and tabs can continue meanwhile.
-    let end = SystemClock.monotonic_ms().saturating_add(10_000);
-    while !scope.is_cancelled() && SystemClock.monotonic_ms() < end {
+    let end = SystemClock.monotonic_ms().saturating_add(RECEIVE_TURN_MS);
+    let (kind, reply) = loop {
+        if scope.is_cancelled() || SystemClock.monotonic_ms() >= end {
+            return None;
+        }
         // A fully assembled and budgeted frame gets one FIFO turn, including
         // when chat history is continuously active. Its original live carrier
         // and the selected row remain mandatory at every write.
@@ -478,7 +569,7 @@ async fn receive(
                     &current_scope,
                     &SystemClock,
                 )?;
-                reply.with_publication(|changed| (changed == "true").then_some(kind))
+                Ok::<_, V2MemberSaveRefusal>((kind, reply))
             })
             .await
         } else {
@@ -507,22 +598,12 @@ async fn receive(
                     &SystemClock,
                     &mut OsCryptoRng,
                 )?;
-                reply.with_publication(|changed| (changed == "true").then_some(kind))
+                Ok::<_, V2MemberSaveRefusal>((kind, reply))
             })
             .await
         };
         match result {
-            Ok(Ok(changed)) => {
-                #[cfg(test)]
-                eprintln!(
-                    "workspace received {} bytes, founder={founder}, changed {changed:?}",
-                    frame
-                        .current_data()
-                        .map(|(_, _, bytes)| bytes.len())
-                        .unwrap_or_default()
-                );
-                return changed;
-            }
+            Ok(Ok(saved)) => break saved,
             Ok(Err(V2MemberSaveRefusal::Busy)) => {}
             _ => {
                 // Diagnostics carry no group, endpoint, contents, or retained
@@ -538,11 +619,116 @@ async fn receive(
             }
         }
         SystemClock.sleep(PACE).await;
-    }
-    None
+    };
+    // A successful write passes only its effects and exact publication
+    // observation to the reserved lane. Release both allocations before a
+    // busy publication can wait, even if persistence used the entire turn.
+    #[cfg(test)]
+    let slot = reply.profile_publication_slot();
+    let change = reply.into_received_change();
+    drop(frame);
+    #[cfg(test)]
+    let probe = profile_receive_probe(state, kind).filter(|probe| {
+        if change.is_some() {
+            if slot.is_some_and(|slot| probe.slot.set(slot).is_ok()) {
+                probe.receive_deadline.set(end).unwrap();
+                return true;
+            }
+        } else if probe.watch_duplicate.load(Ordering::SeqCst) {
+            probe.duplicate.notify_one();
+        }
+        false
+    });
+    change.map(|change| ReceivedWorkspaceChange {
+        kind,
+        change,
+        #[cfg(test)]
+        probe,
+    })
 }
 
-// The outer type selects one of four bounded journal caches. The issuing
+#[cfg(test)]
+fn profile_receive_probe(
+    state: &AppState,
+    kind: WorkspaceDocument,
+) -> Option<Arc<super::tests::ProfileReceiveProbe>> {
+    if kind != WorkspaceDocument::Profiles {
+        return None;
+    }
+    state
+        .native_text
+        .profile_receive_probe
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+async fn publish_received<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: &Source,
+    mut inbox: tokio::sync::mpsc::Receiver<ReceivedWorkspaceChange>,
+    mut scope: RequestCancellation,
+) {
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = scope.cancelled() => return,
+            next = inbox.recv() => next,
+        };
+        let Some(next) = next else { return };
+        let ReceivedWorkspaceChange {
+            kind,
+            change,
+            #[cfg(test)]
+            probe,
+        } = next;
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                _ = probe.saved.wait_once() => {}
+            }
+        }
+        // This is already durable. A temporary fence conflict can defer the
+        // effects to a later turn until the original publication scope retires.
+        loop {
+            let result = tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                result = source.publish_workspace_change(app, state, kind, &change) => result,
+            };
+            match result {
+                Ok(()) => {
+                    #[cfg(test)]
+                    if let Some(probe) = &probe {
+                        probe.wakes.fetch_add(1, Ordering::SeqCst);
+                    }
+                    break;
+                }
+                Err(V2MemberSaveRefusal::Busy) =>
+                {
+                    #[cfg(test)]
+                    if let Some(probe) = &probe {
+                        probe.busy.notify_one();
+                    }
+                }
+                Err(_) => {
+                    tracing::debug!(?kind, "saved workspace receive lost its publication scope");
+                    break;
+                }
+            }
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                _ = SystemClock.sleep(PACE) => {}
+            }
+        }
+    }
+}
+
+// The outer type selects a bounded workspace domain. The issuing
 // runtime opens the ciphertext and verifies that exact inner type before I/O.
 fn kind_from_wire(wire: &[u8]) -> Result<WorkspaceDocument, V2MemberSaveRefusal> {
     if wire.len() > catcoms_storage::pad::OP_PAD_CEILING + 1024 {
@@ -550,12 +736,31 @@ fn kind_from_wire(wire: &[u8]) -> Result<WorkspaceDocument, V2MemberSaveRefusal>
     }
     let op =
         catcoms_replication::SealedOp::decode(wire).map_err(|_| V2MemberSaveRefusal::Failed)?;
+    if op.doc_type == WorkspaceDocument::Profiles.doc_type()
+        && op.doc_id == catcoms_replication::member_profile::DOCUMENT
+    {
+        return Ok(WorkspaceDocument::Profiles);
+    }
     WorkspaceDocument::from_doc_type(op.doc_type).ok_or(V2MemberSaveRefusal::Failed)
 }
 
 #[cfg(test)]
 mod replay_scheduling_tests {
     use super::*;
+
+    #[test]
+    fn repeated_profile_edits_wake_only_their_own_slots() {
+        let work = NativeMemberWork::new();
+        work.wake_profile(0);
+        work.wake_profile(63);
+        work.wake_profile(0);
+        assert_eq!(
+            work.profile_changes.swap(0, Ordering::AcqRel),
+            1 | (1u64 << 63)
+        );
+        assert!(!work.workspace_mutation.load(Ordering::Acquire));
+        assert!(!work.workspace_peer_replay.load(Ordering::Acquire));
+    }
 
     #[test]
     fn a_new_reader_only_replays_previously_walked_prefixes() {

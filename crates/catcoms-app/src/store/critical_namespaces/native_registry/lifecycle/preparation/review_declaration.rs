@@ -62,14 +62,23 @@ impl VerifiedRecipientReviewParent {
         value.require_preserved(store)?;
         Ok(value)
     }
-    pub(in crate::store) fn capture(store: &ServerStore) -> Result<Self, AppError> {
+    /// Capture the ActionV1 recipient. A warm caller must check these same
+    /// held native roles and Current before its first catalogue write.
+    pub(in crate::store) fn capture_action(
+        store: &ServerStore,
+        warm: bool,
+    ) -> Result<Self, AppError> {
         use super::super::data::Backend;
         let policy = store
             .governance_layout_policy
             .as_ref()
             .ok_or_else(refused)?;
         let pool = policy.native_pool.as_ref().ok_or_else(refused)?;
-        let (native, layout) = ReviewDeclarationInventory::capture_with_layout(store, pool)?;
+        let (native, layout) = if warm {
+            ReviewDeclarationInventory::capture_warm_recipient(store, pool)?
+        } else {
+            ReviewDeclarationInventory::capture_with_layout(store, pool)?
+        };
         let key = Zeroizing::new(store.keys.db_key()?);
         let plain = Zeroizing::new(unseal(&key, &unframe(native.catalog().0)?)?);
         let parsed =
@@ -105,7 +114,9 @@ impl VerifiedRecipientReviewParent {
             original_pending: binding.source,
             pin: binding.pin,
         };
-        native.require_original(store)?;
+        if !warm {
+            native.require_original(store)?;
+        }
         Ok(Self {
             native,
             layout,

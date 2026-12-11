@@ -1342,6 +1342,43 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             std::fs::remove_file(&outcome_path).unwrap();
             std::fs::rename(late_original, &outcome_path).unwrap();
 
+            // Warm seed preparation has finished using its held inputs.
+            // The remaining live proof must refuse an equal-byte replacement
+            // of the native Index or the layout marker before any write.
+            let current_marker = only_named(
+                dir.path(),
+                crate::store::critical_namespaces::current_layout::CURRENT_MARKER,
+            );
+            for original in [&index, &current_marker] {
+                let parked = original.with_extension("held-before-review-scratch");
+                let raw = std::fs::read(original).unwrap();
+                let (file, held) = (original.to_path_buf(), parked.clone());
+                let (refused, reached) = with_receiver_hook(
+                    ReceiverFault::CatalogPreflight,
+                    move || {
+                        std::fs::rename(&file, held).unwrap();
+                        std::fs::write(file, raw).unwrap();
+                    },
+                    || inspect().select_registered_with_review_storage(&fresh, &mut rng),
+                );
+                assert!(reached);
+                assert!(
+                    refused.is_err_and(|error| !matches!(error, AppError::ChatV2JoinReviewReopen))
+                );
+                assert_eq!(std::fs::read(&current).unwrap(), previous);
+                for name in [
+                    "chat-critical-namespaces.review-receiver.claim",
+                    "chat-critical-namespaces.governance.seed",
+                    crate::store::critical_namespaces::Slot::Stage.name(),
+                    "chat-critical-namespaces.review-receiver.marker",
+                ] {
+                    assert!(!dir.path().join(name).exists(), "unexpected output {name}");
+                }
+                assert!(!review.exists());
+                std::fs::remove_file(original).unwrap();
+                std::fs::rename(parked, original).unwrap();
+            }
+
             let pool = warm_review_pool.unwrap();
             let pressure = std::rc::Rc::new(std::cell::RefCell::new(None));
             let exhaust = || {

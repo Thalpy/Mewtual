@@ -78,6 +78,33 @@ impl MembershipReplyProbe {
     }
 }
 
+/// Observe the receive and targeted export of an already persisted profile.
+pub(super) struct ProfileReceiveProbe {
+    pub(super) slot: std::sync::OnceLock<u8>,
+    pub(super) receive_deadline: std::sync::OnceLock<u64>,
+    pub(super) saved: Arc<AdmissionBarrier>,
+    pub(super) busy: Notify,
+    pub(super) relayed: Notify,
+    pub(super) wakes: std::sync::atomic::AtomicUsize,
+    pub(super) watch_duplicate: AtomicBool,
+    pub(super) duplicate: Notify,
+}
+
+impl ProfileReceiveProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: std::sync::OnceLock::new(),
+            receive_deadline: std::sync::OnceLock::new(),
+            saved: AdmissionBarrier::new(),
+            busy: Notify::new(),
+            relayed: Notify::new(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+            watch_duplicate: AtomicBool::new(false),
+            duplicate: Notify::new(),
+        })
+    }
+}
+
 pub(super) struct GoverningApplyProbe {
     pub(super) preparation_busy: Arc<AdmissionBarrier>,
     pub(super) short_capture: AtomicBool,
@@ -662,13 +689,14 @@ async fn native_join_fixture_args(
     queue: &Queue,
     created: &serde_json::Value,
 ) -> serde_json::Value {
-    let invite = invite_command(
+    let code = command_value_after_busy(
         founder,
+        queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
-    );
-    run(queue).await;
-    let code = found_value(invite.await.unwrap());
+    )
+    .await;
     serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
         "serverName":"Other server","isDm":false,"allowSwitchboards":false})
 }
@@ -3022,11 +3050,45 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     run(&queue).await;
     let saved = found_value(saved.await.unwrap());
 
-    let stale = invite_command(&main, "get_native_chat_members", request.clone());
-    let worker = run(&queue);
+    // List may refuse before scheduling while a connected worker holds the
+    // table. Exercise that refusal, then capture the same read without
+    // polling it so the original-vault close still wins before its first turn.
+    let table = state.servers.lock().await;
+    let busy = invite_command(&main, "get_native_chat_members", request.clone());
+    assert!(queue.lock().unwrap().is_empty());
+    let tauri::ipc::InvokeResponse::Err(busy) = busy.await.unwrap() else {
+        panic!("a busy table must refuse roster admission");
+    };
+    assert_eq!(busy.0.as_str(), Some(membership::BUSY));
+    drop(table);
+    let original_generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let (stale, worker) = timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(
+                state.ui_session_generation.load(Ordering::SeqCst),
+                original_generation
+            );
+            let reply = invite_command(&main, "get_native_chat_members", request.clone());
+            let pending = queue.lock().unwrap().pop();
+            if let Some(work) = pending {
+                assert!(queue.lock().unwrap().is_empty());
+                return (reply, work);
+            }
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("roster returned success before scheduling");
+            };
+            assert_eq!(error.0.as_str(), Some(membership::BUSY));
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("capture the original unpolled roster request");
     let _close = register_vault_close(&state).await.unwrap();
     worker.await;
-    refused(stale.await.unwrap());
+    let tauri::ipc::InvokeResponse::Err(stale) = stale.await.unwrap() else {
+        panic!("the unpolled roster published after its vault closed");
+    };
+    assert_eq!(stale.0.as_str(), Some(listing::STALE));
     sources::close_server_rows(&state, &SystemClock)
         .await
         .unwrap();
@@ -10606,10 +10668,37 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
     *state.native_text.departure_after_admission.lock().unwrap() = Some(edge.clone());
     let (lost, task) = leave_at(&edge).await;
     drop(lost);
+    let lane = &state.native_text.departure;
+    let observers = (1..departure::MAX_OBSERVERS)
+        .map(|_| leave())
+        .collect::<Vec<_>>();
+    // Even unpolled duplicate tasks own an observer slot at router admission.
+    let excess = leave();
+    assert_eq!(queue.lock().unwrap().len(), observers.len());
+    expect_busy(excess.await.unwrap());
+    assert_eq!(lane.available_observers(), 0);
+    let observers = observers
+        .into_iter()
+        .map(|reply| (reply, tokio::spawn(run(&queue))))
+        .collect::<Vec<_>>();
     let locking = lock_session_outcome_inner(&state, None);
     tokio::pin!(locking);
     pending_once(locking.as_mut()).await;
     assert!(state.session_lock_requested.load(Ordering::SeqCst));
+    timeout(Duration::from_secs(5), async {
+        for (reply, worker) in observers {
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("an observer from the locked session returned success");
+            };
+            assert_eq!(error.0, listing::STALE);
+            worker.await.unwrap();
+        }
+        while lane.available_observers() != departure::MAX_OBSERVERS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Lock releases all IPC slots while the admitted Leave is still parked");
     assert!(state.servers.lock().await.native(&server).is_some());
     assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
     edge.release.notify_one();

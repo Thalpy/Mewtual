@@ -667,7 +667,7 @@ try {
   // A private debugger endpoint plus our exact navigation prevents touching an existing app.
   // The native scenario opens its own fixture URL below. Starting the legacy
   // app only to interrupt its first load races the cold Svelte transform.
-  if (!["native-text", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
+  if (!["native-text", "native-text-departed", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
 
   if (process.env.FLOW_SCENARIO === "workspace-parity") {
     // Run one contract on both actual renderers. A painted or selected tab
@@ -741,8 +741,49 @@ try {
     }
   } else if (process.env.FLOW_SCENARIO === "native-settings") {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
-    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=profile");
     await cdp.waitReady();
+    const press = async (key, code, windowsVirtualKeyCode, modifiers = 0) => {
+      const event = {key, code, windowsVirtualKeyCode, modifiers};
+      // Chromium's button activation by Enter needs its character event too.
+      await cdp.send("Input.dispatchKeyEvent", key === "Enter"
+        ? {...event, type: "keyDown", text: "\r", unmodifiedText: "\r"}
+        : {...event, type: "rawKeyDown"});
+      await cdp.send("Input.dispatchKeyEvent", {...event, type: "keyUp"});
+    };
+    const assertValue = (label, actual, expected) => assertEqual(label, {actual}, {actual: expected});
+    for (const [opener, own] of [[".member-row.is-you .member-link", true], [".member-row:not(.is-you) .member-link", false]]) {
+      const ready = await cdp.eval(`(async () => {
+        const deadline = performance.now() + 10000;
+        while (performance.now() < deadline) {
+          const opener = document.querySelector(${JSON.stringify(opener)});
+          if (opener) { opener.focus(); return document.activeElement === opener; }
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        return false;
+      })()`);
+      if (!ready) throw Error("Profile opener could not receive keyboard focus");
+      await press("Enter", "Enter", 13);
+      const activeProfileControl = () => cdp.eval(`document.activeElement?.closest("dialog[open]") ?
+        document.activeElement.getAttribute("aria-label") || document.activeElement.textContent.trim() : null`);
+      failed |= !assertValue("Profile opens at Close", await activeProfileControl(), "Close profile");
+      await press("Tab", "Tab", 9, 8);
+      failed |= !assertValue("Shift+Tab wraps inside the profile", await activeProfileControl(), own ? "Edit your profile" : "flipnotes");
+      if (!own) {
+        await press("Enter", "Enter", 13);
+        failed |= !assertValue("Profile spoiler is keyboard operable",
+          await cdp.eval(`!!document.querySelector("dialog[open] [data-spoiler].revealed")`), true);
+      }
+      await press("Tab", "Tab", 9);
+      failed |= !assertValue("Tab wraps back to Close", await activeProfileControl(), "Close profile");
+      await cdp.eval(`document.querySelector(".you-panel").focus()`);
+      failed |= !assertValue("Background cannot receive focus", await activeProfileControl(), "Close profile");
+      await press("5", "Digit5", 53, 2);
+      failed |= !assertValue("Background shortcuts are blocked", await cdp.eval(`!!document.querySelector(".profile-workspace")`), false);
+      await press("Escape", "Escape", 27);
+      failed |= !assertValue("Escape returns focus to the profile opener", await cdp.eval(
+        `!document.querySelector("dialog[open]") && document.activeElement === document.querySelector(${JSON.stringify(opener)})`), true);
+    }
     const result = await cdp.eval(`(async () => {
       const find = async (read, label) => {
         const end = performance.now() + 10000;
@@ -761,7 +802,7 @@ try {
         if (!element.contains(hit)) throw Error("Cannot click " + selector + " through " + hit?.outerHTML.slice(0, 180));
         hit.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
       };
-      const dialog = name => document.querySelector('[role="dialog"][aria-label="' + name + '"]');
+      const dialog = name => document.querySelector(':is([role="dialog"],dialog[open])[aria-label="' + name + '"]');
       const edit = async (label, value) => {
         const input = await find(() => document.querySelector('[aria-label="' + label + '"]'), label);
         input.value = value;
@@ -773,14 +814,86 @@ try {
       const close = name => click('[aria-label="' + name + '"][role="dialog"] .stx-esc');
       const button = (panel, title) => [...panel.querySelectorAll("button")].find(b => b.textContent.trim() === title);
       await click('.you-panel');
-      const account = await find(() => dialog("Settings"), "personal settings dialog");
-      const personal = account.querySelector("h1")?.textContent;
-      await edit("Your display name", "Captain Rowan");
-      await close("Settings");
-      const who = document.querySelector(".you-panel .nm")?.textContent;
+      const account = await find(() => document.querySelector(".profile-workspace .profile-tab"), "server profile editor");
+      if (dialog("Settings")) throw Error("Avatar opened global settings");
+      const personal = document.querySelector(".profile-workspace")?.previousElementSibling?.textContent;
+      const field = account.querySelector('input[placeholder="display name"]');
+      if (field.value !== "Rowan" || document.querySelector(".you-panel .nm")?.textContent.trim() !== "Private Rowan") throw Error("Private alias entered the public draft");
+      const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+      const imageFiles = (alternate = false) => {
+        const bytes = Uint8Array.from(atob(gif), c => c.charCodeAt(0));
+        if (alternate) bytes[13] = 0x66; // another valid palette in the same one-pixel image
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([bytes],"avatar.gif",{type:"image/gif"}));
+        return transfer.files;
+      };
+      // A late read from a replaced file must not replace the new avatar.
+      const slowFile = new File([Uint8Array.from(atob(gif), c => c.charCodeAt(0))],"slow.gif",{type:"image/gif"});
+      let release;
+      const originalBytes = slowFile.arrayBuffer.bind(slowFile);
+      slowFile.arrayBuffer = () => new Promise(resolve => {release = async () => resolve(await originalBytes());});
+      const delayed = new DataTransfer(); delayed.items.add(slowFile);
+      const avatarInput = account.querySelector('input[type="file"]');
+      avatarInput.files = delayed.files; avatarInput.dispatchEvent(new Event("change",{bubbles:true}));
+      for (const input of account.querySelectorAll('input[type="file"]')) {
+        input.files = imageFiles(); input.dispatchEvent(new Event("change",{bubbles:true}));
+      }
+      await find(() => account.querySelector(".banner-preview") && account.querySelector("img.avatar"),"avatar and banner previews");
+      button(account,"Save profile").click();
+      await find(() => document.querySelector(".you-panel img") && document.querySelector(".you-panel .nm")?.textContent.trim() === "Rowan","image-only save kept alias private");
+      const clearAvatar = avatarInput.closest(".avatar-row").querySelector("button");
+      clearAvatar.click();
+      await release(); await new Promise(resolve=>setTimeout(resolve,0));
+      if (account.querySelector(".avatar-row img.avatar")) throw Error("A stale image read restored a removed avatar");
+      const reopenedAvatar = account.querySelector('input[type="file"]');
+      reopenedAvatar.files = imageFiles(); reopenedAvatar.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => account.querySelector(".avatar-row img.avatar"),"chosen avatar");
+      field.value = "Captain Rowan"; field.dispatchEvent(new Event("input",{bubbles:true}));
+      const bio = account.querySelector("textarea"); bio.value = "Roll for snacks."; bio.dispatchEvent(new Event("input",{bubbles:true}));
+      const selectTab = name => [...account.querySelectorAll('[role="tab"]')].find(b => b.textContent.trim() === name).click();
+      selectTab("Name style"); selectTab("Arrival"); selectTab("Identity");
+      button(account,"Save profile").click();
+      const who = await find(() => document.querySelector(".you-panel .nm")?.textContent.trim() === "Captain Rowan" && "Captain Rowan","saved avatar panel name");
+      const savedAvatar = account.querySelector(".avatar-row img.avatar").src;
+      const draftAvatarInput = account.querySelector('input[type="file"]');
+      draftAvatarInput.files = imageFiles(true);
+      draftAvatarInput.dispatchEvent(new Event("change",{bubbles:true}));
+      bio.value = "Unsaved draft bio."; bio.dispatchEvent(new Event("input",{bubbles:true}));
+      const draftAvatar = await find(() => {
+        const current = account.querySelector(".avatar-row img.avatar")?.src;
+        return current && current !== savedAvatar && current;
+      }, "unsaved replacement avatar");
+      for (const chat of [".surface-bar button:first-child", ".rail-scroll .server-icon.active"]) {
+        await click(chat);
+        await find(() => !document.querySelector(".profile-workspace"), "return to Chat");
+        await click(".you-panel");
+        const reopened = await find(() => document.querySelector(".profile-workspace .profile-tab"), "reopened editor");
+        if (reopened.querySelector("textarea").value !== "Unsaved draft bio."
+          || reopened.querySelector(".avatar-row img.avatar")?.src !== draftAvatar
+          || !reopened.querySelector(".psave .dirty")) throw Error("Navigating discarded the unsaved profile");
+      }
+      const newPick = document.querySelector('.profile-workspace input[type="file"]');
+      release = undefined;
+      newPick.files = delayed.files;
+      newPick.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => release, "pending avatar read");
+      await click(".rail-scroll .server-icon.active");
+      await find(() => !document.querySelector(".profile-workspace"), "Chat while image is decoding");
+      await release();
+      await click(".you-panel");
+      const draft = await find(() => document.querySelector(".profile-workspace .profile-tab"), "editor after pending decode");
+      await find(() => draft.querySelector(".avatar-row img.avatar")?.src === savedAvatar, "avatar decoded during same-server navigation");
+      button(draft,"Discard").click();
+      await find(() => draft.querySelector("textarea").value === "Roll for snacks."
+        && draft.querySelector(".avatar-row img.avatar")?.src === savedAvatar && !draft.querySelector(".psave .dirty"), "discarded profile restored baseline");
+      await click('.member-row.is-you .member-link');
+      const card = await find(() => dialog("Server profile"),"member profile card");
+      if (card.querySelector(".pc-desc")?.textContent !== "Roll for snacks.") throw Error("Saved member bio was lost");
+      button(card,"Edit your profile").click();
+      const savedPersonal = document.querySelector('.profile-workspace input[placeholder="display name"]').value;
+      await click(".surface-bar button:first-child");
+      await find(() => document.querySelector(".own-message .gutter-avatar img") && [...document.querySelectorAll(".author strong")].some(el => el.textContent.trim() === "Ember"), "own avatar and verified remote profile in chat");
       await click('.you-panel');
-      const savedPersonal = dialog("Settings").querySelector('input[aria-label="Your display name"]').value;
-      await close("Settings");
       const wrench = '.server-head [aria-label="Server settings"]';
       await click(wrench);
       const server = await find(() => dialog("Server settings"), "server settings dialog");
@@ -800,24 +913,27 @@ try {
       overrides.click();
       const back = await find(() => dialog("Server settings")?.querySelector(".sound-settings-list select"), "server notifications");
       const override = back.value;
-      const context = "a1".repeat(32), live = "ed".repeat(32);
+      const context = "a1".repeat(32), live = "ed".repeat(32), ordinary = "ee".repeat(32);
       const bridge = window.__TAURI_INTERNALS__;
       const base = bridge.invoke.bind(bridge);
       const oscillator = AudioContext.prototype.createOscillator;
       let chimes = 0, reads = 0;
       AudioContext.prototype.createOscillator = function (...args) { chimes++; return oscillator.apply(this, args); };
       bridge.invoke = async (command, args, options) => {
-        if (command === "get_message_page" && args?.receivedAction === live && args.expectedContext === context) {
+        if (command === "get_message_page" && [ordinary,live].includes(args?.receivedAction) && args.expectedContext === context) {
           reads++;
-          return { backend:"text-v2", scope:"received-live", item: { action:live, text:"Hi @[Rowan]", certainty:"proven",
+          return { backend:"text-v2", scope:"received-live", item: { action:args.receivedAction,
+            text:args.receivedAction === live ? "Hi @[Captain Rowan]" : "Ordinary message", certainty:"proven",
             presentation:{signer:"d2".repeat(32), presented_ms:"1787227200000", reply_to:null} } };
         }
         return base(command,args,options);
       };
       try {
         const event = {event:"chat-v2-live-create", payload:{server:1,context,channel:"1",action:live}};
+        await base("plugin:event|emit", {...event, payload:{...event.payload, action:ordinary}});
+        await find(() => reads === 1, "ordinary message classified with ordinary sounds off");
         await base("plugin:event|emit", event);
-        await find(() => chimes === 3, "three-note mention cue through the original admission name");
+        await find(() => chimes === 3, "three-note mention cue through the published profile name");
         await base("plugin:event|emit", event);
       } finally {
         AudioContext.prototype.createOscillator = oscillator;
@@ -831,11 +947,54 @@ try {
       const coldLabel = remounted.querySelector('input[aria-label="Your server label"]')?.value;
       button(remounted, "Notifications").click();
       const coldOverride = (await find(() => remounted.querySelector(".sound-settings-list select"), "saved sound override on new mount")).value;
+      await close("Server settings");
+      const repair = async (name, patch = {}) => {
+        const args = {server:1, expectedContext:context};
+        const roster = await base("get_native_chat_members", args);
+        const current = await base("get_native_server_profile", {...args, admission:roster.members.find(m => m.you).admission});
+        await base("set_native_server_profile", {...args, profile:{...current.profile, ...patch, name}});
+        await base("plugin:event|emit", {event:"chat-v2-workspace-document", payload:{server:1, context, document:"profiles"}});
+        await find(() => document.querySelector(".you-panel .nm")?.textContent.trim() === name, "repaired profile projection");
+      };
+      // Repair reaches the selected server while its profile editor is still closed.
+      await repair("Repaired Rowan");
+      await click(".you-panel");
+      const repaired = await find(() => document.querySelector(".profile-workspace .profile-tab"), "repaired profile editor");
+      const repairedName = repaired.querySelector('input[placeholder="display name"]');
+      if (repairedName.value !== "Repaired Rowan" || repaired.querySelector(".psave .dirty")) throw Error("Repair made the clean draft stale");
+      repairedName.value = "Keep my edit";
+      repairedName.dispatchEvent(new Event("input",{bubbles:true}));
+      await repair("Latest Rowan");
+      if (repairedName.value !== "Keep my edit" || !repaired.querySelector(".psave .dirty")) throw Error("Repair discarded the dirty draft");
+      button(repaired,"Discard").click();
+      release = undefined;
+      const repairAvatar = repaired.querySelector('input[type="file"]');
+      const alternate = imageFiles(true)[0];
+      const alternateBytes = alternate.arrayBuffer.bind(alternate);
+      alternate.arrayBuffer = () => new Promise(resolve => {release = async () => resolve(await alternateBytes());});
+      const pendingRepairAvatar = new DataTransfer();
+      pendingRepairAvatar.items.add(alternate);
+      const avatarBeforeRepair = repaired.querySelector(".avatar-row img.avatar").src;
+      repairAvatar.files = pendingRepairAvatar.files;
+      repairAvatar.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => release, "pending image during profile repair");
+      await repair("Rowan with defaults", {font:"", effect:""});
+      if (repairedName.value !== "Rowan with defaults" || repaired.querySelector(".psave .dirty")) throw Error("The pending image blocked a clean draft from following repair");
+      await release();
+      await find(() => repaired.querySelector(".avatar-row img.avatar")?.src !== avatarBeforeRepair
+        && repaired.querySelector(".psave .dirty"), "pending image survived profile repair");
+      button(repaired,"Discard").click();
+      [...repaired.querySelectorAll('[role="tab"]')].find(b => b.textContent.trim() === "Name style").click();
+      const font = await find(() => repaired.querySelector('.ns-tile[aria-pressed="false"]'), "another profile font");
+      font.click();
+      await find(() => repaired.querySelector(".psave .dirty"), "style changes against empty saved fields");
+      await repair("New verified name");
+      if (font.getAttribute("aria-pressed") !== "true" || !repaired.querySelector(".psave .dirty")) throw Error("Repair discarded a style-only edit");
       return {personal, who, savedPersonal, overview, savedServer, override, coldLabel, coldOverride, reads, chimes};
     })()`);
     failed |= !assertEqual("V2 settings open, save, reopen and follow the selected server", result, {
-      personal: "My Profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
-      savedServer: "Pocket Lantern", override: "off", coldLabel: "Pocket Lantern", coldOverride: "off", reads: 1, chimes: 3,
+      personal: "Your profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
+      savedServer: "Pocket Lantern", override: "off", coldLabel: "Pocket Lantern", coldOverride: "off", reads: 2, chimes: 3,
     });
   } else if (process.env.FLOW_SCENARIO === "native-studio") {
     await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
@@ -1144,7 +1303,7 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(passphrase, "fixture password");
       passphrase.dispatchEvent(new Event("input", { bubbles: true }));
       (await wait(() => button("Unlock"), "unlock")).click();
-      (await wait(() => button("Open saved history"), "departure offer")).click();
+      (await wait(() => button("Open closed conversation"), "departure offer")).click();
       (await wait(() => button("View revisions"), "saved message")).click();
       const history = await wait(() => {
         const view = document.querySelector(".departed-history");

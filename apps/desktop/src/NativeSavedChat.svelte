@@ -1,5 +1,7 @@
 <script lang="ts">
-  import { onDestroy, tick } from "svelte";
+  import type { MessageFrameMotion } from "./message-frame.ts";
+  import type { ServerProfile } from "./native-server-profile.ts";
+  import { onDestroy, tick, type Snippet } from "svelte";
   import { nativeMessagePreview, renderNativeMessage } from "./render.ts";
   import { MAX_NATIVE_TEXT_INTENTS } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
@@ -17,12 +19,18 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  let { rows, roster, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false }: {
+  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false }: {
+    profileFor?: (own: boolean, admission?: string, signer?: string) => ServerProfile | undefined;
+    layers?: Snippet<[ServerProfile | undefined]>;
+    frameFor?: (profile:ServerProfile | undefined, own:boolean, arriving:boolean) => {bubble:string; motion:MessageFrameMotion; style:string};
+    openAuthor?: (own:boolean, admission?:string, signer?:string) => void;
+    face?: Snippet<[ServerProfile | undefined,string]>;
+    displayAuthor?: Snippet<[ServerProfile | undefined,string]>;
     roster?: readonly { admission: string; you: boolean }[];
     rows: NativeOriginal[]; received?: NativeReceived[]; loading: boolean; loaded:boolean;failure:string|null;more: boolean; text: string; busy: boolean;
     debug?: boolean; ownCursor?: string;
     author?: string; channel?: string; formatTime?: (ms: number) => string;
-    mentionName?: string; openLink?: (url: string) => void; openFile?: (cid: string) => void;
+    mentionName?: string | string[]; openLink?: (url: string) => void; openFile?: (cid: string) => void;
     earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: () => void; retryFailed?: () => void;
     diagnostic?: string; pending?: string[];
     inboxJump?: string | null;
@@ -144,6 +152,15 @@
   // could evict the recovered Create from the bounded window and start a loop.
   let searchedEnd = $state<string | null>(null);
   const searchedBack = $derived(searchedEnd === (ownEnd ?? ""));
+  // Live notices may also update an existing projection. Animate only the first
+  // appearance of a live action, never a backfilled archive or initial mount.
+  let previousLive: Set<string> | undefined;
+  let liveArrivals = $state.raw(new Set<string>());
+  $effect(() => {
+    const live = new Set(received.map(message => message.action));
+    if (previousLive) liveArrivals = new Set([...live].filter(id => !previousLive!.has(id)));
+    previousLive = live;
+  });
   let retired = false;
   onDestroy(() => { retired = true; echoes = []; clearTimeout(gestureTimer); });
   let followTail = true;
@@ -383,13 +400,18 @@
       {@const view = row.original ? own[row.action]?.item : null}
       {@const mark = view ? ownMark(view.revision, view.status, view.holders) : row.item ? receivedMarks[row.item.certainty] : null}
       {@const signer = row.item?.presentation?.signer}
-      {@const name = row.original ? author : signer?.slice(0, 12) ?? "Member"}
+      {@const profile = profileFor?.(!!row.original, row.item?.presentation?.author_admission, row.original?.signer ?? signer)}
+      {@const name = profile?.name || (row.original ? author : signer?.slice(0, 12) ?? "Member")}
+      {@const frame = frameFor?.(profile,!!row.original,liveArrivals.has(row.action))}
       {@const parent = row.original?.body.kind === "create" ? row.original.body.reply_to : row.item?.presentation?.reply_to}
       <li id={"native-message-" + row.action} class:own-message={!!row.original}
+        class={frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : ""}
+        class:has-bubble={!!frame?.bubble} style={frame?.style}
         use:observe={row.original && readOwn && needsSelection(row.action) ? row.action : null}>
-        <span class="t t-head"><span class="gutter-avatar"><span class="avatar fallback">{name.slice(0,1).toUpperCase()}</span></span></span>
+        <span class="t t-head"><button type="button" class="gutter-avatar" disabled={!openAuthor || (!row.original && !profile)} title="View profile" onclick={() => openAuthor?.(!!row.original,row.item?.presentation?.author_admission,signer)}>{#if face}{@render face(profile,name)}{:else}<span class="avatar fallback">{name.slice(0,1).toUpperCase()}</span>{/if}</button></span>
         <div class="m-body">
-          <span class="author"><strong title={signer}>{name}</strong>
+          {#if frame?.bubble && layers}{@render layers(profile)}{/if}
+          <span class="author"><strong title={signer}>{#if displayAuthor}{@render displayAuthor(profile,name)}{:else}{name}{/if}</strong>
             {#if row.stamp && Number(row.stamp) <= 8640000000000000}<span class="time">{formatTime(Number(row.stamp))}</span>{/if}
             {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
           </span>
@@ -414,11 +436,14 @@
       </li>
     {/each}
     {#each visibleEchoes as echo (echo.token)}
+      {@const profile = profileFor?.(true)}
+      {@const frame = frameFor?.(profile,true,true)}
       {@const detail = echo.action ? "Saved on this device. Loading the message." : "Sending from this device…"}
-      <li class="own-message outgoing-echo" use:observe={echo.action && needsSelection(echo.action) ? echo.action : null}>
-        <span class="t t-head"><span class="gutter-avatar"><span class="avatar fallback">{author.slice(0,1).toUpperCase()}</span></span></span>
+      <li class={"own-message outgoing-echo " + (frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : "")} class:has-bubble={!!frame?.bubble} style={frame?.style} use:observe={echo.action && needsSelection(echo.action) ? echo.action : null}>
+        <span class="t t-head"><span class="gutter-avatar">{#if face}{@render face(profile,author)}{:else}<span class="avatar fallback">{author.slice(0,1).toUpperCase()}</span>{/if}</span></span>
         <div class="m-body">
-          <span class="author"><strong>{author}</strong><span class="dtick d-part" role="img" aria-label={detail} title={detail}>~</span></span>
+          {#if frame?.bubble && layers}{@render layers(profile)}{/if}
+          <span class="author"><strong>{#if displayAuthor}{@render displayAuthor(profile,author)}{:else}{author}{/if}</strong><span class="dtick d-part" role="img" aria-label={detail} title={detail}>~</span></span>
           <span class="text">{nativeMessagePreview(echo.text, echo.text.length)}</span>
         </div>
       </li>

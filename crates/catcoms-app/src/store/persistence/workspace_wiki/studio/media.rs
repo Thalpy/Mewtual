@@ -3,6 +3,7 @@
 //! The one fixed stage can be discarded after a crash: only a synced final name
 //! can have been acknowledged or referenced by a committed Studio operation.
 use super::*;
+use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
 use crate::{creative, Cid};
 use catcoms_replication::studio::{FlipnoteOp, StudioTarget};
 use catcoms_sync::owner_v2::WorkspaceStudioPixel as Pixel;
@@ -531,7 +532,11 @@ impl MediaStore {
         if !pin.current(&path) {
             return Err(refused());
         }
-        std::fs::remove_file(path).map_err(disk)?;
+        // The directory, scope and exact pending receipt were checked above.
+        // Refuse an intervening disappearance before updating the inventory.
+        if remove_listed(&path)? != Removal::Removed {
+            return Err(refused());
+        }
         if let Some(size) = self.sizes.remove(&name) {
             self.used -= size;
         }

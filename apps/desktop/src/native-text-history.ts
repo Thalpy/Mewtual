@@ -6,6 +6,14 @@ export type NativeOriginal = {
   body: { kind: "create"; text: string; reply_to: string | null } | { kind: "edit"; create: string; text: string }
     | { kind: "delete" | "join"; create: string };
 };
+
+/** The selected roster can be unavailable when the confirmation opens. */
+export function nativeLeaveHistoryDisclosure(founder: boolean | undefined): string {
+  const retained = "Leaving keeps your encrypted history on this device.";
+  if (founder === true) return `${retained} You can reopen saved messages as the founder.`;
+  if (founder === false) return `${retained} You lose access to it in the app after leaving.`;
+  return `${retained} Only founders can reopen saved messages after leaving.`;
+}
 export type NativeOriginalPage = { backend: "text-v2"; scope: "own-saved-originals"; next: string; end_exclusive: string; items: NativeOriginal[] };
 type OriginalWindow = { start: string; next: string; end: string; items: NativeOriginal[] };
 export const NATIVE_ORIGINAL_PAGE_SIZE = 8n;
@@ -50,7 +58,7 @@ export function extendNativeCreateWindow(previous: OriginalWindow, page: NativeO
 }
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
-  presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string } };
+  presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
 /** A signed ordinary reply depends on its exact parent Create. Count each current
  * admission once, even if it replied repeatedly or the same reply arrived twice.
  * A missing roster, a one-member group and an older projection supply no peer count. */
@@ -85,12 +93,12 @@ export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | nu
 };
 /** Activity in already-published projections. Later lanes supersede earlier
  * ones before matching, so a live edit can also remove an archived mention. */
-export function nativeInboxEntries(own: NativeOriginal[], incoming: NativeReceived[], mentionName: string) {
+export function nativeInboxEntries(own: NativeOriginal[], incoming: NativeReceived[], mentionName: string | readonly string[]) {
   const ownCreates = new Set(own.filter(row => row.body.kind === "create").map(row => row.action));
   const entries = [];
   for (const message of new Map(incoming.map(row => [row.action, row])).values()) {
     if (ownCreates.has(message.action)) continue;
-    const mention = !!mentionName && message.text.includes(`@[${mentionName}]`);
+    const mention = (typeof mentionName === "string" ? [mentionName] : mentionName).some(name => name && message.text.includes(`@[${name}]`));
     const reply = !!message.presentation?.reply_to && ownCreates.has(message.presentation.reply_to);
     if (mention || reply) entries.push({ message, mention, reply });
   }
@@ -184,9 +192,12 @@ export function decodeNativeReceived(
   if (hasPresentation) {
     const meta = object(row.presentation);
     const hasAdmission = Object.hasOwn(meta, "reply_admission");
-    fields(meta, ["signer", "presented_ms", "reply_to", ...(hasAdmission ? ["reply_admission"] : [])]);
+    const hasAuthor = Object.hasOwn(meta,"author_admission");
+    if (hasAuthor && reviewedOnly) return fail();
+    fields(meta, [...(hasAuthor ? ["author_admission"] : []), "signer", "presented_ms", "reply_to", ...(hasAdmission ? ["reply_admission"] : [])]);
     if (hasAdmission && (reviewedOnly || meta.reply_to === null)) return fail();
     presentation = { signer: hex(meta.signer), presented_ms: decimal(meta.presented_ms), reply_to: meta.reply_to === null ? null : hex(meta.reply_to),
+      ...(hasAuthor && { author_admission: hex(meta.author_admission) }),
       ...(hasAdmission && { reply_admission: hex(meta.reply_admission) }) };
   }
   return { action, text: body, certainty: row.certainty, ...(presentation && { presentation }), ...(reviewedOnly ? { replyAllowed: false as const } : {}) };

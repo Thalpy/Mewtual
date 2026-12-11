@@ -116,8 +116,14 @@ impl NativeTextColdFounderSource {
                             }
                             Ok(())
                         };
+                        let selected = binding.clone().with_profile_members(
+                            verifier
+                                .replay_data()
+                                .slots()
+                                .map(|s| (*s.image.admission.as_bytes(), s.image.subject)),
+                        );
                         store.run_selected_workspace(
-                            &binding,
+                            &selected,
                             require,
                             crate::store::persistence::workspace_wiki::WikiRequest {
                                 action,
