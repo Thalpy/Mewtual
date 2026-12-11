@@ -20,6 +20,11 @@ pub struct NativeTextJoinedArchiveMigrationCensus {
 /// It carries no file owner or permission to replace the selected archive.
 pub struct NativeTextJoinedArchiveMigrationBundle(SharedHistoryMigrationBundle);
 
+catcoms_rt::redacted_debug! {
+    NativeTextJoinedArchiveMigrationCensus;
+    NativeTextJoinedArchiveMigrationBundle;
+}
+
 impl NativeTextJoinedArchiveMigrationBundle {
     /// Exact signed ActionId, encrypted manifest address, and original
     /// ciphertext. This borrow keeps the bundle's existing payment attached.

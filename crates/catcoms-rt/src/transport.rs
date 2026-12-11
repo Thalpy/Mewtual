@@ -328,6 +328,8 @@ pub struct RequestCancellationObservation {
     keepalive: Option<Weak<dyn RequestKeepalive>>,
 }
 
+crate::redacted_debug! { RequestCancellationObservation; }
+
 impl RequestCancellationObservation {
     /// Check the original signal and fail closed if a captured owner disappeared.
     pub fn is_cancelled(&self) -> bool {
