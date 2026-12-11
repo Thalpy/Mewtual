@@ -21,6 +21,19 @@ type RemovalCuts<'a> = (
 );
 
 impl NativeTextColdFounderSource {
+    /// Only the original entered writer may authorize unattended recovery.
+    /// A live roster member or an old removal receipt cannot start a removal here.
+    pub(in crate::store::critical_namespaces::native_registry) fn require_pending_removal(
+        &self,
+        target: OwnerBodyId,
+    ) -> Result<(), AppError> {
+        let pending = self.removal.as_ref().ok_or_else(refused)?;
+        if pending.writer.pending_admission(&self.source)? != target {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
     /// Interrupt the original operation after durable Head selection and
     /// before the in-memory SDK and Core move.
     #[cfg(feature = "native-chat-test-hooks")]

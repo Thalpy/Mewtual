@@ -20,6 +20,7 @@
 // was written" is decided there, by `nativeNoWrite`, not here; studio-native-no-write.test.ts pins
 // its texts to their Rust sources, and studio-busy.test.ts checks this file's text is among them.
 
+import { retryWorkspaceRequest } from "./native-wiki-requests.ts";
 import type { StudioIpc } from "./studio-native.ts";
 
 /** Exact native text; `authorize()` in src-tauri/src/studio.rs is its only producer. */
@@ -54,9 +55,14 @@ export function busyRetrying(
     listen: (name, handler) => ipc.listen(name, handler),
     invoke: async <T>(command: string, args: Record<string, unknown> = {}): Promise<T> => {
       const started = generation();
+      const exact = () => ipc.invoke<T>(command, args);
+      if (args.expectedContext) {
+        return retryWorkspaceRequest(() => generation() === started, exact,
+          ms => new Promise(resolve => { schedule(resolve, ms); }));
+      }
       for (let attempt = 0; ; attempt++) {
         try {
-          return await ipc.invoke<T>(command, args);
+          return await exact();
         } catch (e) {
           if (nativeErrorText(e) !== STUDIO_STORAGE_BUSY || attempt >= pauses.length || generation() !== started) throw e;
           await new Promise<void>((resolve) => { schedule(resolve, pauses[attempt]); });

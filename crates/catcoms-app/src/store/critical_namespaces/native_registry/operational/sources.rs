@@ -53,7 +53,7 @@ pub use local_departure::{
 };
 mod network;
 mod recovered_founder;
-pub use member::NativeTextFounderDependencyProvider;
+pub use member::{NativeTextFounderDependencyProvider, NativeWorkspaceFileProvider};
 pub use member::{
     NativeTextFounderMemberIngressPreparation, NativeTextFounderMemberPublication,
     NativeTextFounderMemberPublicationReceipt, NativeTextFounderMemberReceiver,

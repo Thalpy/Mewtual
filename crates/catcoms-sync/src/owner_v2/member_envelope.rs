@@ -70,6 +70,20 @@ pub(crate) enum MemberTransportFence {
 }
 
 impl V2MemberPublicationObservation {
+    /// A captured joined Wiki reply crosses the original Core and MLS
+    /// barriers at the same point its main-window resolver receives it.
+    pub fn with_workspace_publication<T>(
+        &self,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, SyncError> {
+        let MemberTransportFence::Joined(fence) = &self.fence else {
+            return Err(SyncError::JoinRejected);
+        };
+        self.member
+            .with_publication(|| fence.with_publication(publish))
+            .map_err(|_| SyncError::JoinRejected)?
+            .map_err(|_| SyncError::JoinRejected)
+    }
     pub fn is_current_cached(&self) -> bool {
         self.member.is_live_cached()
             && match &self.fence {
@@ -425,6 +439,64 @@ pub fn v2_member_envelope_topic_data(
     require_group(group, device, scope)?;
     let base = Zeroizing::new(group.metadata_secret(device, DocType::Channel, scope.channel)?);
     Ok(Topic::new(domain_hash(TOPIC, &base, scope).to_vec()))
+}
+
+/// Workspace documents share one independently revoked inbox. The metadata
+/// exporter and dedicated domain separate its visible topic from native chat.
+pub fn workspace_topic(
+    group: &ServerGroup,
+    device: &MlsDevice,
+    scope: &V2MemberEnvelopeScopeData,
+) -> Result<Topic, SyncError> {
+    require_group(group, device, scope)?;
+    let seed = Zeroizing::new(group.metadata_secret(device, DocType::Channel, scope.channel)?);
+    Ok(Topic::new(
+        domain_hash("mewtual/workspace/gossip/topic/v1", &seed, scope).to_vec(),
+    ))
+}
+
+/// Private discovery material travels only with the selected native subscription.
+/// The public gossip topic alone cannot open a LAN discovery packet.
+pub struct SubscriptionRoute {
+    pub topic: Topic,
+    pub discovery: Option<(Zeroizing<[u8; 32]>, crate::RouteContactRoster)>,
+}
+catcoms_rt::redacted_debug! {SubscriptionRoute;}
+impl From<Topic> for SubscriptionRoute {
+    fn from(topic: Topic) -> Self {
+        Self {
+            topic,
+            discovery: None,
+        }
+    }
+}
+
+pub(crate) fn workspace_route(
+    group: &ServerGroup,
+    device: &MlsDevice,
+    scope: &V2MemberEnvelopeScopeData,
+    verifier: &V2GeneralPrefixVerifier,
+) -> Result<SubscriptionRoute, SyncError> {
+    let topic = workspace_topic(group, device, scope)?;
+    let discovery = (group.member_count() > 1)
+        .then(|| {
+            // Discovery is group-wide even when two people select different channels.
+            let binding = V2MemberEnvelopeScopeData {
+                channel: 0,
+                ..*scope
+            };
+            let seed = Zeroizing::new(group.metadata_secret(device, DocType::Channel, 0)?);
+            Ok::<_, SyncError>((
+                Zeroizing::new(domain_hash(
+                    "mewtual/member-introductions/lan-aead/v1",
+                    &seed,
+                    &binding,
+                )),
+                crate::RouteContactRoster::capture(verifier),
+            ))
+        })
+        .transpose()?;
+    Ok(SubscriptionRoute { topic, discovery })
 }
 
 pub(super) fn checked_action(

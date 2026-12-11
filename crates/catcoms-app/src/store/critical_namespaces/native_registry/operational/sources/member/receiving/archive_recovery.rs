@@ -60,9 +60,41 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
     ) -> Result<Option<NativeTextFounderDependencyExchange>, V2MemberSaveRefusal> {
         match self.run_archive_recovery(
             receiver,
-            FounderArchiveOperation::PrepareOriginal(page, action),
+            FounderArchiveOperation::PrepareOriginal(page, action, false),
         )? {
-            FounderReceiveOutcome::ArchiveOriginalRequest(request) => Ok(request),
+            FounderReceiveOutcome::ArchiveOriginalRequest(request, _) => Ok(request),
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+
+    /// Ask about one original already offered by this authorized holder, even
+    /// if the requesting device has its own selected copy.
+    pub fn request_founder_archive_copy(
+        self,
+        receiver: &NativeTextFounderMemberReceiver<R>,
+        page: &NativeTextFounderArchivePage,
+        action: ActionId,
+    ) -> Result<(Option<NativeTextFounderDependencyExchange>, bool), V2MemberSaveRefusal> {
+        match self.run_archive_recovery(
+            receiver,
+            FounderArchiveOperation::PrepareOriginal(page, action, true),
+        )? {
+            FounderReceiveOutcome::ArchiveOriginalRequest(request, covered) => {
+                Ok((request, covered))
+            }
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+
+    /// Open the original response without projecting the author's own message
+    /// into its received archive or manufacturing a second local mutation.
+    pub fn check_founder_archive_copy(
+        self,
+        receiver: &NativeTextFounderMemberReceiver<R>,
+        reply: &crate::store::NativeTextFounderDependencyResponse,
+    ) -> Result<Option<crate::store::NativeTextArchiveCopy>, V2MemberSaveRefusal> {
+        match self.run_archive_recovery(receiver, FounderArchiveOperation::CheckCopy(reply))? {
+            FounderReceiveOutcome::ArchiveCopy(copy) => Ok(copy),
             _ => Err(V2MemberSaveRefusal::Failed),
         }
     }

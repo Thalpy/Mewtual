@@ -1,18 +1,345 @@
 <script lang="ts">
+  import type { MessageFrameMotion } from "./message-frame.ts";
+  import type { ServerProfile } from "./native-server-profile.ts";
+  import { onDestroy, tick, type Snippet } from "svelte";
+  import { nativeMessagePreview, renderNativeMessage } from "./render.ts";
+  import { MAX_NATIVE_TEXT_INTENTS } from "./native-text-intents.ts";
+  import { deliveryClass, deliveryGlyph } from "./delivery.ts";
+  import { currentOtherAdmissions, signedReplyCounts } from "./native-text-history.ts";
   import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
-  let { rows, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, send, refresh, loadMore, change, replyTo = null, reply }: {
+
+  // Outgoing status describes the selected revision's local outbox entry.
+  // The blue double tick belongs to authenticated full-roster delivery evidence.
+  const outboxMarks = {
+    pending: { g: "✓", cls: "d-part", tip: "Saved on this device. Sending is pending." },
+    submitted: { g: "✓", cls: "d-ok", tip: "Sent from this device. Peer receipt is unconfirmed." },
+    held: { g: "!", cls: "d-none", tip: "Saved on this device. This revision was held from sending." },
+  } as const;
+  const receivedMarks = {
+    provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
+    proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
+  } as const;
+  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false }: {
+    profileFor?: (own: boolean, admission?: string, signer?: string) => ServerProfile | undefined;
+    layers?: Snippet<[ServerProfile | undefined]>;
+    frameFor?: (profile:ServerProfile | undefined, own:boolean, arriving:boolean) => {bubble:string; motion:MessageFrameMotion; style:string};
+    openAuthor?: (own:boolean, admission?:string, signer?:string) => void;
+    face?: Snippet<[ServerProfile | undefined,string]>;
+    displayAuthor?: Snippet<[ServerProfile | undefined,string]>;
+    roster?: readonly { admission: string; you: boolean }[];
     rows: NativeOriginal[]; received?: NativeReceived[]; loading: boolean; loaded:boolean;failure:string|null;more: boolean; text: string; busy: boolean;
+    debug?: boolean; ownCursor?: string;
+    author?: string; channel?: string; formatTime?: (ms: number) => string;
+    mentionName?: string | string[]; openLink?: (url: string) => void; openFile?: (cid: string) => void;
+    earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: () => void; retryFailed?: () => void;
+    diagnostic?: string; pending?: string[];
+    inboxJump?: string | null;
+    composerBusy?: boolean;
+    saveFailed?: boolean;
     own?: Record<string, NativeOwnMessage>;
     readOwn?: (action: string) => void;
     mutate?: (action: string, revision: string, text: string | null) => void;
-    archive?: { items: NativeReceived[]; note: string | null; loading: boolean; more: boolean } | null;
+    archive?: { items: NativeReceived[]; note: string | null; loading: boolean; more: boolean;
+      after?: string | null; reviewedAfter?: string | null; retry?: boolean } | null;
     readArchive?: (append: boolean) => void;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
   } = $props();
+  function activateText(event: MouseEvent | KeyboardEvent) {
+    if (!(event.target instanceof Element)) return;
+    const control = event.target.closest<HTMLElement>("[data-spoiler]:not(.revealed), [data-fx-conceal]:not(.revealed)")
+      ?? event.target.closest<HTMLElement>("[data-external-url], [data-native-file]");
+    if (!control || !viewport.contains(control)) return;
+    const url = control.dataset.externalUrl;
+    if ("key" in event && (event.repeat || !(event.key === "Enter" || (!url && event.key === " ")))) return;
+    event.preventDefault();
+    if (control.dataset.nativeFile) openFile?.(control.dataset.nativeFile);
+    else if (url) openLink?.(url);
+    else {
+      control.classList.add("revealed");
+      control.removeAttribute("aria-label");
+      control.firstElementChild?.removeAttribute("aria-hidden");
+    }
+  }
+  function messageControls(node: HTMLElement) {
+    node.addEventListener("click", activateText);
+    node.addEventListener("keydown", activateText);
+    return { destroy() {
+      node.removeEventListener("click", activateText);
+      node.removeEventListener("keydown", activateText);
+    } };
+  }
+  // Echoes belong only to this mounted conversation. The token correlates a
+  // local press with its checked native result; it is never a reply/edit ID.
+  type Echo = { token: string; text: string; action: string | null };
+  let echoes = $state.raw<Echo[]>([]);
+  export function startEcho(token: string, text: string) {
+    if (retired || echoes.some(echo => echo.token === token)) return;
+    echoes = [...echoes, {token, text, action:null}].slice(-MAX_NATIVE_TEXT_INTENTS);
+  }
+  export function finishEcho(token: string, action: string | null) {
+    if (retired || !echoes.some(echo => echo.token === token)) return;
+    echoes = action === null ? echoes.filter(echo => echo.token !== token)
+      : echoes.map(echo => echo.token === token ? {...echo, action} : echo);
+  }
+  export function reconcileEchoWindow(rows: NativeOriginal[]) {
+    if (retired || !echoes.some(echo => echo.action !== null)) return;
+    // A successful window may no longer contain a saved Create (e.g. paging
+    // into older history). Keep the provisional text only for covered Creates.
+    const creates = new Set(rows.filter(row => row.body.kind === "create").map(row => row.action));
+    echoes = echoes.filter(echo => !echo.action || creates.has(echo.action));
+  }
+  export function dismissEchoAction(action: string) {
+    if (!retired && echoes.some(echo => echo.action === action)) echoes = echoes.filter(echo => echo.action !== action);
+  }
+
   const ownRows = $derived(rows.filter(row => row.body.kind === "create"));
   const shownOwn = $derived(ownRows.filter(row => !own[row.action] || own[row.action].scanning || own[row.action].item));
-  const shownArchive = $derived(archive && (archive.items.length || archive.loading || archive.note || archive.more) ? archive : null);
+  // The same authenticated Create may arrive live while its archive page is open.
+  const incoming = $derived([...new Map([...(archive?.items ?? []), ...received].map(item => [item.action, item])).values()]
+    .filter(item => !rows.some(row => row.action === item.action)));
+  const visibleEchoes = $derived(echoes.filter(echo => !echo.action || (
+    (!own[echo.action] || own[echo.action].scanning) && !incoming.some(message => message.action === echo.action)
+    && !rows.some(row => (row.body.kind === "edit" || row.body.kind === "delete") && row.body.create === echo.action)
+  )));
+  // A selected edit, deletion or received copy permanently supersedes the
+  // local preview. A Busy response or an unfinished scan carries no such fact.
+  $effect(() => { if (visibleEchoes.length !== echoes.length) echoes = visibleEchoes; });
+  const otherPending = $derived(pending.filter(token => !visibleEchoes.some(echo => echo.token === token)).length);
+  const echoActions = $derived(new Set(visibleEchoes.map(echo => echo.action)));
+  const replyCounts = $derived(signedReplyCounts(roster, incoming));
+  const otherAdmissions = $derived(currentOtherAdmissions(roster));
+  function ownMark(revision: string, status: keyof typeof outboxMarks, holders: readonly string[] = []) {
+    const replies = replyCounts.get(revision);
+    const copies = new Set(holders.filter(holder => otherAdmissions.has(holder)));
+    const count = new Set([...copies, ...(replies ?? [])]).size;
+    if (!count || status === "held") return outboxMarks[status];
+    const peers = otherAdmissions.size;
+    const replyOnly = count - copies.size;
+    let tip = peers === 1 ? "The other member replied to this message." : `${count} of ${peers} other members replied to this message.`;
+    if (copies.size) {
+      tip = peers === 1 ? "The other member returned a verified copy of this revision."
+        : `${copies.size} of ${peers} other members returned a verified copy of this revision.`;
+      if (replyOnly) tip += ` ${replyOnly} more ${replyOnly === 1 ? "member" : "members"} replied to this message.`;
+    }
+    const verdict = count === peers ? "everyone" : "partial";
+    return {
+      g: deliveryGlyph(verdict), cls: deliveryClass(verdict),
+      tip,
+    };
+  }
+  // Timestamps order the display only. The native owner alone chooses revisions,
+  // permissions and reply targets. Historical replies with no clock sort last.
+  const timeline = $derived([
+    ...shownOwn.filter(row => !echoActions.has(row.action)).map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms })),
+    ...incoming.map(item => ({ action: item.action, original: null, item, stamp: item.presentation?.presented_ms })),
+  ].sort((a, b) => {
+    if (a.stamp === b.stamp) return a.action < b.action ? -1 : Number(a.action !== b.action);
+    if (a.stamp === undefined || b.stamp === undefined) return a.stamp === undefined ? 1 : -1;
+    return BigInt(a.stamp) < BigInt(b.stamp) ? -1 : 1;
+  }));
+  let viewport: HTMLUListElement;
+  let visible = $state.raw(new Set<string>());
+  let attempts = $state.raw(new Map<string, number>());
+  let pageBudget = $state(16);
+  let reading = $state(false);
+  let scanning = $state("");
+  // Remember which snapshot was searched. Replaying the scanned edits forward
+  // could evict the recovered Create from the bounded window and start a loop.
+  let searchedEnd = $state<string | null>(null);
+  const searchedBack = $derived(searchedEnd === (ownEnd ?? ""));
+  // Live notices may also update an existing projection. Animate only the first
+  // appearance of a live action, never a backfilled archive or initial mount.
+  let previousLive: Set<string> | undefined;
+  let liveArrivals = $state.raw(new Set<string>());
+  $effect(() => {
+    const live = new Set(received.map(message => message.action));
+    if (previousLive) liveArrivals = new Set([...live].filter(id => !previousLive!.has(id)));
+    previousLive = live;
+  });
+  let retired = false;
+  onDestroy(() => { retired = true; echoes = []; clearTimeout(gestureTimer); });
+  let followTail = true;
+  type Edge = "earlier" | "newer";
+  let edgeRequest = $state<Edge | null>(null);
+  let gesture: Edge | "scrollbar" | null = null;
+  let gestureTimer: ReturnType<typeof setTimeout> | undefined;
+  let lastTop = 0;
+  let touchY = 0;
+  let inputRevision = 0;
+  function noteDirection(edge: Edge) {
+    inputRevision++;
+    gesture = edge;
+    clearTimeout(gestureTimer);
+    gestureTimer = setTimeout(() => { if (gesture === edge) gesture = null; }, 350);
+    pageBudget = 16;
+    if (edgeRequest !== edge) edgeRequest = null;
+    checkEdge(edge);
+  }
+  function checkEdge(edge: Edge) {
+    if (!viewport) return;
+    if (edge === "earlier" && earlier && viewport.scrollTop <= 32) edgeRequest = edge;
+    if (edge === "newer" && more && viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop <= 32) edgeRequest = edge;
+  }
+  function scrolled(event: Event) {
+    // Chromium can deliver a queued scroll while Inbox replaces this list.
+    // Its old element has no authority to page the newly selected timeline.
+    if (retired || !viewport || event.currentTarget !== viewport) return;
+    const top = viewport.scrollTop;
+    followTail = !more && viewport.scrollHeight - viewport.clientHeight - top < 32;
+    // Scroll anchoring, an Inbox jump and our own initial scroll also emit
+    // scroll events. Only a reader gesture can request another window.
+    if (gesture === "scrollbar") {
+      if (top !== lastTop) checkEdge(top < lastTop ? "earlier" : "newer");
+    } else if (gesture) checkEdge(gesture);
+    lastTop = top;
+  }
+  function noteScrollKey(event: KeyboardEvent) {
+    if (event.target !== viewport || event.defaultPrevented || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (["PageUp", "ArrowUp", "Home"].includes(event.key)) noteDirection("earlier");
+    if (["PageDown", "ArrowDown", "End"].includes(event.key)) noteDirection("newer");
+  }
+  function beginScrollbar(event: PointerEvent) {
+    if (event.target !== viewport || event.pointerType === "touch" || event.button !== 0) return;
+    const left = viewport.getBoundingClientRect().left + viewport.clientLeft;
+    if (event.clientX >= left && event.clientX < left + viewport.clientWidth) return;
+    gesture = "scrollbar";
+    inputRevision++;
+  }
+  function endScrollbar() {
+    if (gesture === "scrollbar") gesture = null;
+  }
+  async function readEdge(edge: Edge) {
+    edgeRequest = null;
+    gesture = null;
+    const revision = inputRevision;
+    followTail = false;
+    searchedEnd = ownEnd ?? "";
+    // Keep the boundary message on screen in either direction, including
+    // when the bounded window drops rows from its opposite end.
+    const bounds = viewport.getBoundingClientRect();
+    const rows = [...viewport.querySelectorAll<HTMLElement>("li[id]")];
+    if (edge === "newer") rows.reverse();
+    const anchor = rows.find(row => {
+      const rect = row.getBoundingClientRect();
+      return rect.bottom > bounds.top && rect.top < bounds.bottom;
+    });
+    const top = anchor?.getBoundingClientRect().top;
+    if (edge === "newer") await loadMore();
+    else await readEarlier?.();
+    await tick();
+    if (!retired && revision === inputRevision && anchor && viewport.contains(anchor) && top !== undefined) {
+      viewport.scrollTop += anchor.getBoundingClientRect().top - top;
+    }
+  }
+  $effect.pre(() => {
+    // Keep the conversation at its latest message until the reader scrolls away.
+    // A historical page arriving must not move someone who is reading upthread.
+    void timeline; void visibleEchoes;
+    // Opening an Inbox reply owns the scroll position until the reader returns to the tail.
+    if (inboxJump) { followTail = false; gesture = null; }
+    const list = viewport;
+    if (list && followTail) void tick().then(() => { if (!retired && followTail) list.scrollTop = list.scrollHeight; });
+  });
+
+  // Fetch selected revisions only for rows near the viewport. Never render a raw
+  // original as a placeholder: an edit or deletion may already supersede it.
+  function needsSelection(action: string) {
+    const selected = own[action];
+    return !selected || selected.scanning || selected.refreshPending;
+  }
+
+  function observe(node: HTMLElement, initial: string | null) {
+    let stop: (() => void) | undefined;
+    function update(key: string | null) {
+      stop?.();
+      stop = undefined;
+      if (key === null) return;
+      let active = true;
+      const mark = (value: boolean) => {
+        if (visible.has(key) === value) return;
+        const next = new Set(visible);
+        if (value) next.add(key); else next.delete(key);
+        visible = next;
+      };
+      const observer = typeof IntersectionObserver === "undefined" ? null : new IntersectionObserver(([entry]) => {
+        if (active) mark(entry.isIntersecting);
+      }, { root: node.closest(".native-saved-rows"), rootMargin: "100px" });
+      if (observer) observer.observe(node); else mark(true);
+      stop = () => { active = false; observer?.disconnect(); mark(false); };
+    }
+    update(initial);
+    return { update, destroy() { stop?.(); } };
+  }
+
+  // Keep physical requests serial. An unchanged cursor/revision gets three
+  // spaced attempts. A stream of advancing empty pages also has a finite budget.
+  const work = $derived.by(() => {
+    const jobs: { key: string; run: () => void; page?: boolean }[] = [];
+    if (failure) jobs.push({ key: "originals:" + (ownCursor ?? ""), run: retryFailed ?? refresh });
+    for (const row of shownOwn) {
+      if (visible.has(row.action) && readOwn && needsSelection(row.action)) {
+        jobs.push({ key: row.action, run: () => readOwn?.(row.action) });
+      }
+    }
+    // An edit-only tail may refer to a Create well before this window. Keep
+    // scanning backward until a renderable row is found or ordinal zero is reached.
+    if (!failure && edgeRequest === "earlier" && earlier && readEarlier) {
+      jobs.push({ key: "reader-earlier:" + ownStart, run: () => readEdge("earlier"), page: true });
+    } else if (!failure && edgeRequest === "newer" && more) {
+      jobs.push({ key: "reader-newer:" + ownCursor, run: () => readEdge("newer"), page: true });
+    } else if (!failure && !timeline.length && readEarlier && ownStart && ownStart !== "0") {
+      jobs.push({ key: "earlier:" + ownStart, run: () => { searchedEnd = ownEnd ?? ""; return readEarlier?.(); }, page: true });
+    } else if (visible.has("next") && more && !failure && !searchedBack) {
+      jobs.push({ key: "originals:" + ownCursor, run: loadMore, page: true });
+    }
+    if (archive && readArchive && (archive.retry || (visible.has("next") && archive.more))) {
+      jobs.push({ key: "archive:" + archive.after + "/" + archive.reviewedAfter, run: () => readArchive?.(true), page: true });
+    }
+    return jobs;
+  });
+  const nextRead = $derived(work.find(job => job.key === scanning && own[job.key]?.scanning)
+    ?? work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0))
+      .sort((a,b) => (attempts.get(a.key) ?? 0) - (attempts.get(b.key) ?? 0))[0]);
+  function resume() {
+    pageBudget = 16;
+    attempts = new Map();
+  }
+  $effect(() => {
+    const job = nextRead;
+    if (reading || loading || busy || archive?.loading) return;
+    if (!job) {
+      // Sustained contention gets a quiet, slow retry; no open dialog owns recovery.
+      if (work.length && !document.hidden) {
+        const timer = setTimeout(resume, 60000);
+        return () => clearTimeout(timer);
+      }
+      return;
+    }
+    const count = attempts.get(job.key) ?? 0;
+    const timer = setTimeout(async () => {
+      reading = true;
+      // Keep only currently actionable keys. Resolved/deleted rows release their budget.
+      const retained = new Map(work.map(task => [task.key, attempts.get(task.key) ?? 0]));
+      retained.set(job.key, count + 1);
+      attempts = retained;
+      if (job.page) pageBudget--;
+      try {
+        await job.run();
+        if (!retired) {
+          scanning = own[job.key]?.scanning ? job.key : "";
+          // A later append can request another poll of the same pending tick.
+          // Each successful selection finishes its own retry budget.
+          if (own[job.key] && !needsSelection(job.key)) {
+            const remaining = new Map(attempts);
+            remaining.delete(job.key);
+            attempts = remaining;
+          }
+        }
+      } finally { if (!retired) reading = false; }
+    }, [160, 800, 3200][Math.min(2, count)]);
+    return () => clearTimeout(timer);
+  });
   const replyText = $derived((replyTo && own[replyTo]?.item?.text)
     || received.find(row => row.action === replyTo)?.text || archive?.items.find(row => row.action === replyTo)?.text);
   let changeTarget = $state<{ action: string; revision: string; editing: boolean } | null>(null);
@@ -36,88 +363,113 @@
     cancel();
     mutate(action, revision, value);
   }
+  function submitMessage() {
+    if (!(composerBusy ?? busy) && text.trim()) send();
+  }
 </script>
 
+<svelte:window ononline={resume} onfocus={resume} onkeydown={noteScrollKey} onpointerup={endScrollbar} onpointercancel={endScrollbar}/>
 <section class="native-saved-chat" aria-label="Chat messages">
-  <header>
-    <h2>Messages</h2>
-    {#if readArchive}<button onclick={() => readArchive(false)} disabled={loading || busy || archive?.loading}>Saved received messages</button>{/if}
-    <button onclick={refresh} disabled={loading || busy}>Refresh</button>
-  </header>
-  <div class="native-saved-rows" aria-busy={loading}>
-    {#if failure}<p role="status">{failure}</p>
-    {:else if (loading || !loaded) && !shownOwn.length}<p>Loading messages…</p>
-    {:else if !shownOwn.length && more}<p>More history is available.</p>
-    {:else if !shownOwn.length && !received.length && !shownArchive && loaded}<p>Nothing saved here yet.</p>{/if}
-    {#each shownOwn as row (row.action)}
-      {@const view = own[row.action]?.item}
-      <article>
-        {#if view}
-          <small>You · {view.status === "pending" ? "Saved here" : view.status === "submitted" ? "Sent from this device" : "Not sent"}</small>
-          {#if changeTarget?.action === row.action && changeTarget.revision === view.revision}
-            <form class="native-mutation" onsubmit={(event) => { event.preventDefault(); submit(); }}>
-              {#if changeTarget.editing}
-                <textarea aria-label="Edit message" bind:value={editText}></textarea>
-              {:else}
-                <p>Delete this message?</p>
-              {/if}
+  {#if debug}
+    <aside aria-label="Chat diagnostics">
+      {#if failure}<p>{failure}</p>{/if}
+      {#if archive?.note}<p>{archive.note}</p>{/if}
+      {#if diagnostic}<p>{diagnostic}</p>{/if}
+      <button onclick={() => { resume(); refresh(); }} disabled={busy || loading || archive?.loading}>Refresh local messages</button>
+      {#if readArchive}<button onclick={() => { resume(); readArchive?.(false); }} disabled={busy || loading || archive?.loading}>Refresh received messages</button>{/if}
+    </aside>
+  {/if}
+  <ul class="native-saved-rows messages" aria-busy={loading} bind:this={viewport} use:messageControls
+    onwheel={(e) => { if (e.deltaY) noteDirection(e.deltaY < 0 ? "earlier" : "newer"); }}
+    onpointerdown={beginScrollbar}
+    ontouchstart={(e) => { touchY = e.touches[0]?.clientY ?? 0; }}
+    ontouchmove={(e) => { const y = e.touches[0]?.clientY; if (y !== undefined && y !== touchY) { noteDirection(y > touchY ? "earlier" : "newer"); touchY = y; } }}
+    onscroll={scrolled}>
+    {#if earlier && readEarlier}<li class="message-window-edge"><button class="ghost small" disabled={busy || archive?.loading} onclick={() => { resume(); edgeRequest = "earlier"; }}>Earlier messages</button></li>{/if}
+    {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
+    {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
+    {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && loaded}<li class="muted">No messages on this device yet.</li>{/if}
+    {#each timeline as row (row.action)}
+      {@const view = row.original ? own[row.action]?.item : null}
+      {@const mark = view ? ownMark(view.revision, view.status, view.holders) : row.item ? receivedMarks[row.item.certainty] : null}
+      {@const signer = row.item?.presentation?.signer}
+      {@const profile = profileFor?.(!!row.original, row.item?.presentation?.author_admission, row.original?.signer ?? signer)}
+      {@const name = profile?.name || (row.original ? author : signer?.slice(0, 12) ?? "Member")}
+      {@const frame = frameFor?.(profile,!!row.original,liveArrivals.has(row.action))}
+      {@const parent = row.original?.body.kind === "create" ? row.original.body.reply_to : row.item?.presentation?.reply_to}
+      <li id={"native-message-" + row.action} class:own-message={!!row.original}
+        class={frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : ""}
+        class:has-bubble={!!frame?.bubble} style={frame?.style}
+        use:observe={row.original && readOwn && needsSelection(row.action) ? row.action : null}>
+        <span class="t t-head"><button type="button" class="gutter-avatar" disabled={!openAuthor || (!row.original && !profile)} title="View profile" onclick={() => openAuthor?.(!!row.original,row.item?.presentation?.author_admission,signer)}>{#if face}{@render face(profile,name)}{:else}<span class="avatar fallback">{name.slice(0,1).toUpperCase()}</span>{/if}</button></span>
+        <div class="m-body">
+          {#if frame?.bubble && layers}{@render layers(profile)}{/if}
+          <span class="author"><strong title={signer}>{#if displayAuthor}{@render displayAuthor(profile,name)}{:else}{name}{/if}</strong>
+            {#if row.stamp && Number(row.stamp) <= 8640000000000000}<span class="time">{formatTime(Number(row.stamp))}</span>{/if}
+            {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
+          </span>
+          {#if parent}<span class="reply-quote">↰ {nativeMessagePreview(own[parent]?.item?.text ?? incoming.find(item => item.action === parent)?.text ?? "Earlier message", 80)}</span>{/if}
+          {#if view && changeTarget?.action === row.action && changeTarget.revision === view.revision}
+            <form class="msg-edit" onsubmit={(event) => { event.preventDefault(); submit(); }}>
+              {#if changeTarget.editing}<textarea aria-label="Edit message" bind:value={editText}></textarea>{:else}<p>Delete this message?</p>{/if}
               <button type="submit" disabled={busy || (changeTarget.editing && !editText.trim())}>{changeTarget.editing ? "Save edit" : "Delete message"}</button>
               <button type="button" onclick={cancel}>Cancel</button>
             </form>
-          {:else}
-            <p>{view.text}</p>
-            {#if reply}<button type="button" onclick={() => reply(row.action)} disabled={busy}>Reply</button>{/if}
-            {#if mutate}
-              <button type="button" onclick={() => begin(row.action, view.revision, view.text)} disabled={busy}>Edit</button>
-              <button type="button" onclick={() => begin(row.action, view.revision, null)} disabled={busy}>Delete</button>
-            {/if}
-          {/if}
-        {:else if readOwn}
-          <button type="button" onclick={() => readOwn(row.action)} disabled={busy}>Load saved message</button>
-        {/if}
-      </article>
+          {:else if view || row.item}
+            <span class="text">{@html renderNativeMessage(view?.text ?? row.item?.text ?? "", mentionName)}</span>
+            <div class="msg-actions">
+              {#if reply && row.item?.replyAllowed !== false}<button class="msg-action" title="Reply" aria-label="Reply" onclick={() => reply?.(row.action)} disabled={busy}>↰</button>{/if}
+              {#if mutate && view}
+                <button class="msg-action" title="Edit" aria-label="Edit" onclick={() => begin(row.action, view.revision, view.text)} disabled={busy}>✎</button>
+                <button class="msg-action" title="Delete" aria-label="Delete" onclick={() => begin(row.action, view.revision, null)} disabled={busy}>×</button>
+              {/if}
+            </div>
+          {:else if readOwn}<small>Loading message…</small>{/if}
+        </div>
+      </li>
     {/each}
-    {#if shownArchive}
-      <section aria-label="Saved received messages" aria-busy={shownArchive.loading}>
-        {#if shownArchive.note}<p role="status">{shownArchive.note}</p>{/if}
-        {#each shownArchive.items.filter(item => !rows.some(row => row.action === item.action) && !received.some(row => row.action === item.action)) as item (item.action)}
-          <article>
-            <small>{item.certainty === "provisional" ? "Saved received · Provisional" : "Saved received · Verified"}</small>
-            <p>{item.text}</p>
-            {#if reply && item.replyAllowed !== false}<button type="button" onclick={() => reply(item.action)} disabled={busy}>Reply</button>{/if}
-          </article>
-        {/each}
-        {#if shownArchive.more && readArchive}<button onclick={() => readArchive(true)} disabled={busy || shownArchive.loading}>Load more received messages</button>{/if}
-      </section>
+    {#each visibleEchoes as echo (echo.token)}
+      {@const profile = profileFor?.(true)}
+      {@const frame = frameFor?.(profile,true,true)}
+      {@const detail = echo.action ? "Saved on this device. Loading the message." : "Sending from this device…"}
+      <li class={"own-message outgoing-echo " + (frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : "")} class:has-bubble={!!frame?.bubble} style={frame?.style} use:observe={echo.action && needsSelection(echo.action) ? echo.action : null}>
+        <span class="t t-head"><span class="gutter-avatar">{#if face}{@render face(profile,author)}{:else}<span class="avatar fallback">{author.slice(0,1).toUpperCase()}</span>{/if}</span></span>
+        <div class="m-body">
+          {#if frame?.bubble && layers}{@render layers(profile)}{/if}
+          <span class="author"><strong>{#if displayAuthor}{@render displayAuthor(profile,author)}{:else}{author}{/if}</strong><span class="dtick d-part" role="img" aria-label={detail} title={detail}>~</span></span>
+          <span class="text">{nativeMessagePreview(echo.text, echo.text.length)}</span>
+        </div>
+      </li>
+    {/each}
+    {#if more || archive?.more}<li class="page-end message-window-edge" use:observe={"next"}>
+      {#if more && searchedBack && timeline.length}<button class="ghost small" disabled={busy || loading} onclick={() => { resume(); edgeRequest = "newer"; }}>Newer messages</button>{/if}
+    </li>{/if}
+    {#if debug && work.length && !nextRead && !busy && !reading && !archive?.loading}
+      <li class="message-window-edge"><button onclick={resume}>Retry loading messages</button></li>
     {/if}
-    {#each received.filter(item => !rows.some(row => row.action === item.action)) as item (item.action)}
-      <article>
-        <small>{item.certainty === "provisional" ? "Received · Provisional" : "Received · Verified"}</small>
-        <p>{item.text}</p>
-        {#if reply && item.replyAllowed !== false}<button type="button" onclick={() => reply(item.action)} disabled={busy}>Reply</button>{/if}
-      </article>
-    {/each}
-    {#if more}<button onclick={loadMore} disabled={loading || busy}>Load more saved messages</button>{/if}
-  </div>
+  </ul>
+  {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>
+  {:else if otherPending}<small class="muted" role="status">{otherPending === 1 ? "One message change awaiting confirmation" : `${otherPending} message changes awaiting confirmation`}</small>{/if}
   {#if replyTo && reply}
     <div class="native-reply" role="status">
-      <span>{replyText ? `Replying to ${replyText}` : "Replying to a message"}</span>
+      <span>{replyText ? `Replying to ${nativeMessagePreview(replyText, 80)}` : "Replying to a message"}</span>
       <button type="button" onclick={() => reply(null)} disabled={busy}>Cancel reply</button>
     </div>
   {/if}
-  <form onsubmit={(event) => { event.preventDefault(); send(); }}>
-    <textarea aria-label="Message" placeholder="Write a message" value={text} oninput={(event) => change(event.currentTarget.value)}></textarea>
-    <button type="submit" disabled={busy || !text.trim()}>Send</button>
+  <form class="composer" aria-label="Compose message" aria-busy={composerBusy ?? busy} onsubmit={(event) => { event.preventDefault(); submitMessage(); }}>
+    <div class="composer-entry">
+      <textarea class="composer-input" rows="1" aria-label="Message" placeholder={"Message #" + channel} value={text} oninput={(event) => change(event.currentTarget.value)}
+        onkeydown={(event) => { if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) { event.preventDefault(); if (!event.repeat) submitMessage(); } }}></textarea>
+      {#if !text}<span class="c-hint">enter to send · shift+enter newline</span>{/if}
+    </div>
+    <button type="submit" disabled={(composerBusy ?? busy) || !text.trim()}>Send</button>
   </form>
 </section>
 
 <style>
-  .native-saved-chat{display:flex;flex-direction:column;gap:1rem;min-height:0;height:100%;padding:1rem}
-  header{display:flex;justify-content:space-between;align-items:center;gap:1rem}h2{margin:0}small{opacity:.7;font-size:.8rem}
-  .native-saved-rows{flex:1;overflow:auto;display:flex;flex-direction:column;gap:.75rem}
-  .native-saved-rows section{display:flex;flex-direction:column;gap:.75rem;align-items:stretch}
-  article{border:1px solid color-mix(in srgb,currentColor 18%,transparent);border-radius:.75rem;padding:.75rem}article p{white-space:pre-wrap;overflow-wrap:anywhere;margin:.4rem 0 0}
+  .native-saved-chat{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
+  aside{padding:.5rem;border-bottom:1px solid var(--border-soft)}
+  .text{white-space:pre-wrap}.avatar.fallback{background:var(--accent-dim);color:var(--text)}
+  .page-end{min-height:1px}
   .native-reply{display:flex;gap:.75rem;align-items:center;justify-content:space-between}.native-reply span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-  .native-mutation{margin-top:.4rem}
-  form{display:flex;gap:.75rem;align-items:flex-end}textarea{flex:1;min-height:5rem;resize:vertical}button{white-space:nowrap}
 </style>

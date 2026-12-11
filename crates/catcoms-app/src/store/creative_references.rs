@@ -481,6 +481,13 @@ impl BlobStore for ProtectedBlobs {
     fn is_persistent(&self) -> bool {
         self.inner.is_persistent()
     }
+    fn put_guarded(
+        &mut self,
+        bytes: &[u8],
+        publish: &mut catcoms_storage::blob::BlobPublication<'_>,
+    ) -> Result<Cid, StorageError> {
+        self.inner.put_guarded(bytes, publish)
+    }
     fn put(&mut self, b: &[u8]) -> Result<Cid, StorageError> {
         self.inner.put(b)
     }

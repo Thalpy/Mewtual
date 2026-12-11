@@ -29,6 +29,7 @@ impl NativeTextColdFounderSource {
             crate::store::GenesisSeedBudget,
         ),
         caller: &RequestCancellation,
+        roster_dirty: &mut bool,
     ) -> Result<Vec<u8>, AppError> {
         if caller.is_cancelled() || self.index.is_some() {
             return Err(refused());
@@ -38,8 +39,13 @@ impl NativeTextColdFounderSource {
         }
         if self.genesis.is_some() {
             self.discard_unentered_first_add();
-            let result =
-                self.handle_first_join(packet, (keys, cuts), (clock, rng, seed_budget), caller);
+            let result = self.handle_first_join(
+                packet,
+                (keys, cuts),
+                (clock, rng, seed_budget),
+                caller,
+                roster_dirty,
+            );
             if result.is_err() {
                 self.discard_unentered_first_add();
             }
@@ -47,6 +53,7 @@ impl NativeTextColdFounderSource {
         }
         if self.add.is_none() {
             if let Some(delivery) = self.classify_recovered_join_delivery(packet, caller)? {
+                *roster_dirty = true;
                 return Ok(delivery);
             }
             self.require_recovered_join_packet(packet, keys, clock, caller)?;
@@ -93,6 +100,9 @@ impl NativeTextColdFounderSource {
         };
         let pending = self.add.as_deref_mut().ok_or_else(refused)?;
         pending.require_original_packet(&self.source, packet)?;
+        // The exact admitted packet now owns the Add attempt. Selection can
+        // take effect even if this caller disappears before the Welcome.
+        *roster_dirty = true;
         let parent = self.governed.as_deref_mut().ok_or_else(refused)?;
         let sdk = self.sdk.as_mut().ok_or_else(refused)?;
         if pending.selected_head_data().is_none() {

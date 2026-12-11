@@ -333,7 +333,7 @@ test("the Transfers markup keeps one row per file and the new contracts", () => 
   // The replace setting, deferred from PR #51, arrived with PR #56: a device preference shown in
   // Chat & Media and passed to every save as a flag (native decides what may be replaced).
   assert.match(source, /<span>\{REPLACE_OLDER_LABEL\}<\/span>/);
-  assert.match(source, /saveGroupFile\(invoke, server, f\.cid, f\.name, \{ operation, saveAs, replaceOlder \}\)/);
+  assert.match(source, /saveGroupFile\(invoke, server, f\.cid, f\.name, \{ operation, saveAs, replaceOlder,\s*expectedContext: cur\?\.id === server && cur\.backend === "text-v2" \? cur\.context : undefined, manifestVersion: f\.manifest_version \}\)/);
   assert.match(source, /resumeGroupFile\([^)]*saveAs, replaceOlder\)/);
   // Compact rows (design compact.md): the old text-button row and the inline link are gone; every
   // control is an icon button with a verb as its tooltip and the file in its accessible name.

@@ -61,6 +61,10 @@ test("native queues require sticky version4 and never truncate capacity", () => 
   }));
   assert.throws(() => decodeNativeTextIntents(queue, 4));
   assert.equal(Object.keys(queue).length, MAX_NATIVE_TEXT_INTENTS + 1);
+  const intents = Object.values(queue);
+  const full = Object.fromEntries(intents.slice(0,-1).map(intent => [intent.token,intent]));
+  assert.throws(() => retainNativeTextIntent(full, intents.at(-1)!), /16 chat changes waiting/);
+  assert.equal(Object.keys(full).length, MAX_NATIVE_TEXT_INTENTS);
 });
 test("native founder settings stay exact and obey native byte limits", () => {
   const found = { kind: "found", token, displayName: "Catte", serverName: "Group", advertise: "", relay: "relay", rendezvous: "", isDm: false };

@@ -14,6 +14,9 @@ const INPUT: &str = "Enter a valid Chat V2 invite and an approved host IP addres
 pub(super) const BUSY: &str = "Chat is busy. Retry the same invitation.";
 pub(super) const FOUNDER_EXISTS: &str =
     "This vault already has a Chat V2 server you created. Use a different vault to join this server.";
+// This value is issued only by the renderer admission cut, before a worker
+// exists. Later local Busy, lost replies and transport errors must stay distinct.
+pub(super) const NOT_STARTED: &str = "Chat is busy preparing to join.";
 const FAILED: &str = "Joining did not finish. Retry the same Chat V2 invitation.";
 const REOPEN: &str = "Reopen the vault to finish setting up approved chat history.";
 const CREDITS: usize = 8;
@@ -169,10 +172,21 @@ fn capture_input(
     let InvokeBody::Json(value) = payload else {
         return Err(INPUT);
     };
-    let fields = value
-        .as_object()
-        .filter(|fields| fields.len() == 6)
-        .ok_or(INPUT)?;
+    let fields = value.as_object().ok_or(INPUT)?;
+    // Older clients send exactly six fields and retain their original Busy
+    // contract. A client that echoes the preview generation can retry an
+    // unstarted Join without ever admitting it on a replacement vault.
+    let busy = match (fields.len(), fields.get("expectedJoinGeneration")) {
+        (6, None) => BUSY,
+        (7, Some(value)) => {
+            let stamp = value.as_str().ok_or(INPUT)?;
+            if stamp != generation.to_string() {
+                return Err(listing::STALE);
+            }
+            NOT_STARTED
+        }
+        _ => return Err(INPUT),
+    };
     if fields.get("isDm").and_then(serde_json::Value::as_bool) != Some(false)
         || fields
             .get("allowSwitchboards")
@@ -213,12 +227,25 @@ fn capture_input(
         .inflight
         .clone()
         .try_acquire_owned()
-        .map_err(|_| BUSY)?;
-    let first = state.native_text.ui_budget.prepare().map_err(|_| BUSY)?;
+        .map_err(|error| match error {
+            tokio::sync::TryAcquireError::NoPermits => busy,
+            tokio::sync::TryAcquireError::Closed => listing::STALE,
+        })?;
+    let credit = || {
+        state
+            .native_text
+            .ui_budget
+            .prepare_join_input()
+            .map_err(|error| match error {
+                AppError::ChatV2RegistryBusy => busy,
+                _ => FAILED,
+            })
+    };
+    let first = credit()?;
     let mut credits = Vec::with_capacity(CREDITS);
     credits.push(first);
     for _ in 1..CREDITS {
-        credits.push(state.native_text.ui_budget.prepare().map_err(|_| BUSY)?);
+        credits.push(credit()?);
     }
     let mut packet = Zeroizing::new(vec![0; hex.len() / 2]);
     hex::decode_to_slice(hex.as_bytes(), &mut packet).map_err(|_| INPUT)?;

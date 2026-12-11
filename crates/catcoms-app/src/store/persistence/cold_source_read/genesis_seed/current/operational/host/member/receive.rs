@@ -97,11 +97,17 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             .pending
             .pool;
         match operation {
-            FounderReceiveOperation::Subscription => {
-                let fee = pool.try_reserve(8 * 1024).map_err(|_| Refusal::Busy)?;
+            FounderReceiveOperation::Subscription { workspace } => {
+                let bytes = 8 * 1024
+                    + if workspace {
+                        catcoms_net::MEMBER_DISCOVERY_RESERVATION
+                    } else {
+                        0
+                    };
+                let fee = pool.try_reserve(bytes).map_err(|_| Refusal::Busy)?;
                 let (topic, observation) = self
                     .owner
-                    .prepare_governed_member_subscription(store, verifier, channel)
+                    .prepare_governed_member_subscription(store, verifier, channel, workspace)
                     .map_err(|_| Refusal::Unavailable)?;
                 Ok(FounderReceiveOutcome::Subscription(topic, observation, fee))
             }
@@ -177,30 +183,104 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                     .map_err(|_| Refusal::Stale)?;
                 Ok(result)
             }
-            FounderReceiveOperation::OwnHistory(incoming, session) => {
+            FounderReceiveOperation::WorkspacePull(turn, net) => {
+                let fee = pool.try_reserve(turn.charge()).map_err(|_| Refusal::Busy)?;
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let done = turn.run(provider, verifier, net, caller, fee, rng)?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(done)
+            }
+            FounderReceiveOperation::StudioPage(turn, grants) => {
+                let fee = pool.try_reserve(turn.charge()).map_err(|_| Refusal::Busy)?;
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let done = turn.run(provider, verifier, grants, fee, rng)?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(done)
+            }
+            FounderReceiveOperation::FilePage(turn) => {
+                use crate::store::persistence::{
+                    v2_member_transport::founder_history::workspace_files,
+                    workspace_wiki::WikiBinding,
+                };
                 let fee = pool
-                    .try_reserve(FOUNDER_DISCOVERY_REPLY_FEE)
+                    .try_reserve(workspace_files::REPLY_BYTES)
+                    .map_err(|_| Refusal::Busy)?;
+                let owner = self.owner.borrow_current().map_err(|_| Refusal::Stale)?;
+                let seed = owner.source().data();
+                let binding = WikiBinding::new(
+                    seed.context.spec_data().group,
+                    seed.profile.id().as_bytes(),
+                    lane.admission.as_bytes(),
+                    &seed.profile.spec().founder,
+                )
+                .map_err(|_| Refusal::Stale)?
+                .for_document(catcoms_replication::WorkspaceDocument::Files)
+                .for_founder();
+                let provider = self
+                    .owner
+                    .select_governed_dependency_access(store, verifier, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let done =
+                    workspace_files::serve(provider, verifier, turn, (store, binding), fee, rng)?;
+                check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
+                    .map_err(|_| Refusal::Stale)?;
+                Ok(done)
+            }
+            FounderReceiveOperation::OwnHistory(incoming, session) => {
+                let copy =
+                    crate::store::persistence::v2_member_transport::founder_history::is_author_copy(
+                        incoming,
+                    );
+                let fee = pool
+                    .try_reserve(if copy {
+                        FOUNDER_DEPENDENCY_REPLY_FEE
+                    } else {
+                        FOUNDER_DISCOVERY_REPLY_FEE
+                    })
                     .map_err(|_| Refusal::Busy)?;
                 let provider = self
                     .owner
                     .select_governed_dependency_access(store, verifier, channel)
                     .map_err(|_| Refusal::Unavailable)?;
                 let context = lane.outbox_context().ok_or(Refusal::Unavailable)?;
-                let reply = prepare_outbox_inventory_reply(
-                    provider,
-                    verifier,
-                    (incoming, session),
-                    fee,
-                    rng,
-                    |cursor| {
-                        read_selected_outbox_inventory(
-                            store,
-                            context,
-                            (lane.admission, channel),
-                            cursor,
-                        )
-                    },
-                )?;
+                let reply = if copy {
+                    let history = FounderHistory::new(
+                        store,
+                        verifier,
+                        self.owner
+                            .borrow_current()
+                            .map_err(|_| Refusal::Unavailable)?,
+                        channel,
+                        lane.admission,
+                        lane.outbox_context(),
+                    )?;
+                    crate::store::persistence::v2_member_transport::founder_history::author_copy_reply(provider, verifier,
+                        (incoming, session), (store, history.scope), fee, rng)
+                } else {
+                    prepare_outbox_inventory_reply(
+                        provider,
+                        verifier,
+                        (incoming, session),
+                        fee,
+                        rng,
+                        |cursor| {
+                            read_selected_outbox_inventory(
+                                store,
+                                context,
+                                (lane.admission, channel),
+                                cursor,
+                            )
+                        },
+                    )
+                }?;
                 check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
                     .map_err(|_| Refusal::Stale)?;
                 Ok(FounderReceiveOutcome::Dependency(reply))
@@ -520,7 +600,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 }
                 let (_, observation) = self
                     .owner
-                    .prepare_governed_member_subscription(store, verifier, channel)
+                    .prepare_governed_member_subscription(store, verifier, channel, false)
                     .map_err(|_| Refusal::Stale)?;
                 let scope = observation.constrain(caller.clone());
                 let history = FounderHistory::new(
@@ -548,7 +628,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             FounderReceiveOperation::SelectedTarget(action) => {
                 let (_, observation) = self
                     .owner
-                    .prepare_governed_member_subscription(store, verifier, channel)
+                    .prepare_governed_member_subscription(store, verifier, channel, false)
                     .map_err(|_| Refusal::Stale)?;
                 let signal = observation.constrain(caller.clone());
                 let history = FounderHistory::new(
@@ -577,7 +657,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             FounderReceiveOperation::Audit(query) => {
                 let (_, observation) = self
                     .owner
-                    .prepare_governed_member_subscription(store, verifier, channel)
+                    .prepare_governed_member_subscription(store, verifier, channel, false)
                     .map_err(|_| Refusal::Stale)?;
                 let signal = observation.constrain(caller.clone());
                 let history = FounderHistory::new(
@@ -603,7 +683,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 let fee = pool.try_reserve(8 * 1024).map_err(|_| Refusal::Busy)?;
                 let (_, observation) = self
                     .owner
-                    .prepare_governed_member_subscription(store, verifier, channel)
+                    .prepare_governed_member_subscription(store, verifier, channel, false)
                     .map_err(|_| Refusal::Stale)?;
                 let signal = observation.constrain(caller.clone());
                 let original = self.owner.borrow_current().map_err(|_| Refusal::Stale)?;

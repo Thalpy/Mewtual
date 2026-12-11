@@ -156,7 +156,33 @@ pub(in crate::store) struct CatalogReadReservation {
     #[cfg(test)]
     drop_notice: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
+// The transport keeps this exact debit through reply installation. Debugging a
+// transport keepalive must never take the catalog account lock.
+impl std::fmt::Debug for CatalogReadReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogReadReservation")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 impl CatalogReadReservation {
+    /// Transfer a smaller part of this exact debit to a continuation. The
+    /// retained bytes never become available to another competing reader.
+    pub(in crate::store) fn retain_bytes(mut self, bytes: usize) -> Result<Self, AppError> {
+        if bytes == 0 || bytes > self.bytes {
+            return Err(refused());
+        }
+        {
+            let mut state = self.original.state.lock().map_err(|_| refused())?;
+            if state.unavailable || state.used < self.bytes {
+                return Err(refused());
+            }
+            state.used -= self.bytes - bytes;
+            self.bytes = bytes;
+        }
+        Ok(self)
+    }
+
     pub(in crate::store) fn reserve_more(&self, bytes: usize) -> Result<Self, AppError> {
         CriticalCatalogReadPool {
             inner: self.original.clone(),

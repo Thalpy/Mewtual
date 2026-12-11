@@ -1,5 +1,67 @@
 # Mewtual; Architecture
 
+## Native server profiles
+
+Per-server appearance travels on the existing workspace mesh. Profiles have a
+dedicated nonzero document ID and a latest signed record per current admission.
+A sealed index selects one complete bank for each slot. Relays re-encrypt the
+original under the current group epoch. A settled save, including an identical
+retry, or an accepted change schedules only its slot. A new subscriber and
+periodic catch-up replay the bounded set of records without a profile-specific
+connection or founder service.
+
+A workspace receiver reserves space in its bounded completion lane before
+writing. A successful receive passes the invalidation, any profile slot and
+the original publication observation to that lane, releasing the frame and
+read reservation. A busy guard delays completion past the receive deadline
+while the original scope remains live. An equal revision on its own has no
+completion to enqueue. If a received profile's index rename becomes visible
+before its directory flush fails, the mounted row remembers that exact signed
+revision in memory. A later authenticated replay of the still-selected revision
+settles the directory before enqueuing its invalidation and slot. Another flush
+failure leaves that work pending.
+
+## V2 membership and peer connections
+
+The native mesh owns member introductions, LAN challenges and bounded dial
+scheduling. The selected workspace subscription lends it a current public
+membership verifier and a separately derived LAN discovery key. Acquisition
+of the original signed listener card and vault cache I/O run alongside document
+delivery. Disk operations and UI events never run inside the swarm poll loop.
+Chat and workspace services share the resulting authenticated connections.
+Their original membership and operation checks still apply to every service.
+
+## Native workspace scheduling
+
+A native workspace uses the selected V2 group's existing device, MLS state and mesh connection.
+The desktop dispatches chat, workspace documents and Studio work through the original membership.
+Viewing a tab instantiates the v0.20 pane and selects its native data source. Stable context tokens
+keep pending work bound to the original vault and admission across asynchronous disk and network turns.
+
+Studio keeps one account-wide encrypted physical store. A blocking worker opens it and steps the
+P1 epoch inventory before borrowing the group signer for a bounded edit. File uploads verify
+bounded spans on successive turns and compare index heads before publishing the final manifest.
+Background workspace publication keeps a separate cursor and retry deadline per document type.
+A missing file chunk uses a dedicated connected request and a bounded physical read worker.
+The member turn covers authorization and sealing. Disk reads and the wait for a reply run
+outside it. File-content IPC has an independent permit so chat and roster operations can
+continue during a preview. The original read reservation funds ciphertext through installation.
+
+Opening a Flipnote also asks the Studio worker for its missing playable frames.
+Each connected holder has a rotating position in the timeline. A pass checks up to
+64 frame references and requests one PIX. Document catch-up and pixel transfer
+have separate progress, so peers with identical document heads can still exchange
+missing pixels. The UI receives the usual Studio change event after the verified
+bytes reach its encrypted cache.
+
+A current member can upload a file or edit a shared Wiki body, and two reachable
+members can exchange Studio document pages with the founder offline. Membership
+changes still require the configured governance authority. Open noticeboards allow direct member publication. Each receiver reconstructs the signed create or edit against its original shareable parents. The founder's first close determines which creations remain visible to the group. File and Studio page
+requests hold a verified Discovery grant, the original physical connection and
+the selected group throughout the exchange. Network waits release the member turn.
+The native row shares its verified contact set with foreground readers so a new
+file preview can reuse the connection already serving background synchronization.
+
 The opt-in ID13 archive draft serves ordinary relay inventory directly from a
 retained selected root, with at most eight raw rows per turn and two exact paid
 offers per approved peer. Local maintenance selects the same mounted disk;

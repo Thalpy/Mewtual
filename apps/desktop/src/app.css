@@ -1600,6 +1600,14 @@ button.ghost:hover {
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 
+.native-profile-dialog {
+  padding: 0;
+  color: var(--text);
+}
+
+.native-profile-dialog:not([open]) { display: none; }
+.native-profile-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+
 .overlay-head {
   display: flex;
   align-items: center;
@@ -6391,6 +6399,9 @@ button.call-start {
        Ruled line under the whole strip, accent underline on the active surface. --- */
 .surface-bar {
   display: flex;
+  /* Keep the last tabs inside the channel when both sidebars are open. */
+  flex-wrap: wrap;
+  min-width: 0;
   align-items: center;
   gap: 0.1rem;
   flex: none;
@@ -6399,6 +6410,7 @@ button.call-start {
 }
 .surface-bar button {
   display: inline-flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 0.35rem;
   background: transparent;

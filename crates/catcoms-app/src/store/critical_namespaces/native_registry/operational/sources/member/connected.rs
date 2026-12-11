@@ -405,6 +405,26 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         pending_reply: &mut Option<Responder>,
         caller: RequestCancellation,
     ) -> (Result<(), V2MemberSaveRefusal>, bool) {
+        self.serve_connected_join_observing_membership(
+            proto,
+            wire,
+            pending_reply,
+            caller,
+            &mut false,
+        )
+    }
+
+    /// Invalidate the caller's roster if this authenticated operation could have
+    /// selected an Add. A lost Welcome has no power to undo that local selection.
+    /// The flag conveys no admission or delivery authority.
+    pub fn serve_connected_join_observing_membership(
+        self,
+        proto: ProtocolId,
+        wire: &[u8],
+        pending_reply: &mut Option<Responder>,
+        caller: RequestCancellation,
+        roster_dirty: &mut bool,
+    ) -> (Result<(), V2MemberSaveRefusal>, bool) {
         let mut retained_request = false;
         let result = self.run_connected_join_request(
             proto,
@@ -412,7 +432,9 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
             pending_reply,
             caller,
             &mut retained_request,
+            roster_dirty,
         );
+        *roster_dirty |= retained_request || result.is_ok();
         if !matches!(result, Err(V2MemberSaveRefusal::Busy)) {
             drop(pending_reply.take());
         }
@@ -426,6 +448,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         pending_reply: &mut Option<Responder>,
         caller: RequestCancellation,
         retained_request: &mut bool,
+        roster_dirty: &mut bool,
     ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if proto != JOIN_PROTOCOL || wire.len() > CHAT_V2_JOIN_REQUEST_MAX_BYTES {
@@ -469,7 +492,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
                     job.run_join_request(&packet, [add, header, welcome], &work, retained_request)?;
                 response.encode_delivery_data().map_err(|_| Error::Failed)
             } else {
-                job.run_recovered_join_response(body, [add, header, welcome], &work)
+                job.run_recovered_join_response(body, [add, header, welcome], &work, roster_dirty)
             }
         })?;
         #[cfg(feature = "native-chat-test-hooks")]
@@ -552,6 +575,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
         request: &[u8],
         cuts: [catcoms_rt::NativeChatPreparedKeyCut; 3],
         caller: &RequestCancellation,
+        roster_dirty: &mut bool,
     ) -> Result<Vec<u8>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         self.inner.require_current().map_err(|_| Error::Cancelled)?;
@@ -570,6 +594,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberJob<T, R> {
                     body.founder_policy.genesis_seed_budget(),
                 ),
                 caller,
+                roster_dirty,
             )
             .map_err(|_| Error::Failed);
         inner.loan.recorded = true;

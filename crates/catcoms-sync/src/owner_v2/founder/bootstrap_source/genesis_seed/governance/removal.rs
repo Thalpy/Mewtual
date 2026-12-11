@@ -208,6 +208,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2FounderGovernanceNode<T, R> {
             device,
             group,
             identity,
+            ..
         } = &mut *self.node.seed.body;
         let fields = V2GenesisSourceFields {
             source: *source,

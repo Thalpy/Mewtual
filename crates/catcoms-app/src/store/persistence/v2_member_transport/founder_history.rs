@@ -16,6 +16,9 @@ use catcoms_sync::{V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
 use std::{sync::Mutex, time::Duration};
 
 pub(in crate::store) mod recovery;
+pub(in crate::store) mod workspace_files;
+pub(in crate::store) mod workspace_pull;
+pub(in crate::store) mod workspace_studio;
 
 // Only one proof for a device Admission and a live connected peer.
 const MAX_CONTACTS: usize = 64;
@@ -47,8 +50,15 @@ struct Card {
 }
 
 struct Grant {
+    // A first responder-side reply can race the reader installing its grant.
+    // Its first subsequent successful request gets a second, coalesced wake.
+    workspace_replay_stage: std::sync::atomic::AtomicU8,
+    copy_generation: Arc<()>,
     original: RequestCancellation,
     connection: ConnectionLease,
+    pages: Mutex<workspace_files::PageRate>,
+    studio_pages: Mutex<workspace_files::PageRate>,
+    copy_pages: Mutex<workspace_files::PageRate>,
     remote: DiscoveredV2Member,
     _payment: Arc<CatalogReadReservation>,
 }
@@ -74,6 +84,9 @@ impl RequestAuthority for Grant {
 }
 
 impl FounderHistoryProvider {
+    pub(in crate::store) fn file_scope(&self) -> RequestCancellation {
+        self.original.clone()
+    }
     pub(in crate::store) fn new(
         listener: Listener,
         original: RequestCancellation,
@@ -112,9 +125,14 @@ impl FounderHistoryProvider {
             return Err(Refusal::Busy);
         }
         let grant = Arc::new(Grant {
+            workspace_replay_stage: std::sync::atomic::AtomicU8::new(0),
+            copy_generation: Arc::new(()),
             original: self.original.clone(),
             connection,
             remote,
+            pages: Mutex::default(),
+            studio_pages: Mutex::default(),
+            copy_pages: Mutex::default(),
             _payment: self.payment.clone(),
         });
         if !grant.authorized() {
@@ -122,6 +140,22 @@ impl FounderHistoryProvider {
         }
         contacts.push(grant.clone());
         Ok(grant)
+    }
+
+    pub(in crate::store) fn take_workspace_replay(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+        discovery_reply: bool,
+    ) -> bool {
+        let Ok(grant) = self.approved(peer, connection) else {
+            return false;
+        };
+        let stage = if discovery_reply { 1 } else { 2 };
+        grant
+            .workspace_replay_stage
+            .fetch_max(stage, std::sync::atomic::Ordering::Relaxed)
+            < stage
     }
 
     fn approved(&self, peer: PeerId, connection: &ConnectionLease) -> Result<Arc<Grant>, Refusal> {
@@ -188,6 +222,89 @@ pub(in crate::store) fn prepare_discovery_reply(
         approval: Some(grant),
         fee,
     })
+}
+
+pub(in crate::store) fn is_author_copy(incoming: &NativeChatMemberDependencyIncoming) -> bool {
+    incoming
+        .current_data()
+        .is_some_and(|(_, wire)| catcoms_sync::owner_v2::OpenedAuthorCopyRequest::recognizes(wire))
+}
+
+pub(in crate::store) fn author_copy_reply(
+    access: V2FounderMemberDependencyAccess<'_>,
+    verifier: &V2GeneralPrefixVerifier,
+    (incoming, session): (&NativeChatMemberDependencyIncoming, &FounderHistoryProvider),
+    (store, scope): (&ServerStore, SharedHistoryScope),
+    fee: CatalogReadReservation,
+    rng: &mut impl CryptoRngCore,
+) -> Result<FounderDependencyReply, Refusal> {
+    let waiting = incoming.cancellation_authority();
+    let (peer, wire) = incoming.current_data().ok_or(Refusal::Cancelled)?;
+    let connection = incoming.observe_connection().ok_or(Refusal::Cancelled)?;
+    let grant = session.approved(peer, &connection)?;
+    let endpoint = access
+        .author_copy_endpoint(verifier, &grant.remote)
+        .map_err(|_| Refusal::Stale)?;
+    let answer = selected_author_copy(
+        store,
+        scope,
+        &endpoint,
+        grant.as_ref(),
+        wire,
+        || waiting.authorized(),
+        rng,
+    )?;
+    Ok(FounderDependencyReply {
+        wire: bytes::Bytes::from(answer),
+        observation: access.into_observation(),
+        requester: None,
+        approval: Some(grant),
+        fee,
+    })
+}
+
+/// Both roles read only the exact ordinary archive. An unmounted or foreign
+/// record has the same response shape as a miss. No remote query repairs a WAL.
+pub(in crate::store) fn selected_author_copy(
+    store: &ServerStore,
+    scope: SharedHistoryScope,
+    endpoint: &catcoms_sync::owner_v2::AuthorCopyEndpoint<'_>,
+    grant: &dyn workspace_files::FilePeer,
+    wire: &[u8],
+    current: impl Fn() -> bool,
+    rng: &mut impl CryptoRngCore,
+) -> Result<Vec<u8>, Refusal> {
+    let query = endpoint.open_request(wire).map_err(|_| Refusal::Stale)?;
+    if !current() || !grant.authorized() {
+        return Err(Refusal::Cancelled);
+    }
+    workspace_files::reserve_author_copy(grant, SystemClock.monotonic_ms())?;
+    let selected = if store
+        .has_mounted_shared_history()
+        .map_err(|_| Refusal::Busy)?
+    {
+        store
+            .read_selected_shared_history_record(scope, query.action())
+            .map_err(|_| Refusal::Failed)?
+    } else {
+        None
+    };
+    if !current() || !grant.authorized() {
+        return Err(Refusal::Cancelled);
+    }
+    let answer = endpoint
+        .answer(
+            &query,
+            selected
+                .as_ref()
+                .map(|r| (r.admission, r.original.original_bytes())),
+            rng,
+        )
+        .map_err(|_| Refusal::Stale)?;
+    if !current() || !grant.authorized() {
+        return Err(Refusal::Cancelled);
+    }
+    Ok(answer)
 }
 
 pub(in crate::store) fn prepare_outbox_inventory_reply(

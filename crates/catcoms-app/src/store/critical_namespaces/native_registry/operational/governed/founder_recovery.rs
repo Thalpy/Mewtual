@@ -402,6 +402,7 @@ impl NativeTextColdFounderSource {
         (
             catcoms_net::NativeChatJoinIngress,
             catcoms_net::NativeChatMemberIngress,
+            catcoms_net::NativeWorkspaceIngress,
         ),
         AppError,
     > {
@@ -409,6 +410,7 @@ impl NativeTextColdFounderSource {
         Ok((
             mesh.native_chat_join_ingress().ok_or_else(refused)?,
             mesh.native_chat_member_ingress().ok_or_else(refused)?,
+            mesh.native_workspace_ingress().ok_or_else(refused)?,
         ))
     }
 

@@ -184,3 +184,12 @@ export function resolveNotificationSound(
   }
   return { enabled: true, custom: null, builtIn: global[kind].tone === "crunch" ? "crunch" : "default", source: "built-in" };
 }
+
+/** Webview sound files stay local. Never put a vault's raw admission/retry token into a
+ * plaintext storage key. The domain also keeps this identifier specific to sound settings. */
+export async function nativeSoundStorageKey(context: string): Promise<string> {
+  if (!/^[0-9a-f]{64}$/.test(context)) throw Error("Invalid sound preference context");
+  const data = new TextEncoder().encode("mewtual/notification-sounds/v1:" + context);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+  return "catcoms.sound.native." + Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("") + ".v1";
+}

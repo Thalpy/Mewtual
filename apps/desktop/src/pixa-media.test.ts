@@ -59,3 +59,19 @@ test("viewer rejects oversized listings before IPC, caps native read and discard
   const good = await reader.read(1, "b".repeat(64), bytes.length, () => true);
   assert.deepEqual(encodePixa(good!), new Uint8Array(bytes));
 });
+
+test("scoped Files viewer decodes the selected V2 file and discards a read after switching", async () => {
+  const cid = "bc".repeat(32), commands: string[] = [];
+  let active = true;
+  const reader = new PixaFileReader(async <T>(command: string) => { commands.push(command); return undefined as T; }, "test",
+    async (server, selected, cap, _cancel, current) => {
+      assert.equal(server, 1); assert.equal(selected,cid); assert.equal(cap,PIXA_MAX_BYTES); assert.ok(current());
+      await Promise.resolve();
+      return encoded;
+    });
+  assert.deepEqual(await reader.read(1,cid,bytes.length,()=>active),packageValue());
+  const pending = reader.read(1,cid,bytes.length,()=>active);
+  active = false;
+  assert.equal(await pending,null);
+  assert.ok(!commands.includes("download_file"));
+});

@@ -1195,12 +1195,21 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
         evicted_original
     );
     assert!(evicted_publication.is_current_cached());
+    assert_eq!(
+        evicted_publication
+            .with_workspace_publication(|| "original row")
+            .unwrap(),
+        "original row"
+    );
     let mut retired_own = installed_warm
         .install_host_selected_eviction(&mut warm, &mut eviction, &selected, removed)
         .unwrap();
     assert!(eviction.is_none());
     assert!(retired_own.take_close_completion().unwrap().try_complete());
     assert!(retired_own.take_frozen_admission().is_some());
+    assert!(evicted_publication
+        .with_workspace_publication(|| panic!("a retired Wiki read reached the window"))
+        .is_err());
     assert!(!evicted_publication.is_current_cached());
     assert!(installed_warm.selected_join_data().is_err());
     assert!(installed_warm
@@ -1235,6 +1244,10 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     assert!(retired.take_frozen_data().is_some());
     drop(retired);
     assert_eq!(node.installed_add_data(), Some(fingerprint));
+    installed_warm.assert_removed_member_cannot_read_workspace_wiki(
+        &warm,
+        (&node.node.seed.body.group, &node.node.seed.body.device),
+    );
     restored.bind_selected_member(verifier).unwrap();
     let mut next_invite = Request::new(node, 97);
     let expiry = now + 60_000;
@@ -2081,6 +2094,12 @@ async fn complete_original_welcome(native_joiner: bool) {
         .unwrap();
     assert!(cold_inputs.is_none());
     assert!(cold_node.was_recovered_data());
+    joined_node.assert_workspace_wiki_round_trip(
+        &warm_prefix,
+        &cold_node,
+        &prefix,
+        (&node.node.seed.body.group, &node.node.seed.body.device),
+    );
     assert_eq!(
         cold_node.selected_join_data().unwrap(),
         joined_node.selected_join_data().unwrap()

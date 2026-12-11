@@ -92,3 +92,16 @@ test("closing during registration cancels after begin and starts no shared patch
   begin.resolve(); await settle(); assert.equal(calls.includes("download_file"), false);
   assert.ok(calls.includes("cancel_inline_download"));
 });
+
+test("the scoped V2 shelf reads trusted recipes with the patch size cap and honours retirement", async () => {
+  const started=deferred<void>(), release=deferred<string>();
+  let held: ReadonlyMap<string, unknown> = new Map();
+  const shelf=new StudioSharedPatches(async <T>(cmd:string)=>{assert.notEqual(cmd,"download_file");return undefined as T;},
+    "native",v=>{held=v;},()=>true,async (server,cid,cap,_cancel,current)=>{
+      assert.equal(server,1); assert.equal(cap,JAM_PATCH_FILE_MAX_BYTES); assert.ok(current());
+      if(cid===file(2).cid){started.resolve();const result=await release.promise;assert.equal(current(),false);return result;}
+      return encoded;
+    });
+  shelf.update("original",1,[file(1),file(2)]);await started.promise;assert.ok(held.has(file(1).cid));
+  shelf.update(null,null,[]);release.resolve(encoded);await settle();assert.equal(held.size,0);
+});

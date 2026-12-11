@@ -43,11 +43,6 @@ use tokio::sync::watch;
 mod archive_recovery;
 use crate::store::NativeTextFounderArchivePeers;
 
-#[cfg(feature = "native-chat-test-hooks")]
-thread_local! {
-    static WARM_DISCOVERY_OMITTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
 struct IngressPayment {
     _fee: CatalogReadReservation,
 }
@@ -129,9 +124,75 @@ struct FounderDiscoveryRequests {
     lane: NativeChatDiscovery,
     requests: NativeChatMemberDependencyRequests,
     state: Arc<FounderHistoryProvider>,
+    files_attached: bool,
+    studio_attached: bool,
 }
 
+/// One file responder on the original member mesh. Losing the discovery scope
+/// revokes this observation, including any disk task running on another thread.
+pub struct NativeWorkspaceFileProvider<R: CryptoRngCore> {
+    row: NativeTextRuntimeSelection<catcoms_net::MeshService, R>,
+    channel: u128,
+    signal: RequestCancellation,
+    state: Arc<FounderHistoryProvider>,
+}
+catcoms_rt::redacted_debug! {[R:CryptoRngCore] NativeWorkspaceFileProvider<R>;}
 impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
+    pub fn take_file_requests(
+        &mut self,
+    ) -> Option<(
+        NativeChatMemberDependencyRequests,
+        NativeWorkspaceFileProvider<R>,
+    )> {
+        self.take_workspace_requests(false)
+    }
+    pub fn take_studio_requests(
+        &mut self,
+    ) -> Option<(
+        NativeChatMemberDependencyRequests,
+        NativeWorkspaceFileProvider<R>,
+    )> {
+        self.take_workspace_requests(true)
+    }
+    fn take_workspace_requests(
+        &mut self,
+        studio: bool,
+    ) -> Option<(
+        NativeChatMemberDependencyRequests,
+        NativeWorkspaceFileProvider<R>,
+    )> {
+        if self.discovery.is_none() {
+            self.discovery = self.try_attach_discovery();
+        }
+        let discovery = self.discovery.as_mut()?;
+        let attached = if studio {
+            &mut discovery.studio_attached
+        } else {
+            &mut discovery.files_attached
+        };
+        if *attached {
+            return None;
+        }
+        let signal = discovery.state.file_scope();
+        let lane = self.row.original.dependency_lane.as_ref()?;
+        let authority = Arc::new(DependencyScope(signal.clone(), None, None));
+        let requests = if studio {
+            lane.attach_studio_pages(authority)
+        } else {
+            lane.attach_file_pages(authority)
+        }
+        .ok()?;
+        *attached = true;
+        Some((
+            requests,
+            NativeWorkspaceFileProvider {
+                row: self.row.clone(),
+                channel: self.channel,
+                state: discovery.state.clone(),
+                signal,
+            },
+        ))
+    }
     /// Observe this provider's original signed holder grants for ordinary
     /// archive recovery. The holder independently checks each request.
     pub fn archive_peers(&self) -> Option<NativeTextFounderArchivePeers> {
@@ -142,6 +203,20 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
 
     /// Identify the current original Discovery responder for native
     /// scheduling. The serving path still validates the exact request.
+    /// After a successful response, wake founder replay at most twice per
+    /// currently authorized peer connection. This creates no routing grant.
+    pub fn take_workspace_replay(
+        &self,
+        peer: catcoms_rt::PeerId,
+        connection: &catcoms_rt::ConnectionLease,
+        discovery_reply: bool,
+    ) -> bool {
+        self.discovery.as_ref().is_some_and(|d| {
+            d.state
+                .take_workspace_replay(peer, connection, discovery_reply)
+        })
+    }
+
     pub fn owns_discovery_request(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
         self.discovery
             .as_ref()
@@ -191,6 +266,8 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
             _owner,
             lane: lane.clone(),
             requests,
+            files_attached: false,
+            studio_attached: false,
             state: Arc::new(FounderHistoryProvider::new(*listener, signal, fee)),
         })
     }
@@ -268,16 +345,6 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         }
     }
 
-    /// Observe the early warm-outbox refusal in one native test call.
-    #[cfg(feature = "native-chat-test-hooks")]
-    #[doc(hidden)]
-    pub fn with_warm_discovery_observation_for_test<T>(serve: impl FnOnce() -> T) -> (T, bool) {
-        WARM_DISCOVERY_OMITTED.with(|observed| observed.set(false));
-        let result = serve();
-        let omitted = WARM_DISCOVERY_OMITTED.with(|observed| observed.replace(false));
-        (result, omitted)
-    }
-
     pub fn attach_founder_dependency_provider(
         self,
         channel: u128,
@@ -298,7 +365,11 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
             connected::constrain_founder_transport(self.scope.clone(), source, caller, Some(live));
         let FounderReceiveOutcome::Subscription(_, observation, fee) = self
             .finish_prepared((cell, keys))?
-            .run_founder_member_receive(channel, FounderReceiveOperation::Subscription, &caller)?
+            .run_founder_member_receive(
+                channel,
+                FounderReceiveOperation::Subscription { workspace: false },
+                &caller,
+            )?
         else {
             return Err(Refusal::Failed);
         };
@@ -319,21 +390,169 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         })
     }
 
+    pub fn prepare_founder_workspace_exchange(
+        self,
+        channel: u128,
+        holder: &crate::store::NativeTextFounderArchivePeer,
+        query: crate::store::NativeWorkspaceQuery,
+        previous: Option<&crate::store::NativeWorkspacePage>,
+        caller: &RequestCancellation,
+    ) -> Result<crate::store::NativeFounderWorkspaceExchange, V2MemberSaveRefusal> {
+        use crate::store::persistence::v2_member_transport::founder_history::workspace_pull::PullTurn;
+        match self.founder_workspace_pull(
+            channel,
+            PullTurn::Prepare(holder, query, previous),
+            caller,
+        )? {
+            FounderReceiveOutcome::WorkspaceExchange(exchange) => Ok(*exchange),
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+    pub fn open_founder_workspace_reply(
+        self,
+        channel: u128,
+        reply: &crate::store::NativeFounderWorkspaceReply,
+        caller: &RequestCancellation,
+    ) -> Result<crate::store::NativeWorkspacePage, V2MemberSaveRefusal> {
+        use crate::store::persistence::v2_member_transport::founder_history::workspace_pull::PullTurn;
+        match self.founder_workspace_pull(channel, PullTurn::Open(reply), caller)? {
+            FounderReceiveOutcome::WorkspacePage(page) => Ok(page),
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+    fn founder_workspace_pull(
+        self,
+        channel: u128,
+        turn:crate::store::persistence::v2_member_transport::founder_history::workspace_pull::PullTurn<'_>,
+        caller: &RequestCancellation,
+    ) -> Result<FounderReceiveOutcome, V2MemberSaveRefusal> {
+        let lane = self
+            .row
+            .original
+            .dependency_lane
+            .clone()
+            .ok_or(V2MemberSaveRefusal::Unavailable)?;
+        self.finish()?.run_founder_member_receive(
+            channel,
+            FounderReceiveOperation::WorkspacePull(turn, &lane),
+            caller,
+        )
+    }
+
+    fn founder_studio_turn(
+        self,
+        provider: &NativeWorkspaceFileProvider<R>,
+        turn: crate::store::persistence::v2_member_transport::founder_history::workspace_studio::StudioTurn<'_>,
+    ) -> Result<FounderReceiveOutcome, V2MemberSaveRefusal> {
+        if !self.row.same_original(&provider.row)
+            || provider.signal.is_cancelled()
+            || !self
+                .row
+                .original
+                .dependency_lane
+                .as_ref()
+                .is_some_and(|lane| lane.owns_studio_page(turn.incoming()))
+        {
+            return Err(V2MemberSaveRefusal::Stale);
+        }
+        self.finish()?.run_founder_member_receive(
+            provider.channel,
+            FounderReceiveOperation::StudioPage(turn, &provider.state),
+            &provider.signal,
+        )
+    }
+    pub fn open_founder_studio_request(
+        self,
+        provider: &NativeWorkspaceFileProvider<R>,
+        incoming: &mut Option<NativeChatMemberDependencyIncoming>,
+    ) -> Result<crate::store::NativeStudioInbound, V2MemberSaveRefusal> {
+        use crate::store::persistence::v2_member_transport::founder_history::workspace_studio::StudioTurn;
+        let request = incoming.as_ref().ok_or(V2MemberSaveRefusal::Cancelled)?;
+        match self.founder_studio_turn(provider, StudioTurn::Open(request))? {
+            FounderReceiveOutcome::StudioOpened(grant) => grant.admit(incoming),
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+    pub fn finish_founder_studio_request(
+        self,
+        provider: &NativeWorkspaceFileProvider<R>,
+        ticket: &mut Option<crate::store::NativeStudioInbound>,
+        answer: &crate::store::NativeStudioAnswer,
+    ) -> Result<(), V2MemberSaveRefusal> {
+        use crate::store::persistence::v2_member_transport::founder_history::workspace_studio::StudioTurn;
+        let original = ticket.as_ref().ok_or(V2MemberSaveRefusal::Cancelled)?;
+        match self.founder_studio_turn(provider, StudioTurn::Finish(original, answer))? {
+            FounderReceiveOutcome::StudioSealed(wire) => {
+                let original = ticket.take().ok_or(V2MemberSaveRefusal::Cancelled)?;
+                original
+                    .request
+                    .respond(
+                        wire.into(),
+                        Arc::new(DependencyScope(
+                            answer.scope(original.proof.scope),
+                            None,
+                            None,
+                        )),
+                        original.proof.fee,
+                    )
+                    .map_err(|_| V2MemberSaveRefusal::Cancelled)?;
+                Ok(())
+            }
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+
+    /// The first turn prepares an affine disk task. After its completion the next
+    /// turn reopens the exact wire on the same connection and submits under its grant.
+    pub fn workspace_file_page(
+        self,
+        provider: &NativeWorkspaceFileProvider<R>,
+        incoming: &mut Option<NativeChatMemberDependencyIncoming>,
+        cached: Option<&Arc<crate::store::NativeWorkspaceSourceRead>>,
+    ) -> Result<Option<crate::store::NativeWorkspaceSourceTask>, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let request = incoming.as_ref().ok_or(Refusal::Cancelled)?;
+        if !self.row.same_original(&provider.row)
+            || provider.signal.is_cancelled()
+            || !self
+                .row
+                .original
+                .dependency_lane
+                .as_ref()
+                .is_some_and(|lane| lane.owns_file_page(request))
+        {
+            return Err(Refusal::Stale);
+        }
+        let turn=crate::store::persistence::v2_member_transport::founder_history::workspace_files::PageTurn{
+            incoming:request,grants:&provider.state,cached};
+        match self.finish()?.run_founder_member_receive(
+            provider.channel,
+            FounderReceiveOperation::FilePage(turn),
+            &provider.signal,
+        )? {
+            FounderReceiveOutcome::ReleaseFileRead => Ok(None),
+            FounderReceiveOutcome::FileRead(task) => Ok(Some(task)),
+            FounderReceiveOutcome::Dependency(reply) => {
+                let signal = reply.observation.constrain(provider.signal.clone());
+                incoming
+                    .take()
+                    .ok_or(Refusal::Cancelled)?
+                    .respond(
+                        reply.wire,
+                        Arc::new(DependencyScope(signal, reply.requester, reply.approval)),
+                        Arc::new(IngressPayment { _fee: reply.fee }),
+                    )
+                    .map_err(|_| Refusal::Cancelled)?;
+                Ok(None)
+            }
+            _ => Err(Refusal::Failed),
+        }
+    }
+
     pub fn serve_founder_dependency_request(
         self,
         provider: &NativeTextFounderDependencyProvider<R>,
         incoming: NativeChatMemberDependencyIncoming,
-    ) -> Result<(), V2MemberSaveRefusal> {
-        self.serve_founder_dependency_request_with_archive_interest(provider, incoming, false)
-    }
-
-    /// An explicit founder Share can keep discovery awake before the first
-    /// ordinary founder save. This local hint supplies no peer permission.
-    pub fn serve_founder_dependency_request_with_archive_interest(
-        self,
-        provider: &NativeTextFounderDependencyProvider<R>,
-        incoming: NativeChatMemberDependencyIncoming,
-        archive_interest: bool,
     ) -> Result<(), V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         if !self.row.same_original(&provider.row) {
@@ -350,13 +569,10 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
             if provider.signal.is_cancelled() {
                 return Err(Refusal::Cancelled);
             }
-            if !archive_interest && self.row.founder_publication_is_idle() {
-                // This grant serves only the founder's own outbox. The
-                // original warm host can wait until a Head is installed
-                // and the first save binds its lane. Recovery still needs
-                // the checked path for any previously saved originals.
-                #[cfg(feature = "native-chat-test-hooks")]
-                WARM_DISCOVERY_OMITTED.with(|observed| observed.set(true));
+            // A fresh founder has no remote members before the first governing
+            // Head. Once a member joins, its first workspace edit may arrive
+            // before this founder has any chat outbox or local documents.
+            if self.row.lacks_installed_governing_head() {
                 return Err(Refusal::Unavailable);
             }
             let (cell, (keys, mut contact)) = self.prepare_using_issuer(|source, command| {
@@ -388,7 +604,9 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
             {
                 return Err(Refusal::Stale);
             }
-            let operation = if OpenedV2MemberHistoryRequest::recognizes(wire) {
+            let operation = if OpenedV2MemberHistoryRequest::recognizes(wire)
+                || catcoms_sync::owner_v2::OpenedAuthorCopyRequest::recognizes(wire)
+            {
                 let state = &discovery.ok_or(Refusal::Stale)?.state;
                 FounderReceiveOperation::OwnHistory(&incoming, state)
             } else {
@@ -433,7 +651,11 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
             connected::constrain_founder_transport(self.scope.clone(), source, caller, Some(live));
         let result = self
             .finish_prepared((cell, keys))?
-            .run_founder_member_receive(channel, FounderReceiveOperation::Subscription, &caller)?;
+            .run_founder_member_receive(
+                channel,
+                FounderReceiveOperation::Subscription { workspace: false },
+                &caller,
+            )?;
         let FounderReceiveOutcome::Subscription(topic, observation, fee) = result else {
             return Err(Refusal::Failed);
         };
@@ -443,7 +665,7 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         }
         Ok(NativeTextFounderMemberIngressPreparation {
             channel,
-            topic,
+            topic: topic.topic,
             ingress,
             row,
             owner,
@@ -452,6 +674,56 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
                 signal,
             },
             _fee: Arc::new(IngressPayment { _fee: fee }),
+        })
+    }
+
+    pub fn prepare_workspace_subscription(
+        self,
+        channel: u128,
+        current_contacts: std::sync::Weak<std::sync::Mutex<Option<NativeTextFounderArchivePeers>>>,
+        caller: RequestCancellation,
+    ) -> Result<crate::store::NativeWorkspaceSubscription, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let ingress = self
+            .row
+            .original
+            .workspace_ingress
+            .clone()
+            .ok_or(Refusal::Unavailable)?;
+
+        let (cell, mut keys) = self.prepare_keys()?;
+        let founder = keys.member_entry().0.clone();
+        let source = keys.member_entry().1.observe_current();
+        let (owner, live) = watch::channel(false);
+        let caller =
+            connected::constrain_founder_transport(self.scope.clone(), source, caller, Some(live));
+        let result = self
+            .finish_prepared((cell, keys))?
+            .run_founder_member_receive(
+                channel,
+                FounderReceiveOperation::Subscription { workspace: true },
+                &caller,
+            )?;
+        let FounderReceiveOutcome::Subscription(topic, observation, fee) = result else {
+            return Err(Refusal::Failed);
+        };
+        let signal = observation.constrain(caller);
+        if signal.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        Ok(crate::store::NativeWorkspaceSubscription {
+            publisher: None,
+            issuer: founder,
+            contacts: Arc::new(move |peer, connection| {
+                let current = current_contacts.upgrade()?;
+                let peers = current.try_lock().ok()?;
+                peers.as_ref()?.workspace_contact(peer, connection)
+            }),
+            ingress,
+            discovery: topic.discovery,
+            topic: topic.topic,
+            owner,
+            scope: signal.retain_custody(Arc::new(IngressPayment { _fee: fee })),
         })
     }
 
@@ -845,8 +1117,9 @@ fn run_recovered_receive(
     rng: &mut impl CryptoRngCore,
 ) -> Result<FounderReceiveOutcome, AppError> {
     Ok(match operation {
-        FounderReceiveOperation::Subscription => {
-            let (topic, observation, fee) = founder.prepare_member_subscription(channel, caller)?;
+        FounderReceiveOperation::Subscription { workspace } => {
+            let (topic, observation, fee) =
+                founder.prepare_subscription_for(channel, caller, workspace)?;
             FounderReceiveOutcome::Subscription(topic, observation, fee)
         }
         FounderReceiveOperation::Frame(frame, session, carrier, admit_mutation) => {
@@ -884,6 +1157,15 @@ fn run_recovered_receive(
         ),
         FounderReceiveOperation::ArchiveRecovery(operation, session, transport) => {
             founder.run_archive_recovery(channel, operation, (session, transport), caller, rng)?
+        }
+        FounderReceiveOperation::WorkspacePull(turn, _) => {
+            founder.pull_workspace_page(channel, turn, caller, rng)?
+        }
+        FounderReceiveOperation::StudioPage(turn, grants) => {
+            founder.serve_workspace_studio(channel, turn, grants, caller, rng)?
+        }
+        FounderReceiveOperation::FilePage(turn) => {
+            founder.serve_workspace_file(channel, turn, caller, rng)?
         }
         FounderReceiveOperation::OwnHistory(incoming, history) => {
             FounderReceiveOutcome::Dependency(

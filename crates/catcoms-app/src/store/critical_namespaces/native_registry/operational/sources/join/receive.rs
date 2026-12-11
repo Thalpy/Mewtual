@@ -47,6 +47,7 @@ mod governing;
 mod history_discovery;
 mod removed_review;
 mod review_delivery;
+mod workspace_wiki;
 pub(super) use archive_discovery::ArchiveRelayState;
 pub use contact_recovery::NativeTextJoinedSavedContactApprovals;
 pub use dependencies::{
@@ -215,7 +216,7 @@ struct ReceiverSource<'a, R: CryptoRngCore> {
     registration: NativeTextJoinedRegistrationData,
     rejoin_predecessor: Option<catcoms_sync::SelectedRejoinRemoval>,
     founder: Option<PeerId>,
-    founder_hint: &'a OnceLock<PeerId>,
+    founder_hint: &'a Arc<OnceLock<PeerId>>,
 }
 
 struct PaidReceiverLedger {
@@ -575,6 +576,85 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             topic,
             signal,
             invocation,
+        })
+    }
+
+    pub fn prepare_workspace_subscription(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        caller: RequestCancellation,
+    ) -> Result<crate::store::NativeWorkspaceSubscription, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let ingress = self
+            .original
+            .tcp
+            .upgrade()
+            .ok_or(Refusal::Unavailable)?
+            .capture_workspace_ingress()
+            .map_err(|_| Refusal::Unavailable)?;
+        let (issuer, _) = self.workspace_keys(selection, &caller)?;
+        let row = Arc::downgrade(&selection.original);
+        let contacts: catcoms_net::WorkspaceContactLookup = Arc::new(move |peer, connection| {
+            let row = row.upgrade()?;
+            let table = row.passive_history_peers.try_lock().ok()?;
+            table.workspace_contact(peer, connection)
+        });
+        let (topic, observed, authentication, fee, publisher) =
+            self.with_member_receiver(selection, &caller, |source| {
+                let ReceiverSource {
+                    metadata,
+                    node,
+                    prefix,
+                    ..
+                } = source;
+                let fee = metadata
+                    .reserve_join_node(INGRESS_FEE + catcoms_net::MEMBER_DISCOVERY_RESERVATION)
+                    .map_err(|_| Refusal::Busy)?;
+                let topic = node
+                    .selected_workspace_route(prefix, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let observed = node
+                    .observe_member_publication(prefix)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let authentication = metadata
+                    .authentication_negative()
+                    .map_err(|_| Refusal::Unavailable)?;
+                Ok((
+                    topic,
+                    observed,
+                    authentication,
+                    fee,
+                    // A cold member can know its selected MLS head before any
+                    // founder route is present. Ordinary publishers still need
+                    // their own signed Discovery grants on their actual carriers.
+                    source
+                        .founder
+                        .or_else(|| source.founder_hint.get().copied()),
+                ))
+            })?;
+        let (invocation, live) = watch::channel(false);
+        let authority = Arc::new(JoinEffect {
+            scope: self.original.scope,
+            ui: self.original.command.ui.into_effect_negative(),
+            authentication,
+            invocation: live,
+            caller: caller.clone(),
+            row: Some(selection.clone()),
+        });
+        let signal = caller
+            .with_authority(authority)
+            .retain_custody(Arc::new(JoinFramePayment { _fee: fee }));
+        let signal = observed.constrain(signal);
+        Ok(crate::store::NativeWorkspaceSubscription {
+            publisher,
+            issuer,
+            contacts,
+            ingress,
+            discovery: topic.discovery,
+            topic: topic.topic,
+            scope: signal,
+            owner: invocation,
         })
     }
 
@@ -1211,6 +1291,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
     ) -> Result<T, MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        // A captured UI command can be waiting for one of the two physical
+        // preparation slots. Its next paid turn can retry. A revoked caller
+        // still fails the original cancellation check.
+        if !caller.is_cancelled() && self.original.is_capture_busy_cached() {
+            return Err(Refusal::Busy.into());
+        }
         self.original
             .require_current(caller)
             .map_err(|_| Refusal::Cancelled)?;

@@ -18,8 +18,14 @@ const production = ts.transpileModule(handlers.map((n) => n.getFullText(tree)).j
 }).outputText;
 
 type State = {
-  servers: { id: number; name: string }[];
-  leaveConfirm: { id: number; name: string; loss: unknown } | null;
+  servers: { id: number; name: string; backend?: "text-v2"; context?: string }[];
+  leaveConfirm: { id: number; name: string; loss: unknown; current(): boolean } | null;
+  locked: boolean;
+  uiStateReady: boolean;
+  windowCloseInFlight: boolean;
+  uiStateLoadGeneration: number;
+  viewGeneration: number;
+  nativeConversationRemoved: () => boolean;
   showServerSettings: boolean;
   left: number[];
   calls: string[];
@@ -43,6 +49,8 @@ function stateWith(responses: Record<string, unknown>): State {
   const state: State = {
     servers: [{ id: 1, name: "Lantern Room" }],
     leaveConfirm: null,
+    locked: false, uiStateReady: true, windowCloseInFlight: false,
+    uiStateLoadGeneration: 1, viewGeneration: 1, nativeConversationRemoved: () => false,
     showServerSettings: true,
     left: [],
     calls: [],
@@ -68,7 +76,8 @@ test("leaving asks first and names the Keep copies and unfinished downloads it d
   });
   const app = load(state);
   const pending = app.requestLeave(1);
-  assert.deepEqual(state.leaveConfirm, { id: 1, name: "Lantern Room", loss: null }, "the dialog opens at once, still loading");
+  assert.deepEqual(state.leaveConfirm && [state.leaveConfirm.id,state.leaveConfirm.name,state.leaveConfirm.loss,state.leaveConfirm.current()],
+    [1, "Lantern Room", null, true], "the dialog opens at once, still loading");
   await pending;
   assert.deepEqual(state.leaveConfirm?.loss, { keep: ["song.mp3"], downloads: ["clip.mp4"], unknown: false });
   assert.deepEqual(state.left, [], "nothing leaves until confirmed");
@@ -104,6 +113,44 @@ test("unreadable lists still ask, and say they could not check", async () => {
   assert.equal((faulted.leaveConfirm?.loss as { unknown: boolean }).unknown, true);
   // Named as the headings name them, and "may": another entry for the same group keeps them.
   assert.match(source, /leaving\.loss\.unknown[\s\S]{0,200}Keep copies or unfinished downloads could not be checked\. Leaving may delete any/);
+});
+
+test("Leave confirms only the same unlocked membership and cannot refill a newer prompt", async () => {
+  for (const change of ["unlock", "view", "row", "removed"]) {
+    const state = stateWith({});
+    state.servers = [{ id: 1, name: "Native group", backend: "text-v2", context: "original" }];
+    const app = load(state);
+    await app.requestLeave(1);
+    assert.ok(state.leaveConfirm?.current());
+    if (change === "unlock") state.uiStateLoadGeneration++;
+    if (change === "view") state.viewGeneration++;
+    if (change === "row") state.servers = [{ id: 1, name: "Replacement group", backend: "text-v2", context: "replacement" }];
+    if (change === "removed") state.nativeConversationRemoved = () => true;
+    app.confirmLeave();
+    assert.deepEqual(state.left, []);
+    assert.equal(state.leaveConfirm, null);
+  }
+  const state = stateWith({ get_kept_files: null, get_private_downloads: [], get_files: [] });
+  const app = load(state);
+  const first = app.requestLeave(1);
+  const second = app.requestLeave(1);
+  const selected = state.leaveConfirm?.current;
+  await Promise.all([first,second]);
+  assert.equal(state.leaveConfirm?.current, selected);
+  state.servers = [{ id: 1, name: "Replacement" }];
+  app.confirmLeave();
+  assert.deepEqual(state.left, []);
+});
+
+test("a routine invite refresh retains a confirmed Leave for the same group", async () => {
+  const state = stateWith({ get_kept_files: null, get_private_downloads: [], get_files: [] });
+  const app = load(state);
+  const pending = app.requestLeave(1);
+  state.servers = state.servers.map(row => ({ ...row, invite: "refreshed" }));
+  await pending;
+  assert.ok(state.leaveConfirm?.loss);
+  app.confirmLeave();
+  assert.deepEqual(state.left, [1]);
 });
 
 test("the leave report is validated before the toast claims anything", () => {

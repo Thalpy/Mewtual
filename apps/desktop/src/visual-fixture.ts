@@ -859,7 +859,7 @@ export function installVisualFixture(name: string): void {
   const pendingRecovery = new URLSearchParams(window.location.search).get("pending") === "oversized";
   const nativeMode = new URLSearchParams(window.location.search).get("nativeText");
   const nativeText = nativeMode ? createVisualNativeTextFixture(
-    nativeMode === "empty", nativeMode === "joined", nativeMode === "departed",
+    nativeMode === "empty", nativeMode === "joined", nativeMode === "departed", nativeMode === "profile",
   ) : null;
   const uploads = studio ? createVisualFileUploads(ME.repeat(2)) : null;
   mockIPC(

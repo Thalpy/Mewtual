@@ -45,6 +45,16 @@ async fn new_service_rejects_oversized_headers_before_body_read_or_allocation() 
             CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
         ),
         (
+            WORKSPACE_FILE_PAGE_KIND,
+            WORKSPACE_FILE_REQUEST_MAX_BYTES,
+            WORKSPACE_FILE_RESPONSE_MAX_BYTES,
+        ),
+        (
+            WORKSPACE_STUDIO_PAGE_KIND,
+            WORKSPACE_STUDIO_REQUEST_MAX_BYTES,
+            WORKSPACE_STUDIO_RESPONSE_MAX_BYTES,
+        ),
+        (
             CHAT_V2_DISCOVERY_KIND,
             CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES,
             CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,

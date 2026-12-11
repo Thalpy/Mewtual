@@ -92,7 +92,7 @@ fn status(download: &DownloadStatus) -> &'static str {
 /// resolved Downloads folder (`Some(true)`), proven elsewhere (`Some(false)`), or could not be
 /// told (`None`: no resolvable Downloads folder, or the journal could not be read); see
 /// [`UiDownload::saved_to`]. It is ignored for every other state.
-fn project(
+pub(super) fn project(
     download: DownloadStatus,
     in_downloads: Option<bool>,
     saved_entry: Option<String>,

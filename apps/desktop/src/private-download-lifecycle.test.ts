@@ -32,7 +32,7 @@ function deferred() { let resolve!: (value: unknown) => void, reject!: (error: u
 function fixture() {
   return new Function("saveGroupFile", "resumeGroupFile", "completedDownload", "downloadSavedNotice", "acceptSaveProgress",
     "privateDownloadChatSave", "privateDownloadOffers", "isSaveAsCancelled", "privateDownloadSaveAsIsNewCopy", "checkedSavedCheck", "file", `
-    let activeServerId = 1, viewGeneration = 2, locked = false, error = "", privateDownloadBusy = {};
+    let cur = { id: 1, backend: "legacy" }, activeServerId = 1, viewGeneration = 2, locked = false, error = "", privateDownloadBusy = {};
     let privateDownloads = [], privateDownloadSaves = {}, downloads = {}, activeSaves = {}, uuid = 0, refreshes = 0;
     let savedChecks = {}, savedChecking = {}, savedCheckVisit = 1, view = "downloads";
     // PR #56: the "Replace my older saved copy" preference every save passes (off by default).

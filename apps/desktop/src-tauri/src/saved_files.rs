@@ -160,6 +160,20 @@ pub(super) struct UiSavedFiles {
     files: Vec<UiSavedFile>,
 }
 
+pub(super) fn native_projection(list: &SavedFilesLoad, downloads: Option<&Path>) -> UiSavedFiles {
+    let state = match list {
+        SavedFilesLoad::Found(list) => return project(list, downloads),
+        SavedFilesLoad::Missing => "ok",
+        SavedFilesLoad::Newer => "newer",
+        SavedFilesLoad::Damaged => "damaged",
+        SavedFilesLoad::Unavailable => "unavailable",
+    };
+    UiSavedFiles {
+        state,
+        files: Vec::new(),
+    }
+}
+
 /// The "Remember saved files" setting for the renderer (Server settings, Storage).
 #[derive(Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -1140,8 +1154,33 @@ pub(super) async fn forget_saved_file(
     state: State<'_, AppState>,
     server: u64,
     entry: String,
+    expected_context: Option<String>,
 ) -> Result<(), String> {
+    if let Some(context) = expected_context {
+        return forget_native_saved_file(&state, server, &context, &entry).await;
+    }
     forget_saved_file_in_session(&state, server, entry).await
+}
+
+pub(super) async fn forget_native_saved_file(
+    state: &AppState,
+    server: u64,
+    context: &str,
+    entry: &str,
+) -> Result<(), String> {
+    use catcoms_app::store::{NativeFileRequest, NativeFileResult};
+    let id = entry_id(entry)?;
+    let selected = crate::native_text::files::Selection::capture(state, server, context).await?;
+    match selected
+        .perform(state, NativeFileRequest::forget_saved(id))
+        .await?
+    {
+        NativeFileResult::Cleared => Ok(()),
+        NativeFileResult::SavedListUnreadable => Err(LIST_UNREADABLE.into()),
+        // A directory sync can fail after rename. Refresh the view before
+        // claiming which entries survived.
+        _ => Err("Mewtual could not finish updating the list of saved files.".into()),
+    }
 }
 
 /// Keep the real command path usable by native concurrency regressions without a window.

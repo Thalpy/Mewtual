@@ -16,6 +16,78 @@ pub(super) struct PendingGovernedRemoval {
 }
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextHost<T, R> {
+    pub(in crate::store) fn save_workspace_page(
+        &mut self,
+        layout: &V2CurrentLayoutStore,
+        request: crate::store::persistence::workspace_wiki::WikiRequest<'_>,
+        keys: &NativeFounderKeys,
+        entry: catcoms_sync::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+    ) -> Result<crate::store::NativeWikiReply, AppError> {
+        use crate::store::persistence::workspace_wiki::{WikiBinding, WikiRequest};
+        let WikiRequest {
+            action,
+            now,
+            caller: negative,
+        } = request;
+        // The exclusive runtime loan covers both the selected roster check and
+        // the document mutation. An in-progress removal supplies no roster.
+        let roster = self.governed_roster_native(layout, keys, negative)?;
+        let me = roster
+            .members()
+            .iter()
+            .find(|m| m.you && m.founder)
+            .ok_or_else(refused)?;
+        let store = layout.checked_store()?;
+        let owner = self.owner.borrow_current()?;
+        let writer = owner.observe_writer();
+        let seed = owner.source().data();
+        let binding = WikiBinding::new(
+            seed.context.spec_data().group,
+            seed.profile.id().as_bytes(),
+            me.admission.as_bytes(),
+            &me.signer,
+        )?
+        .for_document(action.kind())
+        .for_founder()
+        .with_profile_members(
+            roster
+                .members()
+                .iter()
+                .map(|m| (*m.admission.as_bytes(), m.signer)),
+        );
+        let prefix = self
+            .governed_add
+            .as_ref()
+            .map(|_| {
+                self.member
+                    .as_ref()
+                    .ok_or_else(refused)?
+                    .selected_invite_verifier()
+            })
+            .transpose()?;
+        let require = || {
+            if negative.is_cancelled() {
+                return Err(refused());
+            }
+            keys.preflight(&self.origin)?;
+            owner.require_original_negative(store, &writer)
+        };
+        store.run_selected_workspace(
+            &binding,
+            require,
+            WikiRequest {
+                action,
+                now,
+                caller: negative,
+            },
+            rng,
+            |doc, edit, rng| {
+                self.owner
+                    .save_workspace_page(store, prefix, doc, edit, entry, rng)
+            },
+        )
+    }
     pub(in crate::store) fn governed_roster_native(
         &mut self,
         layout: &V2CurrentLayoutStore,

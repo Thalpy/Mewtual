@@ -81,8 +81,8 @@ export function refLinkHtml(kind: string, ref: string, text: string): string {
 }
 
 /** `@[Name]` → a mention chip; `me` (the local display name) adds the self-highlight in chat only. */
-export function mentionHtml(name: string, me = ""): string {
-  const self = me && name === me ? " mention-me" : "";
+export function mentionHtml(name: string, me: string | readonly string[] = ""): string {
+  const self = name && (typeof me === "string" ? name === me : me.includes(name)) ? " mention-me" : "";
   return `<span class="mention${self}" data-mention="${escAttr(name)}">@${escText(name)}</span>`;
 }
 

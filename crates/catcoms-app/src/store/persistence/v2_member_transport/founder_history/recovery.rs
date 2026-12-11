@@ -40,6 +40,13 @@ impl NativeTextFounderArchivePeers {
             .is_some_and(|state| !state.original.is_cancelled())
     }
 
+    pub(in crate::store) fn workspace_contact(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+    ) -> Option<Arc<dyn RequestAuthority>> {
+        Some(self.state.upgrade()?.approved(peer, connection).ok()?)
+    }
     /// None describes contention or retirement, not an empty roster.
     pub fn candidates(&self) -> Option<Vec<NativeTextFounderArchivePeer>> {
         let state = self.state.upgrade()?;
@@ -67,7 +74,16 @@ impl NativeTextFounderArchivePeer {
         self.0.authorized()
     }
 
-    pub(in crate::store) fn peer(&self) -> PeerId {
+    /// The other admission authenticated on the original active connection.
+    pub fn copy_holder(&self) -> NativeTextCopyHolder {
+        NativeTextCopyHolder::current(self.peer(), self.admission(), &self.0.copy_generation)
+    }
+
+    pub fn admission(&self) -> [u8; 32] {
+        *self.remote().admission_data().as_bytes()
+    }
+
+    pub fn peer(&self) -> PeerId {
         self.0.remote.peer_data()
     }
 
@@ -85,7 +101,7 @@ impl NativeTextFounderArchivePeer {
         Ok(())
     }
 
-    fn constrain(&self, caller: RequestCancellation) -> RequestCancellation {
+    pub(super) fn constrain(&self, caller: RequestCancellation) -> RequestCancellation {
         caller.clone().with_authority(Arc::new(ArchiveHolderScope {
             caller,
             holder: self.0.clone(),
@@ -174,6 +190,12 @@ pub struct NativeTextFounderArchiveInventoryReply {
 }
 
 impl NativeTextFounderArchiveInventoryReply {
+    /// Monotonic local deadline stamped at receipt. Queue admission can wait
+    /// only inside this window; opening still rechecks the original scope.
+    pub fn local_deadline_ms(&self) -> u64 {
+        self.deadline
+    }
+
     /// The paid reply may only be opened under its original routing and
     /// local processing window.
     pub fn is_current_cached(&self) -> bool {
@@ -227,7 +249,8 @@ pub(in crate::store) enum FounderArchiveOperation<'a> {
     StartInventory(&'a NativeTextFounderArchivePeer),
     ContinueInventory(&'a NativeTextFounderArchiveContinuation),
     OpenInventory(&'a NativeTextFounderArchiveInventoryReply),
-    PrepareOriginal(&'a NativeTextFounderArchivePage, ActionId),
+    PrepareOriginal(&'a NativeTextFounderArchivePage, ActionId, bool),
+    CheckCopy(&'a NativeTextFounderDependencyResponse),
 }
 
 impl FounderArchiveOperation<'_> {
@@ -235,9 +258,10 @@ impl FounderArchiveOperation<'_> {
         match self {
             // The shared dependency lane admits full wire replies before
             // Sync verifies the narrower page grammar.
-            Self::StartInventory(_) | Self::ContinueInventory(_) | Self::PrepareOriginal(..) => {
-                FOUNDER_DEPENDENCY_REPLY_FEE
-            }
+            Self::StartInventory(_)
+            | Self::ContinueInventory(_)
+            | Self::PrepareOriginal(..)
+            | Self::CheckCopy(_) => FOUNDER_DEPENDENCY_REPLY_FEE,
             Self::OpenInventory(_) => FOUNDER_DISCOVERY_REPLY_FEE,
         }
     }
@@ -285,11 +309,24 @@ impl FounderArchiveOperation<'_> {
                 open_archive_inventory(access, verifier, reply, session, fee)
                     .map(FounderReceiveOutcome::ArchiveInventoryPage)
             }
-            Self::PrepareOriginal(page, action) => {
+            Self::CheckCopy(reply) => {
+                let holder = reply.archive_holder.as_ref().ok_or(Refusal::Stale)?;
+                let original = reply.open(access, verifier, session)?;
+                let copy = original
+                    .as_ref()
+                    .map(|original| NativeTextArchiveCopy::checked(holder.admission(), original));
+                reply.require_current(session)?;
+                Ok(FounderReceiveOutcome::ArchiveCopy(copy))
+            }
+            Self::PrepareOriginal(page, action, check_copy) => {
                 let holder = page.original_holder(action, session)?;
-                if already_selected(action)? {
+                // A local copy can satisfy catch-up; only the holder's exact
+                // answer can corroborate a recent local revision. Both paths
+                // still require the live grant and this page's offer.
+                let covered = already_selected(action)?;
+                if !check_copy && covered {
                     page.scope.require_current(session)?;
-                    return Ok(FounderReceiveOutcome::ArchiveOriginalRequest(None));
+                    return Ok(FounderReceiveOutcome::ArchiveOriginalRequest(None, true));
                 }
                 prepare_archive_original(
                     access,
@@ -300,7 +337,9 @@ impl FounderArchiveOperation<'_> {
                     fee,
                     rng,
                 )
-                .map(|request| FounderReceiveOutcome::ArchiveOriginalRequest(Some(request)))
+                .map(|request| {
+                    FounderReceiveOutcome::ArchiveOriginalRequest(Some(request), covered)
+                })
             }
         }
     }

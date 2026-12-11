@@ -784,16 +784,43 @@ impl ServerStore {
         step: WriteStep,
         hooks: &mut WriteHooks<'_>,
     ) -> Result<EpochIntentState, AppError> {
-        let scope = scope_bytes(server, document)?;
-        // Bound public Vec fields before encode can copy an arbitrarily large caller input.
-        if operation.body.len() > MAX_DOMAIN_OP_BYTES || operation.logical_key.len() > 192 {
-            return Err(invalid("operation exceeds its bound"));
-        }
         if document.server_id != group.group_id()
             || group.member_signature_key(&device.device_id()).as_deref()
                 != Some(device.public_key_bytes().as_slice())
         {
             return Err(invalid("intent author is not a current local member"));
+        }
+        self.prepare_verified_member_intent(
+            server,
+            document,
+            operation,
+            device.device_id(),
+            rng,
+            budget,
+            intents,
+            step,
+            hooks,
+        )
+    }
+    /// Shared intent barrier. Each caller verifies original membership before providing
+    /// the author. This function cannot sign or publish the prepared operation.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn prepare_verified_member_intent(
+        &mut self,
+        server: u64,
+        document: &LogicalDocument,
+        operation: DomainOp,
+        author: catcoms_crypto::DeviceId,
+        rng: &mut impl CryptoRngCore,
+        budget: &mut EpochStorageBudget,
+        intents: &mut EpochIntentBudget,
+        step: WriteStep,
+        hooks: &mut WriteHooks<'_>,
+    ) -> Result<EpochIntentState, AppError> {
+        let scope = scope_bytes(server, document)?;
+        // Bound public Vec fields before encode can copy an arbitrarily large caller input.
+        if operation.body.len() > MAX_DOMAIN_OP_BYTES || operation.logical_key.len() > 192 {
+            return Err(invalid("operation exceeds its bound"));
         }
         self.hold_creative_operation(document, &operation);
         let storage_scope = StorageScope::new(server, &document.server_id).map_err(invalid)?;
@@ -821,13 +848,10 @@ impl ServerStore {
                 "overlay handoff must resolve before ordinary Apply",
             ));
         }
-        if state.is_overlay(&operation.id(&device.device_id())) {
+        if state.is_overlay(&operation.id(&author)) {
             return Err(invalid("local overlay cannot enter ordinary Apply"));
         }
-        state
-            .ledger
-            .prepare(device.device_id(), operation)
-            .map_err(invalid)?;
+        state.ledger.prepare(author, operation).map_err(invalid)?;
         let unchanged = state.ledger.len() == count;
         self.write_prepared_intents(
             server, document, state, old, unchanged, rng, budget, intents, step, hooks,

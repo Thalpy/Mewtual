@@ -65,7 +65,7 @@ pub use sources::{
     NativeTextSourceCommand, NativeTextSourcePolicy, NativeTextSourcePreparation,
     NativeTextSourceRetirement, NativeTextSourceRetirementPreparation,
     NativeTextSourceRetirementRefusal, NativeTextSourceRetirementStatus, NativeTextSources,
-    NativeTextUiAddRetirement,
+    NativeTextUiAddRetirement, NativeWorkspaceFileProvider,
 };
 pub use sources::{
     NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,

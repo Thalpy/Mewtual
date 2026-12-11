@@ -564,6 +564,30 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self.open_exact_dependency_reply(selection, &response, caller)
     }
 
+    /// An own outbox is corroborated only by a complete original returned by
+    /// the exact admitted holder on the checked page. Ancestor and author-only
+    /// responses cannot stand in for that holder.
+    pub fn check_joined_archive_copy(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        page: &NativeTextJoinedHistoryPage,
+        reply: &NativeTextJoinedDependencyResponse,
+        caller: &RequestCancellation,
+    ) -> Result<Option<crate::store::NativeTextArchiveCopy>, V2MemberSaveRefusal> {
+        let holder = page
+            .holder_for_response(&reply.provenance)
+            .ok_or(V2MemberSaveRefusal::Stale)?;
+        let opened = self.open_exact_dependency_reply(selection, reply, caller)?;
+        let copy = opened
+            .as_ref()
+            .map(|original| crate::store::NativeTextArchiveCopy::checked(holder, &original.opened));
+        reply.require_original_selection(selection)?;
+        if page.archive_holder() != Some(holder) || caller.is_cancelled() {
+            return Err(V2MemberSaveRefusal::Stale);
+        }
+        Ok(copy)
+    }
+
     fn open_exact_dependency_reply(
         &self,
         selection: &NativeTextJoinedRowSelection,
@@ -984,6 +1008,21 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     requester,
                     provider: source.node.local_peer_data(),
                 };
+                if catcoms_sync::owner_v2::OpenedAuthorCopyRequest::recognizes(wire) {
+                    let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
+                    let verifier = source.prefix.selected_member_verifier().map_err(|_| Refusal::Stale)?;
+                    let (_, approval, grant) = selection.original.passive_history_peers.try_lock()
+                        .map_err(|_| Refusal::Busy)?.file_holder(requester, &connection, verifier.replay_data())
+                        .ok_or(Refusal::Stale)?;
+                    let fee = source.metadata.reserve_join_node(REPLY_FEE).map_err(|_| Refusal::Busy)?;
+                    let endpoint = source.node.author_copy_endpoint(source.prefix, channel, grant.remote())
+                        .map_err(|_| Refusal::Stale)?;
+                    let reply = crate::store::persistence::v2_member_transport::founder_history::selected_author_copy(
+                        source.store, source.history_scope(channel), &endpoint, grant.as_ref(), wire,
+                        || waiting.authorized() && !approval.is_cancelled() && !caller.is_cancelled(), rng)?;
+                    let (observed, auth) = source.effect_data()?;
+                    return Ok((reply, Some(approval), observed, auth, fee));
+                }
                 let approval = if archive_relay {
                     let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
                     Some(

@@ -1296,14 +1296,10 @@ export class JamEngine {
     const now = ctx.currentTime;
     const attack = patch.e.a / 1_000;
     const decay = patch.e.d / 1_000;
-    // A voice a take seek is reviving starts with its envelope already partly run. Every automation
-    // below is scheduled from `at` rather than from now, so a back-dated origin leaves the ramps in
-    // the past and the AudioParam timeline evaluates them to the value the voice has reached. The
-    // age is clamped to the envelope's own attack-plus-decay because everything past that shelf is
-    // the sustain level: clamping is audibly identical and keeps the automation near the present
-    // instead of scheduling a ten-minute-old ramp. `startAt` stays at the real now, since a source
-    // cannot begin in the past and a free-running oscillator's phase carries no meaning here.
-    const at = now - Math.min(input.ageMs === undefined ? 0 : input.ageMs / 1_000, attack + decay);
+    // The first transport tick or a seek can revive a note older than the AudioContext
+    // itself. Start at its current envelope value and schedule only the remaining ramps.
+    // Web Audio rejects negative timestamps and clamps past automation to the present.
+    const age = (input.ageMs ?? 0) / 1_000;
     const sourceName = input.channel.source;
     const bus = this.sourceBus(sourceName);
     const nodes: AudioNode[] = [];
@@ -1316,20 +1312,26 @@ export class JamEngine {
     nodes.push(filter);
     params.push(filter.frequency, filter.Q, filter.detune);
     filter.type = PATCH_FILTER_MODES[patch.f.m];
-    filter.frequency.setValueAtTime(Math.min(patch.f.c, ctx.sampleRate * JAM_FILTER_NYQUIST_RATIO), at);
-    filter.Q.setValueAtTime(JAM_FILTER_Q_MIN + (patch.f.q / 100) * (JAM_FILTER_Q_MAX - JAM_FILTER_Q_MIN), at);
+    filter.Q.setValueAtTime(JAM_FILTER_Q_MIN + (patch.f.q / 100) * (JAM_FILTER_Q_MAX - JAM_FILTER_Q_MIN), now);
 
     const releaseSeconds = effectiveReleaseSeconds(patch.e.r);
     const sustain = patch.e.s / 100;
-    const holdEnd = now + holdMs / 1_000;
     const envelopeLevel = (age: number) => JAM_VOICE_PEAK_GAIN * (age < attack && attack > 0 ? age / attack
       : age < attack + decay && decay > 0 ? 1 - (1 - sustain) * (age - attack) / decay : sustain);
-    output.gain.setValueAtTime(0, at);
+    output.gain.setValueAtTime(envelopeLevel(age), now);
     // Short authored notes may close inside their attack/decay. Stop the envelope at that exact
     // level rather than jumping to sustain or leaving a later attack ramp beyond the key-up.
-    if (at + attack <= holdEnd) output.gain.linearRampToValueAtTime(JAM_VOICE_PEAK_GAIN, at + attack);
-    if (at + attack + decay <= holdEnd) output.gain.linearRampToValueAtTime(JAM_VOICE_PEAK_GAIN * sustain, at + attack + decay);
-    else output.gain.linearRampToValueAtTime(envelopeLevel(holdEnd - at), holdEnd);
+    const holdEndAge = age + holdMs / 1_000;
+    if (age < attack) {
+      const endAge = Math.min(attack, holdEndAge);
+      const end = now + (endAge - age);
+      output.gain.linearRampToValueAtTime(JAM_VOICE_PEAK_GAIN * endAge / attack, end);
+      if (decay === 0 && endAge === attack) output.gain.setValueAtTime(JAM_VOICE_PEAK_GAIN * sustain, end);
+    }
+    if (decay > 0 && holdEndAge > attack && age < attack + decay) {
+      const endAge = Math.min(attack + decay, holdEndAge);
+      output.gain.linearRampToValueAtTime(envelopeLevel(endAge), now + (endAge - age));
+    }
 
     const baseCutoff = Math.min(patch.f.c, ctx.sampleRate * JAM_FILTER_NYQUIST_RATIO);
     let envelopeCutoff = baseCutoff;
@@ -1337,11 +1339,24 @@ export class JamEngine {
     if (envOctaves !== 0) {
       const peak = Math.min(ctx.sampleRate * JAM_FILTER_NYQUIST_RATIO, Math.max(20, patch.f.c * Math.pow(2, envOctaves)));
       envelopeCutoff = peak;
-      filter.frequency.exponentialRampToValueAtTime(peak, at + Math.max(attack, 0.001));
-      filter.frequency.exponentialRampToValueAtTime(
-        Math.min(patch.f.c, ctx.sampleRate * JAM_FILTER_NYQUIST_RATIO),
-        at + Math.max(attack + decay, 0.002),
-      );
+      const peakAge = Math.max(attack, 0.001);
+      const endAge = Math.max(attack + decay, 0.002);
+      // Match the native exponential ramp when joining partway through a filter sweep.
+      if (age < peakAge) {
+        filter.frequency.setValueAtTime(baseCutoff * (peak / baseCutoff) ** (age / peakAge), now);
+        filter.frequency.exponentialRampToValueAtTime(peak, now + (peakAge - age));
+      } else if (age < endAge) {
+        filter.frequency.setValueAtTime(peak * (baseCutoff / peak) ** ((age - peakAge) / (endAge - peakAge)), now);
+      } else {
+        filter.frequency.setValueAtTime(baseCutoff, now);
+      }
+      if (age < endAge) {
+        const end = now + (endAge - age);
+        if (endAge === peakAge) filter.frequency.setValueAtTime(baseCutoff, end);
+        else filter.frequency.exponentialRampToValueAtTime(baseCutoff, end);
+      }
+    } else {
+      filter.frequency.setValueAtTime(baseCutoff, now);
     }
 
     const levelSum = patch.o.reduce((sum, osc) => sum + osc.l, 0);
@@ -1357,8 +1372,8 @@ export class JamEngine {
       const level = trackedGain(ctx, nodes, levelSum > 0 ? (descriptor.l / levelSum) * noteLevel : 0);
       params.push(level.gain);
       oscillator.type = PATCH_OSC_WAVES[descriptor.w];
-      oscillator.frequency.setValueAtTime(noteHz(input.note + descriptor.t), at);
-      oscillator.detune.setValueAtTime(descriptor.c, at);
+      oscillator.frequency.setValueAtTime(noteHz(input.note + descriptor.t), now);
+      oscillator.detune.setValueAtTime(descriptor.c, now);
       oscillator.connect(level).connect(filter);
     }
     filter.connect(output);
@@ -1370,17 +1385,17 @@ export class JamEngine {
       params.push(lfo.frequency, lfo.detune);
       const depth = trackedGain(ctx, nodes, 1);
       params.push(depth.gain);
-      lfo.frequency.setValueAtTime(patch.l.r / 100, at);
+      lfo.frequency.setValueAtTime(patch.l.r / 100, now);
       if (PATCH_LFO_DESTS[patch.l.t] === "cutoff") {
         const desired = (patch.l.d / 100) * JAM_LFO_CUTOFF_MAX_OCTAVES * 1_200;
         const minCutoff = Math.min(baseCutoff, envelopeCutoff);
         const maxCutoff = Math.max(baseCutoff, envelopeCutoff);
         const highHeadroom = Math.max(0, 1_200 * Math.log2((ctx.sampleRate * JAM_FILTER_NYQUIST_RATIO) / maxCutoff));
         const lowHeadroom = Math.max(0, 1_200 * Math.log2(minCutoff / 20));
-        depth.gain.setValueAtTime(Math.min(desired, highHeadroom, lowHeadroom), at);
+        depth.gain.setValueAtTime(Math.min(desired, highHeadroom, lowHeadroom), now);
         lfo.connect(depth).connect(filter.detune);
       } else {
-        depth.gain.setValueAtTime((patch.l.d / 100) * PATCH_LFO_PITCH_DEPTH_CENTS, at);
+        depth.gain.setValueAtTime((patch.l.d / 100) * PATCH_LFO_PITCH_DEPTH_CENTS, now);
         lfo.connect(depth);
         for (const source of sources) if (isOscillator(source) && source !== lfo) depth.connect(source.detune);
       }
@@ -1403,7 +1418,7 @@ export class JamEngine {
       releaseSeconds,
       hardHoldSeconds: holdMs / 1_000,
       startAt: now,
-      watchdogLevel: envelopeLevel(holdEnd - at),
+      watchdogLevel: envelopeLevel(holdEndAge),
     });
     return runtime;
     } catch (error) {
@@ -1506,7 +1521,9 @@ export class JamEngine {
     watchdogLevel?: number;
     oneShotSeconds?: number;
   }): VoiceRuntime {
-    const at = this.context.currentTime;
+    // A render quantum can elapse while building the graph. The note's watchdog
+    // and gain envelope must use the same origin, even for a very short note.
+    const at = input.oneShotSeconds === undefined ? input.startAt : this.context.currentTime;
     let ended = 0;
     let releaseTriggered = false;
     const stopAt = at + (input.oneShotSeconds ?? input.hardHoldSeconds + input.releaseSeconds);

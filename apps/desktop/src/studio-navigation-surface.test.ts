@@ -42,12 +42,13 @@ test("an external scope request cannot submit restored held work without an expl
     assert.equal(session.awaitsExplicitSave(session.saves[0].id), true);
     const original = session.saves[0]; assert.ok(original.kind === "apply");
     assert.equal(setStudioScope(SERVER, "77777777777777777"), false);
-    editor = mount(Studio, { target, props: { me: ME, server: SERVER, channel: "77777777777777777",
+    editor = mount(Studio, { target, props: { me: id64(17), server: SERVER, channel: "77777777777777777",
       nameOf: () => "member", colorOf: () => "#fff", onnotice: () => {} } }); flushSync();
     await settle(10);
     assert.equal(ipc.calls.filter(c => c.cmd === "studio_apply" || c.cmd === "studio_apply_batch").length, 0,
       "mounting another channel does not grant permission to send restored edits");
     assert.equal(session.scope?.channel, CHANNEL);
+    assert.equal(session.me, ME, "a waiting view cannot relabel the old document");
     const waiting = target.querySelector('[data-scope-wait]'); assert.ok(waiting);
     assert.match(waiting.textContent!, /Unsaved edits.*waiting/);
     assert.doesNotMatch(waiting.textContent!, /Saving your edits/);
@@ -64,6 +65,7 @@ test("an external scope request cannot submit restored held work without an expl
     assert.equal(sent[0].args.channel, CHANNEL, "explicit Save writes the original channel");
     assert.equal(sent[0].args.nonce, original.request.nonce, "it retains the original request identity");
     assert.equal(session.scope?.channel, "77777777777777777");
+    assert.equal(session.me, id64(17), "identity changes only when the new scope is admitted");
   } finally { if (editor) await unmount(editor); disposeStudio(); target.remove(); }
 });
 

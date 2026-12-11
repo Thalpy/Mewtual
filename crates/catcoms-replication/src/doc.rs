@@ -28,13 +28,36 @@ use crate::op::{SealedOp, SignedOp};
 use crate::ReplError;
 use crate::{CheckpointOrigin, VerifiedCheckpoint};
 
+pub(crate) fn device_fingerprint(actor: &DeviceId) -> String {
+    actor.as_bytes()[..4]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
 mod history;
+mod member_calendar;
+pub use member_calendar::MemberCalendarEdit;
+mod member_file;
+mod member_post;
+pub use member_post::MemberPost;
+mod member_reaction;
+pub use member_reaction::{MemberReaction, ReactionFields};
+mod member_wiki;
+mod review_clock;
+mod workspace_witness;
+pub use member_wiki::{MemberWikiSave, WikiBodyFields, MAX_WORKSPACE_BODY_BYTES};
+pub use review_clock::WikiReviewClock;
+pub use workspace_witness::{AuthenticatedEdit, WitnessedWorkspaceEdit};
 mod saved_local_recovery;
+mod workspace_wiki;
 pub use history::{
     SignedHistoryError, SignedHistoryIndex, SignedHistoryProgress, SignedHistoryRow,
     HISTORY_HASH_BYTES_PER_TURN, HISTORY_RECORDS_PER_TURN, HISTORY_SIGNATURES_PER_TURN,
     HISTORY_SIGNATURE_BYTES_PER_TURN,
 };
+pub use member_file::{MemberFileFields, VerifiedMemberFile};
+pub use workspace_wiki::VerifiedFounderWorkspace;
 
 /// Cap on how many changes one [`EncryptedDoc::holders_of`] query may ask about; each
 /// target takes one bit of the propagation mask the single DAG pass carries.
@@ -357,6 +380,10 @@ pub struct EncryptedDoc {
     change_authors: HashMap<ChangeHash, DeviceId>,
     /// How many entries of `log` are already reflected in `change_authors`.
     authors_indexed: usize,
+    // Only exact, semantically verified portable Calendar ADDs enter this
+    // derived index. A vault restore reconstructs it while replaying originals.
+    // Generic founder writes and legacy local rows can never populate it.
+    calendar_creations: HashMap<ChangeHash, [u8; 32]>,
     // Disposable derived metadata must preserve EncryptedDoc's shared-read contract, which
     // is also inherited by retained documents inside ServerStore.
     creator_evidence: std::sync::Mutex<CreatorEvidenceIndex>,
@@ -409,6 +436,7 @@ impl EncryptedDoc {
             applied: HashSet::new(),
             change_authors: HashMap::new(),
             authors_indexed: 0,
+            calendar_creations: HashMap::new(),
             creator_evidence: Default::default(),
             local_recovery_identity: std::sync::Arc::new(()),
             snapshot_cache: None,
@@ -1038,6 +1066,7 @@ impl EncryptedDoc {
             applied,
             change_authors: HashMap::new(),
             authors_indexed: 0,
+            calendar_creations: HashMap::new(),
             creator_evidence: Default::default(),
             local_recovery_identity: std::sync::Arc::new(()),
             snapshot_cache: None,
@@ -1100,6 +1129,66 @@ impl EncryptedDoc {
         group: &ServerGroup,
         rng: &mut impl CryptoRngCore,
         edit: F,
+        observe: impl FnMut(&AutoCommit, Option<&Change>),
+    ) -> Result<(SealedOp, ChangeHash), ReplError>
+    where
+        F: FnOnce(&mut AutoCommit) -> Result<(), automerge::AutomergeError>,
+    {
+        self.edit_with_options(device, group, rng, Default::default(), edit, observe)
+    }
+
+    /// Use the ordinary Wiki schema and signing envelope with the originating
+    /// workspace inside the signature. Only the local selected membership can
+    /// supply the profile used by a V2 writer or receiver.
+    pub fn edit_workspace_wiki<F>(
+        &mut self,
+        device: &MlsDevice,
+        group: &ServerGroup,
+        profile: &[u8; 32],
+        rng: &mut impl CryptoRngCore,
+        edit: F,
+    ) -> Result<SealedOp, ReplError>
+    where
+        F: FnOnce(&mut AutoCommit) -> Result<(), automerge::AutomergeError>,
+    {
+        self.edit_workspace_document(
+            crate::WorkspaceDocument::Wiki,
+            device,
+            group,
+            profile,
+            rng,
+            edit,
+        )
+    }
+
+    /// Author one bounded original-schema change, bound to this group, profile
+    /// and surface even if its authenticated operation is re-encrypted later.
+    pub fn edit_workspace_document<F>(
+        &mut self,
+        kind: crate::WorkspaceDocument,
+        device: &MlsDevice,
+        group: &ServerGroup,
+        profile: &[u8; 32],
+        rng: &mut impl CryptoRngCore,
+        edit: F,
+    ) -> Result<SealedOp, ReplError>
+    where
+        F: FnOnce(&mut AutoCommit) -> Result<(), automerge::AutomergeError>,
+    {
+        self.check_doc(kind.doc_type(), 0)?;
+        let origin = kind.origin(group.group_id_ref(), profile);
+        let opts = automerge::transaction::CommitOptions::default().with_message(origin);
+        self.edit_with_options(device, group, rng, opts, edit, |_, _| {})
+            .map(|(op, _)| op)
+    }
+
+    fn edit_with_options<F>(
+        &mut self,
+        device: &MlsDevice,
+        group: &ServerGroup,
+        rng: &mut impl CryptoRngCore,
+        options: automerge::transaction::CommitOptions,
+        edit: F,
         mut observe: impl FnMut(&AutoCommit, Option<&Change>),
     ) -> Result<(SealedOp, ChangeHash), ReplError>
     where
@@ -1113,7 +1202,7 @@ impl EncryptedDoc {
                 return Err(ReplError::EpochScope);
             }
             edit(&mut self.doc).map_err(|e| ReplError::Automerge(e.to_string()))?;
-            self.doc.commit();
+            self.doc.commit_with(options);
             let change = self
                 .doc
                 .get_last_local_change()
@@ -1435,6 +1524,22 @@ impl EncryptedDoc {
         device: &MlsDevice,
     ) -> Result<Option<AppliedOp>, ReplError> {
         self.ingest_tracked_observed(sealed, group, device, |_, _| {})
+    }
+
+    /// Receive an ordinary document update where the caller has selected a
+    /// particular member as its source. Check the inner signer before touching
+    /// Automerge. The relay that supplied the ciphertext cannot choose the author.
+    pub fn ingest_workspace_wiki(
+        &mut self,
+        sealed: &SealedOp,
+        group: &ServerGroup,
+        device: &MlsDevice,
+        signer: &[u8; 32],
+        profile: &[u8; 32],
+    ) -> Result<bool, ReplError> {
+        self.check_doc(DocType::Wiki, crate::wiki::WIKI_DOC)?;
+        workspace_wiki::VerifiedFounderWorkspace::open(sealed, group, device, signer, profile)?
+            .apply(self)
     }
     /// Tracked ingress with exact new-change observation. Duplicate/rejected changes cannot
     /// exercise the observer's deletion effects; it still sees partial mutation errors.

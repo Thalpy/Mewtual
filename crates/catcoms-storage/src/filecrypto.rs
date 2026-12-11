@@ -31,6 +31,43 @@ pub struct FileRef {
     pub mime: String,
 }
 
+const FILE_ENTRY_ATTEST_DOMAIN: &[u8] = b"catcoms/file-entry-attestation/v1";
+
+fn push_attested_part(out: &mut Vec<u8>, part: &[u8]) {
+    out.extend_from_slice(&(part.len() as u64).to_be_bytes());
+    out.extend_from_slice(part);
+}
+
+/// Canonical, group-bound statement proving which device created one exact file listing.
+pub fn file_entry_attestation_payload(
+    group_id: &[u8],
+    name: &str,
+    author: &str,
+    path: &str,
+    file_ref: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        FILE_ENTRY_ATTEST_DOMAIN.len()
+            + group_id.len()
+            + name.len()
+            + author.len()
+            + path.len()
+            + file_ref.len()
+            + 5 * 8,
+    );
+    out.extend_from_slice(FILE_ENTRY_ATTEST_DOMAIN);
+    for part in [
+        group_id,
+        name.as_bytes(),
+        author.as_bytes(),
+        path.as_bytes(),
+        file_ref,
+    ] {
+        push_attested_part(&mut out, part);
+    }
+    out
+}
+
 fn encode_blob(blob: &SealedBlob) -> Vec<u8> {
     let mut out = Vec::with_capacity(24 + blob.ciphertext.len());
     out.extend_from_slice(&blob.nonce);

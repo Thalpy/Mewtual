@@ -1,4 +1,8 @@
 import assert from "node:assert/strict";
+import { changeNativeLabel } from "./native-local-labels.ts";
+import { SvelteSet } from "svelte/reactivity";
+import { nativeTextJournalFull } from "./native-text-intents.ts";
+import { NativeComposer, earlierCreatePending } from "./native-composer.ts";
 import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted } from "./pending-sends.ts";
@@ -7,7 +11,7 @@ import { persistenceWarning, sendAndRefresh, sendOutcome } from "./message-send.
 import { closeContinuityAcknowledgement, NativeVaultLockCoordinator } from "./window-close.ts";
 import { VideoReviewQueue } from "./video-review.ts";
 import { createNativeTextDriver } from "./native-text-driver.ts";
-import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
+import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, extendNativeCreateWindow, readNativeOriginalPage, mergeNativeOriginalWindow, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { PendingSendRetry } from "./pending-send-retry.ts";
 import { decodeNativeMembershipNotice, decodeRestoredChatSession } from "./native-text-session.ts";
 import { sessionContinuationCurrent } from "./viewscope.ts";
@@ -43,16 +47,34 @@ function productionRetryUpdate(){
 export function pendingManagerBackend(initial:unknown){return{sealed:JSON.stringify(sanitizeUiContinuity(initial)),nativeWrites:Promise.resolve(),nativeLocked:false,nativeGeneration:1};}
 /** Shared test fixture for real App save queue, hydration, decisions and submit/retry. */
 export function pendingManagerApp(initial: unknown, backend=pendingManagerBackend(initial)) {
-  const dependencies = { initial, backend, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
-    MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
-  return new Function(...Object.keys(dependencies), `
+  const dependencies = { initial, backend, SvelteSet, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
+    MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, extendNativeCreateWindow, readNativeOriginalPage, mergeNativeOriginalWindow, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
+  return new Function("NativeComposer","earlierCreatePending",...Object.keys(dependencies), `
+    const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {};
+    let nativeRetiringTokens = new SvelteSet();
+    let nativeWritingToken = null, nativeQueueSeal = null, nativeChatPane;
+
     let locked = false, uiStateReady = false, uiStateLoadGeneration = 1, uiStateHydrationAttempt = 0, uiStateSaveTimer,uiSessionRetired=false;
     let uiStateSaveChain = Promise.resolve(), uiStateSaveFailed = false, uiStateFailureToast = 0;
+    class NativeLiveAlerts { dispose() {} }
+    let nativeSelectedRemoved = false;
+    let nativeLiveAlerts = new NativeLiveAlerts(), nativeLocalLabels = {}, nativeSoundKeys = {}, nativeSoundLoadError = "";
+    ${production("  function applyNativeLabels(", "  let chatBackend = ")}
     let pendingSends = {}, recoveredSendDrafts = {}, nativeTextIntents = {}, pendingSendErrors = {}, pendingSendResolution = null, uiContinuityVersion = 1;
     let retryingPendingSends = false, pendingManagerOpen = false, sending = false;
     let chatBackend = "legacy", nativeRejoinRequired = false, nativeOriginals = [], nativeCursor = null, nativeHistoryLoading = false, nativeHistoryLoaded = false, nativeHistoryError = null, nativeHistoryRevision = 0, nativeRetryGeneration = null, viewGeneration = 1;
-    let nativeReviewGeneration = null;
+    let nativeNews={}, nativeStatusGrant=null, nativeComposerGrant=null, nativeEditingRow=null, nativeStatusAdmin=false,nativeStatusIdentity="",nativeStatusControls={},statuses=[],statusPolicy=false,statusPolicyBusy=false,statusPosting=false,statusDraft="",statusEditingId="",statusEditDraft="",statusReactionPickerFor="",flashStatusId="";
+    let eventRead=0,eventVersion=0,eventImageRequest=0,evImageBusy=false,events=[],evTitle="",evBody="",evStart="",evEnd="",evImage="",eventSaving=false,confirmDeleteEventId="",flashEventId="";
+    let nativeWikiVersion = 0, wikiPaneSerial = 0, showInsert = false, menu = null;
+    const nativeWikiJobs = { retire() {} }, nativeTabUpdates = {}, WIKI_REVIEW_UNKNOWN = -1, wikiDrafts = new Map();
+    let newWikiPage, wikiFilter, wikiRenameTo, wikiReviewOpen, wikiPinned, wikiPages = [], wikiMap = {},
+      wikiMapFor, wikiPending, wikiReviewDays, wikiHistory = [], showWikiHistory, wikiHistorySel,
+      activeWikiPage = "", wikiBody = "", wikiDirty, wikiEdit, wikiMeta, wikiToc, wikiPreview,
+      wikiRedirectedFrom, wikiRenaming, wikiDeleteArmed;
+    let nativeReviewGeneration = null, nativeChatDebug = false, nativeChatDiagnostic = "", nativeSettingsContext = null, nativeFailedDirection = "latest";
     let nativePages = [], nativeHistoryCalls = [];
+    const nativeOwnSelections = new Map(), nativeOwnReceiptReads = new Map();
+    let nativeOwnReceiptPump = null;
     let nativeOwnMessages = {}, nativeOwnLoading = false, nativeOwnPages = [], nativeOwnCalls = [];
     let nativeReceived = [], nativeReceivedScope = null, nativeReceivedRevision = 0;
     const nativeReceivedReads = new Map();
@@ -61,12 +83,13 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     let nativeArchivePages = [], nativeArchiveCalls = [];
     let nativeReviewedPages = [], nativeReviewedCalls = [];
     const untrack = read => read();
-    let nativeRemovedContexts = {}, membersOpen = false;
-    let busy=false,showAdd=false,startTab="join";
+    let nativeRemovedContexts = {}, membersOpen = false, nativeRosterWanted = false, leaveConfirm = null;
+    let busy=false,showAdd=false,showSettings=false,startTab="join";
     let displayName="Catte",newServerName="Group",advertise="",relay="",rendezvous="";
     let joinInvite = "", joinPreview = null, joinPreviewCode = "", approvedJoinHost = "", joinServerName = "", joinError = "";
     let nativeJoinReplies = [], nativeJoinCalls = [];
-    function resetJoinAttempt() { joinPreview = null; joinPreviewCode = ""; approvedJoinHost = ""; }
+    let nativeInviteReview=null, nativeJoinAttempt=null, joinReplyReady=null, joinSwitchboardConsent=true,joinSteps=[];
+    ${production("  function clearJoinForm()", "  // One arc per route")}
     const studioExit={begin(){const generation=viewGeneration;return{current:()=>generation===viewGeneration};}};
     // The navigation's dispatch decision is tested separately against the
     // actual switchServer. Here retain the real history read after selection.
@@ -184,6 +207,15 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     };
     ${production("  function queueUiStateSave(", "  function chanKey(")}
     ${production("  function resetNativeTextForLock(", "  function nativeTextDriver(")}
+    ${production("  function clearNativeAnnouncements()", "  async function refreshNativeAnnouncements(")}
+    ${production("  function clearEventsView()", "  function canDeleteEvent(")}
+    let nativeWikiTargets={}, nativeWikiModerator=false, nativeEditor=null, nativeRecoveryPages=[]; const newWikiEditor=(target)=>({target}); const nativeDraftTargets=new Map(), creatingWikiEditors=new Map();
+    ${production("  function clearWikiView()", "  function clearFileView()")}
+    let uploads = {}, downloads = {}, view = "chat";
+    const retireStudioServer = null;
+    function clearFileView() {}
+    function resetNativeProfiles() {}
+    function switchView(next) { view = next; }
     ${production("  function receiveNativeMembership(", "  $effect(")}
     ${production("  function nativeTextDriver(", "  async function found(")}
     ${production("  async function found(", "  async function join(")}
@@ -196,6 +228,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     // Unrelated media/view redaction is replaced, but uses the same immediate generation
     // invalidation and immutable native-lock snapshot as the actual lockScreen path.
     function lockScreen(nativeAlreadyLocked = false) {
+      clearJoinForm();
       clearTimeout(uiStateSaveTimer);
       if (locked) return;
       if (!nativeAlreadyLocked) void nativeVaultLock.begin(uiStateReady ? continuityJson() : null);
@@ -206,8 +239,9 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     ${productionCloseCallback()}
     return {
       hydrate: () => loadUiContinuity(uiStateLoadGeneration),
+      label: saveNativeLabel, labels: () => structuredClone(nativeLocalLabels),
       resolve: resolvePendingMessage, remove: removeRecoveredSendDraft, use: useRecoveredSendDraft,
-      submit: token => submitPendingSend(pendingSends[token], uiStateLoadGeneration), retry: retryPendingSends, send,
+      submit: token => submitPendingSend(pendingSends[token], uiStateLoadGeneration), retry: retryPendingSends, send, manualSend:()=>send(true), nativeManualBusy:nativeManualSendBusy,
       save: () => queueUiStateSave(continuityJson),
       saveImmediately: saveUiStateImmediately,
       replaceSealed(value) { backend.sealed = JSON.stringify(value); },
@@ -220,13 +254,16 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       edit(text) { editDraft = text; editRevision++; },
       manager: value => pendingManagerOpen = value,
       conversation(server, channel) { activeServerId = server; cur = channel === null ? null : { active: channel }; draft = chanKey() ? drafts[chanKey()] ?? "" : ""; },
+      eventState() {return {events,evTitle,evBody,flashEventId,confirmDeleteEventId,eventSaving};},
+      seedEventPane(){events=[{id:"one"},{id:"two"}];evTitle="Private title";evBody="Private draft";flashEventId="one";confirmDeleteEventId="two";eventSaving=true;},
       nativeConversation(server,channel,context) {chatBackend="text-v2";activeServerId=server;cur={id:server,backend:"text-v2",active:channel,context};servers=[cur];draft=drafts[chanKey()]??"";},
       nativeHistory(...pages) {nativePages=pages;},
       nativeOwnHistory(...pages) { nativeOwnPages = pages; },
       nativeOwn() { return { messages: structuredClone(nativeOwnMessages), calls: nativeOwnCalls }; },
-      nativeChange: changeNativeOwnMessage,
+      mountNativeChat(pane) {nativeChatPane=pane;}, nativeReadOwn: refreshNativeOwnMessage, nativeChange: changeNativeOwnMessage,
       nativeDecide: decideNativeHeldPost, nativeRetryDecision: retryNativeHeldDecision,
       nativeRefresh: refreshNativeHistory,
+      retryFailedNativeHistory,
       nativeArchiveRefresh: refreshNativeArchive,
       nativeArchivePages(...pages) { nativeArchivePages = pages; },
       nativeArchiveCalls: () => nativeArchiveCalls,
@@ -237,13 +274,18 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       archive() { return structuredClone(nativeArchive); },
       receiveNotice: refreshNativeReceived,
       receiveMembership: receiveNativeMembership,
+      openFixtureWiki: (name) => { activeWikiPage = name; wikiBody = "private"; wikiPages = [name]; wikiDrafts.set(name, wikiBody); },
+      wikiContents: () => [activeWikiPage, wikiBody, ...wikiPages, ...wikiDrafts.values()].filter(Boolean),
       nativeRemoved: nativeConversationRemoved,
       received() { return structuredClone(nativeReceived); },
       nativeRetry: retryNativeTextRequests,
+      unsavedCreates() { return Object.keys(nativeUnsealedCreates); },
       nativeFound: found,
       nativeJoin: joinNative,
-      setNativeJoin(code, host, ...replies) { chatBackend = "text-v2"; joinInvite = code; approvedJoinHost = host; nativeJoinReplies = replies; },
+      setNativeJoin(code, host, ...replies) { resetJoinAttempt(); chatBackend = "text-v2"; joinInvite = code; approvedJoinHost = host; nativeJoinReplies = replies; showAdd=true; },
       nativeJoinCalls: () => nativeJoinCalls,
+      inviteForm:()=>({invite:joinInvite,preview:joinPreview,code:joinPreviewCode,host:approvedJoinHost,name:joinServerName,error:joinError}),
+      nameJoinedGroup: name => {joinServerName=name;},
       dispose:retireUiSessionOnUnmount,
       debounce:scheduleUiStateSave,
       pendingDebounce:()=>saveTimers.values().next().value,
@@ -269,5 +311,5 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       done() { clearTimeout(uiStateSaveTimer);pendingSendRetry.cancel(); },
       state() { return { uiSessionRetired,busy,activeServerId,startTab,nativeHistoryLoading,nativeRetryGeneration,uiStateLoadGeneration,nativeHistoryLoaded,nativeHistoryError,nativeCursor,nativeOriginals:structuredClone(nativeOriginals),nativeHistoryCalls,nativeTextIntents: structuredClone(nativeTextIntents), uiContinuityVersion, pendingSends: structuredClone(pendingSends), recoveredSendDrafts: structuredClone(recoveredSendDrafts), drafts: structuredClone(drafts), draft, editingId, editDraft, sealed: JSON.parse(backend.sealed), writes, submissions, stops, warnings, pendingSendResolution, locked, error, closeCalls, windowCloseInFlight, destroyCalls, restartCalls, contextCalls, uiStateReady, videoScopeEpoch, unlockAttempt, vaultGateReads, videoReview: videoReviews.current }; }
     };
-  `)(...Object.values(dependencies));
+  `)(NativeComposer,earlierCreatePending,...Object.values(dependencies));
 }

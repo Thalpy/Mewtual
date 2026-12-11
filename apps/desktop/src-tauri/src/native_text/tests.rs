@@ -78,6 +78,33 @@ impl MembershipReplyProbe {
     }
 }
 
+/// Observe the receive and targeted export of an already persisted profile.
+pub(super) struct ProfileReceiveProbe {
+    pub(super) slot: std::sync::OnceLock<u8>,
+    pub(super) receive_deadline: std::sync::OnceLock<u64>,
+    pub(super) saved: Arc<AdmissionBarrier>,
+    pub(super) busy: Notify,
+    pub(super) relayed: Notify,
+    pub(super) wakes: std::sync::atomic::AtomicUsize,
+    pub(super) watch_duplicate: AtomicBool,
+    pub(super) duplicate: Notify,
+}
+
+impl ProfileReceiveProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: std::sync::OnceLock::new(),
+            receive_deadline: std::sync::OnceLock::new(),
+            saved: AdmissionBarrier::new(),
+            busy: Notify::new(),
+            relayed: Notify::new(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+            watch_duplicate: AtomicBool::new(false),
+            duplicate: Notify::new(),
+        })
+    }
+}
+
 pub(super) struct GoverningApplyProbe {
     pub(super) preparation_busy: Arc<AdmissionBarrier>,
     pub(super) short_capture: AtomicBool,
@@ -280,9 +307,22 @@ fn app_with_dial_scheduler(
     tauri::WebviewWindow<MockRuntime>,
     Queue,
 ) {
+    app_with_policy(path, edge, Some(enabled), dial_scheduler)
+}
+
+fn app_with_policy(
+    path: PathBuf,
+    edge: Option<Arc<AdmissionBarrier>>,
+    scheduled_policy: Option<bool>,
+    dial_scheduler: Option<catcoms_discovery::EndpointDialScheduler>,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+) {
     let mut context = tauri::generate_context!();
     context.config_mut().app.windows.clear();
-    let mut state = initial_state_selected(enabled);
+    let mut state = scheduled_policy.map_or_else(initial_state, initial_state_selected);
     if let Some(dial_scheduler) = dial_scheduler {
         state.endpoint_dials = dial_scheduler;
     }
@@ -290,15 +330,15 @@ fn app_with_dial_scheduler(
     state.native_text.final_edge = edge;
     let queue: Queue = Arc::new(StdMutex::new(Vec::new()));
     let capture = queue.clone();
-    let handler: Box<dyn Fn(tauri::ipc::Invoke<MockRuntime>) -> bool + Send + Sync> = if enabled {
-        Box::new(router(existing_backend, true, move |task| {
-            capture.lock().unwrap().push(task)
-        }))
-    } else {
-        // Exercise the actual production selection wrapper, rather than
-        // asserting a fixture bool or an optimizable constant.
-        Box::new(with_commands(existing_backend))
-    };
+    let handler: Box<dyn Fn(tauri::ipc::Invoke<MockRuntime>) -> bool + Send + Sync> =
+        if let Some(enabled) = scheduled_policy {
+            Box::new(router(existing_backend, enabled, move |task| {
+                capture.lock().unwrap().push(task)
+            }))
+        } else {
+            // Use the same state and command selection as the packaged preview.
+            Box::new(with_commands(existing_backend))
+        };
     let app = tauri::test::mock_builder()
         .manage(state)
         .invoke_handler(handler)
@@ -649,13 +689,14 @@ async fn native_join_fixture_args(
     queue: &Queue,
     created: &serde_json::Value,
 ) -> serde_json::Value {
-    let invite = invite_command(
+    let code = command_value_after_busy(
         founder,
+        queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
-    );
-    run(queue).await;
-    let code = found_value(invite.await.unwrap());
+    )
+    .await;
     serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
         "serverName":"Other server","isDm":false,"allowSwitchboards":false})
 }
@@ -1284,9 +1325,14 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     let found = found_request(&window, 1, "Native revisions");
     run(&queue).await;
     let found = found_value(found.await.unwrap());
-    let create = native_send_request(&window, &found, 31, "original text");
-    run(&queue).await;
-    let create = found_value(create.await.unwrap());
+    let create = command_value_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&found, 31, "original text"),
+    )
+    .await;
     let target = &create["message_id"];
     let view = |action: &serde_json::Value| {
         serde_json::json!({
@@ -1300,7 +1346,14 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
     assert_eq!(original["scope"], "own-message-revision");
     assert_eq!(original["item"]["text"], "original text");
     assert_eq!(&original["item"]["revision"], target);
-    let mutate = |command: &str,
+    // Publication can briefly own the same source before an edit is even
+    // scheduled. Retry only the documented Busy response with its original
+    // token, and require a substantive rejection for each invalid revision.
+    let reject_mutation = |reply| match reply {
+        tauri::ipc::InvokeResponse::Err(error) => assert_ne!(error.0.as_str(), Some(sending::BUSY)),
+        _ => panic!("unexpected mutation success"),
+    };
+    let mutate = |command: &'static str,
                   token: u8,
                   message: &serde_json::Value,
                   revision: &serde_json::Value,
@@ -1312,16 +1365,20 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
         if let Some(text) = text {
             body["text"] = text.into();
         }
-        invite_command(&window, command, body)
+        command_after_busy(&window, &queue, command, sending::BUSY, body)
     };
     let first = mutate("edit_message", 32, target, target, Some("first edit"));
-    run(&queue).await;
-    let first = found_value(first.await.unwrap());
+    let first = found_value(first.await);
     assert_eq!(first["disposition"], "saved-local");
     assert_ne!(first["message_id"], *target);
-    let unrelated = native_send_request(&window, &found, 33, "unrelated message");
-    run(&queue).await;
-    let unrelated = found_value(unrelated.await.unwrap());
+    let unrelated = command_value_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&found, 33, "unrelated message"),
+    )
+    .await;
     let invalid = mutate(
         "edit_message",
         34,
@@ -1329,8 +1386,7 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
         &unrelated["message_id"],
         Some("second edit"),
     );
-    run(&queue).await;
-    refused(invalid.await.unwrap());
+    reject_mutation(invalid.await);
     let second = mutate(
         "edit_message",
         34,
@@ -1338,8 +1394,7 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
         &first["message_id"],
         Some("second edit"),
     );
-    run(&queue).await;
-    let second = found_value(second.await.unwrap());
+    let second = found_value(second.await);
     assert_eq!(second["disposition"], "saved-local");
     let state = app.state::<AppState>();
     let table = state.servers.lock().await;
@@ -1374,17 +1429,13 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
         &first["message_id"],
         Some("second edit"),
     );
-    run(&queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), second);
+    assert_eq!(found_value(retry.await), second);
     let stale = mutate("edit_message", 34, target, target, Some("second edit"));
-    run(&queue).await;
-    refused(stale.await.unwrap());
+    reject_mutation(stale.await);
     let stale = mutate("delete_message", 35, target, &first["message_id"], None);
-    run(&queue).await;
-    refused(stale.await.unwrap());
+    reject_mutation(stale.await);
     let removed = mutate("delete_message", 35, target, &second["message_id"], None);
-    run(&queue).await;
-    let removed = found_value(removed.await.unwrap());
+    let removed = found_value(removed.await);
     assert_eq!(removed["disposition"], "saved-local");
     let read = read_view(view(target)).await;
     assert_eq!(read["scanning"], false);
@@ -1396,11 +1447,9 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
         &removed["message_id"],
         Some("resurrected text"),
     );
-    run(&queue).await;
-    refused(after_delete.await.unwrap());
+    reject_mutation(after_delete.await);
     let retry = mutate("delete_message", 35, target, &second["message_id"], None);
-    run(&queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), removed);
+    assert_eq!(found_value(retry.await), removed);
     let audit = read_view(serde_json::json!({
         "server":found["server"], "channel":found["channel"], "expectedContext":found["context"],
         "start":"0", "endExclusive":null, "limit":8,
@@ -1731,6 +1780,18 @@ async fn command_value_after_busy(
     }
 }
 
+fn workspace_unavailable(reply: tauri::ipc::InvokeResponse) {
+    let tauri::ipc::InvokeResponse::Err(error) = reply else {
+        panic!("a changed physical workspace must refuse the read");
+    };
+    assert_eq!(
+        error.0.as_str(),
+        Some(membership::refusal(
+            catcoms_app::store::V2MemberSaveRefusal::Failed
+        ))
+    );
+}
+
 async fn command_after_busy(
     window: &tauri::WebviewWindow<MockRuntime>,
     queue: &Queue,
@@ -1825,6 +1886,1072 @@ async fn held_review_does_not_adopt_an_unlock_after_router_admission() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_workspace_wiki_solo_save_retry_history_and_cold_reopen() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("wiki");
+    let (first, window, queue) = app(path.clone(), None, true);
+    unlock_current(&first, &window, &queue).await;
+    let row = found_request(&window, 5, "Solo Wiki");
+    run(&queue).await;
+    let row = found_value(row.await.unwrap());
+    let read = serde_json::json!({"server":row["server"], "expectedContext":row["context"], "page":"Home"});
+    let mut save = read.clone();
+    save["target"] = serde_json::Value::Null;
+    save["body"] = "First revision".into();
+    save["token"] = "12".repeat(16).into();
+    let before = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read.clone(),
+    )
+    .await;
+    assert_eq!(before["pages"], serde_json::json!({}));
+    for _ in 0..2 {
+        let proposed = command_value_after_busy(
+            &window,
+            &queue,
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save.clone(),
+        )
+        .await;
+        assert_eq!(
+            proposed["proposed"], false,
+            "a solo founder saves immediately"
+        );
+        assert_eq!(proposed["target"].as_str().unwrap().len(), 64);
+    }
+    let mut other_page = save.clone();
+    other_page["page"] = "Another page".into();
+    refused(
+        command_after_busy(
+            &window,
+            &queue,
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            other_page,
+        )
+        .await,
+    );
+    let hot = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read.clone(),
+    )
+    .await;
+    assert_eq!(hot["pages"]["Home"], "First revision");
+    assert_eq!(hot["moderator"], true);
+    let format = serde_json::json!({"server":row["server"],"expectedContext":row["context"],
+        "edit":{"kind":"format","page":"Home","target":hot["targets"]["Home"],"format":"wiki"},
+        "token":"bc".repeat(16)});
+    for _ in 0..2 {
+        let result = command_value_after_busy(
+            &window,
+            &queue,
+            "apply_native_workspace_wiki",
+            membership::BUSY,
+            format.clone(),
+        )
+        .await;
+        assert_eq!(result, false);
+    }
+    let formatted = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read.clone(),
+    )
+    .await;
+    assert_eq!(formatted["meta"]["Home"], "wiki");
+    let mut stale = format;
+    stale["token"] = "bd".repeat(16).into();
+    stale["edit"]["target"] = "00".repeat(32).into();
+    refused(
+        command_after_busy(
+            &window,
+            &queue,
+            "apply_native_workspace_wiki",
+            membership::BUSY,
+            stale,
+        )
+        .await,
+    );
+    assert_eq!(
+        hot["history"].as_array().unwrap().len(),
+        1,
+        "a lost reply cannot duplicate a revision"
+    );
+    let mut wrong = read.clone();
+    wrong["expectedContext"] = "73".repeat(32).into();
+    refused(
+        invite_command(&window, "get_native_workspace_wiki", wrong)
+            .await
+            .unwrap(),
+    );
+    let scope = serde_json::json!({"server":row["server"],"expectedContext":row["context"]});
+    let mut event = scope.clone();
+    for (key, value) in [
+        ("title", serde_json::json!("Picnic")),
+        ("body", "Bring tea".into()),
+        ("startTs", 1000.into()),
+        ("endTs", 0.into()),
+        ("image", "".into()),
+        ("token", "15".repeat(16).into()),
+    ] {
+        event[key] = value;
+    }
+    for _ in 0..2 {
+        command_value_after_busy(
+            &window,
+            &queue,
+            "create_native_workspace_event",
+            membership::BUSY,
+            event.clone(),
+        )
+        .await;
+    }
+    let calendar = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_events",
+        membership::BUSY,
+        scope.clone(),
+    )
+    .await;
+    assert_eq!(calendar.as_array().unwrap().len(), 1);
+    assert_eq!(calendar[0]["mine"], true);
+    assert_eq!(calendar[0]["title"], "Picnic");
+    let mut conflict = event.clone();
+    conflict["title"] = "Different payload".into();
+    refused(
+        command_after_busy(
+            &window,
+            &queue,
+            "create_native_workspace_event",
+            membership::BUSY,
+            conflict,
+        )
+        .await,
+    );
+    let news_request = |token: u8, edit: serde_json::Value| serde_json::json!({"server":row["server"],"expectedContext":row["context"],"token":format!("{token:02x}").repeat(16),"edit":edit});
+    let post = news_request(
+        49,
+        serde_json::json!({"kind":"post","text":"An announcement"}),
+    );
+    for _ in 0..2 {
+        command_value_after_busy(
+            &window,
+            &queue,
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            post.clone(),
+        )
+        .await;
+    }
+    let news = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_announcements",
+        membership::BUSY,
+        scope.clone(),
+    )
+    .await;
+    assert_eq!(news["rows"].as_array().unwrap().len(), 1);
+    assert_eq!(news["moderator"], true);
+    assert_eq!(news["rows"][0]["mine"], true);
+    let id = &news["rows"][0]["id"];
+    for (token, edit) in [
+        (
+            50,
+            serde_json::json!({"kind":"edit","id":id,"text":"Updated notice"}),
+        ),
+        (51, serde_json::json!({"kind":"pin","id":id,"on":true})),
+        (
+            52,
+            serde_json::json!({"kind":"reaction","id":id,"emoji":"tea","on":true}),
+        ),
+        (53, serde_json::json!({"kind":"policy","on":true})),
+    ] {
+        command_value_after_busy(
+            &window,
+            &queue,
+            "apply_native_workspace_announcement",
+            membership::BUSY,
+            news_request(token, edit),
+        )
+        .await;
+    }
+    let state = first.state::<AppState>();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+    drop(state);
+    drop((first, window));
+    let (cold, window, queue) = app(path, None, true);
+    unlock_current(&cold, &window, &queue).await;
+    let original = found_request(&window, 5, "Solo Wiki");
+    run(&queue).await;
+    assert_eq!(found_value(original.await.unwrap()), row);
+    let restored = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read.clone(),
+    )
+    .await;
+    // The format change is a durable part of the last live snapshot.
+    assert_eq!(restored, formatted);
+    let news = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_announcements",
+        membership::BUSY,
+        scope.clone(),
+    )
+    .await;
+    assert_eq!(news["rows"][0]["text"], "Updated notice");
+    assert_eq!(news["rows"][0]["pinned"], true);
+    assert_eq!(news["rows"][0]["reactions"][0]["emoji"], "tea");
+    assert_eq!(news["membersMayPost"], true);
+    command_value_after_busy(
+        &window,
+        &queue,
+        "apply_native_workspace_announcement",
+        membership::BUSY,
+        news_request(54, serde_json::json!({"kind":"delete","id":id})),
+    )
+    .await;
+    command_value_after_busy(
+        &window,
+        &queue,
+        "apply_native_workspace_announcement",
+        membership::BUSY,
+        post,
+    )
+    .await;
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_announcements",
+            membership::BUSY,
+            scope.clone()
+        )
+        .await["rows"],
+        serde_json::json!([])
+    );
+
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_events",
+            membership::BUSY,
+            scope.clone()
+        )
+        .await,
+        calendar
+    );
+    let mut delete = scope.clone();
+    delete["id"] = calendar[0]["id"].clone();
+    delete["version"] = calendar[0]["version"].clone();
+    // A stale retry targets the version captured in the pane and leaves the
+    // current event visible through the same native command path.
+    let mut stale_delete = delete.clone();
+    stale_delete["version"] = serde_json::json!("ff".repeat(32));
+    command_value_after_busy(
+        &window,
+        &queue,
+        "delete_native_workspace_event",
+        membership::BUSY,
+        stale_delete,
+    )
+    .await;
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_events",
+            membership::BUSY,
+            scope.clone()
+        )
+        .await,
+        calendar
+    );
+    command_value_after_busy(
+        &window,
+        &queue,
+        "delete_native_workspace_event",
+        membership::BUSY,
+        delete,
+    )
+    .await;
+    command_value_after_busy(
+        &window,
+        &queue,
+        "create_native_workspace_event",
+        membership::BUSY,
+        event,
+    )
+    .await;
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_events",
+            membership::BUSY,
+            scope
+        )
+        .await,
+        serde_json::json!([])
+    );
+    save["target"] = restored["targets"]["Home"].clone();
+    save["body"] = "Updated offline".into();
+    save["token"] = "13".repeat(16).into();
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save.clone()
+        )
+        .await["proposed"],
+        false
+    );
+    let result = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read,
+    )
+    .await;
+    assert_eq!(result["pages"]["Home"], "Updated offline");
+    assert_eq!(result["history"].as_array().unwrap().len(), 2);
+    // A new Text object can reuse the name and bytes. The first save's exact original still
+    // reconciles, but a fresh request from that editor cannot modify or recreate the replacement.
+    let old_target = result["targets"]["Home"].clone();
+    let operation = serde_json::json!({"server":row["server"],"expectedContext":row["context"],
+        "edit":{"kind":"delete","page":"Home","target":old_target},"token":"be".repeat(16)});
+    command_value_after_busy(
+        &window,
+        &queue,
+        "apply_native_workspace_wiki",
+        membership::BUSY,
+        operation,
+    )
+    .await;
+    let mut replacement = save.clone();
+    replacement["target"] = serde_json::Value::Null;
+    replacement["body"] = "Replacement body".into();
+    replacement["token"] = "bf".repeat(16).into();
+    command_value_after_busy(
+        &window,
+        &queue,
+        "save_native_workspace_wiki",
+        membership::BUSY,
+        replacement,
+    )
+    .await;
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save.clone()
+        )
+        .await["target"],
+        old_target
+    );
+    save["token"] = "c0".repeat(16).into();
+    refused(
+        command_after_busy(
+            &window,
+            &queue,
+            "save_native_workspace_wiki",
+            membership::BUSY,
+            save,
+        )
+        .await,
+    );
+    let after = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        serde_json::json!({"server":row["server"],"expectedContext":row["context"],"page":"Home"}),
+    )
+    .await;
+    assert_ne!(after["targets"]["Home"], old_target);
+    assert_eq!(after["pages"]["Home"], "Replacement body");
+    let renamed = serde_json::json!({"server":row["server"],"expectedContext":row["context"],
+        "edit":{"kind":"rename","page":"Home","to":"Book","target":after["targets"]["Home"]},
+        "token":"cd".repeat(16),"returnRenameTarget":true});
+    let receipt = command_value_after_busy(
+        &window,
+        &queue,
+        "apply_native_workspace_wiki",
+        membership::BUSY,
+        renamed.clone(),
+    )
+    .await;
+    let book = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        serde_json::json!({"server":row["server"],"expectedContext":row["context"]}),
+    )
+    .await;
+    assert!(receipt["target"].is_string());
+    assert_eq!(receipt["target"], book["targets"]["Book"]);
+    assert_eq!(book["pages"]["Book"], "Replacement body");
+    let mut legacy = renamed;
+    legacy.as_object_mut().unwrap().remove("returnRenameTarget");
+    assert_eq!(
+        command_value_after_busy(
+            &window,
+            &queue,
+            "apply_native_workspace_wiki",
+            membership::BUSY,
+            legacy
+        )
+        .await,
+        false,
+        "the original boolean receipt remains available"
+    );
+
+    // This SDK was restored and used repeatedly. A warm editor must still check the
+    // physical genesis even if the replacement has exactly the same file contents.
+    let group = first_add_fixture_directory(root.path(), 0).expect("selected founder");
+    let head = group.join("head.bin");
+    let parked = root.path().join("head.test-original");
+    let fence = group.join("text.wal.stage.v1");
+    let read = serde_json::json!({"server":row["server"], "expectedContext":row["context"]});
+    std::fs::write(&fence, b"interrupted membership change").unwrap();
+    workspace_unavailable(
+        command_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_wiki",
+            membership::BUSY,
+            read.clone(),
+        )
+        .await,
+    );
+    std::fs::remove_file(fence).unwrap();
+    std::fs::rename(&head, &parked).unwrap();
+    std::fs::copy(&parked, &head).unwrap();
+    workspace_unavailable(
+        command_after_busy(
+            &window,
+            &queue,
+            "get_native_workspace_wiki",
+            membership::BUSY,
+            read.clone(),
+        )
+        .await,
+    );
+    std::fs::remove_file(&head).unwrap();
+    std::fs::rename(parked, head).unwrap();
+    let original = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_wiki",
+        membership::BUSY,
+        read,
+    )
+    .await;
+    assert_eq!(original["pages"]["Book"], "Replacement body");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_files_stream_reject_stale_origin_and_reopen_verified_content() {
+    use catcoms_app::store::{NativeFileRequest, NativeFileResult};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("file vault");
+    let (first, window, queue) = app(path.clone(), None, true);
+    unlock_current(&first, &window, &queue).await;
+    let founded = found_request(&window, 7, "Files");
+    run(&queue).await;
+    let row = found_value(founded.await.unwrap());
+    let server = row["server"].as_u64().unwrap();
+    let context = row["context"].as_str().unwrap().to_owned();
+    let request = serde_json::json!({"server":server,"expectedContext":context});
+    let listing = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_files",
+        membership::BUSY,
+        request.clone(),
+    )
+    .await;
+    assert_eq!(listing["files"], serde_json::json!([]));
+    let state = first.state::<AppState>();
+    let bytes = b"Shared file in the original V2 vault.";
+    assert!(files::Selection::capture(&state, server, &"23".repeat(32))
+        .await
+        .is_err());
+    let mut cid = String::new();
+    for (id, name) in [("upload-1", "notes.txt"), ("upload-alias", "alias.txt")] {
+        let ticket = begin_file_upload(
+            first.state(),
+            server,
+            Some(context.clone()),
+            id.into(),
+            "text/plain".into(),
+            bytes.len() as u64,
+            None,
+        )
+        .await
+        .unwrap();
+        push_file_chunk(
+            first.handle().clone(),
+            first.state(),
+            server,
+            ticket.token.clone(),
+            0,
+            B64.encode(bytes),
+            None,
+        )
+        .await
+        .unwrap();
+        cid = finish_file_upload(
+            first.handle().clone(),
+            first.state(),
+            server,
+            ticket.token.clone(),
+            name.into(),
+            "docs".into(),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cid, Cid::of(bytes).to_hex());
+    }
+    let png = include_bytes!("../../icons/32x32.png");
+    let art = begin_file_upload(
+        first.state(),
+        server,
+        Some(context.clone()),
+        "upload-image".into(),
+        "image/png".into(),
+        png.len() as u64,
+        None,
+    )
+    .await
+    .unwrap();
+    push_file_chunk(
+        first.handle().clone(),
+        first.state(),
+        server,
+        art.token.clone(),
+        0,
+        B64.encode(png),
+        None,
+    )
+    .await
+    .unwrap();
+    let art_cid = finish_file_upload(
+        first.handle().clone(),
+        first.state(),
+        server,
+        art.token,
+        "cat.png".into(),
+        "".into(),
+        None,
+    )
+    .await
+    .unwrap();
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+    drop(state);
+    drop((first, window));
+    let (cold, window, queue) = app(path, None, true);
+    unlock_current(&cold, &window, &queue).await;
+    let listed = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_files",
+        membership::BUSY,
+        request,
+    )
+    .await;
+    assert_eq!(listed["files"].as_array().unwrap().len(), 3);
+    let file = listed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "notes.txt")
+        .unwrap();
+    assert_eq!(file["cid"], cid);
+    assert_eq!(file["name"], "notes.txt");
+    assert_eq!(file["path"], "docs");
+    assert_eq!(file["author_verified"], true);
+    assert_eq!(file["held"], 1);
+    let state = cold.state::<AppState>();
+    let selected = files::Selection::capture(&state, server, &context)
+        .await
+        .unwrap();
+    assert!(selected
+        .perform(&state, NativeFileRequest::read(Cid::of(bytes), 1))
+        .await
+        .is_err());
+    // Exhaust the real preparation pool before this solo member captures its
+    // founder. A temporary Busy must release its turn and resume the same read.
+    let mut credits = Vec::new();
+    while let Ok(credit) = state
+        .native_text
+        .sources
+        .policy()
+        .prepare_member::<catcoms_net::MeshService, OsCryptoRng>()
+    {
+        credits.push(credit);
+    }
+    let mut waiting =
+        Box::pin(selected.perform(&state, NativeFileRequest::read(Cid::of(bytes), 128)));
+    pending_once(waiting.as_mut()).await;
+    drop(credits);
+    let read = waiting.await.unwrap();
+    let NativeFileResult::Read(actual) = read else {
+        panic!("file bytes")
+    };
+    assert_eq!(actual.as_slice(), bytes);
+    // Park the actual file IPC with its lifetime permit held. The ordinary roster
+    // request must finish first, while a second large read still meets bounded admission.
+    let input =
+        serde_json::json!({"server":server,"expectedContext":context,"cid":cid,"maxBytes":128});
+    let preview = invite_command(&window, "read_native_workspace_file", input.clone());
+    let parked_file = run(&queue);
+    let duplicate = invite_command(&window, "read_native_workspace_file", input);
+    match duplicate.await.unwrap() {
+        tauri::ipc::InvokeResponse::Err(error) => assert_eq!(error.0, membership::BUSY),
+        _ => panic!("duplicate file read escaped its own lane"),
+    }
+    let _roster = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_chat_members",
+        membership::BUSY,
+        serde_json::json!({"server":server,"expectedContext":context}),
+    )
+    .await;
+    parked_file.await;
+    let preview: serde_json::Value = match preview.await.unwrap() {
+        tauri::ipc::InvokeResponse::Ok(body) => body.deserialize().unwrap(),
+        tauri::ipc::InvokeResponse::Err(error) => panic!("verified file preview failed: {error:?}"),
+    };
+    assert_eq!(preview, B64.encode(bytes));
+    let folder = root.path().join("Downloads");
+    std::fs::create_dir(&folder).unwrap();
+    let exported = files::save::save_verified(
+        cold.handle(),
+        &state,
+        selected.clone(),
+        Cid::of(bytes),
+        None,
+        "notes.txt",
+        Some("save-1".into()),
+        Some(folder.clone()),
+        None,
+        false,
+        |path| {
+            assert_eq!(std::fs::read(path).unwrap(), bytes);
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read(&exported.path).unwrap(), bytes);
+    assert!(exported.displayed);
+    let transfers = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_transfers",
+        membership::BUSY,
+        serde_json::json!({"server":server,"expectedContext":context}),
+    )
+    .await;
+    assert_eq!(transfers["saved"]["files"][0]["cid"], cid);
+    assert!(!transfers.to_string().contains(folder.to_str().unwrap()));
+    let saved_entry = transfers["saved"]["files"][0]["id"].as_str().unwrap();
+    assert!(crate::saved_files::forget_native_saved_file(
+        &state,
+        server,
+        &"00".repeat(32),
+        saved_entry
+    )
+    .await
+    .is_err());
+    // A ledger can become unreadable between rendering and the click. Clear
+    // preserves that evidence and reports the local ledger failure accurately.
+    let ledger = std::fs::read_dir(root.path().join("file vault").join("servers"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|entry| entry.extension().is_some_and(|ext| ext == "saved"))
+        .unwrap();
+    let original_ledger = std::fs::read(&ledger).unwrap();
+    std::fs::write(&ledger, b"damaged saved list").unwrap();
+    assert_eq!(
+        crate::saved_files::forget_native_saved_file(&state, server, &context, saved_entry)
+            .await
+            .unwrap_err(),
+        crate::saved_files::LIST_UNREADABLE
+    );
+    assert_eq!(std::fs::read(&ledger).unwrap(), b"damaged saved list");
+    std::fs::write(&ledger, original_ledger).unwrap();
+    for _ in 0..2 {
+        crate::saved_files::forget_native_saved_file(&state, server, &context, saved_entry)
+            .await
+            .unwrap();
+    }
+    let cleared = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_transfers",
+        membership::BUSY,
+        serde_json::json!({"server":server,"expectedContext":context}),
+    )
+    .await;
+    assert_eq!(cleared["saved"]["files"], serde_json::json!([]));
+    assert_eq!(std::fs::read(&exported.path).unwrap(), bytes);
+
+    let epoch = state.ui_session_generation.load(Ordering::SeqCst);
+    let media = format!("/v2/{server}/{context}/{art_cid}");
+    files::media::serve(&state, &media, None, epoch, |r| {
+        assert_eq!(r.status(), http::StatusCode::OK);
+        assert_eq!(r.headers()["content-type"], "image/png");
+        assert!(r.body().starts_with(b"\x89PNG\r\n\x1a\n"));
+    })
+    .await;
+    files::media::serve(&state, &media, None, epoch + 1, |r| {
+        assert_eq!(r.status(), http::StatusCode::FORBIDDEN);
+        assert!(r.body().is_empty());
+    })
+    .await;
+    let transfers = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_transfers",
+        membership::BUSY,
+        serde_json::json!({"server":server,"expectedContext":context}),
+    )
+    .await;
+    assert_eq!(transfers["saved"]["state"], "ok");
+    assert_eq!(transfers["downloads"], serde_json::json!([]));
+    // Drive the same selected version used by Properties. A stale menu cannot
+    // change a replacement, and cached bytes stop being readable once unlisted.
+    let version: [u8; 32] = serde_json::from_value(file["manifest_version"].clone()).unwrap();
+    let selected_cid = Cid::of(bytes);
+    assert!(selected
+        .change_listing(
+            &state,
+            NativeFileRequest::remove_listing(selected_cid, [0; 32])
+        )
+        .await
+        .is_err());
+    selected
+        .change_listing(
+            &state,
+            NativeFileRequest::change_expiry(
+                selected_cid,
+                version,
+                "docs",
+                None,
+                serde_json::from_value(file["listing_id"].clone()).unwrap(),
+            ),
+        )
+        .await
+        .unwrap();
+    let refreshed = command_value_after_busy(
+        &window,
+        &queue,
+        "get_native_workspace_files",
+        membership::BUSY,
+        serde_json::json!({"server":server,"expectedContext":context}),
+    )
+    .await;
+    let kept = refreshed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "notes.txt")
+        .unwrap();
+    assert_eq!(kept["expires_known"], true);
+    assert!(kept["expires"].is_null());
+    let alias = refreshed["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "alias.txt")
+        .unwrap();
+    assert_eq!(alias["cid"], cid);
+    assert_ne!(alias["listing_id"], kept["listing_id"]);
+    assert!(alias["expires"].is_number());
+    assert!(selected
+        .change_listing(
+            &state,
+            NativeFileRequest::change_expiry(selected_cid, version, "docs", None, [0; 32])
+        )
+        .await
+        .is_err());
+    selected
+        .change_listing(
+            &state,
+            NativeFileRequest::remove_listing(selected_cid, version),
+        )
+        .await
+        .unwrap();
+    assert!(selected
+        .perform(&state, NativeFileRequest::head(selected_cid))
+        .await
+        .is_err());
+    let mut credits = Vec::new();
+    while let Ok(credit) = state
+        .native_text
+        .sources
+        .policy()
+        .prepare_member::<catcoms_net::MeshService, OsCryptoRng>()
+    {
+        credits.push(credit);
+    }
+    let mut waiting =
+        Box::pin(selected.perform(&state, NativeFileRequest::read(Cid::of(bytes), 128)));
+    pending_once(waiting.as_mut()).await;
+    let _closing = register_vault_close(&state).await.unwrap();
+    assert!(waiting.await.is_err());
+    drop(credits);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn workspace_studio_editor_creates_edits_and_reopens_the_original_score() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("studio");
+    let (first, window, queue) = app(path.clone(), None, true);
+    unlock_current(&first, &window, &queue).await;
+    let found = found_request(&window, 7, "Studio");
+    run(&queue).await;
+    let row = found_value(found.await.unwrap());
+    let scope = serde_json::json!({"server":row["server"],"channel":row["channel"],"expectedContext":row["context"]});
+    let empty = command_value_after_busy(
+        &window,
+        &queue,
+        "studio_list",
+        membership::BUSY,
+        scope.clone(),
+    )
+    .await;
+    assert_eq!(empty["content"]["kind"], "index");
+    let mut create = scope.clone();
+    create["object"] = "13".repeat(16).into();
+    create["objectKind"] = "score".into();
+    create["nonce"] = "11".repeat(16).into();
+    create["title"] = "First score".into();
+    create["createdAtMs"] = 123.into();
+    let score = command_value_after_busy(
+        &window,
+        &queue,
+        "studio_create",
+        membership::BUSY,
+        create.clone(),
+    )
+    .await;
+    assert_eq!(score["content"]["kind"], "score");
+    let duplicate = command_value_after_busy(
+        &window,
+        &queue,
+        "studio_create",
+        membership::BUSY,
+        create.clone(),
+    )
+    .await;
+    assert_eq!(score, duplicate);
+    let mut read = scope.clone();
+    read["object"] = create["object"].clone();
+    read["objectKind"] = "score".into();
+    let mut apply = read.clone();
+    apply["nonce"] = "22".repeat(16).into();
+    apply["epochId"] = score["epochId"].clone();
+    apply["body"] = serde_json::json!({"op":"set_header","field":"title","value":"Saved on V2"})
+        .to_string()
+        .into();
+    let saved =
+        command_value_after_busy(&window, &queue, "studio_apply", membership::BUSY, apply).await;
+    assert!(saved.to_string().contains("Saved on V2"));
+    let mut foreign = read.clone();
+    foreign["expectedContext"] = "99".repeat(32).into();
+    assert!(matches!(
+        invite_command(&window, "studio_read", foreign)
+            .await
+            .unwrap(),
+        tauri::ipc::InvokeResponse::Err(_)
+    ));
+    // A complete 192x144, four-color PIX1 canvas. The compressed frame and the
+    // signed reference have distinct IPC operations and both must survive restart.
+    let mut pix = b"PIX1".to_vec();
+    pix.extend([
+        191, 143, 3, 0, 0, 0, 0, 1, 16, 16, 16, 2, 64, 64, 64, 3, 255, 255, 255,
+    ]);
+    for _ in 0..108 {
+        pix.extend([255, 0]);
+    }
+    let mut blob = scope.clone();
+    blob["bytesB64"] = B64.encode(&pix).into();
+    let published =
+        command_value_after_busy(&window, &queue, "publish_pix", membership::BUSY, blob).await;
+    assert_eq!(published["cid"], Cid::of(&pix).to_hex());
+    let mut lookup = scope.clone();
+    lookup["cid"] = published["cid"].clone();
+    lookup["maxBytes"] = pix.len().into();
+    let mut flip = create.clone();
+    flip["object"] = "45".repeat(16).into();
+    flip["nonce"] = "36".repeat(16).into();
+    flip["objectKind"] = "flipnote".into();
+    flip["title"] = "Tea".into();
+    let created = command_value_after_busy(
+        &window,
+        &queue,
+        "studio_create",
+        membership::BUSY,
+        flip.clone(),
+    )
+    .await;
+    let mut frame = scope.clone();
+    frame["object"] = flip["object"].clone();
+    frame["objectKind"] = "flipnote".into();
+    let frame_read = frame.clone();
+    frame["nonce"] = "42".repeat(16).into();
+    frame["epochId"] = created["epochId"].clone();
+    frame["body"]=serde_json::json!({"op":"insert_frame","frame":"55".repeat(16),"after":null,"cid":published["cid"],"bytes":pix.len()}).to_string().into();
+    let drawn =
+        command_value_after_busy(&window, &queue, "studio_apply", membership::BUSY, frame).await;
+    assert!(drawn.to_string().contains(&Cid::of(&pix).to_hex()));
+    let mut stale = lookup.clone();
+    stale["channel"] = "42".into();
+    assert!(matches!(
+        invite_command(&window, "request_blob_bounded", stale)
+            .await
+            .unwrap(),
+        tauri::ipc::InvokeResponse::Err(_)
+    ));
+    let state = first.state::<AppState>();
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../crates/catcoms-replication/tests/fixtures/studio-export-v1.json"
+    ))
+    .unwrap();
+    let animation = hex::decode(fixture["pixaHex"].as_str().unwrap()).unwrap();
+    let mut animation_job = scope.clone();
+    animation_job["bytesB64"] = B64.encode(&animation).into();
+    let exported = command_value_after_busy(
+        &window,
+        &queue,
+        "publish_pixa",
+        membership::BUSY,
+        animation_job,
+    )
+    .await;
+    assert_eq!(exported["cid"], Cid::of(&animation).to_hex());
+    let mut animation_lookup = scope.clone();
+    animation_lookup["cid"] = exported["cid"].clone();
+    animation_lookup["maxBytes"] = animation.len().into();
+    let downloads = tempfile::tempdir().unwrap();
+    let server = row["server"].as_u64().unwrap();
+    let context = row["context"].as_str();
+    let gif = |channel| {
+        crate::studio_exports::export_to(
+            &state,
+            server,
+            context,
+            channel,
+            B64.encode(&animation),
+            downloads.path().to_owned(),
+            |_| Ok(()),
+        )
+    };
+    assert!(gif(Some("42")).await.is_err());
+    assert_eq!(std::fs::read_dir(downloads.path()).unwrap().count(), 0);
+    let result = gif(row["channel"].as_str()).await.unwrap();
+    assert!(result.displayed);
+    let bytes = std::fs::read(result.path).unwrap();
+    assert!(bytes.starts_with(b"GIF89a") && bytes.last() == Some(&0x3b));
+    let close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    drop(close);
+    drop(state);
+    drop((first, window));
+    let (cold, window, queue) = app(path, None, true);
+    unlock_current(&cold, &window, &queue).await;
+    let reopened = command_value_after_busy(
+        &window,
+        &queue,
+        "studio_read",
+        membership::BUSY,
+        read.clone(),
+    )
+    .await;
+    let cold_state = cold.state::<AppState>();
+    let preparations = &cold_state.native_text.studio_read_preparations;
+    let after_open = preparations.load(Ordering::Relaxed);
+    let restored_frame =
+        command_value_after_busy(&window, &queue, "studio_read", membership::BUSY, frame_read)
+            .await;
+    assert_eq!(restored_frame, drawn);
+    assert_eq!(
+        preparations.load(Ordering::Relaxed),
+        after_open,
+        "opening another document on the mounted child needs no second membership turn"
+    );
+    let pixels = command_value_after_busy(
+        &window,
+        &queue,
+        "request_blob_bounded",
+        membership::BUSY,
+        lookup,
+    )
+    .await;
+    let package = command_value_after_busy(
+        &window,
+        &queue,
+        "request_blob_bounded",
+        membership::BUSY,
+        animation_lookup,
+    )
+    .await;
+    assert_eq!(package["bytes_b64"], B64.encode(&animation));
+    assert_eq!(pixels["bytes_b64"], B64.encode(&pix));
+    assert_eq!(saved, reopened);
+    let index =
+        command_value_after_busy(&window, &queue, "studio_list", membership::BUSY, scope).await;
+    assert!(index.to_string().contains("First score"));
+
+    // A fast read must still observe a same-byte replacement of the membership
+    // map after the Studio child has been opened. On Unix even renaming the
+    // original changes its pinned ctime, so a changed mount must be retired.
+    let members = root.path().join("studio").join("studio-v2").join("members");
+    let held = root.path().join("members.test-original");
+    std::fs::rename(&members, &held).unwrap();
+    std::fs::copy(&held, &members).unwrap();
+    workspace_unavailable(
+        command_after_busy(&window, &queue, "studio_read", membership::BUSY, read).await,
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     let root = tempfile::tempdir().unwrap();
     let path = root.path().join("vault");
@@ -1908,6 +3035,10 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     assert_eq!(original["founder"], true);
     assert_eq!(original["you"], true);
     assert_eq!(roster["canRemove"], false);
+    let signer = hex::decode(roster["ownSigner"].as_str().unwrap()).unwrap();
+    let device = catcoms_crypto::DeviceId::from_public_key_bytes(&signer);
+    assert_eq!(original["identity"], hex::encode(device.as_bytes()));
+    assert_ne!(roster["ownSigner"], original["identity"]);
     assert_eq!(original["admission"].as_str().unwrap().len(), 64);
     let saved = native_send_request(&main, &found, 45, "Saved before the first Add");
     run(&queue).await;
@@ -2744,17 +3875,18 @@ async fn reconnect_rejoin_fixture(
     row: &serde_json::Value,
     invite: &[u8],
 ) {
-    let exact = invite_command(
+    let returned = command_value_after_busy(
         window,
+        queue,
         "join_server",
+        JOIN_BUSY,
         serde_json::json!({
             "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
             "displayName": "Member", "serverName": "Joined group", "isDm": false,
             "allowSwitchboards": false,
         }),
-    );
-    run(queue).await;
-    let returned = found_value(exact.await.unwrap());
+    )
+    .await;
     assert_eq!(returned["server"], row["server"]);
     assert_eq!(returned["context"], row["context"]);
 }
@@ -3002,8 +4134,21 @@ async fn check_active_rejoin(
     (linked_review, staged): (bool, Option<LinkedReviewStage>),
     intervening: Option<&InterveningRejoinAdd>,
 ) {
-    // Rejoining must work even if another process owns A1's old port.
-    let _occupied_a1 = std::net::TcpListener::bind(("0.0.0.0", old_port)).unwrap();
+    // Hold the real old port throughout the rejoin. On Windows the kernel can
+    // still be retiring the closed connection when the previous vault has drained.
+    let _occupied_a1 = timeout(Duration::from_secs(10), async {
+        loop {
+            match std::net::TcpListener::bind(("0.0.0.0", old_port)) {
+                Ok(listener) => break listener,
+                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                    SystemClock.sleep(Duration::from_millis(50)).await;
+                }
+                Err(e) => panic!("could not reserve the former listener: {e}"),
+            }
+        }
+    })
+    .await
+    .expect("the retired admission released its listener before the real conflicting bind");
     let (member, window, queue) = app(path.clone(), None, true);
     if linked_review {
         *member
@@ -3533,13 +4678,14 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
     let found = found_request(&main, 1, "Founder group");
     run(&founder_queue).await;
     let found = found_value(found.await.unwrap());
-    let invite = invite_command(
+    let invite = command_value_after_busy(
         &main,
+        &founder_queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
-    );
-    run(&founder_queue).await;
-    let invite = found_value(invite.await.unwrap());
+    )
+    .await;
     let (notice, selected_add) = oneshot::channel();
     founder.once_any("chat-v2-membership", move |event| {
         let notice_data: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
@@ -3878,8 +5024,15 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                     )
                     .unwrap()
             } else {
-                let _unavailable_old_port = std::net::TcpListener::bind(("0.0.0.0", retired_port))
-                    .expect("an unrelated listener can own the retired A1 port");
+                // Force the retired port to be unavailable during offline replay. Windows can
+                // already reserve it for a recently closed TCP connection. Either case exercises
+                // precisely the same bind refusal, while the vault lease above proves teardown.
+                let _unavailable_old_port =
+                    match std::net::TcpListener::bind(("0.0.0.0", retired_port)) {
+                        Ok(listener) => Some(listener),
+                        Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => None,
+                        Err(error) => panic!("retired port fixture: {error}"),
+                    };
                 storage
                     .into_native_startup_membership(
                         (atoms, None),
@@ -6464,14 +7617,14 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     let found = found_request(&founder_window, 1, "Standing founder route");
     run(&founder_queue).await;
     let found = found_value(found.await.unwrap());
-    let mint = || async {
-        let response = invite_command(
+    let mint = || {
+        command_value_after_busy(
             &founder_window,
+            &founder_queue,
             "mint_invite_fresh",
+            invite_mint::BUSY,
             serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
-        );
-        run(&founder_queue).await;
-        found_value(response.await.unwrap())
+        )
     };
     let accepted = mint().await;
     let joined = invite_command(
@@ -6701,16 +7854,20 @@ async fn native_text_expired_preview_reproves_the_original_pending_after_restart
     let found = found_request(&main, 1, "Founder");
     run(&founder_queue).await;
     let found = found_value(found.await.unwrap());
-    let minted = invite_command(
+    // The founder's receiver can hold the server table during startup. Mint may
+    // synchronously return Busy before scheduling a worker. The recovery fixture
+    // needs the same genuine invite in either ordering.
+    let code = command_value_after_busy(
         &main,
+        &founder_queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({"server": found["server"], "expectedContext": found["context"]}),
-    );
-    run(&founder_queue).await;
-    let code = found_value(minted.await.unwrap())
-        .as_str()
-        .unwrap()
-        .to_owned();
+    )
+    .await
+    .as_str()
+    .unwrap()
+    .to_owned();
     let wire = hex::decode(&code).unwrap();
     let invite = catcoms_app::store::NativeTextInvitePacketData::decode(&wire).unwrap();
     let expires = invite.binding().spec_data().expires_at_ms;
@@ -6939,12 +8096,28 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         refused(wrong.await.unwrap());
     }
     assert!(queue.lock().unwrap().is_empty());
-    let first = mint();
-    run(&queue).await;
-    let original_code = found_value(first.await.unwrap());
-    let retry = mint();
-    run(&queue).await;
-    assert_eq!(found_value(retry.await.unwrap()), original_code);
+    // The installed row may briefly own the metadata permit before this
+    // fixture enters the exact-join path being exercised.
+    let mint_args = serde_json::json!({ "server": id, "expectedContext": found["context"] });
+    let original_code = command_value_after_busy(
+        &main,
+        &queue,
+        "mint_invite_fresh",
+        invite_mint::BUSY,
+        mint_args.clone(),
+    )
+    .await;
+    assert_eq!(
+        command_value_after_busy(
+            &main,
+            &queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            mint_args
+        )
+        .await,
+        original_code
+    );
     let hex = original_code.as_str().unwrap().to_owned();
     let packet = hex::decode(&hex).unwrap();
     let invite = catcoms_app::store::NativeTextInvitePacketData::decode(&packet).unwrap();
@@ -6956,7 +8129,8 @@ async fn first_add_welcome_retry(case: FirstWelcomeCase) {
         serde_json::json!({
             "direct_routes": 0, "rendezvous_routes": 0, "switchboards": 0,
             "expires_at_ms": expires, "communication_mode": "peer_to_peer",
-            "approved_host_required": true
+            "approved_host_required": true,
+            "join_generation": state.ui_session_generation.load(Ordering::SeqCst).to_string()
         })
     );
     state
@@ -8511,9 +9685,16 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         .native_text
         .invite_preview_now
         .store(expires, Ordering::SeqCst);
-    let expired = preview_request(&window, code_text.to_owned());
-    run(&queue).await;
-    let preview = found_value(expired.await.unwrap());
+    // The product repeats this metadata read if a mounted worker temporarily
+    // holds its permit. The expiry and original membership checks still run.
+    let preview = command_value_after_busy(
+        &window,
+        &queue,
+        "preview_invite",
+        invite_preview::BUSY,
+        serde_json::json!({"inviteHex": code_text}),
+    )
+    .await;
     assert_eq!(preview["expires_at_ms"], expires);
     assert_eq!(preview["approved_host_required"], true);
     let recovered_publication = assert_joined_connected_workers(&state, id).await;
@@ -8641,6 +9822,10 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     );
     let (reopened_founder, founder_window, founder_queue) =
         app(root.path().join("founder"), None, true);
+    // This test opens an explicit TCP route while founder metadata is held.
+    // Give the returning founder a separate LAN so the member cannot deliver
+    // its frame during the earlier audit reads, before that barrier is armed.
+    reopened_founder.manage(super::workspace_delivery::IsolatedPeerNetwork);
     let wrong = invoke(&founder_window, "1", "different secret");
     run(&founder_queue).await;
     refused(wrong.await.unwrap());
@@ -9269,11 +10454,30 @@ async fn native_text_send_lost_observer_keeps_actual_admitted_io_ahead_of_lock_c
     let state = app.state::<AppState>();
     let (edge, release) = BlockingIoBarrier::new();
     *state.native_text.send_io_edge.lock().unwrap() = Some(edge.clone());
-    let observer = native_send_request(&main, &found, 5, "Saved despite lost reply");
-    let send = tokio::spawn(queue.lock().unwrap().pop().unwrap());
-    timeout(Duration::from_secs(60), edge.arrived.notified())
-        .await
-        .unwrap();
+    // This scenario starts *after* the router admitted real I/O. Mount workers
+    // can temporarily take the row before admission. Preserve the send token
+    // and retry only an explicit busy response until the actual barrier is reached.
+    let (observer, send) = timeout(Duration::from_secs(60), async {
+        loop {
+            let mut observer = native_send_request(&main, &found, 5, "Saved despite lost reply");
+            let task = queue.lock().unwrap().pop().map(tokio::spawn);
+            tokio::select! {
+                _ = edge.arrived.notified(), if task.is_some() => {
+                    break (observer, task.expect("file I/O has an admitted worker"));
+                }
+                reply = &mut observer => {
+                    assert!(matches!(reply.unwrap(), tauri::ipc::InvokeResponse::Err(e)
+                        if e.0.as_str() == Some(sending::BUSY)));
+                    if let Some(task) = task {
+                        task.await.unwrap();
+                    }
+                }
+            }
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the real send entered its file job");
     drop(observer);
     // The real admitted file job owns both guards before any IO starts. The
     // pause supplies no authority; releasing it executes actual encrypted IO.
@@ -9287,14 +10491,19 @@ async fn native_text_send_lost_observer_keeps_actual_admitted_io_ahead_of_lock_c
     locking.await;
     *state.native_text.send_io_edge.lock().unwrap() = None;
     unlock_current(&app, &main, &queue).await;
-    let retry = native_send_request(&main, &found, 5, "Saved despite lost reply");
-    run(&queue).await;
-    let saved = found_value(retry.await.unwrap());
+    let replay = || {
+        command_value_after_busy(
+            &main,
+            &queue,
+            "send_message",
+            sending::BUSY,
+            native_send_args(&found, 5, "Saved despite lost reply"),
+        )
+    };
+    let saved = replay().await;
     assert_eq!(saved["disposition"], "saved-local");
     assert_eq!(saved["ordinal"], "0");
-    let again = native_send_request(&main, &found, 5, "Saved despite lost reply");
-    run(&queue).await;
-    assert_eq!(found_value(again.await.unwrap()), saved);
+    assert_eq!(replay().await, saved);
 }
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10042,28 +11251,39 @@ fn native_text_arguments_are_bounded_canonical_and_cannot_select_a_protocol() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_text_production_policy_stays_off_and_actual_acl_denies_secondary_window() {
+async fn native_text_preview_unlocks_and_actual_acl_denies_secondary_window() {
     let root = tempfile::tempdir().unwrap();
-    let path = root.path().join("vault");
-    let (app, main, queue) = app(path.clone(), None, false);
+    let disabled_path = root.path().join("disabled");
+    let (disabled, main, queue) = app_with_policy(disabled_path.clone(), None, Some(false), None);
     let tauri::ipc::InvokeResponse::Err(error) = invoke(&main, "0", SECRET).await.unwrap() else {
-        panic!("production route unexpectedly selected the new native backend");
+        panic!("the disabled policy unexpectedly selected the text backend");
     };
     assert_eq!(error.0, serde_json::json!("existing backend"));
     assert!(queue.lock().unwrap().is_empty());
-    assert!(!path.exists());
-    drop(app);
-    let (app, _, queue) = self::app(path.clone(), None, true);
+    assert!(!disabled_path.exists());
+    drop(disabled);
+
+    let path = root.path().join("preview");
+    let (app, main, _) = app_with_policy(path.clone(), None, None, None);
     let other = tauri::WebviewWindowBuilder::new(&app, "security-approval", Default::default())
         .build()
         .unwrap();
-    let response = tauri::test::get_ipc_response(&other, request(&other, "0", SECRET));
+    let response = tauri::test::get_ipc_response(&other, request(&other, "1", SECRET));
     assert!(
         response.is_err(),
         "actual Tauri command ACL must reject before scheduling"
     );
-    assert!(queue.lock().unwrap().is_empty());
     assert!(!path.exists());
+    success(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(45),
+            invoke(&main, "1", SECRET),
+        )
+        .await
+        .expect("the configured preview router must answer a fresh unlock")
+        .unwrap(),
+    );
+    assert!(path.exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -10357,6 +11577,70 @@ async fn unlock_current(
     run(queue).await;
     success(reply.await.unwrap());
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn confirmed_join_retries_only_unstarted_work_in_its_original_vault() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue) = app(root.path().join("vault"), None, true);
+    unlock_current(&app, &main, &queue).await;
+    let state = app.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let input = serde_json::json!({
+        "inviteHex":"00", "approvedHost":"127.0.0.1", "displayName":"Member",
+        "serverName":"Group", "isDm":false, "allowSwitchboards":false,
+        "expectedJoinGeneration":generation.to_string()
+    });
+    // Synchronous admission failure spawns no worker, so nothing can dial or
+    // write. Deliberately use inert invite bytes to exercise this cut alone.
+    let rejected = |expected: &'static str| {
+        let response = invite_command(&main, "join_server", input.clone());
+        assert!(queue.lock().unwrap().is_empty());
+        async move {
+            let tauri::ipc::InvokeResponse::Err(error) = response.await.unwrap() else {
+                panic!("Join unexpectedly admitted");
+            };
+            assert_eq!(error.0.as_str(), Some(expected));
+        }
+    };
+    let occupied = state
+        .native_text
+        .inflight
+        .clone()
+        .try_acquire_owned()
+        .unwrap();
+    rejected(joining::NOT_STARTED).await;
+    drop(occupied);
+
+    let budget = &state.native_text.ui_budget;
+    let mut held = Vec::new();
+    while let Ok(credit) = budget.prepare_join_input() {
+        held.push(credit);
+    }
+    assert!(held.len() > 7);
+    held.truncate(held.len() - 7);
+    rejected(joining::NOT_STARTED).await;
+    assert_eq!(state.native_text.inflight.available_permits(), 1);
+    // The partial seven reservations, as well as the semaphore, returned.
+    for _ in 0..7 {
+        held.push(budget.prepare_join_input().unwrap());
+    }
+    assert!(matches!(
+        budget.prepare_join_input(),
+        Err(catcoms_app::AppError::ChatV2RegistryBusy)
+    ));
+    drop(held);
+
+    assert!(lock_session_outcome_inner(&state, None)
+        .await
+        .continuity_error
+        .is_none());
+    unlock_current(&app, &main, &queue).await;
+    assert_ne!(
+        state.ui_session_generation.load(Ordering::SeqCst),
+        generation
+    );
+    rejected(listing::STALE).await;
+}
+
 async fn pending_once<F: Future + ?Sized>(mut future: std::pin::Pin<&mut F>) {
     std::future::poll_fn(|cx| {
         assert!(
