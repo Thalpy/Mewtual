@@ -1,5 +1,26 @@
 # Mewtual; Interfaces & Hooks Schema
 
+## Native server profiles
+
+The main window opens the selected server’s profile editor from its sidebar avatar.
+Both commands take the mounted server and expected context. `get_native_server_profile`
+returns an admission-to-version map, or the current signed profile for one admission.
+`set_native_server_profile` takes only presentation fields and returns the durable
+local record. The selected device supplies the author. A received ordinary chat
+projection may include `author_admission` alongside its full signer. Reviewed
+history and older projections can omit it.
+
+## Desktop V2 settings and notification hints
+
+The unlocked native roster includes `ownSigner`, the local admission's public
+Ed25519 key. Its derived device ID remains the roster identity. A direct
+accepted Create can emit `chat-v2-live-create` to the main window with the
+same server, channel, context and action fields as a cache invalidation.
+The UI queues a bounded set of live hints and re-reads the guarded projection
+before choosing a local notification tone. An enabled mention or reply takes
+priority over ordinary traffic in the same sound window. This event carries
+no plaintext and records no delivery acknowledgement.
+
 ## Native V2 member introductions
 
 The native desktop negotiates `/mewtual/member-introductions/1` on an existing

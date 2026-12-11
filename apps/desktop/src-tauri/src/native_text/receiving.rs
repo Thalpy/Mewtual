@@ -136,8 +136,10 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                     receive_founder_frame(app, &state, source, original, frame).await
                 {
                     receiver = Some(original);
-                    if let Some(action) = action {
-                        source.notify_received(app, &state, Some(action)).await;
+                    if let Some((action, live_create)) = action {
+                        source
+                            .notify_chat_change(app, &state, Some(action), live_create)
+                            .await;
                     }
                 }
             }
@@ -259,7 +261,7 @@ async fn receive_founder_frame<R: tauri::Runtime>(
     source: &Arc<Source>,
     mut receiver: FounderReceiver,
     mut frame: NativeChatMemberFrame,
-) -> Option<(FounderReceiver, Option<ActionId>)> {
+) -> Option<(FounderReceiver, Option<(ActionId, bool)>)> {
     let mut remaining = DEPENDENCIES_PER_FRAME;
     loop {
         let (original, original_frame, next) = run_founder_receive(
@@ -290,7 +292,12 @@ async fn receive_founder_frame<R: tauri::Runtime>(
             Ok(NativeTextFounderFrameOutcome::Retained(receipt)) => {
                 // The notice invalidates cached text. A fresh read still
                 // requires the exact archive selection for mounted rows.
-                return Some((receiver, Some(receipt.projection_target)));
+                let create = live_create_notice(
+                    receipt.action,
+                    receipt.projection_target,
+                    receipt.archived != Some(false),
+                );
+                return Some((receiver, Some((receipt.projection_target, create))));
             }
             Ok(NativeTextFounderFrameOutcome::NeedsDependency(exchange)) => exchange,
             _ => break,
@@ -567,8 +574,10 @@ pub(super) async fn run<R: tauri::Runtime>(
                     _ = scope.cancelled() => break,
                     action = receive(app, &state, source, frame) => action,
                 };
-                if let Some(action) = action {
-                    source.notify_received(app, &state, Some(action)).await;
+                if let Some((action, live_create)) = action {
+                    source
+                        .notify_chat_change(app, &state, Some(action), live_create)
+                        .await;
                 }
             }
             Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
@@ -606,7 +615,7 @@ async fn receive<R: tauri::Runtime>(
     state: &AppState,
     source: &Arc<Source>,
     frame: NativeChatMemberFrame,
-) -> Option<ActionId> {
+) -> Option<(ActionId, bool)> {
     #[cfg(test)]
     let incoming = frame.current_data().map(|(_, origin, _)| origin);
     if !prepare_ledger(state, source).await {
@@ -649,16 +658,28 @@ async fn receive<R: tauri::Runtime>(
     };
     let original = Arc::new(original);
     let status = retry_after_rollover(state, source, &original, status).await?;
-    match status {
+    let target = original.projection_target_data();
+    let id = original.action_id_data();
+    let status = match status {
         JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(missing)) => {
             recover_dependencies(app, state, source, &original, missing).await;
-            let target = original.projection_target_data();
-            apply_and_archive(state, source, original)
-                .await?
-                .invalidation(target)
+            apply_and_archive(state, source, original).await?
         }
-        status => status.invalidation(original.projection_target_data()),
-    }
+        status => status,
+    };
+    let selected = matches!(
+        status,
+        JoinedApply::Ordinary(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+    );
+    status
+        .invalidation(target)
+        .map(|target| (target, live_create_notice(id, target, selected)))
+}
+
+/// Only a Create projects onto its own action ID. Edits, deletions and joins name
+/// the original Create. A pending archive write may invalidate a view but cannot ring.
+fn live_create_notice(action: ActionId, target: ActionId, selected: bool) -> bool {
+    selected && action == target
 }
 
 enum DependencyWork {
@@ -973,4 +994,18 @@ async fn with_row<T: Send + 'static>(
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod live_alert_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_selected_live_create_can_request_a_sound() {
+        let create = ActionId::from_bytes([1; 32]);
+        let mutation = ActionId::from_bytes([2; 32]);
+        assert!(live_create_notice(create, create, true));
+        assert!(!live_create_notice(mutation, create, true));
+        assert!(!live_create_notice(create, create, false));
+    }
 }

@@ -154,6 +154,7 @@ impl WorkspaceOriginal {
                 let signer = save.signer().to_vec();
                 (Self::Wiki(save), admission, signer)
             }
+            WorkspaceDocument::Profiles => return Err(SyncError::Malformed),
             WorkspaceDocument::Calendar => {
                 let Ok(edit) = catcoms_replication::MemberCalendarEdit::inspect(
                     op,

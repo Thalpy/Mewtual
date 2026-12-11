@@ -48,12 +48,9 @@ function scheduleBump(): void {
 }
 
 /// The one session, created on first use. The identity is display context only (the backend
-/// derives every author); updating it never resets the channel or its pending saves.
+/// derives every author). Mounted views update the label together with their admitted scope.
 export function ensureStudio(me: string): StudioSession {
-  if (session) {
-    session.me = me;
-    return session;
-  }
+  if (session) return session;
   session = new StudioSession({ ipc: ipcOverride ?? tauriIpc, me, autosaveMs: ipcOverride ? testAutosaveMs : 5000 });
   sessionSerial++;
   session.onChange(scheduleBump);
@@ -73,13 +70,19 @@ function sameScope(server: number | null, channel: string, expectedContext?: str
 /// is a no-op. An external prop change cannot replace a scope with retained work. The normal
 /// App departure saves first; this fallback waits without sending restored/held edits merely
 /// because another surface mounted. A later save/discard wakes the surfaces to try again.
-export function setStudioScope(server: number | null, channel: string, expectedContext?: string): boolean {
+export function setStudioScope(server: number | null, channel: string, expectedContext?: string, me?: string): boolean {
   if (!session) return false;
-  if (sameScope(server, channel, expectedContext)) return true;
+  // The scoped roster can arrive after either view mounts. A view waiting for a
+  // previous document to drain must never relabel that document's exports.
+  if (sameScope(server, channel, expectedContext)) {
+    if (me !== undefined) session.me = me;
+    return true;
+  }
   // While the window closes, the close owns the session: a switch now would throw inside the
   // surfaces' effects. Wait like a draining queue does; a cancelled close re-asks.
   if (session.closing) return false;
   if (session.retainsWork) return false;
+  if (me !== undefined) session.me = me;
   session.setScope(server === null || !channel ? null : { server, channel, ...(expectedContext ? {expectedContext} : {}) });
   studio.selected = "";
   return true;

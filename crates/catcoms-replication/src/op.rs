@@ -348,6 +348,16 @@ pub struct SealedOp {
 }
 
 impl SealedOp {
+    fn padding_ceiling(kind: DocType, id: u128) -> usize {
+        // A full avatar and banner fit one workspace publication. Preserve ordinary
+        // document buckets, including the legacy Profile at document zero.
+        if kind == DocType::Profile && id == crate::member_profile::DOCUMENT {
+            128 * 1024
+        } else {
+            OP_PAD_CEILING
+        }
+    }
+
     /// Seal `op` under `group`'s current-epoch channel key, size-quantized (see the module
     /// header): the sealed plaintext is a padded frame, so the ciphertext length reveals the
     /// bucket rather than the op.
@@ -358,8 +368,12 @@ impl SealedOp {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self, ReplError> {
         let key = group.channel_secret(device, op.doc_type, op.doc_id)?;
-        let padded = pad::pad(&op.encode(), OP_PAD_FLOOR, OP_PAD_CEILING)
-            .map_err(|_| ReplError::Malformed)?;
+        let padded = pad::pad(
+            &op.encode(),
+            OP_PAD_FLOOR,
+            Self::padding_ceiling(op.doc_type, op.doc_id),
+        )
+        .map_err(|_| ReplError::Malformed)?;
         let blob = seal(&key, &padded, rng)?;
         Ok(Self {
             doc_type: op.doc_type,
@@ -379,8 +393,12 @@ impl SealedOp {
     /// persisted log holds unpadded [`SignedOp`]s), so no stored state predates the frame.
     pub fn open(&self, channel_key: &[u8; 32]) -> Result<SignedOp, ReplError> {
         let plaintext = unseal(channel_key, &self.blob)?;
-        let body = pad::unpad(&plaintext, OP_PAD_FLOOR, OP_PAD_CEILING)
-            .map_err(|_| ReplError::Malformed)?;
+        let body = pad::unpad(
+            &plaintext,
+            OP_PAD_FLOOR,
+            Self::padding_ceiling(self.doc_type, self.doc_id),
+        )
+        .map_err(|_| ReplError::Malformed)?;
         SignedOp::decode(body)
     }
 

@@ -1600,6 +1600,14 @@ button.ghost:hover {
   box-shadow: 0 12px 40px rgba(0, 0, 0, 0.5);
 }
 
+.native-profile-dialog {
+  padding: 0;
+  color: var(--text);
+}
+
+.native-profile-dialog:not([open]) { display: none; }
+.native-profile-dialog::backdrop { background: rgba(0, 0, 0, 0.55); }
+
 .overlay-head {
   display: flex;
   align-items: center;

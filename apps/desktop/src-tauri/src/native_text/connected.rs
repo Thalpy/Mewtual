@@ -15,7 +15,7 @@ use catcoms_app::store::{
     NativeTextJoinedGoverningPollObservation, NativeTextJoinedMemberPublication,
     NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedRowSelection,
     NativeTextJoinedSelectionPreparation, NativeTextMemberPreparation, NativeUiInvocationMetadata,
-    V2MemberSaveRefusal,
+    NativeWorkspaceChange, V2MemberSaveRefusal,
 };
 use catcoms_net::{NativeChatIngressAttachRefusal as AttachFounder, NativeChatJoinRequests};
 use catcoms_rt::{NativeChatKeyPurpose, RequestAuthority, RequestCancellation, TransportEvent};
@@ -420,34 +420,17 @@ impl Source {
         state: &AppState,
         action: Option<catcoms_replication::chat::ActionId>,
     ) {
-        let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
-            return;
-        };
-        let store = state.store.lock().await;
-        let table = state.servers.lock().await;
-        if !self.still_installed(state, &store, &table) {
-            return;
-        }
-        let server = self.selection.id_data();
-        if let Some(row) = table.native(&server) {
-            let _ = app.emit_to(
-                "main",
-                "chat-v2-received",
-                serde_json::json!({
-                    "server": server,
-                    "channel": self.channel.to_string(),
-                    "context": hex::encode(row.data().request),
-                    "action": action.map(|action| hex::encode(action.as_bytes())),
-                }),
-            );
-        }
+        self.notify_chat_change(app, state, action, false).await;
     }
 
-    pub(super) async fn notify_workspace_document<R: tauri::Runtime>(
+    /// Direct gossip can also wake the local sound policy for an incoming Create. Archive
+    /// catch-up, receipts and transient invalidations use only the ordinary cache notice.
+    pub(super) async fn notify_chat_change<R: tauri::Runtime>(
         &self,
         app: &tauri::AppHandle<R>,
         state: &AppState,
-        kind: catcoms_replication::WorkspaceDocument,
+        action: Option<catcoms_replication::chat::ActionId>,
+        live_create: bool,
     ) {
         let Ok(_commit) = require_ui_session_generation(state, self.generation).await else {
             return;
@@ -459,17 +442,51 @@ impl Source {
         }
         let server = self.selection.id_data();
         if let Some(row) = table.native(&server) {
-            let _ = app.emit_to(
-                "main",
-                "chat-v2-workspace-document",
-                serde_json::json!({"server":server,"context":hex::encode(row.data().request),"document":match kind {
-                    catcoms_replication::WorkspaceDocument::Wiki => "wiki",
-                    catcoms_replication::WorkspaceDocument::Calendar => "events",
-                    catcoms_replication::WorkspaceDocument::Announcements => "announcements",
-                    catcoms_replication::WorkspaceDocument::Files => "files",
-                }}),
-            );
+            let notice = serde_json::json!({
+                    "server": server,
+                    "channel": self.channel.to_string(),
+                    "context": hex::encode(row.data().request),
+                    "action": action.map(|action| hex::encode(action.as_bytes())),
+            });
+            let _ = app.emit_to("main", "chat-v2-received", &notice);
+            if live_create && action.is_some() {
+                let _ = app.emit_to("main", "chat-v2-live-create", &notice);
+            }
         }
+    }
+
+    pub(super) async fn publish_workspace_change<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        kind: catcoms_replication::WorkspaceDocument,
+        change: &NativeWorkspaceChange,
+    ) -> Result<(), V2MemberSaveRefusal> {
+        let _commit = require_ui_session_generation(state, self.generation)
+            .await
+            .map_err(|_| V2MemberSaveRefusal::Stale)?;
+        let store = state.store.lock().await;
+        let table = state.servers.lock().await;
+        if !self.still_installed(state, &store, &table) {
+            return Err(V2MemberSaveRefusal::Stale);
+        }
+        let server = self.selection.id_data();
+        let row = table.native(&server).ok_or(V2MemberSaveRefusal::Stale)?;
+        let notice = serde_json::json!({"server":server,"context":hex::encode(row.data().request),"document":match kind {
+            catcoms_replication::WorkspaceDocument::Wiki => "wiki",
+            catcoms_replication::WorkspaceDocument::Calendar => "events",
+            catcoms_replication::WorkspaceDocument::Announcements => "announcements",
+            catcoms_replication::WorkspaceDocument::Files => "files",
+            catcoms_replication::WorkspaceDocument::Profiles => "profiles",
+        }});
+        // The original carrier can retire while this task waits on the current
+        // UI row. Check the retained guard at the point both effects take place.
+        change.with_publication(|slot| {
+            if let Some(slot) = slot {
+                self.member_work().wake_profile(slot);
+            }
+            let _ = app.emit_to("main", "chat-v2-workspace-document", notice);
+        })
     }
 
     pub(super) async fn notify_studio<R: tauri::Runtime>(

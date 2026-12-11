@@ -1480,6 +1480,8 @@ export type ScoreModel = {
   title: string; bpm: number; bpb: number; steps: number;
   /** Every raw slot, including clear/remove winners and losing alternatives. */
   cellSlots: ScoreContent["cells"]; patchSlots: ScoreContent["patches"];
+  /** Working view only. An unsaved removal also makes this an intentionally edited rack. */
+  pendingPatchRemoval?: true;
   /** Layered note slots keyed `"S:R/L"` (add wins); empty for a score without layers. */
   layerSlots: Record<string, ScoreLayerSlot>;
   /** Legacy effective values only; a selected setter does not defeat a concurrent removal. */

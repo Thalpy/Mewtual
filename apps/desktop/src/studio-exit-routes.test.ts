@@ -25,7 +25,7 @@ const source = readFileSync(fileURLToPath(new URL("./App.svelte", import.meta.ur
 const ROUTE = new RegExp([
   String.raw`\bview = "(?!studio")[a-z]+"`, String.raw`\bview = v;`, String.raw`\binboxView = true\b`, String.raw`\bdmHome = true\b`,
   String.raw`\bactiveServerId = null\b`, String.raw`\bshowAdd = true\b`, String.raw`\bvaultChangeStep = "current"`, String.raw`\buiStateReady = false\b`,
-  String.raw`\blocked = true\b`, String.raw`(?<!function )\bclearServerView\(\)`,
+  String.raw`\blocked = true\b`, String.raw`(?<!function )\bclearServerView\([^()\n]*\)`,
 ].join("|"), "g");
 // Accepted guards: the gate on the same line, or earlier in the enclosing function in a checked
 // form (a result that is ignored is not a guard), with NO await between that guard and the site.
@@ -236,6 +236,28 @@ function production<T>(names: string[], state: object): T {
   const parts = names.map(name => `const ${name} = (${stripTypeScriptTypes(functionText(name), { mode: "strip" }).trim()});`);
   return new Function("state", "cur", `with (state) { ${parts.join("\n")} return { ${names.join(", ")} }; }`)(state, null) as T;
 }
+
+test("a native profile draft can only survive selection of its current server and context", async () => {
+  const cleared: boolean[] = [];
+  const server = {id: 1, backend: "text-v2", context: "original", isDm: false};
+  const state = {
+    servers: [server, {...server, id: 2}], activeServerId: 1, nativeProfileDraftScope: "1:original:admission",
+    windowCloseInFlight: false, studioHasWork: null, studioExit: {begin: () => ({current: () => true})},
+    nativeConversationRemoved: () => false, saveDraftFor() {}, chanKey: () => "", beginViewSwitch: () => 1,
+    inboxView: false, spaceOpen: false, clearServerView: (keep: boolean) => cleared.push(keep),
+    groupLoading: false, messagesLoading: false, loadNativeSoundPreferences() {},
+    nativeChatDiagnostic: "", nativeSettingsContext: null, dmHome: false, showNewDm: false, showAddFriend: false,
+    notice: "", nativeOriginals: [], nativeCursor: null, nativeHistoryLoading: false, nativeHistoryLoaded: false,
+    nativeHistoryError: null, nativeHistoryRevision: 0, resetNativeReceived() {}, requestNativeArchive() {},
+    loadDraftFor() {}, async refreshNativeHistory() {}, viewCurrent: () => true,
+  };
+  const {switchServer} = production<{switchServer: (id: number) => Promise<boolean>}>(["switchServer"], state);
+  assert.equal(await switchServer(1), true);
+  server.context = "replacement";
+  assert.equal(await switchServer(1), true);
+  assert.equal(await switchServer(2), true);
+  assert.deepEqual(cleared, [true, false, false]);
+});
 
 test("App's direct Inbox route stays put while window close is draining state", async () => {
   for (const view of ["studio", "chat"]) {
@@ -926,7 +948,7 @@ async function productionServerRemoval(opts: { applyFails?: boolean; whileLeavin
   st.setStudioScope(SERVER, CHANNEL); session.flush(); session.open(DOC); await settle(8);
   const state = {
     servers: [{ id: SERVER, name: "Alpha" }, { id: OTHER, name: "Beta" }], activeServerId: SERVER as number | null, view: "studio", leaveConfirm: null,
-    windowCloseInFlight: false, locked: false, uiStateReady: true, uiStateLoadGeneration: 1, inCall: false, callServer: null, error: "", fileTrustPolicies: {},
+    windowCloseInFlight: false, locked: false, uiStateReady: true, uiStateLoadGeneration: 1, inCall: false, callServer: null, error: "", fileTrustPolicies: {}, nativeLocalLabels: {},
     restoredStudioDraft: null as string | null, leavingServers: new Map<number, { session: number; closed: boolean }>(),
     leaveVoice: () => {}, saveUiStateImmediately: async () => {}, beginViewSwitch: () => {},
     toast: (text: string) => { (text.startsWith("LEFT:") ? left : toasts).push(text); },
@@ -954,6 +976,33 @@ async function productionServerRemoval(opts: { applyFails?: boolean; whileLeavin
     ["restoredDraftServer", "serverGone", "serverClosed", "leaveServer"], state);
   return { st, session, state, calls, toasts, left, app, stop: () => { stopped = true; } };
 }
+
+test("only a confirmed native leave erases the original group's label and stored sound", async () => {
+  const context = "ab".repeat(32), other = "cd".repeat(32);
+  for (const fail of [true, false]) {
+    const removed: string[] = [];
+    const state = {
+      locked: false, windowCloseInFlight: false, uiStateReady: true, uiStateLoadGeneration: 1,
+      leavingServers: new Map(), restoredStudioDraft: null, studioWork: null, inCall: false,
+      servers: [{ id: SERVER, context, backend: "text-v2", name: "Private" }], fileTrustPolicies: {},
+      nativeLocalLabels: { [context]: {server: "Private"}, [other]: {server: "Keep"} },
+      nativeSoundKeys: { [context]: "own-sound-key", [other]: "other-sound-key" },
+      localStorage: { removeItem: (key: string) => removed.push(key) }, error: "",
+      invoke: async (command: string, args: unknown) => {
+        assert.equal(command, "leave_native_chat_server");
+        assert.deepEqual(args, {server: SERVER, expectedContext: context});
+        if (fail) throw Error("injected refusal");
+      },
+      saveUiStateImmediately: async () => {}, serverGone() {}, toast() {},
+    };
+    const app = production<{leaveServer: (id: number, context: string) => Promise<void>}>(["leaveServer", "forgetNativeServerSounds"], state);
+    await app.leaveServer(SERVER, context);
+    assert.deepEqual(removed, fail ? [] : ["own-sound-key"]);
+    assert.equal(state.nativeLocalLabels[context]?.server, fail ? "Private" : undefined);
+    assert.equal(state.nativeSoundKeys[other], "other-sound-key");
+    assert.equal(state.nativeLocalLabels[other].server, "Keep");
+  }
+});
 
 test("a removed server is moved off without a Save to its stopped actor, and the Studio scope follows", async () => {
   assert.match(source, /listen<\{ server: number \}>\("server-closed", \(e\) => serverClosed\(e\.payload\.server\)\)/,

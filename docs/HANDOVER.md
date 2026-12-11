@@ -1,5 +1,16 @@
 # Mewtual; Handover
 
+## V2 server profiles
+
+The bottom-left avatar opens the per-server profile editor. Save keeps the full
+profile in the selected vault and queues it for current peers. Any current member
+holding the signed revision can relay it while its author or founder is offline.
+A solo member can edit and save before inviting anyone. An older private sidebar alias remains local. The initial shared draft uses
+the original admission name. Peers need a profile-capable build
+to display the new records. A damaged media bank does not hold up other profiles.
+A verified peer copy can repair it, and a solo member can save a replacement
+using the previous revision number retained in the authenticated directory.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange
@@ -20,6 +31,12 @@ Studio reads of an already bound child need one membership turn. A first open
 still verifies the original vault and membership files, and mutations still run
 storage accounting before committing. An ordinary Studio Save can project its
 durable result directly. Moving between tabs never needs a manual refresh.
+The Studio transport follows the device identity from the selected membership
+roster, including when it arrives after the editor opens. A delayed first tick
+or a seek starts each note at its elapsed envelope level on the local audio
+clock. In a score with a fresh sound rack, the first pitched note adds the
+Triangle instrument. Reopening a flattened PIX frame selects its base layer
+so saved pixels can be erased.
 
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and
@@ -50,7 +67,18 @@ contention. Neither of these persistent cases is proof that every member has the
 The preview loads local and received messages when a group opens and pages
 as the reader scrolls. A new group can contain just its founder and have
 no received-message archive. The server wrench opens the desktop Settings
-dialog. Members can inspect the current roster or leave on this device.
+dialog. My Profile opens from the sidebar identity or Ctrl+5. It can save a
+signed profile for the selected admission, including the name, bio, images and
+styling members with a profile-capable build can see. Edits stay in the draft
+while navigating within the mounted server, until saved, discarded, or the
+mount ends. Overview saves a private server label in sealed vault UI state.
+Older private sidebar aliases also stay on this device. Shared server branding
+is still pending. Global Notifications links to the selected group's message
+and mention sound overrides. Direct
+live Creates can ring outside the visible chat after a scoped projection read.
+History replay and edits stay quiet. Members can
+inspect the current roster or leave on this device. A founder with removal
+permission can remove a member from the roster in Server Settings.
 Founders can create a single-use invitation from **Invites**. The roster
 also works with the chat sidebar collapsed. A founder's reopened removal
 journal resumes automatically for its original member admission after unlock.

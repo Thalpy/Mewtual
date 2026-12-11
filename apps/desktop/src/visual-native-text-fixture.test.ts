@@ -177,3 +177,12 @@ test("the V2 Transfers list clears only the saved entry of the selected membersh
   assert.equal(fixture("forget_saved_file", {...scope, entry}).value, null);
   assert.deepEqual(saved(), []);
 });
+
+test("native settings fixture identifies the local signer used in signed chat projections", () => {
+  const invoke = createVisualNativeTextFixture();
+  const roster = invoke("get_native_chat_members", {server:1,expectedContext:"a1".repeat(32)});
+  assert.ok(roster.handled);
+  const snapshot = roster.value as { ownSigner: string; members: { you: boolean; identity: string }[] };
+  assert.equal(snapshot.ownSigner, "c1".repeat(32));
+  assert.equal(snapshot.members.find(row => row.you)?.identity, "cfdf1729d2a105065f6451a28012ee0eb5aecf1696bef3880a609f01800fb2d4");
+});

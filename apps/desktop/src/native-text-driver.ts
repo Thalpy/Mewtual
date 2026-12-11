@@ -6,6 +6,9 @@ import { retainNativeTextIntent, type NativeTextIntents, type NativeTextFoundInt
   type NativeTextReviewIntent, type NativeTextIntent } from "./native-text-intents.ts";
 import { decodeRestoredChatSession, type NativeTextServer } from "./native-text-session.ts";
 export type NativeTextDriverDependencies = {
+  /** Shared across drivers using the same live vault. Each unsettled cleanup
+   * holds one slot so a failed vault write can restore its original request. */
+  retiring?: Set<string>;
   read(): NativeTextIntents;
   replace(intents: NativeTextIntents): void;
   seal(): Promise<void>;
@@ -18,6 +21,8 @@ export type NativeTextDriverDependencies = {
   reuseCreate?(intent: NativeTextCreateIntent): boolean;
   beforeCreateSeal?(intent: NativeTextCreateIntent): void;
   createSealFailed?(intent: NativeTextCreateIntent): void;
+  /** Renderer feedback only. An ambiguous reply cannot identify a saved row. */
+  createFinished?(intent: NativeTextCreateIntent, action: string | null): void;
   token(): string;
   invoke: (command: "found_server" | "send_message" | "edit_message" | "delete_message" | "decide_native_chat_held_post", args: Record<string, unknown>) => Promise<unknown>;
 };
@@ -36,10 +41,11 @@ const decimal = (value: unknown): value is string => typeof value === "string" &
 const nonzeroId = (value: unknown): value is string =>
   typeof value === "string" && /^[0-9a-f]{64}$/.test(value) && !/^0+$/.test(value);
 export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
+  const retiring = deps.retiring ?? new Set<string>();
   const permitted = (intent: NativeTextIntent) => deps.current() && (deps.mayDispatch?.(intent) ?? true);
   async function prepare(intent: NativeTextIntent): Promise<boolean> {
-    if (!permitted(intent)) return false;
-    deps.replace(retainNativeTextIntent(deps.read(), intent));
+    if (!permitted(intent) || retiring.has(intent.token)) return false;
+    deps.replace(retainNativeTextIntent(deps.read(), intent, retiring));
     if (intent.kind === "create") deps.beforeCreateSeal?.(intent);
     try { await deps.seal(); }
     catch (failure) {
@@ -55,16 +61,32 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
   }
   async function complete(intent: NativeTextIntent): Promise<boolean> {
     if (!deps.current() || !deps.read()[intent.token] || !same(deps.read()[intent.token], intent)) return true;
-    const next = { ...deps.read() }; delete next[intent.token]; deps.replace(next);
-    try { await deps.seal(); return false; }
+    retiring.add(intent.token);
+    try {
+      const next = { ...deps.read() }; delete next[intent.token]; deps.replace(next);
+      await deps.seal();
+      return false;
+    }
     catch {
       // A failed cleanup acknowledgement may have followed a successful rename.
       // Re-retaining this immutable retry is safe; never invent a new request.
       if (deps.current() && !deps.read()[intent.token]) deps.replace(retainNativeTextIntent(deps.read(), intent));
       return true;
+    } finally {
+      retiring.delete(intent.token);
     }
   }
-  async function dispatch(intent: ActionIntent): Promise<NativeSavedMessage | { disposition: "uncertain" | "queued" } | null> {
+  async function dispatch(intent: ActionIntent) {
+    let result: Awaited<ReturnType<typeof persistAndDispatch>> | undefined;
+    try {
+      result = await persistAndDispatch(intent);
+      return result;
+    } finally {
+      if (intent.kind === "create" && result?.disposition !== "queued")
+        deps.createFinished?.(intent, result?.disposition === "saved-local" ? result.action : null);
+    }
+  }
+  async function persistAndDispatch(intent: ActionIntent): Promise<NativeSavedMessage | { disposition: "uncertain" | "queued" } | null> {
     if (!await prepare(intent) || !ready(intent)) return null;
     if (intent.kind === "create" && deps.deferCreate?.(intent)) return { disposition: "queued" };
     const common = { server: intent.server, channel: intent.channel, expectedContext: intent.expectedContext, retryToken: intent.token };

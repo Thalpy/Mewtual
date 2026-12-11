@@ -81,7 +81,7 @@ export function workingScore(base: ScoreModel, records: readonly SaveRecord[]): 
       case "set_note": { const key = noteKey(op.step, op.row, layerOf(op.value)); model.notes[key] = op.value; pending.set(key, op.value); break; }
       case "clear_note": { const key = noteKey(op.step, op.row, op.layer); delete model.notes[key]; pending.set(key, null); break; }
       case "set_patch": model.patches[op.patch] = op.descriptor as JamPatch; break;
-      case "remove_patch": delete model.patches[op.patch]; break;
+      case "remove_patch": delete model.patches[op.patch]; model.pendingPatchRemoval = true; break;
     }
   }
   // Readiness and voices come from score-voices.ts, the one implementation Rust readiness mirrors

@@ -47,6 +47,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "read_native_workspace_file",
     "apply_native_workspace_wiki",
     "watch_native_studio_pixels",
+    "get_native_server_profile",
+    "set_native_server_profile",
 ];
 const LIST: &str = COMMANDS[0];
 const REMOVE: &str = COMMANDS[1];
@@ -149,6 +151,9 @@ impl StatusInput {
     }
 }
 enum WikiInput {
+    Profiles,
+    Profile([u8; 32]),
+    SetProfile(catcoms_replication::member_profile::ProfileContent),
     Manage(
         catcoms_replication::wiki::management::WikiCommand,
         [u8; 16],
@@ -183,6 +188,9 @@ impl WikiInput {
             Self::Manage(command, token, target) => {
                 NativeWikiAction::Manage(command, *token, *target)
             }
+            Self::Profiles => NativeWikiAction::Profiles,
+            Self::Profile(id) => NativeWikiAction::Profile(*id),
+            Self::SetProfile(content) => NativeWikiAction::SetProfile(content),
             Self::Announcements => NativeWikiAction::Announcements,
             Self::Announcement(edit, token) => NativeWikiAction::Announcement(edit.edit(), *token),
             Self::Events => NativeWikiAction::Events,
@@ -588,6 +596,15 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     .map_err(|_| BUSY)
             })
             .transpose()?;
+        let profile_payment = (command == "set_native_server_profile")
+            .then(|| {
+                state
+                    .native_text
+                    .ui_budget
+                    .prepare_profile_input()
+                    .map_err(|_| BUSY)
+            })
+            .transpose()?;
         let wiki_payment = matches!(
             command,
             WIKI_SAVE | WIKI_MANAGE | EVENT_CREATE | ANNOUNCEMENT_EDIT
@@ -667,7 +684,12 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             consent,
             founder_gesture,
             permit,
-            (founder_packet_payment, wiki_payment, studio_payment),
+            (
+                founder_packet_payment,
+                wiki_payment,
+                studio_payment,
+                profile_payment,
+            ),
         ))
     })();
     let (source, operation, founder, consent, founder_gesture, permit, founder_packet_payment) =
@@ -733,6 +755,12 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Operation::Review { .. } => {
                 state.native_text.review_reply_probe.lock().unwrap().clone()
             }
+            Operation::Wiki(WikiInput::SetProfile(..)) => state
+                .native_text
+                .profile_save_reply_probe
+                .lock()
+                .unwrap()
+                .clone(),
             _ => None,
         };
         let downloads_folder =
@@ -800,6 +828,16 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             Ok(((body, held), _commit, store, table))
                 if source.still_installed(&state, &store, &table) =>
             {
+                if let Some(Retained::Wiki(reply, _)) = &held {
+                    if let Some(slot) = reply.profile_publication_slot() {
+                        source.member_work().wake_profile(slot);
+                        #[cfg(test)]
+                        state
+                            .native_text
+                            .profile_save_wakes
+                            .fetch_add(1, Ordering::SeqCst);
+                    }
+                }
                 if workspace_changed {
                     source.member_work().wake_workspace_tail();
                 }
@@ -1259,7 +1297,16 @@ fn encode(
             })
         })
         .collect();
+    // The signed message projection identifies its author by Ed25519 public key. A
+    // roster identity is the DeviceId derived from that key. Return only our selected
+    // public signer for client-side self filtering; removal continues to use admissions.
+    let own_signer = roster
+        .members()
+        .iter()
+        .find(|member| member.you)
+        .map(|member| hex::encode(member.signer));
     let body = serde_json::to_string(&serde_json::json!({
+        "ownSigner": own_signer,
         "members": data,
         "canRemove": roster.can_remove(),
         "pendingRemoval": roster.pending_removal().map(|id| hex::encode(id.as_bytes())),
@@ -1315,6 +1362,52 @@ fn parse(command: &str, body: &InvokeBody) -> Result<(u64, [u8; 32], Operation),
             Operation::Wiki(WikiInput::File(
                 catcoms_app::store::NativeFileRequest::read(cid, max).with_manifest(manifest),
             ))
+        }
+        "get_native_server_profile" if fields.len() == 2 => Operation::Wiki(WikiInput::Profiles),
+        "get_native_server_profile" if fields.len() == 3 => {
+            Operation::Wiki(WikiInput::Profile(decode_exact_hex(
+                fields
+                    .get("admission")
+                    .and_then(|v| v.as_str())
+                    .ok_or(FAILED)?,
+            )?))
+        }
+        "set_native_server_profile" if fields.len() == 3 => {
+            let raw = fields
+                .get("profile")
+                .and_then(|v| v.as_object())
+                .filter(|v| {
+                    v.len() == 8
+                        && [
+                            "name",
+                            "color",
+                            "font",
+                            "effect",
+                            "description",
+                            "bubble",
+                            "avatar",
+                            "banner",
+                        ]
+                        .iter()
+                        .all(|k| v.contains_key(*k))
+                })
+                .ok_or(FAILED)?;
+            // Check types and the aggregate bound on borrowed IPC strings before
+            // creating owned strings. Unknown and nested fields never get cloned.
+            let bytes = raw
+                .values()
+                .try_fold(0usize, |n, v| n.checked_add(v.as_str()?.len()))
+                .ok_or(FAILED)?;
+            if bytes > catcoms_replication::member_profile::MAX_RECORD {
+                return Err(FAILED);
+            }
+            let profile: catcoms_replication::member_profile::ProfileContent =
+                serde::Deserialize::deserialize(fields.get("profile").ok_or(FAILED)?)
+                    .map_err(|_| FAILED)?;
+            profile
+                .validate()
+                .map_err(|_| "Choose a shorter profile or a smaller image.")?;
+            Operation::Wiki(WikiInput::SetProfile(profile))
         }
         FILES if fields.len() == 2 => Operation::Wiki(WikiInput::Files),
         ANNOUNCEMENTS if fields.len() == 2 => Operation::Wiki(WikiInput::Announcements),

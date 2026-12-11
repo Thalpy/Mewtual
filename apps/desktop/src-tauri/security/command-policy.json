@@ -117,6 +117,8 @@
   { "command": "get_events", "risk": "account-read", "surfaces": ["main"] },
   { "command": "get_wiki_pages", "risk": "account-read", "surfaces": ["main"] },
   { "command": "get_wiki_map", "risk": "account-read", "surfaces": ["main"] },
+  { "command": "get_native_server_profile", "risk": "account-read", "surfaces": ["main"] },
+  { "command": "set_native_server_profile", "risk": "account-write", "surfaces": ["main"] },
   { "command": "get_native_workspace_wiki", "risk": "account-read", "surfaces": ["main"] },
   { "command": "watch_native_studio_pixels", "risk": "account-read", "surfaces": ["main"] },
   { "command": "get_native_workspace_events", "risk": "account-read", "surfaces": ["main"] },

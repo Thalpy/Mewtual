@@ -34,9 +34,22 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
   }
   return {start, next, end, items};
 }
+/** A local receipt supplies a candidate ordinal, never message text or delivery
+ * evidence. Reuse the old window only if the native page proves the sole new
+ * entry is precisely that Create. A concurrent edit, delete or other ordinal
+ * requires the normal tail read and fresh selection of the affected messages. */
+export function extendNativeCreateWindow(previous: OriginalWindow, page: NativeOriginalPage,
+  receipt: { action: string; ordinal: string }): OriginalWindow | null {
+  const [row] = page.items;
+  if (previous.next !== previous.end || previous.end !== receipt.ordinal || page.items.length !== 1
+    || page.next !== page.end_exclusive || BigInt(page.next) !== BigInt(previous.end) + 1n
+    || row.ordinal !== receipt.ordinal || row.action !== receipt.action || row.body.kind !== "create") return null;
+  return mergeNativeOriginalWindow({ ...previous, end: page.next },
+    { start: previous.end, next: page.next, end: page.next, items: page.items }, false);
+}
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
-  presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string } };
+  presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
 /** A signed ordinary reply depends on its exact parent Create. Count each current
  * admission once, even if it replied repeatedly or the same reply arrived twice.
  * A missing roster, a one-member group and an older projection supply no peer count. */
@@ -65,15 +78,18 @@ export function signedReplyCounts(roster: readonly { admission: string; you: boo
   return confirmed;
 }
 export type NativeOwnRevision = { revision: string; text: string; status: NativeOriginal["status"]; holders?: string[] };
-export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null };
+export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null;
+  /** Renderer-only hint. A visible, previously pending tick needs a fresh native selection. */
+  refreshPending?: true;
+};
 /** Activity in already-published projections. Later lanes supersede earlier
  * ones before matching, so a live edit can also remove an archived mention. */
-export function nativeInboxEntries(own: NativeOriginal[], incoming: NativeReceived[], mentionName: string) {
+export function nativeInboxEntries(own: NativeOriginal[], incoming: NativeReceived[], mentionName: string | readonly string[]) {
   const ownCreates = new Set(own.filter(row => row.body.kind === "create").map(row => row.action));
   const entries = [];
   for (const message of new Map(incoming.map(row => [row.action, row])).values()) {
     if (ownCreates.has(message.action)) continue;
-    const mention = !!mentionName && message.text.includes(`@[${mentionName}]`);
+    const mention = (typeof mentionName === "string" ? [mentionName] : mentionName).some(name => name && message.text.includes(`@[${name}]`));
     const reply = !!message.presentation?.reply_to && ownCreates.has(message.presentation.reply_to);
     if (mention || reply) entries.push({ message, mention, reply });
   }
@@ -167,9 +183,12 @@ export function decodeNativeReceived(
   if (hasPresentation) {
     const meta = object(row.presentation);
     const hasAdmission = Object.hasOwn(meta, "reply_admission");
-    fields(meta, ["signer", "presented_ms", "reply_to", ...(hasAdmission ? ["reply_admission"] : [])]);
+    const hasAuthor = Object.hasOwn(meta,"author_admission");
+    if (hasAuthor && reviewedOnly) return fail();
+    fields(meta, [...(hasAuthor ? ["author_admission"] : []), "signer", "presented_ms", "reply_to", ...(hasAdmission ? ["reply_admission"] : [])]);
     if (hasAdmission && (reviewedOnly || meta.reply_to === null)) return fail();
     presentation = { signer: hex(meta.signer), presented_ms: decimal(meta.presented_ms), reply_to: meta.reply_to === null ? null : hex(meta.reply_to),
+      ...(hasAuthor && { author_admission: hex(meta.author_admission) }),
       ...(hasAdmission && { reply_admission: hex(meta.reply_admission) }) };
   }
   return { action, text: body, certainty: row.certainty, ...(presentation && { presentation }), ...(reviewedOnly ? { replyAllowed: false as const } : {}) };

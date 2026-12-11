@@ -162,8 +162,8 @@ pub use persistence::workspace_wiki::{
     NativeStudioAnswer, NativeStudioInbound, NativeStudioMedia, NativeStudioPager,
     NativeStudioPeerAction, NativeStudioPeerResult, NativeStudioPreparation, NativeStudioRequest,
     NativeStudioResult, NativeUploadOrigin, NativeUploadPlan, NativeWikiAction, NativeWikiReply,
-    NativeWorkspaceJournal, NativeWorkspaceNotices, NativeWorkspaceSender, NativeWorkspaceSession,
-    NativeWorkspaceSubscription,
+    NativeWorkspaceChange, NativeWorkspaceJournal, NativeWorkspaceNotices, NativeWorkspaceSender,
+    NativeWorkspaceSession, NativeWorkspaceSubscription,
 };
 mod native_text_review;
 pub use native_text_review::NativeTextInitialReviewRequest;

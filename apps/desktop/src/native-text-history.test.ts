@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { checkNativeRemovedPosts, decodeNativeReviewRemovals, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
-import { mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeReceived } from "./native-text-history.ts";
+import { extendNativeCreateWindow, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
 
 test("moving the native history window in either direction preserves overlap, bounds and filtered gaps", () => {
   function page(start: number, next: number) {
@@ -35,6 +35,8 @@ test("native Inbox matches current scoped replies and bracketed mentions after m
   const echo = {...mention,action:own.action};
   assert.deepEqual(nativeInboxEntries([own],[archived,edit,reply,mention,echo,received("a4","Rowan",null,"15")],"Rowan"),
     [{message:mention,mention:true,reply:false},{message:reply,mention:false,reply:true}]);
+  const renamed = received("a4","Hi @[Captain Rowan]",null,"11");
+  assert.deepEqual(nativeInboxEntries([own],[mention,renamed,received("a5","Hi @[private]",null,"12")],["Rowan","Captain Rowan"]).map(entry=>entry.message),[renamed,mention]);
   assert.deepEqual(nativeInboxEntries([], [reply], "Rowan"), []);
   assert.deepEqual(nativeInboxEntries([own], [], "Rowan"), []);
 });
@@ -269,4 +271,20 @@ test("own message reads bind the Create and keep partial and retired plaintext o
   assert.deepEqual(scanning, { scanning: true, item: null });
   let current = true;
   assert.equal(await readNativeOwnMessage(async () => { current = false; return selected; }, target, item.action, () => current), null);
+});
+
+test("a receipt can extend only a complete tail with exactly its matching native Create", () => {
+  const previous = {start:"0", next:"9", end:"9", items:[]};
+  const receipt = {action: "c0".repeat(32), ordinal: "9"};
+  const create: NativeOriginal = { ...receipt, signer:"ad".repeat(32), channel:"3", presented_ms:"5",
+    body:{kind:"create", text:"new", reply_to:null}, status:"pending" };
+  const page: NativeOriginalPage = {backend:"text-v2", scope:"own-saved-originals", next:"10", end_exclusive:"10", items:[create]};
+  assert.deepEqual(extendNativeCreateWindow(previous,page,receipt), {start:"0",next:"10",end:"10",items:[create]});
+  for (const mismatch of [
+    { ...page, end_exclusive:"11" }, { ...page, next:"11", end_exclusive:"11" }, { ...page, items:[] },
+    { ...page, items:[{...create, action:"ff".repeat(32)}] },
+    { ...page, items:[{...create, body:{ kind:"delete" as const, create:receipt.action }}] },
+  ]) assert.equal(extendNativeCreateWindow(previous,mismatch,receipt), null);
+  assert.equal(extendNativeCreateWindow({...previous,next:"8"},page,receipt), null);
+  assert.equal(extendNativeCreateWindow(previous,page,{...receipt,ordinal:"8"}), null);
 });

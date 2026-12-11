@@ -14,6 +14,7 @@
   import { check, type Update } from "@tauri-apps/plugin-updater";
   import { relaunch } from "@tauri-apps/plugin-process";
   import { onDestroy, onMount, tick, untrack } from "svelte";
+  import { SvelteSet } from "svelte/reactivity";
   import { CallMappingSession } from "./call-mappings.ts";
   import { renderMessage, nativeMessagePreview, renderTextDocument, renderWiki, parseRedirect, tocDirective } from "./render";
   import {
@@ -94,7 +95,7 @@
   import { scheduleNewsChime } from "./news-chime";
   import { acceptTickerReceipt, messageTickerId } from "./ticker";
   import {
-    MAX_CUSTOM_TONE_BYTES, MAX_CUSTOM_TONE_SECONDS, NOTIFICATION_SOUND_KINDS,
+    MAX_CUSTOM_TONE_BYTES, MAX_CUSTOM_TONE_SECONDS, NOTIFICATION_SOUND_KINDS, nativeSoundStorageKey,
     customToneError, customToneMime, defaultGlobalSoundPrefs, defaultServerSoundPrefs,
     parseGlobalSoundPrefs, parseServerSoundPrefs, resolveNotificationSound,
     type GlobalSoundPrefs, type NotificationSoundKind, type ServerSoundPrefs, type SoundOverride,
@@ -216,15 +217,19 @@
     selectTimelineRows, timelineIdentities, voteTally, warningMap,
     type ModerationEvent, type ModerationState, type TimelineMessage,
   } from "./moderation";
+  import { NativeLiveAlerts, incomingAlertKind } from "./native-live-alerts";
+  import NativeLabelSetting from "./NativeLabelSetting.svelte";
+  import { changeNativeLabel, type NativeLocalLabels, type NativeLabelField } from "./native-local-labels";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
-  import type { NativeReviewChoice, NativeTextIntent, NativeTextIntents, NativeTextReviewIntent } from "./native-text-intents";
+  import { nativeTextJournalFull, type NativeReviewChoice, type NativeTextIntent, type NativeTextIntents, type NativeTextReviewIntent } from "./native-text-intents";
   import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
+  import { memberProfile, initialServerProfile, type MemberProfile, type ServerProfile } from "./native-server-profile.ts";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
-  import { mergeNativeOriginalWindow, nativeInboxEntries } from "./native-text-history";
+  import { extendNativeCreateWindow, mergeNativeOriginalWindow, nativeInboxEntries, readNativeOriginalPage } from "./native-text-history";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
   } from "./window-close";
@@ -382,6 +387,7 @@
     backend?: "text-v2";
     context?: string;
     displayName?: string;
+    admissionNames?: { server: string; personal: string };
     id: number;
     name: string;
     channels: Channel[];
@@ -395,6 +401,31 @@
   };
 
   let servers = $state<ServerState[]>([]);
+  let nativeLocalLabels = $state.raw<NativeLocalLabels>({});
+  function applyNativeLabels(row: ServerState): ServerState {
+    if (!row.context || !row.admissionNames) return row;
+    const labels = nativeLocalLabels[row.context];
+    return { ...row, name: labels?.server ?? row.admissionNames.server,
+      displayName: labels?.personal ?? row.admissionNames.personal };
+  }
+  async function saveNativeLabel(context: string, field: NativeLabelField, name: string) {
+    const current = () => !locked && uiStateReady && cur?.context === context
+      && cur.backend === "text-v2" && !nativeSelectedRemoved;
+    if (!current()) throw Error("Open this server again to change its name.");
+    // Build inside the serial vault queue, so two saves cannot overwrite one another.
+    // Commit only after the seal, and always to the original admission, even if the user navigated.
+    await queueUiStateSave(() => {
+      if (!current()) throw Error("The selected server changed before saving.");
+      const next = changeNativeLabel(nativeLocalLabels, context, field, name);
+      return JSON.stringify({ ...JSON.parse(continuityJson()), nativeLocalLabels: next });
+    }, () => {
+      // A confirmed leave may have completed during the seal. Reapply only this edit to
+      // the still-mounted row, so it cannot resurrect another admission's forgotten labels.
+      if (!servers.some(row => row.context === context)) return;
+      nativeLocalLabels = changeNativeLabel(nativeLocalLabels, context, field, name);
+      servers = servers.map(row => row.context === context ? applyNativeLabels(row) : row);
+    });
+  }
   let chatBackend = $state<"legacy" | "text-v2" | null>(null);
   let nativeRejoinRequired = $state(false);
   let rejoinInvite = $state("");
@@ -405,7 +436,7 @@
   let nativeOriginals = $state.raw<NativeOriginal[]>([]);
   let nativeOwnMessages = $state.raw<Record<string, NativeOwnMessage>>({});
   // History refresh and a receipt notification may select the same revision concurrently.
-  const nativeOwnSelections = new Map<string, symbol>();
+  const nativeOwnSelections = new Map<string, { current: () => boolean }>();
   const nativeOwnReceiptReads = new Map<string, () => Promise<void>>();
   let nativeOwnReceiptPump: Promise<void> | null = null;
   let nativeOwnLoading = $state(false);
@@ -951,13 +982,24 @@
   // to peers or changing any server document.
   let soundOn = $state(typeof localStorage !== "undefined" ? localStorage.getItem("catcoms.sound") !== "off" : true);
   const GLOBAL_SOUND_PREFS_KEY = "catcoms.sound.preferences.v1";
-  const serverSoundPrefsKey = (server: number) => `catcoms.sound.server.${server}.v1`;
+  // A V2 row number can be reused after reopening a different vault. Local
+  // sound preferences follow the original conversation context across mounts.
+  let nativeLiveAlerts = new NativeLiveAlerts();
+  let nativeSoundKeys = $state.raw<Record<string, string>>({});
+  let nativeSoundLoadError = $state("");
+  function serverSoundPrefsKey(server: number): string | null {
+    const row = servers.find(entry => entry.id === server);
+    return row?.backend === "text-v2"
+      ? nativeSoundKeys[row.context ?? ""] ?? null
+      : `catcoms.sound.server.${server}.v1`;
+  }
   function loadGlobalSoundPrefs(): GlobalSoundPrefs {
     try { return parseGlobalSoundPrefs(localStorage.getItem(GLOBAL_SOUND_PREFS_KEY)); }
     catch { return defaultGlobalSoundPrefs(); }
   }
   function readServerSoundPrefs(server: number): ServerSoundPrefs {
-    try { return parseServerSoundPrefs(localStorage.getItem(serverSoundPrefsKey(server))); }
+    const key = serverSoundPrefsKey(server);
+    try { return key ? parseServerSoundPrefs(localStorage.getItem(key)) : defaultServerSoundPrefs(); }
     catch { return defaultServerSoundPrefs(); }
   }
   let globalSoundPrefs = $state<GlobalSoundPrefs>(loadGlobalSoundPrefs());
@@ -978,10 +1020,36 @@
   function loadServerSoundPreferences(server: number | null) {
     serverSoundPrefs = server === null ? defaultServerSoundPrefs() : readServerSoundPrefs(server);
   }
+  async function loadNativeSoundPreferences(server: number, context: string, generation: number) {
+    const current = () => unlockedViewCurrent(generation, server) && cur?.context === context;
+    nativeSoundLoadError = "";
+    loadServerSoundPreferences(server);
+    if (nativeSoundKeys[context]) return;
+    try {
+      const key = await nativeSoundStorageKey(context);
+      if (!current()) return;
+      nativeSoundKeys = { ...nativeSoundKeys, [context]: key };
+      loadServerSoundPreferences(server);
+    } catch {
+      if (current()) nativeSoundLoadError = "Could not open the sound preferences for this server.";
+    }
+  }
+  async function forgetNativeServerSounds(context: string) {
+    const { [context]: key, ...remaining } = nativeSoundKeys;
+    nativeSoundKeys = remaining;
+    try { localStorage.removeItem(key ?? await nativeSoundStorageKey(context)); }
+    catch { /* Device storage may be unavailable. The retired admission cannot use it. */ }
+  }
   function saveServerSoundPrefs() {
     if (activeServerId === null) return;
-    try { localStorage.setItem(serverSoundPrefsKey(activeServerId), JSON.stringify(serverSoundPrefs)); }
-    catch { toast("Could not save this server's sound settings", "err", 4500); }
+    const key = serverSoundPrefsKey(activeServerId);
+    if (!key) return false;
+    try { localStorage.setItem(key, JSON.stringify(serverSoundPrefs)); return true; }
+    catch {
+      loadServerSoundPreferences(activeServerId);
+      toast("Could not save this server's sound settings", "err", 4500);
+      return false;
+    }
   }
   function setGlobalSoundEnabled(kind: NotificationSoundKind, enabled: boolean) {
     globalSoundPrefs[kind].enabled = enabled;
@@ -1000,6 +1068,54 @@
     if (tone === "custom" && !serverSoundPrefs[kind].custom) return;
     serverSoundPrefs[kind].tone = tone;
     saveServerSoundPrefs();
+  }
+  function notifyNativeCreate(payload: unknown) {
+    const session = uiStateLoadGeneration;
+    const eligible = ({server, context, channel}: {server: number; context: string; channel: string}) =>
+      soundOn && !locked && uiStateReady && !uiSessionRetired && !windowCloseInFlight
+      && session === uiStateLoadGeneration && !nativeConversationRemoved(server, context)
+      && servers.some(row => row.id === server && row.context === context && row.backend === "text-v2" && row.active === channel)
+      && (!nativeSoundKeys[context] || soundPolicy("message", server).enabled || soundPolicy("mention", server).enabled)
+      && !(activeServerId === server && cur?.active === channel && chatOnScreenNow());
+    nativeLiveAlerts.receive(payload, {
+      current: eligible,
+      classify: async (target) => {
+        const {server, context, channel, action} = target;
+        const address = { server, channel, expectedContext: context };
+        const localRow = servers.find(row => row.id === server && row.context === context);
+        const current = () => eligible(target);
+        // A group can receive its first live event before it has ever been selected on this device.
+        if (!nativeSoundKeys[context]) {
+          const key = await nativeSoundStorageKey(context);
+          if (!current()) return null;
+          nativeSoundKeys = { ...nativeSoundKeys, [context]: key };
+          if (activeServerId === server) loadServerSoundPreferences(server);
+        }
+        if (!soundPolicy("message", server).enabled && !soundPolicy("mention", server).enabled) return null;
+        const raw = await invoke("get_message_page", { ...address, receivedAction: action, presentation: "signed-reply" });
+        const message = decodeNativeReceived(raw, action);
+        if (!message?.presentation || !current()) return null;
+        const roster = nativeSettingsRoster?.context === context ? nativeSettingsRoster
+          : await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext: context });
+        const selfSigner = roster.ownSigner;
+        if (!selfSigner || !current() || message.presentation.signer === selfSigner) return null;
+        const parent = message.presentation.reply_to;
+        const mine = parent && (activeServerId === server && nativeOriginals.some(row => row.action === parent && row.body.kind === "create")
+          || !!(await readNativeOwnMessage(invoke, {server, channel, context}, parent, current))?.item);
+        const original = mentionName(localRow?.admissionNames?.personal ?? "");
+        const initial = incomingAlertKind(message, selfSigner, original, !!mine);
+        if (initial !== "message" || !message.text.includes("@[")) return initial;
+        const self = roster.members.find(member => member.you);
+        if (!self) return initial;
+        // A background group's name must come from that exact group and signer.
+        // Ordinary messages and already classified mentions need no profile read.
+        const own = nativeSettingsRoster === roster && nativeOwnProfileReady ? nativeOwnProfile
+          : memberProfile(await invoke<MemberProfile | undefined>("get_native_server_profile", {server,expectedContext:context,admission:self.admission}),self,selfSigner);
+        return current() ? incomingAlertKind(message,selfSigner,mentionName(own?.name ?? ""),!!mine) : null;
+      },
+      enabled: (kind, target) => soundPolicy(kind, target.server).enabled,
+      play: (kind, target) => playConfiguredSound(kind, target.server),
+    });
   }
   function soundPolicy(kind: NotificationSoundKind, server: number | null) {
     const local = server === null
@@ -1061,8 +1177,9 @@
    * The last of those used to be the only one, and it defaulted to the display name of whoever
    * was looking, so every group was named after its reader.
    */
-  function serverLabel(entry: { id: number; name: string; isDm: boolean }): string {
+  function serverLabel(entry: { id: number; name: string; isDm: boolean; backend?: "text-v2" }): string {
     void railNameTick; // a rename is a localStorage write, which no rune would otherwise see
+    if (entry.backend === "text-v2") return entry.name; // Already resolved against its own admission.
     if (entry.isDm) return entry.name; // a DM's label is the friend, and is never published
     return resolveServerLabel({
       local: loadLocalName(entry.id),
@@ -1080,7 +1197,7 @@
    */
   function applyServerLabels() {
     void railNameTick; // a rename is a localStorage write, which no rune would otherwise see
-    const changed = settleServerLabels(servers, (s) => ({
+    const changed = settleServerLabels(servers.filter(s => s.backend !== "text-v2"), (s) => ({
       local: loadLocalName(s.id),
       published: serverPublishedNames[s.id] ?? "",
       created: s.name,
@@ -3677,6 +3794,13 @@
   let uiContinuityVersion: 1 | 2 | 3 | 4 = 1;
   let nativeTextIntents = $state<NativeTextIntents>({});
   const nativeComposer = new NativeComposer();
+  let nativeChatPane: ReturnType<typeof NativeSavedChat> | undefined = $state();
+  // A second manual press may seal a new intent while the first Create owns
+  // native signing. Only the original writer and its ordered pump may dispatch.
+  // Releasing a slot can re-enable Send while another native writer is still busy.
+  let nativeRetiringTokens = new SvelteSet<string>();
+  let nativeWritingToken = $state<string | null>(null);
+  let nativeQueueSeal = $state<symbol | null>(null);
   let nativeUnsealedCreates = $state<Record<string, boolean>>({});
   let recoveredSendDrafts = $state<PendingSends>({});
   // Holds submissions/result mutations while a user's explicit resolution crosses the vault barrier.
@@ -3701,8 +3825,13 @@
     pendingSendRetry.update(
       !locked && uiStateReady && !windowCloseInFlight ? uiStateLoadGeneration : null,
       chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
-      sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
+      sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
     );
+    if (chatBackend === "text-v2" && uiStateReady && !locked && !uiSessionRetired && !windowCloseInFlight
+      && !sending && !busy && nativeQueueSeal === null && !nativeHistoryLoading && !nativeOwnLoading && nativeRetryGeneration === null
+      && Object.values(nativeTextIntents).some(freshNativeCreateReady)) {
+      untrack(() => void retryNativeTextRequests(true));
+    }
   });
   onMount(() => () => pendingSendRetry.cancel());
   function queueUiStateSave(json: string | (() => string), afterSave: () => void = () => {}): Promise<void> {
@@ -3742,6 +3871,7 @@
   function continuityJson(): string {
     if (Object.keys(nativeTextIntents).length && uiContinuityVersion !== 4) throw new Error("Native chat requests require continuity version 4.");
     return JSON.stringify({ version: uiContinuityVersion, drafts, readMarks, statusCursors, fileTrustPolicies, latePast, embedAutoLoad, pendingSends, recoveredSendDrafts,
+      ...(Object.keys(nativeLocalLabels).length && { nativeLocalLabels }),
       ...(uiContinuityVersion === 4 ? { nativeTextIntents, drafts:nativeComposer.snapshot(nativeTextIntents, drafts) } : {}),
       studioDraft: studioSnapshot?.() ?? restoredStudioDraft });
   }
@@ -3852,6 +3982,12 @@
       uiContinuityVersion = next.version;
       recoveredSendDrafts = next.recoveredSendDrafts;
       nativeTextIntents = next.nativeTextIntents ?? {};
+      nativeLocalLabels = next.nativeLocalLabels ?? {};
+      if (Object.keys(nativeLocalLabels).length && chatBackend === "text-v2") {
+        const mounted = new Set(servers.map(row => row.context));
+        nativeLocalLabels = Object.fromEntries(Object.entries(nativeLocalLabels).filter(([context]) => mounted.has(context)));
+      }
+      if (Object.keys(nativeLocalLabels).length) servers = servers.map(applyNativeLabels);
       nativeComposer.clear();
       nativeUnsealedCreates = {};
       drafts = next.drafts;
@@ -4608,15 +4744,145 @@
     }
   }
   type NativeRosterMember = Member & { admission: string; founder: boolean };
-  type NativeRoster = { members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
+  type NativeRoster = { ownSigner?: string | null; members: NativeRosterMember[]; canRemove: boolean; canRememberFounderRoute?: boolean; pendingRemoval?: string | null; reviewRemovals?: NativeReviewRemoval[] };
   type NativeRosterSnapshot = NativeRoster & { server: number; context: string; mount: number; failure: string; loading: boolean };
   let nativeRoster = $state<NativeRosterSnapshot | null>(null);
   const nativeSettingsSnapshot = $derived(nativeRoster?.server === activeServerId && nativeRoster.mount === chatLedgerMount ? nativeRoster : null);
   const nativeSettingsRoster = $derived(nativeSettingsSnapshot && !nativeSettingsSnapshot.loading
     && !nativeSettingsSnapshot.failure && !nativeSettingsSnapshot.pendingRemoval ? nativeSettingsSnapshot : null);
   const nativeSettingsSelf = $derived(nativeSettingsRoster?.members.find(member => member.you));
+  let nativeProfiles = $state.raw<Record<string, MemberProfile>>({});
+  const nativeProfileSubject = $derived.by(() => {
+    const roster = nativeSettingsRoster, self = nativeSettingsSelf;
+    return roster && self && roster.context === cur?.context
+      ? `${roster.server}:${roster.context}:${self.admission}` : "";
+  });
+  let nativeProfileDraftScope = $state("");
+  const nativeOwnProfileReady = $derived(!!nativeProfileSubject && nativeProfileDraftScope === nativeProfileSubject);
+  let nativeProfileSaving = $state(false);
+  let nativeCardAdmission = $state("");
+  let nativeProfileDialog = $state<HTMLDialogElement>();
+  let profileNotice = $state(0);
+  let profileSaveEpoch = 0;
+  const nativeOwnProfile = $derived(nativeSettingsSelf && memberProfile(nativeProfiles[nativeSettingsSelf.admission], nativeSettingsSelf, nativeSettingsRoster?.ownSigner ?? ""));
+  function resetNativeProfiles() {
+    profileSaveEpoch++;
+    nativeProfiles = {};
+    closeNativeProfileCard();
+    nativeProfileDraftScope = "";
+    nativeProfileSaving = false;
+    resetImageSelections();
+    pName = ""; pColor = "#4f8cff"; pFont = "system"; pEffect = "none"; pEffects = [];
+    pDescription = ""; pAvatar = ""; pBanner = ""; pBubble = "";
+    pBubA = "#41295a"; pBubB = "#1a2980";
+    profileTab = "identity";
+    styleUndo = []; styleRedo = []; lastStyleHistoryKey = "";
+  }
+
+  function closeNativeProfileCard() {
+    // Close before removing the element, so the browser can return focus to the opener.
+    nativeProfileDialog?.close();
+    nativeCardAdmission = "";
+  }
+
+  function showNativeProfileCard(dialog: HTMLDialogElement) {
+    dialog.showModal();
+    return { destroy: () => dialog.close() };
+  }
+
+  function keepProfileFocus(event: KeyboardEvent) {
+    if (event.key !== "Tab" || !nativeProfileDialog) return;
+    const controls = [...nativeProfileDialog.querySelectorAll<HTMLElement>("button:enabled, a[href], [tabindex='0']")];
+    const first = controls[0], last = controls.at(-1);
+    // The native modal makes the background inert. Wrap at the edges so Tab
+    // also stays out of browser controls when the dialog is the only active surface.
+    if (event.shiftKey ? document.activeElement === first : document.activeElement === last) {
+      event.preventDefault();
+      (event.shiftKey ? last : first)?.focus();
+    }
+  }
+
+  $effect.pre(() => {
+    if (nativeCardAdmission && !nativeSettingsRoster?.members.some(member => member.admission === nativeCardAdmission)) {
+      closeNativeProfileCard();
+    }
+  });
+
+  // Read the small digest list first. Media is loaded once per changed admission,
+  // with our own draft ready before other members' images are read.
+  $effect(() => {
+    const roster = nativeSettingsRoster, generation = viewGeneration, notice = profileNotice;
+    if (!roster || !nativeRosterWanted || !uiStateReady || locked) return;
+    let live = true;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const current = () => live && nativeSettingsRoster === roster && profileNotice === notice
+      && !nativeSelectedRemoved && unlockedViewCurrent(generation, roster.server) && cur?.context === roster.context;
+    const load = async () => {
+      if (nativeProfileSaving) return; // the durable reply schedules a fresh index read
+      const epoch = profileSaveEpoch;
+      // Drop media belonging to departed or replaced admissions before any I/O.
+      const allowed = new Map(roster.members.map(m => [m.admission,m.identity]));
+      if (Object.values(nativeProfiles).some(p => allowed.get(p.admission) !== p.identity)) {
+        nativeProfiles = Object.fromEntries(Object.entries(nativeProfiles).filter(([id,p]) => allowed.get(id) === p.identity));
+      }
+      const args = {server:roster.server, expectedContext:roster.context};
+      const versions = await retryWorkspaceRequest(current, () => invoke<Record<string,string>>("get_native_server_profile", args));
+      let retryMember = false;
+      for (const member of [...roster.members].sort((a,b) => Number(b.you) - Number(a.you))) {
+        if (!current() || epoch !== profileSaveEpoch) return;
+        const id = member.admission, version = versions[id], old = nativeProfiles[id];
+        let next: MemberProfile | undefined = old;
+        if (version && (!old || old.version !== version || old.identity !== member.identity)) {
+          // One unavailable profile must not hide every member after it. The
+          // next directory read retries it while healthy profiles stay usable.
+          try {
+            const record = await retryWorkspaceRequest(current, () => invoke<MemberProfile | null>("get_native_server_profile", {...args, admission:id}));
+            if (!current() || epoch !== profileSaveEpoch) return;
+            if (record) {
+              if (!memberProfile(record, member, member.you ? roster.ownSigner ?? "" : undefined)) throw Error("Profile changed.");
+            }
+            next = record ?? undefined;
+            // A trusted directory can outlive its media bank. Use the admission
+            // name until the next peer repair or an ordinary local Save.
+          } catch {
+            if (!current() || epoch !== profileSaveEpoch) return;
+            retryMember = true;
+            continue;
+          }
+        } else if (!version) next = undefined;
+        if (next !== old) {
+          // Peer repair can restore our media while the editor is idle. Follow
+          // the new baseline if clean, leaving any in-flight image selection intact.
+          const followBaseline = member.you && nativeOwnProfileReady && !profileDirty.any;
+          const profiles = {...nativeProfiles};
+          if (next) profiles[id] = next;
+          else delete profiles[id];
+          nativeProfiles = profiles;
+          if (followBaseline) syncProfileEditor(true);
+        }
+        if (member.you && nativeProfileSubject && !nativeOwnProfileReady) {
+          // Seed once for this admission, including when the user is still in Chat.
+          // Refreshes of the same roster and tab switches leave the draft alone.
+          syncProfileEditor();
+          profileTab = "identity";
+          nativeProfileDraftScope = nativeProfileSubject;
+        }
+      }
+      if (retryMember && current()) retry = setTimeout(refresh, 3000);
+    };
+    const refresh = () => { void load().catch(() => { if (current()) retry = setTimeout(refresh, 3000); }); };
+    untrack(refresh);
+    return () => { live = false; clearTimeout(retry); };
+  });
+
+  function nativeChatProfile(own: boolean, admission: string | undefined = undefined, signer: string | undefined = undefined) {
+    if (own) return !signer || signer === nativeSettingsRoster?.ownSigner ? nativeOwnProfile : undefined;
+    if (!admission || !signer) return undefined;
+    const member = nativeSettingsRoster?.members.find(m => m.admission === admission);
+    return memberProfile(nativeProfiles[admission], member, signer);
+  }
   const nativeSettingsPages = $derived(SRV_SET_PAGES.filter(page =>
-    ["overview", "members", "leave"].includes(page.id) || (page.id === "invites" && nativeSettingsSelf?.founder)));
+    ["overview", "notifications", "members", "leave"].includes(page.id) || (page.id === "invites" && nativeSettingsSelf?.founder)));
   $effect(() => {
     if (!showServerSettings || serverSettingsPage !== "invites" || !nativeSettingsSelf?.founder
       || !nativeSettingsContext || cur?.context !== nativeSettingsContext || nativeSelectedRemoved) {
@@ -4647,10 +4913,12 @@
     const expectedContext = cur.context;
     const request = ++nativeRosterRequest;
     const scope = { server, mount, context: expectedContext };
+    const current = () => request === nativeRosterRequest && nativeRosterWanted && chatLedgerMount === mount
+      && unlockedViewCurrent(generation, server) && cur?.context === expectedContext;
     nativeRoster = { ...scope, members: [], canRemove: false, failure: "", loading: true };
     try {
-      const roster = await invoke<NativeRoster>("get_native_chat_members", { server, expectedContext });
-      if (request === nativeRosterRequest && nativeRosterWanted && unlockedViewCurrent(generation, server) && cur?.context === expectedContext) {
+      const roster = await retryWorkspaceRequest(current, () => invoke<NativeRoster>("get_native_chat_members", { server, expectedContext }));
+      if (current()) {
         const reviewRemovals = roster.members.some(member => member.you && member.founder)
           ? decodeNativeReviewRemovals(roster.reviewRemovals) : [];
         nativeRoster = { ...roster, reviewRemovals, ...scope, failure: "", loading: false };
@@ -4664,7 +4932,7 @@
         }
       }
     } catch (error) {
-      if (request === nativeRosterRequest && nativeRosterWanted && unlockedViewCurrent(generation, server) && cur?.context === expectedContext) {
+      if (current()) {
         nativeRoster = { ...scope, members: [], canRemove: false, failure: String(error), loading: false };
       }
     }
@@ -4738,6 +5006,7 @@
       nativeRemovedContexts[notice.server] = notice.context;
       if (activeServerId === notice.server && cur?.context === notice.context) {
         if (nativeSettingsContext === notice.context) closeServerSettings();
+        resetNativeProfiles();
         resetNativeArchive();
         resetNativeReceived();
         clearWikiView();
@@ -4747,7 +5016,7 @@
         for (const [key,item] of Object.entries(uploads)) if (item.server===notice.server) delete uploads[key];
         for (const [key,item] of Object.entries(downloads)) if (item.server===notice.server) delete downloads[key];
         retireStudioServer?.(notice.server, false);
-        if (view === "files" || view === "downloads" || view === "studio") switchView("chat");
+        if (view === "files" || view === "downloads" || view === "studio" || view === "profile") switchView("chat");
         menu = null;
         if (showInsert && insertTarget === "wiki") closeInsert();
       }
@@ -5295,11 +5564,12 @@
   ];
   let profileTab = $state<ProfileTabId>("identity");
   let profileDirty = $derived.by(() => {
-    const me = profiles[myFp];
+    const me = cur?.backend === "text-v2" ? nativeProfileBaseline : profiles[myFp];
     const savedFrame = parseMessageFrame(me?.bubble ?? "");
     const frameKey = (f: MessageFrame) => JSON.stringify([f.surface, f.opacity, f.edge, f.shape, f.effects]);
     const arrivalKey = (f: MessageFrame) => JSON.stringify([f.motion, f.arrival]);
-    // Mirrors syncProfileEditor, which keeps the draft's own value wherever the saved one is empty.
+    // Missing legacy values use the current editor defaults. Native drafts
+    // start from the selected admission's verified baseline.
     const identity = me
       ? pName.trim() !== (me.name || pName).trim() || pColor !== (me.color || pColor) ||
         pDescription.trim() !== (me.description ?? "").trim() || pAvatar !== (me.avatar || "") || pBanner !== (me.banner || "")
@@ -5821,6 +6091,7 @@
     pEffects = decodeNameEffects(ident.effect);
     pDescription = ident.description;
     pBubble = ident.bubble;
+    resetImageSelections();
     pAvatar = ident.avatar;
     pBanner = ident.banner;
   }
@@ -5894,6 +6165,16 @@
   let styleWarnings = $derived(nameStyleWarnings());
 
   let cur = $derived(servers.find((s) => s.id === activeServerId) ?? null);
+  const nativeProfileBaseline = $derived.by(() => {
+    const initial = initialServerProfile(cur?.admissionNames?.personal || "You");
+    const saved = nativeOwnProfile;
+    return saved ? {...saved, font: saved.font || initial.font,
+      effect: saved.effect || initial.effect} : initial;
+  });
+  // Earlier V2 builds explicitly kept local aliases private. The editor only
+  // seeds from the admitted name; a sidebar alias never enters a signed save.
+  const nativeSidebarName = $derived(nativeOwnProfile?.name || cur?.displayName || nativeProfileBaseline.name);
+  const nativeMentions = $derived([mentionName(cur?.admissionNames?.personal ?? ""),mentionName(nativeOwnProfile?.name ?? "")]);
   let nativeSelectedRemoved = $derived(activeServerId !== null && cur?.backend === "text-v2" && nativeConversationRemoved(activeServerId, cur.context));
   // Read once on mount even with Members closed. An interrupted founder
   // operation must recover on unlock without anyone visiting a settings page.
@@ -5907,7 +6188,7 @@
       && nativeArchive.channel === cur.active ? [...nativeArchive.reviewed, ...nativeArchive.items] : [];
     const live = nativeReceivedScope?.server === activeServerId && nativeReceivedScope.context === cur.context
       && nativeReceivedScope.channel === cur.active ? nativeReceived : [];
-    return nativeInboxEntries(nativeOriginals, [...archive, ...live], mentionName(cur.displayName ?? ""));
+    return nativeInboxEntries(nativeOriginals, [...archive, ...live], nativeMentions);
   });
   async function jumpToNativeInboxMessage(action: string) {
     if (!nativeInbox.some(entry => entry.message.action === action)) return;
@@ -5932,11 +6213,19 @@
   // Viewed-server members whose fingerprint another member shares: their labels say so, because
   // names are fingerprint-keyed and would otherwise let one device pass as the other.
   let rosterSharedIds = $derived(sharedFingerprints(selectedMembers));
+  function profileByIdentity(identity: string) {
+    const m = nativeSettingsRoster?.members.find(member => member.identity === identity);
+    return m && memberProfile(nativeProfiles[m.admission],m);
+  }
   function nameOfIdentity(identity: string): string {
+    const profile = profileByIdentity(identity);
+    if (profile) return identityLabel(profile.name, identity, rosterSharedIds);
     const m = selectedMembers.find((r) => r.identity === identity);
     return identityLabel(m ? nameOf(m.fingerprint) : identity.slice(0, 8), identity, rosterSharedIds);
   }
   function colorOfIdentity(identity: string): string {
+    const profile = profileByIdentity(identity);
+    if (profile) return profile.color;
     const m = selectedMembers.find((r) => r.identity === identity);
     return (m && profiles[m.fingerprint]?.color) || "var(--muted)";
   }
@@ -7013,6 +7302,7 @@
     startTab = restored.backend === "text-v2" ? "found" : "join";
     servers = reloaded.map((r) => ({
       backend:r.backend,context:r.context,displayName:r.display_name,
+      ...(r.backend === "text-v2" && { admissionNames: { server: r.name, personal: r.display_name || "" } }),
       id: r.server,
       name: r.name,
       channels: r.channels?.length ? r.channels : [{ id: r.channel, name: "general" }],
@@ -7263,6 +7553,7 @@
     showInsert = false;
     showPinned = false;
     profileCard = null;
+    closeNativeProfileCard();
     verifyFor = null;
     closeFileInfo();
     // The image viewer holds the decoded <img> it was opened from (its fit copy is resampled from
@@ -7362,6 +7653,11 @@
   }
 
   function resetNativeTextForLock() {
+    nativeLiveAlerts.dispose();
+    nativeLiveAlerts = new NativeLiveAlerts();
+    nativeSoundKeys = {};
+    nativeSoundLoadError = "";
+    nativeLocalLabels = {};
     nativeChatDebug = false;
     nativeChatDiagnostic = "";
     nativeSettingsContext = null;
@@ -7371,6 +7667,7 @@
     if(chatBackend==="text-v2")busy=false;
     nativeTextIntents = {};
     nativeComposer.clear();
+    nativeWritingToken = null; nativeQueueSeal = null; nativeRetiringTokens = new SvelteSet();
     nativeUnsealedCreates = {};
     nativeRemovedContexts = {};
     chatBackend = null;
@@ -7388,22 +7685,47 @@
     return intent.kind === "found" || (!nativeConversationRemoved(intent.server, intent.expectedContext)
       && servers.some(row => row.id === intent.server && row.backend === "text-v2" && row.context === intent.expectedContext));
   }
-  function nativeTextDriver(session:number, press: ComposerPress | undefined = undefined) {
+  type NativePress = { draft: ComposerPress; manual: boolean; queueOnly: boolean };
+  function nativeManualSendBusy() {
+    if (busy || nativeQueueSeal !== null) return true;
+    if (!sending && nativeRetryGeneration === null) return false;
+    if (nativeWritingToken === null) return true;
+    // A cleanup save temporarily removes its token. Its slot remains reserved
+    // until success, since a failed acknowledgement must be able to restore it.
+    return nativeTextJournalFull(nativeTextIntents, nativeRetiringTokens);
+  }
+  function nativeTextDriver(session:number, press: NativePress | undefined = undefined, freshPass = false) {
     const current=()=>!uiSessionRetired && chatBackend==="text-v2" && !locked && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration;
     return createNativeTextDriver({
+      retiring: nativeRetiringTokens,
       read:()=>nativeTextIntents,
       replace:next=>{if(!current())throw new Error("The chat session changed.");nativeTextIntents=next;uiContinuityVersion=4;},
       seal:()=>queueUiStateSave(()=>{if(!current())throw new Error("The chat session changed.");return continuityJson();}),
       current,
       mayDispatch: intent => nativeIntentCanRetry(intent) && (intent.kind !== "review" || nativeReviewCurrent(intent.server, intent.channel, intent.expectedContext)),
-      deferCreate: intent => nativeHistoryLoading || nativeOwnLoading || earlierCreatePending(nativeTextIntents, intent),
+      deferCreate: intent => {
+        const deferred = press?.queueOnly || nativeHistoryLoading || nativeOwnLoading || earlierCreatePending(nativeTextIntents, intent);
+        if (deferred && press) nativeComposer.deferFirst(intent.token);
+        return deferred;
+      },
       reuseCreate: intent => nativeComposer.mayReuse(intent.token),
-      beforeCreateSeal: intent => nativeComposer.capture(intent.token, press, nativeTextIntents),
+      beforeCreateSeal: intent => {
+        nativeComposer.capture(intent.token, press?.draft, nativeTextIntents);
+        if (press?.manual) nativeChatPane?.startEcho(intent.token, intent.text);
+      },
+      createFinished: (intent, action) => {
+        if (session !== uiStateLoadGeneration || uiSessionRetired) return;
+        if (nativeWritingToken === intent.token) nativeWritingToken = null;
+        nativeChatPane?.finishEcho(intent.token, action);
+      },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
       invoke:async(command,args)=>{
         if(command==="found_server")return(await invokeDebugged<unknown>("found_server",args)).value;
-        if(command==="send_message")return(await invokeDebugged<unknown>("send_message",args)).value;
+        if(command==="send_message") {
+          if (press?.manual || freshPass) nativeWritingToken = String(args.retryToken);
+          return (await invokeDebugged<unknown>("send_message",args)).value;
+        }
         if(command==="edit_message")return(await invokeDebugged<unknown>("edit_message",args)).value;
         if(command==="delete_message")return(await invokeDebugged<unknown>("delete_message",args)).value;
         if(command==="decide_native_chat_held_post")return await invoke<unknown>("decide_native_chat_held_post",args);
@@ -7460,7 +7782,9 @@
     if(previous && (previous.backend!=="text-v2" || previous.context!==row.context)) throw new Error("The group changed. Unlock again.");
     const entry:ServerState={id:row.server,name:row.name,backend:"text-v2",context:row.context,displayName:row.display_name,
       channels:[{id:row.channel,name:"general"}],active:row.channel,unread:[],invite:"",isDm:row.is_dm};
-    servers=previous?servers.map(server=>server.id===row.server?entry:server):[...servers,entry];
+    entry.admissionNames = { server: row.name, personal: row.display_name };
+    const labeled = applyNativeLabels(entry);
+    servers=previous?servers.map(server=>server.id===row.server?labeled:server):[...servers,labeled];
   }
   function nativeDraftRetirement(server:number,channel:string,context:string,text:string,replyTo:string|null=null) {
     const key=chatScopeKey(server,channel),revision=draftRevisions[key]??0;
@@ -7475,13 +7799,23 @@
       if(activeServerId===server && cur?.active===channel && cur?.context===context){draft="";replyingTo="";}
     }};
   }
-  async function retryNativeTextRequests() {
-    if(nativeRetryGeneration===uiStateLoadGeneration || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
+  function freshNativeCreateReady(intent: NativeTextIntent) {
+    return intent.kind === "create" && nativeComposer.readyFirst(intent, nativeTextIntents) && nativeIntentCanRetry(intent);
+  }
+  async function retryNativeTextRequests(firstAttemptsOnly = false) {
+    if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
     const session=uiStateLoadGeneration;nativeRetryGeneration=session;
+    let attempts = 0, saved: SavedCreateAtView | undefined;
     try {
       for(const intent of Object.values(nativeTextIntents)) {
         if(locked || session!==uiStateLoadGeneration || windowCloseInFlight || chatBackend!=="text-v2")return;
         if(intent.kind==="review" || !nativeTextIntents[intent.token] || !nativeIntentCanRetry(intent))continue;
+        if (firstAttemptsOnly && !freshNativeCreateReady(intent)) continue;
+        // The prompt wake pays for one first attempt. Even a failed seal or
+        // ambiguous invoke must fall back to the ordinary bounded retry timer.
+        nativeComposer.takeAttempt(intent.token);
+        attempts++;
+        const view = viewGeneration;
         try {
           if(intent.kind==="found") {
             // Only open a recovered first group while this original empty-view
@@ -7494,7 +7828,11 @@
           else {
             // Only the original press can retire its captured draft. An older
             // v4 vault may legitimately hold an independent draft with identical text.
-            await nativeTextDriver(session).retry(intent);
+            const result = await nativeTextDriver(session, undefined, firstAttemptsOnly).retry(intent);
+            if (firstAttemptsOnly && intent.kind === "create" && result?.disposition === "saved-local") {
+              saved = { view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
+                action: result.action, ordinal: result.ordinal };
+            }
           }
         }catch { /* Keep exact custody; a later scheduled retry reuses it. */ }
       }
@@ -7503,11 +7841,13 @@
         nativeRetryGeneration=null;
         // Navigation during a write selects immediately but defers its read.
         // Once this owner retires, read the CURRENT view, including on refusal.
-        if(!locked && session===uiStateLoadGeneration && cur?.backend==="text-v2")await refreshNativeHistory();
+        if(!locked && session===uiStateLoadGeneration && cur?.backend==="text-v2")
+          await refreshNativeHistory(false, true, false, attempts === 1 ? saved : undefined);
       }
     }
   }
-  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false) {
+  type SavedCreateAtView = NativeHistoryTarget & { view: number; action: string; ordinal: string };
+  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false, saved: SavedCreateAtView | undefined = undefined) {
     const selected=cur,server=activeServerId;
     if(selected?.backend!=="text-v2" || !selected.context || server===null || locked || !uiStateReady || nativeConversationRemoved(server, selected.context))return;
     // Reads and writes share native admission. The write owner always refreshes
@@ -7515,7 +7855,13 @@
     // that permit or lose its history when the write's original view changed.
     if(sending || busy || nativeRetryGeneration!==null)return;
     if(nativeHistoryLoading || nativeOwnLoading)return;
-    const session=uiStateLoadGeneration,viewToken=viewGeneration,revision=++nativeHistoryRevision,channel=selected.active,context=selected.context;
+    const session=uiStateLoadGeneration,viewToken=viewGeneration,channel=selected.active,context=selected.context;
+    const tail = saved && saved.view === viewToken && saved.server === server && saved.channel === channel && saved.context === context
+      && nativeHistoryLoaded && !nativeHistoryError && nativeCursor?.next === saved.ordinal && nativeCursor.end === saved.ordinal
+      ? { ...nativeCursor, items: nativeOriginals } : null;
+    // A single append preserves ownership of receipt reads on the previous rows.
+    // A replacement snapshot (including a failed append proof) supersedes them.
+    let revision = tail ? nativeHistoryRevision : ++nativeHistoryRevision;
     const current=()=>!locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration && viewToken===viewGeneration && revision===nativeHistoryRevision && activeServerId===server && cur?.active===channel && cur?.context===context && !nativeConversationRemoved(server, context);
     nativeHistoryLoading=true;nativeHistoryError=null;
     const start = BigInt(nativeCursor?.start ?? "0");
@@ -7523,7 +7869,7 @@
       ? {next: String(start > 128n ? start - 128n : 0n), end: nativeCursor.end}
       : append ? nativeCursor : null;
     try {
-      const result=await readNativeOriginals(async (_command,args) => {
+      const readPage = async (_command: string, args: Record<string, unknown>) => {
         for (let attempt=0; current(); attempt++) {
           try { return await invoke<unknown>("get_message_page",args); }
           catch (failure) {
@@ -7533,39 +7879,73 @@
           }
         }
         return null;
-      },{server,channel,context},current,cursor,!cursor);
+      };
+      const target = {server,channel,context};
+      if (tail && saved) {
+        const delta = await readNativeOriginalPage(readPage, target, current, {next: tail.end, end: null});
+        if (!delta || !current()) return;
+        const window = extendNativeCreateWindow(tail, delta, saved);
+        if (window) {
+          installWindow(window, true, true);
+          await selectNativeOwnMessage(target, saved.action, current);
+          return;
+        }
+        revision = ++nativeHistoryRevision;
+      }
+      const result = await readNativeOriginals(readPage, target, current, cursor, !cursor);
       if(!result || !current())return;
-      // This is a local original list. Do not populate Legacy pageTotal,
-      // unread/version anchors or derive full-group absence from this subset.
       const previous = (append || earlier) && nativeCursor ? {...nativeCursor, items: nativeOriginals} : null;
-      const window = mergeNativeOriginalWindow(previous, result, earlier);
-      nativeOriginals = window.items;
-      nativeCursor = {start: window.start, next: window.next, end: window.end};
-      nativeHistoryLoaded=true;
-      const visible = new Set(nativeOriginals.filter(row => row.body.kind === "create").map(row => row.action));
-      nativeOwnMessages = previous ? Object.fromEntries(Object.entries(nativeOwnMessages).filter(([action]) => visible.has(action))) : {};
+      installWindow(mergeNativeOriginalWindow(previous, result, earlier), previous !== null);
       const recent = result.items.filter(row => row.body.kind === "create").slice(-8).reverse();
       for (const row of recent) {
-        if (!current()) return;
-        await selectNativeOwnMessage({ server, channel, context }, row.action, current);
+        if (!current() || Object.values(nativeTextIntents).some(freshNativeCreateReady)) break;
+        await selectNativeOwnMessage(target, row.action, current);
       }
     }catch(failure){if(current()){
       nativeFailedDirection = earlier ? "earlier" : append ? "forward" : "latest";
+      if (!isNativeHistoryBusy(failure)) nativeChatPane?.reconcileEchoWindow([]);
       nativeHistoryError="Saved messages could not be loaded. Try again.";nativeChatDiagnostic=errorText(failure).slice(0,512);
     }}
-    finally{if(revision===nativeHistoryRevision)nativeHistoryLoading=false;}
+    finally {
+      if (revision === nativeHistoryRevision) nativeHistoryLoading = false;
+    }
+
+    function installWindow(window: ReturnType<typeof mergeNativeOriginalWindow>, retain: boolean, appendedCreate = false) {
+      nativeOriginals = window.items;
+      nativeChatPane?.reconcileEchoWindow(window.items);
+      nativeCursor = {start: window.start, next: window.next, end: window.end};
+      nativeHistoryLoaded = true;
+      const visible = new Set(window.items.filter(row => row.body.kind === "create").map(row => row.action));
+      const selected: Record<string, NativeOwnMessage> = {};
+      if (retain) for (const [action, message] of Object.entries(nativeOwnMessages)) {
+        if (!visible.has(action)) continue;
+        // Local publication can settle without a peer notice or another ordinal.
+        // Keep the verified text on screen while the viewport rechecks its tick.
+        selected[action] = appendedCreate && message.item?.status === "pending"
+          ? { ...message, refreshPending: true } : message;
+      }
+      nativeOwnMessages = selected;
+    }
   }
 
-  async function selectNativeOwnMessage(target: {server: number; channel: string; context: string}, action: string, current: () => boolean) {
+  async function selectNativeOwnMessage(target: NativeHistoryTarget, action: string, current: () => boolean, refreshTick = false) {
     const key = JSON.stringify([target.server, target.channel, target.context, action]);
-    const request = Symbol();
+    // A receipt or page read already selecting this action has priority over a
+    // speculative viewport poll. A retired generation must never block its replacement.
+    if (refreshTick && nativeOwnSelections.get(key)?.current()) return;
+    const request = { current };
     nativeOwnSelections.set(key, request);
     const latest = () => current() && nativeOwnSelections.get(key) === request;
     try {
       const result = await readNativeOwnMessage((_command, args) => invoke<unknown>("get_message_page", args), target, action, latest);
       if (result && latest()) nativeOwnMessages = { ...nativeOwnMessages, [action]: result };
-    } catch {
+    } catch (failure) {
       if (latest()) {
+        // This viewport-only poll has no evidence the displayed revision changed.
+        // Keep it readable through contention; a receipt invalidation still clears it.
+        const busy = isNativeHistoryBusy(failure);
+        if (refreshTick && nativeOwnMessages[action]?.refreshPending && busy) return;
+        if (!busy) nativeChatPane?.dismissEchoAction(action);
         const next = { ...nativeOwnMessages };
         delete next[action];
         nativeOwnMessages = next;
@@ -7591,7 +7971,7 @@
       && activeServerId === server && cur?.active === channel && cur.context === context;
     nativeOwnLoading = true;
     try {
-      await selectNativeOwnMessage({ server, channel, context }, action, current);
+      await selectNativeOwnMessage({ server, channel, context }, action, current, true);
     } finally {
       if (revision === nativeHistoryRevision) nativeOwnLoading = false;
     }
@@ -7860,16 +8240,25 @@
       nativeArchiveReading = false;
     }
   }
-  async function sendNativeText(text:string,server:number,channel:string):Promise<SendOutcome> {
+  async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {
     const selected=cur;if(selected?.backend!=="text-v2" || !selected.context || nativeConversationRemoved(server, selected.context))return "refused";
-    const session=uiStateLoadGeneration,context=selected.context,operation=++pendingSendNonce;
+    const session=uiStateLoadGeneration,context=selected.context;
+    const queueOnly = sending || nativeRetryGeneration !== null;
+    const operation = queueOnly ? null : ++pendingSendNonce;
+    const seal = queueOnly ? Symbol() : null;
+    if (seal) nativeQueueSeal = seal;
     const replyTo=replyingTo || null;
+    const view = viewGeneration;
+    let saved: SavedCreateAtView | undefined;
+    let queued = false;
     const retireDraft=nativeDraftRetirement(server,channel,context,text,replyTo);
-    sending=true;
+    if (!queueOnly) sending=true;
     try {
-      const result=await nativeTextDriver(session,retireDraft).send(server,channel,context,text,replyTo);
+      const result=await nativeTextDriver(session,{draft:retireDraft,manual,queueOnly}).send(server,channel,context,text,replyTo);
       if(!result)return "uncertain";
+      queued = result.disposition === "queued";
       if(result.disposition!=="saved-local")return "uncertain";
+      saved = {server, channel, context, view, action: result.action, ordinal: result.ordinal};
       return "sent"; // press outcome only; UI status remains Saved here
     }catch(failure){
       if(!locked && session===uiStateLoadGeneration && activeServerId===server && cur?.context===context && cur.active===channel) {
@@ -7880,7 +8269,15 @@
       return "uncertain";
     }
     finally{
-      if(pendingSendNonce===operation){sending=false;if(!locked && session===uiStateLoadGeneration)await refreshNativeHistory();}
+      if (seal && nativeQueueSeal === seal) nativeQueueSeal = null;
+      if (pendingSendNonce === operation) {
+        sending = false;
+        // A queued first attempt has changed no history. The active reader or
+        // write will finish this view. A newly selected view still needs its read.
+        const sameView = view === viewGeneration && server === activeServerId && channel === cur?.active && context === cur?.context;
+        if (!locked && session === uiStateLoadGeneration && (!queued || !sameView))
+          await refreshNativeHistory(false, true, false, saved);
+      }
     }
   }
 
@@ -8466,7 +8863,12 @@
     cancelKeptTransfer();
   }
 
-  function clearServerView() {
+  function clearServerView(keepNativeProfile = false) {
+    if (keepNativeProfile) {
+      closeNativeProfileCard();
+      profileSaveEpoch++;
+      nativeProfileSaving = false;
+    } else resetNativeProfiles();
     leaveConfirm = null;
     // Inline edit plaintext belongs to this view. Lock/switch/removal must drop it
     // and invalidate old admission callbacks, including after a failed first seal.
@@ -8595,6 +8997,12 @@
     if (windowCloseInFlight) return false;
     if ((!route.current() || studioHasWork?.()) && !(await route.scope())) return false;
     if (!route.current() || windowCloseInFlight) return false;
+    const s = servers.find((x) => x.id === id);
+    // Selecting the current native rail entry also leads to Chat. Its draft
+    // keeps the same scope; the refreshed roster must still match its admission.
+    const keepNativeProfile = id === activeServerId && s?.backend === "text-v2"
+      && !!s.context && !nativeConversationRemoved(id, s.context)
+      && nativeProfileDraftScope.startsWith(`${id}:${s.context}:`);
     saveDraftFor(chanKey()); // stash the current channel's draft before switching servers
     const gen = beginViewSwitch(); // everything still in flight for the old group is now stale
     activeServerId = id;
@@ -8602,11 +9010,11 @@
     spaceOpen = false; // navigating anywhere leaves the orbit view behind
     // Drop the previous group's plaintext render artifacts, window anchors and every collection
     // the panes render, synchronously, before the scope of trust changes.
-    clearServerView();
+    clearServerView(keepNativeProfile);
     groupLoading = true;
     messagesLoading = true;
-    const s = servers.find((x) => x.id === id);
     if(s?.backend==="text-v2") {
+      if (s.context) void loadNativeSoundPreferences(id, s.context, gen);
       nativeChatDiagnostic="";
       nativeSettingsContext=null;
       dmHome=s.isDm;showNewDm=false;showAddFriend=false;notice="";
@@ -8712,8 +9120,10 @@
 
   // Populate the Profile tab's editor from this member's own saved profile (so the tab shows
   // current values for the server you just switched to).
-  function syncProfileEditor() {
-    const me = profiles[myFp];
+  function syncProfileEditor(keepImageSelection = false) {
+    if (!keepImageSelection) resetImageSelections();
+    const native = cur?.backend === "text-v2";
+    const me = native ? nativeProfileBaseline : profiles[myFp];
     if (me) {
       pName = me.name || pName;
       pColor = me.color || pColor;
@@ -8732,6 +9142,9 @@
       if (bg && !BUBBLE_PRESETS.some((b) => b.value === frame.surface)) {
         pBubA = bg[1];
         pBubB = bg[2];
+      } else if (native) {
+        pBubA = "#41295a";
+        pBubB = "#1a2980";
       }
     }
   }
@@ -8808,6 +9221,15 @@
     if (!owns || !current()) return;
     const { [id]: _removedTrust, ...remainingTrust } = fileTrustPolicies;
     fileTrustPolicies = remainingTrust;
+    if (expectedContext) {
+      // Use the departed admission even if another row now owns the numeric ID. This also
+      // frees large custom tone files for groups that will never appear in this vault again.
+      void forgetNativeServerSounds(expectedContext);
+    }
+    if (expectedContext && nativeLocalLabels[expectedContext]) {
+      const { [expectedContext]: forgotten, ...remaining } = nativeLocalLabels;
+      nativeLocalLabels = remaining;
+    }
     serverGone(id, true); // first, so the continuity saved next no longer carries its Studio work
     void saveUiStateImmediately();
     toast(
@@ -9196,7 +9618,7 @@
   function chatCoveredByOverlay(): boolean {
     return (
       showSettings || showServerSettings || showFeedback || showQuickSwitch || showLinkDevice ||
-      showAdd || !!lightbox
+      showAdd || !!lightbox || !!nativeCardAdmission
     );
   }
   function chatSurfaceState(atBottom: boolean) {
@@ -10661,7 +11083,7 @@
   /// is never the test; the gate's own `mustLeave` is, for callers arriving with a route that has
   /// already left (review of 13792739, P1: re-checking "has work" looped forever without yielding).
   function switchView(v: Tab, route: StudioRoute = studioExit.begin(), released = false) {
-    if (chatBackend === "text-v2" && v !== "chat" && ((v !== "wiki" && v !== "events" && v !== "status" && v !== "files" && v !== "downloads" && v !== "studio") || nativeSelectedRemoved)) return;
+    if (chatBackend === "text-v2" && v !== "chat" && ((v !== "wiki" && v !== "events" && v !== "status" && v !== "files" && v !== "downloads" && v !== "studio" && v !== "profile") || nativeSelectedRemoved)) return;
     if (windowCloseInFlight || !route.current()) return;
     if (!released && view === "studio" && v !== "studio" && studioExit.mustLeave()) {
       void route.leave().then((ok) => { if (ok) switchView(v, route, true); }); return;
@@ -10710,6 +11132,7 @@
     const im = target?.closest("img.embed-image") as HTMLImageElement | null;
     if (im && !im.closest("a[href],[data-wikilink]")) {
       e.preventDefault();
+      if (nativeProfileDialog?.contains(im)) closeNativeProfileCard();
       openLightbox(im);
       return;
     }
@@ -10721,6 +11144,11 @@
       e.preventDefault();
       toast("Open the item's server first to follow its links", "info", 4000);
       return;
+    }
+    // Workspace references navigate or open another surface. Dismiss the
+    // top-layer profile first so the destination is immediately interactive.
+    if (nativeProfileDialog?.contains(target) && target?.closest("[data-wikilink],[data-file-cid],[data-event-id],[data-status-id]")) {
+      closeNativeProfileCard();
     }
     const el = target?.closest("[data-wikilink]") as HTMLElement | null;
     if (el) {
@@ -11222,6 +11650,7 @@
     if (items.length === 0) return;
     e.preventDefault();
     e.stopPropagation();
+    if (e.target instanceof Node && nativeProfileDialog?.contains(e.target)) closeNativeProfileCard();
     menuSub = -1;
     menuReactOpen = false;
     menuTypeahead = "";
@@ -12967,31 +13396,44 @@
     return btoa(s);
   }
 
+  const imageSelections = {avatar:0, banner:0};
+  function resetImageSelections() { imageSelections.avatar++; imageSelections.banner++; }
+  function profileImageScope(field: "avatar" | "banner") {
+    const selection = ++imageSelections[field];
+    const server = activeServerId, generation = viewGeneration, context = cur?.context;
+    const scope = nativeProfileDraftScope;
+    // A native rail click refreshes history in a new view generation even when
+    // the draft keeps the same admission. Follow the draft across that refresh.
+    return () => imageSelections[field] === selection && cur?.context === context
+      && (scope ? !locked && !uiSessionRetired && activeServerId === server && !nativeSelectedRemoved
+        && nativeProfileDraftScope === scope && (!nativeProfileSubject || nativeProfileSubject === scope)
+        : unlockedViewCurrent(generation, server));
+  }
+
   async function loadAvatar(fileList: FileList | null) {
-    const file = fileList?.[0];
+    const file = fileList?.[0], current = profileImageScope("avatar");
     if (!file) return;
     try {
       // Animated formats are kept byte-for-byte when they fit the backend's 64KiB cap:
       // the canvas path would freeze them to one JPEG frame. Everything else gets the
       // usual 128px-square normalization.
-      if ((file.type === "image/gif" || file.type === "image/webp") && file.size <= 64 * 1024) {
-        pAvatar = await fileToRawB64(file);
-      } else {
-        pAvatar = await fileToSquareJpegB64(file, 128);
-      }
+      const avatar = (file.type === "image/gif" || file.type === "image/webp") && file.size <= 64 * 1024
+        ? await fileToRawB64(file) : await fileToSquareJpegB64(file, 128);
+      if (current()) pAvatar = avatar;
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     }
   }
 
   // Downscale an image file to a wide banner JPEG (max 640px wide, aspect kept), raw base64.
   // Animated GIF/WebP under the backend's 256KiB banner cap ride byte-for-byte instead.
   async function loadBanner(fileList: FileList | null) {
-    const file = fileList?.[0];
+    const file = fileList?.[0], current = profileImageScope("banner");
     if (!file) return;
     try {
       if ((file.type === "image/gif" || file.type === "image/webp") && file.size <= 256 * 1024) {
-        pBanner = await fileToRawB64(file);
+        const banner = await fileToRawB64(file);
+        if (current()) pBanner = banner;
         return;
       }
       const url = URL.createObjectURL(file);
@@ -13002,8 +13444,10 @@
           img.onerror = () => reject(new Error("could not load image"));
           img.src = url;
         });
-        const w = Math.min(640, img.width);
-        const h = Math.max(1, Math.round((img.height / img.width) * w));
+        if (!current()) return;
+        const scale = Math.min(1, 640 / img.width, 2048 / img.height);
+        const w = Math.max(1, Math.round(img.width * scale));
+        const h = Math.max(1, Math.round(img.height * scale));
         const canvas = document.createElement("canvas");
         canvas.width = w;
         canvas.height = h;
@@ -13013,12 +13457,37 @@
         URL.revokeObjectURL(url);
       }
     } catch (err) {
-      error = String(err);
+      if (current()) error = String(err);
     }
   }
 
   async function saveProfile() {
     if (activeServerId === null) return;
+    if (cur?.backend === "text-v2") {
+      const self = nativeSettingsSelf, server = activeServerId, expectedContext = cur.context, generation = viewGeneration;
+      if (!expectedContext || !self || !nativeOwnProfileReady || nativeProfileSaving || nativeSelectedRemoved) return;
+      const scope = nativeProfileDraftScope;
+      const epoch = ++profileSaveEpoch;
+      const current = () => profileSaveEpoch === epoch && unlockedViewCurrent(generation, server)
+        && cur?.context === expectedContext && !nativeSelectedRemoved && nativeProfileDraftScope === scope
+        && (!nativeProfileSubject || nativeProfileSubject === scope);
+      const profile = {name:pName.trim() || nativeProfileBaseline.name, color:pColor, font:pFont, effect:pEffect,
+        description:pDescription.trim(), bubble:pBubble, avatar:pAvatar, banner:pBanner};
+      nativeProfileSaving = true;
+      try {
+        const row = await retryWorkspaceRequest(current, () => invoke<MemberProfile>("set_native_server_profile", {server,expectedContext,profile}));
+        if (current() && memberProfile(row, self, nativeSettingsRoster?.ownSigner ?? "")) {
+          nativeProfiles = {...nativeProfiles,[self.admission]:row};
+          if (pName.trim() === "" || pName.trim() === profile.name) pName = row.profile.name;
+        }
+      } catch (failure) {
+        if (current()) toast(String(failure).includes("shorter profile")
+          ? "Choose smaller images or shorten your profile." : "Couldn’t save your server profile.", "err");
+      } finally {
+        if (profileSaveEpoch === epoch) { nativeProfileSaving = false; profileNotice++; }
+      }
+      return;
+    }
     const prevName = myName; // my name before this edit, to detect a rail that was tracking it
     const newName = pName.trim() || displayName;
     try {
@@ -13094,12 +13563,15 @@
   ) {
     const file = files?.[0];
     if (!file) return;
+    const server = activeServerId, context = cur?.context, generation = viewGeneration;
+    const current = () => scope === "global" || (server !== null && unlockedViewCurrent(generation, server) && cur?.context === context);
     const mime = customToneMime(file.type, file.name);
     // Reject obvious type/size failures before asking the decoder to touch the bytes.
     const earlyError = customToneError(mime, file.size, 1);
     if (earlyError) { toast(earlyError, "err", 4500); return; }
     try {
       const duration = await customToneDuration(file);
+      if (!current()) return;
       const validationError = customToneError(mime, file.size, duration);
       if (validationError || !mime) {
         toast(validationError ?? "Unsupported audio file", "err", 4500);
@@ -13110,6 +13582,7 @@
         mime,
         dataUrl: `data:${mime};base64,${await readBase64(file)}`,
       };
+      if (!current()) return;
       if (scope === "global") {
         globalSoundPrefs[kind].custom = stored;
         globalSoundPrefs[kind].tone = "custom";
@@ -13117,11 +13590,11 @@
       } else {
         serverSoundPrefs[kind].custom = stored;
         serverSoundPrefs[kind].tone = "custom";
-        saveServerSoundPrefs();
+        if (!saveServerSoundPrefs()) return;
       }
       toast(`${SOUND_LABELS[kind].title} tone set to ${stored.name}`, "ok", 2600);
     } catch (e) {
-      toast(`Could not import tone: ${String(e)}`, "err", 4500);
+      if (current()) toast(`Could not import tone: ${String(e)}`, "err", 4500);
     }
   }
 
@@ -23081,13 +23554,14 @@
 
   // Resolves to what the press came to (`SendOutcome`), for "post now" to report; every other
   // caller ignores it.
-  async function send(): Promise<SendOutcome> {
-    if(cur?.backend==="text-v2" && (busy || nativeRetryGeneration===uiStateLoadGeneration))return "refused";
+  async function send(manual = false): Promise<SendOutcome> {
+    const native = cur?.backend === "text-v2";
+    if (native && (manual ? nativeManualSendBusy() : busy || sending || nativeQueueSeal !== null || nativeRetryGeneration !== null)) return "refused";
     const text = draft.trim();
-    if (!text || !cur?.active || activeServerId === null || sending || retryingPendingSends || locked || !uiStateReady || windowCloseInFlight || pendingSendResolution !== null || pendingManagerOpen) return "refused";
+    if (!text || !cur?.active || activeServerId === null || (!native && sending) || retryingPendingSends || locked || !uiStateReady || windowCloseInFlight || pendingSendResolution !== null || pendingManagerOpen) return "refused";
     const server = activeServerId;
     const channel = cur.active;
-    if(cur.backend==="text-v2")return sendNativeText(text,server,channel);
+    if(cur.backend==="text-v2")return sendNativeText(text,server,channel,manual);
     const session = uiStateLoadGeneration;
     const sessionCurrent = () => !locked && !windowCloseInFlight && session === uiStateLoadGeneration;
     const reply_to = replyingTo;
@@ -24574,12 +25048,13 @@
         /* locked, or an older backend: the tracker falls back to its first sighting */
       });
     const subs: Promise<UnlistenFn>[] = [
-      tauriListen<{server:number;context:string;document:"wiki"|"announcements"|"events"|"files"}>("chat-v2-workspace-document",({payload})=>{
+      tauriListen<{server:number;context:string;document:"wiki"|"announcements"|"events"|"files"|"profiles"}>("chat-v2-workspace-document",({payload})=>{
         if(!locked && uiStateReady && activeServerId===payload.server && cur?.backend==="text-v2" &&
             !!cur.context && cur.context===payload.context && !nativeSelectedRemoved){
           const visible = () => !inboxView && !spaceOpen && !locked && !nativeSelectedRemoved &&
             activeServerId === payload.server && cur?.context === payload.context;
           switch (payload.document) {
+            case "profiles": profileNotice++; break;
             case "wiki":
               nativeWikiVersion++;
               remoteWikiDirty = true;
@@ -24600,6 +25075,7 @@
           }
         }
       }),
+      tauriListen<unknown>("chat-v2-live-create", ({ payload }) => notifyNativeCreate(payload)),
       tauriListen<unknown>("chat-v2-received", ({ payload }) => void refreshNativeReceived(payload)),
       tauriListen<unknown>("chat-v2-membership", ({ payload }) => receiveNativeMembership(payload)),
       appWindow.onResized(() => syncMaximized()),
@@ -25113,6 +25589,15 @@
     // Global keyboard shortcuts: Escape closes the top-most overlay/menu; Ctrl/Cmd+1–5 switch
     // tabs; Ctrl/Cmd+K opens the quick switcher.
     const onKey = (e: KeyboardEvent) => {
+      // Native modality blocks background focus and clicks. This window
+      // listener still receives keys from inside the dialog.
+      if (nativeProfileDialog?.open) {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === "l") {
+          e.preventDefault();
+          lockScreen();
+        }
+        return;
+      }
       // First, before any other binding can claim it: while the settings page is waiting for a
       // key to bind, the next press IS the answer and must reach nothing else.
       if (pttCapturing) {
@@ -25360,7 +25845,7 @@
       e.preventDefault();
       // The pre-upload video editor is modal: a thumb button must not navigate out from under it
       // (which would close it and discard the edit).
-      if (videoEditor) return;
+      if (videoEditor || nativeProfileDialog?.open) return;
       if (e.button === 3) navBack();
       else navForward();
     };
@@ -25415,6 +25900,7 @@
       if (changed) voiceRooms = next;
     }, 4000);
     return () => {
+      nativeLiveAlerts.dispose();
       retireUiSessionOnUnmount();
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", onFallbackContext);
@@ -25863,7 +26349,7 @@
           <input type="file" accept="image/*" onchange={(e) => { const t = e.currentTarget; void loadAvatar(t.files).then(() => (t.value = "")); }} />
         </label>
         {#if pAvatar}
-          <button type="button" class="ghost small" onclick={() => (pAvatar = "")}>Remove</button>
+          <button type="button" class="ghost small" onclick={() => {imageSelections.avatar++; pAvatar = "";}}>Remove</button>
         {/if}
       </div>
       <span class="muted small">A GIF or WebP under 64KiB keeps its animation; anything else becomes a 128px square.</span>
@@ -25879,7 +26365,7 @@
           <input type="file" accept="image/*" onchange={(e) => { const t = e.currentTarget; void loadBanner(t.files).then(() => (t.value = "")); }} />
         </label>
         {#if pBanner}
-          <button type="button" class="ghost small" onclick={() => (pBanner = "")}>Remove</button>
+          <button type="button" class="ghost small" onclick={() => {imageSelections.banner++; pBanner = "";}}>Remove</button>
         {/if}
       </div>
       <span class="muted small">Tops your profile card. A small animated GIF or WebP stays animated.</span>
@@ -26407,12 +26893,13 @@
     {/if}
     <div class="psave">
       <span class="status">
-        {#if profileDirty.any}<span class="dirty" aria-hidden="true"></span>Unsaved changes in {dirtyTabLabels()}
+        {#if cur?.backend === "text-v2" && !nativeOwnProfile && !profileDirty.any}Visible to members of {cur.name} when saved
+        {:else if profileDirty.any}<span class="dirty" aria-hidden="true"></span>Unsaved changes in {dirtyTabLabels()}
         {:else if cur && !cur.isDm}Saved on {cur.name}
         {:else}Nothing to save yet{/if}
       </span>
       <button type="button" class="ghost small" disabled={!profileDirty.any} onclick={discardProfileDraft}>Discard</button>
-      <button type="button" class="primary" disabled={activeServerId === null} onclick={saveProfile}>Save profile</button>
+      <button type="button" class="primary" disabled={activeServerId === null || (cur?.backend === "text-v2" && (!nativeOwnProfileReady || nativeProfileSaving))} onclick={saveProfile}>{nativeProfileSaving ? "Saving…" : "Save profile"}</button>
     </div>
   </div>
 {/snippet}
@@ -28540,12 +29027,91 @@
   {/if}
 {/snippet}
 
+{#snippet nativeRemovalButtons(admission: string)}
+  {#if confirmNativeRemoval === admission}
+    <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(admission)}>Confirm removal</button>
+    <button type="button" class="ghost small" onclick={() => (confirmNativeRemoval = "")}>Cancel</button>
+  {:else}
+    <button type="button" class="ghost small" disabled={!!removingNativeAdmission} onclick={() => (confirmNativeRemoval = admission)}>Remove</button>
+  {/if}
+{/snippet}
+
+{#snippet serverNotificationSettings()}
+  <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // NOTIFICATIONS</div>
+  <h1>Notifications</h1>
+  <section class="set-section">
+    <h3>Sound overrides</h3>
+    <p class="muted small">Inherit follows Settings → Notifications. “On” or “Off” overrides that category for this server; the device-wide master switch can still silence everything.</p>
+    <div class="sound-settings-list">
+      {#each NOTIFICATION_SOUND_KINDS.filter(kind => cur?.backend !== "text-v2" || kind !== "news") as kind (kind)}
+        {@const pref = serverSoundPrefs[kind]}
+        {@const effective = soundPolicy(kind, activeServerId)}
+        <article class="sound-setting-row">
+          <div class="sound-setting-head">
+            <div><strong>{SOUND_LABELS[kind].title}</strong><span>{SOUND_LABELS[kind].detail}</span></div>
+            <span class="sound-effective" class:on={effective.enabled}>{effective.enabled ? "Enabled" : "Disabled"} · {effective.source}</span>
+          </div>
+          <div class="sound-setting-controls">
+            <label>
+              <span>Enabled</span>
+              <select value={pref.enabled} onchange={(e) => setServerSoundEnabled(kind, e.currentTarget.value as SoundOverride)}>
+                <option value="inherit">Inherit global</option>
+                <option value="on">On for this server</option>
+                <option value="off">Off for this server</option>
+              </select>
+            </label>
+            <label>
+              <span>Tone</span>
+              <select value={pref.tone} onchange={(e) => setServerToneMode(kind, e.currentTarget.value as ToneOverride)}>
+                <option value="inherit">Inherit global</option>
+                <option value="default">Built-in chime</option>
+                <option value="crunch">Paper scrunch</option>
+                <option value="custom" disabled={!pref.custom}>Custom{pref.custom ? ` · ${pref.custom.name}` : ""}</option>
+              </select>
+            </label>
+            <button type="button" class="ghost small" disabled={!effective.enabled} onclick={() => playConfiguredSound(kind, activeServerId)}>Test</button>
+            <label class="ghost small sound-file">
+              {pref.custom ? "Replace custom…" : "Choose custom…"}
+              <input type="file" accept="audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4,audio/aac,audio/flac,.mp3,.wav,.ogg,.webm,.m4a,.aac,.flac" onchange={(e) => { const input = e.currentTarget; void importCustomTone("server", kind, input.files).finally(() => (input.value = "")); }} />
+            </label>
+            {#if pref.custom}
+              <button type="button" class="ghost small" onclick={() => removeCustomTone("server", kind)}>Remove custom</button>
+            {/if}
+          </div>
+        </article>
+      {/each}
+    </div>
+  </section>
+  {#if cur?.backend !== "text-v2"}
+    <section class="set-section">
+      <h3>Voice calls</h3>
+      <label class="toggle">
+        <input type="checkbox" checked={acceptCallsHere} onchange={toggleAcceptCalls} />
+        <span>Notify me when a voice room becomes active on this server</span>
+      </label>
+      <p class="muted small">The voice banner uses the effective Mentions &amp; replies tone. Turning this off suppresses the banner and its sound.</p>
+    </section>
+  {/if}
+  <section class="set-section">
+    <button type="button" class="ghost small" onclick={() => { closeServerSettings(); openSettings("notifications"); }}>Open global sound defaults</button>
+  </section>
+{/snippet}
+
+{#snippet nativeFrameLayers(p: ServerProfile | undefined)}
+  {#if CHAT_MESSAGE_FRAMES_ENABLED && p?.bubble}{@render frameLayers(parseMessageFrame(p.bubble))}{/if}
+{/snippet}
+{#snippet nativeFace(p: ServerProfile | undefined, name:string)}
+  {#if p?.avatar}<img class="avatar" src={imgSrc(p.avatar)} alt="" />{:else}<span class="avatar fallback">{monogram(name)}</span>{/if}
+{/snippet}
+{#snippet nativeName(p: ServerProfile | undefined, name:string)}
+  {#if p}{@render styledName(p.name,p.color,p.font,p.effect)}{:else}{name}{/if}
+{/snippet}
 <!-- Your identity on this server, pinned to the sidebar's bottom edge → opens the profile editor. -->
 {#snippet youPanel()}
-  {#if cur?.backend === "text-v2" && cur.displayName}
-    <button type="button" class="you-panel" title="Personal settings" onclick={() => openSettings()}>
-      <span class="avatar fallback">{monogram(cur.displayName)}</span>
-      <span class="who"><span class="nm">{cur.displayName}</span><span class="st">You</span></span>
+  {#if cur?.backend === "text-v2"}
+    <button type="button" class="you-panel" title="Edit your profile on this server" disabled={nativeSelectedRemoved} onclick={() => switchView("profile")}>
+      {@render nativeFace(nativeOwnProfile, nativeSidebarName)}
+      <span class="who"><span class="nm">{@render nativeName(nativeOwnProfile,nativeSidebarName)}</span><span class="st">You</span></span>
       <span class="you-edit">☰</span>
     </button>
   {:else if myFp}
@@ -30102,12 +30668,23 @@
             <span class="chan-title"><span class="ch-hash">#</span>{activeName()}</span>
           </h2>
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
-            <NativeSavedChat rows={nativeOriginals} own={nativeOwnMessages}
+            <NativeSavedChat bind:this={nativeChatPane} rows={nativeOriginals} own={nativeOwnMessages}
               roster={nativeSettingsRoster?.context === cur.context ? nativeSettingsRoster?.members : undefined}
               inboxJump={nativeInboxJump}
-              composerBusy={busy || sending || nativeRetryGeneration !== null}
-              author={cur.displayName || "You"} channel={activeName()} formatTime={fmtTime}
-              mentionName={mentionName(cur.displayName ?? "")} openLink={url => {
+              composerBusy={nativeManualSendBusy()}
+              profileFor={nativeChatProfile} face={nativeFace} displayAuthor={nativeName}
+              frameFor={(p, own, arriving) => {
+                const bubble = visibleMessageFrameStyle(p?.bubble, appearance.flat, own, CHAT_MESSAGE_FRAMES_ENABLED);
+                const motion = visibleMessageFrameMotion(p?.bubble, arriving, appearance.messageMotion === "off" || fxMotionOff);
+                return {bubble, motion, style:[bubble,messageFrameArrivalStyle(p?.bubble)].filter(Boolean).join(";")};
+              }}
+              layers={nativeFrameLayers}
+              openAuthor={(own, admission, signer) => {
+                if (own && nativeSettingsSelf) nativeCardAdmission = nativeSettingsSelf.admission;
+                else if (admission && nativeChatProfile(false,admission,signer)) nativeCardAdmission = admission;
+              }}
+              author={nativeProfileBaseline.name} channel={activeName()} formatTime={fmtTime}
+              mentionName={nativeMentions} openLink={url => {
                 void invoke("open_external_url", { url }).catch(() => toast("Couldn’t open that link", "err"));
               }}
               openFile={async cid => {
@@ -30121,7 +30698,7 @@
               }}
               diagnostic={nativeChatDiagnostic}
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
-              pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).length}
+              pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
               readEarlier={async () => {
                 if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, true, true);
@@ -30133,7 +30710,7 @@
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
               {archive} readArchive={refreshNativeArchive}
-              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send();}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
+              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />
           {/key}
@@ -31607,10 +32184,14 @@
         {:else if view === "profile"}
           <h2>Your profile</h2>
           <div class="profile-workspace">
+            {#if cur?.backend === "text-v2" && (!nativeOwnProfileReady || !nativeSettingsSelf)}
+              <p class="muted" role="status">Loading your server profile…</p>
+            {:else}
             {@render profileEditor()}
             <aside class="stx-prev profile-surface-preview">
               {@render profilePreview()}
             </aside>
+            {/if}
           </div>
         {:else if view === "studio"}
           {#if StudioSurface}
@@ -32012,22 +32593,18 @@
             {/if}
             <ul>
               {#each snapshot.members as member (member.admission)}
-                {@const memberName = member.you && cur.displayName ? cur.displayName : member.fingerprint}
+                {@const profile = memberProfile(nativeProfiles[member.admission],member)}
+                {@const memberName = profile?.name || (member.you && cur.displayName ? cur.displayName : member.fingerprint)}
                 <li class="member-row" class:is-you={member.you}>
-                  <span class="member-link" title={member.identity}>
+                  <button type="button" class="member-link" title={member.identity} onclick={() => nativeCardAdmission = member.admission}>
                     <span class="member-face" class:is-you={member.you}>
-                      <span class="avatar fallback">{monogram(memberName)}</span>
+                      {@render nativeFace(profile, memberName)}
                       {#if member.founder}<span class="role-crown owner" title="Founder">{@render icoCrown()}</span>{/if}
                     </span>
-                    <span class="member-name">{memberName}{member.you ? " (you)" : ""}</span>
-                  </span>
-                  {#if snapshot.canRemove && !member.founder}
-                    {#if confirmNativeRemoval === member.admission}
-                      <button type="button" class="danger-btn small" disabled={!!removingNativeAdmission} onclick={() => void removeNativeMember(member.admission)}>Confirm removal</button>
-                      <button type="button" class="ghost small" onclick={() => (confirmNativeRemoval = "")}>Cancel</button>
-                    {:else}
-                      <button type="button" class="ghost small" disabled={!!removingNativeAdmission} onclick={() => (confirmNativeRemoval = member.admission)}>Remove</button>
-                    {/if}
+                    <span class="member-name">{@render nativeName(profile,memberName)}{member.you ? " (you)" : ""}</span>
+                  </button>
+                  {#if snapshot.canRemove && !member.founder && !member.you}
+                    {@render nativeRemovalButtons(member.admission)}
                   {/if}
                 </li>
               {/each}
@@ -32884,6 +33461,25 @@
       </div>
     {/if}
 
+    {#if nativeCardAdmission && nativeSettingsRoster}
+      {@const member = nativeSettingsRoster.members.find(m => m.admission === nativeCardAdmission)}
+      {#if member}
+        {@const p = memberProfile(nativeProfiles[member.admission],member)}
+        {@const name = p?.name || (member.you ? nativeProfileBaseline.name : member.fingerprint)}
+        <dialog class="overlay-card profile-card native-profile-dialog" aria-label="Server profile" aria-modal="true"
+          bind:this={nativeProfileDialog} use:showNativeProfileCard use:dismissOnBackdrop={closeNativeProfileCard}
+          onkeydown={keepProfileFocus} oncancel={(event) => { event.preventDefault(); closeNativeProfileCard(); }}>
+          <header class="overlay-head"><h2>Profile</h2><button type="button" class="ghost" aria-label="Close profile" onclick={closeNativeProfileCard}>✕</button></header>
+          <div class="overlay-body">
+            {#if p?.banner}<img class="pc-banner" src={imgSrc(p.banner)} alt="" />{/if}
+            <div class="pc-top">{@render nativeFace(p,name)}<div class="pc-id"><div class="pc-name">{@render nativeName(p,name)}</div>
+              <span class="muted small">{member.founder ? "Founder" : "Member"} · {member.fingerprint}</span></div></div>
+            {#if p?.description}<p class="pc-desc" use:richClicks>{@html renderMessage(p.description, "")}</p>{:else}<p class="muted small">No description yet.</p>{/if}
+            {#if member.you}<button type="button" onclick={() => {closeNativeProfileCard(); switchView("profile");}}>Edit your profile</button>{/if}
+          </div>
+        </dialog>
+      {/if}
+    {/if}
     {#if profileCard}
       {@const fp = profileCard}
       {@const p = profiles[fp]}
@@ -33465,12 +34061,18 @@
             {:else if settingsPage === "profile"}
               <div class="stx-crumb">SETTINGS // ACCOUNT // MY PROFILE</div>
               <h1>My Profile</h1>
-              {#if cur && !cur.isDm}
-                <p class="muted small">Editing your identity on <strong>{cur.name}</strong>: profiles are per server, by design. Other servers never see this one.</p>
+              {#if chatBackend === "text-v2"}
+                {#if cur?.context && cur.admissionNames && !nativeSelectedRemoved && uiStateReady}
+                  <section class="set-section"><button onclick={() => { showSettings = false; switchView("profile"); }}>Edit your profile on {cur.name}</button></section>
+                {:else}<p class="muted small">Open a server to edit your display name.</p>{/if}
               {:else}
-                <p class="muted small">Open a server to edit the profile you use there: profiles are per server, by design.</p>
+                {#if cur && !cur.isDm}
+                  <p class="muted small">Editing your identity on <strong>{cur.name}</strong>: profiles are per server, by design. Other servers never see this one.</p>
+                {:else}
+                  <p class="muted small">Open a server to edit the profile you use there: profiles are per server, by design.</p>
+                {/if}
+                {@render profileEditor()}
               {/if}
-              {@render profileEditor()}
             {:else if settingsPage === "devices"}
               <div class="stx-crumb">SETTINGS // ACCOUNT // DEVICES</div>
               <h1>Devices</h1>
@@ -33996,7 +34598,7 @@
                   <input type="checkbox" checked={soundOn} onchange={toggleSound} />
                   <span>Play app sounds on this device</span>
                 </label>
-                <p class="muted small">This master switch silences notification tones and Server Space effects. Each server can inherit or override the three notification categories below.</p>
+                <p class="muted small">This master switch silences notification tones and Server Space effects. Each server can inherit or override its supported notification categories.</p>
               </section>
               <section class="set-section">
                 <h3>Notification tones</h3>
@@ -34038,11 +34640,11 @@
                 <h3>Current server</h3>
                 {#if activeServerId !== null && cur}
                   <div class="sound-effective-list">
-                    {#each NOTIFICATION_SOUND_KINDS as kind (kind)}
+                    {#each NOTIFICATION_SOUND_KINDS.filter(kind => cur?.backend !== "text-v2" || kind !== "news") as kind (kind)}
                       {@const effective = soundPolicy(kind, activeServerId)}
                       <span><b>{SOUND_LABELS[kind].title}</b><i class:on={effective.enabled}>{effective.enabled ? "enabled" : "disabled"}</i><small>{effective.source}</small></span>
                     {/each}
-                    <span><b>Voice-call banner</b><i class:on={acceptCallsHere}>{acceptCallsHere ? "enabled" : "disabled"}</i><small>server setting</small></span>
+                    {#if cur.backend !== "text-v2"}<span><b>Voice-call banner</b><i class:on={acceptCallsHere}>{acceptCallsHere ? "enabled" : "disabled"}</i><small>server setting</small></span>{/if}
                   </div>
                   <button type="button" class="ghost small" onclick={() => { showSettings = false; openServerSettings(null, "notifications"); }}>Open {cur.name} overrides</button>
                 {:else}
@@ -34482,7 +35084,7 @@
               </div>
               <p class="muted small stx-pnote">Updates as you tweak: theme, accent, text size, clock.</p>
             </aside>
-          {:else if settingsPage === "profile"}
+          {:else if settingsPage === "profile" && chatBackend !== "text-v2"}
             <aside class="stx-prev">
               {@render profilePreview()}
             </aside>
@@ -34560,7 +35162,14 @@
           <div class="stx-content">
             {#if native}
               {#if cur?.context === nativeSettingsContext && !nativeSelectedRemoved}
-                {#if serverSettingsPage === "invites"}
+                {#if serverSettingsPage === "notifications"}
+                  {#if cur?.context && nativeSoundKeys[cur.context]}
+                    {@render serverNotificationSettings()}
+                  {:else}
+                    <h1>Notifications</h1>
+                    <p class="muted small" role="status">{nativeSoundLoadError || "Loading sound preferences…"}</p>
+                  {/if}
+                {:else if serverSettingsPage === "invites"}
                   <h1>Invites</h1>
                   {#if nativeSettingsSelf?.founder}
                     <section class="set-section">
@@ -34582,6 +35191,9 @@
                           <li class="member-row">
                             <span class="member-name">{member.you ? (cur?.displayName || member.fingerprint) + " (you)" : member.fingerprint}</span>
                             {#if member.founder}<span class="role-badge owner">Founder</span>{/if}
+                            {#if nativeSettingsRoster.canRemove && !member.founder && !member.you}
+                              {@render nativeRemovalButtons(member.admission)}
+                            {/if}
                           </li>
                         {/each}
                       </ul>
@@ -34597,7 +35209,17 @@
                   </section>
                 {:else}
                   <h1>Overview</h1>
-                  <section class="set-section"><h3>{cur?.name}</h3>
+                  {#if cur?.context && cur.admissionNames}
+                    {@const context = cur.context}
+                    <section class="set-section">
+                      <h3>Rename it for yourself</h3>
+                      <p class="muted small">Choose the server name shown on this device.</p>
+                      {#key context}
+                        <NativeLabelSetting fieldLabel="Your server label" current={cur.name} original={cur.admissionNames.server} save={(name) => saveNativeLabel(context, "server", name)} />
+                      {/key}
+                    </section>
+                  {/if}
+                  <section class="set-section"><h3>Diagnostics</h3>
                     <label class="toggle"><input type="checkbox" bind:checked={nativeChatDebug} /><span>Chat debug details</span></label>
                   </section>
                 {/if}
@@ -34679,62 +35301,7 @@
                 </section>
               {/if}
             {:else if serverSettingsPage === "notifications"}
-              <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // NOTIFICATIONS</div>
-              <h1>Notifications</h1>
-              <section class="set-section">
-                <h3>Sound overrides</h3>
-                <p class="muted small">Inherit follows Settings → Notifications. “On” or “Off” overrides that category for this server; the device-wide master switch can still silence everything.</p>
-                <div class="sound-settings-list">
-                  {#each NOTIFICATION_SOUND_KINDS as kind (kind)}
-                    {@const pref = serverSoundPrefs[kind]}
-                    {@const effective = soundPolicy(kind, activeServerId)}
-                    <article class="sound-setting-row">
-                      <div class="sound-setting-head">
-                        <div><strong>{SOUND_LABELS[kind].title}</strong><span>{SOUND_LABELS[kind].detail}</span></div>
-                        <span class="sound-effective" class:on={effective.enabled}>{effective.enabled ? "Enabled" : "Disabled"} · {effective.source}</span>
-                      </div>
-                      <div class="sound-setting-controls">
-                        <label>
-                          <span>Enabled</span>
-                          <select value={pref.enabled} onchange={(e) => setServerSoundEnabled(kind, e.currentTarget.value as SoundOverride)}>
-                            <option value="inherit">Inherit global</option>
-                            <option value="on">On for this server</option>
-                            <option value="off">Off for this server</option>
-                          </select>
-                        </label>
-                        <label>
-                          <span>Tone</span>
-                          <select value={pref.tone} onchange={(e) => setServerToneMode(kind, e.currentTarget.value as ToneOverride)}>
-                            <option value="inherit">Inherit global</option>
-                            <option value="default">Built-in chime</option>
-                            <option value="crunch">Paper scrunch</option>
-                            <option value="custom" disabled={!pref.custom}>Custom{pref.custom ? ` · ${pref.custom.name}` : ""}</option>
-                          </select>
-                        </label>
-                        <button type="button" class="ghost small" disabled={!effective.enabled} onclick={() => playConfiguredSound(kind, activeServerId)}>Test</button>
-                        <label class="ghost small sound-file">
-                          {pref.custom ? "Replace custom…" : "Choose custom…"}
-                          <input type="file" accept="audio/mpeg,audio/wav,audio/ogg,audio/webm,audio/mp4,audio/aac,audio/flac,.mp3,.wav,.ogg,.webm,.m4a,.aac,.flac" onchange={(e) => { const input = e.currentTarget; void importCustomTone("server", kind, input.files).finally(() => (input.value = "")); }} />
-                        </label>
-                        {#if pref.custom}
-                          <button type="button" class="ghost small" onclick={() => removeCustomTone("server", kind)}>Remove custom</button>
-                        {/if}
-                      </div>
-                    </article>
-                  {/each}
-                </div>
-              </section>
-              <section class="set-section">
-                <h3>Voice calls</h3>
-                <label class="toggle">
-                  <input type="checkbox" checked={acceptCallsHere} onchange={toggleAcceptCalls} />
-                  <span>Notify me when a voice room becomes active on this server</span>
-                </label>
-                <p class="muted small">The voice banner uses the effective Mentions &amp; replies tone. Turning this off suppresses the banner and its sound.</p>
-              </section>
-              <section class="set-section">
-                <button type="button" class="ghost small" onclick={() => { showServerSettings = false; openSettings("notifications"); }}>Open global sound defaults</button>
-              </section>
+              {@render serverNotificationSettings()}
             {:else if serverSettingsPage === "calls"}
               <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // CALLS &amp; RELAY</div>
               <h1>Calls &amp; Relay</h1>

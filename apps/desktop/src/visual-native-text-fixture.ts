@@ -1,3 +1,4 @@
+import {initialServerProfile, type MemberProfile, type ServerProfile} from "./native-server-profile.ts";
 import { VISUAL_SAVED_FILES } from "./visual-transfers-fixture.ts";
 import { visualStudioFixtureResponse } from "./visual-studio-fixture.ts";
 import type { NativeAuditRecord, NativeHeldPost, NativeOriginal, NativeOwnRevision, NativeReceived } from "./native-text-history.ts";
@@ -5,7 +6,7 @@ import type { NativeAuditRecord, NativeHeldPost, NativeOriginal, NativeOwnRevisi
 /** Development-only IPC data for the actual Native Text App route. This models
  * local saves and a recovered projection. A new fixture owns a
  * fresh journal and rows so browser interactions cannot affect another tab. */
-export function createVisualNativeTextFixture(empty = false, joined = false, departed = false) {
+export function createVisualNativeTextFixture(empty = false, joined = false, departed = false, privateAlias = false) {
   const context = "a1".repeat(32);
   const server = { backend: "text-v2", server: 1, context, channel: "1", name: "Lantern Room", display_name: "Rowan", is_dm: false };
   const servers = empty ? [] : [server];
@@ -28,6 +29,13 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
   const fileRows = new Map<string, {name:string;path:string;mime:string;size:number;data:string;expires:number|null;manifest_version:number[];listing_id:number[]}>();
   const savedTransfers = empty ? [] : [structuredClone(VISUAL_SAVED_FILES[0].file)];
   const uploads = new Map<string,{mime:string;size:number;data:string}>();
+  const ownSubject = {admission:"b3".repeat(32), signer:"c1".repeat(32), identity:"cfdf1729d2a105065f6451a28012ee0eb5aecf1696bef3880a609f01800fb2d4"};
+  const peerSubject = {admission:"b4".repeat(32), signer:"d2".repeat(32), identity:"431611662315b44d15429a3ed18e69f230e292012fa05ed63c9ef4e67466cef0"};
+  const serverProfiles:Record<string,MemberProfile> = empty ? {} : {
+    [peerSubject.admission]: {...peerSubject, version:"ab".repeat(32), profile:{...initialServerProfile("Ember"),
+      description:privateAlias ? "I make ||flipnotes||." : "I make flipnotes."}},
+  };
+  let profileRevision = 0;
   let fileNumber = 0;
   const events = new Map<string, {id:string;version:string;title:string;body:string;image:string;start_ts:number;end_ts:number;mine:boolean;author:string}>();
   type Announcement={privateDraft?:boolean;id:string;target:string;author:string;text:string;ts:number;edited:number;reply_to:string;pinned:boolean;mine:boolean;reactions:{emoji:string;by:string[]}[]};
@@ -68,7 +76,7 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
   for (const row of rows) {
     if (row.body.kind === "create") revisions.set(row.action, { revision: row.action, text: row.body.text, status: row.status });
   }
-  let ui = JSON.stringify({ version: 4, drafts: empty ? {} : { "1:1": "A deterministic composer draft" }, nativeTextIntents: {} });
+  let ui = JSON.stringify({ version: 4, ...(privateAlias && {nativeLocalLabels:{[context]:{personal:"Private Rowan"}}}), drafts: empty ? {} : { "1:1": "A deterministic composer draft" }, nativeTextIntents: {} });
   return (command: string, args: Record<string, unknown>): { handled: true; value: unknown } | { handled: false } => {
     const result = (value: unknown) => ({ handled: true as const, value });
     if (departed) {
@@ -284,11 +292,18 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
       savedBodyTargets.set(receipt,target);
       return result({proposed:false,target});
     }
+    if ((command === "get_native_server_profile" || command === "set_native_server_profile") && args.server === 1 && args.expectedContext === server.context && servers.length) {
+      if (command === "get_native_server_profile") return result(typeof args.admission === "string" ? serverProfiles[args.admission] ?? null
+        : Object.fromEntries(Object.values(serverProfiles).map(p => [p.admission,p.version])));
+      const row = {...ownSubject,version:(++profileRevision).toString(16).padStart(64,"0"),profile:structuredClone(args.profile) as ServerProfile};
+      serverProfiles[row.admission] = row;
+      return result(row);
+    }
     if (command === "get_native_chat_members" && args.server === 1 && args.expectedContext === server.context && servers.length) {
-      return result({ canRemove: false, canRememberFounderRoute: joined,
+      return result({ ownSigner: "c1".repeat(32), canRemove: false, canRememberFounderRoute: joined,
         reviewRemovals: joined || empty ? [] : [{ admission: held.admission, epoch: held.removalEpoch, fingerprint: "dc".repeat(8) }], members: [
-        { admission: "b3".repeat(32), identity: "c1".repeat(32), fingerprint: "c1c1c1c1", you: true, founder: !joined },
-        ...(empty ? [] : [{ admission: "b4".repeat(32), identity: "d2".repeat(32), fingerprint: "d2d2d2d2", you: false, founder: joined }]),
+        { admission: "b3".repeat(32), identity: "cfdf1729d2a105065f6451a28012ee0eb5aecf1696bef3880a609f01800fb2d4", fingerprint: "cfdf1729d2a10506", you: true, founder: !joined },
+        ...(empty ? [] : [{ admission: "b4".repeat(32), identity: "431611662315b44d15429a3ed18e69f230e292012fa05ed63c9ef4e67466cef0", fingerprint: "431611662315b44d", you: false, founder: joined }]),
       ] });
     }
     if (command === "mint_invite_fresh") {
@@ -393,6 +408,7 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
           const original = auditRecords[0];
           const presentation = original?.body.kind === "create" && {
             signer: original.signer, presented_ms: original.presented_ms, reply_to: original.body.reply_to,
+            ...(args.presentation === "signed-reply" ? { author_admission: original.admission } : {}),
             ...(args.presentation === "signed-reply" && original.body.reply_to ? { reply_admission: original.admission } : {}),
           };
           return result({ backend: "text-v2", scope: "received-archive", item: item && presentation && (args.presentation === true || args.presentation === "signed-reply")

@@ -12,6 +12,7 @@ use catcoms_wire::{Decoder, Encoder};
 use zeroize::Zeroizing;
 
 mod files;
+mod profiles;
 mod studio;
 pub use files::{
     NativeFileRequest, NativeFileResult, NativeMissingFileChunk, NativeUploadOrigin,
@@ -33,6 +34,9 @@ const MAX_RECORD: usize = 1024 * 1024;
 /// must be performed through the selected native member runtime.
 #[derive(Clone, Copy)]
 pub enum NativeWikiAction<'a> {
+    Profiles,
+    Profile([u8; 32]),
+    SetProfile(&'a catcoms_replication::member_profile::ProfileContent),
     /// Vault-local restart hints, reachable only from the native discovery worker.
     PeerRoutes(&'a catcoms_net::MemberDiscovery),
     /// Background sender only. No renderer command accepts this action.
@@ -211,6 +215,8 @@ pub(in crate::store) struct WikiRequest<'a> {
 /// resolves the original window. A mounted-store close or a retired membership
 /// invalidates even an already rendered reply waiting on its window.
 pub struct NativeWikiReply {
+    profile_slot: Option<u8>,
+    received_change: bool,
     network: Option<catcoms_sync::workspace_wiki::FounderWikiPacket>,
     json: String,
     read: Option<WikiRead>,
@@ -220,6 +226,29 @@ pub struct NativeWikiReply {
     _payment: crate::store::critical_namespaces::read_pool::CatalogReadReservation,
 }
 catcoms_rt::redacted_debug! { NativeWikiReply; }
+
+/// A committed receive's local effects, still bound to the exact original
+/// carrier, mount and membership. Holds no frame, JSON or read reservation.
+pub struct NativeWorkspaceChange {
+    profile_slot: Option<u8>,
+    membership: Option<catcoms_sync::owner_v2::V2MemberPublicationObservation>,
+    caller: catcoms_rt::RequestCancellation,
+    mount: catcoms_rt::RequestCancellation,
+}
+catcoms_rt::redacted_debug! { NativeWorkspaceChange; }
+
+impl NativeWorkspaceChange {
+    /// Deliver the invalidation and optional physical-slot wake through the
+    /// original publication fence. Busy leaves this exact change retryable.
+    pub fn with_publication<T>(
+        &self,
+        publish: impl FnOnce(Option<u8>) -> T,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        with_workspace_publication(self.membership.as_ref(), &self.caller, &self.mount, || {
+            Ok(publish(self.profile_slot))
+        })
+    }
+}
 
 impl std::fmt::Debug for NativeWikiAction<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -376,6 +405,11 @@ impl WikiRead {
     }
 }
 impl NativeWikiReply {
+    /// A local scheduling hint for a settled profile save or accepted update. Export rechecks
+    /// the current occupant and membership; the slot itself grants no access.
+    pub fn profile_publication_slot(&self) -> Option<u8> {
+        self.profile_slot
+    }
     /// Borrow ciphertext under its original ledger payment. The network lane
     /// must independently recheck its governing scope at physical submission.
     pub fn founder_packet(&self) -> Option<&catcoms_sync::workspace_wiki::FounderWikiPacket> {
@@ -439,6 +473,21 @@ impl NativeWikiReply {
         let json = std::mem::take(&mut self.json);
         self.with_current(|| publish(json))
     }
+
+    /// Take the effects of a successful `ReceiveDocument` reply and release
+    /// its working-set payment. An ordinary equal replay has no pending effects.
+    pub fn into_received_change(self) -> Option<NativeWorkspaceChange> {
+        if !self.received_change || self.network.is_some() || self.read.is_some() {
+            return None;
+        }
+        Some(NativeWorkspaceChange {
+            profile_slot: self.profile_slot,
+            membership: self.membership,
+            caller: self.caller,
+            mount: self.mount,
+        })
+    }
+
     /// Use the same membership fence through the final OS reveal or other local
     /// publication while the caller holds the window generation's commit guard.
     pub fn with_current<T>(
@@ -446,31 +495,40 @@ impl NativeWikiReply {
         publish: impl FnOnce() -> T,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
         use crate::store::V2MemberSaveRefusal as Refusal;
-        let gate = self.membership.as_ref();
-        let caller = &self.caller;
-        let mount = &self.mount;
-        let send = || {
-            if self.network.is_some()
-                || self.read.is_some()
-                || caller.is_cancelled()
-                || mount.is_cancelled()
-            {
-                return Err(Refusal::Stale);
+        with_workspace_publication(self.membership.as_ref(), &self.caller, &self.mount, || {
+            if self.network.is_some() || self.read.is_some() {
+                Err(Refusal::Stale)
+            } else {
+                Ok(publish())
             }
-            Ok(publish())
-        };
-        match gate {
-            // A transient reader or fence conflict can follow a successful
-            // disk commit. The renderer retries that exact immutable token.
-            Some(gate) => gate.with_workspace_publication(send).map_err(|_| {
-                if gate.is_current_cached() && !caller.is_cancelled() && !mount.is_cancelled() {
-                    Refusal::Busy
-                } else {
-                    Refusal::Stale
-                }
-            })?,
-            None => send(),
+        })
+    }
+}
+
+fn with_workspace_publication<T>(
+    gate: Option<&catcoms_sync::owner_v2::V2MemberPublicationObservation>,
+    caller: &catcoms_rt::RequestCancellation,
+    mount: &catcoms_rt::RequestCancellation,
+    publish: impl FnOnce() -> Result<T, crate::store::V2MemberSaveRefusal>,
+) -> Result<T, crate::store::V2MemberSaveRefusal> {
+    use crate::store::V2MemberSaveRefusal as Refusal;
+    let send = || {
+        if caller.is_cancelled() || mount.is_cancelled() {
+            return Err(Refusal::Stale);
         }
+        publish()
+    };
+    match gate {
+        // A transient reader or fence conflict can follow a successful commit.
+        // A retry can use the original scope only while it remains current.
+        Some(gate) => gate.with_workspace_publication(send).map_err(|_| {
+            if gate.is_current_cached() && !caller.is_cancelled() && !mount.is_cancelled() {
+                Refusal::Busy
+            } else {
+                Refusal::Stale
+            }
+        })?,
+        None => send(),
     }
 }
 
@@ -483,6 +541,7 @@ impl<'a> NativeWikiAction<'a> {
             | Self::Read { .. }
             | Self::Manage(..)
             | Self::Save { .. } => WorkspaceDocument::Wiki,
+            Self::Profiles | Self::Profile(_) | Self::SetProfile(_) => WorkspaceDocument::Profiles,
             Self::Files | Self::File(_) => WorkspaceDocument::Files,
             Self::Announcements | Self::Announcement(..) => WorkspaceDocument::Announcements,
             _ => WorkspaceDocument::Calendar,
@@ -569,6 +628,8 @@ impl<'a> NativeWikiAction<'a> {
         let saved = save(&mut replica.doc, edit)?;
         Ok((
             NativeWikiReply {
+                profile_slot: None,
+                received_change: false,
                 network: saved.network,
                 json: if target_receipt {
                     serde_json::json!({"proposed":saved.proposed,"target":saved.body_target})
@@ -592,6 +653,7 @@ impl<'a> NativeWikiAction<'a> {
 /// neither belongs in the filename. A same-key rejoin has a different Admission.
 #[derive(Clone)]
 pub(in crate::store) struct WikiBinding {
+    members: Vec<([u8; 32], [u8; 32])>,
     founder: bool,
     admission: [u8; 32],
     authority: [u8; 32],
@@ -619,7 +681,9 @@ impl WikiBinding {
 
     pub(in crate::store) fn for_document(mut self, kind: WorkspaceDocument) -> Self {
         self.kind = kind;
-        if kind == WorkspaceDocument::Files {
+        if kind == WorkspaceDocument::Profiles {
+            self.id = blake3::derive_key("mewtual/workspace/profiles/member/v1", &self.id);
+        } else if kind == WorkspaceDocument::Files {
             self.id = blake3::derive_key("mewtual/workspace/file-index/member/v1", &self.id);
         } else if kind == WorkspaceDocument::Announcements {
             self.id = blake3::derive_key("mewtual/workspace/announcements/member/v1", &self.id);
@@ -630,6 +694,7 @@ impl WikiBinding {
     }
     fn format(&self) -> &'static [u8] {
         match self.kind {
+            WorkspaceDocument::Profiles => b"mewtual/workspace/profiles/v1",
             WorkspaceDocument::Files => b"mewtual/workspace/file-index/v1",
             WorkspaceDocument::Wiki => FORMAT,
             WorkspaceDocument::Announcements => b"mewtual/workspace/announcements/v1",
@@ -651,6 +716,7 @@ impl WikiBinding {
             .update(signer)
             .update(group);
         Ok(Self {
+            members: vec![(*admission, *signer)],
             founder: false,
             admission: *admission,
             authority: *signer,
@@ -748,11 +814,14 @@ pub struct NativeWorkspaceJournal {
     index: std::sync::Mutex<Option<JournalIndex>>,
     notices: NativeWorkspaceNotices,
 }
-/// A row-scoped invalidation survives an epoch change; it retains hashes only.
+/// Row-scoped pending invalidations survive an epoch change without retaining originals.
 #[derive(Clone, Default)]
-pub struct NativeWorkspaceNotices(
-    std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>>,
-);
+pub struct NativeWorkspaceNotices(std::sync::Arc<WorkspaceNotices>);
+#[derive(Default)]
+struct WorkspaceNotices {
+    journal: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    profiles: std::sync::Mutex<profiles::PendingReceives>,
+}
 catcoms_rt::redacted_debug! {NativeWorkspaceNotices;}
 impl NativeWorkspaceJournal {
     pub fn with_notices(notices: NativeWorkspaceNotices) -> Self {
@@ -768,7 +837,12 @@ impl NativeWorkspaceJournal {
         hash: [u8; 32],
         result: Result<bool, AppError>,
     ) -> Result<bool, AppError> {
-        let mut pending = self.notices.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .notices
+            .0
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match result {
             Err(error @ AppError::CommittedButNotDurable(_)) => {
                 if pending.len() < 2048 {
@@ -1008,6 +1082,9 @@ impl ServerStore {
             caller,
             now,
         } = request;
+        if binding.kind == WorkspaceDocument::Profiles {
+            return self.run_profile(binding, require, request, rng, issue);
+        }
         if let NativeWikiAction::PeerRoutes(config) = action {
             let pool = &self
                 .governance_layout_policy
@@ -1023,6 +1100,8 @@ impl ServerStore {
             )?;
             self.sync_peer_routes(binding, config, now, rng, &mut require)?;
             return Ok(NativeWikiReply {
+                profile_slot: None,
+                received_change: false,
                 network: None,
                 json: String::new(),
                 read: None,
@@ -1068,6 +1147,8 @@ impl ServerStore {
             };
             require()?;
             return Ok(NativeWikiReply {
+                profile_slot: None,
+                received_change: changed,
                 network: None,
                 json: changed.to_string(),
                 read: None,
@@ -1108,6 +1189,8 @@ impl ServerStore {
                     rng,
                 )?;
                 Ok(NativeWikiReply {
+                    profile_slot: None,
+                    received_change: false,
                     network: saved.network,
                     json: String::new(),
                     read: None,
@@ -1178,6 +1261,8 @@ impl ServerStore {
                 return Err(AppError::ChatV2RegistryBusy);
             }
             return Ok(NativeWikiReply {
+                profile_slot: None,
+                received_change: false,
                 network: None,
                 json: String::new(),
                 read: None,
@@ -1332,6 +1417,7 @@ impl ServerStore {
         let path = self.dir.join(format!(
             "workspace-{}-{}.bin",
             match binding.kind {
+                WorkspaceDocument::Profiles => "profiles",
                 WorkspaceDocument::Files => "files",
                 WorkspaceDocument::Wiki => "wiki",
                 WorkspaceDocument::Announcements => "announcements",
@@ -1380,6 +1466,8 @@ impl ServerStore {
         };
         require()?;
         Ok(NativeWikiReply {
+            profile_slot: None,
+            received_change: false,
             network: None,
             json: String::new(),
             read: Some(WikiRead {
@@ -1692,6 +1780,41 @@ mod tests {
             .is_err());
         assert!(journal.finish_receive([2; 32], Ok(false)).unwrap());
         assert!(!journal.finish_receive([2; 32], Ok(false)).unwrap());
+    }
+
+    #[test]
+    fn received_change_releases_the_read_payment_and_keeps_the_original_negatives() {
+        for retire_mount in [false, true] {
+            let pool = crate::store::CriticalCatalogReadPool::new(128).unwrap();
+            let (caller_stop, caller) = tokio::sync::watch::channel(false);
+            let (mount_stop, mount) = tokio::sync::watch::channel(false);
+            let reply = |received_change| NativeWikiReply {
+                profile_slot: Some(3),
+                received_change,
+                network: None,
+                json: "true".into(),
+                read: None,
+                membership: None,
+                caller: catcoms_rt::RequestCancellation::new(caller.clone(), None),
+                mount: catcoms_rt::RequestCancellation::new(mount.clone(), None),
+                _payment: pool.try_reserve(128).unwrap(),
+            };
+            // The JSON alone, such as a boolean mutation reply, grants no effects.
+            assert!(reply(false).into_received_change().is_none());
+            let change = reply(true).into_received_change().unwrap();
+            assert_eq!(pool.charged_for_test(), 0);
+            assert_eq!(change.with_publication(std::convert::identity), Ok(Some(3)));
+            if retire_mount {
+                mount_stop.send_replace(true);
+            } else {
+                caller_stop.send_replace(true);
+            }
+            assert_eq!(
+                change
+                    .with_publication::<()>(|_| panic!("a retired completion reached publication")),
+                Err(crate::store::V2MemberSaveRefusal::Stale)
+            );
+        }
     }
     #[test]
     fn wiki_refuses_an_unpaid_working_set_before_reading_the_record() {

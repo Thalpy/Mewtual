@@ -9,7 +9,19 @@ export type ComposerPress = { key: string; current(): boolean; retire(): void };
 export class NativeComposer {
   private presses = new Map<string, ComposerPress>();
 
-  clear() { this.presses.clear(); }
+  // Only this mount knows that a sealed press has never reached native. Lost
+  // replies and restored intents stay on the regular retry/backoff schedule.
+  private firstAttempts = new Set<string>();
+
+  clear() {
+    this.presses.clear();
+    this.firstAttempts.clear();
+  }
+  deferFirst(token: string) { this.firstAttempts.add(token); }
+  takeAttempt(token: string) { this.firstAttempts.delete(token); }
+  readyFirst(intent: NativeTextCreateIntent, intents: NativeTextIntents) {
+    return this.firstAttempts.has(intent.token) && !earlierCreatePending(intents, intent);
+  }
   mayReuse(token: string) { return this.presses.get(token)?.current() ?? false; }
   capture(token: string, press: ComposerPress | undefined, intents: NativeTextIntents) {
     for (const key of this.presses.keys()) if (!intents[key]) this.presses.delete(key);

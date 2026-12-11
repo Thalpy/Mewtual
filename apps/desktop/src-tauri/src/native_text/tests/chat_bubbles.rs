@@ -948,6 +948,407 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_server_profiles_cold_solo_save_after_its_only_media_bank_is_lost() {
+    fn first_bank(path: &Path, depth: u8) -> Option<std::path::PathBuf> {
+        assert!(depth < 12, "bounded isolated fixture tree");
+        std::fs::read_dir(path).unwrap().find_map(|entry| {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_dir() {
+                first_bank(&entry.path(), depth + 1)
+            } else {
+                let name = entry.file_name();
+                let name = name.to_str()?;
+                (name.starts_with("workspace-profiles-") && name.ends_with(".slot-0-1"))
+                    .then(|| entry.path())
+            }
+        })
+    }
+
+    let root = tempfile::tempdir().unwrap();
+    // The normal first-launch path creates the vault itself.
+    let path = &root.path().join("solo");
+    let mut d = Desktop::unlock(path, None).await;
+    let found = found_request(&d.window, 1, "Solo");
+    run(&d.queue).await;
+    d.row = found_value(found.await.unwrap());
+    let row = d.row.clone();
+    let mut profile = json!({"name":"Meower","color":"#4488ff","font":"system","effect":"none",
+        "description":"First","bubble":"","avatar":"","banner":""});
+    let old = d
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    let get = json!({"admission":old["admission"]});
+    d.close().await;
+    // Damage just the media in our closed, isolated fixture, preserving its authenticated index.
+    std::fs::write(first_bank(path, 0).unwrap(), b"lost media").unwrap();
+    let d = Desktop::reopen(path, None, &row).await;
+    assert_eq!(
+        d.member_command("get_native_server_profile", membership::BUSY, get.clone())
+            .await,
+        Value::Null
+    );
+    profile["description"] = json!("New bio");
+    let saved = d
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_ne!(saved["version"], old["version"]);
+    assert_eq!(saved["profile"], profile);
+    d.close().await;
+    let d = Desktop::reopen(path, None, &row).await;
+    assert_eq!(
+        d.member_command("get_native_server_profile", membership::BUSY, get)
+            .await,
+        saved
+    );
+    d.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave() {
+    let root = tempfile::tempdir().unwrap();
+    let group = "Server profiles";
+    let founder_path = root.path().join("founder");
+    let mut founder = Desktop::unlock(&founder_path, None).await;
+    let found = found_request(&founder.window, 1, group);
+    run(&founder.queue).await;
+    founder.row = found_value(found.await.unwrap());
+    let profile = json!({"name":"Meower","color":"#4488ff","font":"system","effect":"none",
+        "description":"Founder bio","bubble":"","avatar":"","banner":""});
+    assert_eq!(
+        founder
+            .member_command("get_native_server_profile", membership::BUSY, json!({}))
+            .await,
+        json!({})
+    );
+    let solo = founder
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_eq!(solo["profile"], profile);
+    let founder_row = founder.row.clone();
+    founder.close().await;
+    let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    assert_eq!(
+        founder
+            .member_command(
+                "get_native_server_profile",
+                membership::BUSY,
+                json!({"admission":solo["admission"]})
+            )
+            .await,
+        solo
+    );
+    let member = governing::join_desktop(&founder, &root.path().join("member"), group).await;
+    let reader = governing::join_desktop(&founder, &root.path().join("reader"), group).await;
+    member
+        .await_epoch("profile writer sees the reader", 2)
+        .await;
+    reader
+        .await_epoch("profile reader sees the writer", 2)
+        .await;
+    reader.connect_once(&member.share().await).await;
+    // Drain the founder's earlier record before arming a probe for the joined
+    // author's change. A later relay of the founder's revision is then equal.
+    let founder_query = json!({"admission":solo["admission"]});
+    timeout(Duration::from_secs(60), async {
+        while reader
+            .member_command(
+                "get_native_server_profile",
+                membership::BUSY,
+                founder_query.clone(),
+            )
+            .await
+            != solo
+        {
+            SystemClock.sleep(Duration::from_millis(400)).await;
+        }
+    })
+    .await
+    .expect("the joined reader catches up to the founder's earlier profile");
+    founder.close().await;
+    // The founder is offline. A solo edit, including media, is readable locally
+    // immediately and converges to the author's latest signed revision on the other member.
+    let mut profile = json!({"name":"Rowan","color":"#4488ff","font":"system","effect":"none",
+        "description":"First bio","bubble":"","avatar":"R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==","banner":""});
+    let first = member
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    let query = json!({"admission":first["admission"]});
+    timeout(Duration::from_secs(45), async {
+        loop {
+            if reader
+                .member_command("get_native_server_profile", membership::BUSY, query.clone())
+                .await
+                == first
+            {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the reader sees the earlier profile before the retry scenario");
+
+    profile["description"] = json!("Settled bio");
+    let state = member.app.state::<AppState>();
+    let wakes = &state.native_text.profile_save_wakes;
+    let earlier_wakes = wakes.load(Ordering::SeqCst);
+    let settled = {
+        let probe = MembershipReplyProbe::new();
+        *state.native_text.profile_save_reply_probe.lock().unwrap() = Some(probe.clone());
+        let mut workers = tokio::task::JoinSet::new();
+        let save_once = command_after_busy_at(
+            &member.window,
+            &member.queue,
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"server": member.row["server"], "expectedContext": member.row["context"], "profile": profile}),
+            CommandCompletion::Reply(&mut workers),
+        );
+        let expired = timeout(Duration::from_secs(45), async {
+            let mut save_once = std::pin::pin!(save_once);
+            let table = tokio::select! {
+                _ = save_once.as_mut() => panic!("Profile returned before waiting for its result"),
+                table = async {
+                    probe.ready.arrived.notified().await;
+                    let table = state.servers.lock().await;
+                    probe.ready.release.notify_one();
+                    probe.waiting_for_table.notified().await;
+                    table
+                } => table,
+            };
+            let reply = save_once.await;
+            drop(table);
+            reply
+        })
+        .await
+        .expect("the completed save expires before it can wake publication");
+        let tauri::ipc::InvokeResponse::Err(expired) = expired else {
+            panic!("The original profile save unexpectedly returned success");
+        };
+        assert_eq!(
+            expired.0,
+            "The workspace view changed while the request was finishing."
+        );
+        while let Some(worker) = workers.join_next().await {
+            worker.unwrap();
+        }
+        *state.native_text.profile_save_reply_probe.lock().unwrap() = None;
+        member
+            .member_command("get_native_server_profile", membership::BUSY, query.clone())
+            .await
+    };
+    assert_ne!(settled["version"], first["version"]);
+    assert_eq!(settled["profile"], profile);
+    assert_eq!(wakes.load(Ordering::SeqCst), earlier_wakes);
+    let retried = member
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_eq!(retried, settled, "the retry reuses the settled revision");
+    assert_eq!(wakes.load(Ordering::SeqCst), earlier_wakes + 1);
+    // Periodic replay is also allowed to deliver the settled revision. Observe
+    // the author's targeted wake directly, then start a distinct receive turn.
+    timeout(Duration::from_secs(60), async {
+        while reader
+            .member_command("get_native_server_profile", membership::BUSY, query.clone())
+            .await
+            != settled
+        {
+            SystemClock.sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the reader sees the settled revision before the next save");
+
+    // Capture an actual joined UI reply before the next receive. It can enter
+    // the same publication fence after the foreground permit has been released.
+    let competing = timeout(Duration::from_secs(45), async {
+        loop {
+            match reader
+                .inspect_joined(|ready, row, _, scope| {
+                    ready.workspace_wiki(
+                        &row,
+                        &scope,
+                        catcoms_app::store::NativeWikiAction::Profiles,
+                        &SystemClock,
+                        &mut OsCryptoRng,
+                    )
+                })
+                .await
+            {
+                Ok(reply) => break reply,
+                Err(V2MemberSaveRefusal::Busy) => {
+                    SystemClock.sleep(Duration::from_millis(200)).await;
+                }
+                Err(other) => panic!("the competing profile reply was refused: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("capture the competing publication before the remote save");
+    let probe = ProfileReceiveProbe::new();
+    *reader
+        .app
+        .state::<AppState>()
+        .native_text
+        .profile_receive_probe
+        .lock()
+        .unwrap() = Some(probe.clone());
+    let invalidated = Arc::new(Notify::new());
+    let notice_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let watch_notice = Arc::new(AtomicBool::new(false));
+    let listener = reader.app.listen_any("chat-v2-workspace-document", {
+        let invalidated = invalidated.clone();
+        let notice_count = notice_count.clone();
+        let watch_notice = watch_notice.clone();
+        let context = reader.row["context"].clone();
+        move |event| {
+            if watch_notice.load(Ordering::SeqCst)
+                && serde_json::from_str::<Value>(event.payload()).is_ok_and(|event| {
+                    event["document"] == "profiles" && event["context"] == context
+                })
+            {
+                notice_count.fetch_add(1, Ordering::SeqCst);
+                invalidated.notify_one();
+            }
+        }
+    });
+    profile["description"] = json!("Latest bio");
+    let latest = member
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_ne!(latest["version"], settled["version"]);
+    timeout(Duration::from_secs(120), probe.saved.arrived.notified())
+        .await
+        .expect("the joined receiver persisted the new revision and reached its completion turn");
+    watch_notice.store(true, Ordering::SeqCst);
+    // Cross the original receive deadline after the write. The competing
+    // publication fence below is only held for the actual Busy attempt.
+    let receive_deadline = *probe.receive_deadline.get().unwrap();
+    SystemClock
+        .sleep(Duration::from_millis(
+            receive_deadline.saturating_sub(SystemClock.monotonic_ms()),
+        ))
+        .await;
+    let (fence, release) = BlockingIoBarrier::new();
+    let holder = tokio::spawn({
+        let fence = fence.clone();
+        async move {
+            let mut reply = competing;
+            let end = SystemClock.monotonic_ms().saturating_add(5_000);
+            loop {
+                let fence = fence.clone();
+                let (original, result) = tauri::async_runtime::spawn_blocking(move || {
+                    let result = reply.with_current(|| fence.wait_once());
+                    (reply, result)
+                })
+                .await
+                .unwrap();
+                if !matches!(result, Err(V2MemberSaveRefusal::Busy))
+                    || SystemClock.monotonic_ms() >= end
+                {
+                    return result;
+                }
+                reply = original;
+                SystemClock.sleep(Duration::from_millis(25)).await;
+            }
+        }
+    });
+    timeout(Duration::from_secs(5), fence.arrived.notified())
+        .await
+        .expect("the earlier reply owns the real publication fence");
+    assert!(SystemClock.monotonic_ms() >= receive_deadline);
+    probe.saved.release.notify_one();
+    timeout(Duration::from_secs(5), probe.busy.notified())
+        .await
+        .expect("final receive publication encountered Busy after persistence");
+    assert_eq!(notice_count.load(Ordering::SeqCst), 0);
+    drop(release);
+    holder.await.unwrap().unwrap();
+
+    timeout(Duration::from_secs(15), invalidated.notified())
+        .await
+        .expect("the guarded retry invalidates the existing renderer projection");
+    assert_eq!(
+        reader
+            .member_command("get_native_server_profile", membership::BUSY, query.clone())
+            .await,
+        latest,
+        "an event-driven profile read sees the exact saved revision"
+    );
+    timeout(Duration::from_secs(45), probe.relayed.notified())
+        .await
+        .expect("the joined receiver submits a targeted relay before periodic replay");
+
+    probe.watch_duplicate.store(true, Ordering::SeqCst);
+    assert_eq!(
+        member
+            .member_command(
+                "set_native_server_profile",
+                membership::BUSY,
+                json!({"profile":profile}),
+            )
+            .await,
+        latest,
+        "the author republishes the same signed revision"
+    );
+    timeout(Duration::from_secs(45), probe.duplicate.notified())
+        .await
+        .expect("the receiver handles an equal profile quietly");
+    assert_eq!(notice_count.load(Ordering::SeqCst), 1);
+    assert_eq!(probe.wakes.load(Ordering::SeqCst), 1);
+    reader.app.unlisten(listener);
+    *reader
+        .app
+        .state::<AppState>()
+        .native_text
+        .profile_receive_probe
+        .lock()
+        .unwrap() = None;
+    member.close().await;
+    let founder = Desktop::reopen(&founder_path, None, &founder_row).await;
+    reader.connect_once(&founder.share().await).await;
+    timeout(Duration::from_secs(150), async {
+        loop {
+            let relayed = founder
+                .member_command("get_native_server_profile", membership::BUSY, query.clone())
+                .await;
+            if relayed == latest {
+                break;
+            }
+            SystemClock.sleep(Duration::from_millis(500)).await;
+        }
+    })
+    .await
+    .expect("a current holder forwards the writer's last profile after the writer goes offline");
+    reader.close().await;
+    founder.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn native_studio_two_members_share_new_score_without_founder_and_reopen() {
     let root = tempfile::tempdir().unwrap();
     let group = "Studio member collaboration";

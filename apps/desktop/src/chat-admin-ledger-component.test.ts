@@ -89,9 +89,9 @@ test("a valid different signer with a colliding fingerprint cannot inherit a ros
   const app = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
   const start = app.indexOf("  function nameOfIdentity("), end = app.indexOf("  function colorOfIdentity(", start);
   assert.ok(start >= 0 && end > start);
-  const nameOfIdentity = new Function("selectedMembers", "nameOf", "identityLabel", "rosterSharedIds",
+  const nameOfIdentity = new Function("selectedMembers", "nameOf", "identityLabel", "rosterSharedIds", "profileByIdentity",
     ts.transpile(app.slice(start, end), {target: ts.ScriptTarget.ES2022}) + ";return nameOfIdentity;")(
-      roster, () => "Trusted owner", identityLabel, sharedFingerprints(roster));
+      roster, () => "Trusted owner", identityLabel, sharedFingerprints(roster), () => undefined);
   f.page.rows[0].authorId = other;
   f.detail.row.authorId = other;
   const instance = mount(ChatAdminLedger, { target, props: {

@@ -78,6 +78,33 @@ impl MembershipReplyProbe {
     }
 }
 
+/// Observe the receive and targeted export of an already persisted profile.
+pub(super) struct ProfileReceiveProbe {
+    pub(super) slot: std::sync::OnceLock<u8>,
+    pub(super) receive_deadline: std::sync::OnceLock<u64>,
+    pub(super) saved: Arc<AdmissionBarrier>,
+    pub(super) busy: Notify,
+    pub(super) relayed: Notify,
+    pub(super) wakes: std::sync::atomic::AtomicUsize,
+    pub(super) watch_duplicate: AtomicBool,
+    pub(super) duplicate: Notify,
+}
+
+impl ProfileReceiveProbe {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            slot: std::sync::OnceLock::new(),
+            receive_deadline: std::sync::OnceLock::new(),
+            saved: AdmissionBarrier::new(),
+            busy: Notify::new(),
+            relayed: Notify::new(),
+            wakes: std::sync::atomic::AtomicUsize::new(0),
+            watch_duplicate: AtomicBool::new(false),
+            duplicate: Notify::new(),
+        })
+    }
+}
+
 pub(super) struct GoverningApplyProbe {
     pub(super) preparation_busy: Arc<AdmissionBarrier>,
     pub(super) short_capture: AtomicBool,
@@ -662,13 +689,14 @@ async fn native_join_fixture_args(
     queue: &Queue,
     created: &serde_json::Value,
 ) -> serde_json::Value {
-    let invite = invite_command(
+    let code = command_value_after_busy(
         founder,
+        queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
-    );
-    run(queue).await;
-    let code = found_value(invite.await.unwrap());
+    )
+    .await;
     serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
         "serverName":"Other server","isDm":false,"allowSwitchboards":false})
 }
@@ -3007,6 +3035,10 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     assert_eq!(original["founder"], true);
     assert_eq!(original["you"], true);
     assert_eq!(roster["canRemove"], false);
+    let signer = hex::decode(roster["ownSigner"].as_str().unwrap()).unwrap();
+    let device = catcoms_crypto::DeviceId::from_public_key_bytes(&signer);
+    assert_eq!(original["identity"], hex::encode(device.as_bytes()));
+    assert_ne!(roster["ownSigner"], original["identity"]);
     assert_eq!(original["admission"].as_str().unwrap().len(), 64);
     let saved = native_send_request(&main, &found, 45, "Saved before the first Add");
     run(&queue).await;

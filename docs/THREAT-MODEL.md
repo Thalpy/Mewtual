@@ -1,5 +1,22 @@
 # Threat model; client integrity & enforcement boundaries
 
+## Server profile presentation
+
+An active member may choose a duplicate name, image, or bio. The signed record binds
+the governance profile, group, admission, revision and presentation. Peers compare
+the complete author key with the current admission before storing or relaying it.
+Chat labels require the signed message’s admission and signer. Names and styling
+grant no permissions. The receiver checks raster dimensions and caps compressed media
+before display. Up to 64 current admissions have replaceable slots, each
+with two encrypted banks. A relay may withhold an update. Peers converge once a
+holder of the newer record can reach them. Removing a member stops future
+distribution through the app and cannot retract media already seen or copied.
+Recovery after a failed profile index flush is scoped to the mounted row and
+keeps at most one revision digest and sequence per current admission. It needs a
+fresh authenticated replay of the exact still-selected record and uses that
+receive's publication guards. Pending invalidations are kept in memory for the
+life of the row's workspace session.
+
 ## Automatic V2 route discovery
 
 The native row derives a dedicated LAN AEAD key from the selected MLS metadata

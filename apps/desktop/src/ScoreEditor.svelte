@@ -33,6 +33,7 @@
   // pass began and takes the edits made meanwhile into the next pass; `nextPass` says edits are
   // waiting for it. While the document plays, a placed or moved note is not auditioned on its
   // own (the loop will play it), only an explicit listen is.
+  import { legacyJamPatch } from "./jam-patch.ts";
   import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { JAM_MET_BPM_MIN, JAM_MET_BPM_MAX, JAM_MET_BPB_MIN, JAM_MET_BPB_MAX, type JamPatch } from "./jam-contract.ts";
   import { SCORE_DRUM_LAYER, SCORE_MAX_CELLS, SCORE_MAX_STEPS, SCORE_MAX_PATCHES, SCORE_ROWS, SCORE_VOLUME_MAX, SCORE_VOLUME_MIN, canonicalJson, parseNoteKey, type ScoreCell, type ScoreOp } from "./studio-contract.ts";
@@ -50,6 +51,11 @@
     SCORE_VISIBILITY_NEXT, scoreGestureId, scoreGhostCells, scoreHeaderOthers, scoreIssuesAt, scoreLayerOf, scoreOpLayers, scoreOpSeveralValues, scoreSurface, scoreSurfaceOps, scoreVisibilityOf,
     type ScoreDiagnostic, type ScoreGhostCell, type ScoreHold, type ScoreScaleKind, type ScoreSurface, type ScoreVisibility,
   } from "./score-editor.ts";
+
+  // The pinned content ID lets the first pointer gesture author the instrument and
+  // its note synchronously. Tests hash the descriptor with the normal exporter.
+  const starterId = "6ef42672dfee8b336c82d5466a84dceaa6dd18f405e5a4710ea24c9db47eaf6c";
+  const starterSound = legacyJamPatch("triangle");
 
   type Props = {
     model: ScoreModel | null;
@@ -213,10 +219,14 @@
   // --- derived views -----------------------------------------------------------------------------
   // The rack order comes from the document, not the surface: the chosen sound decides the surface.
   const order = $derived(docModel ? scorePatchOrder(docModel) : []);
+  // Opening a score is read-only. Offer a starter only for a pristine sound rack,
+  // including old blank scores; removed or conflicted instruments stay removed.
+  const offerStarter = $derived(!!docModel && !patch && !adding && !order.length &&
+    !docModel.pendingPatchRemoval && !Object.keys(docModel.patchSlots).length && !Object.values(docModel.notes).some(note => note.k === "n"));
   // Once explicitly chosen, an unavailable recipe must not silently fall back to another sound.
   // This also holds note entry while a newly queued recipe is not yet in the projection the
   // host shows (the working projection under autosave, the native readback otherwise).
-  const selectedPatch = $derived(patch ? (order.includes(patch) ? patch : "") : order[0] ?? "");
+  const selectedPatch = $derived(patch ? (order.includes(patch) ? patch : "") : order[0] ?? (offerStarter ? starterId : ""));
   /** The layer new notes go into, and the one a cell shows first. */
   const chosenLayer = $derived(mode === "drum" ? SCORE_DRUM_LAYER : selectedPatch || null);
   /** Placement needs the chosen layer shown: ghosted and hidden sounds take no new notes. */
@@ -346,7 +356,7 @@
   // --- helpers -----------------------------------------------------------------------------------
   const message = (cause: unknown) => cause instanceof Error ? cause.message : String(cause);
   const swatch = (id: string) => { const i = order.indexOf(id); return i < 0 ? "var(--faint)" : `var(--sc-p${i % 8})`; };
-  const nameOf = (id: string) => names.get(id) ?? "?";
+  const nameOf = (id: string) => names.get(id) ?? (id === starterId ? "Triangle" : "?");
   const stepLabel = (step: number) => `step ${step + 1}`;
   const holdName = (n: number) => n === 1 ? "sixteenth" : n === 2 ? "eighth" : n === 4 ? "quarter" : n === 8 ? "half" : n === 16 ? "whole" : `${n} / 16`;
   const snapName = (n: number) => n === 1 ? "1/16" : n === 2 ? "1/8" : "1/4";
@@ -613,7 +623,7 @@
   }
   /** One note through the host at the level it is (or will be) written with. */
   function audition(id: string, row: number, len: number, level = SCORE_VOLUME_MAX) {
-    const descriptor = model?.patches[id];
+    const descriptor = model?.patches[id] ?? (offerStarter && id === starterId ? starterSound : undefined);
     if (!onaudition || !descriptor || !model) return;
     onaudition(descriptor, SCORE_ROW_BASE_NOTE + row, Math.max(1, scoreDurationMs(len, model.bpm)), level);
   }
@@ -631,7 +641,22 @@
   function place(step: number, row: number, len: number, recipe = selectedPatch, remember = true) {
     if (!model || !placeable) return;
     const entry = mode === "drum" ? { mode: "drum" as const, pad: scorePadForRow(row) ?? pad } : { mode: "note" as const, patch: recipe, len, volume };
-    if (!send(() => scoreCellOperation(model!, step, row, entry), entry.mode === "drum" ? "place a hit" : "place a note")) return;
+    const firstNote = entry.mode === "note" && offerStarter && recipe === starterId;
+    const gesture = sendAll(current => {
+      if (!firstNote) return [scoreCellOperation(current, step, row, entry)];
+      const instrument: ScoreOp = { op: "set_patch", patch: starterId, descriptor: starterSound };
+      return [instrument, scoreCellOperation(scoreApplyLocal(current, instrument), step, row, entry)];
+    }, entry.mode === "drum" ? "place a hit" : "place a note");
+    if (!gesture) return;
+    // Undoing the first note must leave its shared sound available to later notes.
+    // Keep the ordinary compensation path for a gesture refused partway through.
+    const placed = gesture.forward.some(op => op.op === "set_note");
+    if (firstNote && placed) {
+      gesture.forward = gesture.forward.filter(op => op.op !== "set_patch");
+      gesture.inverse = gesture.inverse.filter(op => op.op !== "remove_patch");
+    }
+    record(gesture);
+    if (!placed) return;
     selected = `${step}:${row}`;
     if (entry.mode === "note" && remember) hold = len;
     if (playing) return; // the loop's next pass plays it
@@ -963,7 +988,7 @@
     }
     // Release revalidates what pointer down saw: the start must still be free of any note and
     // the recipe still the one chosen. A cell another edit filled meanwhile is never overwritten.
-    if (scoreOnsetAt(model, gesture.start, gesture.row) || gesture.patch !== selectedPatch || !model.patches[gesture.patch]) {
+    if (scoreOnsetAt(model, gesture.start, gesture.row) || gesture.patch !== selectedPatch || (!model.patches[gesture.patch] && !offerStarter)) {
       onnotice("another edit landed on that cell first; place the note again", "info");
       return;
     }
@@ -1490,7 +1515,7 @@
                   onclick={() => removePatch(id)}>{armedRemove === id ? "remove anyway" : "×"}</button>
               </div>
             {:else}
-              <p class="micro wrap">no sounds yet · add one below</p>
+              <p class="micro wrap">{offerStarter ? "Place a note to play Triangle, or choose a sound below." : "no sounds yet · add one below"}</p>
             {/each}
             {#if patchPending}<div class="st-card accent" data-pending-patch={patch}><span class="micro">saving sound…</span></div>{/if}
 
