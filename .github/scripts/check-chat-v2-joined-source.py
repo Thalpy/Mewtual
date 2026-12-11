@@ -12,7 +12,7 @@ import re
 import sys
 
 REPO = Path(__file__).resolve().parents[2]
-REGISTRY_NORMAL_COUNT = 461
+REGISTRY_NORMAL_COUNT = 463
 COHORTS = (
     ("core-read-accessors", "catcoms-replication", "v2_general::tests::read_accessors", 3),
     ("joined-facts", "catcoms-sync", "owner_v2::joined_source::tests", 4),
@@ -84,8 +84,10 @@ INVENTORY_COUNT = re.compile(r"^(\d+) tests, (\d+) benchmarks$")
 INVENTORY_NAME = re.compile(r"^([A-Za-z0-9_:]{1,512}): test$")
 REGISTRY_PREFIX = "store::critical_namespaces::native_registry::"
 # The Windows lane continuously passed cases but exceeded the original batch
-# batch deadline. Keep that same1800s bound for each smaller module partition;
+# deadline. Keep the same 1,800-second bound for each smaller partition;
 # actual --list sets below prove no omission, overlap or selector broadening.
+SOURCES = "operational::sources::"
+INVITES = SOURCES + "member::tests::invite::"
 REGISTRY_PARTITIONS = (
     ("capability", "capability::", (), 2),
     ("data", "data::", (), 11),
@@ -93,7 +95,13 @@ REGISTRY_PARTITIONS = (
     ("preparation", "preparation::", (), 39),
     ("operational-cell", "operational::cell::", (), 49),
     ("operational-facade", "operational::facade::", (), 50),
-    ("operational-sources", "operational::sources::", (), 146),
+    ("sources-joined", SOURCES + "join::", (), 11),
+    ("sources-network", SOURCES + "network::", (), 24),
+    ("sources-mounted-invites", INVITES + "mounted_", (), 24),
+    ("sources-native-invites", INVITES + "native_runtime_invite_", (), 18),
+    ("sources-other-invites", INVITES, (INVITES + "mounted_", INVITES + "native_runtime_invite_"), 5),
+    ("sources-other-member", SOURCES + "member::", (INVITES,), 20),
+    ("sources-rest", SOURCES, (SOURCES + "join::", SOURCES + "network::", SOURCES + "member::"), 46),
     ("operational-rest", "operational::", (
         "operational::cell::", "operational::facade::", "operational::sources::"), 82),
 )

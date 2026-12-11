@@ -10662,10 +10662,37 @@ async fn native_text_local_departure_orders_lock_admission_and_keeps_a_lost_rece
     *state.native_text.departure_after_admission.lock().unwrap() = Some(edge.clone());
     let (lost, task) = leave_at(&edge).await;
     drop(lost);
+    let lane = &state.native_text.departure;
+    let observers = (1..departure::MAX_OBSERVERS)
+        .map(|_| leave())
+        .collect::<Vec<_>>();
+    // Even unpolled duplicate tasks own an observer slot at router admission.
+    let excess = leave();
+    assert_eq!(queue.lock().unwrap().len(), observers.len());
+    expect_busy(excess.await.unwrap());
+    assert_eq!(lane.available_observers(), 0);
+    let observers = observers
+        .into_iter()
+        .map(|reply| (reply, tokio::spawn(run(&queue))))
+        .collect::<Vec<_>>();
     let locking = lock_session_outcome_inner(&state, None);
     tokio::pin!(locking);
     pending_once(locking.as_mut()).await;
     assert!(state.session_lock_requested.load(Ordering::SeqCst));
+    timeout(Duration::from_secs(5), async {
+        for (reply, worker) in observers {
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("an observer from the locked session returned success");
+            };
+            assert_eq!(error.0, listing::STALE);
+            worker.await.unwrap();
+        }
+        while lane.available_observers() != departure::MAX_OBSERVERS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("Lock releases all IPC slots while the admitted Leave is still parked");
     assert!(state.servers.lock().await.native(&server).is_some());
     assert_eq!(std::fs::read(&current).unwrap(), original_catalog);
     edge.release.notify_one();

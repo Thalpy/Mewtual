@@ -1,8 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
-import { checkNativeRemovedPosts, decodeNativeReviewRemovals, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
+import { checkNativeRemovedPosts, decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
 import { extendNativeCreateWindow, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
+
+test("Leave discloses member history access even when the roster is unavailable", () => {
+  assert.match(nativeLeaveHistoryDisclosure(true), /reopen saved messages as the founder/);
+  assert.match(nativeLeaveHistoryDisclosure(false), /lose access to it in the app/);
+  assert.match(nativeLeaveHistoryDisclosure(undefined), /Only founders can reopen/);
+  for (const role of [true, false, undefined]) {
+    assert.match(nativeLeaveHistoryDisclosure(role), /keeps your encrypted history on this device/);
+  }
+});
 
 test("moving the native history window in either direction preserves overlap, bounds and filtered gaps", () => {
   function page(start: number, next: number) {

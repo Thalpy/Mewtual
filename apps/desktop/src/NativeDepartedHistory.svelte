@@ -44,7 +44,7 @@
   onDestroy(() => { request += 1; });
 </script>
 
-<section class="departed-history" aria-label="Saved chat history">
+<section class="departed-history" aria-label={archive.canAudit ? "Saved chat history" : "Closed conversation"}>
   <header>
     <h2>{archive.canAudit ? "Saved chat history" : "Conversation closed"}</h2>
     <button type="button" class="ghost small" onclick={onLock}>Lock</button>
@@ -100,7 +100,7 @@
       {/if}
     {/if}
   {:else}
-    <p class="muted">You left this conversation on this device.</p>
+    <p class="muted">You left this conversation on this device. Your encrypted history stays here. Member history is unavailable to read after leaving.</p>
   {/if}
 </section>
 

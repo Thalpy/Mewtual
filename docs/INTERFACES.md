@@ -180,6 +180,14 @@ In the selected native Chat V2 mode, the locked main window can open an
 already departed vault using its passphrase and the exact native Lock
 generation. The reply reports whether that vault can show founder audit.
 The founder can page through the selected message originals and revisions.
+An ordinary member can open the closed-conversation view. Their encrypted
+history stays on disk, and the app tells them before leaving that they lose
+in-app access to it. When the roster is unavailable, the confirmation states
+that only founders can reopen messages after leaving.
+
+`leave_native_chat_server` admits up to four IPC observers, including retries
+of the same departure. Additional observers receive Busy. Lock retires the
+original UI observer and waits separately for any already admitted departure.
 The archive uses the same bounded audit-page schema as the active founder
 view, with no server ID or filesystem path supplied by the renderer.
 Opening the archive leaves the ordinary vault session locked. Lock and

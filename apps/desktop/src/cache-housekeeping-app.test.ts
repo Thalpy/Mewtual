@@ -19,13 +19,15 @@ const production = ts.transpileModule(handlers.map((n) => n.getFullText(tree)).j
 
 type State = {
   servers: { id: number; name: string; backend?: "text-v2"; context?: string }[];
-  leaveConfirm: { id: number; name: string; loss: unknown; current(): boolean } | null;
+  leaveConfirm: { id: number; name: string; loss: unknown; founder?: boolean; current(): boolean } | null;
   locked: boolean;
   uiStateReady: boolean;
   windowCloseInFlight: boolean;
   uiStateLoadGeneration: number;
   viewGeneration: number;
   nativeConversationRemoved: () => boolean;
+  nativeSettingsRoster: { server: number; context: string } | null;
+  nativeSettingsSelf: { founder: boolean } | undefined;
   showServerSettings: boolean;
   left: number[];
   calls: string[];
@@ -51,6 +53,7 @@ function stateWith(responses: Record<string, unknown>): State {
     leaveConfirm: null,
     locked: false, uiStateReady: true, windowCloseInFlight: false,
     uiStateLoadGeneration: 1, viewGeneration: 1, nativeConversationRemoved: () => false,
+    nativeSettingsRoster: null, nativeSettingsSelf: undefined,
     showServerSettings: true,
     left: [],
     calls: [],
@@ -151,6 +154,23 @@ test("a routine invite refresh retains a confirmed Leave for the same group", as
   assert.ok(state.leaveConfirm?.loss);
   app.confirmLeave();
   assert.deepEqual(state.left, [1]);
+});
+
+test("native Leave uses the history role only from the matching roster", async () => {
+  const state = stateWith({});
+  state.servers = [{ id: 1, name: "Native group", backend: "text-v2", context: "original" }];
+  state.nativeSettingsRoster = { server: 1, context: "previous" };
+  state.nativeSettingsSelf = { founder: true };
+  const app = load(state);
+  await app.requestLeave(1);
+  assert.equal(state.leaveConfirm?.founder, undefined);
+  state.nativeSettingsRoster = { server: 1, context: "original" };
+  await app.requestLeave(1);
+  assert.equal(state.leaveConfirm?.founder, true);
+  state.nativeSettingsSelf = { founder: false };
+  await app.requestLeave(1);
+  assert.equal(state.leaveConfirm?.founder, false);
+  assert.match(source, /nativeLeaveHistoryDisclosure\(leaving\.founder\)/);
 });
 
 test("the leave report is validated before the toast claims anything", () => {

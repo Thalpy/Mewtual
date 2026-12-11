@@ -929,7 +929,7 @@ impl JournalFile {
         }
         #[cfg(unix)]
         {
-            return Self::stamp(&self.file) == Some(self.change);
+            Self::stamp(&self.file) == Some(self.change)
         }
         #[cfg(windows)]
         {

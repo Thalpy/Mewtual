@@ -1,5 +1,13 @@
 # Mewtual; Handover
 
+## Combined Chat V2 integration
+
+The combined branch includes the reviewed Alpha 23 follow-ups and uses the
+enabled Chat V2 Preview bundle and its isolated vault. The Alpha 24 release
+branch owns its own build and publication. Leave bounds UI observers separately
+from the admitted departure. Founders can reopen saved messages after leaving.
+Members keep their encrypted history and lose in-app access after leaving.
+
 ## V2 server profiles
 
 The bottom-left avatar opens the per-server profile editor. Save keeps the full

@@ -667,7 +667,7 @@ try {
   // A private debugger endpoint plus our exact navigation prevents touching an existing app.
   // The native scenario opens its own fixture URL below. Starting the legacy
   // app only to interrupt its first load races the cold Svelte transform.
-  if (!["native-text", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
+  if (!["native-text", "native-text-departed", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
 
   if (process.env.FLOW_SCENARIO === "workspace-parity") {
     // Run one contract on both actual renderers. A painted or selected tab
@@ -1303,7 +1303,7 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(passphrase, "fixture password");
       passphrase.dispatchEvent(new Event("input", { bubbles: true }));
       (await wait(() => button("Unlock"), "unlock")).click();
-      (await wait(() => button("Open saved history"), "departure offer")).click();
+      (await wait(() => button("Open closed conversation"), "departure offer")).click();
       (await wait(() => button("View revisions"), "saved message")).click();
       const history = await wait(() => {
         const view = document.querySelector(".departed-history");

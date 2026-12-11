@@ -2,7 +2,7 @@
   import ChatAdminLedger from "./ChatAdminLedger.svelte";
   import NativeTextAudit from "./NativeTextAudit.svelte";
   import NativeDepartedHistory from "./NativeDepartedHistory.svelte";
-  import { decodeNativeReviewRemovals, openNativeDepartedArchive, type NativeDepartedArchive, type NativeReviewRemoval } from "./native-text-history.ts";
+  import { decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, type NativeDepartedArchive, type NativeReviewRemoval } from "./native-text-history.ts";
   import NativeTextFounderRoute from "./NativeTextFounderRoute.svelte";
   import type { LedgerReads } from "./chat-admin-ledger.ts";
   import { memberRole, identityForRoleLabel } from "./member-role.ts";
@@ -4184,7 +4184,7 @@
   let savedLimitForgets = $state<number | null>(null);
   let savedLimitBusy = $state(false);
   // Leave confirmation: what leaving will permanently delete from this device, loaded on request.
-  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null; context?: string; current(): boolean } | null>(null);
+  let leaveConfirm = $state<{ id: number; name: string; loss: LeaveLoss | null; context?: string; founder?: boolean; current(): boolean } | null>(null);
   // Second review R2-M1: the Pause/Remove/Keep (and pre-acquisition Resume) owner of each row, by
   // download ID. Native removal can wait indefinitely on an external folder, so one row's pending
   // mutation must never disable or refuse actions on another row; native also claims per download.
@@ -7438,6 +7438,7 @@
       error = vaultUnlockErrorText(e);
       if (!openArchive && error === "You left this conversation on this device. Its saved chat history is still here.") {
         departedArchiveOffered = true;
+        error = "You left this conversation on this device.";
       }
       return null;
     } finally {
@@ -9265,7 +9266,9 @@
     if (server.backend === "text-v2") {
       if (!server.context || nativeConversationRemoved(id, server.context)) return;
       const context = server.context;
-      leaveConfirm = { id, name, loss: null, context, current: () => current() && !nativeConversationRemoved(id, context) };
+      const founder = nativeSettingsRoster?.server === id && nativeSettingsRoster.context === context
+        ? nativeSettingsSelf?.founder : undefined;
+      leaveConfirm = { id, name, loss: null, context, founder, current: () => current() && !nativeConversationRemoved(id, context) };
       return;
     }
     leaveConfirm = { id, name, loss: null, current };
@@ -29694,7 +29697,7 @@
       {:else}
         {#if departedArchiveOffered}
           <button onclick={() => unlock(unlockSecret(), true)} disabled={unlocking || !unlockSecret()}>
-            {unlocking ? "Opening…" : "Open saved history"}
+            {unlocking ? "Opening…" : "Open closed conversation"}
           </button>
         {:else}
           <button onclick={() => unlock()} disabled={unlocking || !unlockSecret()}>
@@ -33384,7 +33387,7 @@
             <button class="ghost" title="Stay" onclick={() => (leaveConfirm = null)}>✕</button>
           </header>
           {#if leaving.context !== undefined}
-            <p>This closes the conversation on this device. Your saved chat history stays here.</p>
+            <p>{nativeLeaveHistoryDisclosure(leaving.founder)}</p>
           {:else}
           <p>Leaving forgets this server on this device and removes its cached files from this device. Coming back needs a fresh invite. Studio work keeps the files it still uses.</p>
           <!-- PR #56: leaving forgets the server's list of saved files, never the files. -->

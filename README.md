@@ -360,8 +360,8 @@ apps/desktop/src-tauri/target/release/bundle/deb/*.deb
 apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage
 ```
 
-As with a Windows source build, the result has no auto-update wiring: `tauri.official.conf.json`'s
-updater endpoint and key are only merged in by the `release.yml` workflow. CI runs the
+Source builds of the Chat V2 Preview use manual updates. Regular release branches
+have a separate signed-updater configuration. CI runs the
 frontend suite/check/build and the separate Tauri test/check workspace against Ubuntu's WebKitGTK
 development libraries. That proves the Linux build surface, not graphical portal, PipeWire or
 hardware-codec behaviour; see [Linux testing](docs/LINUX-TESTING.md) for the Docker lanes and the
@@ -372,11 +372,15 @@ real-desktop media boundary.
 <details>
 <summary><strong>Publish a GitHub alpha (maintainers)</strong></summary>
 
+This checkout builds the isolated Chat V2 Preview. Dispatch its guarded workflow
+from the matching preview release branch. The regular-release steps below apply
+on branches with the regular bundle identity and signed updater configuration.
+
 The manual **Release desktop alpha** workflow in `.github/workflows/release.yml` runs the frontend
 checks, builds the Windows installer and the Linux `.AppImage` and `.deb` with the updater config
 merged in, and collects them into a single **draft** GitHub release:
 
-1. Commit and push the release version and changelog to `main`.
+1. Commit and push the release version and changelog to the regular release branch.
 2. Open the repository's **Actions** tab on GitHub.
 3. Select **Release desktop alpha**, then **Run workflow**.
 4. When it succeeds, open **Releases**, review the generated draft and its bundles, confirm the

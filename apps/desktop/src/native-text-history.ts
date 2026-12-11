@@ -6,6 +6,14 @@ export type NativeOriginal = {
   body: { kind: "create"; text: string; reply_to: string | null } | { kind: "edit"; create: string; text: string }
     | { kind: "delete" | "join"; create: string };
 };
+
+/** The selected roster can be unavailable when the confirmation opens. */
+export function nativeLeaveHistoryDisclosure(founder: boolean | undefined): string {
+  const retained = "Leaving keeps your encrypted history on this device.";
+  if (founder === true) return `${retained} You can reopen saved messages as the founder.`;
+  if (founder === false) return `${retained} You lose access to it in the app after leaving.`;
+  return `${retained} Only founders can reopen saved messages after leaving.`;
+}
 export type NativeOriginalPage = { backend: "text-v2"; scope: "own-saved-originals"; next: string; end_exclusive: string; items: NativeOriginal[] };
 type OriginalWindow = { start: string; next: string; end: string; items: NativeOriginal[] };
 
