@@ -1000,6 +1000,19 @@ impl NativeTextJoinedStorage {
         crate::store::persistence::governance_layout::joined::review_receive::with_linked_review_stage_fault_for_test(run)
     }
 
+    /// Native acceptance hook after the shared claim and root are covered.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_linked_review_claim_fault_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        crate::store::persistence::governance_layout::joined::review_receive::with_linked_review_claim_fault_for_test(run)
+    }
+
+    /// Interrupt the acceptance fixture after Current is synced and before
+    /// the linked declaration claim is retired.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn with_linked_review_selected_fault_for_test<T>(run: impl FnOnce() -> T) -> (T, bool) {
+        crate::store::persistence::governance_layout::joined::review_receive::with_linked_review_selected_fault_for_test(run)
+    }
+
     fn replay_linked_review_parent<R: CryptoRngCore>(
         &mut self,
         negative: &RequestCancellation,
