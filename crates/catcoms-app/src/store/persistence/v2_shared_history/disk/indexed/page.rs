@@ -443,6 +443,60 @@ impl SharedHistoryDisk {
         self.indexed_page_query(key, PageQuery::Snapshot(cursor), filter, session, work)
     }
 
+    /// Read one original for an offline ActionV1 migration. Only an exact
+    /// unfiltered snapshot can enumerate all selected rows. The callback sees
+    /// the original ciphertext while its file, snapshot and read payment are
+    /// still held. Stage any derived result in memory until the final proof
+    /// succeeds, since the callback can run before a stale read is refused.
+    #[cfg(test)]
+    pub(in crate::store::persistence) fn visit_indexed_action_v1_migration_original<T>(
+        &self,
+        key: &[u8; 32],
+        page: &IndexedActionPage,
+        index: usize,
+        session: &VaultSessionGuard,
+        visit: impl FnOnce(SharedArchiveIndexValueData, &[u8], &[u8]) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if self.indexed.as_ref().ok_or_else(refused)?.format != IndexedHistoryFormat::ActionV1
+            || page.cursor.position.snapshot.is_none()
+            || page.cursor.filter.is_some()
+            || page.cursor.range.is_some()
+        {
+            return Err(refused());
+        }
+        let row = *page.rows_data().get(index).ok_or_else(refused)?;
+        let _fee = self.pool.try_reserve(self.disk_fee())?;
+        let _lease = session.retain_for_physical_work();
+        self.indexed_clean()?;
+        self.require_indexed_page(key, page, session)
+            .map_err(page_error)?;
+        // A live Head does not prove that the path used to enumerate this
+        // row still exists. Reopen and hold that exact authenticated path.
+        let index = index::ActionIndex::new(key, self.indexed_layout()?, self.scope);
+        let mut path = Vec::with_capacity(MAX_PATH);
+        if index.lookup(page.cursor.selected.root, row.action, |id| {
+            self.indexed_page(id, &mut path)
+        })? != Some(row)
+        {
+            return Err(refused());
+        }
+        let mut opened = self.indexed_original(key, row)?;
+        for node in &mut path {
+            node.require()?;
+        }
+        self.require_indexed_page(key, page, session)
+            .map_err(page_error)?;
+        let result = visit(row, opened.original.original_bytes(), &opened.file.bytes);
+        self.indexed_clean()?;
+        self.require_indexed_page(key, page, session)
+            .map_err(page_error)?;
+        for node in &mut path {
+            node.require()?;
+        }
+        opened.file.require()?;
+        result
+    }
+
     /// Range pages remain bound to one exact selected Head. The caller
     /// separately proves target or Admission eligibility before exposure.
     pub(in crate::store::persistence) fn indexed_range_page(
