@@ -23,7 +23,8 @@ HEAD_TEST = "native_text::tests::linked_rejoin_predecessor::"
 WRITTEN = re.compile(r"\blinked rejoin predecessor fixtures: (\d+) written$")
 CHECKED = re.compile(r"\blinked rejoin predecessor gate: (\d+) fixtures checked$")
 RECOVERED = re.compile(r"\blinked rejoin predecessor fixtures: (\d+) recovered$")
-CUTS = ("claim", "stage", "selected")
+CUTS = ("claim", "stage", "selected-with-claim", "selected")
+FIXTURE_COUNT = len(CUTS) + 2  # Ordinary donor and copied positive control.
 
 
 def git(*args: str, cwd: Path = REPO) -> str:
@@ -109,7 +110,7 @@ def run() -> None:
         env = dict(os.environ, MEWTUAL_LINKED_A2_FIXTURES=str(fixtures))
         head_env = dict(env, CARGO_TARGET_DIR=str(head_target), CARGO_BUILD_BUILD_DIR=str(head_target))
         old_env = dict(env, CARGO_TARGET_DIR=str(old_target), CARGO_BUILD_BUILD_DIR=str(old_target))
-        run_case("generate", head_command("generate"), REPO, head_env, logs, WRITTEN, 4)
+        run_case("generate", head_command("generate"), REPO, head_env, logs, WRITTEN, FIXTURE_COUNT)
         before = {cut: inventory(fixtures / cut) for cut in CUTS}
 
         # The Actions checkout can be shallow. Both paths still assert the exact SHA.
@@ -135,7 +136,7 @@ def run() -> None:
                     "--test", "linked_rejoin_gate", "predecessor_refuses_the_linked_cuts",
                     "--", "--exact", "--nocapture", "--test-threads=1",
                 ],
-                checkout, old_env, logs, CHECKED, 4,
+                checkout, old_env, logs, CHECKED, FIXTURE_COUNT,
             )
             if verify_old_source(checkout, probe) != identity:
                 raise RuntimeError("predecessor source or dependency lock changed during execution")
@@ -158,14 +159,14 @@ def run() -> None:
             if inventory(fixtures / cut) != original:
                 raise RuntimeError(f"the pinned predecessor changed the {cut} fixture")
 
-        run_case("recover", head_command("recover"), REPO, head_env, logs, RECOVERED, 3)
+        run_case("recover", head_command("recover"), REPO, head_env, logs, RECOVERED, len(CUTS))
 
 
 def self_test() -> None:
     cases = (
-        (WRITTEN, "linked rejoin predecessor fixtures: 4 written", "4"),
-        (CHECKED, "linked rejoin predecessor gate: 4 fixtures checked", "4"),
-        (RECOVERED, "linked rejoin predecessor fixtures: 3 recovered", "3"),
+        (WRITTEN, f"linked rejoin predecessor fixtures: {FIXTURE_COUNT} written", str(FIXTURE_COUNT)),
+        (CHECKED, f"linked rejoin predecessor gate: {FIXTURE_COUNT} fixtures checked", str(FIXTURE_COUNT)),
+        (RECOVERED, f"linked rejoin predecessor fixtures: {len(CUTS)} recovered", str(len(CUTS))),
     )
     for pattern, line, count in cases:
         match = pattern.search(f"test exact_case ... {line}")

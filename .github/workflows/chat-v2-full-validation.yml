@@ -45,7 +45,7 @@ env:
 jobs:
   linked-rejoin-predecessor:
     name: Linked rejoin predecessor (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'linked-rejoin-predecessor'
+    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'linked-rejoin-predecessor' || inputs.scope == 'all')
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:

@@ -25,6 +25,7 @@ pub(super) const SCRATCH_NAME: &str = "chat-critical-namespaces.review-receiver.
 enum NativeCut {
     Claim,
     Stage,
+    Selected,
 }
 
 #[cfg(feature = "native-chat-test-hooks")]
@@ -48,6 +49,15 @@ pub(in crate::store) fn with_linked_review_claim_fault_for_test<T>(
     run: impl FnOnce() -> T,
 ) -> (T, bool) {
     with_native_cut(NativeCut::Claim, run)
+}
+
+/// Stop after the selected Current and its directory are durable, while the
+/// original claim still fences older readers.
+#[cfg(feature = "native-chat-test-hooks")]
+pub(in crate::store) fn with_linked_review_selected_fault_for_test<T>(
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    with_native_cut(NativeCut::Selected, run)
 }
 
 #[cfg(feature = "native-chat-test-hooks")]
@@ -553,6 +563,8 @@ fn finish_output(
     root.sync()?;
     #[cfg(test)]
     super::fault::cut(ReceiverFault::LinkedSelected)?;
+    #[cfg(feature = "native-chat-test-hooks")]
+    interrupt_native_fixture(NativeCut::Selected)?;
     (parent.require_preserved)()?;
     required_outputs()?;
     exact_held(

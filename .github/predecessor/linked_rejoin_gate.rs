@@ -2,9 +2,11 @@
 use catcoms_app::store::{
     ArchiveBootstrapCatalogPolicy, ArchiveFounderPolicy, CanonicalFilenameInventoryPolicy,
     CriticalCatalogReadPool, FreshV2TextFounderPolicy, GenesisSeedBudget, NativeTextJoinedRecovery,
-    NativeTextJoinedStorage, NativeTextSourcePolicy, NativeUiInvocationBudget,
-    V2CurrentLayoutPolicy, V2MemberOutboxPolicy, V2TextHostPolicy,
+    NativeTextJoinedStorage, NativeTextSourcePolicy, NativeTextSourceRetirementStatus,
+    NativeUiInvocationBudget, V2CurrentLayoutPolicy, V2MemberOutboxPolicy, V2TextHostPolicy,
 };
+use catcoms_app::AppError;
+use catcoms_crypto::keystore::KeystoreError;
 use catcoms_rt::{RequestCancellation, SystemClock};
 use catcoms_sync::owner_v2::FounderSnapshotLimits;
 use rand_chacha::ChaCha20Rng;
@@ -18,6 +20,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64},
         Arc,
     },
+    time::Duration,
 };
 
 const SECRET: &[u8] = b"native text fixture secret";
@@ -90,7 +93,7 @@ fn source_policy() -> NativeTextSourcePolicy {
     NativeTextSourcePolicy::new(pool, ROWS, founder).unwrap()
 }
 
-fn run_positive_control(ordinary: &Path, expected_row: u64) {
+async fn run_positive_control(ordinary: &Path, expected_row: u64) {
     let original = NativeTextJoinedStorage::open_for_native_startup(
         ordinary,
         SECRET,
@@ -133,6 +136,17 @@ fn run_positive_control(ordinary: &Path, expected_row: u64) {
         .prepare_recovered_joined_row(&vault, &authentication)
         .expect("the predecessor must prepare the actual current A2 row");
     assert_eq!(row.id_data(), expected_row);
+    drop((row, authentication));
+    // The copy names the same A2 listener as the original. Wait for the
+    // original owner to drain its TCP transport before opening the copy.
+    let mut retirement = sources.prepare_retirement().unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while retirement.try_retire().unwrap() != NativeTextSourceRetirementStatus::Drained {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the pinned positive control must release its original listener");
 }
 
 fn require_absent(root: &Path, name: &str) {
@@ -163,21 +177,30 @@ async fn predecessor_refuses_the_linked_cuts() {
         .parse::<u64>()
         .unwrap();
     assert!(expected_row > 1);
-    for name in [CLAIM, STAGE, PREDECESSOR, MARKER, DIRECTORY, SCRATCH] {
-        require_absent(&ordinary, name);
-    }
-    for name in OLD_ROLES {
-        require_file(&ordinary, name);
-    }
+    let ordinary_copy = root.join("ordinary-copy");
     let old_current = fs::read(ordinary.join(CURRENT)).unwrap();
     let old_files = OLD_ROLES.map(|name| (name, fs::read(ordinary.join(name)).unwrap()));
-    run_positive_control(&ordinary, expected_row);
+    for path in [&ordinary, &ordinary_copy] {
+        for name in [CLAIM, STAGE, PREDECESSOR, MARKER, DIRECTORY, SCRATCH] {
+            require_absent(path, name);
+        }
+        assert_eq!(fs::read(path.join(CURRENT)).unwrap(), old_current);
+        for (name, bytes) in &old_files {
+            assert_eq!(&fs::read(path.join(name)).unwrap(), bytes);
+        }
+        run_positive_control(path, expected_row).await;
+    }
+    assert_eq!(fs::read(ordinary.join(CURRENT)).unwrap(), old_current);
+    for (name, bytes) in &old_files {
+        assert_eq!(&fs::read(ordinary.join(name)).unwrap(), bytes);
+    }
 
     // These are independent expectations from the old-side probe. The
     // fixture producer does not supply its own refusal classification.
     for (case, claim, stage, selected, outputs) in [
         ("claim", true, false, false, false),
         ("stage", true, true, false, true),
+        ("selected-with-claim", true, false, true, true),
         ("selected", false, false, true, true),
     ] {
         let path = root.join(case);
@@ -205,16 +228,23 @@ async fn predecessor_refuses_the_linked_cuts() {
                 require_absent(&path, name);
             }
         }
+        let error = match NativeTextJoinedStorage::open_for_native_startup(
+            &path,
+            SECRET,
+            &mut ChaCha20Rng::seed_from_u64(4),
+            catalog_policy(),
+        ) {
+            Ok(_) => panic!("the pinned predecessor accepted {case}"),
+            Err(error) => error,
+        };
+        // A bare linked claim can reach a different historical seed-key
+        // domain. The other cuts must fail the older shape/presence checks.
         assert!(
-            NativeTextJoinedStorage::open_for_native_startup(
-                &path,
-                SECRET,
-                &mut ChaCha20Rng::seed_from_u64(4),
-                catalog_policy(),
-            )
-            .is_err(),
-            "the pinned predecessor accepted {case}",
+            matches!(&error, AppError::Invalid(_))
+                || (case == "claim"
+                    && matches!(&error, AppError::Keystore(KeystoreError::Decrypt))),
+            "unrelated predecessor failure for {case}: {error:?}"
         );
     }
-    println!("linked rejoin predecessor gate: 4 fixtures checked");
+    println!("linked rejoin predecessor gate: 6 fixtures checked");
 }

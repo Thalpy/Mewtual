@@ -2,7 +2,10 @@
 use super::*;
 use catcoms_app::store::NativeTextJoinedStorage;
 use catcoms_storage::kept::session_id;
-use std::{fs, io::ErrorKind};
+use std::{
+    fs,
+    io::{ErrorKind, Read},
+};
 
 const CURRENT: &str = "chat-critical-namespaces.bin";
 const PREDECESSOR: &str = "chat-critical-namespaces.rejoin-review-parent.bin";
@@ -26,6 +29,7 @@ const OLD_ROLES: [&str; 8] = [
 enum Cut {
     Claim,
     Stage,
+    SelectedWithClaim,
     Selected,
 }
 
@@ -34,12 +38,18 @@ impl Cut {
         match self {
             Self::Claim => "claim",
             Self::Stage => "stage",
+            Self::SelectedWithClaim => "selected-with-claim",
             Self::Selected => "selected",
         }
     }
 }
 
-const CUTS: [Cut; 3] = [Cut::Claim, Cut::Stage, Cut::Selected];
+const CUTS: [Cut; 4] = [
+    Cut::Claim,
+    Cut::Stage,
+    Cut::SelectedWithClaim,
+    Cut::Selected,
+];
 
 pub(super) fn fixture_root() -> PathBuf {
     let root = PathBuf::from(
@@ -54,8 +64,14 @@ pub(super) fn fixture_root() -> PathBuf {
 async fn generate() {
     assert!(fs::read_dir(fixture_root()).unwrap().next().is_none());
     native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinkedPredecessor).await;
-    assert_eq!(fs::read_dir(fixture_root()).unwrap().count(), 5);
-    println!("linked rejoin predecessor fixtures: 4 written");
+    assert_eq!(
+        fs::read_dir(fixture_root()).unwrap().count(),
+        CUTS.len() + 3
+    );
+    println!(
+        "linked rejoin predecessor fixtures: {} written",
+        CUTS.len() + 2
+    );
 }
 
 fn absent(path: &Path) {
@@ -94,6 +110,9 @@ pub(super) fn export(original: &Path, caller: &catcoms_rt::RequestCancellation, 
     // here, then release the lock before copying its file on Windows.
     drop(catcoms_storage::vault::acquire_vault_session(original).unwrap());
     let current = fs::read(original.join(CURRENT)).unwrap();
+    // The pinned reader uses the same tree-copy path for its ordinary
+    // control and for each interrupted transaction.
+    copy_closed_tree(original, &root.join("ordinary-copy"), 0, &mut 256);
     for cut in CUTS {
         let path = root.join(cut.directory());
         copy_closed_tree(original, &path, 0, &mut 256);
@@ -126,11 +145,17 @@ pub(super) fn export(original: &Path, caller: &catcoms_rt::RequestCancellation, 
                 Cut::Stage => {
                     NativeTextJoinedStorage::with_linked_review_stage_fault_for_test(cover)
                 }
+                Cut::SelectedWithClaim => {
+                    NativeTextJoinedStorage::with_linked_review_selected_fault_for_test(cover)
+                }
                 Cut::Selected => unreachable!(),
             };
             assert!(reached, "reached the real synced cut {}", cut.directory());
             assert!(matches!(result, Err(catcoms_app::AppError::Io(_))));
-            assert_eq!(fs::read(path.join(CURRENT)).unwrap(), current);
+            assert_eq!(
+                fs::read(path.join(CURRENT)).unwrap() != current,
+                cut == Cut::SelectedWithClaim
+            );
             assert!(path.join(LINKED_REVIEW_CLAIM).is_file());
             if cut == Cut::Claim {
                 for output in OUTPUTS {
@@ -138,7 +163,11 @@ pub(super) fn export(original: &Path, caller: &catcoms_rt::RequestCancellation, 
                 }
                 absent(&path.join(LINKED_CATALOG_STAGE));
             } else {
-                assert!(path.join(LINKED_CATALOG_STAGE).is_file());
+                if cut == Cut::Stage {
+                    assert!(path.join(LINKED_CATALOG_STAGE).is_file());
+                } else {
+                    absent(&path.join(LINKED_CATALOG_STAGE));
+                }
                 assert_eq!(fs::read(path.join(PREDECESSOR)).unwrap(), current);
             }
         }
@@ -148,7 +177,7 @@ pub(super) fn export(original: &Path, caller: &catcoms_rt::RequestCancellation, 
     fs::write(root.join("replacement-row"), expected_row.to_string()).unwrap();
 }
 
-fn observe(path: &Path) -> fs::File {
+fn observe(path: &Path) -> (fs::File, Vec<u8>) {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(windows)]
@@ -157,7 +186,27 @@ fn observe(path: &Path) -> fs::File {
         // Hold the native identity without preventing the real Stage rename.
         options.share_mode(0x1 | 0x2 | 0x4);
     }
-    options.open(path).unwrap()
+    let mut file = options.open(path).unwrap();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).unwrap();
+    (file, bytes)
+}
+
+fn require_preserved(path: &Path, previous: (fs::File, Vec<u8>)) {
+    let (current_file, current_bytes) = observe(path);
+    let (previous_file, previous_bytes) = previous;
+    assert_eq!(
+        session_id(&current_file).unwrap(),
+        session_id(&previous_file).unwrap(),
+        "recovery replaced {}",
+        path.display()
+    );
+    assert_eq!(
+        current_bytes,
+        previous_bytes,
+        "recovery changed {}",
+        path.display()
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -186,16 +235,16 @@ async fn recover() {
         let previous = match cut {
             Cut::Claim => None,
             Cut::Stage => Some(LINKED_CATALOG_STAGE),
-            Cut::Selected => Some(CURRENT),
+            Cut::SelectedWithClaim | Cut::Selected => Some(CURRENT),
         }
-        .map(|name| {
-            (
-                observe(&path.join(name)),
-                fs::read(path.join(name)).unwrap(),
-            )
+        .map(|name| observe(&path.join(name)));
+        let preserved_outputs =
+            (cut != Cut::Claim).then(|| OUTPUTS.map(|name| observe(&path.join(name))));
+        let preserved_roles = old_files.each_ref().map(|(name, expected)| {
+            let role = observe(&path.join(name));
+            assert_eq!(&role.1, expected);
+            role
         });
-        let preserved_outputs = (cut != Cut::Claim)
-            .then(|| OUTPUTS.map(|name| (name, fs::read(path.join(name)).unwrap())));
 
         let (desktop, window, queue) = app(path.clone(), None, true);
         *desktop
@@ -227,20 +276,16 @@ async fn recover() {
         let current = path.join(CURRENT);
         assert_ne!(fs::read(&current).unwrap(), old_current);
         assert_eq!(fs::read(path.join(PREDECESSOR)).unwrap(), old_current);
-        if let Some((file, bytes)) = previous {
-            assert_eq!(
-                session_id(&observe(&current)).unwrap(),
-                session_id(&file).unwrap()
-            );
-            assert_eq!(fs::read(&current).unwrap(), bytes);
+        if let Some(previous) = previous {
+            require_preserved(&current, previous);
         }
         if let Some(outputs) = preserved_outputs {
-            for (name, bytes) in outputs {
-                assert_eq!(fs::read(path.join(name)).unwrap(), bytes);
+            for (name, previous) in OUTPUTS.into_iter().zip(outputs) {
+                require_preserved(&path.join(name), previous);
             }
         }
-        for (name, bytes) in &old_files {
-            assert_eq!(&fs::read(path.join(name)).unwrap(), bytes);
+        for (name, previous) in OLD_ROLES.into_iter().zip(preserved_roles) {
+            require_preserved(&path.join(name), previous);
         }
         for name in [
             LINKED_REVIEW_CLAIM,
@@ -257,5 +302,8 @@ async fn recover() {
         drop((close, state, window));
         drop(desktop);
     }
-    println!("linked rejoin predecessor fixtures: 3 recovered");
+    println!(
+        "linked rejoin predecessor fixtures: {} recovered",
+        CUTS.len()
+    );
 }

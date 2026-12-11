@@ -34,7 +34,8 @@ pub use journal::{
 pub(in crate::store) use linked_declaration::check_linked_outputs_at_each_cut_for_test;
 #[cfg(feature = "native-chat-test-hooks")]
 pub(in crate::store) use linked_declaration::{
-    with_linked_review_claim_fault_for_test, with_linked_review_stage_fault_for_test,
+    with_linked_review_claim_fault_for_test, with_linked_review_selected_fault_for_test,
+    with_linked_review_stage_fault_for_test,
 };
 pub(in crate::store) use plan::ApprovalSelection;
 pub(in crate::store) use read::{
