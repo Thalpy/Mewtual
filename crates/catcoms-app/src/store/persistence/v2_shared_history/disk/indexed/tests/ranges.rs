@@ -44,6 +44,43 @@ fn save(
     .commit(disk, &KEY)
     .unwrap()
 }
+#[test]
+fn indexed_action_v1_migration_refuses_an_unfiltered_ranges_v2_snapshot() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("received");
+    std::fs::create_dir(&path).unwrap();
+    let root = HeldDirectory::open(path.clone()).unwrap();
+    let session = acquire_vault_session(temp.path()).unwrap();
+    let pool = CriticalCatalogReadPool::new(4 * INDEXED_RANGES_DISK_FEE).unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(0x1d1341);
+    initialize_ranges(&root, &mut rng);
+    let disk = ranges_owner(&path, &pool);
+    let record = save(
+        &disk,
+        &create(1),
+        OwnerFactId::from_bytes([21; 32]),
+        &mut rng,
+        &session,
+    );
+    let page = disk
+        .indexed_action_page(
+            &KEY,
+            None,
+            None,
+            &session,
+            pool.try_reserve(INDEXED_ACTION_PAGE_WORK_FEE).unwrap(),
+        )
+        .unwrap();
+    assert_eq!(page.rows_data()[0].action, record.action);
+    assert!(disk
+        .visit_indexed_action_v1_migration_original::<()>(&KEY, &page, 0, &session, |_, _, _| {
+            panic!(
+                "an otherwise eligible snapshot from the wrong archive format cannot supply input"
+            )
+        })
+        .is_err());
+}
+
 fn collect(
     disk: &SharedHistoryDisk,
     query: IndexedRangeQuery,
