@@ -140,6 +140,40 @@ impl Budget {
         Self::shared_pool(&POOL, ORDINARY_LIMITS)
     }
 
+    /// A large file response has an isolated lower pool and one node-level slot.
+    /// Retaining a page cannot use credits reserved for chat or governance.
+    pub(super) fn workspace_files() -> Arc<Self> {
+        static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        Self::shared_pool(
+            &POOL,
+            Limits {
+                driver_bytes: 2 * 1024 * 1024,
+                process_bytes: 16 * 1024 * 1024,
+                driver_records: 4,
+                process_records: 32,
+                driver_requests: 1,
+                process_requests: 8,
+                response_max: catcoms_rt::WORKSPACE_FILE_RESPONSE_MAX_BYTES,
+            },
+        )
+    }
+    /// A pull can retain one P1 page while the caller checks and persists its
+    /// bounded signed operations. It cannot consume file or chat delivery slots.
+    pub(super) fn workspace_studio() -> Arc<Self> {
+        static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        Self::shared_pool(
+            &POOL,
+            Limits {
+                driver_bytes: 2 * 1024 * 1024,
+                process_bytes: 16 * 1024 * 1024,
+                driver_records: 4,
+                process_records: 32,
+                driver_requests: 1,
+                process_requests: 8,
+                response_max: catcoms_rt::WORKSPACE_STUDIO_RESPONSE_MAX_BYTES,
+            },
+        )
+    }
     pub(super) fn native_discovery() -> Arc<Self> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         Self::shared_pool(

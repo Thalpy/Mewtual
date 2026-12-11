@@ -1,3 +1,4 @@
+import { nativeSoundStorageKey } from "./notification-sounds.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 
@@ -100,4 +101,14 @@ test("the crunch built-in survives persistence and wins tone precedence like def
   assert.deepEqual(resolveNotificationSound(true, global, server, "message"), {
     enabled: true, custom: null, builtIn: "crunch", source: "built-in",
   });
+});
+
+test("native sound overrides survive remounts without exposing an admission token in plaintext", async () => {
+  const a = "af".repeat(32), b = "0b".repeat(32);
+  const key = await nativeSoundStorageKey(a);
+  assert.match(key, /^catcoms\.sound\.native\.[a-f0-9]{64}\.v1$/);
+  assert.ok(!key.includes(a));
+  assert.equal(await nativeSoundStorageKey(a), key);
+  assert.notEqual(await nativeSoundStorageKey(b), key);
+  await assert.rejects(nativeSoundStorageKey("7"));
 });

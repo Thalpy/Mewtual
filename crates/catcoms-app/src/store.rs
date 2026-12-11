@@ -56,7 +56,6 @@ pub use persistence::governance_layout::joined::local_departure::NativeTextDepar
 mod mounted;
 mod native_text_invite;
 mod native_text_roster;
-pub use critical_namespaces::NativeTextFounderDependencyProvider;
 pub use critical_namespaces::NativeTextInvitePublication;
 pub use critical_namespaces::NativeTextJoinedRegistrationData;
 pub use critical_namespaces::NativeTextJoinedRegistryRowData;
@@ -112,6 +111,7 @@ pub use critical_namespaces::{
     NativeTextColdFounderSource, NativeTextFounderReviewExchange, NativeTextFounderReviewPage,
     NativeTextFounderReviewReply, NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
 };
+pub use critical_namespaces::{NativeTextFounderDependencyProvider, NativeWorkspaceFileProvider};
 pub use critical_namespaces::{
     NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveMigrationBundle,
@@ -151,6 +151,21 @@ pub use native_text_invite::{
     NativeTextSavedJoinResponse, MAX_NATIVE_TEXT_INVITE_PACKET_BYTES,
 };
 pub use native_text_roster::{NativeTextReviewRemoval, NativeTextRoster, NativeTextRosterMember};
+pub use persistence::v2_member_transport::founder_history::workspace_files::{
+    NativeWorkspaceSourceRead, NativeWorkspaceSourceTask,
+};
+pub use persistence::v2_member_transport::founder_history::workspace_pull::{
+    NativeFounderWorkspaceExchange, NativeFounderWorkspaceReply, NativeWorkspacePage,
+    NativeWorkspaceQuery,
+};
+pub use persistence::workspace_wiki::{
+    NativeDiscoveryRegistration, NativeFileRequest, NativeFileResult, NativeMissingFileChunk,
+    NativeStudioAnswer, NativeStudioInbound, NativeStudioMedia, NativeStudioPager,
+    NativeStudioPeerAction, NativeStudioPeerResult, NativeStudioPreparation, NativeStudioRequest,
+    NativeStudioResult, NativeUploadOrigin, NativeUploadPlan, NativeWikiAction, NativeWikiReply,
+    NativeWorkspaceChange, NativeWorkspaceJournal, NativeWorkspaceNotices, NativeWorkspaceSender,
+    NativeWorkspaceSession, NativeWorkspaceSubscription,
+};
 mod native_text_review;
 pub use native_text_review::NativeTextInitialReviewRequest;
 pub use persistence::governance_layout::joined::rejoin::{
@@ -166,8 +181,9 @@ pub use persistence::v2_member_transport::founder_history::recovery::{
     NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
 };
 pub use persistence::v2_member_transport::{
-    NativeTextFounderAudit, NativeTextFounderDependencyExchange,
-    NativeTextFounderDependencyResponse, NativeTextFounderFrameOutcome, NativeTextFounderReceived,
+    NativeTextArchiveCopy, NativeTextCopyHolder, NativeTextFounderAudit,
+    NativeTextFounderDependencyExchange, NativeTextFounderDependencyResponse,
+    NativeTextFounderFrameOutcome, NativeTextFounderReceived,
 };
 pub use persistence::v2_review_hold::{
     NativeTextHeldCase, NativeTextHeldReviewContinuation, NativeTextHeldReviewDecision,
@@ -707,6 +723,7 @@ mod persistence {
     pub(super) mod v2_review_hold;
     pub(in crate::store) mod v2_shared_history;
     pub(in crate::store) mod v2_text;
+    pub(in crate::store) mod workspace_wiki;
     pub(in crate::store) use cold_source_read::v2_genesis_activation;
     pub use cold_source_read::RetainedBootstrapSourceData;
     pub(in crate::store) use cold_source_read::RetainedPromotedGenesisSdk;
@@ -4150,7 +4167,19 @@ mod persistence {
     fn atomic_write_with_hook_and_sync(
         path: &Path,
         bytes: &[u8],
+        phase: impl FnMut(AtomicWritePhase, &Path),
+        sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<(), AppError> {
+        atomic_write_checked(path, bytes, phase, |_| Ok(()), sync_parent)
+    }
+
+    /// A checked replacement validates the captured previous destination and
+    /// its live owner after staging/fsync, at the final rename admission.
+    fn atomic_write_checked(
+        path: &Path,
+        bytes: &[u8],
         mut phase: impl FnMut(AtomicWritePhase, &Path),
+        before_rename: impl FnOnce(&Path) -> Result<(), AppError>,
         sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<(), AppError> {
         let (mut staged, mut staging) = create_staging_file(path)?;
@@ -4162,6 +4191,7 @@ mod persistence {
             .map_err(|error| AppError::Io(error.to_string()))?;
         drop(staged);
         phase(AtomicWritePhase::TempSynced, &staging.path);
+        before_rename(&staging.path)?;
         fs::rename(&staging.path, path).map_err(|e| AppError::Io(e.to_string()))?;
         staging.remove_on_drop = false;
         phase(AtomicWritePhase::Renamed, &staging.path);
@@ -4339,6 +4369,7 @@ mod persistence {
         // because starting one would need the store back. The phantom names the real relationship
         // rather than an anonymous lifetime, so the exclusion cannot be weakened by accident later.
         _store: std::marker::PhantomData<&'a mut ServerStore>,
+        scope: Option<catcoms_rt::RequestCancellation>,
     }
 
     /// Result of attempting to replace one inventoried record.
@@ -4373,7 +4404,22 @@ mod persistence {
         /// this gives the eight physical replacement sites the same type-level discipline that
         /// the guard already gives inventory-generation rotation.
         pub(in crate::store) fn write(self, path: &Path, bytes: &[u8]) -> EpochWrite {
-            let result = atomic_write(path, bytes);
+            let result = match self.scope {
+                Some(scope) => atomic_write_checked(
+                    path,
+                    bytes,
+                    |_, _| {},
+                    |_| {
+                        if scope.is_cancelled() {
+                            Err(AppError::Invalid("Studio membership changed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    sync_directory,
+                ),
+                None => atomic_write(path, bytes),
+            };
             let visible =
                 result.is_ok() || matches!(&result, Err(AppError::CommittedButNotDurable(_)));
             EpochWrite { visible, result }
@@ -4427,6 +4473,7 @@ mod persistence {
             self.inventory_generation = std::sync::Arc::new(());
             EpochMutation {
                 _store: std::marker::PhantomData,
+                scope: self.studio_write_scope.clone(),
             }
         }
 
@@ -5661,12 +5708,28 @@ mod persistence {
         ) -> Result<(), AppError> {
             atomic_write(&self.cache_setting_path(id), bytes)
         }
+        #[cfg(test)]
         pub(super) fn write_saved_files_record(
             &self,
             id: u64,
             bytes: &[u8],
         ) -> Result<(), AppError> {
-            atomic_write(&self.saved_files_path(id), bytes)
+            self.write_saved_files_record_checked(id, bytes, || Ok(()))
+        }
+
+        pub(super) fn write_saved_files_record_checked(
+            &self,
+            id: u64,
+            bytes: &[u8],
+            before_rename: impl FnOnce() -> Result<(), AppError>,
+        ) -> Result<(), AppError> {
+            atomic_write_checked(
+                &self.saved_files_path(id),
+                bytes,
+                |_, _| {},
+                |_| before_rename(),
+                sync_directory,
+            )
         }
         pub(super) fn write_saved_limit_record(
             &self,
@@ -5827,6 +5890,17 @@ impl SavedLimitLoad {
     }
 }
 
+/// Weak, per-group physical file owners shared by concurrent member operations.
+type WorkspaceFileOwners = std::sync::Mutex<
+    std::collections::HashMap<
+        Vec<u8>,
+        (
+            catcoms_crypto::DeviceId,
+            std::sync::Weak<std::sync::Mutex<Box<dyn BlobStore + Send>>>,
+        ),
+    >,
+>;
+
 /// A passphrase-gated, on-disk store for a member's servers.
 pub struct ServerStore {
     // Caller handle only, NEVER an outstanding prepaid fee. Every actual configured catalog
@@ -5864,6 +5938,17 @@ pub struct ServerStore {
     review_receive_mount: std::sync::Mutex<
         Option<persistence::governance_layout::joined::review_receive::SelectedReviewReceiver>,
     >,
+    // Foreground saves and received Wiki edits share the same sealed replica on this mount.
+    // Never hold this across a network request or a wait for a native row.
+    workspace_wiki_writer: std::sync::Mutex<()>,
+    workspace_studio: persistence::workspace_wiki::StudioMountSlot,
+    // Present only during a member-authorized transaction in the account's creative child.
+    // The original parent and the selected joined-prefix negatives reach the rename itself.
+    studio_write_scope: Option<catcoms_rt::RequestCancellation>,
+    // File cache and retained-transfer accounting have one physical owner per mounted group.
+    workspace_files: WorkspaceFileOwners,
+    workspace_file_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    workspace_file_next_read: std::sync::atomic::AtomicU64,
     // Namespace5 marker + held member-outbox parent, installed only by the concrete configured
     // handler. Its presence is mount DATA, never a member-source or save permission.
     member_outbox_layout: std::sync::Mutex<
@@ -6161,6 +6246,12 @@ impl ServerStore {
             review_hold_mount: Default::default(),
             review_decision_mount: Default::default(),
             review_receive_mount: Default::default(),
+            workspace_wiki_writer: Default::default(),
+            workspace_studio: Default::default(),
+            studio_write_scope: None,
+            workspace_files: Default::default(),
+            workspace_file_generation: Default::default(),
+            workspace_file_next_read: Default::default(),
             member_outbox_layout: Default::default(),
             member_outbox_mount: Default::default(),
             current_layout: Default::default(),
@@ -6629,6 +6720,19 @@ impl ServerStore {
         list: &catcoms_storage::kept::SavedFiles,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
+        self.save_saved_files_checked(id, owner, list, rng, || Ok(()))
+    }
+
+    /// Revalidate the original selection after sealing and flushing the private
+    /// temporary file, immediately before the saved list's atomic replacement.
+    fn save_saved_files_checked(
+        &self,
+        id: u64,
+        owner: &[u8],
+        list: &catcoms_storage::kept::SavedFiles,
+        rng: &mut impl CryptoRngCore,
+        before_rename: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         if list.owner() != owner {
             return Err(AppError::Invalid(
                 "the saved-files list names another membership".into(),
@@ -6646,7 +6750,7 @@ impl ServerStore {
             ));
         }
         let sealed = seal(&self.keys.db_key()?, &plain, rng)?;
-        self.write_saved_files_record(id, &frame(&sealed))
+        self.write_saved_files_record_checked(id, &frame(&sealed), before_rename)
     }
 
     /// Seal + atomically write a server's "Remember saved files" setting for `owner` (the list's

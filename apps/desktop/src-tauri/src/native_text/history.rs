@@ -36,8 +36,17 @@ struct Payment {
     _permit: OwnedSemaphorePermit,
     _credit: NativeTextHistoryResponseCredit,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presentation {
+    None,
+    Message,
+    SignedReply,
+    Copies,
+}
+
 #[derive(Clone, Copy)]
 struct Read {
+    presentation: Presentation,
     server: u64,
     channel: u128,
     context: [u8; 32],
@@ -66,6 +75,9 @@ enum OwnRead {
     Originals {
         start: u64,
         end: Option<u64>,
+        maximum: usize,
+    },
+    Latest {
         maximum: usize,
     },
     Revision(ActionId),
@@ -111,9 +123,11 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
                     | "expectedContext"
                     | "start"
                     | "endExclusive"
+                    | "latest"
                     | "limit"
                     | "ownAction"
                     | "receivedAction"
+                    | "presentation"
                     | "archivedAction"
                     | "archiveAfter"
                     | "auditAction"
@@ -123,6 +137,50 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
                     | "trace"
             )
         })
+    {
+        return Err("Invalid history request.");
+    }
+    // Older clients get their original exact schema. Presentation is an
+    // opt-in only on individual guarded message reads, never on audit/index reads.
+    let presentation = match object.get("presentation") {
+        None => Presentation::None,
+        Some(value) if value.as_bool() == Some(true) => Presentation::Message,
+        Some(value) if value.as_str() == Some("signed-reply") => Presentation::SignedReply,
+        Some(value) if value.as_str() == Some("confirmed-copies") => Presentation::Copies,
+        _ => return Err("Invalid history request."),
+    };
+    if presentation == Presentation::Copies
+        && (!object.contains_key("ownAction")
+            || object.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "server"
+                        | "channel"
+                        | "expectedContext"
+                        | "ownAction"
+                        | "presentation"
+                        | "trace"
+                )
+            }))
+    {
+        return Err("Invalid history request.");
+    }
+    if matches!(
+        presentation,
+        Presentation::Message | Presentation::SignedReply
+    ) && (!(object.contains_key("receivedAction") ^ object.contains_key("archivedAction"))
+        || object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "server"
+                    | "channel"
+                    | "expectedContext"
+                    | "presentation"
+                    | "receivedAction"
+                    | "archivedAction"
+                    | "trace"
+            )
+        }))
     {
         return Err("Invalid history request.");
     }
@@ -166,6 +224,21 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
             .map(|n| n as usize)
             .ok_or("Invalid history page size.")
     };
+    if let Some(latest) = object.get("latest") {
+        // Tail and range are disjoint. The ordinary page output keeps the
+        // selected end so callers can use it for exact backward navigation.
+        if latest.as_bool() != Some(true) || object.len() != 5 || presentation != Presentation::None
+        {
+            return Err("Invalid latest history request.");
+        }
+        return Ok(Read {
+            server,
+            channel,
+            context,
+            request: ReadRequest::Own(OwnRead::Latest { maximum: limit()? }),
+            presentation,
+        });
+    }
     if let Some(after) = object.get("heldAfter") {
         if object.len() != 5 {
             return Err("Invalid held-post request.");
@@ -186,6 +259,7 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
             channel,
             context,
             request: ReadRequest::HeldPosts { cursor, limit },
+            presentation,
         });
     }
     if let Some(after) = object.get("reviewedAfter") {
@@ -205,6 +279,7 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
             channel,
             context,
             request: ReadRequest::ReviewedPosts { cursor },
+            presentation,
         });
     }
     if object.contains_key("auditAction") || object.contains_key("auditAfter") {
@@ -231,6 +306,7 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
                 after: nullable_action("auditAfter")?,
                 limit: limit()?,
             },
+            presentation,
         });
     }
     let own = object.contains_key("start") || object.contains_key("endExclusive");
@@ -303,6 +379,7 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
         channel,
         context,
         request,
+        presentation,
     })
 }
 pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task)) -> bool {
@@ -428,7 +505,9 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 Ok(Response::Saved(output)) => {
                     resolver.resolve(InvokeResponseBody::Json(output.body.take().unwrap()))
                 }
-                Ok(Response::Received(output)) => output.resolve(resolver),
+                Ok(Response::Received(output)) => {
+                    output.resolve(resolver, invocation.read.presentation)
+                }
                 Ok(Response::ArchivePage(output)) => {
                     resolver.resolve(InvokeResponseBody::Json(output.body.take().unwrap()))
                 }
@@ -529,6 +608,7 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
     }
 }
 struct Work {
+    copies: Option<Arc<server_table::NativeMemberWork>>,
     preparation: Preparation,
     scope: RequestCancellation,
     read: OwnRead,
@@ -666,10 +746,17 @@ struct ReceivedOutput {
 }
 
 impl ReceivedOutput {
-    fn resolve<R: tauri::Runtime>(&self, resolver: tauri::ipc::InvokeResolver<R>) {
+    fn resolve<R: tauri::Runtime>(
+        &self,
+        resolver: tauri::ipc::InvokeResolver<R>,
+        presentation: Presentation,
+    ) {
         let Some(projection) = &self.projection else {
             resolver.resolve(InvokeResponseBody::Json(received_body(
-                self.scope, None, false,
+                self.scope,
+                None,
+                false,
+                presentation,
             )));
             return;
         };
@@ -682,6 +769,7 @@ impl ReceivedOutput {
                     self.scope,
                     Some(result),
                     projection.is_reviewed_only(),
+                    presentation,
                 )));
         });
         if let Some(resolver) = resolver {
@@ -694,6 +782,7 @@ fn received_body(
     scope: &'static str,
     projection: Option<&GuardedProjection>,
     reviewed_only: bool,
+    presentation: Presentation,
 ) -> String {
     let mut item = match projection {
         Some(GuardedProjection::Visible {
@@ -713,6 +802,33 @@ fn received_body(
     };
     if reviewed_only && item.is_object() {
         item["replyAllowed"] = false.into();
+    }
+    if let (
+        true,
+        Some(GuardedProjection::Visible {
+            author,
+            presented_ms,
+            reply_to,
+            reply_admission,
+            author_admission,
+            ..
+        }),
+    ) = (presentation != Presentation::None, projection)
+    {
+        item["presentation"] = serde_json::json!({
+            "signer": hex::encode(author), "presented_ms": presented_ms.to_string(),
+            "reply_to": reply_to.map(|action| hex::encode(action.as_bytes())),
+        });
+        if let (Presentation::SignedReply, false, Some(admission)) =
+            (presentation, reviewed_only, author_admission)
+        {
+            item["presentation"]["author_admission"] = hex::encode(admission.as_bytes()).into();
+        }
+        if let (Presentation::SignedReply, false, Some(admission)) =
+            (presentation, reviewed_only, reply_admission)
+        {
+            item["presentation"]["reply_admission"] = hex::encode(admission.as_bytes()).into();
+        }
     }
     serde_json::json!({"backend":"text-v2","scope":scope,"item":item}).to_string()
 }
@@ -941,6 +1057,13 @@ impl Work {
                 &self.scope,
                 &mut OsCryptoRng,
             ),
+            (Preparation::Founder(original), OwnRead::Latest { maximum }) => original
+                .finish()
+                .map_err(|_| STALE)?
+                .prepare_member_history_tail(maximum, &self.scope),
+            (Preparation::Joined(original, row), OwnRead::Latest { maximum }) => {
+                original.prepare_member_history_tail(&row, maximum, &self.scope, &mut OsCryptoRng)
+            }
             (Preparation::Founder(original), OwnRead::Revision(target)) => original
                 .finish()
                 .map_err(|_| STALE)?
@@ -956,8 +1079,11 @@ impl Work {
         };
         // Consuming the Root job restores its runtime before any native await.
         let (page, body, local) = match self.read {
-            OwnRead::Originals { .. } => {
-                let page = page.map_err(|_| "Chat history could not be read. Try again.")?;
+            OwnRead::Originals { .. } | OwnRead::Latest { .. } => {
+                let page = page.map_err(|failure| match failure {
+                    V2MemberSaveRefusal::Busy => BUSY,
+                    _ => "Chat history could not be read. Try again.",
+                })?;
                 let body = serialize_page(&page, self.channel, SERIALIZED_LIMIT)?;
                 (Some(page), body, None)
             }
@@ -967,7 +1093,12 @@ impl Work {
                     Err(V2MemberSaveRefusal::Busy) => None,
                     Err(_) => return Err("The saved message could not be read. Try again.".into()),
                 };
-                let body = serialize_revision(page.as_ref(), target)?;
+                let body = serialize_revision(
+                    page.as_ref(),
+                    target,
+                    self.channel,
+                    self.copies.as_deref(),
+                )?;
                 (page, body, Some(self.local))
             }
         };
@@ -1004,6 +1135,7 @@ async fn execute(state: &AppState, call: &Invocation, read: OwnRead) -> Result<O
         }
     }
     let work = Work {
+        copies: (call.read.presentation == Presentation::Copies).then(|| call.member_work.clone()),
         preparation,
         scope: call.scope.clone(),
         read,
@@ -1190,6 +1322,8 @@ struct SelectedOwnMessage<'a> {
 
 #[derive(Serialize)]
 struct OwnMessageRevision<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holders: Vec<String>,
     revision: String,
     text: &'a str,
     status: &'static str,
@@ -1198,6 +1332,8 @@ struct OwnMessageRevision<'a> {
 fn serialize_revision(
     page: Option<&NativeTextMemberHistoryPage>,
     target: ActionId,
+    channel: u128,
+    owner: Option<&server_table::NativeMemberWork>,
 ) -> Result<String, String> {
     let selected = page.and_then(|page| page.items().next());
     let item = if let Some(item) = &selected {
@@ -1207,12 +1343,27 @@ fn serialize_revision(
             Body::Edit { create, text } if *create == target => text,
             _ => return Err(STALE.into()),
         };
+        let revision = action.id();
+        let holders = owner.map_or_else(Vec::new, |work| {
+            if matches!(item.status(), NativeTextMemberHistoryStatus::Held) {
+                work.copies.forget(channel, target);
+                Vec::new()
+            } else {
+                work.copies
+                    .observe(channel, target, revision, item.original_bytes())
+            }
+        });
         Some(OwnMessageRevision {
-            revision: hex::encode(action.id().as_bytes()),
+            holders,
+            revision: hex::encode(revision.as_bytes()),
             text,
             status: status_data(item.status()),
         })
     } else {
+        // A partial scan has no conclusion. A completed empty selection does.
+        if let (Some(_), Some(work)) = (page, owner) {
+            work.copies.forget(channel, target);
+        }
         None
     };
     encode(
@@ -1223,7 +1374,7 @@ fn serialize_revision(
             scanning: page.is_none(),
             item,
         },
-        6 * catcoms_replication::chat::MAX_TEXT_BYTES + 1024,
+        6 * catcoms_replication::chat::MAX_TEXT_BYTES + 1024 + 68 * super::copy_receipts::HOLDERS,
     )
 }
 #[derive(Serialize)]
@@ -1303,6 +1454,104 @@ const _: () =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_history_request_is_bounded_and_disjoint_from_cursor_reads() {
+        let exact = serde_json::json!({
+            "server": 7, "channel": "9", "expectedContext": "03".repeat(32),
+            "latest": true, "limit": 8
+        });
+        assert!(matches!(
+            parse(&InvokeBody::Json(exact.clone())).unwrap().request,
+            ReadRequest::Own(OwnRead::Latest { maximum: 8 })
+        ));
+        for (field, value) in [
+            ("limit", serde_json::json!(9)),
+            ("latest", serde_json::json!(false)),
+            ("start", serde_json::json!("0")),
+            ("presentation", serde_json::json!(true)),
+        ] {
+            let mut ambiguous = exact.clone();
+            ambiguous[field] = value;
+            assert!(parse(&InvokeBody::Json(ambiguous)).is_err());
+        }
+    }
+    #[test]
+    fn presentation_is_opt_in_and_only_leaves_a_visible_projection() {
+        let id = ActionId::from_bytes([7; 32]);
+        let args = serde_json::json!({
+            "server": 1, "channel": "2", "expectedContext": hex::encode([3; 32]),
+            "receivedAction": hex::encode(id.as_bytes()), "presentation": true
+        });
+        assert_eq!(
+            parse(&InvokeBody::Json(args.clone())).unwrap().presentation,
+            Presentation::Message
+        );
+        let mut other = args.clone();
+        other.as_object_mut().unwrap().remove("receivedAction");
+        other["ownAction"] = args["receivedAction"].clone();
+        assert!(parse(&InvokeBody::Json(other)).is_err());
+        let visible = GuardedProjection::Visible {
+            create: id,
+            author: [6; 32],
+            presented_ms: u64::MAX,
+            reply_to: Some(id),
+            author_admission: Some(
+                catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes([8; 32]),
+            ),
+            reply_admission: Some(
+                catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes([8; 32]),
+            ),
+            selected: id,
+            text: "Selected revision".into(),
+            certainty: ProjectionCertainty::Proven,
+        };
+        let item = |projection: &GuardedProjection, rich| {
+            serde_json::from_str::<serde_json::Value>(&received_body(
+                "received-archive",
+                Some(projection),
+                true,
+                if rich {
+                    Presentation::Message
+                } else {
+                    Presentation::None
+                },
+            ))
+            .unwrap()["item"]
+                .clone()
+        };
+        assert!(item(&visible, false).get("presentation").is_none());
+        let rich = item(&visible, true);
+        assert_eq!(rich["replyAllowed"], false);
+        assert_eq!(
+            rich["presentation"],
+            serde_json::json!({
+                "signer": hex::encode([6; 32]), "presented_ms": u64::MAX.to_string(), "reply_to": hex::encode(id.as_bytes())
+            })
+        );
+        for reviewed in [false, true] {
+            let body = received_body(
+                "received-archive",
+                Some(&visible),
+                reviewed,
+                Presentation::SignedReply,
+            );
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                result["item"]["presentation"].get("author_admission"),
+                (!reviewed)
+                    .then(|| serde_json::json!(hex::encode([8; 32])))
+                    .as_ref()
+            );
+            let admission = result["item"]["presentation"].get("reply_admission");
+            assert_eq!(
+                admission.and_then(|value| value.as_str()),
+                (!reviewed).then_some(hex::encode([8; 32])).as_deref()
+            );
+        }
+        assert!(item(&GuardedProjection::Held { create: id }, true).is_null());
+    }
+
     #[test]
     fn audit_requests_are_disjoint_and_require_canonical_cursors() {
         let action = hex::encode([0xab; 32]);

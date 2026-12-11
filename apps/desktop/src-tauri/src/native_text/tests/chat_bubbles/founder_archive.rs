@@ -21,6 +21,32 @@ async fn native_text_cold_founder_recovers_unseen_history_from_an_approved_holde
     holder.row = holder.join_founder(&invite, group).await;
     author.await_epoch("author", 2).await;
     holder.await_epoch("holder", 2).await;
+    // Discovery starts even on the original warm founder with no prior
+    // share-contact action. The remote holder still gets to refuse history.
+    let warm_probe = Arc::new(FounderArchiveProbe {
+        denied: Notify::new(),
+        exact: AdmissionBarrier::new(),
+        live_publish: AdmissionBarrier::new(),
+        live_action: std::sync::OnceLock::new(),
+        waiting: std::sync::OnceLock::new(),
+    });
+    *holder
+        .app
+        .state::<AppState>()
+        .native_text
+        .founder_archive_probe
+        .lock()
+        .unwrap() = Some(warm_probe.clone());
+    timeout(BRIDGE_SELECTION, warm_probe.denied.notified())
+        .await
+        .expect("a live warm founder automatically checks the holder's history permission");
+    *holder
+        .app
+        .state::<AppState>()
+        .native_text
+        .founder_archive_probe
+        .lock()
+        .unwrap() = None;
     let warm_founder = founder.share().await;
     let author_contact = author.share().await;
     author.connect_once(&holder.share().await).await;
@@ -137,17 +163,15 @@ async fn assert_live_while_archive_waits(
     let waiting = probe.waiting.get().unwrap();
     assert!(waiting.authorized());
     assert!(original.archive_selection_time(live).is_none());
+    let observation = original.observe_archive_overlap(live, waiting.clone());
     probe.live_publish.release.notify_one();
-    let receive_live = async {
-        while original.archive_selection_time(live).is_none() {
-            SystemClock.sleep(Duration::from_millis(75)).await;
-        }
-    };
-    tokio::select! {
-        biased;
-        _ = waiting.revoked() => panic!("live delivery waited beyond the held archive request"),
-        _ = receive_live => assert!(waiting.authorized()),
-    }
+    assert!(
+        timeout(BRIDGE_SELECTION, observation)
+            .await
+            .expect("the founder selects the live action")
+            .expect("the original row reports its selection"),
+        "live delivery waited beyond the held archive request"
+    );
     probe.exact.release.notify_one();
     assert_eq!(founder.visible(live).await["text"], "Live while recovering");
 }

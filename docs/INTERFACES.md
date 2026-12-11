@@ -1,9 +1,193 @@
 # Mewtual; Interfaces & Hooks Schema
 
+## Native server profiles
+
+The main window opens the selected server’s profile editor from its sidebar avatar.
+Both commands take the mounted server and expected context. `get_native_server_profile`
+returns an admission-to-version map, or the current signed profile for one admission.
+`set_native_server_profile` takes only presentation fields and returns the durable
+local record. The selected device supplies the author. A received ordinary chat
+projection may include `author_admission` alongside its full signer. Reviewed
+history and older projections can omit it.
+
+## Desktop V2 settings and notification hints
+
+The unlocked native roster includes `ownSigner`, the local admission's public
+Ed25519 key. Its derived device ID remains the roster identity. A direct
+accepted Create can emit `chat-v2-live-create` to the main window with the
+same server, channel, context and action fields as a cache invalidation.
+The UI queues a bounded set of live hints and re-reads the guarded projection
+before choosing a local notification tone. An enabled mention or reply takes
+priority over ordinary traffic in the same sound window. This event carries
+no plaintext and records no delivery acknowledgement.
+
+## Native V2 member introductions
+
+The native desktop negotiates `/mewtual/member-introductions/1` on an existing
+Noise connection to the founder or another verified group member. One bounded
+request offers the sender's own public TCP endpoint and asks for one more
+member's endpoint. Each end checks the exact membership head, MLS epoch, signed
+member contact and Noise identity. An active router mapping supplies its actual
+external port. Upgrading one client leaves older clients' document and chat
+protocols usable.
+
+IPv4 local discovery uses encrypted fixed-size datagrams on administratively
+scoped multicast group `239.255.77.86`, UDP port `45986`, TTL 1. Group members
+with a private or loopback TCP listener can discover each other at the same
+membership head even after a cold start. Two fresh unicast challenges bind the
+source socket before a TCP attempt. Neither discovery path exposes a renderer
+command. The native debug log records connection attempts.
+
+## V2 direct Join
+
+A verified `preview_invite` response carries the native vault's decimal
+`join_generation`. The desktop echoes it as `expectedJoinGeneration` on
+`join_server`. An invocation for a different generation is refused before
+work is scheduled. Older six-field callers keep their original contract.
+
+For a generation-bound call, `Chat is busy preparing to join.` means local
+admission returned before any worker, disk write or dial. The form can retry
+the same confirmed request. Other errors retain their usual meaning, including
+Busy returned after work started.
+
+## V2 message delivery marks
+
+An individual `get_message_page` request with `ownAction` can request
+`presentation: "confirmed-copies"`. When a verified holder returned the selected
+revision, `item.holders` lists its admission as lowercase hex. The field is
+omitted for empty evidence and older request shapes. Ordinary replies independently
+identify their parent and signing admission. The UI counts the union against the
+current roster. A scoped `chat-v2-received` notice makes the UI reselect the
+affected message. Its event payload cannot itself credit a peer.
+
+The author-copy peer request uses the member dependency transport's optional
+inventory slot. Its two wire tags, exporter domains and exact request digest
+are separate from both ancestry fetches and archive relay. The encrypted query
+names only one outgoing ActionId. The authenticated holder can return that
+requester's exact ordinary Create or Edit. Both roles use the original Discovery
+grant and Noise connection. An empty response backs off from 15 seconds and an
+unsupported request from 30 seconds, up to 15 minutes. A fresh revision, a new
+authenticated connection or a specific new archive offer can be checked sooner.
+Unsupported peers simply leave the mark unconfirmed.
+
+## V2 workspace surfaces
+
+The original Files, Announcements, Wiki, Events, Studio and Transfers panes select
+the native group using the server number and its opaque `expectedContext`.
+Document commands accept the original page, announcement, calendar and file-index
+schemas. Writes with request tokens retain the same token across retries. Accepted
+persisted revisions invalidate only the matching workspace and document. The visible
+pane coalesces refreshes during catch-up. Opening another pane reads its current
+durable projection.
+The Events pane accepts a member's create and delete commands on the selected
+group. Two directly connected members can exchange those events while the
+founder is offline. Removing an event applies to the creations visible to its
+author at the time of deletion. A native delete carries the rendered `id` and
+`version`. If that version changed, the pane refreshes and preserves the new
+row. The creating admission can delete its own
+portable events. Older local-only member events keep their local delete action.
+
+The V2 noticeboard returns `postingGrant` for an open board. A member composer captures that grant when typing begins. A member post sends it with its original request token. Edit and delete send `expectedTarget` from the row originally selected. A member's text submitted after its grant or edit target has changed is saved locally as `privateDraft`. A previously shared creation missed by closure returns as `withdrawn` only to its creating admission. Other readers see the shared feed. The returned `mine` flag accounts for the original admission on portable rows.
+
+A V2 announcement row includes its opaque post-object `target`. Reaction writes capture
+that value as `expectedTarget`, together with the post ID, emoji, desired state and original
+request token. If the post was replaced before the click was saved, the feed refreshes.
+Earlier four-field callers keep their local member operation. They cannot supersede a
+conflicting portable reaction or publish an unbound click to other members.
+
+Wiki management requests use `apply_native_workspace_wiki` with the original
+context, edit and retry token. Structural changes name the page and its opaque
+target from the rendered Wiki snapshot. The signed receipt retains the original
+direct-save or review outcome across replays, decisions and expiry.
+A rename can also request `returnRenameTarget: true`. Its reply includes `proposed`
+and the destination Text object's `target` from the signed rename change. Replay
+returns that same target after deletion or replacement. Other callers keep the
+original boolean reply.
+Body saves use the same selection rule. The editor sends a page target or an
+explicit null when creating a page. Its signed receipt returns the original
+proposal disposition and committed page target. Queued edits to that draft
+inherit the identity acknowledged for the first save. A replacement page
+cannot inherit pending edits even if it has the same name and content.
+
+File previews and Downloads can supply the selected row's 32-byte `manifestVersion`.
+Native verifies it against a current group-attested listing with the requested CID.
+Legacy CID-only references continue to require compatible MIME and chunk layouts.
+An offline member Wiki proposal uses the largest safe JavaScript integer as its
+waiting deadline until the selected group founder timestamps the proposal. The
+review pane displays "Awaiting review" during that interval.
+
+Studio accepts the original `studio_list`, `studio_read`, `studio_create`,
+`studio_apply`, `studio_apply_batch` and `studio_apply_index` arguments. Native
+requests add `expectedContext` and must name the selected channel. The original
+`publish_pix`, `publish_pixa` and `request_blob_bounded` commands take that
+same context and channel on V2. A successful local publication returns the
+verified content ID and byte count. A document edit separately saves its signed
+reference. A local save reports local publication.
+
+Connected Studio request kind 36 also carries a separately tagged, one-shot PIX
+query. Its authenticated request binds the group, channel, document incarnation,
+frame, selected operation, CID and exact byte count. A capable holder returns
+the verified PIX bytes or an empty authenticated answer. Ordinary metadata
+pages retain their original format and request and reply keys. Older peers
+continue exchanging metadata. The mounted drawing calls
+`watch_native_studio_pixels(server, expectedContext, channel, object, visit, active)`
+with a fresh 16-byte visit token. Only that visit may clear the current selection.
+Closing the editor cancels its pending media work, including while Studio's storage
+worker is busy. The ordinary bounded blob command reads the installed pixels.
+
+A V2 file upload receives an opaque token at Begin. Chunk requests retain its
+original server, vault, admission and declared size. Finish verifies the full
+plaintext CID and publishes the original attested file manifest. The Files view
+distinguishes a known listing from locally held chunks. Save and Save as verify
+the selected manifest through publication of the completed external file. The
+Transfers pane projects local saved records without grant or filesystem paths.
+Clear accepts the original context and entry ID, rereads the private list, and
+removes only that record. Repeating Clear succeeds and the exported file stays on disk.
+Joined members fetch missing chunks on demand from the founder or a connected member with a current, signed Discovery grant. Each chunk starts on one holder and all of its pages use the same connection and admission. A retry with another holder restarts that chunk at byte zero.
+Connected request kind 35 selects an exact signed manifest, chunk and byte offset. An
+older peer can decline this optional request. A compact request (at most 512 bytes)
+receives up to 256 KiB of ciphertext plus authenticated framing. Only verified local
+chunks count towards the presence shown in Properties. Listing edits include the
+manifest version. Editing an expiry also selects the stable row ID so aliases can
+have independent expiry dates.
+
+The optional literal `resumeOnly: true` on `remove_native_chat_member`
+requests continuation of the reopened founder's already entered removal for
+the exact `expectedAdmission`. A warm row, a different admission or a completed
+operation refuses. Omitting the field preserves the confirmed removal command.
+The desktop re-reads the roster after a lost reply and checks pending work
+even when the members sidebar is closed. The founder also invalidates the
+roster after a verified Join could have changed membership, including when the
+requester disconnects before receiving its Welcome.
+
+An exact native `receivedAction` or `archivedAction` read may request
+`presentation: true`. A visible message then includes the original Create's
+signing key, unsigned decimal millisecond timestamp and nullable reply ID in
+`item.presentation`. A caller can instead request `presentation: "signed-reply"`
+to receive the optional `reply_admission` alongside those fields. Only a
+visible, ordinarily authorized signed Create with a reply parent supplies
+that admission. Archives exposing a review-only projection omit it. The timestamp orders the chat display. Native selection
+and authorization continue to determine which body can be shown. Suppressed
+messages return a null item. Omitting the option preserves the original IPC schema.
+
+The encrypted desktop UI state saves a Create request and removes its original
+draft in the same write if the input revision still matches. Retrying that
+token after restart leaves the currently saved draft intact. Older v4 journals
+can contain a pending request and a draft with identical text. Their history
+does not identify the press that produced the draft, so the client preserves it.
+
 In the selected native Chat V2 mode, the locked main window can open an
 already departed vault using its passphrase and the exact native Lock
 generation. The reply reports whether that vault can show founder audit.
 The founder can page through the selected message originals and revisions.
+An ordinary member can open the closed-conversation view. Their encrypted
+history stays on disk, and the app tells them before leaving that they lose
+in-app access to it. When the roster is unavailable, the confirmation states
+that only founders can reopen messages after leaving.
+
+`leave_native_chat_server` admits up to four IPC observers, including retries
+of the same departure. Additional observers receive Busy. Lock retires the
+original UI observer and waits separately for any already admitted departure.
 The archive uses the same bounded audit-page schema as the active founder
 view, with no server ID or filesystem path supplied by the renderer.
 Opening the archive leaves the ordinary vault session locked. Lock and
@@ -329,6 +513,11 @@ the format never grants signing authority. Paired validation is in progress.
 Native `get_message_page` now has a distinct own-saved-originals response. Its
 u64 cursors are decimal strings; channel filtering never changes the underlying
 context-wide continuation. Actual installed-object checks gate final replies.
+The `latest: true` request carries only server, channel, expectedContext and
+limit alongside that flag. It serves the final 1–8 ordinals at the selected
+end through the same response contract. Range reads carry the existing
+exclusive end to page backward or forward. Own-original bodies still need a
+selected-revision read for display.
 [Contract and pending validation](communication-recovery/CHAT-V2-NATIVE-HISTORY.md).
 
 The disabled native founder route takes a stable 32-byte request ID; plain send
@@ -1161,8 +1350,7 @@ the same optional file. Both commands return JSON null on success.
 registration, current membership, source and UI generation.
 
 `share_native_chat_contact` returns the signed contact snapshot from the
-original joined or founder row. A successful founder share starts
-ordinary archive checks in the original warm UI session. Brief
+original joined or founder row. The original founder automatically checks for eligible archive holders while its membership is active. Brief
 contention during reply delivery keeps the
 same signed body within that invocation. A lock request or source
 replacement before the final check revokes the pending reply. The

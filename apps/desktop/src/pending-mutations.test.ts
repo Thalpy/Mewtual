@@ -95,7 +95,7 @@ test("editor retains its draft on seal failure and cannot clear a newer editor o
 
 test("shared view teardown drops retained editor plaintext on lock and invalidates its old revision", async () => {
   const source = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
-  const teardownStart = source.indexOf("  function clearServerView()");
+  const teardownStart = source.indexOf("  function clearServerView(");
   const teardown = source.slice(teardownStart, source.indexOf("\n  }\n", teardownStart) + 5);
   assert.match(teardown, /cancelEdit\(\);/);
   const lockStart = source.indexOf("  function lockScreen(");

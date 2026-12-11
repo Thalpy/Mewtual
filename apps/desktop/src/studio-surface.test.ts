@@ -995,6 +995,67 @@ test("G6-UI-001: native Score composer routes real drum edits and retains exact 
   } finally { m.done(); }
 });
 
+test("both transports play after the selected roster supplies the local identity after mount", async () => {
+  const { default: Harness } = await import("../scripts/fixtures/StudioPlaybackHarness.svelte");
+  for (const kind of ["score", "flipnote"] as const) {
+    const ipc = openFlipnoteIpc();
+    ipc.on("studio_list", () => ordinaryView(indexContent({ objects: { [OBJ]: indexEntry({ kind, title: kind }) } })));
+    ipc.on("studio_read", () => ({ ...(kind === "flipnote" ? frameView() : ordinaryView({
+      kind: "score", title: null, bpm: null, bpb: null, steps: null, cells: {}, patches: {},
+      readiness: { cells: {}, patches: {}, headerConflicts: false },
+    })), group: "deadbeef" }));
+    state.useStudioIpc(ipc);
+    const target = document.createElement("div"); document.body.append(target);
+    const notices: string[] = [], prepared: Promise<string>[] = [];
+    const audioActions: StudioAudioActions = { stop() {}, async start(family, prepare) {
+      const result = prepare().then(() => family);
+      prepared.push(result); await result; return true;
+    } };
+    const app = mount(Harness, { target, props: { props: { me: "", server: SERVER, channel: CHANNEL,
+      nameOf: String, colorOf: () => "#000", onnotice: (text: string) => notices.push(text), audioActions } } });
+    try {
+      flushSync(); await settled(); state.studio.selected = OBJ; flushSync(); await settled(400);
+      const play = () => target.querySelector<HTMLButtonElement>('[title="play [space]"]')!;
+      assert.ok(play(), target.textContent ?? kind);
+      assert.equal(play().disabled, true);
+      app.updateIdentity(ME); flushSync();
+      assert.equal(play().disabled, false); play().click();
+      assert.deepEqual(await Promise.all(prepared), [kind]); assert.deepEqual(notices, []);
+    } finally { await unmount(app); target.remove(); state.disposeStudio(); }
+  }
+});
+
+test("the default eraser changes a saved frame's pixels and leaves the rest intact", async () => {
+  const { decodePix } = await import("./pix.ts");
+  const ipc = openFlipnoteIpc();
+  const second = id32(0x12);
+  ipc.on("studio_read", () => ordinaryView(flipnoteContent({ frames: [
+    { id: F1, cid: id64(1), bytes: pix.length }, { id: second, after: F1, cid: id64(2), bytes: pix.length },
+  ] })));
+  ipc.on("publish_pix", () => deferred<unknown>().promise);
+  const m = mountStudio(ipc);
+  try {
+    await settled(); state.studio.selected = OBJ; flushSync(); await settled(400);
+    const baseEye = () => Array.from(m.target.querySelectorAll<HTMLButtonElement>(".st-layer .eye")).at(-1)!;
+    baseEye().click(); flushSync(); assert.ok(baseEye().classList.contains("off"));
+    m.click('[title="last frame"]'); await settled();
+    assert.equal(baseEye().classList.contains("off"), false, "reopened pixels are visible for editing");
+    m.click('[title="eraser [e]"]');
+    const canvas = m.target.querySelector<HTMLCanvasElement>(".st-canvas")!;
+    canvas.getBoundingClientRect = () => ({ left: 0, top: 0, width: 192, height: 144 }) as DOMRect;
+    const overlay = m.target.querySelector<HTMLCanvasElement>(".st-overlay")!;
+    overlay.setPointerCapture = () => {};
+    for (const type of ["pointerdown", "pointerup"]) {
+      overlay.dispatchEvent(new w.MouseEvent(type, { bubbles: true, clientX: 20, clientY: 12 }));
+    }
+    const bytes = state.ensureStudio(ME).unsavedPix(OBJ, second);
+    assert.ok(bytes, "a changed frame was staged for saving");
+    const result = decodePix(bytes);
+    assert.equal(result.pixels[12 * result.w + 20], 0);
+    assert.equal(result.pixels[0], 1);
+  } finally { m.done(); }
+});
+
 test("G6-UI-002: Play calls preparation in the gesture adapter and source invalidation immediately stops ownership", async () => {
   const ipc = openFlipnoteIpc(); let stops = 0, starts = 0;
   const m = mountStudio(ipc, { audioActions: { stop: () => { stops++; }, start: async (kind, prepare) => { starts++; assert.equal(kind, "flipnote"); await assert.rejects(prepare(), /stable native group/); return false; } } });
@@ -1059,7 +1120,7 @@ test("G7-UI: a library tile adds a Score set_patch through the session and selec
   const m = mountStudio(ipc, { patchLibrary: [{ name: "LANDING", patch }], patchShelves: [{ name: "LANDING", patch, shelf: "preset" }] });
   try {
     await settled(); state.studio.selected = OBJ; flushSync(); await settled(400);
-    assert.ok(m.target.querySelector<HTMLButtonElement>('[data-score-cell="0:0"]')!.classList.contains("off"), "no recipe, no note placement");
+    assert.equal(m.count("studio_apply"), 0, "opening a blank score does not add a starter");
     m.target.querySelector<HTMLButtonElement>('[data-lib-patch="LANDING"]')!.click(); flushSync(); await settled(400);
     const apply = ipc.calls.find(c => c.cmd === "studio_apply")!.args;
     assert.equal(apply.objectKind, "score");

@@ -113,7 +113,7 @@ impl V2JoinedMemberHistoryAccess<'_> {
 }
 
 impl V2FounderMemberDependencyAccess<'_> {
-    fn require_history_requester(
+    pub(super) fn require_history_requester(
         &self,
         verifier: &V2GeneralPrefixVerifier,
         requester: &super::discovery::DiscoveredV2Member,

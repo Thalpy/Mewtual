@@ -280,3 +280,23 @@ fn the_read_bound_follows_the_stored_setting() {
         .unwrap();
     assert_eq!(store.load_saved_files(7, OWNER), SavedFilesLoad::Damaged);
 }
+
+#[test]
+fn retired_saved_list_clear_preserves_the_original_sealed_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut rng = ChaCha20Rng::seed_from_u64(75);
+    let store = ServerStore::open(dir.path(), PASS, &mut rng).unwrap();
+    let original = list(OWNER, "keep-this-file.txt");
+    store
+        .save_saved_files(7, OWNER, &original, &mut rng)
+        .unwrap();
+    let before = std::fs::read(record_path(dir.path(), 7)).unwrap();
+    let mut changed = original.clone();
+    assert!(changed.forget(original.entries()[0].id));
+    assert!(store
+        .save_saved_files_checked(7, OWNER, &changed, &mut rng, || Err(AppError::Invalid(
+            "selection retired".into()
+        )))
+        .is_err());
+    assert_eq!(std::fs::read(record_path(dir.path(), 7)).unwrap(), before);
+}

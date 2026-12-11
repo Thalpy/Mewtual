@@ -1439,6 +1439,10 @@ async fn turn_exact(
         );
     }
     match fetched {
+        Some(EntryResult::Copy(notice)) => {
+            sweep.finish_original(true);
+            return notice;
+        }
         Some(EntryResult::Covered(count)) => {
             for _ in 0..count.get() {
                 sweep.finish_original(true);
@@ -1776,12 +1780,17 @@ async fn scan_inventory(
 }
 
 enum Fetch {
+    Copy(
+        NativeTextJoinedDependencyExchange,
+        crate::native_text::copy_receipts::Probe,
+    ),
     Covered(std::num::NonZeroUsize),
     Request(NativeTextJoinedDependencyExchange),
 }
 
 #[cfg_attr(test, derive(Debug))]
 enum EntryResult {
+    Copy(Option<ActionId>),
     Covered(std::num::NonZeroUsize),
     Deferred,
     TryAgain,
@@ -1829,6 +1838,23 @@ async fn fetch_entry(
     let request = planned.request.clone();
     let check_local = planned.expected.is_none();
     let observed_page = page.clone();
+    let holder = page.archive_holder();
+    let channel = source.channel();
+    // Only the offered top-level entry may be checked. Never displace the
+    // authenticated ancestry of another message or probe an unoffered ID.
+    let copy_probe = covered_prefix.and(holder).and_then(|admission| {
+        source
+            .member_work()
+            .copies
+            .probe(channel, action, admission, SystemClock.monotonic_ms())
+    });
+    let covered_prefix = covered_prefix.filter(|start| {
+        !holder.is_some_and(|admission| {
+            (1..=2)
+                .filter_map(|offset| page.action_at(start + offset))
+                .any(|next| source.member_work().copies.wanted(channel, next, admission))
+        })
+    });
     #[cfg(test)]
     let preparation_started = SystemClock.monotonic_ms();
     let prepared = with_row_until(
@@ -1844,6 +1870,19 @@ async fn fetch_entry(
                 return Err(V2MemberSaveRefusal::Stale);
             }
             match (request, covered_prefix) {
+                (ExactRequest::Offered(_), _) if copy_probe.is_some() => {
+                    let (exchange, covered) = original.prepare_archive_copy_candidate(
+                        &row,
+                        &page,
+                        action,
+                        scope,
+                        &mut OsCryptoRng,
+                    )?;
+                    Ok(match copy_probe.filter(|_| covered) {
+                        Some(probe) => Fetch::Copy(exchange, probe),
+                        None => Fetch::Request(exchange),
+                    })
+                }
                 (ExactRequest::Offered(_), Some(start)) => {
                     let (covered, exchange) = original.prepare_uncovered_discovered_prefix(
                         &row,
@@ -1912,7 +1951,7 @@ async fn fetch_entry(
         "chat history prepared {action:?} for {} ms",
         prepared_at.saturating_sub(preparation_started),
     );
-    let exchange = match fetch {
+    let (exchange, copy_probe) = match fetch {
         Ok(Fetch::Covered(count)) => {
             return Some(
                 if observed_page.is_current_cached()
@@ -1924,7 +1963,8 @@ async fn fetch_entry(
                 },
             );
         }
-        Ok(Fetch::Request(exchange)) => exchange,
+        Ok(Fetch::Copy(exchange, probe)) => (exchange, Some(probe)),
+        Ok(Fetch::Request(exchange)) => (exchange, None),
         Err(V2MemberSaveRefusal::Busy) => {
             #[cfg(test)]
             eprintln!("chat history exact fetch preparation was busy");
@@ -1988,6 +2028,29 @@ async fn fetch_entry(
     else {
         return Some(EntryResult::Deferred);
     };
+    if let Some(probe) = copy_probe {
+        let result = with_row_until(
+            state,
+            source,
+            (
+                Some(replay_until),
+                Duration::from_millis(REPLAY_MS),
+                Some(TURN),
+            ),
+            move |ready, row, local, scope| {
+                let copy = ready.check_joined_archive_copy(&row, &observed_page, &reply, &scope)?;
+                if SystemClock.monotonic_ms() >= replay_until || !reply.is_current_cached() {
+                    return Err(V2MemberSaveRefusal::Stale);
+                }
+                Ok(copy.and_then(|copy| local.copies.confirm(probe, &copy)))
+            },
+        )
+        .await;
+        return Some(match result {
+            Some(Ok(notice)) => EntryResult::Copy(notice),
+            _ => EntryResult::Deferred,
+        });
+    }
     *parked = Some(ParkedOriginal {
         action,
         work: ParkedWork::Reply {

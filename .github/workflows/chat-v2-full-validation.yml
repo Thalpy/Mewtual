@@ -535,6 +535,7 @@ jobs:
               scale_executable = executables[0]
           if scope == 'native-membership':
               cases = membership + held_review + native_row_roles + [
+                  ('native-profile-publication-recovery', 'native_text::tests::chat_bubbles::native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave', 1),
                   ('native-archive-debt', 'server_table::tests::joined_archive_debt_stays_targeted_and_recovers_exactly', 1),
                   ('native-join-history-startup', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                   ('native-dependency-after-add', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),

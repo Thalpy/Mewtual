@@ -165,6 +165,9 @@ pub(in crate::store) enum MemberHistoryRead {
         end: Option<u64>,
         maximum: usize,
     },
+    Latest {
+        maximum: usize,
+    },
     OwnRevision {
         channel: u128,
         target: ActionId,
@@ -250,15 +253,39 @@ impl MemberOutbox {
         maximum: usize,
         payment: CatalogReadReservation,
     ) -> Result<MemberHistoryPage, MemberOutboxError> {
+        self.history_range(key, Some((start, end_exclusive)), maximum, payment)
+    }
+
+    /// Select the end and its preceding page from the same authenticated head.
+    /// The caller can page backward using this result's fixed end.
+    pub(in crate::store) fn history_tail(
+        &self,
+        key: &[u8; 32],
+        maximum: usize,
+        payment: CatalogReadReservation,
+    ) -> Result<MemberHistoryPage, MemberOutboxError> {
+        self.history_range(key, None, maximum, payment)
+    }
+
+    fn history_range(
+        &self,
+        key: &[u8; 32],
+        range: Option<(u64, Option<u64>)>,
+        maximum: usize,
+        payment: CatalogReadReservation,
+    ) -> Result<MemberHistoryPage, MemberOutboxError> {
         require_payment(&payment, &self.pool, MEMBER_OUTBOX_HISTORY_FEE)?;
+        if !(1..=MEMBER_HISTORY_MAX_ITEMS).contains(&maximum) {
+            return Err(refused().into());
+        }
         let head = self.clean()?;
         super::super::transaction::require_selected(&self.ns, head)?;
-        let end = end_exclusive.unwrap_or(head.data.next_ordinal);
-        if maximum == 0
-            || maximum > MEMBER_HISTORY_MAX_ITEMS
-            || start > end
-            || end > head.data.next_ordinal
-        {
+        let selected_end = head.data.next_ordinal;
+        let (start, end) = match range {
+            Some((start, end)) => (start, end.unwrap_or(selected_end)),
+            None => (selected_end.saturating_sub(maximum as u64), selected_end),
+        };
+        if start > end || end > selected_end {
             return Err(refused().into());
         }
         let count = (end - start).min(maximum as u64);

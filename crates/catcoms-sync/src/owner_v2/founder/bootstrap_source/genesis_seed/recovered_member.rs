@@ -31,6 +31,36 @@ pub struct PreparedV2FounderRecoveredGenesis {
 }
 
 impl PreparedV2FounderRecoveredGenesis {
+    pub fn save_workspace_wiki(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        doc: Option<&mut catcoms_replication::EncryptedDoc>,
+        edit: crate::workspace_wiki::WorkspaceEdit<'_>,
+        keys: crate::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::workspace_wiki::WikiSaveResult, SyncError> {
+        self.selected_member_admission(verifier)
+            .map_err(|_| unavailable())?;
+        if self.first_add.is_some()
+            || self.first_installed.is_some()
+            || !self.original.same_original(keys.0)
+        {
+            return Err(unavailable());
+        }
+        edit.apply(
+            doc,
+            (
+                &self.seed.body.device,
+                &self.seed.body.group,
+                verifier.replay_data().profile().id().as_bytes(),
+            ),
+            Some(&self.seed.body.metadata._file_wrap_key),
+            None,
+            Some(verifier.replay_data()),
+            keys,
+            rng,
+        )
+    }
     /// Bind only after the owning host proves its physical promoted genesis,
     /// the still-installed native source, and the absence of an entered Add.
     /// Refusal leaves the original closed graph available to that host.

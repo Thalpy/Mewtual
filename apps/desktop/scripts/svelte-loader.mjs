@@ -26,6 +26,9 @@ const clientEntry = pathToFileURL(require.resolve("svelte/package.json").replace
 
 export async function resolve(specifier, context, nextResolve) {
   if (specifier === "svelte") return { url: clientEntry, shortCircuit: true };
+  // Mounted components must subscribe to changes from their fixture's stores.
+  // The server implementation of fromStore only takes a one-off snapshot.
+  if (specifier === "svelte/store") return nextResolve(specifier, { ...context, conditions: ["browser", ...context.conditions] });
   return nextResolve(specifier, context);
 }
 

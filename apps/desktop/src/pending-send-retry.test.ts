@@ -141,7 +141,7 @@ function appFixture(clock: FakeClock, failure: string | null = null, initial: Pe
       return { value: { accepted: true, persistence: { status: "durable" } } };
     };
     ${production("  const pendingSendRetry =", "  function queueUiStateSave(")}
-    ${production("  async function submitPendingSend(", "  async function send()")}
+    ${production("  async function submitPendingSend(", "  async function send(")}
     return {
       sync() { for (const effect of effects) effect(); },
       retry: () => retryPendingSends(),

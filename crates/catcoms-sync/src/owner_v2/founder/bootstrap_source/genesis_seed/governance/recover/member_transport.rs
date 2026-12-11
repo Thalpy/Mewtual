@@ -100,6 +100,38 @@ impl PreparedV2FounderRecoveredAdd {
         ))
     }
 
+    pub fn prepare_workspace_topic(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        channel: u128,
+        mount: RequestCancellation,
+    ) -> Result<(Topic, V2MemberPublicationObservation), SyncError> {
+        let (scope, observation) = self.observe_selected(verifier, channel, mount)?;
+        Ok((
+            crate::owner_v2::workspace_topic(&self.group, &self.device, &scope)?,
+            observation,
+        ))
+    }
+
+    pub fn prepare_workspace_route(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        channel: u128,
+        mount: RequestCancellation,
+    ) -> Result<
+        (
+            crate::owner_v2::SubscriptionRoute,
+            V2MemberPublicationObservation,
+        ),
+        SyncError,
+    > {
+        let (scope, observation) = self.observe_selected(verifier, channel, mount)?;
+        Ok((
+            crate::owner_v2::workspace_route(&self.group, &self.device, &scope, verifier)?,
+            observation,
+        ))
+    }
+
     pub fn select_member_dependency_access(
         &self,
         verifier: &V2GeneralPrefixVerifier,

@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { pendingManagerApp } from "./pending-manager-fixture.test.ts";
+import { deferred, settle, pendingManagerApp } from "./pending-manager-fixture.test.ts";
 const token="01".repeat(32);
 const nativeTextIntents={[token]:{kind:"create",token,server:7,channel:"9",expectedContext:"02".repeat(32),text:"exact retained text"}};
 const raw={version:4,drafts:{"7:9":"draft"},readMarks:{},nativeTextIntents,unknownNeighbor:{preserve:"exact original upgrade"}};
@@ -24,4 +24,29 @@ test("actual App refuses future native custody and never overwrites the sealed r
     await app.hydrate();assert.equal(app.state().uiStateReady,false);assert.deepEqual(app.state().sealed,original);
     assert.equal(await app.saveImmediately(),false);assert.deepEqual(app.state().sealed,original);assert.equal(app.state().writes.length,0);app.done();
   }
+});
+
+test("a failed label write cannot replace the displayed label or cross a reused native row ID", async () => {
+  const a = "aa".repeat(32), b = "bb".repeat(32);
+  const app = pendingManagerApp({});
+  app.nativeConversation(1, "1", a);
+  await app.hydrate();
+  await app.label(a, "personal", "First");
+  app.failSaves(true);
+  await assert.rejects(app.label(a, "personal", "Lost"));
+  assert.equal(app.labels()[a].personal, "First");
+  app.failSaves(false);
+  const gate = deferred();
+  app.holdSave(gate.promise);
+  const saving = app.label(a, "server", "Old group");
+  await settle();
+  app.nativeConversation(1, "1", b);
+  gate.resolve();
+  await saving;
+  assert.equal(app.labels()[b], undefined);
+  await app.hydrate();
+  assert.deepEqual(app.labels(), {});
+  await app.save();
+  assert.equal(app.state().sealed.nativeLocalLabels, undefined);
+  app.done();
 });

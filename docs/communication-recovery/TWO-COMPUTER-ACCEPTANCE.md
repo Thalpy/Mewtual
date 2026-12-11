@@ -39,13 +39,37 @@ Use a reviewed Chat V2 acceptance build after the text gates pass. Start
 with a founder and one member on separate networks and independent vaults.
 Keep the voice and media entry conditions for their own cases.
 
-Alpha 21 enabled text Chat V2 in the separate Mewtual Chat V2 Preview
-app with its own vault. That build, from source `6c1fd60b`, shipped
-with the Snow version affected by the 1 December security advisory.
-Use a patched preview for early live network testing. Run final
-acceptance on the exact candidate after the entry conditions pass.
+Install **Mewtual Chat V2 Preview** on each test computer. Close any previous
+preview before upgrading. Existing preview vaults keep the same application
+identifier, `com.catcoms.desktop.chat-v2-preview`. On a first install, create
+a test vault and group. Install updates by hand and record the exact version.
+
+Use a patched preview for live network testing and run final acceptance
+on the exact candidate after the entry conditions pass. Alpha 21 shipped
+with a Snow version affected by the 1 December security advisory.
 [Alpha 21 preview](https://github.com/Thalpy/Mewtual/releases/tag/v0.3.0-alpha.21)
 · [Snow advisory](https://github.com/mcginty/snow/security/advisories/GHSA-hxgq-9wwm-g797).
+
+For the founder-offline check, use three separate vaults. Give each joining
+member only the founder's invitation and address. Wait for both to reach the same
+membership epoch and for a direct, authenticated connection between the two ordinary
+members. Record whether it formed automatically before anyone shared a member
+contact or entered another address. If a contact was supplied, that run verifies
+delivery over an established connection. The native three-vault regression supplies
+a member address explicitly. With the founder offline, it interrupts the author's
+app after a signed Flipnote edit, reopens it, and verifies that the other member
+automatically fetches the exact frame and keeps it across its own restart.
+The automatic discovery regression also restarts both ordinary members and verifies
+Wiki delivery with the founder offline. Across the internet, record whether a
+reachable member or a previously verified public address was available.
+
+With the direct connection established, close the founder process. Send a new
+chat message and publish an announcement on a board the founder had already opened.
+Edit the announcement and delete it. Check each change on the other member before
+starting the founder again. Upload a previously unseen file and download it from
+the other peer. Create a Wiki page or a Studio score, edit it from the second
+member and reopen both vaults. Capture whether the member connection and missed
+changes recover by themselves after restart.
 
 1. Create the group on the founder and join from the member using the
    approved founder address. On the member, use **Connect and remember**
@@ -57,7 +81,8 @@ acceptance on the exact candidate after the entry conditions pass.
    and check that both devices converge without resending. Check the
    visible replies, edits and deletions after closing and reopening both
    applications again.
-3. Open the founder's Chat history and check the originals, edits and
+3. In the founder's server settings, enable **Chat debug details**.
+   Open **Chat history** in the member list and check the originals, edits and
    deletions. On the member, confirm the founder's audit controls and
    records are unavailable. Record whether retained originals match
    the actions originally authored.

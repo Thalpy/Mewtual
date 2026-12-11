@@ -578,6 +578,7 @@ dependencies = [
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
  "rustix",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.18",
@@ -667,6 +668,7 @@ dependencies = [
  "async-trait",
  "blake3",
  "bytes",
+ "catcoms-crypto",
  "catcoms-discovery",
  "catcoms-rt",
  "either",
@@ -679,10 +681,12 @@ dependencies = [
  "portmapper",
  "rustls",
  "rustls-pki-types",
+ "socket2",
  "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "zeroize",
 ]
 
 [[package]]
@@ -690,6 +694,7 @@ name = "catcoms-replication"
 version = "0.0.0"
 dependencies = [
  "automerge",
+ "base64 0.22.1",
  "blake3",
  "catcoms-crypto",
  "catcoms-mls",
@@ -697,8 +702,10 @@ dependencies = [
  "catcoms-storage",
  "catcoms-wire",
  "hmac 0.12.1",
+ "imagesize",
  "rand_chacha 0.3.1",
  "rand_core 0.6.4",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
@@ -2507,6 +2514,12 @@ dependencies = [
  "url",
  "xmltree",
 ]
+
+[[package]]
+name = "imagesize"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65b27460c2c92b037f3f94c538ed9a3342f3fdf923606781629ccb35f82d042a"
 
 [[package]]
 name = "indexmap"
@@ -4526,9 +4539,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs8"
@@ -5437,9 +5450,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8014e44b4736ed0538adeecded0fce2a272f22dc9578a7eb6b2d9993c74cfb9"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

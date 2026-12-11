@@ -3,10 +3,13 @@
 //! response grants a current view, historical acceptance, or global absence.
 pub(super) mod archive_history;
 mod archive_relay;
+pub(super) mod author_copy;
 pub(super) mod discovery;
+pub(super) mod file_page;
 pub(super) mod history;
 pub(super) mod removed_review;
 pub(super) mod review_delivery;
+pub(super) mod studio_page;
 
 catcoms_rt::redacted_debug! {
     V2FounderMemberDependencyAccess<'_>;
@@ -40,6 +43,11 @@ const ARCHIVE_REQUEST_TAG: &[u8] = b"mewtual/chat/member-archive-fetch/v2\0";
 const ARCHIVE_REPLY_TAG: &[u8] = b"mewtual/chat/member-archive-answer/v2\0";
 const ARCHIVE_REQUEST_KEY: &str = "mewtual/chat/member-archive-fetch-key/v2";
 const ARCHIVE_REPLY_KEY: &str = "mewtual/chat/member-archive-answer-key/v2";
+const COPY_REQUEST_TAG: &[u8] = b"mewtual/chat/author-copy/v2\0";
+const COPY_REPLY_TAG: &[u8] = b"mewtual/chat/author-copy-answer/v2\0";
+const COPY_REQUEST_KEY: &str = "mewtual/chat/author-copy-request-key/v2";
+const COPY_REPLY_KEY: &str = "mewtual/chat/author-copy-reply-key/v2";
+const COPY_EXACT: &str = "mewtual/chat/author-copy-exact/v2";
 const VERSION: u16 = 1;
 const OVERHEAD: usize = 4 + 2 + 4 + 24 + 4 + 16;
 const REQUEST_BODY: usize = 3 * 36;
@@ -60,6 +68,7 @@ const _: () = assert!(
 enum DependencyPurpose {
     OwnOriginal,
     ArchiveRelay,
+    AuthorCopy,
 }
 
 impl DependencyPurpose {
@@ -67,6 +76,14 @@ impl DependencyPurpose {
         match self {
             Self::OwnOriginal => (REQUEST_TAG, REQUEST_KEY),
             Self::ArchiveRelay => (ARCHIVE_REQUEST_TAG, ARCHIVE_REQUEST_KEY),
+            Self::AuthorCopy => (COPY_REQUEST_TAG, COPY_REQUEST_KEY),
+        }
+    }
+
+    fn exact(self, wire: &[u8]) -> [u8; 32] {
+        match self {
+            Self::AuthorCopy => blake3::derive_key(COPY_EXACT, wire),
+            Self::ArchiveRelay | Self::OwnOriginal => request_id(wire),
         }
     }
 
@@ -74,6 +91,7 @@ impl DependencyPurpose {
         match self {
             Self::OwnOriginal => (REPLY_TAG, REPLY_KEY),
             Self::ArchiveRelay => (ARCHIVE_REPLY_TAG, ARCHIVE_REPLY_KEY),
+            Self::AuthorCopy => (COPY_REPLY_TAG, COPY_REPLY_KEY),
         }
     }
 }
@@ -133,7 +151,7 @@ impl V2FounderMemberDependencyAccess<'_> {
         wire: &[u8],
     ) -> Result<Option<SelectedV2MemberEnvelope>, SyncError> {
         if route.requester != self.local
-            || request.is_archive_relay()
+            || !request.is_own_original()
             || !self.observation.is_current_cached()
         {
             return Err(SyncError::JoinRejected);
@@ -251,7 +269,7 @@ impl V2FounderMemberDependencyAccess<'_> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Vec<u8>, SyncError> {
         if route.provider != self.local
-            || request.is_archive_relay()
+            || !request.is_own_original()
             || !self.observation.is_current_cached()
             || saved.is_some_and(|(admission, _)| {
                 admission != self.member.admission_data().admission_id()
@@ -362,7 +380,7 @@ impl PreparedV2MemberDependencyRequest {
                 scope,
                 route,
                 action,
-                exact: request_id(&wire),
+                exact: purpose.exact(&wire),
             },
             wire,
         })
@@ -370,6 +388,10 @@ impl PreparedV2MemberDependencyRequest {
 
     pub fn wire_data(&self) -> &[u8] {
         &self.wire
+    }
+
+    pub(crate) fn is_own_original(&self) -> bool {
+        matches!(self.binding.purpose, DependencyPurpose::OwnOriginal)
     }
 
     pub(crate) fn is_archive_relay(&self) -> bool {
@@ -404,7 +426,9 @@ impl PreparedV2MemberDependencyRequest {
             DependencyPurpose::OwnOriginal => {
                 open_v2_member_envelope_data(group, device, current, envelope)?
             }
-            DependencyPurpose::ArchiveRelay => archive_relay::open_original(current, envelope)?,
+            DependencyPurpose::ArchiveRelay | DependencyPurpose::AuthorCopy => {
+                archive_relay::open_original(current, envelope)?
+            }
         };
         if opened.action_data().id() != self.binding.action {
             return Err(SyncError::Malformed);
@@ -495,12 +519,16 @@ impl OpenedV2MemberDependencyRequest {
             scope,
             route,
             action,
-            exact: request_id(wire),
+            exact: purpose.exact(wire),
         }))
     }
 
     pub fn action_id_data(&self) -> ActionId {
         self.0.action
+    }
+
+    pub(crate) fn is_own_original(&self) -> bool {
+        matches!(self.0.purpose, DependencyPurpose::OwnOriginal)
     }
 
     pub(crate) fn is_archive_relay(&self) -> bool {
@@ -518,7 +546,7 @@ impl OpenedV2MemberDependencyRequest {
         saved: Option<(OwnerFactId, &[u8])>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Vec<u8>, SyncError> {
-        if self.is_archive_relay() {
+        if !self.is_own_original() {
             return Err(SyncError::Malformed);
         }
         self.0.require_selected(current, route)?;

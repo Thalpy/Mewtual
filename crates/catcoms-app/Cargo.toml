@@ -30,6 +30,7 @@ hex = "0.4"
 zeroize = "1"
 thiserror.workspace = true
 tracing.workspace = true
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { workspace = true, features = ["rt", "sync", "macros", "time"] }
 # The bounded file request authority implements the runtime's object-safe async revocation seam.
@@ -42,8 +43,8 @@ bytes.workspace = true
 # Keep this target-specific: Unix uses the standard File directory handle below.
 windows-sys = { version = "0.61", features = ["Win32_Storage_FileSystem"] }
 
-[target.'cfg(target_os = "linux")'.dependencies]
-# Fixed-buffer getdents on an independently opened held directory. Unlike std's
+[target.'cfg(unix)'.dependencies]
+# Nonblocking, no-follow workspace reads on Unix and fixed-buffer Linux getdents. Unlike std's
 # libc directory iterator this has an explicit, prepaid application buffer.
 rustix = { version = "1.1.6", features = ["fs"] }
 

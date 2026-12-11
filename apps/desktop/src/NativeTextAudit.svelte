@@ -360,8 +360,8 @@
     width: min(38rem, calc(100% - 2rem));
     max-height: calc(100% - 2rem);
     padding: 1rem;
-    border: 1px solid var(--line, #3b3746);
-    border-radius: .75rem;
+    border: 1px solid var(--border);
+    border-radius: var(--r-lg);
     color: var(--text, #eeeaf4);
     background: var(--panel, #211d2c);
   }
@@ -375,7 +375,7 @@
   .check-device button { justify-self: start; }
   .disposition { margin-inline-start: .6rem; }
   ul { list-style: none; margin: 1rem 0; padding: 0; }
-  li { padding: .7rem 0; border-top: 1px solid var(--line, #3b3746); }
+  li { padding: .7rem 0; border-top: 1px solid var(--border); }
   .message { white-space: pre-wrap; overflow-wrap: anywhere; }
-  dd { margin: 0 0 .45rem; overflow-wrap: anywhere; font-family: monospace; }
+  dd { margin: 0 0 .45rem; overflow-wrap: anywhere; font-family: var(--mono); }
 </style>

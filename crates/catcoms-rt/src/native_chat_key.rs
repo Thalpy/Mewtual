@@ -22,7 +22,7 @@ pub use source_close::NativeChatSourceClose;
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 const MAX_ENTRIES: usize = 32;
-const PURPOSES: usize = 16;
+const PURPOSES: usize = 17;
 
 /// Closed purposes selected by concrete producers, never a WebView permission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +59,8 @@ pub enum NativeChatKeyPurpose {
     /// Sign an exact held-post decision after its original intent and
     /// attempt are covered by the recovered founder's App journal.
     ReviewDecision,
+    /// Sign a selected Wiki revision on the workspace's original MLS device.
+    WorkspaceDocument,
 }
 impl NativeChatKeyPurpose {
     fn slot(self) -> usize {
@@ -81,6 +83,7 @@ impl NativeChatKeyPurpose {
             Self::RemovalHeader => 13,
             Self::MemberContact => 14,
             Self::ReviewDecision => 15,
+            Self::WorkspaceDocument => 16,
         }
     }
 }

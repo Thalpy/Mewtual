@@ -1,19 +1,60 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mount,unmount,flushSync } from "svelte";
+import { mount,unmount,flushSync,tick } from "svelte";
+import { fromStore, writable } from "svelte/store";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import type { NativeOriginal } from "./native-text-history.ts";
+import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history.ts";
 const w=window as Window & typeof globalThis;
 Object.assign(globalThis,{HTMLMediaElement:w.HTMLMediaElement,HTMLInputElement:w.HTMLInputElement,HTMLTextAreaElement:w.HTMLTextAreaElement,Event:w.Event});
 test("native local history renders absence only after a complete successful empty read",async()=>{
  for(const state of [{loaded:false,more:false,failure:"Saved messages could not be loaded."},{loaded:true,more:true,failure:null},{loaded:true,more:false,failure:null}]){
   const target=document.createElement("div");document.body.append(target);
   const app=mount(NativeSavedChat,{target,props:{rows:[],loading:false,text:"",busy:false,send:()=>{},refresh:()=>{},loadMore:()=>{},change:()=>{},...state}});flushSync();
-  assert.equal(target.textContent?.includes("Nothing saved here yet"),state.loaded&&!state.more&&!state.failure);
-  if(state.more)assert.match(target.textContent??"",/More history is available/);
-  if(state.failure)assert.match(target.textContent??"",/could not be loaded/);
+  assert.equal(target.textContent?.includes("No messages on this device yet"),state.loaded&&!state.more&&!state.failure);
+  if(state.more)assert.ok(target.querySelector(".page-end"));
+  if(state.failure)assert.match(target.textContent??"",/Couldn’t load your messages/);
   await unmount(app);target.remove();
  }
+});
+
+test("an edit-only tail searches more than sixteen earlier pages without hiding the Create", async () => {
+  const target = document.createElement("div");
+  const create: NativeOriginal = {
+    ordinal: "0", action: "10".repeat(32), signer: "20".repeat(32), channel: "1",
+    presented_ms: "1", status: "submitted", body: { kind: "create", text: "Original", reply_to: null },
+  };
+  const rows = [{ ...create, ordinal: "145", action: "30".repeat(32),
+    body: { kind: "edit", create: create.action, text: "Edited" } } satisfies NativeOriginal];
+  const cursor = writable(144);
+  const start = fromStore(cursor);
+  const requested: number[] = [];
+  let found!: () => void;
+  const reachedCreate = new Promise<void>(resolve => { found = resolve; });
+  const app = mount(NativeSavedChat, { target, props: {
+    get rows() { return start.current === 0 ? [create, ...rows] : rows; },
+    get ownStart() { return String(start.current); },
+    ownEnd: "152",
+    own: { [create.action]: { scanning: false, item: { revision: rows[0].action, text: "Selected earlier message", status: "submitted" } } },
+    loading: false, loaded: true, failure: null, more: false, earlier: true, text: "", busy: false,
+    send() {}, refresh() {}, loadMore() {}, change() {},
+    readEarlier() {
+      requested.push(start.current);
+      const next = start.current - 8;
+      cursor.set(next);
+      if (next === 0) found();
+    },
+  } });
+  const timeout = AbortSignal.timeout(5000);
+  try {
+    await Promise.race([reachedCreate, new Promise<void>((_, reject) => {
+      timeout.addEventListener("abort", () => reject(timeout.reason), { once: true });
+    })]);
+    flushSync();
+    assert.equal(requested.length, 18);
+    assert.match(target.textContent ?? "", /Selected earlier message/);
+  } finally {
+    await unmount(app);
+  }
 });
 
 test("native chat displays an authenticated live projection with provisional status", async () => {
@@ -27,21 +68,97 @@ test("native chat displays an authenticated live projection with provisional sta
   } });
   flushSync();
   assert.match(target.textContent ?? "", /A received message/);
-  assert.match(target.textContent ?? "", /Received · Provisional/);
+  const mark = target.querySelector<HTMLElement>(".author .dtick");
+  assert.equal(mark?.title, "Received on this device. Verification is provisional.");
+  assert.equal(mark.textContent, "?");
+  assert.ok(mark.classList.contains("d-part"));
+  assert.equal(mark.getAttribute("aria-label"), mark.title);
+  assert.doesNotMatch(target.textContent ?? "", /provisional/i);
   assert.doesNotMatch(target.textContent ?? "", /Nothing saved here yet|Saved here/);
   assert.equal(target.querySelector("section[aria-label='Saved received messages']"), null);
   await unmount(app);
   target.remove();
 });
 
-test("saved received messages retain their status and coexist with a partial page", async () => {
+test("ticks use the selected revision, explain each state on hover and never invent peer receipts", async () => {
+  const target = document.createElement("div");
+  const statuses = ["pending", "submitted", "held"] as const;
+  const rows: NativeOriginal[] = statuses.map((_, index) => ({
+    ordinal: String(index), action: String(index + 1).repeat(64), signer:"aa".repeat(32),
+    channel:"1", presented_ms:"1", status:"submitted", body:{kind:"create", text:"Original", reply_to:null},
+  }));
+  const app = mount(NativeSavedChat, {target, props: {
+    rows, own: Object.fromEntries(rows.map((row, index) => [row.action, {scanning:false,
+      item:{revision:"f0".repeat(32), text:"Selected", status:statuses[index]}}])),
+    received:[{action:"4".repeat(64), text:"From a member", certainty:"proven"}],
+    loading:false, loaded:true, failure:null, more:false, busy:false, text:"",
+    send(){}, refresh(){}, loadMore(){}, change(){},
+  }});
+  flushSync();
+  const expected = [
+    ["1", "✓", "d-part", "Saved on this device. Sending is pending."],
+    ["2", "✓", "d-ok", "Sent from this device. Peer receipt is unconfirmed."],
+    ["3", "!", "d-none", "Saved on this device. This revision was held from sending."],
+    ["4", "✓", "d-ok", "Received and verified on this device."],
+  ];
+  for (const [id, glyph, color, detail] of expected) {
+    const mark = target.querySelector<HTMLElement>("#native-message-" + id.repeat(64) + " .author .dtick");
+    assert.equal(mark?.textContent, glyph);
+    assert.ok(mark?.classList.contains(color));
+    assert.equal(mark.title, detail);
+    assert.equal(mark.getAttribute("aria-label"), detail);
+    assert.ok(!target.textContent?.includes(detail), "no extra line of receipt text");
+  }
+  assert.equal(target.querySelector(".d-all"), null);
+  await unmount(app);
+});
+
+test("signed replies confirm only the original Create for admissions still on this roster", async () => {
+  const create = "11".repeat(32), a = "aa".repeat(32), b = "bb".repeat(32), me = "cc".repeat(32);
+  const row: NativeOriginal = {ordinal:"0", action:create, signer:me, channel:"1", presented_ms:"1",
+    status:"submitted", body:{kind:"create", text:"Question", reply_to:null}};
+  const cases = [
+    { peers:[a], replied:[], holders:[a], revision:create, expected:"d-all", detail:"The other member returned a verified copy of this revision." },
+    { peers:[a,b], replied:[b], holders:[a], revision:create, expected:"d-all", detail:"1 of 2 other members returned a verified copy of this revision. 1 more member replied to this message." },
+    { peers:[a,b], replied:[a], holders:[a], revision:create, expected:"d-part", detail:"1 of 2 other members returned a verified copy of this revision." },
+    { peers:[b], replied:[], holders:[a], revision:create, expected:"d-ok" },
+    { peers:[a], replied:[a], revision:create, expected:"d-all", detail:"The other member replied to this message." },
+    { peers:[a,b], replied:[a,a], revision:create, expected:"d-part", detail:"1 of 2 other members replied to this message." },
+    { peers:[a,b], replied:[a,b], revision:create, expected:"d-all", detail:"2 of 2 other members replied to this message." },
+    { peers:[b], replied:[a], revision:create, expected:"d-ok" }, // same signer, new admission
+    { peers:[a], replied:[a], revision:"55".repeat(32), expected:"d-ok" }, // later edit
+    { peers:[], replied:[me], revision:create, expected:"d-ok" },
+  ];
+  for (const { peers, replied, revision, expected, detail, holders } of cases) {
+    const target = document.createElement("div");
+    const app = mount(NativeSavedChat, {target, props: {
+      rows:[row], own:{[create]:{scanning:false,item:{revision,text:"Selected",status:"submitted",holders}}},
+      roster:[{ admission:me, you:true }, ...peers.map(admission => ({admission, you:false}))],
+      received:replied.map((admission,index) => ({action:(index+2).toString().repeat(64),text:"Reply",certainty:"provisional",
+        presentation:{signer:"99".repeat(32),presented_ms:"2",reply_to:create,reply_admission:admission}})),
+      loading:false,loaded:true,failure:null,more:false,busy:false,text:"",send(){},refresh(){},loadMore(){},change(){},
+    }});
+    flushSync();
+    const mark = target.querySelector<HTMLElement>("#native-message-" + create + " .dtick");
+    assert.ok(mark?.classList.contains(expected));
+    if (detail) {
+      assert.equal(mark.title, detail);
+      assert.equal(mark.getAttribute("aria-label"), detail);
+      assert.equal(mark.textContent, expected === "d-all" ? "\u2713\u2713" : "~");
+    }
+    await unmount(app);
+  }
+});
+
+test("archived posts appear in the conversation and a partial page retries automatically", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
   const target = document.createElement("div");
   document.body.append(target);
   const calls: boolean[] = [];
   const app = mount(NativeSavedChat, { target, props: {
     rows: [], archive: {
       items: [{ action: "73".repeat(32), text: "Saved after receiving", certainty: "provisional" }],
-      note: "Some saved received messages could not be loaded.", loading: false, more: true,
+      note: "Some saved received messages could not be loaded.", loading: false, more: true, retry: true,
     },
     readArchive: append => calls.push(append),
     loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
@@ -49,13 +166,94 @@ test("saved received messages retain their status and coexist with a partial pag
   } });
   flushSync();
   assert.match(target.textContent ?? "", /Saved after receiving/);
-  assert.match(target.textContent ?? "", /Saved received · Provisional/);
-  assert.match(target.textContent ?? "", /Some saved received messages could not be loaded/);
-  assert.doesNotMatch(target.textContent ?? "", /Nothing saved here yet/);
-  [...target.querySelectorAll("button")].find(button => button.textContent === "Load more received messages")!.click();
+  assert.equal(target.querySelector(".author .dtick")?.textContent, "?");
+  assert.doesNotMatch(target.textContent ?? "", /Some saved received messages could not be loaded|No messages on this device/);
+  t.mock.timers.tick(160);
   assert.deepEqual(calls, [true]);
   await unmount(app);
   target.remove();
+});
+
+test("native conversation formats the selected body and opens links only on deliberate activation", async () => {
+  const target = document.createElement("div");
+  document.body.append(target);
+  const links: string[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], replyTo: "12".repeat(32), reply() {},
+    received: [{action:"12".repeat(32), certainty:"proven",
+      text:"**Bold** @[Rowan] ||concealed phrase|| [docs](https://example.test/a) ![picture](cid:abc) [[Home]]"},
+      {action:"13".repeat(32), certainty:"proven", text:"Reply",
+        presentation:{signer:"14".repeat(32),presented_ms:"2",reply_to:"12".repeat(32)}}],
+    mentionName:"Rowan", openLink:url => links.push(url), loading:false, loaded:true, failure:null, more:false,
+    text:"", busy:false, send(){}, refresh(){}, loadMore(){}, change(){},
+  }});
+  try {
+    flushSync();
+    const body = target.querySelector<HTMLElement>(`[id="native-message-${"12".repeat(32)}"] .m-body .text`)!;
+    assert.equal(body.querySelector("strong")?.textContent, "Bold");
+    assert.equal(body.querySelector(".mention-me")?.textContent, "@Rowan");
+    assert.match(body.textContent!, /!\[picture\]\(cid:abc\).*\[\[Home\]\]/);
+    assert.equal(body.querySelector("a[href], img, video, audio"), null);
+    assert.deepEqual(links, []);
+    const spoiler = body.querySelector<HTMLElement>("[data-spoiler]")!;
+    for (const preview of [".native-reply", ".reply-quote"]) {
+      assert.match(target.querySelector(preview)!.textContent!, /Hidden text/);
+      assert.doesNotMatch(target.querySelector(preview)!.textContent!, /concealed phrase/);
+    }
+    assert.equal(spoiler.firstElementChild?.getAttribute("aria-hidden"), "true");
+    assert.equal(spoiler.getAttribute("aria-label"), "Reveal hidden text");
+    spoiler.dispatchEvent(new w.KeyboardEvent("keydown", {key:" ", bubbles:true, cancelable:true}));
+    assert.ok(spoiler.classList.contains("revealed"));
+    assert.equal(spoiler.firstElementChild?.hasAttribute("aria-hidden"), false);
+    const link = body.querySelector<HTMLElement>('[role="link"]')!;
+    link.click();
+    link.dispatchEvent(new w.KeyboardEvent("keydown", {key:"Enter", bubbles:true, cancelable:true}));
+    assert.deepEqual(links, ["https://example.test/a", "https://example.test/a"]);
+  } finally { await unmount(app); target.remove(); }
+});
+
+test("a founder without a received archive has a quiet chat and can inspect the result in debug", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  for (const debug of [false, true]) {
+    const target = document.createElement("div");
+    const note = "This group has no received-message archive available.";
+    const app = mount(NativeSavedChat, { target, props: {
+      rows: [], archive: { items: [], more: false, loading: false, note },
+      debug, loaded: true, loading: false, failure: null, more: false, text: "Hello", busy: false,
+      readArchive: () => assert.fail("an unavailable archive is terminal"),
+      change() {}, send() {}, refresh() {}, loadMore() {},
+    } });
+    flushSync();
+    t.mock.timers.tick(10000);
+    assert.equal(target.textContent?.includes(note), debug);
+    assert.match(target.textContent ?? "", /No messages on this device yet/);
+    assert.equal(target.querySelector<HTMLButtonElement>("form button")?.disabled, false);
+    await unmount(app);
+  }
+});
+
+test("background recovery backs off on a stuck cursor and cancels when the chat closes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const calls: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], archive: { items: [], more: false, retry: true, loading: false, note: "Busy" },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    readArchive: append => calls.push(append), change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  flushSync();
+  for (const delay of [160, 800, 3200, 10000]) {
+    t.mock.timers.tick(delay);
+    await Promise.resolve();
+    flushSync();
+  }
+  assert.deepEqual(calls, [true, true, true]);
+  assert.doesNotMatch(target.textContent ?? "", /Retry loading messages/);
+  window.dispatchEvent(new w.Event("focus"));
+  flushSync();
+  await unmount(app);
+  t.mock.timers.tick(10000);
+  assert.equal(calls.length, 3);
 });
 
 test("the native reply control selects and clears the displayed action", async () => {
@@ -72,11 +270,322 @@ test("the native reply control selects and clears the displayed action", async (
   flushSync();
   assert.match(target.textContent ?? "", /Replying to The exact parent/);
   const buttons = [...target.querySelectorAll("button")];
-  buttons.find(button => button.textContent === "Reply")!.click();
+  buttons.find(button => button.getAttribute("aria-label") === "Reply")!.click();
   buttons.find(button => button.textContent === "Cancel reply")!.click();
   assert.deepEqual(selected, [action, null]);
   await unmount(app);
   target.remove();
+});
+
+test("visible revisions finish the native single-target scan before switching rows", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const rows: NativeOriginal[] = ["71", "72"].map((id, i) => ({
+    action:id.repeat(32), ordinal:String(i), signer:"73".repeat(32), channel:"1", presented_ms:String(i),
+    status:"pending", body:{kind:"create", text:"Never display a superseded original", reply_to:null},
+  }));
+  const store = writable<Record<string, NativeOwnMessage>>({});
+  const own = fromStore(store);
+  const reads: string[] = [];
+  let last = "", count = 0;
+  const app = mount(NativeSavedChat, {target, props:{
+    rows, get own() {return own.current;}, loading:false, loaded:true, failure:null, more:false, busy:false, text:"",
+    readOwn(action) {
+      count = action === last ? count + 1 : 1;
+      last = action; reads.push(action);
+      store.update(old => ({...old, [action]: count < 4 ? {scanning:true, item:null}
+        : {scanning:false, item:{revision:action, status:"pending", text:"Selected body"}}}));
+    },
+    send(){}, change(){}, refresh(){}, loadMore(){},
+  }});
+  flushSync();
+  for (let turn = 0; turn < 8; turn++) {
+    t.mock.timers.tick(4000); await Promise.resolve(); flushSync();
+  }
+  assert.deepEqual(reads, rows.flatMap(row => Array(4).fill(row.action)));
+  assert.doesNotMatch(target.textContent ?? "", /superseded/);
+  await unmount(app);
+});
+
+test("signed timestamps interleave local and received posts and Enter respects Shift and IME", async () => {
+  const target = document.createElement("div");
+  const action = "77".repeat(32);
+  const rows: NativeOriginal[] = [{action, ordinal:"1", signer:"22".repeat(32), channel:"1",
+    presented_ms:"20", status:"pending", body:{kind:"create",text:"Local",reply_to:null}}];
+  let sends=0;
+  const app=mount(NativeSavedChat, {target, props:{
+    rows, own:{[action]:{scanning:false,item:{revision:action,status:"pending",text:"Local"}}},
+    received:[{action:"aa".repeat(32), text:"Earlier", certainty:"proven",
+      presentation:{signer:"98".repeat(32),presented_ms:"10",reply_to:null}}],
+    loading:false, loaded:true, failure:null, more:false, busy:false, text:"Hello", send(){sends++;}, change(){}, refresh(){}, loadMore(){},
+  }});
+  flushSync();
+  assert.deepEqual([...target.querySelectorAll(".m-body .text")].map(el=>el.textContent),["Earlier","Local"]);
+  const field=target.querySelector("textarea")!;
+  for(const options of [{shiftKey:true},{isComposing:true},{repeat:true},{}]) {
+    field.dispatchEvent(new w.KeyboardEvent("keydown",{bubbles:true,cancelable:true,key:"Enter",...options}));
+  }
+  assert.equal(sends,1);
+  await unmount(app);
+});
+
+test("the composer accepts a press while a history worker owns the read", async () => {
+  const target = document.createElement("div");
+  let sends = 0;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], loading: true, loaded: false, failure: null, more: false, text: "Send while reading",
+    busy: true, composerBusy: false, send() { sends++; }, change() {}, refresh() {}, loadMore() {},
+  } });
+  flushSync();
+  const form = target.querySelector<HTMLFormElement>('form[aria-label="Compose message"]')!;
+  assert.equal(form.getAttribute("aria-busy"), "false");
+  assert.equal(form.querySelector<HTMLButtonElement>('button[type="submit"]')!.disabled, false);
+  form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+  assert.equal(sends, 1);
+  await unmount(app);
+});
+
+test("a queued scroll from the detached timeline cannot start a history read", async t => {
+  const target = document.createElement("div");
+  let reads = 0;
+  const add = w.HTMLUListElement.prototype.addEventListener;
+  let scroll: EventListener | null = null;
+  t.mock.method(w.HTMLUListElement.prototype, "addEventListener", function (this: HTMLUListElement, type: string, listener: EventListener, options: AddEventListenerOptions) {
+    if (type === "scroll") scroll = listener;
+    return add.call(this, type, listener, options);
+  });
+  const app = mount(NativeSavedChat, {target, props: {
+    rows:[], loaded:true, loading:false, failure:null, more:false, earlier:true, busy:false, text:"",
+    readEarlier(){reads++;}, refresh(){}, loadMore(){}, change(){}, send(){},
+  }});
+  flushSync();
+  const list = target.querySelector("ul")!;
+  await unmount(app);
+  const event = new w.Event("scroll");
+  Object.defineProperty(event, "currentTarget", {value:list, configurable:true});
+  assert.ok(scroll, "captured the real Svelte scroll listener");
+  (scroll as EventListener).call(list, event);
+  assert.equal(reads, 0);
+});
+
+test("an upward scroll at the history edge loads the preceding window once per gesture", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const target = document.createElement("div");
+  const own: NativeOriginal = {
+    ordinal: "120", action: "74".repeat(32), signer: "75".repeat(32), channel: "1", presented_ms: "1",
+    status: "submitted", body: { kind: "create", text: "Local message", reply_to: null },
+  };
+  const peerAction = "73".repeat(32);
+  let reads = 0;
+  const app = mount(NativeSavedChat, {target, props: {
+    // An already anchored local message isolates explicit scroll paging from sparse recovery.
+    rows: [own], own: { [own.action]: { scanning: false, item: { revision: own.action, text: "Local message", status: "submitted" } } },
+    received: [{action:peerAction, text:"Here", certainty:"proven"}],
+    earlier:true, ownStart:"120", ownEnd:"240", loaded:true, loading:false, failure:null,
+    more:false, busy:false, text:"", readEarlier(){reads++;}, refresh(){}, change(){}, send(){}, loadMore(){}, reply(){},
+  }});
+  flushSync();
+  const list = target.querySelector("ul")!;
+  list.scrollTop = 150;
+  list.dispatchEvent(new Event("scroll"));
+  target.querySelector(`#native-message-${peerAction} button[aria-label="Reply"]`)!.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles:true}));
+  list.scrollTop = 0;
+  list.dispatchEvent(new Event("scroll"));
+  flushSync();
+  t.mock.timers.tick(5000);
+  assert.equal(reads, 0);
+  list.dispatchEvent(new w.WheelEvent("wheel",{deltaY:-24,bubbles:true}));
+  flushSync();
+  t.mock.timers.tick(160);
+  await Promise.resolve();
+  flushSync();
+  assert.equal(reads, 1);
+  list.dispatchEvent(new Event("scroll"));
+  t.mock.timers.tick(60000);
+  assert.equal(reads, 1);
+  await unmount(app);
+});
+
+test("paging forward keeps the last visible message at its reading position through far-end eviction", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const target = document.createElement("div");
+  const page = writable(0);
+  const start = fromStore(page);
+  const all = Array.from({length:384}, (_, index) => ({
+    action:(index + 1).toString(16).padStart(64, "0"), text:String(index), certainty:"proven" as const,
+    presentation:{signer:"12".repeat(32), presented_ms:String(index), reply_to:null},
+  }));
+  const app = mount(NativeSavedChat, {target, props: {
+    rows:[], get received(){return all.slice(start.current, start.current + 256);},
+    get more(){return start.current === 0;}, loaded:true, loading:false, failure:null, busy:false, text:"",
+    loadMore(){page.set(128);}, refresh(){}, change(){}, send(){},
+  }});
+  flushSync();
+  await Promise.resolve();
+  const list = target.querySelector("ul")!;
+  Object.defineProperties(list, {scrollHeight:{value:2560}, clientHeight:{value:100}});
+  list.getBoundingClientRect = () => ({top:0, bottom:100}) as DOMRect;
+  for (const [i, el] of [...list.querySelectorAll("li[id]")].entries()) {
+    el.getBoundingClientRect = () => {
+      const top = (i - start.current) * 10 - list.scrollTop;
+      return {top, bottom:top + 10} as DOMRect;
+    };
+  }
+  list.scrollTop = 2460;
+  list.dispatchEvent(new Event("scroll"));
+  const last = list.querySelectorAll("li[id]")[255];
+  assert.equal(last.getBoundingClientRect().top, 90);
+  list.dispatchEvent(new w.WheelEvent("wheel", {deltaY:10, bubbles:true}));
+  flushSync(); t.mock.timers.tick(160);
+  for (let turn = 0; turn < 6; turn++) { await Promise.resolve(); flushSync(); }
+  assert.equal(start.current, 128);
+  assert.equal(list.contains(last), true);
+  assert.equal(last.getBoundingClientRect().top, 90);
+  await unmount(app);
+});
+
+test("an edit-only tail searches backward automatically without cycling forward", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const target=document.createElement("div");
+  const original: NativeOriginal = {ordinal:"0", action:"81".repeat(32), signer:"82".repeat(32), channel:"1", presented_ms:"1",
+    status:"pending", body:{kind:"create",text:"Original body",reply_to:null}};
+  const edit: NativeOriginal = {...original,ordinal:"180",action:"84".repeat(32),body:{kind:"edit",create:original.action,text:"Edited body"}};
+  const store=writable({start:"61",rows:[edit],more:false});
+  const windowState=fromStore(store);
+  let pages=0, forwards=0;
+  const app=mount(NativeSavedChat,{target,props:{
+    get rows(){return windowState.current.rows;}, get ownStart(){return windowState.current.start;},
+    own:{[original.action]:{scanning:false,item:{revision:edit.action,text:"Latest edit",status:"pending"}}},
+    get more(){return windowState.current.more;}, earlier:true, loaded:true, loading:false, failure:null,
+    busy:false,text:"", send(){},change(){},refresh(){},loadMore(){forwards++;},
+    readEarlier(){pages++;store.set({start:"0",rows:[original],more:true});},
+  }});
+  flushSync();t.mock.timers.tick(160);await Promise.resolve();flushSync();
+  assert.equal(pages,1);
+  assert.equal(target.querySelector(".m-body .text")?.textContent,"Latest edit");
+  for (let turn=0; turn<4; turn++) {
+    t.mock.timers.tick(60000); await Promise.resolve(); flushSync();
+  }
+  assert.equal(forwards,0);
+  [...target.querySelectorAll("button")].find(button => button.textContent === "Newer messages")!.click();
+  flushSync(); t.mock.timers.tick(160); await Promise.resolve(); flushSync();
+  assert.equal(forwards,1);
+  await unmount(app);
+});
+
+for (const peerTiming of ["is already visible", "appears from archive during the sparse timer"] as const) {
+  test(`an edit-only own tail recovers its selected message when a peer row ${peerTiming}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const target = document.createElement("div");
+    const create: NativeOriginal = {
+      ordinal: "0", action: "81".repeat(32), signer: "82".repeat(32), channel: "1", presented_ms: "1",
+      status: "submitted", body: { kind: "create", text: "Unselected original", reply_to: null },
+    };
+    const edits: NativeOriginal[] = Array.from({ length: 8 }, (_, index) => ({
+      ...create, action: (90 + index).toString(16).repeat(32), ordinal: String(index + 1),
+      body: { kind: "edit", create: create.action, text: "Unselected edit" },
+    }));
+    const peer: NativeReceived = { action: "b0".repeat(32), text: "Verified peer message", certainty: "proven" };
+    const start = writable("1"), projection = writable<Record<string, NativeOwnMessage>>({});
+    const archive = writable<NativeReceived[]>([]);
+    const cursor = fromStore(start), own = fromStore(projection), archived = fromStore(archive);
+    const reads: boolean[] = [], selections: string[] = [];
+    const app = mount(NativeSavedChat, { target, props: {
+      get rows() { return cursor.current === "0" ? [create, ...edits] : edits; },
+      get ownStart() { return cursor.current; }, ownEnd: "9",
+      get earlier() { return cursor.current !== "0"; },
+      get own() { return own.current; },
+      received: peerTiming === "is already visible" ? [peer] : [],
+      get archive() { return { items: archived.current, note: null, loading: false, more: false }; },
+      loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+      send() {}, refresh() {}, loadMore() {}, change() {},
+      readEarlier(background = false) { reads.push(background); start.set("0"); },
+      readOwn(action) { selections.push(action); },
+    } });
+    const advance = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      await tick(); await tick(); flushSync();
+    };
+    try {
+      flushSync();
+      await advance(15);
+      assert.deepEqual(reads, []);
+      if (peerTiming !== "is already visible") {
+        assert.doesNotMatch(target.textContent ?? "", /Verified peer message/);
+        archive.set([peer]); flushSync();
+      }
+      assert.match(target.textContent ?? "", /Verified peer message/);
+      await advance(peerTiming === "is already visible" ? 1 : 16);
+      assert.deepEqual(reads, [true]);
+      assert.match(target.textContent ?? "", /Loading message…/);
+      assert.doesNotMatch(target.textContent ?? "", /Unselected (original|edit)/);
+      await advance(160);
+      assert.deepEqual(selections, [create.action]);
+      projection.set({ [create.action]: { scanning: false, item: {
+        revision: edits[7].action, text: "Selected edited message", status: "submitted",
+      } } });
+      flushSync();
+      assert.equal(target.querySelector(".own-message .text")?.textContent, "Selected edited message");
+      assert.match(target.textContent ?? "", /Verified peer message/);
+      assert.doesNotMatch(target.textContent ?? "", /Unselected (original|edit)/);
+      await advance(120_000);
+      assert.deepEqual(reads, [true], "ordinal zero ends automatic earlier reads");
+    } finally { await unmount(app); }
+  });
+}
+
+test("a 2,048-operation sparse search yields to interactive work and stops at its snapshot budget", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const state = writable({ start: 4096, visible: true, busy: false });
+  const selected = fromStore(state);
+  const reads: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get ownStart() { return String(selected.current.start); }, ownEnd: "4104",
+    get documentVisible() { return selected.current.visible; }, get busy() { return selected.current.busy; },
+    earlier: true, loaded: true, loading: false, failure: null, more: false, text: "",
+    send() {}, change() {}, refresh() {}, loadMore() {},
+    readEarlier(background = false) {
+      reads.push(background);
+      state.update(view => ({ ...view, start: view.start - 8 }));
+    },
+  } });
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await tick(); await tick(); flushSync();
+  };
+  try {
+    flushSync();
+    await advance(15);
+    assert.deepEqual(reads, [], "a sparse page never schedules at zero delay");
+    await advance(1);
+    assert.deepEqual(reads, [true]);
+    state.update(view => ({ ...view, visible: false })); flushSync();
+    await advance(60_000);
+    assert.deepEqual(reads, [true], "a hidden window pauses the already scheduled scan");
+    state.update(view => ({ ...view, visible: true, busy: true })); flushSync();
+    await advance(1_000);
+    assert.deepEqual(reads, [true], "a foreground operation has the next turn");
+    state.update(view => ({ ...view, busy: false })); flushSync();
+    [...target.querySelectorAll("button")].find(button => button.textContent === "Earlier messages")!.click();
+    flushSync();
+    await advance(159);
+    assert.deepEqual(reads, [true]);
+    await advance(1);
+    assert.deepEqual(reads, [true, false], "an explicit earlier request replaces the scheduled background turn");
+
+    for (let turn = 0; turn < 3; turn++) await advance(16);
+    assert.equal(reads.length, 5);
+    await advance(49);
+    assert.equal(reads.length, 5, "a long traversal backs off across advancing pages");
+    await advance(1);
+    for (let turn = 5; turn < 256; turn++) await advance(200);
+    assert.equal(reads.filter(Boolean).length, 256);
+    assert.equal(selected.current.start, 2040);
+    window.dispatchEvent(new Event("focus")); flushSync();
+    await advance(120_000);
+    assert.equal(reads.length, 257, "focus and quiet retries cannot replenish the same snapshot");
+  } finally { await unmount(app); }
 });
 
 test("own message controls use the selected revision and hide original and deleted bodies", async () => {
@@ -97,17 +606,17 @@ test("own message controls use the selected revision and hide original and delet
   flushSync();
   assert.match(target.textContent ?? "", /Selected edit/);
   assert.doesNotMatch(target.textContent ?? "", /Historical body/);
-  assert.equal(target.querySelectorAll("article").length, 1);
+  assert.equal(target.querySelectorAll(".own-message").length, 1);
   const click = (label: string) => {
-    [...target.querySelectorAll("button")].find(button => button.textContent === label)!.click();
+    [...target.querySelectorAll("button")].find(button => (button.getAttribute("aria-label") ?? button.textContent) === label)!.click();
     flushSync();
   };
   const submit = () => {
-    target.querySelector("article form")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
+    target.querySelector(".msg-edit")!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
     flushSync();
   };
   click("Edit");
-  const edit = target.querySelector("article textarea")!;
+  const edit = target.querySelector<HTMLTextAreaElement>(".msg-edit textarea")!;
   assert.equal(edit.value, "Selected edit");
   edit.value = "Next edit";
   edit.dispatchEvent(new Event("input", { bubbles: true }));
@@ -118,4 +627,68 @@ test("own message controls use the selected revision and hide original and delet
   assert.deepEqual(changes, [[action, revision, "Next edit"], [action, revision, null]]);
   await unmount(app);
   target.remove();
+});
+
+test("a visible pending tick rechecks its native selection while keeping the message readable", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const action = "de".repeat(32);
+  const row: NativeOriginal = {action, ordinal:"0", channel:"3", signer:"ab".repeat(32), presented_ms:"0",
+    status:"pending",body:{kind:"create",text:"original",reply_to:null}};
+  const own = writable<Record<string, NativeOwnMessage>>({[action]: {refreshPending:true, scanning:false,
+    item:{revision:action, text:"visible text", status:"pending"}}});
+  const state = fromStore(own);
+  const calls: string[] = [];
+  const target = document.createElement("div"); document.body.append(target);
+  const app = mount(NativeSavedChat, {target, props:{
+    rows:[row], get own(){return state.current;}, readOwn(key) { calls.push(key);
+      own.set({[action]:{scanning:false,item:{revision:action,text:"visible text",status:calls.length === 4 ? "submitted" : "pending"}}}); },
+    loading:false,loaded:true,failure:null,more:false,text:"",busy:false,send(){},refresh(){},loadMore(){},change(){},
+  }});
+  flushSync();
+  assert.equal(target.querySelector(".text")?.textContent, "visible text");
+  for (let i = 0; i < 4; i++) {
+    if (i) { own.update(rows => ({[action]:{...rows[action],refreshPending:true}})); flushSync(); }
+    t.mock.timers.tick(160);
+    for (let n=0; n<5; n++) await Promise.resolve();
+    flushSync();
+    assert.equal(calls.length,i+1);
+  }
+  assert.match(target.querySelector(".dtick")?.getAttribute("title") ?? "", /Sent from this device/);
+  t.mock.timers.tick(3200); await Promise.resolve(); flushSync();
+  assert.deepEqual(calls,Array(4).fill(action));
+  await unmount(app); target.remove();
+});
+
+test("a mounted press shows an immediate provisional echo, preserves spoilers and yields only to its own selected action", async () => {
+  type View = {rows:NativeOriginal[];own:Record<string, NativeOwnMessage>};
+  const data=writable<View>({rows:[],own:{}}), current=fromStore(data);
+  const target=document.createElement("div"); document.body.append(target);
+  const app=mount(NativeSavedChat,{target,props:{ get rows(){return current.current.rows;},get own(){return current.current.own;},
+    readOwn(){},loaded:true,loading:false,failure:null,more:false,text:"",busy:false,send(){},refresh(){},loadMore(){},change(){} }});
+  const tokens=["aa".repeat(32),"bb".repeat(32)], action="cc".repeat(32);
+  const body="Hi ||hidden words|| <img src=x> [file](cid:" + action + ")";
+  const first={ordinal:"0",action,signer:"ee".repeat(32),channel:"1",presented_ms:"1",status:"pending",
+    body:{kind:"create",text:body,reply_to:null}} satisfies NativeOriginal;
+  app.startEcho(tokens[0],body); app.startEcho(tokens[1],body); flushSync();
+  const echoRows=()=>[...target.querySelectorAll(".outgoing-echo")];
+  assert.equal(echoRows().length,2);
+  assert.equal(echoRows()[0].querySelector(".dtick")?.textContent,"~");
+  assert.equal(echoRows()[0].querySelector(".dtick")?.getAttribute("aria-label"), "Saving on this device…");
+  assert.match(echoRows()[0].textContent??"",/Hidden text/);
+  assert.doesNotMatch(echoRows()[0].textContent??"",/hidden words/);
+  assert.equal(echoRows()[0].querySelector("img,button,a,[data-native-file]"),null);
+  assert.doesNotMatch(target.textContent??"",/No messages on this device/);
+  app.finishEcho(tokens[0],action); data.set({rows:[first],own:{}}); flushSync();
+  assert.equal(echoRows()[0].querySelector(".dtick")?.textContent, "✓");
+  assert.equal(echoRows()[0].querySelector(".dtick")?.getAttribute("aria-label"), "Saved on this device. Loading the message.");
+  assert.equal(echoRows()[1].querySelector(".dtick")?.textContent, "~");
+  assert.equal(target.querySelectorAll(".own-message").length,2,"an unresolved selected row never duplicates its echo");
+  app.reconcileEchoWindow([first]);
+  data.set({rows:[first],own:{[action]:{scanning:true,item:null}}}); flushSync();
+  assert.equal(echoRows().length,2,"an unfinished scan leaves the local text readable");
+  data.set({rows:[first],own:{[action]:{scanning:false,item:null}}}); flushSync();
+  assert.equal(echoRows().length,1,"native deletion supersedes original input immediately");
+  data.set({rows:[],own:{}}); flushSync(); assert.equal(echoRows().length,1,"a verified deletion cannot resurrect on a later read");
+  app.finishEcho(tokens[1],null); flushSync(); assert.equal(echoRows().length,0);
+  await unmount(app); target.remove();
 });

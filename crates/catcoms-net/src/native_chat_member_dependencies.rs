@@ -23,7 +23,10 @@ use catcoms_rt::{
     CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES, CHAT_V2_DISCOVERY_KIND,
     CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES, CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,
     CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES,
-    CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
+    CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES, WORKSPACE_FILE_PAGE_KIND,
+    WORKSPACE_FILE_REQUEST_MAX_BYTES, WORKSPACE_FILE_RESPONSE_MAX_BYTES,
+    WORKSPACE_STUDIO_PAGE_KIND, WORKSPACE_STUDIO_REQUEST_MAX_BYTES,
+    WORKSPACE_STUDIO_RESPONSE_MAX_BYTES,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, Weak};
@@ -35,6 +38,8 @@ type Connections = Mutex<HashMap<PeerId, ConnectionLease>>;
 #[derive(Clone)]
 pub struct NativeChatMemberDependencies {
     pub(super) ingress: NativeChatJoinIngress,
+    pub(super) file_pages: (NativeChatJoinIngress, Weak<Semaphore>),
+    pub(super) studio_pages: (NativeChatJoinIngress, Weak<Semaphore>),
     pub(super) commands: mpsc::WeakSender<Command>,
     pub(super) connections: Weak<Connections>,
     pub(super) outbound: Weak<Semaphore>,
@@ -44,6 +49,53 @@ pub struct NativeChatMemberDependencies {
 }
 
 impl NativeChatMemberDependencies {
+    /// FilePage has its own ingress, outbound slot and process budget. Only the
+    /// originally connected actor can accept or issue this class of request.
+    pub fn attach_file_pages(
+        &self,
+        authority: Arc<dyn RequestAuthority>,
+    ) -> Result<NativeChatMemberDependencyRequests, NativeChatIngressAttachRefusal> {
+        let original = self.file_pages.0.clone();
+        let events = original.try_attach_checked(authority)?;
+        Ok(NativeChatMemberDependencyRequests {
+            original,
+            events,
+            kind: WORKSPACE_FILE_PAGE_KIND,
+            request_bound: WORKSPACE_FILE_REQUEST_MAX_BYTES,
+            response_bound: WORKSPACE_FILE_RESPONSE_MAX_BYTES,
+        })
+    }
+    pub fn owns_file_page(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
+        self.file_pages.0 .0.ptr_eq(&request.original.0) && request.responder.is_current()
+    }
+    pub fn capture_file_page(&self, peer: PeerId) -> Option<NativeWorkspaceFileExchange> {
+        let mut exchange = self.capture_request(peer)?;
+        exchange.outbound = self.file_pages.1.clone();
+        Some(NativeWorkspaceFileExchange(exchange))
+    }
+    /// Only the selected native actor may issue or answer Studio page requests.
+    pub fn attach_studio_pages(
+        &self,
+        authority: Arc<dyn RequestAuthority>,
+    ) -> Result<NativeChatMemberDependencyRequests, NativeChatIngressAttachRefusal> {
+        let original = self.studio_pages.0.clone();
+        let events = original.try_attach_checked(authority)?;
+        Ok(NativeChatMemberDependencyRequests {
+            original,
+            events,
+            kind: WORKSPACE_STUDIO_PAGE_KIND,
+            request_bound: WORKSPACE_STUDIO_REQUEST_MAX_BYTES,
+            response_bound: WORKSPACE_STUDIO_RESPONSE_MAX_BYTES,
+        })
+    }
+    pub fn owns_studio_page(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
+        self.studio_pages.0 .0.ptr_eq(&request.original.0) && request.responder.is_current()
+    }
+    pub fn capture_studio_page(&self, peer: PeerId) -> Option<NativeWorkspaceStudioExchange> {
+        let mut exchange = self.capture_request(peer)?;
+        exchange.outbound = self.studio_pages.1.clone();
+        Some(NativeWorkspaceStudioExchange(exchange))
+    }
     pub fn try_attach(
         &self,
         authority: Arc<dyn RequestAuthority>,
@@ -306,6 +358,66 @@ impl NativeChatDiscovery {
                 outbound: self.outbound.clone(),
             },
         ))
+    }
+}
+
+/// Paid fetch of one requested file window on its exact observed connection.
+pub struct NativeWorkspaceFileExchange(NativeChatMemberDependencyExchange);
+catcoms_rt::redacted_debug! {NativeWorkspaceFileExchange;}
+impl NativeWorkspaceFileExchange {
+    pub fn route_data(&self) -> (PeerId, PeerId) {
+        self.0.route_data()
+    }
+    pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
+        self.0.observe_route()
+    }
+    pub fn observe_connection(&self) -> ConnectionLease {
+        self.0.observe_connection()
+    }
+    pub async fn request(
+        self,
+        wire: &[u8],
+        scope: RequestCancellation,
+    ) -> Result<Bytes, TransportError> {
+        self.0
+            .request_bounded(
+                wire,
+                scope,
+                WORKSPACE_FILE_PAGE_KIND,
+                WORKSPACE_FILE_REQUEST_MAX_BYTES,
+                WORKSPACE_FILE_RESPONSE_MAX_BYTES,
+            )
+            .await
+    }
+}
+
+/// Detached Studio pull bound to the same connection and its own queue.
+pub struct NativeWorkspaceStudioExchange(NativeChatMemberDependencyExchange);
+catcoms_rt::redacted_debug! {NativeWorkspaceStudioExchange;}
+impl NativeWorkspaceStudioExchange {
+    pub fn route_data(&self) -> (PeerId, PeerId) {
+        self.0.route_data()
+    }
+    pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
+        self.0.observe_route()
+    }
+    pub fn observe_connection(&self) -> ConnectionLease {
+        self.0.observe_connection()
+    }
+    pub async fn request(
+        self,
+        wire: &[u8],
+        scope: RequestCancellation,
+    ) -> Result<Bytes, TransportError> {
+        self.0
+            .request_bounded(
+                wire,
+                scope,
+                WORKSPACE_STUDIO_PAGE_KIND,
+                WORKSPACE_STUDIO_REQUEST_MAX_BYTES,
+                WORKSPACE_STUDIO_RESPONSE_MAX_BYTES,
+            )
+            .await
     }
 }
 

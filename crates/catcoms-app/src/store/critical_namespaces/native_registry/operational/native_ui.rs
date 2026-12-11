@@ -15,8 +15,14 @@ use std::sync::{
     Mutex, TryLockError, Weak,
 };
 
+// One separately scheduled Studio operation may own input, verified bytes,
+// ciphertext and the encoded IPC response while a chat invocation is in flight.
+const STUDIO_MEDIA_BYTES: usize = 10 * crate::creative::MAX_BOUNDED_BLOB_BYTES;
 const GENERATIONS: usize = 32;
-pub(super) const INVOCATION_BYTES: usize = 4096;
+// Row replacement can retain two member-work records at once. Each now
+// includes the selected Studio object and its wake notification. The desktop
+// checks its actual production and fixture layouts against this paid invoice.
+pub(super) const INVOCATION_BYTES: usize = 4096 + 256;
 const HOST_BYTES: usize = 4096;
 const REGISTRY_BYTES: usize = 16 * 1024;
 const RETIRED_SOURCE_BYTES: usize = 4096;
@@ -39,13 +45,37 @@ impl NativeUiInvocationBudget {
     /// Process policy DATA; this minimum funds one mounted host and the bounded
     /// independent candidate overlap. It grants no capture or native access.
     pub const fn required_capacity() -> usize {
-        MINIMUM_CAPACITY
+        MINIMUM_CAPACITY + STUDIO_MEDIA_BYTES
     }
     pub fn new(pool: CriticalCatalogReadPool) -> Result<Self, AppError> {
         if pool.capacity() < MINIMUM_CAPACITY {
             return Err(refused());
         }
         Ok(Self { pool })
+    }
+    /// Hold the largest accepted Wiki edit and its page name until the GUI
+    /// request completes. This reservation carries no signing authority.
+    pub fn prepare_workspace_input(&self) -> Result<impl Send + Sync + use<>, AppError> {
+        Fee::reserve(
+            &self.pool,
+            catcoms_sync::workspace_wiki::MAX_PAGE_BYTES + INVOCATION_BYTES,
+        )
+    }
+    /// Covers the deserialized profile plus temporary image decoding before the
+    /// selected store acquires its separate signing and persistence credit.
+    pub fn prepare_profile_input(&self) -> Result<impl Send + Sync + use<>, AppError> {
+        Fee::reserve(
+            &self.pool,
+            2 * catcoms_replication::member_profile::MAX_RECORD,
+        )
+    }
+    pub fn prepare_studio_input(&self, media: bool) -> Result<impl Send + Sync + use<>, AppError> {
+        let bytes = if media {
+            STUDIO_MEDIA_BYTES
+        } else {
+            2 * crate::studio::STUDIO_BATCH_MAX_BYTES
+        };
+        Fee::reserve(&self.pool, bytes)
     }
     pub(super) fn require_credit(
         &self,
@@ -60,6 +90,16 @@ impl NativeUiInvocationBudget {
             fee: Fee::reserve(&self.pool, INVOCATION_BYTES)?,
         })
     }
+    /// Join may wait for a healthy full account before any network work starts.
+    /// Invalid or closed accounts must never schedule another admission attempt.
+    pub fn prepare_join_input(&self) -> Result<NativeUiInvocationMetadata, AppError> {
+        let debit = self
+            .pool
+            .try_reserve_classified(INVOCATION_BYTES, || AppError::ChatV2RegistryBusy)?;
+        Ok(NativeUiInvocationMetadata {
+            fee: Fee::from_debit(debit),
+        })
+    }
 }
 
 /// Actual paid metadata, not permission. Deliberately non-Clone/Serialize/Debug.
@@ -71,7 +111,9 @@ struct Fee {
 }
 impl Fee {
     fn reserve(pool: &CriticalCatalogReadPool, bytes: usize) -> Result<Arc<Self>, AppError> {
-        let debit = pool.try_reserve(bytes)?;
+        Ok(Self::from_debit(pool.try_reserve(bytes)?))
+    }
+    fn from_debit(debit: CatalogReadReservation) -> Arc<Self> {
         #[cfg(test)]
         let debit = {
             let mut debit = debit;
@@ -82,7 +124,7 @@ impl Fee {
             });
             debit
         };
-        Ok(Arc::new(Self { debit }))
+        Arc::new(Self { debit })
     }
     fn require(&self, pool: &CriticalCatalogReadPool, bytes: usize) -> Result<(), AppError> {
         self.debit.validate(pool, bytes).map_err(|_| refused())

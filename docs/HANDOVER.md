@@ -1,6 +1,249 @@
 # Mewtual; Handover
 
+## Combined Chat V2 integration
+
+The combined branch includes the reviewed Alpha 23 follow-ups and uses the
+enabled Chat V2 Preview bundle and its isolated vault. The Alpha 24 release
+branch owns its own build and publication. Leave bounds UI observers separately
+from the admitted departure. Founders can reopen saved messages after leaving.
+Members keep their encrypted history and lose in-app access after leaving.
+
+## V2 server profiles
+
+The bottom-left avatar opens the per-server profile editor. Save keeps the full
+profile in the selected vault and queues it for current peers. Any current member
+holding the signed revision can relay it while its author or founder is offline.
+A solo member can edit and save before inviting anyone. An older private sidebar alias remains local. The initial shared draft uses
+the original admission name. Peers need a profile-capable build
+to display the new records. A damaged media bank does not hold up other profiles.
+A verified peer copy can repair it, and a solo member can save a replacement
+using the previous revision number retained in the authenticated directory.
+
+## Alpha 24 Chat V2 conversation responsiveness
+
+The preview opens recent local history with one bounded tail request and
+selects older revisions as the reader scrolls. Received archive bodies appear
+one by one as their existing native publication checks complete. Ordered
+sending reuses the first successful continuity seal for a queued press and
+shows its exact local save receipt while retry cleanup completes. Durable
+history and retry recovery use the existing vault. The change reduces serial
+UI work. Device and disk latency still depend on the vault and workload.
+After an edit or a batch of saves, the app retains the loaded history when
+bounded native pages verify the intervening ordinals and exact Create receipts.
+Long sparse searches yield between pages and pause while the window is hidden.
+The provisional row shows a single local check mark after the saved receipt.
+
+## Alpha 23 automatic peer discovery
+
+Multi-member native rows automatically discover on-link IPv4 peers and exchange
+public TCP referrals through any connected current member. A selected row's
+workspace receiver starts independently of contact signing. Revocation retires
+the pending challenges, introductions and queued dial authority. Fresh LAN
+discovery and bounded, vault-sealed, previously authenticated public routes
+support restart recovery. Discovery has no user controls. A new WAN peer needs
+a reachable common member or a valid saved route. Relay allocation and traversal
+of restrictive NATs are separate. Desktop voice call admission still opens a
+legacy server actor. A native Text V2 group needs its own call admission and
+signaling integration before members can use voice there.
+
+The desktop reuses the Wiki list's page bodies within its selected row and
+document generation for up to five seconds. A known change or pending review
+proposal forces a fresh read.
+Studio reads of an already bound child need one membership turn. A first open
+still verifies the original vault and membership files, and mutations still run
+storage accounting before committing. An ordinary Studio Save can project its
+durable result directly. Moving between tabs never needs a manual refresh.
+The Studio transport follows the device identity from the selected membership
+roster, including when it arrives after the editor opens. A delayed first tick
+or a seek starts each note at its elapsed envelope level on the local audio
+clock. In a score with a fresh sound rack, the first pitched note adds the
+Triangle instrument. Reopening a flattened PIX frame selects its base layer
+so saved pixels can be erased.
+
+The three-vault discovery regression covers founder-offline Wiki edits, restarting
+both members, and a subsequent edit from the returning founder. File bytes and
+Studio objects have their own transfer and storage checks. In the Studio Score
+regression a returning founder can receive the Index and an authenticated
+object page while the title is still missing at the test deadline.
+
+The `release/chat-v2-alpha.23` branch packages Text Chat V2 with Snow 0.10.2.
+It uses the same preview vault path as Alpha 21 and updates by manual installation.
+The integration branch and regular Mewtual releases keep Text Chat V2 disabled
+during acceptance. Preview results do not finish the release gates below.
+
+An ordinary member can keep editing a Wiki page created only in an older local preview.
+That page retains its local history. New pages use the peer-verifiable body format. A
+previous local formatting change on a shared page does not prevent its next body edit
+from reaching another peer.
+
+A full workspace journal is a known limit in this preview. Two disconnected writers
+can each use the last space in their own journal. Reconnecting retries their signed
+changes, but the combined history can exceed the space reserved on each device.
+A current member's edit can also depend on an offline predecessor whose author
+leaves before the founder can attest to it. A newly joined reader then needs an
+admissible copy of that predecessor. The automatic busy-vault retry covers temporary
+contention. Neither of these persistent cases is proof that every member has the edit.
+
 ## Native Text Chat V2 founder audit
+
+The preview loads local and received messages when a group opens and pages
+as the reader scrolls. A new group can contain just its founder and have
+no received-message archive. The server wrench opens the desktop Settings
+dialog. My Profile opens from the sidebar identity or Ctrl+5. It can save a
+signed profile for the selected admission, including the name, bio, images and
+styling members with a profile-capable build can see. Edits stay in the draft
+while navigating within the mounted server, until saved, discarded, or the
+mount ends. Overview saves a private server label in sealed vault UI state.
+Older private sidebar aliases also stay on this device. Shared server branding
+is still pending. Global Notifications links to the selected group's message
+and mention sound overrides. Direct
+live Creates can ring outside the visible chat after a scoped projection read.
+History replay and edits stay quiet. Members can
+inspect the current roster or leave on this device. A founder with removal
+permission can remove a member from the roster in Server Settings.
+Founders can create a single-use invitation from **Invites**. The roster
+also works with the chat sidebar collapsed. A founder's reopened removal
+journal resumes automatically for its original member admission after unlock.
+A fresh removal still needs confirmation. **Chat debug details** in
+**Overview** exposes history diagnostics and
+the founder's audit entry. Orbit opens the same native group selection
+without requesting legacy presence or activity.
+
+Each V2 message carries its status beside the timestamp. Hovering the mark
+explains the selected revision. A yellow check indicates a pending local send,
+a green check indicates local submission or a verified incoming message,
+`!` marks a held revision and `?` marks provisional verification. Local
+submission supplies no evidence of peer receipt, including in a solo group.
+The sender counts each current peer admission once. A verified ordinary reply
+names its parent Create. A directly connected archive holder can also return the
+exact signed Create or Edit without posting a reply. The tooltip explains which
+evidence the sender observed. An amber mark indicates partial confirmation. A
+blue double tick requires evidence from every other current admission. Editing
+starts a fresh count. The sender tracks up to 64 recently selected revisions per
+mounted group. Copy evidence expires on lock or row replacement. Two current
+clients can ask each other for their own signed revisions after Discovery on
+the existing connection, including the original Join connection to the founder.
+Older clients can corroborate a revision through their ordinary archive grant
+or a signed reply. A missing route or a negative answer leaves the local mark visible.
+
+The preview Inbox shows mentions and replies in the loaded V2 conversation.
+It follows the same visible message projections as chat and can jump to the
+selected message. Chat renders inline Markdown, mentions, effects and
+spoilers from the selected revision. Reply and Inbox previews conceal hidden
+text. Large pastes use plain text with a bounded disclosure for concealed
+content. HTTP(S) links open in the system browser after activation.
+A confirmed Join can wait up to 30 seconds for local invocation capacity. The desktop
+reuses the exact approved inputs and the native vault generation that reviewed the
+invite. A connection or write that may already have started is never automatically
+reissued by this form.
+
+The native Create form always creates a peer-to-peer group. The founder approves
+membership changes. Connected members can exchange chat, files, calendar events
+and Wiki changes while the founder is offline. Members on the same LAN can discover each other directly. Across networks,
+a first connection needs a reachable common member with a verified route or
+a previously verified public address.
+V2 currently mounts one group per preview vault. Private
+DMs still need V2 backing.
+
+The preview mounts the original Files, Announcements, Wiki, Events, Studio and
+Transfers panes. The browser flow with `FLOW_SCENARIO=workspace-parity` opens each
+pane on both the v0.20 and V2 routes. Native tests exercise writes and replication
+against separate vaults, including direct member exchanges after the founder closes.
+
+The v0.20 `ServerActor` and the native V2 group have separate owners. The
+desktop binds each V2 workspace command to the selected native group context
+at creation or resume. A matching numeric server ID alone cannot authorize a
+workspace read or write. Wiki edits use the original group and device for signing
+and verification. Each admission keeps its own durable workspace state.
+The Sync Welcome regression now passes an original-format Wiki edit from
+the installed founder to the joined device. The device reopens its document
+snapshot, signs a proposed edit with its recovered MLS identity and sends it
+back. Both peers use the original Wiki save and review rules. The fixture
+checks that both keep the old body until the review deadline, then show the
+member's edit with the same revision ID and timestamp, without a second write.
+Declining a later proposal preserves the earlier accepted body. A late
+approval cannot rewrite the original acceptance or its timestamp.
+Wiki proposals keep their original signed V1 policy digest. The feed compares the
+founder's policy writes at the proposal's causal parents with the current policy
+writes by actor and operation counter. Learning another actor can change a local
+Automerge index without changing those writes. Reopening the same review window
+after a closure still creates a different policy.
+Loading Wiki history merges stored revisions and expired proposals by ID
+and sorts the result once. The server task previously rescanned its
+revision list for each expired proposal.
+After a V2 Remove, the removed device's old key cannot open a subsequent
+Wiki edit. These checks use real MLS groups and serialized operations in
+the Sync fixture. The desktop Wiki pane creates and edits pages and reads revision
+history through the selected native group. Each device seals the bounded signed
+change log under a vault key derived for its original group, profile, admission
+and signer. A fresh solo founder can work offline. A save retry carries the
+same revision token. The founder and a joined desktop now exchange founder-authored
+Wiki revisions over a separately scoped subscription on the original V2 connection.
+Newly admitted members can receive earlier founder Wiki revisions. This is shared
+workspace history, independent of the chat message history policy. The founder retries
+on a periodic pass when a peer subscribes. Joined members also publish
+authenticated file additions and Wiki body edits. Review-enabled body edits carry
+the author's proposal. The founder automatically starts its review interval on
+receipt. Legacy member-only workspace changes still have limited replication. Wiki, announcements and event poster pickers can upload attachments through the native Files service. The original Wiki controls now set render format, rename or delete a page,
+restore a revision and moderate a review window. A stable page identity and a
+signed retry receipt keep a delayed action tied to the selected incarnation. If a remote delete or replacement arrives while an editor has unsaved text, the original pane keeps it under a separate local draft title. Saving that draft creates a new page. A successful rename follows its original destination while the editor stays clean. Edits typed during a rename are kept as a draft if the source disappears.
+Events and Announcements keep their original display schemas. Two connected
+ordinary members can exchange newly created events and remove their own events
+with the founder offline. Older preview member events stay local. The founder
+can still moderate the calendar and certify an accepted edit for later arrivals.
+On an open noticeboard two connected members can post, edit and delete their own announcements and react while the founder is offline. The founder can certify these changes for later arrivals. If the founder closes the board during a partition, the feed retains the posts already observed at closure. The author sees a missed post marked withdrawn. A draft submitted after the local device learns of closure stays private. Earlier member-local journals remain local.
+The founder workspace publisher schedules four independent journals (Wiki,
+Calendar, Announcements and file listings). The original Files pane uploads
+in chunks, verifies and signs the final manifest, previews held text and images,
+and streams verified exports to Downloads or an OS-selected file. Transfers
+displays live upload progress and finished local saves. A joined device opening a
+listed file automatically retrieves missing chunks from the connected founder or another admitted member who holds the bytes. A three-desktop native test closes the founder before one joined member downloads a two-page chunk from the other.
+A two-vault native test reads a 304,000-byte file in two authenticated windows,
+compares the plaintext with the original upload and checks the new local presence.
+Resumable V2 external exports and replacing an older saved copy still require implementation.
+
+Studio uses the original Index, Score and Flipnote documents. The separate
+physical worker opens one encrypted creative child store per vault and scans
+its original five-family inventory outside the chat turn. A selected member
+turn borrows the actual MLS signer and commits the original durable P1 edit.
+Large score batches release the membership between slices. A cold-reopen
+native test creates and edits a score, publishes and references a real PIX
+frame, and reads the same canvas after restart. A three-desktop test connects two
+ordinary members and closes the founder. One member creates a Score, the second
+edits it, and the first receives that edit. When the founder reconnects to the
+first member its Studio list and Score catch up automatically. Both ordinary
+members also recover their copies after restarting. Studio document catch-up
+uses authorized peer pages. Receiving a new index entry wakes the scanner. Once
+an object is listed locally, the scanner alternates between fetching a document
+first and refreshing the index first for that peer. After a holder reports that
+an index or object has no new operations, the requester waits up to 15 seconds before polling that
+holder again for the same local heads. New heads and unfinished pages can
+proceed immediately. A departing requester also cancels its queued graph work.
+Opening a Flipnote fetches the selected frames from connected members and keeps
+verified pixels available after restart. A member with a verified copy can serve that
+same frame while its creator is offline. Missing or damaged frame cache entries
+are rechecked against a connected holder while the drawing is open. A crash
+after a signed local frame edit can recover the original publication receipt
+from the reserved slot and the exact retained local operation. Private uploads and frames written by a
+preview predating publication receipts have no egress receipt. Only a new verified
+frame apply or transfer grants one. Opening an existing V2 drawing now allows
+playback and export as soon as its document and pixels are available. It previously
+waited indefinitely for a legacy recovery read. Studio can attach a freshly built
+Flipnote package to a draft through Files. Fetching a saved PIXA version directly
+from another member's Studio history and legacy Studio recovery and administration
+controls still need V2 routes.
+The initial rollout can use fresh groups and leave existing vaults available
+to their original client.
+
+Each workspace server already has its own Tokio task. Its sync loop
+handles inbound events while waiting for catch-up, and the actor schedules
+peer exchange as bounded background work. Preserve that design when
+connecting the two backends. Membership transitions and ordered writes
+belong to the original group owner. File and history workers must check
+that the group is still current before publishing a result. The
+preview composer can seal a new message while a history read is in flight.
+The existing scheduler dispatches its exact token after the read completes.
+Verify responsiveness with a stalled peer as well as a quiet one-person group.
 
 The founder's Held posts view can check a connected member by its
 current contact code and the original removed admission. It refreshes
@@ -27,10 +270,8 @@ The founder can also discover missed ordinary messages through a
 connected member. The member uses the founder's signed contact code
 to approve its connection. After approval, the founder automatically
 checks the holder's archive and selects eligible signed originals with
-their dependencies. The original author can be offline. A warm founder
-starts this recovery when it shares its code. A reopened founder can
-resume it as soon as an approved holder reconnects and proves its
-current membership. The separate invite route still serves the
+their dependencies. The original author can be offline. Both warm and reopened founders start checking connected members automatically.
+The holder must still approve the founder and prove current membership. The separate invite route still serves the
 founder's clean own outbox under its original checks.
 The optional archive worker releases expired cursors and gives aging
 continuations priority. It keeps two open sweeps at most, so full

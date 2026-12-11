@@ -1,5 +1,4 @@
-//! Native text factory entry. Production selection stays OFF until authoring,
-//! cold operational restore, joined sources and transport acceptance exist.
+//! Native text factory entry for the isolated Chat V2 preview.
 //! The warm fixture uses this SAME synchronous router and authentication flow;
 //! its trusted Rust policy selects implementation, never grants authority.
 use super::*;
@@ -15,8 +14,10 @@ mod boot;
 mod boot_lifetime;
 mod connected;
 pub(super) mod continuity;
+pub(super) mod copy_receipts;
 #[cfg(any(windows, target_os = "linux"))]
 mod departure;
+pub(super) mod files;
 mod founding;
 mod history;
 mod invite_mint;
@@ -29,11 +30,15 @@ mod rejoin;
 pub(super) mod retirement;
 mod sending;
 pub(super) mod sources;
+mod studio_peers;
 #[cfg(test)]
 mod tests;
 pub(super) mod ui_state;
+mod workspace_delivery;
+mod workspace_peer;
 
-const ENABLED: bool = false;
+// This branch has its own installer and vault identifier for live testing.
+const ENABLED: bool = true;
 const MAX_SECRET: usize = 4096;
 type Task = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
@@ -51,10 +56,20 @@ pub(super) struct Registry {
     inflight: Arc<Semaphore>,
     removed_post_checks: Arc<Semaphore>,
     founder_route_requests: Arc<Semaphore>,
+    studio_requests: Arc<Semaphore>,
+    pixel_visit: StdMutex<Option<server_table::StudioPixelVisit>>,
+    // A remote preview can wait for several network windows after releasing its member turn.
+    file_reads: Arc<Semaphore>,
     #[cfg(test)]
     founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     share_prepare_busy: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    interrupt_pixel_receipt: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    studio_read_preparations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pixel_disk_probe: StdMutex<Option<Arc<tests::BlockingIoBarrier>>>,
     #[cfg(test)]
     share_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
     #[cfg(test)]
@@ -65,6 +80,12 @@ pub(super) struct Registry {
     list_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
     #[cfg(test)]
     review_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    profile_save_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    profile_save_wakes: AtomicU64,
+    #[cfg(test)]
+    profile_receive_probe: StdMutex<Option<Arc<tests::ProfileReceiveProbe>>>,
     bootstrap: Arc<StdMutex<Option<boot::Bootstrap>>>,
     retired_authorized: Arc<AtomicU64>,
     retired_lock_requested: Arc<AtomicBool>,
@@ -107,9 +128,9 @@ pub(super) struct Registry {
     #[cfg(test)]
     join_history_reply_probe: StdMutex<Option<Arc<tests::HistoryReplyProbe>>>,
     #[cfg(test)]
-    founder_exact_history_request: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    copy_reply_probe: StdMutex<Option<Arc<copy_receipts::OpenProbe>>>,
     #[cfg(test)]
-    founder_discovery_omitted: Arc<tokio::sync::Notify>,
+    founder_exact_history_request: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     join_history_staging_wait: tokio::sync::Notify,
     #[cfg(test)]
@@ -241,10 +262,19 @@ impl Default for Registry {
             inflight: Arc::new(Semaphore::new(1)),
             removed_post_checks: Arc::new(Semaphore::new(1)),
             founder_route_requests: Arc::new(Semaphore::new(1)),
+            studio_requests: Arc::new(Semaphore::new(1)),
+            pixel_visit: Default::default(),
+            file_reads: Arc::new(Semaphore::new(1)),
             #[cfg(test)]
             founder_route_edge: StdMutex::new(None),
             #[cfg(test)]
             share_prepare_busy: StdMutex::new(None),
+            #[cfg(test)]
+            interrupt_pixel_receipt: Default::default(),
+            #[cfg(test)]
+            studio_read_preparations: Default::default(),
+            #[cfg(test)]
+            pixel_disk_probe: StdMutex::new(None),
             #[cfg(test)]
             share_reply_probe: StdMutex::new(None),
             #[cfg(test)]
@@ -255,6 +285,12 @@ impl Default for Registry {
             list_reply_probe: StdMutex::new(None),
             #[cfg(test)]
             review_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            profile_save_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            profile_save_wakes: AtomicU64::new(0),
+            #[cfg(test)]
+            profile_receive_probe: StdMutex::new(None),
             bootstrap: Arc::new(StdMutex::new(Some(boot::Bootstrap::Fresh))),
             retired_authorized: Arc::new(AtomicU64::new(0)),
             retired_lock_requested: Arc::new(AtomicBool::new(true)),
@@ -297,9 +333,9 @@ impl Default for Registry {
             #[cfg(test)]
             join_history_reply_probe: StdMutex::new(None),
             #[cfg(test)]
-            founder_exact_history_request: StdMutex::new(None),
+            copy_reply_probe: StdMutex::new(None),
             #[cfg(test)]
-            founder_discovery_omitted: Arc::new(tokio::sync::Notify::new()),
+            founder_exact_history_request: StdMutex::new(None),
             #[cfg(test)]
             join_history_staging_wait: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -538,6 +574,10 @@ fn router<R: tauri::Runtime>(
         #[cfg(any(windows, target_os = "linux"))]
         if enabled && archive::handles(invoke.message.command()) {
             return archive::route(invoke, &spawn);
+        }
+        if enabled && membership::handles_studio(invoke.message.command(), invoke.message.payload())
+        {
+            return membership::route(invoke, &spawn);
         }
         if enabled && membership::handles(invoke.message.command()) {
             return membership::route(invoke, &spawn);

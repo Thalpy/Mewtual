@@ -95,16 +95,43 @@ pub(super) struct NativeRowData {
 
 /// Serialize the original native row's local reads and writes. A waiter holds
 /// no UI guard or Core loan, and network effects never retain this permit.
+pub(super) struct StudioPixelVisit {
+    pub(super) row: std::sync::Weak<NativeMemberWork>,
+    pub(super) server: u64,
+    pub(super) context: [u8; 32],
+    pub(super) token: [u8; 16],
+    pub(super) target: catcoms_replication::studio::StudioTarget,
+    pub(super) ended: tokio::sync::watch::Sender<bool>,
+}
 pub(super) struct NativeMemberWork {
+    pub(super) copies: crate::native_text::copy_receipts::Copies,
+    // Monotonic for this registration. A newly admitted membership gets a fresh owner.
+    pub(super) files_retired: AtomicBool,
+    /// A fresh IPC file selection and the original background receiver share the
+    /// same paid Discovery observer. It cannot outlive this installed row.
+    pub(super) founder_workspace_contacts:
+        Arc<std::sync::Mutex<Option<catcoms_app::store::NativeTextFounderArchivePeers>>>,
+    pub(super) workspace_wake: tokio::sync::Notify,
+    /// One bit per durable profile slot. Every edit to the same slot coalesces.
+    pub(super) profile_changes: std::sync::atomic::AtomicU64,
+    /// Coalesced first mutual confirmations on this row. A local save only
+    /// wakes its journal tail. A new reader can also need earlier revisions.
+    pub(super) workspace_peer_replay: AtomicBool,
+    /// Share one wake permit while keeping local edits and peer arrivals
+    /// independently pending. An empty room needs no second wait queue.
+    pub(super) workspace_mutation: AtomicBool,
+    /// Watching starts with a real Studio visit. An automatic Index refresh
+    /// keeps the selected object so two readers continue to pull its edits.
+    pub(super) studio_watch: std::sync::Mutex<Option<catcoms_replication::studio::StudioTarget>>,
+    pub(super) studio_wake: tokio::sync::Notify,
     pub(super) publication_wake: tokio::sync::Notify,
     pub(super) worker_generation: AtomicU64,
-    pub(super) founder_archive_interest: AtomicU64,
     #[cfg(test)]
     pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
     #[cfg(test)]
     pub(super) governing_readback: StdMutex<Option<GoverningReadback>>,
     #[cfg(test)]
-    archive_selection_times: StdMutex<std::collections::VecDeque<(ActionId, u64)>>,
+    archive_observations: StdMutex<Box<ArchiveSelectionObservations>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
@@ -132,6 +159,20 @@ pub(super) struct GoverningReadbackProof {
     pub(super) checked_at: u64,
 }
 
+#[cfg(test)]
+#[derive(Default)]
+struct ArchiveSelectionObservations {
+    times: std::collections::VecDeque<(ActionId, u64)>,
+    overlap: Option<ArchiveOverlapProbe>,
+}
+
+#[cfg(test)]
+struct ArchiveOverlapProbe {
+    action: ActionId,
+    held: Arc<dyn RequestAuthority>,
+    selected: tokio::sync::oneshot::Sender<bool>,
+}
+
 const MAX_UNSETTLED_ARCHIVE_CHANGES: usize = 8;
 const MAX_NATIVE_NAME_BYTES: usize = 256;
 
@@ -148,17 +189,44 @@ pub(super) struct ArchiveChange {
 }
 
 impl NativeMemberWork {
+    pub(super) fn request_workspace_replay(&self) {
+        self.workspace_peer_replay
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.workspace_wake.notify_one();
+    }
+
+    pub(super) fn wake_profile(&self, slot: u8) {
+        if let Some(bit) = 1u64.checked_shl(u32::from(slot)) {
+            self.profile_changes
+                .fetch_or(bit, std::sync::atomic::Ordering::Release);
+            self.workspace_wake.notify_one();
+        }
+    }
+    pub(super) fn wake_workspace_tail(&self) {
+        self.workspace_mutation
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.workspace_wake.notify_one();
+    }
+
     pub(super) fn new() -> Self {
         Self {
+            copies: Default::default(),
+            files_retired: AtomicBool::new(false),
+            founder_workspace_contacts: Default::default(),
+            workspace_wake: tokio::sync::Notify::new(),
+            workspace_peer_replay: AtomicBool::new(false),
+            profile_changes: std::sync::atomic::AtomicU64::new(0),
+            workspace_mutation: AtomicBool::new(false),
+            studio_watch: Default::default(),
+            studio_wake: tokio::sync::Notify::new(),
             publication_wake: tokio::sync::Notify::new(),
             worker_generation: AtomicU64::new(0),
-            founder_archive_interest: AtomicU64::new(0),
             #[cfg(test)]
             last_governing_selection: tokio::sync::watch::Sender::new(None),
             #[cfg(test)]
             governing_readback: StdMutex::new(None),
             #[cfg(test)]
-            archive_selection_times: StdMutex::new(std::collections::VecDeque::new()),
+            archive_observations: Default::default(),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),
@@ -170,7 +238,8 @@ impl NativeMemberWork {
     #[cfg(test)]
     pub(super) fn record_archive_selection(&self, action: ActionId, selected_at: u64) {
         const RETAINED_OBSERVATIONS: usize = 64;
-        let mut times = self.archive_selection_times.lock().unwrap();
+        let mut observations = self.archive_observations.lock().unwrap();
+        let times = &mut observations.times;
         if times.iter().any(|(original, _)| *original == action) {
             return;
         }
@@ -178,13 +247,41 @@ impl NativeMemberWork {
             times.pop_front();
         }
         times.push_back((action, selected_at));
+        // Capture the original request's status at durable selection. A test
+        // waiting for the signal may resume after the request lifetime ends.
+        if observations
+            .overlap
+            .as_ref()
+            .is_some_and(|probe| probe.action == action)
+        {
+            let probe = observations.overlap.take().unwrap();
+            let _ = probe.selected.send(probe.held.authorized());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_archive_overlap(
+        &self,
+        action: ActionId,
+        held: Arc<dyn RequestAuthority>,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (selected, observation) = tokio::sync::oneshot::channel();
+        let mut observations = self.archive_observations.lock().unwrap();
+        assert!(observations.overlap.is_none());
+        observations.overlap = Some(ArchiveOverlapProbe {
+            action,
+            held,
+            selected,
+        });
+        observation
     }
 
     #[cfg(test)]
     pub(super) fn archive_selection_time(&self, action: ActionId) -> Option<u64> {
-        self.archive_selection_times
+        self.archive_observations
             .lock()
             .unwrap()
+            .times
             .iter()
             .find_map(|(original, time)| (*original == action).then_some(*time))
     }

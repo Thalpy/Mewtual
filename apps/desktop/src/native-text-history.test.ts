@@ -1,7 +1,54 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
-import { checkNativeRemovedPosts, decodeNativeReviewRemovals, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
+import { checkNativeRemovedPosts, decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
+import { readNativeCreateExtension, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
+
+test("Leave discloses member history access even when the roster is unavailable", () => {
+  assert.match(nativeLeaveHistoryDisclosure(true), /reopen saved messages as the founder/);
+  assert.match(nativeLeaveHistoryDisclosure(false), /lose access to it in the app/);
+  assert.match(nativeLeaveHistoryDisclosure(undefined), /Only founders can reopen/);
+  for (const role of [true, false, undefined]) {
+    assert.match(nativeLeaveHistoryDisclosure(role), /keeps your encrypted history on this device/);
+  }
+});
+
+test("moving the native history window in either direction preserves overlap, bounds and filtered gaps", () => {
+  function page(start: number, next: number) {
+    const items: NativeOriginal[] = Array.from({length: next - start}, (_, i) => ({
+      ordinal: String(start + i), action: (start + i + 1).toString(16).padStart(64, "0"),
+      signer: "02".repeat(32), channel: "1", presented_ms: "0", status: "submitted",
+      body: {kind: "create", text: String(start + i), reply_to: null},
+    }));
+    return {start: String(start), next: String(next), end: "600", items};
+  }
+  const latest = page(344, 600);
+  const earlier = mergeNativeOriginalWindow(latest, page(220, 348), true);
+  assert.deepEqual(earlier, page(220, 476));
+  assert.deepEqual(mergeNativeOriginalWindow(earlier, page(476, 600), false), latest);
+  const gap = {...page(100, 140), items: []};
+  assert.deepEqual(mergeNativeOriginalWindow(latest, gap, true), gap);
+  const newSnapshot = {...page(400, 450), end: "601"};
+  assert.deepEqual(mergeNativeOriginalWindow(latest, newSnapshot, true), newSnapshot);
+});
+test("native Inbox matches current scoped replies and bracketed mentions after merging visible projections", () => {
+  const own: NativeOriginal = { ordinal:"0", action:"01".repeat(32), signer:"02".repeat(32), channel:"1",
+    presented_ms:"0", status:"pending", body:{kind:"create",reply_to:null,text:"My message"} };
+  const received = (action:string, text:string, reply_to:string|null, time:string): NativeReceived => ({
+    action:action.repeat(32), text, certainty:"proven", presentation:{signer:"93".repeat(32),reply_to,presented_ms:time},
+  });
+  const archived = received("a1","Hi @[Rowan]",null,"5");
+  const edit = {...archived,text:"A changed message"};
+  const reply = received("a2","Answer",own.action,"9");
+  const mention = received("a3","Hello @[Rowan]",null,"10");
+  const echo = {...mention,action:own.action};
+  assert.deepEqual(nativeInboxEntries([own],[archived,edit,reply,mention,echo,received("a4","Rowan",null,"15")],"Rowan"),
+    [{message:mention,mention:true,reply:false},{message:reply,mention:false,reply:true}]);
+  const renamed = received("a4","Hi @[Captain Rowan]",null,"11");
+  assert.deepEqual(nativeInboxEntries([own],[mention,renamed,received("a5","Hi @[private]",null,"12")],["Rowan","Captain Rowan"]).map(entry=>entry.message),[renamed,mention]);
+  assert.deepEqual(nativeInboxEntries([], [reply], "Rowan"), []);
+  assert.deepEqual(nativeInboxEntries([own], [], "Rowan"), []);
+});
 const item={ordinal:"0",action:"01".repeat(32),signer:"02".repeat(32),channel:"9",presented_ms:"18446744073709551615",status:"pending",body:{kind:"create",text:"original",reply_to:null}};
 test("departed audit binds the original native lock generation and discards late history", async () => {
   const archive = { generation: "18446744073709551615", canAudit: true };
@@ -139,15 +186,23 @@ test("removed-post device checks accept bounded counts and exact historical memb
   assert.equal(await checkNativeRemovedPosts(async () => assert.fail("retired view"),
     target, removal.admission, contact, () => false), null);
 });
-test("empty filtered pages advance the context cursor and reuse the exact first end",async()=>{
- const requests:Record<string,unknown>[]=[];
- const result=await readNativeOriginals(async(_cmd,args)=>{requests.push(args);return requests.length===1?{backend:"text-v2",scope:"own-saved-originals",next:"8",end_exclusive:"9",items:[]}:{backend:"text-v2",scope:"own-saved-originals",next:"9",end_exclusive:"9",items:[{...item,ordinal:"8"}]};},{server:1,channel:"9",context:"03".repeat(32)},()=>true);
- assert.equal(requests.length,2);assert.equal(requests[0].endExclusive,null);assert.equal(requests[1].endExclusive,"9");assert.equal(requests[1].start,"8");assert.equal(result?.items.length,1);assert.equal(result?.next,"9");
+test("one filtered range advances the context cursor without chasing the next page",async()=>{
+ const target = {server:1,channel:"9",context:"03".repeat(32)};
+ let calls = 0;
+ const result=await readNativeOriginals(async(_cmd,args)=>{
+   calls++;
+   assert.equal(args.endExclusive,"9");assert.equal(args.start,"0");
+   return {backend:"text-v2",scope:"own-saved-originals",next:"8",end_exclusive:"9",items:[]};
+ },target,()=>true,{next:"0",end:"9"});
+ assert.equal(calls,1);
+ assert.deepEqual(result,{start:"0",next:"8",end:"9",items:[]});
 });
-test("native history bounds each batch and discards a replaced view's late response",async()=>{
- let calls=0;const result=await readNativeOriginals(async(_cmd,args)=>{calls++;return{backend:"text-v2",scope:"own-saved-originals",next:(BigInt(args.start as string)+1n).toString(),end_exclusive:"1000",items:[]};},{server:1,channel:"9",context:"03".repeat(32)},()=>true);
- assert.equal(calls,16);assert.equal(result?.next,"16");assert.equal(result?.end,"1000");
- let current=true;assert.equal(await readNativeOriginals(async()=>{current=false;return{};},{server:1,channel:"9",context:"03".repeat(32)},()=>current),null);
+test("native tail rejects a partial window and discards a replaced view's late response",async()=>{
+ const target = {server:1,channel:"9",context:"03".repeat(32)};
+ await assert.rejects(readNativeOriginals(async()=>({
+   backend:"text-v2",scope:"own-saved-originals",next:"999",end_exclusive:"1000",items:[],
+ }),target,()=>true));
+ let current=true;assert.equal(await readNativeOriginals(async()=>{current=false;return{};},target,()=>current),null);
 });
 
 test("a live received projection binds its action and remains within the native view limit", () => {
@@ -170,6 +225,47 @@ test("a live received projection binds its action and remains within the native 
   assert.equal(updateNativeReceived(inserted, item.action, null).some(row => row.action === item.action), false);
 });
 
+test("delivery disclosure requires an ordinary reply with a valid admission", () => {
+  const source = "ba".repeat(32);
+  const read = (meta: Record<string,unknown>, only = false) => decodeNativeReceived({
+    backend:"text-v2",scope:"received-archive",item:{
+      action:source,text:"response",certainty:"proven",presentation:meta,...(only ? {replyAllowed:false} : {}),
+    }
+  }, source, "received-archive");
+  const meta = {signer:source,presented_ms:"10",reply_to:"11".repeat(32),reply_admission:"ab".repeat(32)};
+  assert.equal(read(meta)?.presentation?.reply_admission,meta.reply_admission);
+  assert.throws(() => read({...meta,reply_admission:"truncated"}));
+  assert.throws(() => read({...meta,reply_to:null}));
+  assert.throws(() => read(meta,true));
+});
+
+test("message presentation accepts canonical signed metadata and preserves review-only decisions", () => {
+  const presentation = { signer: "2a".repeat(32), presented_ms: "18446744073709551615", reply_to: item.action };
+  const read = (metadata: unknown) => decodeNativeReceived({backend: "text-v2", scope: "received-archive",
+    item: { action: item.action, text: "post", certainty: "proven", replyAllowed: false, presentation: metadata }}, item.action, "received-archive");
+  assert.deepEqual(read(presentation)?.presentation, presentation);
+  assert.equal(read(presentation)?.replyAllowed, false);
+  for (const invalid of [{...presentation, signer:"short"}, {...presentation, reply_to:1}, {...presentation, presented_ms:"18446744073709551616"}]) {
+    assert.throws(() => read(invalid));
+  }
+});
+
+test("opening a long outbox reads its newest saved message and can revisit older pages", async () => {
+  const starts: number[] = [];
+  const read = async (_command: string, args: Record<string, unknown>) => {
+    const start = args.latest === true ? 292 : Number(args.start), next = Math.min(300, start + 8);
+    starts.push(start);
+    return {backend:"text-v2",scope:"own-saved-originals",next:String(next),end_exclusive:"300",
+      items: Array.from({length:next-start}, (_,i) => ({ ...item, ordinal:String(start+i), action:(start+i).toString(16).padStart(64,"0") })) };
+  };
+  const target = {server:1,channel:item.channel,context:"03".repeat(32)};
+  const tail = await readNativeOriginals(read, target, () => true);
+  assert.equal(tail?.items.at(-1)?.ordinal,"299");
+  assert.deepEqual(starts,[292]);
+  const older = await readNativeOriginals(read, target, () => true, {next:"284",end:"300"});
+  assert.equal(older?.next,tail?.start);
+});
+
 test("own message reads bind the Create and keep partial and retired plaintext out of the UI", async () => {
   const target = { server: 1, channel: "9", context: "03".repeat(32) };
   const selected = { backend: "text-v2", scope: "own-message-revision", action: item.action, scanning: false,
@@ -177,14 +273,51 @@ test("own message reads bind the Create and keep partial and retired plaintext o
   assert.deepEqual(decodeNativeOwnMessage(selected, item.action), { scanning: false, item: selected.item });
   assert.throws(() => decodeNativeOwnMessage(selected, item.signer));
   assert.throws(() => decodeNativeOwnMessage({ ...selected, scanning: true }, item.action));
+  const holder = "bb".repeat(32);
+  assert.deepEqual(decodeNativeOwnMessage({ ...selected, item:{...selected.item, holders:[holder]} }, item.action).item?.holders, [holder]);
+  for (const holders of [[holder,holder],["bad"], Array(65).fill(holder),null]) {
+    assert.throws(() => decodeNativeOwnMessage({...selected,item:{...selected.item,holders}},item.action));
+  }
   let calls = 0;
   const scanning = await readNativeOwnMessage(async (_command, args) => {
     calls++;
-    assert.deepEqual(args, { server: 1, channel: "9", expectedContext: target.context, ownAction: item.action });
+    assert.deepEqual(args, { server: 1, channel: "9", expectedContext: target.context, ownAction: item.action, presentation: "confirmed-copies" });
     return { ...selected, scanning: true, item: null };
   }, target, item.action, () => true);
   assert.equal(calls, 16);
   assert.deepEqual(scanning, { scanning: true, item: null });
   let current = true;
   assert.equal(await readNativeOwnMessage(async () => { current = false; return selected; }, target, item.action, () => current), null);
+});
+
+test("a verified extension preserves a complete tail across filtered pages and checks every Create receipt", async () => {
+  const target = { server: 1, channel: "3", context: "10".repeat(32) };
+  const first: NativeOriginal = { ...item, channel: target.channel, status: "pending", body: { kind: "create", text: "original", reply_to: null } };
+  const previous = { start: "0", next: "8", end: "8", items: [first] };
+  const edit: NativeOriginal = { ...first, ordinal: "8", action: "aa".repeat(32), body: { kind: "edit", create: first.action, text: "edited" } };
+  const adds = [9, 17].map(ordinal => ({ ...first, ordinal: String(ordinal), action: ordinal.toString(16).padStart(2, "0").repeat(32) }));
+  const page = (next: string, items: NativeOriginal[]): NativeOriginalPage => ({ backend: "text-v2", scope: "own-saved-originals", next, end_exclusive: "18", items });
+  const pages = [page("16", [edit, adds[0]]), page("18", [adds[1]])];
+  const calls: unknown[] = [], mutations: unknown[] = [];
+  const extend = (second: NativeOriginalPage, receipts = [first, ...adds], window = previous) => readNativeCreateExtension(async (_, args) => {
+    calls.push(args);
+    return args.start === "8" ? pages[0] : second;
+  }, target, () => true, window, receipts, changes => mutations.push([...changes]));
+  const extended = await extend(pages[1]);
+  assert.deepEqual(extended, { window: { start: "0", next: "18", end: "18", items: [first, edit, ...adds] }, latest: adds[1].action });
+  assert.deepEqual(calls, ["8", "16"].map(start => ({ server: 1, channel: "3", expectedContext: target.context, start, endExclusive: start === "8" ? null : "18", limit: 8 })));
+  assert.deepEqual(mutations, [[[first.action, edit.action]]]);
+  assert.equal(await extend(page("18", [])), null, "a receipt cannot be hidden by filtering");
+  assert.equal(await extend(page("18", [{ ...adds[1], action: "ff".repeat(32) }])), null);
+  assert.equal(await extend(page("18", [{ ...adds[1], body: { kind: "delete", create: first.action } }])), null);
+  assert.equal(await extend(pages[1], adds, { ...previous, next: "7" }), null);
+  assert.equal(await extend(pages[1], [{ ...adds[1], ordinal: "40" }]), null);
+  assert.equal(calls.length, 8, "past windows and over-budget extensions do not read native pages");
+  let current = true;
+  assert.equal(await readNativeCreateExtension(async () => { current = false; return pages[0]; }, target,
+    () => current, previous, adds, () => assert.fail("a retired page cannot invalidate selections")), null);
+  const known: unknown[] = [];
+  assert.equal(await readNativeCreateExtension(async () => ({ ...pages[0], end_exclusive: "80" }), target,
+    () => true, previous, adds, changes => known.push([...changes])), null);
+  assert.deepEqual(known, [[[first.action, edit.action]]], "an oversized delta still invalidates the observed mutation");
 });

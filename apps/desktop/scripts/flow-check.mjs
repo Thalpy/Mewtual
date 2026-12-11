@@ -637,6 +637,11 @@ try {
   });
   console.log(`flow processes: runner=${process.pid} vite=${vite.pid}`);
   await waitForOwnedVite(vite, PORT);
+  // Vite announces its listening port before it finishes transforming the app.
+  // Pay for the cold transform here, outside CDP's navigation deadline.
+  const appModule = await fetch(new URL("/src/App.svelte", URL_UNDER_TEST), { signal: AbortSignal.timeout(180000) });
+  if (!appModule.ok) throw new Error(`App.svelte warmup failed with HTTP ${appModule.status}`);
+  await appModule.arrayBuffer();
   edge = spawn(
     await findEdge(),
     [
@@ -660,16 +665,614 @@ try {
   connected = await Cdp.connect(profileDir, () => browserFailure);
   const cdp = connected;
   // A private debugger endpoint plus our exact navigation prevents touching an existing app.
-  await cdp.navigate(URL_UNDER_TEST);
+  // The native scenario opens its own fixture URL below. Starting the legacy
+  // app only to interrupt its first load races the cold Svelte transform.
+  if (!["native-text", "native-text-departed", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
 
-  if (process.env.FLOW_SCENARIO === "native-text") {
+  if (process.env.FLOW_SCENARIO === "workspace-parity") {
+    // Run one contract on both actual renderers. A painted or selected tab
+    // is insufficient: it has to mount the original feature surface.
+    await cdp.send("Emulation.setDeviceMetricsOverride", {
+      width: 900, height: 640, deviceScaleFactor: 1, mobile: false,
+    });
+    const panels = {
+      files: ".files-head", announcements: ".status-board", wiki: ".wiki", events: ".events-tab",
+      studio: ".studio[role=application]", transfers: ".downloads-tab", chat: "form.composer",
+    };
+    for (const [workspace, suffix] of [["v0.20 workspace", "&studio=1"], ["V2 workspace", "&nativeText=1"]]) {
+      await cdp.navigate(URL_UNDER_TEST + suffix);
+      await cdp.waitReady();
+      const result = {};
+      for (const [name, panel] of Object.entries(panels)) {
+        const target = `[...document.querySelectorAll(".surface-bar button")].find(node =>
+          [...node.childNodes].some(child => child.nodeType === Node.TEXT_NODE &&
+          child.textContent.trim().toLowerCase() === ${JSON.stringify(name)}))`;
+        const point = await cdp.eval(`(() => {
+          const button = ${target};
+          if (!button || button.disabled) return button ? "disabled" : "missing";
+          const rect = button.getBoundingClientRect(), x = rect.x + rect.width/2, y = rect.y + rect.height/2;
+          return button.contains(document.elementFromPoint(x,y)) ? {x,y} : "obscured";
+        })()`);
+        if (typeof point === "string") { result[name] = point; continue; }
+        // Real pointer input catches overlays and clipped hit targets that element.click() bypasses.
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await cdp.send("Input.dispatchMouseEvent", {type, ...point, button:"left", clickCount:1});
+        }
+        result[name] = await cdp.eval(`(async () => {
+          const opened = () => (${target})?.classList.contains("active") &&
+            !!document.querySelector(${JSON.stringify(".channel " + panel)});
+          const end = performance.now() + 5500;
+          while (!opened() && performance.now() < end) await new Promise(resolve => setTimeout(resolve, 25));
+          return opened() ? "open" : "did not open";
+        })()`);
+      }
+      failed |= !assertEqual(workspace + " feature tabs", result, Object.fromEntries(Object.keys(panels).map(name => [name, "open"])));
+      if (workspace === "V2 workspace") {
+        // Closing the Orbit overlay reveals Transfers without another tab click. A
+        // fresh scoped native read must run even though the selected tab stayed put.
+        const restored = await cdp.eval(`(async () => {
+          const wait = async test => {
+            const until = performance.now() + 9000;
+            while (!test() && performance.now() < until) await new Promise(r => setTimeout(r, 25));
+            return !!test();
+          };
+          const api = window.__TAURI_INTERNALS__, original = api.invoke;
+          const reads = [];
+          api.invoke = async function(command, payload, ...args) {
+            const value = await original.call(this, command, payload, ...args);
+            if (command === "get_native_workspace_transfers")
+              reads.push({server: payload.server, context: payload.expectedContext});
+            return value;
+          };
+          try {
+            [...document.querySelectorAll(".surface-bar button")].find(b => b.textContent.toLowerCase().includes("transfers")).click();
+            if (!await wait(() => reads.length > 0 && document.querySelector(".downloads-tab [data-sdl-remove]"))) return false;
+            document.querySelector(".server-icon.orbit-btn").click();
+            if (!await wait(() => document.querySelector('[aria-label="Server Space"]'))) return false;
+            const before = reads.length, first = reads[0];
+            window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            return await wait(() => !document.querySelector('[aria-label="Server Space"]') &&
+              document.querySelector(".downloads-tab") && reads.slice(before).some(read =>
+                read.server === first.server && read.context === first.context));
+          } finally { api.invoke = original; }
+        })()`);
+        failed |= !assertEqual("V2 Transfers refreshes when returning from Orbit", restored, true);
+      }
+    }
+  } else if (process.env.FLOW_SCENARIO === "native-settings") {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=profile");
+    await cdp.waitReady();
+    const press = async (key, code, windowsVirtualKeyCode, modifiers = 0) => {
+      const event = {key, code, windowsVirtualKeyCode, modifiers};
+      // Chromium's button activation by Enter needs its character event too.
+      await cdp.send("Input.dispatchKeyEvent", key === "Enter"
+        ? {...event, type: "keyDown", text: "\r", unmodifiedText: "\r"}
+        : {...event, type: "rawKeyDown"});
+      await cdp.send("Input.dispatchKeyEvent", {...event, type: "keyUp"});
+    };
+    const assertValue = (label, actual, expected) => assertEqual(label, {actual}, {actual: expected});
+    for (const [opener, own] of [[".member-row.is-you .member-link", true], [".member-row:not(.is-you) .member-link", false]]) {
+      const ready = await cdp.eval(`(async () => {
+        const deadline = performance.now() + 10000;
+        while (performance.now() < deadline) {
+          const opener = document.querySelector(${JSON.stringify(opener)});
+          if (opener) { opener.focus(); return document.activeElement === opener; }
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        return false;
+      })()`);
+      if (!ready) throw Error("Profile opener could not receive keyboard focus");
+      await press("Enter", "Enter", 13);
+      const activeProfileControl = () => cdp.eval(`document.activeElement?.closest("dialog[open]") ?
+        document.activeElement.getAttribute("aria-label") || document.activeElement.textContent.trim() : null`);
+      failed |= !assertValue("Profile opens at Close", await activeProfileControl(), "Close profile");
+      await press("Tab", "Tab", 9, 8);
+      failed |= !assertValue("Shift+Tab wraps inside the profile", await activeProfileControl(), own ? "Edit your profile" : "flipnotes");
+      if (!own) {
+        await press("Enter", "Enter", 13);
+        failed |= !assertValue("Profile spoiler is keyboard operable",
+          await cdp.eval(`!!document.querySelector("dialog[open] [data-spoiler].revealed")`), true);
+      }
+      await press("Tab", "Tab", 9);
+      failed |= !assertValue("Tab wraps back to Close", await activeProfileControl(), "Close profile");
+      await cdp.eval(`document.querySelector(".you-panel").focus()`);
+      failed |= !assertValue("Background cannot receive focus", await activeProfileControl(), "Close profile");
+      await press("5", "Digit5", 53, 2);
+      failed |= !assertValue("Background shortcuts are blocked", await cdp.eval(`!!document.querySelector(".profile-workspace")`), false);
+      await press("Escape", "Escape", 27);
+      failed |= !assertValue("Escape returns focus to the profile opener", await cdp.eval(
+        `!document.querySelector("dialog[open]") && document.activeElement === document.querySelector(${JSON.stringify(opener)})`), true);
+    }
+    const result = await cdp.eval(`(async () => {
+      const find = async (read, label) => {
+        const end = performance.now() + 10000;
+        while (performance.now() < end) {
+          const element = read();
+          if (element) return element;
+          await new Promise(resolve => setTimeout(resolve, 30));
+        }
+        throw Error("Missing " + label);
+      };
+      const click = async (selector) => {
+        const element = await find(() => document.querySelector(selector), selector);
+        element.scrollIntoView({block: "nearest"});
+        const box = element.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        if (!element.contains(hit)) throw Error("Cannot click " + selector + " through " + hit?.outerHTML.slice(0, 180));
+        hit.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
+      };
+      const dialog = name => document.querySelector(':is([role="dialog"],dialog[open])[aria-label="' + name + '"]');
+      const edit = async (label, value) => {
+        const input = await find(() => document.querySelector('[aria-label="' + label + '"]'), label);
+        input.value = value;
+        input.dispatchEvent(new Event("input", {bubbles:true}));
+        await find(() => !input.form.querySelector("button").disabled, "enabled Save");
+        await click('[aria-label="' + label + '"] + button');
+        await find(() => input.form.parentElement.querySelector('[role="status"]')?.textContent === "Saved", "durable save");
+      };
+      const close = name => click('[aria-label="' + name + '"][role="dialog"] .stx-esc');
+      const button = (panel, title) => [...panel.querySelectorAll("button")].find(b => b.textContent.trim() === title);
+      await click('.you-panel');
+      const account = await find(() => document.querySelector(".profile-workspace .profile-tab"), "server profile editor");
+      if (dialog("Settings")) throw Error("Avatar opened global settings");
+      const personal = document.querySelector(".profile-workspace")?.previousElementSibling?.textContent;
+      const field = account.querySelector('input[placeholder="display name"]');
+      if (field.value !== "Rowan" || document.querySelector(".you-panel .nm")?.textContent.trim() !== "Private Rowan") throw Error("Private alias entered the public draft");
+      const gif = "R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+      const imageFiles = (alternate = false) => {
+        const bytes = Uint8Array.from(atob(gif), c => c.charCodeAt(0));
+        if (alternate) bytes[13] = 0x66; // another valid palette in the same one-pixel image
+        const transfer = new DataTransfer();
+        transfer.items.add(new File([bytes],"avatar.gif",{type:"image/gif"}));
+        return transfer.files;
+      };
+      // A late read from a replaced file must not replace the new avatar.
+      const slowFile = new File([Uint8Array.from(atob(gif), c => c.charCodeAt(0))],"slow.gif",{type:"image/gif"});
+      let release;
+      const originalBytes = slowFile.arrayBuffer.bind(slowFile);
+      slowFile.arrayBuffer = () => new Promise(resolve => {release = async () => resolve(await originalBytes());});
+      const delayed = new DataTransfer(); delayed.items.add(slowFile);
+      const avatarInput = account.querySelector('input[type="file"]');
+      avatarInput.files = delayed.files; avatarInput.dispatchEvent(new Event("change",{bubbles:true}));
+      for (const input of account.querySelectorAll('input[type="file"]')) {
+        input.files = imageFiles(); input.dispatchEvent(new Event("change",{bubbles:true}));
+      }
+      await find(() => account.querySelector(".banner-preview") && account.querySelector("img.avatar"),"avatar and banner previews");
+      button(account,"Save profile").click();
+      await find(() => document.querySelector(".you-panel img") && document.querySelector(".you-panel .nm")?.textContent.trim() === "Rowan","image-only save kept alias private");
+      const clearAvatar = avatarInput.closest(".avatar-row").querySelector("button");
+      clearAvatar.click();
+      await release(); await new Promise(resolve=>setTimeout(resolve,0));
+      if (account.querySelector(".avatar-row img.avatar")) throw Error("A stale image read restored a removed avatar");
+      const reopenedAvatar = account.querySelector('input[type="file"]');
+      reopenedAvatar.files = imageFiles(); reopenedAvatar.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => account.querySelector(".avatar-row img.avatar"),"chosen avatar");
+      field.value = "Captain Rowan"; field.dispatchEvent(new Event("input",{bubbles:true}));
+      const bio = account.querySelector("textarea"); bio.value = "Roll for snacks."; bio.dispatchEvent(new Event("input",{bubbles:true}));
+      const selectTab = name => [...account.querySelectorAll('[role="tab"]')].find(b => b.textContent.trim() === name).click();
+      selectTab("Name style"); selectTab("Arrival"); selectTab("Identity");
+      button(account,"Save profile").click();
+      const who = await find(() => document.querySelector(".you-panel .nm")?.textContent.trim() === "Captain Rowan" && "Captain Rowan","saved avatar panel name");
+      const savedAvatar = account.querySelector(".avatar-row img.avatar").src;
+      const draftAvatarInput = account.querySelector('input[type="file"]');
+      draftAvatarInput.files = imageFiles(true);
+      draftAvatarInput.dispatchEvent(new Event("change",{bubbles:true}));
+      bio.value = "Unsaved draft bio."; bio.dispatchEvent(new Event("input",{bubbles:true}));
+      const draftAvatar = await find(() => {
+        const current = account.querySelector(".avatar-row img.avatar")?.src;
+        return current && current !== savedAvatar && current;
+      }, "unsaved replacement avatar");
+      for (const chat of [".surface-bar button:first-child", ".rail-scroll .server-icon.active"]) {
+        await click(chat);
+        await find(() => !document.querySelector(".profile-workspace"), "return to Chat");
+        await click(".you-panel");
+        const reopened = await find(() => document.querySelector(".profile-workspace .profile-tab"), "reopened editor");
+        if (reopened.querySelector("textarea").value !== "Unsaved draft bio."
+          || reopened.querySelector(".avatar-row img.avatar")?.src !== draftAvatar
+          || !reopened.querySelector(".psave .dirty")) throw Error("Navigating discarded the unsaved profile");
+      }
+      const newPick = document.querySelector('.profile-workspace input[type="file"]');
+      release = undefined;
+      newPick.files = delayed.files;
+      newPick.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => release, "pending avatar read");
+      await click(".rail-scroll .server-icon.active");
+      await find(() => !document.querySelector(".profile-workspace"), "Chat while image is decoding");
+      await release();
+      await click(".you-panel");
+      const draft = await find(() => document.querySelector(".profile-workspace .profile-tab"), "editor after pending decode");
+      await find(() => draft.querySelector(".avatar-row img.avatar")?.src === savedAvatar, "avatar decoded during same-server navigation");
+      button(draft,"Discard").click();
+      await find(() => draft.querySelector("textarea").value === "Roll for snacks."
+        && draft.querySelector(".avatar-row img.avatar")?.src === savedAvatar && !draft.querySelector(".psave .dirty"), "discarded profile restored baseline");
+      await click('.member-row.is-you .member-link');
+      const card = await find(() => dialog("Server profile"),"member profile card");
+      if (card.querySelector(".pc-desc")?.textContent !== "Roll for snacks.") throw Error("Saved member bio was lost");
+      button(card,"Edit your profile").click();
+      const savedPersonal = document.querySelector('.profile-workspace input[placeholder="display name"]').value;
+      await click(".surface-bar button:first-child");
+      await find(() => document.querySelector(".own-message .gutter-avatar img") && [...document.querySelectorAll(".author strong")].some(el => el.textContent.trim() === "Ember"), "own avatar and verified remote profile in chat");
+      await click('.you-panel');
+      const wrench = '.server-head [aria-label="Server settings"]';
+      await click(wrench);
+      const server = await find(() => dialog("Server settings"), "server settings dialog");
+      const overview = server.querySelector("h1")?.textContent;
+      await edit("Your server label", "Pocket Lantern");
+      await close("Server settings");
+      await click(wrench);
+      const reopened = dialog("Server settings");
+      const savedServer = reopened.querySelector('input[aria-label="Your server label"]').value;
+      button(reopened, "Notifications").click();
+      const control = await find(() => reopened.querySelector(".sound-settings-list select"), "server override");
+      control.value = "off";
+      control.dispatchEvent(new Event("change", {bubbles:true}));
+      button(reopened, "Open global sound defaults").click();
+      const globalPanel = await find(() => dialog("Settings"), "global notification defaults");
+      const overrides = await find(() => button(globalPanel, "Open Pocket Lantern overrides"), "the selected server's settings link");
+      overrides.click();
+      const back = await find(() => dialog("Server settings")?.querySelector(".sound-settings-list select"), "server notifications");
+      const override = back.value;
+      const context = "a1".repeat(32), live = "ed".repeat(32), ordinary = "ee".repeat(32);
+      const bridge = window.__TAURI_INTERNALS__;
+      const base = bridge.invoke.bind(bridge);
+      const oscillator = AudioContext.prototype.createOscillator;
+      let chimes = 0, reads = 0;
+      AudioContext.prototype.createOscillator = function (...args) { chimes++; return oscillator.apply(this, args); };
+      bridge.invoke = async (command, args, options) => {
+        if (command === "get_message_page" && [ordinary,live].includes(args?.receivedAction) && args.expectedContext === context) {
+          reads++;
+          return { backend:"text-v2", scope:"received-live", item: { action:args.receivedAction,
+            text:args.receivedAction === live ? "Hi @[Captain Rowan]" : "Ordinary message", certainty:"proven",
+            presentation:{signer:"d2".repeat(32), presented_ms:"1787227200000", reply_to:null} } };
+        }
+        return base(command,args,options);
+      };
+      try {
+        const event = {event:"chat-v2-live-create", payload:{server:1,context,channel:"1",action:live}};
+        await base("plugin:event|emit", {...event, payload:{...event.payload, action:ordinary}});
+        await find(() => reads === 1, "ordinary message classified with ordinary sounds off");
+        await base("plugin:event|emit", event);
+        await find(() => chimes === 3, "three-note mention cue through the published profile name");
+        await base("plugin:event|emit", event);
+      } finally {
+        AudioContext.prototype.createOscillator = oscillator;
+        bridge.invoke = base;
+      }
+      const {replaceNativeFixtureApp} = await import("/scripts/native-text-remount-fixture.ts");
+      await replaceNativeFixtureApp();
+      await find(() => document.documentElement.dataset.visualReady === "chat" && document.querySelector(".you-panel .nm")?.textContent === "Captain Rowan", "saved name on a new App mount");
+      await click(wrench);
+      const remounted = dialog("Server settings");
+      const coldLabel = remounted.querySelector('input[aria-label="Your server label"]')?.value;
+      button(remounted, "Notifications").click();
+      const coldOverride = (await find(() => remounted.querySelector(".sound-settings-list select"), "saved sound override on new mount")).value;
+      await close("Server settings");
+      const repair = async (name, patch = {}) => {
+        const args = {server:1, expectedContext:context};
+        const roster = await base("get_native_chat_members", args);
+        const current = await base("get_native_server_profile", {...args, admission:roster.members.find(m => m.you).admission});
+        await base("set_native_server_profile", {...args, profile:{...current.profile, ...patch, name}});
+        await base("plugin:event|emit", {event:"chat-v2-workspace-document", payload:{server:1, context, document:"profiles"}});
+        await find(() => document.querySelector(".you-panel .nm")?.textContent.trim() === name, "repaired profile projection");
+      };
+      // Repair reaches the selected server while its profile editor is still closed.
+      await repair("Repaired Rowan");
+      await click(".you-panel");
+      const repaired = await find(() => document.querySelector(".profile-workspace .profile-tab"), "repaired profile editor");
+      const repairedName = repaired.querySelector('input[placeholder="display name"]');
+      if (repairedName.value !== "Repaired Rowan" || repaired.querySelector(".psave .dirty")) throw Error("Repair made the clean draft stale");
+      repairedName.value = "Keep my edit";
+      repairedName.dispatchEvent(new Event("input",{bubbles:true}));
+      await repair("Latest Rowan");
+      if (repairedName.value !== "Keep my edit" || !repaired.querySelector(".psave .dirty")) throw Error("Repair discarded the dirty draft");
+      button(repaired,"Discard").click();
+      release = undefined;
+      const repairAvatar = repaired.querySelector('input[type="file"]');
+      const alternate = imageFiles(true)[0];
+      const alternateBytes = alternate.arrayBuffer.bind(alternate);
+      alternate.arrayBuffer = () => new Promise(resolve => {release = async () => resolve(await alternateBytes());});
+      const pendingRepairAvatar = new DataTransfer();
+      pendingRepairAvatar.items.add(alternate);
+      const avatarBeforeRepair = repaired.querySelector(".avatar-row img.avatar").src;
+      repairAvatar.files = pendingRepairAvatar.files;
+      repairAvatar.dispatchEvent(new Event("change",{bubbles:true}));
+      await find(() => release, "pending image during profile repair");
+      await repair("Rowan with defaults", {font:"", effect:""});
+      if (repairedName.value !== "Rowan with defaults" || repaired.querySelector(".psave .dirty")) throw Error("The pending image blocked a clean draft from following repair");
+      await release();
+      await find(() => repaired.querySelector(".avatar-row img.avatar")?.src !== avatarBeforeRepair
+        && repaired.querySelector(".psave .dirty"), "pending image survived profile repair");
+      button(repaired,"Discard").click();
+      [...repaired.querySelectorAll('[role="tab"]')].find(b => b.textContent.trim() === "Name style").click();
+      const font = await find(() => repaired.querySelector('.ns-tile[aria-pressed="false"]'), "another profile font");
+      font.click();
+      await find(() => repaired.querySelector(".psave .dirty"), "style changes against empty saved fields");
+      await repair("New verified name");
+      if (font.getAttribute("aria-pressed") !== "true" || !repaired.querySelector(".psave .dirty")) throw Error("Repair discarded a style-only edit");
+      return {personal, who, savedPersonal, overview, savedServer, override, coldLabel, coldOverride, reads, chimes};
+    })()`);
+    failed |= !assertEqual("V2 settings open, save, reopen and follow the selected server", result, {
+      personal: "Your profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
+      savedServer: "Pocket Lantern", override: "off", coldLabel: "Pocket Lantern", coldOverride: "off", reads: 2, chimes: 3,
+    });
+  } else if (process.env.FLOW_SCENARIO === "native-studio") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const studio = (body) => cdp.eval(`(async () => {
+      const wait = async (get,label) => {
+        const end=performance.now()+15000;
+        while (performance.now()<end) {const v=get();if(v)return v;
+          const error=document.querySelector(".toast.warn .toast-text, .toast.err .toast-text");
+          if(error) throw Error(label+": "+error.textContent);
+          await new Promise(r=>setTimeout(r,30));}
+        throw Error("Studio did not open "+label+"; "+[...document.querySelectorAll(".toast-text,.st-banner,.sc-tool.play,.st-tool.play,.st-score .micro,.sc-banner")].map(el => el.title || el.textContent).slice(0,32).join(" | "));
+      };
+      const draft = "A drawing from Studio";
+      const open=async title=>(await wait(()=>[...document.querySelectorAll("button.studio-obj")].find(b=>b.textContent.includes(title)),title)).click();
+      ${body}
+    })()`);
+    // Resume Web Audio in the initiating gesture. Watch the clock in the same
+    // page task so the entire short song cannot finish between CDP round trips.
+    const playDocument = async (play, stop, progress) => {
+      const expression = `(async () => {
+        const play = document.querySelector(${JSON.stringify(play)});
+        if (!play || play.disabled) throw Error("Studio transport is unavailable");
+        play.click();
+        const until = performance.now() + 15000;
+        while (performance.now() < until) {
+          const stop = document.querySelector(${JSON.stringify(stop)});
+          if (stop && (${progress})) { stop.click(); return true; }
+          const notice = document.querySelector(".toast.warn .toast-text, .toast.err .toast-text");
+          if (notice) throw Error(notice.textContent);
+          await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        throw Error("No playback progress from " + play.outerHTML);
+      })()`;
+      const reply = await cdp.send("Runtime.evaluate", {expression, userGesture:true, awaitPromise:true, returnByValue:true});
+      if (reply.result?.exceptionDetails || reply.result?.result?.value !== true) {
+        throw Error(reply.result?.exceptionDetails?.exception?.description ?? "Studio playback did not advance");
+      }
+    };
+    await studio(`
+      const composer = await wait(() => document.querySelector(".composer textarea"), "the chat composer");
+      composer.value = draft;
+      composer.dispatchEvent(new Event("input", { bubbles: true }));
+      const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("studio"));
+      tab.click();
+      await open("Moonwalk melody");
+      await wait(()=>document.querySelector(".st-score"),"the score editor");
+    `);
+    await studio(`await wait(() => document.querySelector('.sc-tool[aria-label="play"]:not(:disabled)'), "the score transport");`);
+    await playDocument('.sc-tool[aria-label="play"]', '.sc-tool[aria-label="stop"]',
+      'Number(document.querySelector(".sc-transport .mono.strong")?.textContent?.split("/")[0]?.trim()) > 1');
+    await studio(`await open("Moon cat");
+      await wait(()=>document.querySelector(".st-canvas"),"the Flipnote canvas");
+    `);
+    await studio(`await wait(() => document.querySelector('.st-tool.play:not(:disabled)'), "the Flipnote transport");`);
+    await playDocument('.st-tool[title="play [space]"]', '.st-tool[title="stop [space]"]',
+      'Number(document.querySelector(".st-transport .mono.strong")?.textContent?.split("/")[0]?.trim()) > 1');
+    const result = await studio(`
+      const post = await wait(() => [...document.querySelectorAll(".st-btn")].find(
+        button => !button.disabled && button.textContent.trim() === "Post to chat"), "Post to chat");
+      post.click();
+      // The Files CID must enter the existing V2 draft. Publishing the package
+      // alone would leave the sender in Studio or silently discard their text.
+      const attached = await wait(() => {
+        const text = document.querySelector(".composer textarea")?.value;
+        const error = document.querySelector(".toast.warn .toast-text, .toast.err .toast-text");
+        if (error) throw Error("Posting the drawing: " + error.textContent);
+        return text?.includes("cid:") && text;
+      }, "the attached drawing in chat");
+      return attached.startsWith(draft + " ") && attached.includes("Mewtual-flipnote.pixa");
+    `);
+    failed |= !assertEqual("V2 Studio plays both documents and attaches the drawing to the existing chat draft",result,true);
+  } else if (process.env.FLOW_SCENARIO === "native-files") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result=await cdp.eval(`(async()=>{
+      const wait=async(read,label)=>{const until=performance.now()+12000;while(performance.now()<until){const value=read();if(value)return value;await new Promise(r=>setTimeout(r,25));}throw Error("Files did not reach "+label);};
+      const tab=name=>[...document.querySelectorAll(".surface-bar button")].find(b=>!b.disabled && b.textContent.toLowerCase().includes(name));
+      (await wait(()=>tab("files"),"Files tab")).click();
+      const picker=await wait(()=>document.querySelector(".sidebar input[type=file],input[type=file][multiple]"),"upload input");
+      const transfer=new DataTransfer();transfer.items.add(new File(["Notes in the original Files pane."],"workspace-notes.txt",{type:"text/plain"}));
+      picker.files=transfer.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
+      (await wait(()=>[...document.querySelectorAll(".file-name")].find(b=>b.textContent.includes("workspace-notes.txt")),"published listing")).click();
+      await wait(()=>[...document.querySelectorAll(".file-text-body")].some(n=>n.textContent.includes("Notes in the original Files pane.")),"verified text preview");
+      const expiry=()=>[...document.querySelectorAll(".file-info-actions button")].find(b=>!b.disabled&&b.textContent.includes("Restore 30-day expiry"));
+      (await wait(expiry,"file properties expiry action")).click();
+      await wait(()=>document.querySelector(".file-meta .expiry.date"),"updated listing expiry");
+      document.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));
+      (await wait(()=>tab("transfers"),"Transfers tab")).click();
+      await wait(()=>document.querySelector(".downloads-tab")?.textContent.includes("workspace-notes.txt"),"completed upload");
+      const clear=[...document.querySelectorAll("button")].find(b=>!b.disabled && b.textContent.trim()==="Clear finished");
+      if (!clear) throw Error("completed transfer cannot be cleared");clear.click();
+      await wait(()=>!document.querySelector(".downloads-tab")?.textContent.includes("workspace-notes.txt"),"cleared transfer");
+      const savedRow=()=>[...document.querySelectorAll(".downloads-tab li")].find(row=>row.textContent.includes("brand-kit-2026.zip"));
+      const saved=await wait(savedRow,"saved file row");
+      const forget=saved.querySelector("[data-sdl-remove]");
+      if(!forget)throw Error("saved file row has no Clear action");
+      forget.click();
+      await wait(()=>!savedRow(),"removed saved file entry");
+      return true;
+    })()`);
+    failed |= !assertEqual("V2 Files upload, text preview, and completed Transfers row", result, true);
+  } else if (process.env.FLOW_SCENARIO === "native-announcements") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result=await cdp.eval(`(async()=>{
+      const wait=async(get,label)=>{const until=performance.now()+9000;while(performance.now()<until){const item=get();if(item)return item;await new Promise(r=>setTimeout(r,20))}throw Error("Announcements did not reach "+label);};
+      const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("announcements"));
+      if(!tab||tab.disabled)throw Error("Announcements disabled");tab.click();
+      const input=await wait(()=>document.querySelector('textarea[placeholder*="announcement"]'),"composer");
+      input.value="Meet at noon";input.dispatchEvent(new Event("input",{bubbles:true}));input.form.requestSubmit();
+      const row=await wait(()=>document.querySelector(".status-board [data-sid]"),"posted announcement");
+      const seen=row.textContent.includes("Meet at noon");
+      const edit=await wait(()=>[...row.querySelectorAll("button")].find(b=>b.textContent.trim().toLowerCase()==="edit"||b.title.toLowerCase().includes("edit")),"edit action");
+      edit.click();
+      const field=await wait(()=>row.querySelector("textarea"),"editor");
+      field.value="Meet at one";field.dispatchEvent(new Event("input",{bubbles:true}));
+      const save=[...row.querySelectorAll("button")].find(b=>b.textContent.trim().toLowerCase()==="save");
+      if(!save) throw Error("Save not found");save.click();
+      await wait(()=>row.textContent.includes("Meet at one")&&!row.querySelector("textarea"),"saved edit");
+      const policy=document.querySelector("button.status-chip");
+      policy.click();await wait(()=>policy.textContent.includes("anyone may post"),"changed posting policy");
+      return {seen,edited:true,policy:true,local:document.querySelector(".status-topline").textContent.includes("Saved on this device")};
+    })()`);
+    failed |= !assertEqual("V2 Announcements posts, edits and changes posting policy",result,{seen:true,edited:true,policy:true,local:true});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=joined");
+    await cdp.waitReady();
+    const member=await cdp.eval(`(async()=>{
+      const wait=async(get)=>{const until=performance.now()+12000;while(performance.now()<until){const v=get();if(v)return v;await new Promise(r=>setTimeout(r,30))}throw Error("Joined noticeboard did not save the post");};
+      (await wait(()=>[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("announcements")))).click();
+      const input=await wait(()=>document.querySelector('textarea[placeholder*="announcement"]'));
+      input.value="From another member";input.dispatchEvent(new Event("input",{bubbles:true}));input.form.requestSubmit();
+      const row=await wait(()=>[...document.querySelectorAll(".status-board [data-sid]")].find(el=>el.textContent.includes("From another member")));
+      return !row.textContent.includes("Private draft") && !!row.querySelector('button[aria-label="Edit announcement"]') && !document.querySelector("button.status-chip[title*='close the feed']");
+    })()`);
+    failed |= !assertEqual("Joined member posts on an open V2 board",member,true);
+  } else if (process.env.FLOW_SCENARIO === "native-events") {
+    await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async()=>{
+      const wait=async(get)=>{const until=performance.now()+9000;while(performance.now()<until){const item=get();if(item)return item;await new Promise(r=>setTimeout(r,20))}throw Error("Calendar operation timed out");};
+      const tab=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("events"));
+      if(!tab||tab.disabled)throw Error("Events disabled");
+      tab.click();
+      const form=await wait(()=>document.querySelector(".event-form"));
+      for(const [selector,value] of [['input[placeholder="Event title"]','Tea at noon'],['input[type=datetime-local]','2035-08-20T12:00'],['textarea','Bring a mug']]){
+        const input=form.querySelector(selector);input.value=value;input.dispatchEvent(new Event("input",{bubbles:true}));
+      }
+      const picker=form.querySelector("input[type=file]");
+      const media=new DataTransfer();
+      const pixel=Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+nmZkAAAAASUVORK5CYII="),c=>c.charCodeAt(0));
+      media.items.add(new File([pixel],"picnic.png",{type:"image/png"}));
+      picker.files=media.files;picker.dispatchEvent(new Event("change",{bubbles:true}));
+      await wait(()=>[...form.querySelectorAll("button")].find(b=>b.textContent==="Remove image"));
+      form.requestSubmit();
+      const row=await wait(()=>document.querySelector(".event-row"));
+      await wait(()=>row.querySelector(".ev-poster")?.getAttribute("src"));
+      const shown=row.textContent.includes("Tea at noon")&&row.textContent.includes("Bring a mug");
+      const button=label=>[...row.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+      (await wait(()=>button("Delete"))).click();
+      (await wait(()=>button("Confirm"))).click();
+      await wait(()=>!document.querySelector(".event-row"));
+      const chat=[...document.querySelectorAll(".surface-bar button")].find(b=>b.textContent.toLowerCase().includes("chat"));
+      chat.click();
+      await wait(()=>!document.querySelector(".events-tab"));
+      tab.click();
+      await wait(()=>document.querySelector(".event-form"));
+      return {shown,emptyOnReopen:!document.querySelector(".event-row")};
+    })()`);
+    failed |= !assertEqual("V2 Events creates, displays and deletes through the calendar",result,{shown:true,emptyOnReopen:true});
+  } else if (process.env.FLOW_SCENARIO === "native-wiki") {
+    await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");
+    await cdp.waitReady();
+    const result = await cdp.eval(`(async () => {
+      const wait = async (get, label) => {
+        const end = performance.now() + 9000;
+        while (performance.now() < end) { const item = get(); if (item) return item; await new Promise(r => setTimeout(r, 20)); }
+        throw Error("Wiki flow did not reach " + label);
+      };
+      const button = (root, label) => [...document.querySelectorAll(root + " button")].find(el =>
+        !el.disabled && el.textContent.trim().toLowerCase() === label);
+      const tab = [...document.querySelectorAll(".surface-bar button")].find(el => el.textContent.toLowerCase().includes("wiki"));
+      if (!tab || tab.disabled) throw Error("Wiki disabled");
+      tab.click();
+      const input = await wait(() => document.querySelector(".new-page input"), "page list");
+      input.value = "Field notes"; input.dispatchEvent(new Event("input", {bubbles:true}));
+      input.form.requestSubmit();
+      const text = await wait(() => document.querySelector(".wiki-edit textarea"), "editor");
+      text.value = "One solo revision"; text.dispatchEvent(new Event("input", {bubbles:true}));
+      text.setSelectionRange(text.value.length,text.value.length);
+      const attach=document.querySelector(".wiki-toolbar input[type=file]");
+      const media=new DataTransfer();media.items.add(new File(["a"],"notes.mp3",{type:"audio/mpeg"}));
+      attach.files=media.files;attach.dispatchEvent(new Event("change",{bubbles:true}));
+      await wait(()=>text.value.includes("![notes.mp3](cid:"),"embedded shared attachment");
+      (await wait(() => button(".wiki", "save page"), "save button")).click();
+      await wait(() => document.querySelector(".wiki-edit") && !button(".wiki", "save page"), "saved draft");
+      (await wait(() => button(".wiki","history"), "history button")).click();
+      const rows = await wait(() => document.querySelectorAll(".wiki-hist-row").length === 2 && document.querySelectorAll(".wiki-hist-row"), "two saved revisions");
+      return { revisions: rows.length, page: document.querySelector(".wiki-head-name")?.textContent,
+        body: document.querySelector(".wiki-diff")?.textContent.includes("One solo revision") ?? false };
+    })()`);
+    failed |= !assertEqual("V2 Wiki old pane creates, edits and shows history", result,
+      { revisions: 2, page: "Field notes", body: true });
+    const capture = await cdp.send("Page.captureScreenshot", { format: "png" });
+    if (capture.result?.data) writeFileSync(new URL("../../../target/chat-v2-wiki.png", import.meta.url), Buffer.from(capture.result.data, "base64"));
+    const managed=await cdp.eval(`(async()=>{
+      const wait=async get=>{const end=performance.now()+9000;while(performance.now()<end){
+        const item=get();if(item)return item;await new Promise(r=>setTimeout(r,20));}throw Error("Wiki management did not settle");};
+      const button=label=>[...document.querySelectorAll(".wiki button")].find(b=>!b.disabled && b.textContent.trim().toLowerCase()===label);
+      (await wait(()=>button("rename"))).click();
+      const input=await wait(()=>document.querySelector(".wiki-rename"));
+      input.value="Cookbook";input.dispatchEvent(new Event("input",{bubbles:true}));
+      input.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true}));
+      await wait(()=>document.querySelector(".wiki-head-name")?.textContent==="Cookbook");
+      (await wait(()=>button("edit"))).click();
+      (await wait(()=>button("wiki"))).click();
+      await wait(()=>document.querySelector(".wiki-fmt")?.textContent==="wikitext");
+      (await wait(()=>button("delete"))).click();
+      (await wait(()=>button("confirm delete"))).click();
+      await wait(()=>!document.querySelector(".wiki-head-name"));
+      return true;
+    })()`);
+    failed |= !assertEqual("V2 Wiki renames, changes format and deletes the selected page",managed,true);
+  } else if (process.env.FLOW_SCENARIO === "native-invite") {
+    await cdp.navigate(URL_UNDER_TEST + "&nativeText=empty");
+    await cdp.waitReady();
+    const reviewed = await cdp.eval(`(async()=>{
+      const form=document.querySelector('[aria-label="Find or create a group"]');
+      const field=form.querySelector("textarea");
+      const button=label=>[...form.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
+      const wait=async check=>{const deadline=performance.now()+8000;while(!check()){if(performance.now()>deadline)throw Error("Invite form did not settle");await new Promise(r=>setTimeout(r,10));}};
+      const type=code=>{field.value=code;field.dispatchEvent(new Event("input",{bubbles:true}));};
+      const native=window.__TAURI_INTERNALS__, original=native.invoke;
+      const calls=[];let admissions=0, connects=0, finishJoin;
+      native.invoke=async function(cmd,args,...rest){
+        if(cmd==="join_server"){
+          if(args.expectedJoinGeneration!=="12")throw Error("Missing reviewed session");
+          if(++admissions===1)throw "Chat is busy preparing to join.";
+          connects++;await new Promise(resolve=>{finishJoin=resolve});throw Error("Fixture join ended");
+        }
+        if(cmd!=="preview_invite")return original.call(this,cmd,args,...rest);
+        calls.push(args.inviteHex);
+        if(args.inviteHex==="old")throw "Invite preview is busy. Try again.";
+        return {approved_host_required:true,join_generation:"12",expires_at_ms:2000000000000,communication_mode:"peer_to_peer",direct_routes:0,switchboards:0,rendezvous_routes:0};
+      };
+      try {
+        type("old");await wait(()=>button("Review invite")&&!button("Review invite").disabled);
+        button("Review invite").click();
+        await wait(()=>calls.length>=2);
+        const peerGroup=[...form.querySelectorAll("h3")].some(h=>h.textContent==="Create a peer-to-peer group");
+        const editable=!!button("Reviewing invite\u2026") && !field.disabled && !!button("Create group")&&!button("Create group").disabled;
+        type("new");await wait(()=>button("Review invite")&&!button("Review invite").disabled);
+        button("Review invite").click();await wait(()=>!!button("Join directly"));
+        const automaticDials=connects;
+        const host=form.querySelector('input[maxlength="45"]');
+        host.value="127.0.0.1";host.dispatchEvent(new Event("input",{bubbles:true}));
+        await wait(()=>!button("Join directly").disabled);
+        button("Join directly").click();
+        await wait(()=>!!button("Joining\u2026") && !!finishJoin);
+        const joining=!!button("Create group") && button("Create group").disabled;
+        finishJoin();await wait(()=>!!button("Join directly"));
+        return {peerGroup, editable, reviewed:calls.at(-1)==="new", automaticDials, admissions, connects, joining};
+      } finally {native.invoke=original;}
+    })()`);
+    failed |= !assertEqual("A busy invite preview stays editable and reviewing its replacement never dials",reviewed,{peerGroup:true,editable:true,reviewed:true,automaticDials:0,admissions:2,connects:1,joining:true});
+  } else if (process.env.FLOW_SCENARIO === "native-text") {
     await cdp.send("Emulation.setDeviceMetricsOverride", { width: 900, height: 640, deviceScaleFactor: 1, mobile: false });
     for (const mode of ["1", "empty"]) {
       await cdp.navigate(URL_UNDER_TEST + "&nativeText=" + mode);
       await cdp.waitReady();
       const result = await cdp.eval(nativeTextFlowExpression);
       failed |= !assertEqual("Native Text local save and entry: " + mode, result, mode === "empty"
-        ? { localEntry:true, created:true, ownHistory:true, noLegacy:true, noUnavailableControls:true }
+        ? { localEntry:true, created:true, ownHistory:true, quietSolo:true, noLegacy:true, noUnavailableControls:true }
         : { localScope:true, saved:true, sealedFirst:true, composerRetired:true, noLegacy:true, noUnavailableControls:true, noOverflow:true, founderContact:true, ownerAudit:true, heldAudit:true, heldCheck:true, decisionControl:true, pendingRemovalControl:true });
       if(mode==="1"){
         const remount=await cdp.eval(nativeTextRemountFlowExpression);
@@ -700,7 +1303,7 @@ try {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(passphrase, "fixture password");
       passphrase.dispatchEvent(new Event("input", { bubbles: true }));
       (await wait(() => button("Unlock"), "unlock")).click();
-      (await wait(() => button("Open saved history"), "departure offer")).click();
+      (await wait(() => button("Open closed conversation"), "departure offer")).click();
       (await wait(() => button("View revisions"), "saved message")).click();
       const history = await wait(() => {
         const view = document.querySelector(".departed-history");

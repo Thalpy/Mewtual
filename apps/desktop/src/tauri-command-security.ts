@@ -136,7 +136,8 @@ export const TAURI_COMMAND_GROUPS = {
       // The list's "Remember saved files" setting and how many entries it holds: numbers only.
       "get_saved_files_limit",
       "get_file_usage", "get_wiki_pinned_cids", "get_statuses",
-      "get_events", "get_wiki_pages", "get_wiki_map", "get_wiki_page", "get_wiki_meta",
+      "get_native_server_profile", "get_events", "get_wiki_pages", "get_native_workspace_wiki", "get_native_workspace_events", "get_native_workspace_announcements", "get_native_workspace_files", "get_native_workspace_transfers", "read_native_workspace_file", "get_wiki_map", "get_wiki_page", "get_wiki_meta",
+      "watch_native_studio_pixels",
       "get_wiki_history", "get_wiki_pending", "get_wiki_review_days", "get_roles", "get_moderation",
       // The server's upload cap, off the file index document every member already reads. The
       // webview uses it to refuse an over-large file with a useful sentence; the native side
@@ -217,7 +218,7 @@ export const TAURI_COMMAND_GROUPS = {
   authenticated_content_writes: {
     boundary: "Member/content mutations through the actor; validate sizes, ids and wire-safe fields natively.",
     commands: [
-      "open_channel", "set_profile", "repair_storage", "send_dm_invite",
+      "open_channel", "set_native_server_profile", "set_profile", "repair_storage", "send_dm_invite",
       // The streamed upload replaces the old single-shot add_file: begin reserves a slot, each
       // push seals exactly one chunk into the vault, finish publishes the index entry, cancel
       // releases the reservation and collects whatever was sealed. Same authority as add_file
@@ -227,7 +228,7 @@ export const TAURI_COMMAND_GROUPS = {
       // callable while locking because it only destroys bounded operation authority and work.
       "begin_inline_download", "download_file",
       "send_call_signal", "dismiss_dm_request", "create_event",
-      "save_wiki_page", "send_message", "edit_message", "delete_message", "toggle_reaction",
+      "apply_native_workspace_wiki", "save_native_workspace_wiki", "create_native_workspace_event", "apply_native_workspace_announcement", "delete_native_workspace_event", "save_wiki_page", "send_message", "edit_message", "delete_message", "toggle_reaction",
       // Saves the exact original chat token's negative terminal; never accepts a new mutation.
       "stop_durable_chat",
       // `jukebox_add_link` queues a video id rather than a content address. It has the same

@@ -6,11 +6,97 @@ export type NativeOriginal = {
   body: { kind: "create"; text: string; reply_to: string | null } | { kind: "edit"; create: string; text: string }
     | { kind: "delete" | "join"; create: string };
 };
+
+/** The selected roster can be unavailable when the confirmation opens. */
+export function nativeLeaveHistoryDisclosure(founder: boolean | undefined): string {
+  const retained = "Leaving keeps your encrypted history on this device.";
+  if (founder === true) return `${retained} You can reopen saved messages as the founder.`;
+  if (founder === false) return `${retained} You lose access to it in the app after leaving.`;
+  return `${retained} Only founders can reopen saved messages after leaving.`;
+}
 export type NativeOriginalPage = { backend: "text-v2"; scope: "own-saved-originals"; next: string; end_exclusive: string; items: NativeOriginal[] };
+type OriginalWindow = { start: string; next: string; end: string; items: NativeOriginal[] };
+export const NATIVE_ORIGINAL_PAGE_SIZE = 8n;
+
+/** Keep the requested edge of one contiguous snapshot. Filtered pages can
+ * advance the cursor without yielding a row. Only the ordinal intervals
+ * establish overlap, including when an earlier read stops short of the old window. */
+export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page: OriginalWindow, earlier: boolean): OriginalWindow {
+  let {start, next, end, items} = page;
+  if (previous?.end === end) {
+    if (earlier && BigInt(next) >= BigInt(previous.start) && BigInt(start) <= BigInt(previous.start)) {
+      items = [...items, ...previous.items.filter(row => BigInt(row.ordinal) >= BigInt(next))];
+      if (BigInt(previous.next) > BigInt(next)) next = previous.next;
+    } else if (!earlier && start === previous.next) {
+      items = [...previous.items, ...items];
+      start = previous.start;
+    }
+  }
+  if (items.length > 256) {
+    if (earlier) {
+      next = items[256].ordinal;
+      items = items.slice(0, 256);
+    } else {
+      items = items.slice(-256);
+      start = items[0].ordinal;
+    }
+  }
+  return {start, next, end, items};
+}
+type CreateReceipt = { action: string; ordinal: string };
+const CREATE_EXTENSION_PAGES = 4;
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
-export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false };
-export type NativeOwnRevision = { revision: string; text: string; status: NativeOriginal["status"] };
-export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null };
+export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
+  presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
+/** A signed ordinary reply depends on its exact parent Create. Count each current
+ * admission once, even if it replied repeatedly or the same reply arrived twice.
+ * A missing roster, a one-member group and an older projection supply no peer count. */
+export function currentOtherAdmissions(roster: readonly { admission: string; you: boolean }[] | undefined) {
+  if (!roster || roster.length < 2) return new Set<string>();
+  const self = roster.filter(member => member.you);
+  const others = new Set(roster.map(member => member.admission));
+  if (self.length !== 1 || others.size !== roster.length) return new Set<string>();
+  others.delete(self[0].admission);
+  return others;
+}
+
+export function signedReplyCounts(roster: readonly { admission: string; you: boolean }[] | undefined, replies: readonly NativeReceived[]) {
+  const confirmed = new Map<string, Set<string>>();
+  const others = currentOtherAdmissions(roster);
+  for (const reply of replies) {
+    const target = reply.presentation?.reply_to, admission = reply.presentation?.reply_admission;
+    if (reply.replyAllowed === false || !target || !admission || !others.has(admission)) continue;
+    let witnesses = confirmed.get(target);
+    if (!witnesses) {
+      witnesses = new Set();
+      confirmed.set(target, witnesses);
+    }
+    witnesses.add(admission);
+  }
+  return confirmed;
+}
+export type NativeOwnRevision = { revision: string; text: string; status: NativeOriginal["status"]; holders?: string[] };
+export type NativeOwnMessage = { scanning: boolean; item: NativeOwnRevision | null;
+  /** Renderer-only hint. A visible, previously pending tick needs a fresh native selection. */
+  refreshPending?: true;
+};
+/** Activity in already-published projections. Later lanes supersede earlier
+ * ones before matching, so a live edit can also remove an archived mention. */
+export function nativeInboxEntries(own: NativeOriginal[], incoming: NativeReceived[], mentionName: string | readonly string[]) {
+  const ownCreates = new Set(own.filter(row => row.body.kind === "create").map(row => row.action));
+  const entries = [];
+  for (const message of new Map(incoming.map(row => [row.action, row])).values()) {
+    if (ownCreates.has(message.action)) continue;
+    const mention = (typeof mentionName === "string" ? [mentionName] : mentionName).some(name => name && message.text.includes(`@[${name}]`));
+    const reply = !!message.presentation?.reply_to && ownCreates.has(message.presentation.reply_to);
+    if (mention || reply) entries.push({ message, mention, reply });
+  }
+  return entries.sort((a, b) => {
+    const left = BigInt(a.message.presentation?.presented_ms ?? "0");
+    const right = BigInt(b.message.presentation?.presented_ms ?? "0");
+    return left === right ? a.message.action.localeCompare(b.message.action) : left > right ? -1 : 1;
+  });
+}
 export type NativeAuditRecord = {
   action: string; signer: string; admission: string; original_digest: string;
   presented_ms: string; parents: string[]; body: NativeOriginal["body"];
@@ -84,13 +170,26 @@ export function decodeNativeReceived(
   if (root.item === null) return null;
   const row = object(root.item);
   const reviewedOnly = Object.hasOwn(row, "replyAllowed");
-  fields(row, reviewedOnly ? ["action", "text", "certainty", "replyAllowed"] : ["action", "text", "certainty"]);
+  const hasPresentation = Object.hasOwn(row, "presentation");
+  fields(row, ["action", "text", "certainty", ...(reviewedOnly ? ["replyAllowed"] : []), ...(hasPresentation ? ["presentation"] : [])]);
   if (reviewedOnly && (row.replyAllowed !== false || row.certainty !== "proven")) return fail();
   const action = hex(row.action);
   if (action !== expectedAction || (row.certainty !== "provisional" && row.certainty !== "proven")) return fail();
   const body = text(row.text);
   if (!body) return fail();
-  return { action, text: body, certainty: row.certainty, ...(reviewedOnly ? { replyAllowed: false as const } : {}) };
+  let presentation: NativeReceived["presentation"];
+  if (hasPresentation) {
+    const meta = object(row.presentation);
+    const hasAdmission = Object.hasOwn(meta, "reply_admission");
+    const hasAuthor = Object.hasOwn(meta,"author_admission");
+    if (hasAuthor && reviewedOnly) return fail();
+    fields(meta, [...(hasAuthor ? ["author_admission"] : []), "signer", "presented_ms", "reply_to", ...(hasAdmission ? ["reply_admission"] : [])]);
+    if (hasAdmission && (reviewedOnly || meta.reply_to === null)) return fail();
+    presentation = { signer: hex(meta.signer), presented_ms: decimal(meta.presented_ms), reply_to: meta.reply_to === null ? null : hex(meta.reply_to),
+      ...(hasAuthor && { author_admission: hex(meta.author_admission) }),
+      ...(hasAdmission && { reply_admission: hex(meta.reply_admission) }) };
+  }
+  return { action, text: body, certainty: row.certainty, ...(presentation && { presentation }), ...(reviewedOnly ? { replyAllowed: false as const } : {}) };
 }
 
 export type NativeHistoryTarget = { server: number; channel: string; context: string };
@@ -287,10 +386,16 @@ export function decodeNativeOwnMessage(value: unknown, target: string): NativeOw
   if (result.item === null) return { scanning: result.scanning, item: null };
   if (result.scanning) return fail();
   const item = object(result.item);
-  fields(item, ["revision", "text", "status"]);
+  fields(item, "holders" in item ? ["revision", "text", "status", "holders"] : ["revision", "text", "status"]);
   const status = item.status;
   if (status !== "pending" && status !== "submitted" && status !== "held") return fail();
-  return { scanning: false, item: { revision: hex(item.revision), text: text(item.text), status } };
+  let holders: string[] | undefined;
+  if ("holders" in item) {
+    if (status === "held" || !Array.isArray(item.holders) || item.holders.length > 64) return fail();
+    holders = item.holders.map(hex);
+    if (new Set(holders).size !== holders.length) return fail();
+  }
+  return { scanning: false, item: { revision: hex(item.revision), text: text(item.text), status, ...(holders ? { holders } : {}) } };
 }
 
 export async function readNativeOwnMessage(
@@ -299,7 +404,7 @@ export async function readNativeOwnMessage(
   action: string,
   current: () => boolean,
 ): Promise<NativeOwnMessage | null> {
-  const address = { server: target.server, channel: target.channel, expectedContext: target.context, ownAction: action };
+  const address = { server: target.server, channel: target.channel, expectedContext: target.context, ownAction: action, presentation: "confirmed-copies" };
   for (let step = 0; step < 16; step++) {
     if (!current()) return null;
     const raw = await invoke("get_message_page", address);
@@ -320,6 +425,7 @@ export async function readNativeReceivedArchive(
   target: NativeHistoryTarget,
   current: () => boolean,
   after: string | null,
+  onVerified?: (id: string, item: NativeReceived | null) => void,
 ): Promise<{ available: boolean; ids: string[]; more: boolean; items: NativeReceived[]; covered: string[]; incomplete: boolean; blocked: boolean } | null> {
   if (!current()) return null;
   const address = { server: target.server, channel: target.channel, expectedContext: target.context };
@@ -337,7 +443,7 @@ export async function readNativeReceivedArchive(
     if (previous !== null && previous >= id) return fail();
     previous = id;
   }
-  const bodies = await readNativeArchiveBodies(invoke, address, ids, current);
+  const bodies = await readNativeArchiveBodies(invoke, address, ids, current, onVerified);
   return bodies && { available: root.available, ids, more: root.more, ...bodies };
 }
 
@@ -374,6 +480,7 @@ async function readNativeArchiveBodies(
   address: Record<string, unknown>,
   ids: string[],
   current: () => boolean,
+  onVerified?: (id: string, item: NativeReceived | null) => void,
 ) {
   const items: NativeReceived[] = [];
   const covered: string[] = [];
@@ -382,11 +489,12 @@ async function readNativeArchiveBodies(
   for (const id of ids) {
     if (!current()) return null;
     try {
-      const raw = await invoke("get_message_page", { ...address, archivedAction: id });
+      const raw = await invoke("get_message_page", { ...address, archivedAction: id, presentation: "signed-reply" });
       if (!current()) return null;
       const item = decodeNativeReceived(raw, id, "received-archive");
       if (item) items.push(item);
       covered.push(id);
+      onVerified?.(id, item);
     } catch (failure) {
       if (!current()) return null;
       if (isNativeHistoryBusy(failure)) {
@@ -437,25 +545,91 @@ export async function readNativeOriginalPage(
   if (!current()) return null;
   const raw = await invoke("get_message_page", {
     server: target.server, channel: target.channel, expectedContext: target.context,
-    start: cursor.next, endExclusive: cursor.end, limit: 8,
+    start: cursor.next, endExclusive: cursor.end, limit: Number(NATIVE_ORIGINAL_PAGE_SIZE),
   });
   return current() ? decodeNativeOriginalPage(raw, cursor.next, cursor.end, target.channel) : null;
 }
 
-/** At most 16 native requests/128 originals per batch. Empty channel pages keep
- * advancing the original context cursor; a finite first end is reused exactly. */
+/** A receipt identifies a candidate Create. The scoped read must cover the
+ * entire interval and find every exact receipt before publishing the window.
+ * Other channels can leave holes in the page's context-wide ordinal range. */
+export async function readNativeCreateExtension(
+  invoke: NativeInvoke, target: NativeHistoryTarget, current: () => boolean,
+  previous: OriginalWindow, receipts: readonly CreateReceipt[],
+  invalidate: (mutations: ReadonlyMap<string, string>) => void,
+): Promise<{ window: OriginalWindow; latest: string } | null> {
+  if (previous.next !== previous.end || !receipts.length) return null;
+  const expected = new Map<string, string>();
+  let latest: CreateReceipt | undefined;
+  for (const receipt of receipts) {
+    if (BigInt(receipt.ordinal) < BigInt(previous.end)) {
+      if (!previous.items.some(row => row.ordinal === receipt.ordinal && row.action === receipt.action && row.body.kind === "create")) return null;
+      continue;
+    }
+    const original = expected.get(receipt.ordinal);
+    if (original !== undefined && original !== receipt.action) return null;
+    expected.set(receipt.ordinal, receipt.action);
+    if (!latest || BigInt(receipt.ordinal) > BigInt(latest.ordinal)) latest = receipt;
+  }
+  const maximum = BigInt(CREATE_EXTENSION_PAGES) * NATIVE_ORIGINAL_PAGE_SIZE;
+  const receiptEnd = latest ? BigInt(latest.ordinal) + 1n : BigInt(previous.end);
+  if (receiptEnd - BigInt(previous.end) > maximum) return null;
+  const items: NativeOriginal[] = [];
+  let next = previous.end, end: string | null = null;
+  for (let turn = 0; turn < CREATE_EXTENSION_PAGES && next !== end; turn++) {
+    const page = await readNativeOriginalPage(invoke, target, current, { next, end });
+    if (!page || !current()) return null;
+    // The native end may also include a trailing operation whose reply was
+    // lost. Pin the first observed end so a later writer cannot extend the scan.
+    end ??= page.end_exclusive;
+    const exclusive = BigInt(end);
+    const step = BigInt(next) + NATIVE_ORIGINAL_PAGE_SIZE;
+    if (page.next !== String(step < exclusive ? step : exclusive)) return null;
+    // An authenticated deletion or edit invalidates an older projection even
+    // if a later page fails and this extension cannot be installed.
+    const mutations = new Map<string, string>();
+    for (const row of page.items) {
+      if (row.body.kind !== "create") mutations.set(row.body.create, row.action);
+    }
+    if (mutations.size) invalidate(mutations);
+    if (exclusive < receiptEnd || exclusive - BigInt(previous.end) > maximum) return null;
+    for (const row of page.items) {
+      const action = expected.get(row.ordinal);
+      if (action !== undefined) {
+        if (row.action !== action || row.body.kind !== "create") return null;
+        expected.delete(row.ordinal);
+      }
+      items.push(row);
+    }
+    next = page.next;
+  }
+  if (next !== end || expected.size) return null;
+  const window = mergeNativeOriginalWindow({ ...previous, end }, { start: previous.end, next, end, items }, false);
+  return { window, latest: latest?.action ?? receipts[receipts.length - 1].action };
+}
+
+/** Acquire one bounded window per turn so another chat operation can run
+ * before the reader asks for more. The selected end is context-wide even when
+ * no item belongs to this channel. */
 export async function readNativeOriginals(
   invoke: NativeInvoke,
   target: NativeHistoryTarget, current: () => boolean,
   cursor: { next: string; end: string } | null = null,
-): Promise<{ items: NativeOriginal[]; next: string; end: string } | null> {
-  let next = cursor?.next ?? "0", end: string | null = cursor?.end ?? null;
-  const items: NativeOriginal[] = [];
-  for (let page = 0; page < 16; page++) {
-    const result = await readNativeOriginalPage(invoke, target, current, { next, end });
-    if (!result || !current()) return null;
-    next = result.next; end = result.end_exclusive; items.push(...result.items);
-    if (next === end) break;
+): Promise<OriginalWindow | null> {
+  if (cursor) {
+    const page = await readNativeOriginalPage(invoke, target, current, cursor);
+    return page && { start: cursor.next, next: page.next, end: page.end_exclusive, items: page.items };
   }
-  return { items, next, end: end! };
+  if (!current()) return null;
+  const raw = await invoke("get_message_page", {
+    server: target.server, channel: target.channel, expectedContext: target.context,
+    latest: true, limit: Number(NATIVE_ORIGINAL_PAGE_SIZE),
+  });
+  if (!current()) return null;
+  const end = decimal(object(raw).end_exclusive);
+  const selectedEnd = BigInt(end);
+  const start = String(selectedEnd > NATIVE_ORIGINAL_PAGE_SIZE ? selectedEnd - NATIVE_ORIGINAL_PAGE_SIZE : 0n);
+  const page = decodeNativeOriginalPage(raw, start, end, target.channel);
+  if (page.next !== end) return fail();
+  return { start, next: page.next, end, items: page.items };
 }

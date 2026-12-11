@@ -11,6 +11,7 @@ pub(super) const BUSY: &str = "Leaving this conversation is already in progress.
 const FAILED: &str =
     "Could not verify that this conversation was closed. Reopen the vault to check.";
 const REFUSED: &str = "This conversation could not be closed. Its history is still on this device.";
+pub(super) const MAX_OBSERVERS: usize = 4;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -21,9 +22,18 @@ enum Outcome {
     Uncertain,
 }
 
-#[derive(Default)]
 pub(super) struct Lane {
     state: StdMutex<LaneState>,
+    observers: Arc<Semaphore>,
+}
+
+impl Default for Lane {
+    fn default() -> Self {
+        Self {
+            state: StdMutex::default(),
+            observers: Arc::new(Semaphore::new(MAX_OBSERVERS)),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -91,6 +101,11 @@ impl Drop for Completion {
 }
 
 impl Lane {
+    #[cfg(test)]
+    pub(super) fn available_observers(&self) -> usize {
+        self.observers.available_permits()
+    }
+
     fn current(
         &self,
         server: u64,
@@ -241,20 +256,25 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         hex::decode_to_slice(context, &mut expected).map_err(|_| listing::STALE)?;
         let state = app.state::<AppState>();
         let generation = state.ui_session_generation.load(Ordering::SeqCst);
-        if ui_session_closed(&state) || keep_session::current(&state, generation).is_none() {
+        if ui_session_closed(&state) {
             return Err(listing::STALE);
         }
+        let caller = keep_session::current(&state, generation).ok_or(listing::STALE)?;
         let target = state
             .native_text
             .ui_state
             .original_target()
             .ok_or(listing::STALE)?;
-        if let Some(call) = state
-            .native_text
-            .departure
-            .current(server, expected, &target)?
-        {
-            return Ok((generation, call, None));
+        let lane = &state.native_text.departure;
+        // Each IPC resolver occupies a slot even when it coalesces onto the
+        // same durable operation. Charge before scheduling, including retries.
+        let observer = lane
+            .observers
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| BUSY)?;
+        if let Some(call) = lane.current(server, expected, &target)? {
+            return Ok((generation, caller, observer, call, None));
         }
         let credit = state.native_text.ui_budget.prepare().map_err(|_| BUSY)?;
         let table = state.servers.try_lock().map_err(|_| BUSY)?;
@@ -277,9 +297,9 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             outcome: tokio::sync::watch::channel(Outcome::Pending).0,
             _credit: credit,
         });
-        Ok((generation, call, Some(original)))
+        Ok((generation, caller, observer, call, Some(original)))
     })();
-    let (generation, call, original) = match admission {
+    let (generation, mut caller, observer, call, original) = match admission {
         Ok(value) => value,
         Err(error) => {
             invoke.resolver.reject(error);
@@ -290,11 +310,33 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     drop(invoke.message);
     spawn(Box::pin(async move {
         let state = app.state::<AppState>();
-        let result = match original {
-            Some(original) => run(&state, &call, &original).await,
-            None => Ok(call.wait().await),
+        let work = async {
+            match &original {
+                Some(original) => run(&state, &call, original).await,
+                None => Ok(call.wait().await),
+            }
         };
-        let Ok(_cut) = require_ui_session_generation(&state, generation).await else {
+        tokio::pin!(work);
+        let result = tokio::select! {
+            biased;
+            _ = caller.cancelled() => {
+                drop(observer);
+                resolver.reject(listing::STALE);
+                // Lock retires the original IPC observer immediately. The
+                // admitted worker still owns the physical Leave and its receipt.
+                if original.is_some() {
+                    let _ = work.await;
+                }
+                return;
+            }
+            result = work.as_mut() => result,
+        };
+        let cut = tokio::select! {
+            biased;
+            _ = caller.cancelled() => None,
+            cut = require_ui_session_generation(&state, generation) => cut.ok(),
+        };
+        let Some(_cut) = cut else {
             resolver.reject(listing::STALE);
             return;
         };
@@ -468,6 +510,7 @@ async fn run(state: &AppState, call: &Arc<Call>, original: &Original) -> Result<
         table.take_native_departure(call.server)
     };
     drop(removed);
+    upload_session::retire_native(state, call.server, original.instance).await;
     completion.finish(Outcome::Durable);
     Ok(Outcome::Durable)
 }

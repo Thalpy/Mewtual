@@ -151,6 +151,55 @@ impl<'a> V2MemberContactData<'a> {
     }
 }
 
+/// Exact selected admission keys captured on the paid native row. The mesh
+/// gets this verifier, never an MLS device or signing authority. Retirement
+/// of either the subscription or an individual admission invalidates its use.
+pub struct RouteContactRoster {
+    profile: [u8; 32],
+    head: [u8; 32],
+    epoch: u64,
+    members: std::collections::BTreeMap<OwnerBodyId, ([u8; 32], V2LiveMemberObservation)>,
+}
+catcoms_rt::redacted_debug! {RouteContactRoster;}
+impl RouteContactRoster {
+    pub(crate) fn capture(verifier: &V2GeneralPrefixVerifier) -> Self {
+        let replay = verifier.replay_data();
+        let members = replay
+            .slots()
+            .filter_map(|s| {
+                let a = s.image.admission;
+                let live = verifier
+                    .observe_live_member(OwnerFactId::from_bytes(*a.as_bytes()))
+                    .ok()?;
+                Some((a, (s.image.subject, live)))
+            })
+            .collect();
+        Self {
+            profile: *replay.profile().id().as_bytes(),
+            head: *replay.header().id().as_bytes(),
+            epoch: replay.mls_epoch_data(),
+            members,
+        }
+    }
+    /// Current membership and original device signature must bind the exact
+    /// Noise peer before an automatic referral can spend a dial permit.
+    pub fn listener(&self, raw: &[u8], peer: catcoms_rt::PeerId) -> Option<u16> {
+        let card = V2MemberContactData::decode(raw).ok()?;
+        if card.profile != &self.profile
+            || card.head != &self.head
+            || card.epoch != self.epoch
+            || blake3::hash(card.peer).as_bytes() != peer.as_bytes()
+        {
+            return None;
+        }
+        let (subject, live) = self.members.get(&card.admission)?;
+        let (body, signature) = card.raw.split_at(PREIMAGE_BYTES);
+        (live.is_live_cached()
+            && catcoms_crypto::verify_with_public_bytes(subject, body, signature.try_into().ok()?))
+        .then_some(card.port)
+    }
+}
+
 impl V2MemberContactData<'_> {
     /// Shared encoding and key entry for the original founder and joined
     /// source. Each caller proves the native cut belongs to its own source.

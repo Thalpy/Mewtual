@@ -37,7 +37,7 @@ MUTATIONS = [
     ),
     (
         "ordinary-apply", "crates/catcoms-app/src/store/epoch_intents.rs",
-        "if state.is_overlay(&operation.id(&device.device_id())) {", "if false {",
+        "if state.is_overlay(&operation.id(&author)) {", "if false {",
         "failed_ordinary_intent_is_not_acceptance_and_ordinary_apply_cannot_promote",
         "ordinary Apply admitted an annotated local draft",
     ),

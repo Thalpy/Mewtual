@@ -3503,7 +3503,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         fresh.clone(),
                     )
                     .unwrap()
-                    .connect(&scheduler)
+                    .connect(&third_scheduler)
                     .await
                     .unwrap();
                 let late = if successor != MountedSuccessor::Remove {
@@ -5054,7 +5054,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         recovered_row().serve_discovery_probe(&selection, &discover_b, incoming, fresh.clone(), &mut history_rng).unwrap();
                     };
                     let (reply, ()) = tokio::time::timeout(Duration::from_secs(10), async { tokio::join!(probe.receive(), serve_probe) }).await.unwrap();
-                    third_row().accept_discovery_reply(&third_selection, &discover_c, reply.unwrap(), &fresh, confirmed_at).unwrap();
+                    let first = third_row().accept_discovery_reply(&third_selection, &discover_c, reply.unwrap(), &fresh, confirmed_at).unwrap();
+                    assert!(first, "the first authenticated outbound reply wakes workspace replay");
                     assert!(!discover_c.can_defer_probe(peer, confirmed_at - 1));
                     assert!(discover_c.can_defer_probe(peer, confirmed_at + 14_999));
                     assert!(!discover_c.can_defer_probe(peer, confirmed_at + 15_000));

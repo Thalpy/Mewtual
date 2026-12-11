@@ -1,8 +1,9 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Mewtual",
-  "version": "0.3.0-alpha.20",
-  "identifier": "com.catcoms.desktop",
+  "productName": "Mewtual Chat V2 Preview",
+  "mainBinaryName": "mewtual-chat-v2-preview",
+  "version": "0.3.0-alpha.24",
+  "identifier": "com.catcoms.desktop.chat-v2-preview",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:1420",
@@ -16,7 +17,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Mewtual",
+        "title": "Mewtual Chat V2 Preview",
         "width": 1024,
         "height": 720,
         "minWidth": 720,

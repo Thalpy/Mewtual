@@ -62,9 +62,16 @@ pub use member_dependencies::archive_history::{
     OpenedV2ArchiveHistoryRequest, PreparedV2ArchiveHistoryRequest, V2ArchiveHistoryCursor,
     V2ArchiveHistoryPage, V2_ARCHIVE_HISTORY_PAGE_SIZE,
 };
+pub use member_dependencies::author_copy::{
+    AuthorCopyEndpoint, OpenedAuthorCopyRequest, PreparedAuthorCopyRequest, VerifiedAuthorCopy,
+};
 pub(crate) use member_dependencies::discovery::DiscoveryEndpoint;
 pub use member_dependencies::discovery::{
     DiscoveredV2Member, OpenedV2MemberDiscovery, PreparedV2MemberDiscovery,
+};
+pub use member_dependencies::file_page::{
+    OpenedWorkspaceFilePage, PreparedWorkspaceFilePage, WorkspaceFilePage, WorkspaceFileWindow,
+    WorkspacePeerResponder, WORKSPACE_PAGE_BYTES,
 };
 pub use member_dependencies::history::{
     OpenedV2MemberHistoryRequest, PreparedV2MemberHistoryRequest, V2JoinedMemberHistoryAccess,
@@ -79,16 +86,22 @@ pub(crate) use member_dependencies::review_delivery::ReviewEndpoint;
 pub use member_dependencies::review_delivery::{
     OpenedV2ReviewDelivery, PreparedV2ReviewDelivery, V2ReviewDeliveryData, REVIEW_STREAM_CARRIER,
 };
+pub use member_dependencies::studio_page::{
+    OpenedWorkspaceStudioQuery, PreparedWorkspaceStudioPage, WorkspaceStudioPage,
+    WorkspaceStudioPixel, WorkspaceStudioPull,
+};
 pub use member_dependencies::{
     OpenedV2MemberDependencyRequest, PreparedV2MemberDependencyRequest,
     V2FounderMemberDependencyAccess, V2MemberDependencyRoute, MAX_V2_DEPENDENCY_REPLY_BYTES,
     MAX_V2_DEPENDENCY_REQUEST_BYTES,
 };
+pub(crate) use member_envelope::workspace_route;
 pub(crate) use member_envelope::MemberTransportFence;
 pub use member_envelope::{
     open_v2_member_envelope_data, seal_v2_member_envelope_data, v2_member_envelope_topic_data,
-    OpenedV2MemberEnvelopeData, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
-    V2MemberEnvelopeScopeData, V2MemberPublicationObservation, MAX_V2_MEMBER_TRANSPORT_BYTES,
+    workspace_topic, OpenedV2MemberEnvelopeData, PreparedV2MemberSubmission,
+    SelectedV2MemberEnvelope, SubscriptionRoute, V2MemberEnvelopeScopeData,
+    V2MemberPublicationObservation, MAX_V2_MEMBER_TRANSPORT_BYTES,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) const V2_JOIN_ROUTING_DOMAIN: &[u8] = b"mewtual/chat/join-routing-plain/v2\0";

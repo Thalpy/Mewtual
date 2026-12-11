@@ -16,6 +16,84 @@ pub struct StudioPageAdmission {
 }
 
 impl ServerStore {
+    /// Revalidate the detached record against the original mount immediately
+    /// before serving, reading heads or receiving. Absence must also be current.
+    pub(in crate::store) fn select_native_studio_source(
+        &self,
+        server: u64,
+        access: &catcoms_sync::workspace_wiki::studio::StudioAccess<'_>,
+        target: StudioTarget,
+        prepared: Option<PreparedStudioSource>,
+    ) -> Result<Option<EpochStudioState>, AppError> {
+        let context = access.member_context()?;
+        match prepared {
+            Some(held) => {
+                let state = held.into_native(self, &context)?;
+                if state.unit.target() != target {
+                    return Err(invalid("Studio target changed"));
+                }
+                Ok(Some(state))
+            }
+            None => {
+                let logical = target.document(access.group()).map_err(invalid)?;
+                let scope = scope_bytes(server, &logical)?;
+                if self
+                    .read_studio_record_bounded(&scope, source::MAX_RETAINED_BYTES as usize)?
+                    .is_some()
+                {
+                    return Err(invalid("Studio source appeared during preparation"));
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Commit every successfully authenticated P1 operation as a single durable
+    /// source. A rejected middle entry only changes the detached graph. A
+    /// duplicate page can be retried after any uncertain prior write.
+    pub(in crate::store) fn ingest_native_studio_page(
+        &mut self,
+        server: u64,
+        access: &mut catcoms_sync::workspace_wiki::studio::StudioAccess<'_>,
+        page: &catcoms_sync::owner_v2::WorkspaceStudioPage,
+        state: Option<EpochStudioState>,
+        budget: &mut EpochStudioBudget,
+    ) -> Result<(usize, Option<[u8; 32]>), AppError> {
+        self.enter_studio_budget_scope(server, access.group(), budget)?;
+        let (mut unit, version) = match state {
+            Some(held) => (held.unit, held.source),
+            None => (access.restore(page.target, None)?, None),
+        };
+        let scope = scope_bytes(server, unit.document())?;
+        let observed = version.as_ref().map(source::SourceVersion::record);
+        budget
+            .storage
+            .verify_record(
+                &StorageScope::new(server, access.group()).map_err(invalid)?,
+                *blake3::hash(&scope).as_bytes(),
+                observed,
+            )
+            .map_err(invalid)?;
+        let before = Zeroizing::new(unit.snapshot().map_err(invalid)?);
+        let applied = access.ingest_page(&mut unit, page)?;
+        if applied.0 == 0 && observed.is_none() {
+            return Ok(applied);
+        }
+        self.save_studio_source_reusing(
+            server,
+            unit,
+            observed,
+            &before,
+            WritePurpose::Ordinary,
+            &mut access.storage_rng(),
+            &mut budget.storage,
+            WriteStep::new(WriteTag::Source),
+            &mut WriteHooks::None,
+            version,
+        )?;
+        Ok(applied)
+    }
+
     /// Cooperative trusted-local provider adapter. The caller authenticates requester transport
     /// identity and owns provider lifetime/rate limits/native custody; this registers no handler.
     /// Check membership/MAC/expiry before I/O, then serve only the exact warm owned source.

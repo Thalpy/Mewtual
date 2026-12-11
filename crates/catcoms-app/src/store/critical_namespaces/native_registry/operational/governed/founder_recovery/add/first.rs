@@ -124,6 +124,7 @@ impl NativeTextColdFounderSource {
             crate::store::GenesisSeedBudget,
         ),
         caller: &RequestCancellation,
+        roster_dirty: &mut bool,
     ) -> Result<Vec<u8>, AppError> {
         if self.governed.is_some() || self.sdk.is_some() || caller.is_cancelled() {
             return Err(refused());
@@ -193,6 +194,9 @@ impl NativeTextColdFounderSource {
         };
         let pending = self.add.as_deref_mut().ok_or_else(refused)?;
         pending.require_original_packet(&self.source, packet)?;
+        // The exact admitted packet now owns the Add attempt. Selection can
+        // take effect even if this caller disappears before the Welcome.
+        *roster_dirty = true;
         let parent = self.genesis.as_deref_mut().ok_or_else(refused)?;
         let retained = self.genesis_sdk.as_deref_mut().ok_or_else(refused)?;
         if pending.selected_head_data().is_none() {

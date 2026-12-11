@@ -44,6 +44,7 @@ export class PixaMediaCache {
 }
 
 type Invoke = <T>(command: string, args: Record<string, unknown>) => Promise<T>;
+export type StudioShareRead = (server: number, cid: string, maxBytes: number, cancellation: string, current: () => boolean) => Promise<string> | undefined;
 /**
  * Global file viewer's one active/one replacement read. Cancel waits for registration so an
  * immediate close cannot race ahead of begin_inline_download and strand a native permit.
@@ -53,8 +54,9 @@ export class PixaFileReader {
   private readonly loads = new JamTakeLoadCoordinator<Pixa | null>();
   private sequence = 0;
   private readonly invoke: Invoke;
+  private readonly readFile?: StudioShareRead;
   private readonly nonce: string;
-  constructor(invoke: Invoke, nonce: string) { this.invoke = invoke; this.nonce = nonce; }
+  constructor(invoke: Invoke, nonce: string, readFile?: StudioShareRead) { this.invoke = invoke; this.nonce = nonce; this.readFile = readFile; }
   cancel(): void { this.loads.invalidate(); }
   read(server: number, cid: string, size: number, current: () => boolean): Promise<Pixa | null> {
     this.cancel();
@@ -68,7 +70,7 @@ export class PixaFileReader {
         try { await this.invoke("begin_inline_download", { cancellation }); registered = true; }
         finally { ready(); }
         if (!owned() || !current()) return null;
-        const encoded = await this.invoke<string>("download_file", { server, cid, cancellation, maxBytes: PIXA_MAX_BYTES });
+        const encoded = await (this.readFile?.(server, cid, PIXA_MAX_BYTES, cancellation, () => owned() && current()) ?? this.invoke<string>("download_file", { server, cid, cancellation, maxBytes: PIXA_MAX_BYTES }));
         return owned() && current() ? decodePixaBase64(encoded) : null;
       } finally {
         ready();

@@ -110,13 +110,59 @@ fn check_limits(
         max_strings,
         false,
     )
+    .map(|_| ())
 }
 
 /// View-only historical decoding can inspect bounded old actor names without treating them as
 /// modern signing identities. Existing admission and authenticated projection callers retain
 /// the strict 32-byte rule above; this path never creates a signature/authority witness.
 pub(crate) fn check_legacy_inspection(bytes: &[u8]) -> Result<(), ReplError> {
-    check_with_actors(bytes, 512, 8192, 4096, 64 * 1024, true)
+    check_with_actors(bytes, 512, 8192, 4096, 64 * 1024, true).map(|_| ())
+}
+
+/// Remaining expanded-column work for one complete V2 Wiki replica. Charge
+/// before Automerge parses each new or reopened change, including RLE runs.
+pub(crate) struct WikiBudget {
+    actions: u64,
+    cells: u64,
+    predecessors: u64,
+    strings: u64,
+}
+impl WikiBudget {
+    pub(crate) fn new() -> Self {
+        Self {
+            actions: 32_768,
+            cells: 524_288,
+            predecessors: 65_536,
+            strings: 1_048_576,
+        }
+    }
+    /// A locally authored calendar removal deletes one entry in the original
+    /// events map. Keep room for each outstanding delete in every replay limit.
+    pub(crate) fn funds_calendar_deletes(&self, live: u64) -> bool {
+        self.actions / 8 >= live
+            && self.cells / 128 >= live
+            && self.predecessors / 8 >= live
+            && self.strings / 256 >= live
+    }
+    pub(crate) fn charge(&mut self, bytes: &[u8]) -> Result<(), ReplError> {
+        if bytes.len() > 256 * 1024 {
+            return Err(ReplError::EpochBound);
+        }
+        let (actions, cells, predecessors, strings) = check_with_actors(
+            bytes,
+            self.actions,
+            self.cells,
+            self.predecessors,
+            self.strings,
+            false,
+        )?;
+        self.actions -= actions;
+        self.cells -= cells;
+        self.predecessors -= predecessors;
+        self.strings -= strings;
+        Ok(())
+    }
 }
 
 fn check_with_actors(
@@ -126,7 +172,7 @@ fn check_with_actors(
     max_predecessors: u64,
     max_strings: u64,
     legacy_inspection: bool,
-) -> Result<(), ReplError> {
+) -> Result<(u64, u64, u64, u64), ReplError> {
     if bytes.len() < 10 || bytes[..4] != [0x85, 0x6f, 0x4a, 0x83] || bytes[8] != 1 {
         return Err(ReplError::Malformed);
     }
@@ -264,7 +310,7 @@ fn check_with_actors(
     }
     // Remaining bytes are Automerge's opaque extra bytes; the enclosing raw-byte cap covers
     // them. Seeds separately require no extras, while P1 domain validators may be stricter.
-    Ok(())
+    Ok((actions, cells, predecessors, strings))
 }
 
 #[cfg(test)]
@@ -312,6 +358,22 @@ mod tests {
             MAX_ACTIONS
         )
         .is_err());
+    }
+
+    #[test]
+    fn wiki_budget_is_cumulative_and_rejects_a_compressed_change() {
+        // The action fits individually. Paying for it twice must exceed the
+        // same replica's remaining allowance before Automerge sees the bytes.
+        let single = raw(&[(0x42, vec![1, 1])]);
+        let mut budget = WikiBudget {
+            actions: 1,
+            ..WikiBudget::new()
+        };
+        budget.charge(&single).unwrap();
+        assert!(matches!(budget.charge(&single), Err(ReplError::EpochBound)));
+        let mut compressed = single;
+        compressed[8] = 2;
+        assert!(WikiBudget::new().charge(&compressed).is_err());
     }
 
     #[test]

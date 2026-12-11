@@ -99,6 +99,15 @@ pub struct V2LiveMemberObservation {
 }
 
 impl V2LiveMemberObservation {
+    /// Publish an already prepared projection while a Remove or group close
+    /// must still wait for the original group's admitted readers to drain.
+    pub fn with_publication<T>(&self, publish: impl FnOnce() -> T) -> Result<T, ChatError> {
+        let _reader = self.group.gate.try_read().map_err(|_| ChatError::Scope)?;
+        if !self.is_live_cached() {
+            return Err(ChatError::Scope);
+        }
+        Ok(publish())
+    }
     pub fn is_live_cached(&self) -> bool {
         self.selected_sequence.load(Ordering::Acquire) == self.sequence
             && self.group.live()

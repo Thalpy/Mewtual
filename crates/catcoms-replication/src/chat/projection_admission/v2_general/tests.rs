@@ -493,8 +493,8 @@ fn ordinary_receiver_waits_for_exact_valid_dependencies_then_projects() {
     );
     assert!(
         matches!(ledger.guarded_projection(reply.id(), 64).unwrap().with_publication(Clone::clone).unwrap(),
-        GuardedProjection::Visible { text, reply_to: Some(id), certainty: ProjectionCertainty::Provisional, .. }
-        if text == "ordered reply" && id == target.id())
+        GuardedProjection::Visible { text, reply_to: Some(id), reply_admission: Some(admission), certainty: ProjectionCertainty::Provisional, .. }
+        if text == "ordered reply" && id == target.id() && admission == second.core.body.admission_id())
     );
     assert_eq!(ledger.action(reply.id()), Some(&reply));
     assert!(ledger.matches_valid_ordinary_original(&reply, second.core.body.admission_id()));

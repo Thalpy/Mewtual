@@ -140,7 +140,7 @@ pub(super) fn invoice<R: CryptoRngCore>() -> usize {
         + std::mem::size_of::<JoinedRowSelection>() + 512 // bounded original row name and its handles
         + ARCHIVE_RELAY_SWEEP_BYTES // fixed boxed responder sweep slots
         + MAX_APPROVED_MEMBER_PEERS * 1024 // one approval watch and its waiters per installed contact
-        + (receive::PASSIVE_DISCOVERY_PEERS + 1) * 1024 // independently retained ordinary and founder proofs
+        + (receive::PASSIVE_DISCOVERY_PEERS + 2) * 1024 // ordinary, pinned founder and provisional workspace proof custody
         + (2 * MAX_NATIVE_HISTORY_PEERS + 1) * NATIVE_HISTORY_SWEEP_METADATA_BYTES // ordinary own/archive lanes, plus the separate founder outbox
         + NATIVE_HISTORY_EXACT_TURN_BYTES // original exact turn can wait while inventory runs
         + 4096 // original joined Source counter, cuts, and their Arc allocations
@@ -217,6 +217,12 @@ impl NativeTextJoinedRequestPreparation {
             || self.work.as_ref().is_none_or(|work| !work.is_live_cached())
             || negative.is_cancelled()
         {
+            #[cfg(feature = "native-chat-test-hooks")]
+            if std::env::var_os("MEWTUAL_DISCOVERY_TRACE").is_some() {
+                eprintln!("joined preparation refused end={} scope={} ui={} work={:?} caller_cancelled={}",
+                    self.end.is_some(), self.scope.is_open(), self.command.ui.is_current_cached(),
+                    self.work.as_ref().map(|work| work.is_live_cached()), negative.is_cancelled());
+            }
             return Err(refused());
         }
         Ok(())
@@ -522,7 +528,7 @@ pub(super) struct MountedNode<R: CryptoRngCore> {
     registration: Option<Arc<JoinedRegistrationDependency>>,
     recovered: Option<NativeTextJoinedRegistrationData>,
     selection: Option<NativeTextJoinedRowSelection>,
-    founder_contact: OnceLock<PeerId>,
+    founder_contact: Arc<OnceLock<PeerId>>,
     // One paid ciphertext continuation on this same parked A1 outcome.
     // It cannot supply a host, dial, Source or native registration proof.
     founder_route: Option<crate::store::persistence::v2_founder_route::FounderRouteWrite>,
@@ -581,7 +587,7 @@ impl<R: CryptoRngCore> NativeTextSources<catcoms_net::MeshService, R> {
             registration: None,
             recovered: Some(receipt),
             selection: None,
-            founder_contact: founder.map(OnceLock::from).unwrap_or_default(),
+            founder_contact: Arc::new(founder.map(OnceLock::from).unwrap_or_default()),
             founder_route: None,
             _payment: payment,
         });
@@ -670,7 +676,7 @@ impl<R: CryptoRngCore> NativeTextJoinedInstallation<R> {
                     registration: None,
                     recovered: None,
                     selection: None,
-                    founder_contact: OnceLock::from(self.exchange.target),
+                    founder_contact: Arc::new(OnceLock::from(self.exchange.target)),
                     founder_route: None,
                     _payment: payment.take().unwrap(),
                 });
@@ -1040,6 +1046,19 @@ impl NativeTextJoinedRowSelection {
 
     /// Bounded candidates for the automatic history worker. Each exchange
     /// independently verifies current admission and the actual live connection.
+    /// Connected candidates only. The checked query separately authenticates
+    /// that the granted admission still controls this exact connection.
+    pub fn copy_holders(&self) -> Option<Vec<crate::store::NativeTextCopyHolder>> {
+        if !self.is_current_cached() {
+            return Some(Vec::new());
+        }
+        self.original
+            .passive_history_peers
+            .try_lock()
+            .ok()
+            .map(|table| table.copy_holders())
+    }
+
     pub fn history_peer_candidates(&self) -> Option<Vec<PeerId>> {
         if !self.is_current_cached() {
             return Some(Vec::new());
@@ -1557,6 +1576,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 end,
                 maximum,
             },
+            negative,
+            rng,
+        )
+    }
+
+    /// Read the latest bounded page from the same mounted history as a range read.
+    pub fn prepare_member_history_tail(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        maximum: usize,
+        negative: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextMemberHistoryPage, V2MemberSaveRefusal> {
+        self.prepare_history(
+            selection,
+            MemberHistoryRead::Latest { maximum },
             negative,
             rng,
         )

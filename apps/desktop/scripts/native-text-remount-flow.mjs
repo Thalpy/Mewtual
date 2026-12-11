@@ -28,19 +28,25 @@ export const nativeTextRemountFlowExpression=String.raw`(async()=>{
     await replaceNativeFixtureApp();
     if(window.__TAURI_INTERNALS__.invoke!==spy)throw new Error('remount replaced the shared IPC fixture');
     await wait(()=>document.documentElement.dataset.visualReady==='chat'&&document.querySelector('.native-saved-chat textarea'),'new App ready on unchanged native session');
-    await wait(()=>!document.querySelector('.native-saved-chat header button').disabled,'new App exact retry finished');
+    await wait(()=>document.querySelector('form[aria-label="Compose message"]')?.getAttribute('aria-busy')==='false','new App exact retry finished');
     const composer=document.querySelector('.native-saved-chat textarea');input(composer,'New view draft survives');
     const currentTimers=[...timers.values()].filter(timer=>timer.delay===250);if(!currentTimers.length)throw new Error('new debounce missing');currentTimers.forEach(timer=>timer.callback());
     try{await wait(()=>latestSaved?.drafts?.['1:1']==='New view draft survives','new draft sealed');}
     catch(error){throw new Error(error.message+' '+JSON.stringify({latestSaved,writes,token,snapshot:await base('get_ui_state',{})}));}
     document.querySelector('.native-saved-chat form').dispatchEvent(new Event('submit',{bubbles:true,cancelable:true}));
     await wait(()=>releaseNew!==null,'new component intent sealed before held response');
+    if (latestSaved?.drafts?.['1:1'] !== '' || !latestSaved.nativeTextIntents?.[newToken]) {
+      throw new Error('submitted draft and its exact retry were not committed together');
+    }
+    input(composer,'Still writing in the new view');
+    [...timers.values()].filter(timer=>timer.delay===250).forEach(timer=>timer.callback());
+    await wait(()=>latestSaved?.drafts?.['1:1']==='Still writing in the new view','independent unsent draft sealed');
     const before=await base('get_ui_state',{}),count=writes;
     release();debounce();
     // Drain actual promise continuations, rather than wait for an arbitrary timer.
     for(let i=0;i<30;i++)await Promise.resolve();
     const after=await base('get_ui_state',{}),state=JSON.parse(after);
     return{warmSession:forbidden.length===0,oldCleanupDidNotSeal:writes===count,journalUnchanged:after===before,
-      newDraftRetained:state.drafts?.['1:1']==='New view draft survives',newIntentRetained:!!state.nativeTextIntents?.[newToken]};
+      newDraftRetained:state.drafts?.['1:1']==='Still writing in the new view',newIntentRetained:!!state.nativeTextIntents?.[newToken]};
   }finally{window.setTimeout=actualSet;window.clearTimeout=actualClear;window.__TAURI_INTERNALS__.invoke=base;}
 })()`;

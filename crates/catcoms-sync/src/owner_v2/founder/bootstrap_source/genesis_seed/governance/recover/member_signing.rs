@@ -11,6 +11,48 @@ use catcoms_rt::{
 };
 
 impl PreparedV2FounderRecoveredAdd {
+    pub fn save_workspace_wiki(
+        &self,
+        bootstrap: &OpenedBootstrapSourceData,
+        verifier: &V2GeneralPrefixVerifier,
+        doc: Option<&mut catcoms_replication::EncryptedDoc>,
+        edit: crate::workspace_wiki::WorkspaceEdit<'_>,
+        keys: crate::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::workspace_wiki::WikiSaveResult, SyncError> {
+        self.bound_member(verifier)?;
+        if self.pending.is_some()
+            || self.removal.is_some()
+            || !self
+                .native_origin
+                .as_ref()
+                .is_some_and(|bound| bound.same_original(keys.0))
+        {
+            return Err(unavailable());
+        }
+        let file_key = if matches!(edit, crate::workspace_wiki::WorkspaceEdit::FileOperation(_)) {
+            if bootstrap.source_id_data() != self.source {
+                return Err(unavailable());
+            }
+            let original = bootstrap.view_data();
+            Some(s0::fields(original.snapshot, original.context.spec_data())?.file_wrap_key)
+        } else {
+            None
+        };
+        edit.apply(
+            doc,
+            (
+                &self.device,
+                &self.group,
+                verifier.replay_data().profile().id().as_bytes(),
+            ),
+            file_key,
+            None,
+            Some(verifier.replay_data()),
+            keys,
+            rng,
+        )
+    }
     pub fn selected_member_admission(
         &self,
         verifier: &V2GeneralPrefixVerifier,

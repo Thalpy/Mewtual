@@ -1953,6 +1953,20 @@ impl SourceWork {
         driver.governed_roster_native(self.physical.current()?, keys, negative)
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn save_workspace_page<
+        T: catcoms_rt::MeshTransport,
+        R: catcoms_rt::CryptoRngCore,
+    >(
+        &self,
+        driver: &mut crate::store::PreparedFreshV2TextFounder<T, R>,
+        request: crate::store::persistence::workspace_wiki::WikiRequest<'_>,
+        keys: &crate::store::critical_namespaces::archive_bootstrap::founder::NativeFounderKeys,
+        entry: catcoms_sync::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+    ) -> Result<crate::store::NativeWikiReply, AppError> {
+        driver.save_workspace_page(self.physical.current()?, request, keys, entry, rng)
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store::critical_namespaces::native_registry) fn current_for_governed_add_test(
         &self,
