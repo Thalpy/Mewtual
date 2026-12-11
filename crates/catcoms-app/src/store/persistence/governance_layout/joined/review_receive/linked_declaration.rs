@@ -21,8 +21,16 @@ use crate::store::persistence::v2_member_outbox::fs::{
 pub(super) const SCRATCH_NAME: &str = "chat-critical-namespaces.review-receiver.linked-claim";
 
 #[cfg(feature = "native-chat-test-hooks")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeCut {
+    Claim,
+    Stage,
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
 thread_local! {
-    static INTERRUPT_STAGE_FOR_TEST: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static NATIVE_CUT_FOR_TEST: std::cell::Cell<Option<NativeCut>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// Interrupt one synchronous native fixture on its own thread, after the
@@ -31,17 +39,39 @@ thread_local! {
 pub(in crate::store) fn with_linked_review_stage_fault_for_test<T>(
     run: impl FnOnce() -> T,
 ) -> (T, bool) {
+    with_native_cut(NativeCut::Stage, run)
+}
+
+/// Stop at the covered older-reader fence, before creating any receiver output.
+#[cfg(feature = "native-chat-test-hooks")]
+pub(in crate::store) fn with_linked_review_claim_fault_for_test<T>(
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    with_native_cut(NativeCut::Claim, run)
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+fn with_native_cut<T>(cut: NativeCut, run: impl FnOnce() -> T) -> (T, bool) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
-            INTERRUPT_STAGE_FOR_TEST.set(false);
+            NATIVE_CUT_FOR_TEST.set(None);
         }
     }
-    assert!(!INTERRUPT_STAGE_FOR_TEST.get());
-    INTERRUPT_STAGE_FOR_TEST.set(true);
+    assert!(NATIVE_CUT_FOR_TEST.get().is_none());
+    NATIVE_CUT_FOR_TEST.set(Some(cut));
     let _reset = Reset;
     let result = run();
-    (result, !INTERRUPT_STAGE_FOR_TEST.get())
+    (result, NATIVE_CUT_FOR_TEST.get().is_none())
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+fn interrupt_native_fixture(cut: NativeCut) -> Result<(), AppError> {
+    if NATIVE_CUT_FOR_TEST.get() == Some(cut) {
+        NATIVE_CUT_FOR_TEST.set(None);
+        return Err(AppError::Io("injected linked review native cut".into()));
+    }
+    Ok(())
 }
 
 use super::super::pending::welcome::member_add::{HeldLinkedRole, LinkedMembershipInventory};
@@ -439,6 +469,8 @@ fn finish_output(
     keep_claim()?;
     #[cfg(test)]
     super::fault::cut(ReceiverFault::LinkedClaim)?;
+    #[cfg(feature = "native-chat-test-hooks")]
+    interrupt_native_fixture(NativeCut::Claim)?;
     let require_output_cut = || {
         require_original(&parent, current_id)?;
         keep_claim()?;
@@ -508,11 +540,7 @@ fn finish_output(
         #[cfg(test)]
         super::fault::cut(ReceiverFault::LinkedStage)?;
         #[cfg(feature = "native-chat-test-hooks")]
-        if INTERRUPT_STAGE_FOR_TEST.replace(false) {
-            return Err(AppError::Io(
-                "injected linked review Stage interruption".into(),
-            ));
-        }
+        interrupt_native_fixture(NativeCut::Stage)?;
         require_original(&parent, current_id)?;
         required_outputs()?;
         keep_claim()?;

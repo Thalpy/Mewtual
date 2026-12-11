@@ -6,6 +6,7 @@ use tauri::test::MockRuntime;
 use tokio::sync::{oneshot, Notify};
 
 mod chat_bubbles;
+mod linked_rejoin_predecessor;
 
 const SECRET: &str = "native text fixture secret";
 const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
@@ -3497,6 +3498,7 @@ enum MembershipAfterRemove {
     RejoinLinked,
     RejoinLinkedStage,
     RejoinLinkedAfterAdd,
+    RejoinLinkedPredecessor,
     RejoinRouted,
 }
 
@@ -3504,7 +3506,10 @@ impl MembershipAfterRemove {
     fn linked_review(self) -> bool {
         matches!(
             self,
-            Self::RejoinLinked | Self::RejoinLinkedStage | Self::RejoinLinkedAfterAdd
+            Self::RejoinLinked
+                | Self::RejoinLinkedStage
+                | Self::RejoinLinkedAfterAdd
+                | Self::RejoinLinkedPredecessor
         )
     }
 
@@ -4677,7 +4682,11 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
         }
         (member, window, queue)
     };
-    let member_path = root.path().join("member");
+    let member_path = if scenario == MembershipAfterRemove::RejoinLinkedPredecessor {
+        linked_rejoin_predecessor::fixture_root().join("ordinary")
+    } else {
+        root.path().join("member")
+    };
     let (member, window, member_queue) = member_app(member_path.clone());
     unlock_current(&founder, &main, &founder_queue).await;
     unlock_current(&member, &window, &member_queue).await;
@@ -5985,6 +5994,17 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                         std::fs::write(&catalog, &bytes).unwrap();
                         for (role, saved) in roles.iter().zip(&parked) {
                             std::fs::rename(saved, role).unwrap();
+                        }
+                        // The predecessor gate needs the fully retired, direct A2 before any
+                        // linked review write. It stages the three boundaries in separate copies.
+                        if scenario == MembershipAfterRemove::RejoinLinkedPredecessor {
+                            wait_for_original_vault().await;
+                            linked_rejoin_predecessor::export(
+                                &member_path,
+                                &caller,
+                                expected.row.id,
+                            );
+                            return;
                         }
                         let intervening = if scenario == MembershipAfterRemove::RejoinLinkedAfterAdd
                         {
