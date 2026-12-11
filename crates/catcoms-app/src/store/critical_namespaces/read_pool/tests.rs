@@ -233,3 +233,17 @@ fn two_physical_vault_readers_using_configured_open_clones_share_the_original_li
     drop(actual_source);
     assert_eq!(used(&pool), 0);
 }
+
+#[test]
+fn retained_file_buffer_stays_charged_through_a_parked_install() {
+    let pool = CriticalCatalogReadPool::new(100).unwrap();
+    let original = pool.try_reserve(95).unwrap();
+    let install = original.retain_bytes(72).unwrap();
+    assert_eq!(pool.charged_for_test(), 72);
+    assert!(pool.try_reserve(29).is_err());
+    let unrelated = CriticalCatalogReadPool::new(100).unwrap();
+    assert!(install.validate(&unrelated, 72).is_err());
+    install.validate(&pool, 72).unwrap();
+    drop(install);
+    assert_eq!(pool.charged_for_test(), 0);
+}

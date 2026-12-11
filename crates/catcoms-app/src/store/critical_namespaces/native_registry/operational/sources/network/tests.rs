@@ -5,6 +5,8 @@ use super::*;
 use catcoms_rt::Clock;
 
 mod compatibility;
+#[cfg(any(windows, target_os = "linux"))]
+mod review_storage;
 
 #[cfg(any(windows, target_os = "linux"))]
 #[tokio::test]
@@ -1230,6 +1232,21 @@ fn native_sources_covered_pending_writes_exact_frozen_record_and_never_installs_
     assert!(retry.loan.body.as_ref().unwrap().driver.is_none());
     assert!(retry.loan.body.as_ref().unwrap().transport.is_none());
     retry.cover_pending_network().unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), original.as_slice());
+
+    // Pending reserves the only cold-recoverable original, before the
+    // founder or its review journal exists.
+    let index = dir.path().join("chat-owner-v2/native-registry.bin");
+    let selected = std::fs::read(&index).unwrap();
+    let second =
+        || owner.prepare_creation(command(&vault, &budget), request(2, "Second"), inputs());
+    second().unwrap().prepare_device().unwrap();
+    second().unwrap().prepare_network().unwrap();
+    assert_eq!(
+        second().unwrap().cover_pending_network(),
+        Err(NativeTextCreationRefusal::FounderAlreadyExists)
+    );
+    assert_eq!(std::fs::read(index).unwrap(), selected);
     assert_eq!(std::fs::read(file).unwrap(), original.as_slice());
 }
 

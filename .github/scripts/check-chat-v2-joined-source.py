@@ -12,11 +12,12 @@ import re
 import sys
 
 REPO = Path(__file__).resolve().parents[2]
-REGISTRY_NORMAL_COUNT = 383
+REGISTRY_NORMAL_COUNT = 463
 COHORTS = (
     ("core-read-accessors", "catcoms-replication", "v2_general::tests::read_accessors", 3),
     ("joined-facts", "catcoms-sync", "owner_v2::joined_source::tests", 4),
     ("joined-fence", "catcoms-sync", "owner_v2::joined_fence::tests", 19),
+    ("member-history-wire", "catcoms-sync", "owner_v2::member_dependencies::history::tests", 2),
     # The eleven operation cases include both new V1 exclusion tests and the genuine
     # preexisting success controls, so they are not counted/run again as a separate cohort.
     ("owner-operations", "catcoms-sync", "owner_evidence::initial_tail::operation::tests", 11),
@@ -40,7 +41,7 @@ COHORTS = (
     # Includes original physical custody and actual private native founder/SDK
     # production. Synthetic UI captures still prove no checked Tauri caller,
     # installed backend, joined source or operational cold SDK restore.
-    # The compiled inventory also includes six explicit compatibility
+    # The compiled inventory also includes ten explicit compatibility
     # fixture producers, which are never counted as normal tests.
     ("native-registry-physical", "catcoms-app", "critical_namespaces::native_registry::", REGISTRY_NORMAL_COUNT),
     ("current-cached-mount", "catcoms-app", "current_cached_mount_check_never_constructs_a_revocation_observer", 1),
@@ -55,15 +56,25 @@ COHORTS = (
 
 
 # These are artifact producers, not skipped acceptance regressions. Their real
-# executions remain mandatory in the index3, Native4 and joined-pin gates.
+# executions remain mandatory in the index3, Native4, joined-pin and archive
+# predecessor gates.
 # The broad normal cohort must stay zero-ignored.
 FIXTURE_PREFIX = "store::critical_namespaces::native_registry::lifecycle::cell::tests::compatibility::"
+GOVERNANCE_FIXTURE_PREFIX = (
+    "store::critical_namespaces::native_registry::operational::facade::upgrade::governance_tests::"
+)
 FIXTURE_TESTS = tuple(FIXTURE_PREFIX + suffix for suffix in (
     "generate_native3_fixtures", "verify_native3_predecessor_fixtures",
 )) + tuple("store::critical_namespaces::native_registry::operational::sources::network::tests::compatibility::" + suffix
            for suffix in ("generate_native4_fixtures", "verify_native4_predecessor_fixtures")
-           ) + tuple("store::critical_namespaces::native_registry::operational::facade::upgrade::governance_tests::" + suffix
-                     for suffix in ("joined_pin_write_predecessor_fixtures", "joined_pin_verify_predecessor_fixtures"))
+           ) + tuple(GOVERNANCE_FIXTURE_PREFIX + suffix for suffix in (
+    "joined_pin_write_predecessor_fixtures",
+    "joined_pin_verify_predecessor_fixtures",
+    "generate_indexed_history_predecessor_fixtures",
+    "recover_indexed_history_predecessor_fixtures",
+    "ranges::predecessor::generate",
+    "ranges::predecessor::recover",
+))
 # The shared runner retains at most two matches PER pattern. Use one pattern
 # per skip string so an extra matching name always becomes a rejected second
 # match, even when a different ordinary test vanished and total count is equal.
@@ -73,18 +84,26 @@ INVENTORY_COUNT = re.compile(r"^(\d+) tests, (\d+) benchmarks$")
 INVENTORY_NAME = re.compile(r"^([A-Za-z0-9_:]{1,512}): test$")
 REGISTRY_PREFIX = "store::critical_namespaces::native_registry::"
 # The Windows lane continuously passed cases but exceeded the original batch
-# batch deadline. Keep that same1800s bound for each smaller module partition;
+# deadline. Keep the same 1,800-second bound for each smaller partition;
 # actual --list sets below prove no omission, overlap or selector broadening.
+SOURCES = "operational::sources::"
+INVITES = SOURCES + "member::tests::invite::"
 REGISTRY_PARTITIONS = (
     ("capability", "capability::", (), 2),
     ("data", "data::", (), 11),
-    ("lifecycle", "lifecycle::", (), 69),
+    ("lifecycle", "lifecycle::", (), 82),
     ("preparation", "preparation::", (), 39),
     ("operational-cell", "operational::cell::", (), 49),
-    ("operational-facade", "operational::facade::", (), 34),
-    ("operational-sources", "operational::sources::", (), 107),
+    ("operational-facade", "operational::facade::", (), 50),
+    ("sources-joined", SOURCES + "join::", (), 11),
+    ("sources-network", SOURCES + "network::", (), 24),
+    ("sources-mounted-invites", INVITES + "mounted_", (), 24),
+    ("sources-native-invites", INVITES + "native_runtime_invite_", (), 18),
+    ("sources-other-invites", INVITES, (INVITES + "mounted_", INVITES + "native_runtime_invite_"), 5),
+    ("sources-other-member", SOURCES + "member::", (INVITES,), 20),
+    ("sources-rest", SOURCES, (SOURCES + "join::", SOURCES + "network::", SOURCES + "member::"), 46),
     ("operational-rest", "operational::", (
-        "operational::cell::", "operational::facade::", "operational::sources::"), 72),
+        "operational::cell::", "operational::facade::", "operational::sources::"), 82),
 )
 
 

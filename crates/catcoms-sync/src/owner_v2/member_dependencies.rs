@@ -1,6 +1,16 @@
 //! One exact dependency request under the current group channel exporter.
 //! The connected route is bound into the request. Neither a request nor a
 //! response grants a current view, historical acceptance, or global absence.
+pub(super) mod archive_history;
+mod archive_relay;
+pub(super) mod author_copy;
+pub(super) mod discovery;
+pub(super) mod file_page;
+pub(super) mod history;
+pub(super) mod removed_review;
+pub(super) mod review_delivery;
+pub(super) mod studio_page;
+
 catcoms_rt::redacted_debug! {
     V2FounderMemberDependencyAccess<'_>;
     PreparedV2MemberDependencyRequest;
@@ -18,6 +28,7 @@ use catcoms_crypto::{seal, unseal, SealedBlob};
 use catcoms_mls::{MlsDevice, ServerGroup};
 use catcoms_replication::chat::{
     owner_facts::OwnerFactId, ActionId, SignedAction, V2AuthenticatedAdmission,
+    V2GeneralPrefixVerifier,
 };
 use catcoms_rt::{CryptoRngCore, PeerId};
 use catcoms_wire::{Decoder, Encoder, WireError};
@@ -28,6 +39,15 @@ const REPLY_TAG: &[u8] = b"mewtual/chat/member-dependency-reply/v2\0";
 const REQUEST_KEY: &str = "mewtual/chat/member-dependency-request-key/v2";
 const REPLY_KEY: &str = "mewtual/chat/member-dependency-reply-key/v2";
 const EXACT_REQUEST: &str = "mewtual/chat/member-dependency-request-id/v2";
+const ARCHIVE_REQUEST_TAG: &[u8] = b"mewtual/chat/member-archive-fetch/v2\0";
+const ARCHIVE_REPLY_TAG: &[u8] = b"mewtual/chat/member-archive-answer/v2\0";
+const ARCHIVE_REQUEST_KEY: &str = "mewtual/chat/member-archive-fetch-key/v2";
+const ARCHIVE_REPLY_KEY: &str = "mewtual/chat/member-archive-answer-key/v2";
+const COPY_REQUEST_TAG: &[u8] = b"mewtual/chat/author-copy/v2\0";
+const COPY_REPLY_TAG: &[u8] = b"mewtual/chat/author-copy-answer/v2\0";
+const COPY_REQUEST_KEY: &str = "mewtual/chat/author-copy-request-key/v2";
+const COPY_REPLY_KEY: &str = "mewtual/chat/author-copy-reply-key/v2";
+const COPY_EXACT: &str = "mewtual/chat/author-copy-exact/v2";
 const VERSION: u16 = 1;
 const OVERHEAD: usize = 4 + 2 + 4 + 24 + 4 + 16;
 const REQUEST_BODY: usize = 3 * 36;
@@ -38,6 +58,43 @@ const _: () =
     assert!(MAX_V2_DEPENDENCY_REQUEST_BYTES < catcoms_rt::CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES);
 const _: () =
     assert!(MAX_V2_DEPENDENCY_REPLY_BYTES <= catcoms_rt::CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES);
+const _: () = assert!(ARCHIVE_REQUEST_TAG.len() <= REQUEST_TAG.len());
+const _: () = assert!(
+    ARCHIVE_REPLY_TAG.len() + OVERHEAD + 4 + archive_relay::MAX_PADDED_BYTES
+        <= MAX_V2_DEPENDENCY_REPLY_BYTES
+);
+
+#[derive(Clone, Copy)]
+enum DependencyPurpose {
+    OwnOriginal,
+    ArchiveRelay,
+    AuthorCopy,
+}
+
+impl DependencyPurpose {
+    fn request(self) -> (&'static [u8], &'static str) {
+        match self {
+            Self::OwnOriginal => (REQUEST_TAG, REQUEST_KEY),
+            Self::ArchiveRelay => (ARCHIVE_REQUEST_TAG, ARCHIVE_REQUEST_KEY),
+            Self::AuthorCopy => (COPY_REQUEST_TAG, COPY_REQUEST_KEY),
+        }
+    }
+
+    fn exact(self, wire: &[u8]) -> [u8; 32] {
+        match self {
+            Self::AuthorCopy => blake3::derive_key(COPY_EXACT, wire),
+            Self::ArchiveRelay | Self::OwnOriginal => request_id(wire),
+        }
+    }
+
+    fn reply(self) -> (&'static [u8], &'static str) {
+        match self {
+            Self::OwnOriginal => (REPLY_TAG, REPLY_KEY),
+            Self::ArchiveRelay => (ARCHIVE_REPLY_TAG, ARCHIVE_REPLY_KEY),
+            Self::AuthorCopy => (COPY_REPLY_TAG, COPY_REPLY_KEY),
+        }
+    }
+}
 
 /// The ordered, already authenticated connection endpoints expected by the
 /// current source. A peer ID here is routing data, not a member signer.
@@ -56,6 +113,7 @@ pub struct V2FounderMemberDependencyAccess<'a> {
     pub(super) member: &'a V2AuthenticatedAdmission,
     pub(super) local: PeerId,
     pub(super) observation: V2MemberPublicationObservation,
+    pub(super) native: Option<&'a catcoms_rt::NativeChatSourceObservation>,
 }
 
 impl V2FounderMemberDependencyAccess<'_> {
@@ -92,7 +150,10 @@ impl V2FounderMemberDependencyAccess<'_> {
         request: &PreparedV2MemberDependencyRequest,
         wire: &[u8],
     ) -> Result<Option<SelectedV2MemberEnvelope>, SyncError> {
-        if route.requester != self.local || !self.observation.is_current_cached() {
+        if route.requester != self.local
+            || !request.is_own_original()
+            || !self.observation.is_current_cached()
+        {
             return Err(SyncError::JoinRejected);
         }
         let opened = request.open_reply(self.group, self.device, &self.scope, route, wire)?;
@@ -105,6 +166,71 @@ impl V2FounderMemberDependencyAccess<'_> {
             recipient_id: self.member.admission_data().admission_id(),
             observation: self.observation,
         }))
+    }
+
+    /// Prepare an exact archive request to a discovered current holder.
+    /// The host checks the selected page or missing signed dependency, and
+    /// the holder independently enforces its ordinary contact approval.
+    pub fn prepare_archive_original(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedV2MemberDependencyRequest, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        PreparedV2MemberDependencyRequest::prepare_archive_relay(
+            self.group,
+            self.device,
+            self.scope,
+            route,
+            action,
+            rng,
+        )
+    }
+
+    /// Return the exact signed original only for a verified live author,
+    /// independently of the existing turn's authenticated archive holder.
+    pub fn open_archive_original(
+        self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+        request: &PreparedV2MemberDependencyRequest,
+        wire: &[u8],
+    ) -> Result<Option<SelectedV2MemberEnvelope>, SyncError> {
+        let route = self.archive_route(verifier, holder)?;
+        if !request.is_archive_relay() {
+            return Err(SyncError::JoinRejected);
+        }
+        let opened = request.open_reply(self.group, self.device, &self.scope, route, wire)?;
+        if let Some(original) = &opened {
+            require_live_relay_author(verifier, original.admission_data(), original.action_data())?;
+        }
+        if !self.observation.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(opened.map(|opened| SelectedV2MemberEnvelope {
+            opened,
+            recipient: self.member.clone(),
+            recipient_id: self.member.admission_data().admission_id(),
+            observation: self.observation,
+        }))
+    }
+
+    fn archive_route(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        holder: &discovery::DiscoveredV2Member,
+    ) -> Result<V2MemberDependencyRoute, SyncError> {
+        let founder = self.discovery_founder(verifier)?;
+        holder.require_recipient(verifier, (founder, self.local))?;
+        if holder.admission_data() == founder {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(V2MemberDependencyRoute {
+            requester: self.local,
+            provider: holder.peer_data(),
+        })
     }
 
     pub fn route_data(&self, requester: PeerId) -> V2MemberDependencyRoute {
@@ -143,6 +269,7 @@ impl V2FounderMemberDependencyAccess<'_> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Vec<u8>, SyncError> {
         if route.provider != self.local
+            || !request.is_own_original()
             || !self.observation.is_current_cached()
             || saved.is_some_and(|(admission, _)| {
                 admission != self.member.admission_data().admission_id()
@@ -162,7 +289,22 @@ impl V2FounderMemberDependencyAccess<'_> {
     }
 }
 
+pub(crate) fn require_live_relay_author(
+    verifier: &V2GeneralPrefixVerifier,
+    admission: OwnerFactId,
+    action: &SignedAction,
+) -> Result<(), SyncError> {
+    verifier
+        .observe_live_member(admission)
+        .map_err(|_| SyncError::JoinRejected)?;
+    verifier
+        .admission(admission)
+        .and_then(|author| author.admission_data().matches_action_delegation(action))
+        .map_err(|_| SyncError::JoinRejected)
+}
+
 struct RequestBinding {
+    purpose: DependencyPurpose,
     scope: V2MemberEnvelopeScopeData,
     route: V2MemberDependencyRoute,
     action: ActionId,
@@ -184,20 +326,61 @@ impl PreparedV2MemberDependencyRequest {
         action: ActionId,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Self, SyncError> {
+        Self::prepare_for(
+            group,
+            device,
+            scope,
+            route,
+            action,
+            DependencyPurpose::OwnOriginal,
+            rng,
+        )
+    }
+
+    pub(crate) fn prepare_archive_relay(
+        group: &ServerGroup,
+        device: &MlsDevice,
+        scope: V2MemberEnvelopeScopeData,
+        route: V2MemberDependencyRoute,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Self, SyncError> {
+        Self::prepare_for(
+            group,
+            device,
+            scope,
+            route,
+            action,
+            DependencyPurpose::ArchiveRelay,
+            rng,
+        )
+    }
+
+    fn prepare_for(
+        group: &ServerGroup,
+        device: &MlsDevice,
+        scope: V2MemberEnvelopeScopeData,
+        route: V2MemberDependencyRoute,
+        action: ActionId,
+        purpose: DependencyPurpose,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Self, SyncError> {
         require_route(route)?;
-        let key = member_exporter_key(group, device, &scope, REQUEST_KEY)?;
+        let (tag, domain) = purpose.request();
+        let key = member_exporter_key(group, device, &scope, domain)?;
         let mut body = Encoder::with_capacity(REQUEST_BODY);
         data(body.put_bytes(route.requester.as_bytes()))?;
         data(body.put_bytes(route.provider.as_bytes()))?;
         data(body.put_bytes(action.as_bytes()))?;
         let plain = Zeroizing::new(body.finish());
-        let wire = seal_frame(&key, REQUEST_TAG, &plain, rng)?;
+        let wire = seal_frame(&key, tag, &plain, rng)?;
         Ok(Self {
             binding: RequestBinding {
+                purpose,
                 scope,
                 route,
                 action,
-                exact: request_id(&wire),
+                exact: purpose.exact(&wire),
             },
             wire,
         })
@@ -205,6 +388,14 @@ impl PreparedV2MemberDependencyRequest {
 
     pub fn wire_data(&self) -> &[u8] {
         &self.wire
+    }
+
+    pub(crate) fn is_own_original(&self) -> bool {
+        matches!(self.binding.purpose, DependencyPurpose::OwnOriginal)
+    }
+
+    pub(crate) fn is_archive_relay(&self) -> bool {
+        matches!(self.binding.purpose, DependencyPurpose::ArchiveRelay)
     }
 
     /// Authenticate receipt under the same actual selected scope and original
@@ -218,7 +409,11 @@ impl PreparedV2MemberDependencyRequest {
         wire: &[u8],
     ) -> Result<Option<OpenedV2MemberEnvelopeData>, SyncError> {
         self.binding.require_selected(current, route)?;
-        let sealed = parse_frame(wire, REPLY_TAG, MAX_V2_DEPENDENCY_REPLY_BYTES)?;
+        let sealed = parse_frame(
+            wire,
+            self.binding.purpose.reply().0,
+            MAX_V2_DEPENDENCY_REPLY_BYTES,
+        )?;
         let key = self.binding.reply_key(group, device)?;
         let plain = open_frame(&key, sealed)?;
         let mut body = Decoder::new(&plain);
@@ -227,7 +422,14 @@ impl PreparedV2MemberDependencyRequest {
         if envelope.is_empty() {
             return Ok(None);
         }
-        let opened = open_v2_member_envelope_data(group, device, current, envelope)?;
+        let opened = match self.binding.purpose {
+            DependencyPurpose::OwnOriginal => {
+                open_v2_member_envelope_data(group, device, current, envelope)?
+            }
+            DependencyPurpose::ArchiveRelay | DependencyPurpose::AuthorCopy => {
+                archive_relay::open_original(current, envelope)?
+            }
+        };
         if opened.action_data().id() != self.binding.action {
             return Err(SyncError::Malformed);
         }
@@ -241,6 +443,15 @@ impl PreparedV2MemberDependencyRequest {
 pub struct OpenedV2MemberDependencyRequest(RequestBinding);
 
 impl OpenedV2MemberDependencyRequest {
+    /// Public dispatch hint only. The selected channel and route still have
+    /// to authenticate the request before the holder reads its archive.
+    pub fn recognizes_archive_relay(wire: &[u8]) -> bool {
+        wire.len() <= MAX_V2_DEPENDENCY_REQUEST_BYTES
+            && Decoder::new(wire)
+                .get_bytes()
+                .is_ok_and(|tag| tag == ARCHIVE_REQUEST_TAG)
+    }
+
     pub fn open(
         group: &ServerGroup,
         device: &MlsDevice,
@@ -248,9 +459,45 @@ impl OpenedV2MemberDependencyRequest {
         route: V2MemberDependencyRoute,
         wire: &[u8],
     ) -> Result<Self, SyncError> {
+        Self::open_for(
+            group,
+            device,
+            scope,
+            route,
+            wire,
+            DependencyPurpose::OwnOriginal,
+        )
+    }
+
+    pub(crate) fn open_archive_relay(
+        group: &ServerGroup,
+        device: &MlsDevice,
+        scope: V2MemberEnvelopeScopeData,
+        route: V2MemberDependencyRoute,
+        wire: &[u8],
+    ) -> Result<Self, SyncError> {
+        Self::open_for(
+            group,
+            device,
+            scope,
+            route,
+            wire,
+            DependencyPurpose::ArchiveRelay,
+        )
+    }
+
+    fn open_for(
+        group: &ServerGroup,
+        device: &MlsDevice,
+        scope: V2MemberEnvelopeScopeData,
+        route: V2MemberDependencyRoute,
+        wire: &[u8],
+        purpose: DependencyPurpose,
+    ) -> Result<Self, SyncError> {
         require_route(route)?;
-        let sealed = parse_frame(wire, REQUEST_TAG, MAX_V2_DEPENDENCY_REQUEST_BYTES)?;
-        let key = member_exporter_key(group, device, &scope, REQUEST_KEY)?;
+        let (tag, domain) = purpose.request();
+        let sealed = parse_frame(wire, tag, MAX_V2_DEPENDENCY_REQUEST_BYTES)?;
+        let key = member_exporter_key(group, device, &scope, domain)?;
         let plain = open_frame(&key, sealed)?;
         if plain.len() != REQUEST_BODY {
             return Err(SyncError::Malformed);
@@ -268,15 +515,24 @@ impl OpenedV2MemberDependencyRequest {
         );
         data(body.finish())?;
         Ok(Self(RequestBinding {
+            purpose,
             scope,
             route,
             action,
-            exact: request_id(wire),
+            exact: purpose.exact(wire),
         }))
     }
 
     pub fn action_id_data(&self) -> ActionId {
         self.0.action
+    }
+
+    pub(crate) fn is_own_original(&self) -> bool {
+        matches!(self.0.purpose, DependencyPurpose::OwnOriginal)
+    }
+
+    pub(crate) fn is_archive_relay(&self) -> bool {
+        matches!(self.0.purpose, DependencyPurpose::ArchiveRelay)
     }
 
     /// Build a bounded answer for this exact request. The caller supplies the
@@ -290,8 +546,10 @@ impl OpenedV2MemberDependencyRequest {
         saved: Option<(OwnerFactId, &[u8])>,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Vec<u8>, SyncError> {
+        if !self.is_own_original() {
+            return Err(SyncError::Malformed);
+        }
         self.0.require_selected(current, route)?;
-        let key = self.0.reply_key(group, device)?;
         let envelope = if let Some((admission, original)) = saved {
             let action = SignedAction::decode(original).map_err(|_| SyncError::Malformed)?;
             if action.id() != self.0.action {
@@ -301,9 +559,51 @@ impl OpenedV2MemberDependencyRequest {
         } else {
             Vec::new()
         };
+        self.seal_payload(group, device, &envelope, rng)
+    }
+
+    pub(crate) fn seal_archive_reply(
+        &self,
+        group: &ServerGroup,
+        device: &MlsDevice,
+        current: &V2MemberEnvelopeScopeData,
+        route: V2MemberDependencyRoute,
+        saved: Option<(OwnerFactId, &[u8])>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Vec<u8>, SyncError> {
+        if !self.is_archive_relay() {
+            return Err(SyncError::Malformed);
+        }
+        self.0.require_selected(current, route)?;
+        let envelope = saved
+            .map(|(admission, original)| {
+                archive_relay::encode_original(current, self.0.action, admission, original)
+            })
+            .transpose()?;
+        self.seal_payload(
+            group,
+            device,
+            envelope.as_deref().map_or(&[], Vec::as_slice),
+            rng,
+        )
+    }
+
+    fn seal_payload(
+        &self,
+        group: &ServerGroup,
+        device: &MlsDevice,
+        envelope: &[u8],
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Vec<u8>, SyncError> {
+        let key = self.0.reply_key(group, device)?;
         let mut body = Encoder::with_capacity(4 + envelope.len());
-        data(body.put_bytes(&envelope))?;
-        seal_frame(&key, REPLY_TAG, &Zeroizing::new(body.finish()), rng)
+        data(body.put_bytes(envelope))?;
+        seal_frame(
+            &key,
+            self.0.purpose.reply().0,
+            &Zeroizing::new(body.finish()),
+            rng,
+        )
     }
 }
 
@@ -324,7 +624,7 @@ impl RequestBinding {
         group: &ServerGroup,
         device: &MlsDevice,
     ) -> Result<Zeroizing<[u8; 32]>, SyncError> {
-        let base = member_exporter_key(group, device, &self.scope, REPLY_KEY)?;
+        let base = member_exporter_key(group, device, &self.scope, self.purpose.reply().1)?;
         Ok(Zeroizing::new(
             *blake3::keyed_hash(&base, &self.exact).as_bytes(),
         ))

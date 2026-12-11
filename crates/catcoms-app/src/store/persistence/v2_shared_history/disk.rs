@@ -18,6 +18,11 @@ use catcoms_storage::{VaultPhysicalWorkLease, VaultSessionGuard};
 use std::fs::File;
 use std::sync::{Arc, Mutex, Weak};
 
+pub(in crate::store::persistence) mod indexed;
+mod relay_index;
+pub(in crate::store) use relay_index::ArchiveRelayEntry;
+pub(in crate::store::persistence) use relay_index::{SharedHistoryRelayIndex, RELAY_INDEX_FEE};
+
 const SELECTOR_TAG: &[u8] = b"catcoms/private-chat-v2-shared-history-selector/v1\0";
 const SELECTOR_KEY: &[u8] = b"chat-v2/shared-history/selector";
 const LOCATOR_KEY: &[u8] = b"chat-v2/shared-history/locator";
@@ -28,7 +33,7 @@ const WAL_TAG: &[u8] = b"catcoms/private-chat-v2-shared-history-wal/v1\0";
 const WAL_NAME: &str = "history.wal";
 const WAL_BYTES: usize = 4 + WAL_TAG.len() + 2 + 4 + SELECTOR_BYTES + 4 + MAX_SHARED_HISTORY_BUNDLE;
 const _: () = assert!(WAL_BYTES <= MAX_FILE);
-const MAX_RECORDS_PER_DIRECTORY: usize = 2048;
+const MAX_RECORDS_PER_DIRECTORY: usize = MAX_SHARED_HISTORY_RECORDS;
 const MAX_ACTIONS_PER_PAGE: usize = 64;
 // Account for the full bounded native inventory, including the offending entry.
 const INVENTORY_FEE: usize = (2 * MAX_RECORDS_PER_DIRECTORY + 2) * 1024;
@@ -94,6 +99,7 @@ pub(in crate::store::persistence) struct SharedHistoryDisk {
     gate: Arc<Mutex<u64>>,
     pool: CriticalCatalogReadPool,
     key_binding: [u8; 32],
+    indexed: Option<indexed::IndexedHeadOwner>,
 }
 
 impl SharedHistoryDisk {
@@ -115,6 +121,7 @@ impl SharedHistoryDisk {
             gate: Arc::new(Mutex::new(0)),
             pool,
             key_binding,
+            indexed: None,
         })
     }
 
@@ -128,7 +135,7 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
     ) -> Result<PreparedSharedHistorySave, AppError> {
-        payment.validate(&self.pool, DISK_FEE)?;
+        payment.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
         let (admission, original) = open_shared_history_bundle(
             &self.scope,
@@ -137,6 +144,22 @@ impl SharedHistoryDisk {
             bundle,
         )?;
         let target = projection_target(original.action(), expected.action);
+        if self.indexed.is_some() {
+            let (wal, indexed) =
+                self.prepare_indexed_save(key, expected, bundle, admission, &original, rng)?;
+            return Ok(PreparedSharedHistorySave {
+                owner: Arc::downgrade(&self.gate),
+                expected,
+                admission,
+                original,
+                wal,
+                attempt: None,
+                indexed,
+                indexed_retiring: false,
+                _lease: session.retain_for_physical_work(),
+                _payment: payment,
+            });
+        }
         let selector = self.seal_selector(key, expected, Some(target), rng)?;
         Ok(PreparedSharedHistorySave {
             owner: Arc::downgrade(&self.gate),
@@ -145,6 +168,8 @@ impl SharedHistoryDisk {
             original,
             wal: encode_wal(&selector, bundle)?,
             attempt: None,
+            indexed: None,
+            indexed_retiring: false,
             _lease: session.retain_for_physical_work(),
             _payment: payment,
         })
@@ -158,13 +183,17 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
     ) -> Result<Option<SelectedHistoryRecord>, AppError> {
-        payment.validate(&self.pool, DISK_FEE)?;
+        payment.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
         let _lease = session.retain_for_physical_work();
         let mut gate = self.gate.try_lock().map_err(|_| refused())?;
         self.directory.require()?;
         advance_revision(&mut gate)?;
-        self.recover_locked(key)
+        if self.indexed.is_some() {
+            self.indexed_recover_locked(key)
+        } else {
+            self.recover_locked(key)
+        }
     }
 
     pub(in crate::store::persistence) fn read(
@@ -174,26 +203,94 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
-        payment.validate(&self.pool, DISK_FEE)?;
+        self.read_inner(key, action, session, payment, false)
+    }
+
+    /// Exact original for local ancestry. It cannot finish a pending write
+    /// or expose a message's projection while a revision is outstanding.
+    pub(in crate::store::persistence) fn read_ancestor(
+        &self,
+        key: &[u8; 32],
+        action: ActionId,
+        session: &VaultSessionGuard,
+        payment: CatalogReadReservation,
+    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        self.read_inner(key, action, session, payment, true)
+    }
+
+    fn read_inner(
+        &self,
+        key: &[u8; 32],
+        action: ActionId,
+        session: &VaultSessionGuard,
+        payment: CatalogReadReservation,
+        local_ancestor: bool,
+    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        payment.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
         let _lease = session.retain_for_physical_work();
-        let _gate = self.gate.try_lock().map_err(|_| refused())?;
+        let _gate = self.gate.try_lock().map_err(|error| match error {
+            // A publication can briefly hold the disk gate outside the mount.
+            std::sync::TryLockError::WouldBlock if local_ancestor => AppError::ChatV2ArchiveBusy,
+            _ => refused(),
+        })?;
         self.directory.require()?;
-        if observe(&self.directory.child(WAL_NAME))? == Presence::Present {
+        if self.indexed.is_some() {
+            let mut pending = self.indexed_pending_action(key)?;
+            if pending
+                .as_ref()
+                .is_some_and(|pending| !local_ancestor || pending.record.action == action)
+            {
+                return Err(refused());
+            }
+            let selected = self.indexed_read_selected_checked(key, action, None, false, || {
+                if let Some(pending) = pending.as_mut() {
+                    pending.require(&self.directory)?;
+                } else {
+                    self.indexed_clean()?;
+                }
+                self.directory.require()
+            })?;
+            return Ok(
+                selected.map(|(_selected, admission, original)| SavedSharedOriginal {
+                    #[cfg(test)]
+                    selected: _selected,
+                    admission,
+                    original,
+                    _payment: payment,
+                }),
+            );
+        }
+        let path = self.directory.child(WAL_NAME);
+        let mut pending = if observe(&path)? == Presence::Present {
+            if !local_ancestor {
+                return Err(refused());
+            }
+            let (file, identity, bytes) = read_bounded_held(&path, WAL_BYTES, false)?;
+            let (selected, _, _) = self.authenticate_wal(key, &bytes)?;
+            if selected.action == action {
+                return Err(refused());
+            }
+            Some(((file, identity), bytes))
+        } else {
+            None
+        };
+        let selected = self.read_selected(key, action)?;
+        if let Some((original, bytes)) = pending.as_mut() {
+            require_exact_held(&path, original, bytes)?;
+        } else if observe(&path)? != Presence::Absent {
             return Err(refused());
         }
-        let Some((_selected, admission, original)) = self.read_selected(key, action)? else {
-            self.directory.require()?;
-            return Ok(None);
-        };
         self.directory.require()?;
-        Ok(Some(SavedSharedOriginal {
-            #[cfg(test)]
-            selected: _selected,
-            admission,
-            original,
-            _payment: payment,
-        }))
+        Ok(
+            selected.map(|(_selected, admission, original)| SavedSharedOriginal {
+                #[cfg(test)]
+                selected: _selected,
+                admission,
+                original,
+                _payment: payment,
+            }),
+        )
     }
 
     pub(in crate::store::persistence) fn require_scope(
@@ -215,13 +312,84 @@ impl SharedHistoryDisk {
         session: &VaultSessionGuard,
         payment: CatalogReadReservation,
     ) -> Result<SharedHistoryActionPage, AppError> {
-        payment.validate(&self.pool, DISK_FEE)?;
-        self.require_key(key)?;
         if !(1..=MAX_ACTIONS_PER_PAGE).contains(&query.limit) {
             return Err(refused());
         }
+        let (actions, observation) = self.scan_actions(key, query.target, session, &payment)?;
+        let start = query.after.map_or(0, |cursor| {
+            actions.partition_point(|action| *action <= cursor)
+        });
+        let remaining = &actions[start..];
+        Ok(SharedHistoryActionPage {
+            actions: remaining.iter().take(query.limit).copied().collect(),
+            more: remaining.len() > query.limit,
+            observation,
+            _payment: payment,
+        })
+    }
+
+    /// Select every revision for one target in a single authenticated scan.
+    /// The working reader must still open each exact original. No change to
+    /// the cursor grammar or page-size limit for IPC or network consumers.
+    pub(in crate::store::persistence) fn target_snapshot(
+        &self,
+        key: &[u8; 32],
+        create: ActionId,
+        session: &VaultSessionGuard,
+        payment: CatalogReadReservation,
+    ) -> Result<SharedHistoryTargetSnapshot, AppError> {
+        let retained = self
+            .pool
+            .try_reserve(self.quota.records * std::mem::size_of::<ActionId>() + 4096)
+            .map_err(|_| AppError::ChatV2ArchiveBusy)?;
+        let (actions, observation) = self.scan_actions(key, Some(create), session, &payment)?;
+        Ok(SharedHistoryTargetSnapshot {
+            actions,
+            observation,
+            _fee: retained,
+        })
+    }
+
+    fn scan_actions(
+        &self,
+        key: &[u8; 32],
+        target: Option<ActionId>,
+        session: &VaultSessionGuard,
+        payment: &CatalogReadReservation,
+    ) -> Result<(Vec<ActionId>, SharedHistoryObservation), AppError> {
+        payment.validate(&self.pool, self.disk_fee())?;
+        self.require_key(key)?;
         let _lease = session.retain_for_physical_work();
-        let gate = self.gate.try_lock().map_err(|_| refused())?;
+        let gate = self.gate.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => AppError::ChatV2ArchiveBusy,
+            std::sync::TryLockError::Poisoned(_) => refused(),
+        })?;
+        if self.indexed.is_some() {
+            let observed = *gate;
+            drop(gate);
+            let actions = self.indexed_actions(key, target, session, payment)?;
+            let gate = self.gate.try_lock().map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => AppError::ChatV2ArchiveBusy,
+                std::sync::TryLockError::Poisoned(error) => {
+                    drop(error);
+                    refused()
+                }
+            })?;
+            if *gate != observed {
+                return Err(AppError::ChatV2ArchiveBusy);
+            }
+            self.indexed_clean()?;
+            #[cfg(test)]
+            indexed::run_page_final_cut();
+            self.indexed.as_ref().ok_or_else(refused)?.require()?;
+            return Ok((
+                actions,
+                SharedHistoryObservation {
+                    gate: Arc::downgrade(&self.gate),
+                    revision: *gate,
+                },
+            ));
+        }
         let maximum = 2 * self.quota.records;
         let names = bounded_entries(&self.directory, maximum)?;
         if names.len() > maximum {
@@ -249,7 +417,7 @@ impl SharedHistoryDisk {
                     if path != self.selector_path(key, record.action) {
                         return Err(refused());
                     }
-                    let target = match selected.target {
+                    let selected_target = match selected.target {
                         Some(target) => target,
                         None => {
                             let (_, original) = self.open_selected_bundle(key, &selected)?;
@@ -257,7 +425,7 @@ impl SharedHistoryDisk {
                         }
                     };
                     require_exact_held(&path, &mut (file, identity), &raw)?;
-                    if target == query.target.unwrap_or(record.action) {
+                    if selected_target == target.unwrap_or(record.action) {
                         actions.push(record.action);
                     }
                     selected_bundles.push(record.manifest);
@@ -273,19 +441,67 @@ impl SharedHistoryDisk {
         }
         self.directory.require()?;
         actions.sort_unstable();
-        let start = query.after.map_or(0, |cursor| {
-            actions.partition_point(|action| *action <= cursor)
-        });
-        let remaining = &actions[start..];
-        Ok(SharedHistoryActionPage {
-            actions: remaining.iter().take(query.limit).copied().collect(),
-            more: remaining.len() > query.limit,
-            observation: SharedHistoryObservation {
+        Ok((
+            actions,
+            SharedHistoryObservation {
                 gate: Arc::downgrade(&self.gate),
                 revision: *gate,
             },
-            _payment: payment,
-        })
+        ))
+    }
+
+    /// Open the exact originals in one selected page. No WAL recovery and
+    /// no disk, session or revision guard leaves this method.
+    pub(in crate::store::persistence) fn selected_audit_page(
+        &self,
+        key: &[u8; 32],
+        query: SharedHistoryActionQuery,
+        session: &VaultSessionGuard,
+        caller: &catcoms_rt::RequestCancellation,
+    ) -> Result<SelectedSharedHistoryAuditPage, AppError> {
+        let target = query.target;
+        if !(1..=8).contains(&query.limit) || caller.is_cancelled() {
+            return Err(refused());
+        }
+        let page =
+            self.action_page(key, query, session, self.pool.try_reserve(self.disk_fee())?)?;
+        // The scan fee funds sequential I/O and decode scratch. The second
+        // invoice funds the canonical bytes and parsed action kept per item.
+        let payment = self
+            .pool
+            .try_reserve(16 * 1024 + page.actions.len() * SHARED_HISTORY_RECORD_FEE)?;
+        let _lease = session.retain_for_physical_work();
+        page.observation.with_publication(|| {
+            let mut records = Vec::with_capacity(page.actions.len());
+            for action in &page.actions {
+                if caller.is_cancelled() {
+                    return Err(refused());
+                }
+                let (_, admission, original) =
+                    self.read_selected(key, *action)?.ok_or_else(refused)?;
+                let signed = original.action();
+                let body_target = signed.spec().body.create();
+                let matches = match target {
+                    Some(target) => body_target.unwrap_or(signed.id()) == target,
+                    None => body_target.is_none(),
+                };
+                if !matches {
+                    return Err(refused());
+                }
+                records.push((admission, original));
+            }
+            if caller.is_cancelled()
+                || observe(&self.directory.child(self.wal_name()))? == Presence::Present
+            {
+                return Err(refused());
+            }
+            self.directory.require()?;
+            Ok(SelectedSharedHistoryAuditPage {
+                next: page.actions.last().copied().filter(|_| page.more),
+                records,
+                _payment: payment,
+            })
+        })?
     }
 
     fn recover_locked(&self, key: &[u8; 32]) -> Result<Option<SelectedHistoryRecord>, AppError> {
@@ -304,17 +520,7 @@ impl SharedHistoryDisk {
         wal: &[u8],
         original: &mut (File, SessionId),
     ) -> Result<SelectedHistoryRecord, AppError> {
-        let (selector, bundle) = decode_wal(wal)?;
-        let selected = self.open_selector(key, selector)?;
-        let (_, action) = open_shared_history_bundle(
-            &self.scope,
-            key,
-            (selected.record.action, selected.record.manifest),
-            bundle,
-        )?;
-        selected.require_target(action.action())?;
-        drop(action);
-        let selected = selected.record;
+        let (selected, selector, bundle) = self.authenticate_wal(key, wal)?;
         self.directory.require()?;
         let wal_path = self.directory.child(WAL_NAME);
         require_exact_held(&wal_path, original, wal)?;
@@ -345,6 +551,23 @@ impl SharedHistoryDisk {
         }
         self.directory.sync()?;
         Ok(selected)
+    }
+
+    fn authenticate_wal<'a>(
+        &self,
+        key: &[u8; 32],
+        wal: &'a [u8],
+    ) -> Result<(SelectedHistoryRecord, &'a [u8], &'a [u8]), AppError> {
+        let (selector, bundle) = decode_wal(wal)?;
+        let selected = self.open_selector(key, selector)?;
+        let (_, action) = open_shared_history_bundle(
+            &self.scope,
+            key,
+            (selected.record.action, selected.record.manifest),
+            bundle,
+        )?;
+        selected.require_target(action.action())?;
+        Ok((selected.record, selector, bundle))
     }
 
     fn bind_key(scope: &SharedHistoryScope, key: &[u8; 32]) -> [u8; 32] {
@@ -422,6 +645,9 @@ impl SharedHistoryDisk {
         action: ActionId,
     ) -> Result<Option<(SelectedHistoryRecord, OwnerFactId, AssembledActionOriginal)>, AppError>
     {
+        if self.indexed.is_some() {
+            return self.indexed_read_selected(key, action);
+        }
         let path = self.selector_path(key, action);
         if observe(&path)? == Presence::Absent {
             return Ok(None);
@@ -562,6 +788,21 @@ pub(in crate::store) struct SharedHistoryActionPage {
     _payment: CatalogReadReservation,
 }
 
+pub(in crate::store) struct SharedHistoryTargetSnapshot {
+    pub(in crate::store) actions: Vec<ActionId>,
+    pub(in crate::store) observation: SharedHistoryObservation,
+    _fee: CatalogReadReservation,
+}
+
+/// Owned, paid data from one selected archive snapshot. The continuation is
+/// ordered by opaque ActionId and makes no claim of chronology or completeness
+/// across later archive selections.
+pub(in crate::store) struct SelectedSharedHistoryAuditPage {
+    pub(in crate::store) next: Option<ActionId>,
+    pub(in crate::store) records: Vec<(OwnerFactId, AssembledActionOriginal)>,
+    _payment: CatalogReadReservation,
+}
+
 #[derive(Clone)]
 pub(in crate::store) struct SharedHistoryObservation {
     gate: Weak<Mutex<u64>>,
@@ -601,13 +842,19 @@ pub(in crate::store::persistence) struct PreparedSharedHistorySave {
     original: AssembledActionOriginal,
     wal: Zeroizing<Vec<u8>>,
     attempt: Option<(File, SessionId)>,
+    indexed: Option<indexed::PreparedIndexedSave>,
+    indexed_retiring: bool,
     _lease: VaultPhysicalWorkLease,
     _payment: CatalogReadReservation,
 }
 
 impl PreparedSharedHistorySave {
+    pub(in crate::store::persistence) fn action(&self) -> ActionId {
+        self.expected.action
+    }
+
     pub(in crate::store::persistence) fn has_wal(&self) -> bool {
-        self.attempt.is_some()
+        self.attempt.is_some() || self.indexed_retiring
     }
 
     pub(in crate::store::persistence) fn commit(
@@ -619,6 +866,9 @@ impl PreparedSharedHistorySave {
             return Err(refused());
         }
         disk.require_key(key)?;
+        if disk.indexed.is_some() {
+            return self.commit_indexed(disk, key);
+        }
         let mut gate = disk.gate.try_lock().map_err(|_| refused())?;
         disk.directory.require()?;
         advance_revision(&mut gate)?;
@@ -656,9 +906,14 @@ impl PreparedSharedHistorySave {
         disk: &SharedHistoryDisk,
         key: &[u8; 32],
     ) -> Result<Option<SelectedHistoryRecord>, AppError> {
-        let Some((selected, admission, original)) =
+        let read = if disk.indexed.is_some() {
+            disk.indexed_read_selected_checked(key, self.expected.action, None, true, || {
+                disk.directory.sync()
+            })?
+        } else {
             disk.read_selected(key, self.expected.action)?
-        else {
+        };
+        let Some((selected, admission, original)) = read else {
             disk.directory.require()?;
             return Ok(None);
         };
@@ -667,7 +922,9 @@ impl PreparedSharedHistorySave {
         {
             return Err(refused());
         }
-        disk.directory.sync()?;
+        if disk.indexed.is_none() {
+            disk.directory.sync()?;
+        }
         Ok(Some(selected))
     }
 }

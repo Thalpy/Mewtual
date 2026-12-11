@@ -12,6 +12,11 @@ pub enum GuardedProjection {
         author: [u8; 32],
         presented_ms: u64,
         reply_to: Option<ActionId>,
+        /// A verified ordinary reply is a signed causal child of its exact parent Create.
+        /// Its admission distinguishes a later rejoin by the very same device.
+        reply_admission: Option<owner_facts::OwnerFactId>,
+        /// Original verified admission for resolving this author’s server profile.
+        author_admission: Option<owner_facts::OwnerFactId>,
         selected: ActionId,
         text: String,
         certainty: ProjectionCertainty,
@@ -207,8 +212,22 @@ impl ChatLedger {
             let Body::Create { reply_to, .. } = original.action.spec().body else {
                 return Err(ChatError::Dependency);
             };
+            let author_admission =
+                original
+                    .authority
+                    .as_ref()
+                    .and_then(|basis| match &basis.constraint {
+                        authority::SemanticConstraint::V2OrdinaryAction {
+                            action,
+                            admission,
+                            ..
+                        } if *action == create && !original.reviewed_only => Some(*admission),
+                        _ => None,
+                    });
             GuardedProjection::Visible {
                 create,
+                author_admission,
+                reply_admission: reply_to.and(author_admission),
                 author: *original.action.signer(),
                 presented_ms: original.action.spec().presented_ms,
                 reply_to,
@@ -237,6 +256,9 @@ impl ChatLedger {
                 heads: Vec::new(),
             });
         };
+        if lease.view.local_archive {
+            return Err(ChatError::Scope);
+        }
         let original = self.entries.get(&create).ok_or(ChatError::Unknown)?;
         if !matches!(original.action.spec().body, Body::Create { .. }) {
             return Err(ChatError::Dependency);
@@ -278,34 +300,30 @@ impl ChatLedger {
         work: &mut Work,
     ) -> Result<BTreeSet<ActionId>, ChatError> {
         let mut ancestors = BTreeSet::new();
-        // This fixed root set shares ancestor expansion, but roots are NOT previsited.
-        // A root may also be another root's ancestor, regardless of CID traversal order.
-        // Every pushed/popped edge still spends work, including duplicate edges.
-        let mut visited = BTreeSet::new();
-        for id in selected {
-            if matches!(self.entries[id].action.spec().body, Body::Create { .. }) {
-                continue;
+        let mut scheduled = BTreeSet::new();
+        let mut stack = Vec::new();
+        for &root in selected {
+            if scheduled.insert(root) {
+                stack.push(root);
             }
-            let mut stack = Vec::new();
-            for parent in &self.entries[id].action.spec().parents {
-                work.spend()?;
-                stack.push(*parent);
-            }
-            while let Some(parent) = stack.pop() {
-                work.spend()?;
-                if !visited.insert(parent) {
+            while let Some(id) = stack.pop() {
+                // The initial message scan funds roots. Every other node
+                // was scheduled by a charged incoming edge.
+                let entry = self.entries.get(&id).ok_or(ChatError::Dependency)?;
+                // A Create's reply target belongs to another message.
+                if matches!(entry.action.spec().body, Body::Create { .. }) {
                     continue;
                 }
-                if selected.contains(&parent) {
-                    ancestors.insert(parent);
-                }
-                let entry = self.entries.get(&parent).ok_or(ChatError::Dependency)?;
-                // Valid semantic ancestry was checked independently. Its body text remains
-                // untouched even if its current token is Held/absent or the ancestor is Join.
-                if !matches!(entry.action.spec().body, Body::Create { .. }) {
-                    for next in &entry.action.spec().parents {
-                        work.spend()?;
-                        stack.push(*next);
+                for &parent in &entry.action.spec().parents {
+                    work.spend()?;
+                    // Record the edge even when this parent has already been
+                    // expanded as another root. Traversal order cannot make
+                    // an ancestor survive as a second visible head.
+                    if selected.contains(&parent) {
+                        ancestors.insert(parent);
+                    }
+                    if scheduled.insert(parent) {
+                        stack.push(parent);
                     }
                 }
             }

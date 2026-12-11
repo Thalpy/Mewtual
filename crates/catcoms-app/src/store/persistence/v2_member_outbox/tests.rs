@@ -399,6 +399,64 @@ fn head_files_bind_their_context_and_stage_shapes_use_only_the_rebuildable_pream
 }
 
 #[test]
+fn historical_outbox_read_preserves_a_complete_unselected_journal() {
+    let mut fx = Fixture::new(93);
+    let owner = fx.open();
+    let original = fx.sign("the selected A1 Create", 1);
+    let (owner, receipt) = fx.save(owner, token(1), original.clone(), admission(0xa1));
+    let namespace = owner.namespace_path_for_test();
+    let cold_read = |fx: &Fixture| {
+        MemberOutbox::lookup_cold_selected_action(
+            (&fx.registry, &fx.parent, fx.context()),
+            (
+                &fx.pool,
+                fx.pay(MEMBER_OUTBOX_OWNER_FEE),
+                fx.pay(MEMBER_OUTBOX_LOOKUP_FEE),
+            ),
+            (&KEY, original.id()),
+        )
+    };
+    assert!(matches!(
+        cold_read(&fx).unwrap_err().refusal(),
+        Some(MemberOutboxRefusal::Busy)
+    ));
+    let warm = owner
+        .lookup_clean_selected_action(&KEY, original.id(), fx.pay(MEMBER_OUTBOX_LOOKUP_FEE))
+        .unwrap()
+        .unwrap();
+    assert_eq!(*warm.receipt(), receipt);
+    drop(owner);
+    let cold = cold_read(&fx).unwrap().unwrap();
+    assert_eq!(*cold.receipt(), receipt);
+    assert_eq!(cold.original_bytes(), warm.original_bytes());
+    drop((cold, warm));
+
+    let owner = fx.open();
+    let next = fx.sign("a later operation with a complete stage", 2);
+    let prepared = fx
+        .prepare(&owner, token(2), next.clone(), admission(0xa1))
+        .unwrap();
+    arm(Cut::WalStageWritten, HookAction::Crash);
+    drop(fx.run(owner, prepared));
+    let stage = namespace.join("outbox.wal.stage.v1");
+    let head = namespace.join("head.bin");
+    let earlier_bytes = fs::read(&head).unwrap();
+    let original_stage = fs::read(&stage).unwrap();
+    assert!(matches!(
+        cold_read(&fx).unwrap_err().refusal(),
+        Some(MemberOutboxRefusal::NeedsRecovery)
+    ));
+    assert_eq!(fs::read(&head).unwrap(), earlier_bytes);
+    assert_eq!(fs::read(&stage).unwrap(), original_stage);
+    // The ordinary writer still recovers the same operation when admitted.
+    let owner = fx.open();
+    assert!(owner
+        .lookup_action_original(&KEY, next.id(), fx.pay(MEMBER_OUTBOX_LOOKUP_FEE))
+        .unwrap()
+        .is_some());
+}
+
+#[test]
 fn save_then_lookup_recovers_the_exact_original_and_changed_requests_conflict() {
     let mut fx = Fixture::new(3);
     let owner = fx.open();

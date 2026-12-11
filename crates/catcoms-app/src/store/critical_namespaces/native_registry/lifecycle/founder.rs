@@ -63,6 +63,19 @@ impl Pending {
             }
             return Ok(Plan::NoChange(Outcome::Creation(status(row)?)));
         }
+        // Native recovery and the selected review journal currently belong to
+        // a single original founder. Reserve that slot at Pending, while the
+        // metadata cell still owns the exact selected index. Checking when the
+        // review journal is mounted would leave an unrecoverable second row.
+        if self.birth.kind == BirthKind::NativeFounder
+            && selected.rows.iter().any(|row| {
+                row.backend
+                    .birth()
+                    .is_some_and(|birth| birth.kind == BirthKind::NativeFounder)
+            })
+        {
+            return Err(AppError::ChatV2FounderAlreadyExists);
+        }
         let mut candidate = successor(&selected, parent)?;
         let id = selected.last_issued_id.checked_add(1).ok_or_else(refused)?;
         candidate.last_issued_id = id;

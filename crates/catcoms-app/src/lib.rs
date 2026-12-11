@@ -33,6 +33,22 @@ pub use catcoms_mls::GroupMode;
 #[cfg(test)]
 use catcoms_mls::ServerGroup;
 use catcoms_mls::{InviteToken, MlsDevice, MlsError};
+use catcoms_replication::document_fields::{
+    int_field, reserved_map_obj, reserved_map_objs, str_field,
+};
+use catcoms_replication::wiki::{
+    append_wiki_rev, delete_wiki_page_op, delete_wiki_pending, effective_wiki_history,
+    effective_wiki_map, fold_expired_wiki_pending, read_wiki_meta, read_wiki_pending_all,
+    read_wiki_review_days, rename_wiki_page_op, repoint_wiki_pending, save_wiki_revision,
+    set_wiki_format, write_wiki_page, write_wiki_review_days, WikiPageName, WIKI_DOC, WIKI_FORMATS,
+};
+#[cfg(test)]
+use catcoms_replication::wiki::{
+    read_wiki_history, read_wiki_map, write_wiki_pending, DAY_MS, WIKI_META_KEY,
+};
+pub use catcoms_replication::wiki::{
+    WikiPendingEdit, WikiRevision, MAX_WIKI_NAME_CHARS, MAX_WIKI_REVIEW_DAYS,
+};
 use catcoms_rt::{
     Clock, CryptoRngCore, DiscoveredPeer, MeshTransport, PeerId, RequestCancellation,
 };
@@ -167,38 +183,52 @@ pub enum AppError {
     /// go on. Anything rewording it silently downgrades every such boundary to a guess.
     #[error("persistence committed but could not be made durable: {0}")]
     CommittedButNotDurable(String),
+    /// A competing operation holds the native Chat V2 registry cell.
+    /// The caller can retry its exact operation, including any earlier
+    /// journaled result, after this transient read refusal.
+    #[error("Chat V2 registry is busy")]
+    ChatV2RegistryBusy,
+    /// This layout has already reserved its only native founder row.
+    /// The new creation was refused before a journal or network write.
+    #[error("This vault already has a Chat V2 server you created.")]
+    ChatV2FounderAlreadyExists,
+    /// The original joined outbox confirmed that this token selected
+    /// a different request. An uncertain or unreadable lookup never returns it.
+    #[error("This Chat V2 message token already belongs to a different request.")]
+    ChatV2MemberRequestConflict,
+    /// The caller can retry a received action when its bounded pending
+    /// archive change finally has room. No live mutation was admitted.
+    #[error("Chat V2 archive is busy")]
+    ChatV2ArchiveBusy,
+    /// Original mounted receiver released a paid hot ledger at capacity.
+    #[error("Chat V2 receive ledger reached capacity")]
+    ChatV2ReceiveCapacity,
     /// A product-layer validation error (e.g. an over-large avatar).
     #[error("{0}")]
     Invalid(String),
+    /// Cold joined replay proved a covered Remove of this exact original
+    /// Admission. This terminal result grants no new runtime or join authority.
+    #[error("This device was removed from this Chat V2 server.")]
+    ChatV2MembershipRemoved,
+    /// The original local row was durably closed. This state carries no
+    /// founder Remove and cannot open a replacement membership.
+    #[error("This device left the Chat V2 server.")]
+    ChatV2LocalDeparture,
+    /// Current may have moved. Only the original vault's cold proof can
+    /// confirm the result or acquire the selected rejoin catalog.
+    #[error("Reopen the vault to confirm the saved rejoin.")]
+    ChatV2RejoinCatalogReopen,
+    /// The first joined review selection may have moved Current. A cold
+    /// reopen verifies the exact existing join and settles the catalog claim.
+    #[error("Reopen the vault to finish setting up approved chat history.")]
+    ChatV2JoinReviewReopen,
+    /// The retired mount has no covered request for this expired invitation.
+    #[error("This invite expired. Ask for a new invite.")]
+    ChatV2RejoinNeedsFreshInvite,
     /// The join did not finalize before the wall-clock deadline; e.g. an Option-C admin invite
     /// whose owner never came online to serialize the Add. The user can retry.
     #[error("the join timed out before it finalized; try again")]
     JoinTimeout,
-}
-
-/// One chat message as the UI sees it. The `author` is the sender's **device
-/// fingerprint** (the key its [`Profile`] is stored under); the UI resolves it to a
-/// display name + styling at render time, so a profile change updates all of that
-/// member's messages.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ChatMessage {
-    /// A stable per-message id (random hex), for addressing edits/deletes under concurrent merges.
-    /// Empty for legacy messages sent before ids existed (those can't be edited/deleted).
-    pub id: String,
-    /// The author's device fingerprint (resolve to a name/style via [`Server::profiles`]).
-    pub author: String,
-    /// The message text.
-    pub text: String,
-    /// Send time in epoch-millis (the sender's injected clock; `0` if absent).
-    pub ts: u64,
-    /// Wall-clock of the last edit (epoch-millis), or `0` if never edited.
-    pub edited: u64,
-    /// Emoji reactions on this message (empty if none).
-    pub reactions: Vec<Reaction>,
-    /// The id of the message this one replies to, or empty if it isn't a reply.
-    pub reply_to: String,
-    /// Whether this message is pinned in its channel.
-    pub pinned: bool,
 }
 
 /// One channel's message list materialized at one document version, plus the lookups every
@@ -353,15 +383,6 @@ pub struct MessagePage {
     pub rows: Vec<PagedMessage>,
     /// Present when the query carried an [`UnreadProbe`].
     pub unread: Option<UnreadSummary>,
-}
-
-/// One emoji reaction on a message: the emoji plus the fingerprints of the members who reacted.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Reaction {
-    /// The emoji (a short string; a unicode emoji, or `:name:` for a custom one).
-    pub emoji: String,
-    /// Fingerprints of the members who added this reaction (deduped; order not significant).
-    pub by: Vec<String>,
 }
 
 /// The newest activity in one channel, without its text. Enough for a client to rebuild unread
@@ -593,14 +614,16 @@ const JOIN_TIMEOUT_SECS: u64 = 120;
 // --- the canonical channel-document schema ----------------------------------
 // A channel doc is `{ topic: str, messages: [ { author: str, text: str } ] }`.
 
-const MESSAGES: &str = "messages";
-const AUTHOR: &str = "author";
-const TEXT: &str = "text";
-const TS: &str = "ts";
-const MSG_ID: &str = "id";
-const EDITED: &str = "edited";
-const REPLY_TO: &str = "reply_to";
-const PINNED: &str = "pinned";
+use catcoms_replication::announcements::{
+    append_status_message, delete_status_message_in_doc, edit_status_message_in_doc, read_message,
+    read_status_may_post, read_status_messages, set_status_pin_in_doc,
+    toggle_status_reaction_in_doc, valid_reaction_emoji, valid_status_post_id,
+    write_status_may_post, AUTHOR, EDITED, MESSAGES, MSG_ID, PINNED, REACTION_SEP, REPLY_TO, TEXT,
+    TS,
+};
+#[cfg(test)]
+use catcoms_replication::announcements::{status_post_candidates, STATUS_POST_PREFIX};
+pub use catcoms_replication::announcements::{ChatMessage, Reaction};
 const TOPIC: &str = "topic";
 const JUKEBOX: &str = "jukebox";
 const JB_CID: &str = "cid";
@@ -818,75 +841,6 @@ pub fn read_messages(doc: &AutoCommit) -> Vec<ChatMessage> {
     out
 }
 
-/// Decode one message map. Both the legacy channel/status list and the conflict-free status
-/// layout below use exactly this inner schema; keeping one decoder prevents compatibility fixes
-/// from making the two representations render differently.
-///
-/// One pass over the map's keys serves every field and the flat reaction keys alike (the same
-/// cursor-not-lookup reasoning as [`read_messages`]). Field semantics are exactly those of
-/// [`str_field`] / [`int_field`]: a string field that is not a string reads as empty, an integer
-/// field that is not an `Int`/`Uint` reads as `0`, and `pinned` is "the key is present".
-fn read_message(doc: &AutoCommit, msg: &ObjId) -> ChatMessage {
-    use automerge::{ReadDoc as _, ScalarValueRef, ValueRef};
-    fn str_of(value: &ValueRef<'_>) -> String {
-        match value {
-            ValueRef::Scalar(ScalarValueRef::Str(s)) => s.to_string(),
-            _ => String::new(),
-        }
-    }
-    fn int_of(value: &ValueRef<'_>) -> u64 {
-        match value {
-            ValueRef::Scalar(ScalarValueRef::Int(i)) => *i as u64,
-            ValueRef::Scalar(ScalarValueRef::Uint(u)) => *u,
-            _ => 0,
-        }
-    }
-    let mut m = ChatMessage {
-        id: String::new(),
-        author: String::new(),
-        text: String::new(),
-        ts: 0,
-        edited: 0,
-        reactions: Vec::new(),
-        reply_to: String::new(),
-        pinned: false,
-    };
-    // Reactions are flat scalar keys *directly on the message map*, `"<emoji>\x1f<fingerprint>" =
-    // true` (see `toggle_reaction_in_doc`), beside the regular field keys (none of which contain
-    // the separator). A `BTreeMap` gives a stable emoji order, so the UI and the change-detector
-    // signature are deterministic. No reaction keys, no reactions.
-    let mut grouped: std::collections::BTreeMap<String, Vec<String>> =
-        std::collections::BTreeMap::new();
-    for item in doc.map_range(msg, ..) {
-        match item.key.as_ref() {
-            MSG_ID => m.id = str_of(&item.value),
-            AUTHOR => m.author = str_of(&item.value),
-            TEXT => m.text = str_of(&item.value),
-            REPLY_TO => m.reply_to = str_of(&item.value),
-            TS => m.ts = int_of(&item.value),
-            EDITED => m.edited = int_of(&item.value),
-            PINNED => m.pinned = true,
-            key => {
-                if let Some((emoji, fp)) = key.split_once(REACTION_SEP) {
-                    grouped
-                        .entry(emoji.to_string())
-                        .or_default()
-                        .push(fp.to_string());
-                }
-            }
-        }
-    }
-    m.reactions = grouped
-        .into_iter()
-        .map(|(emoji, by)| Reaction { emoji, by })
-        .collect();
-    m
-}
-
-/// The separator between the emoji and the reactor fingerprint in a flat reaction key. ASCII Unit
-/// Separator (0x1F); a control char that appears in neither emoji nor hex fingerprints.
-const REACTION_SEP: char = '\u{1f}';
-
 /// An exact visible message object and its list element. Concurrent first writers may create
 /// several live `messages` lists, all of which the reader displays. Addressing only the winning
 /// root property would acknowledge edits/deletes without changing the message the user sees.
@@ -924,14 +878,6 @@ fn resolve_message(doc: &AutoCommit, id: &str) -> Result<Option<MessageLocation>
         }
     }
     Ok(found)
-}
-
-/// Whether `emoji` is one this server will store as a reaction key. An emoji carrying the key
-/// separator would forge a second field on the message map, so the flat-key layout only holds if
-/// every document that uses it applies the same rule; hence one predicate rather than a copy per
-/// feed. The length bound is a gossip budget: honest clients send a small fixed set.
-fn valid_reaction_emoji(emoji: &str) -> bool {
-    !emoji.is_empty() && !emoji.contains(REACTION_SEP) && emoji.len() <= 64
 }
 
 /// Toggle `fp`'s reaction `emoji` on the message with `id`: adds it if absent, removes it if
@@ -1251,260 +1197,6 @@ mod message_list_conflict_tests {
             "what was said last reads last, whatever order the merge put the branches in"
         );
     }
-}
-
-// --- the status feed's conflict-free post layout ----------------------------
-//
-// Early status feeds reused the channel `messages` list. If two peers made the first post before
-// either had received the other's list-creation op, Automerge retained both conflicting lists but
-// `get(ROOT, MESSAGES)` could expose only one of them. One peer's posts then appeared to vanish.
-// New status posts are child maps at distinct ROOT keys derived from their random ids. Concurrent
-// authors therefore edit disjoint keys and all posts survive. Readers and mutators retain the old
-// list path so existing documents remain fully usable; this is an additive persistence change.
-
-const STATUS_POST_PREFIX: &str = "status_post/";
-const STATUS_POST_ID_HEX_CHARS: usize = 32;
-
-fn status_post_key(id: &str) -> String {
-    format!("{STATUS_POST_PREFIX}{id}")
-}
-
-fn valid_status_post_id(id: &str) -> bool {
-    id.len() == STATUS_POST_ID_HEX_CHARS
-        && id
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-#[derive(Clone)]
-enum StatusPostLocation {
-    Keyed { key: String },
-    Legacy { list: ObjId, index: usize },
-}
-
-#[derive(Clone)]
-struct StatusPostCandidate {
-    post: ChatMessage,
-    obj: ObjId,
-    location: StatusPostLocation,
-}
-
-/// Append a status post without requiring peers to agree on a shared container first.
-fn append_status_message(
-    doc: &mut AutoCommit,
-    id: &str,
-    author: &str,
-    text: &str,
-    ts: u64,
-) -> Result<(), AutomergeError> {
-    let msg = doc.put_object(ROOT, status_post_key(id), ObjType::Map)?;
-    doc.put(&msg, MSG_ID, id)?;
-    doc.put(&msg, AUTHOR, author)?;
-    doc.put(&msg, TEXT, text)?;
-    doc.put(&msg, TS, ts as i64)?;
-    Ok(())
-}
-
-/// Enumerate every status candidate, including every Automerge conflict at the legacy reserved
-/// list key and at keyed post properties. This is deliberately status-specific: channel messages
-/// retain their canonical list behavior, while the upgrade path must recover already-conflicted
-/// status lists rather than merely preventing the next conflict.
-fn status_post_candidates(doc: &AutoCommit) -> Result<Vec<StatusPostCandidate>, AutomergeError> {
-    let mut out = Vec::new();
-    for (value, list) in doc.get_all(ROOT, MESSAGES)? {
-        if !matches!(value, Value::Object(ObjType::List)) {
-            continue;
-        }
-        for index in 0..doc.length(&list) {
-            for (value, msg) in doc.get_all(&list, index)? {
-                if matches!(value, Value::Object(ObjType::Map)) {
-                    out.push(StatusPostCandidate {
-                        post: read_message(doc, &msg),
-                        obj: msg,
-                        location: StatusPostLocation::Legacy {
-                            list: list.clone(),
-                            index,
-                        },
-                    });
-                }
-            }
-        }
-    }
-    for key in doc.keys(ROOT) {
-        if !key.starts_with(STATUS_POST_PREFIX) {
-            continue;
-        }
-        for (value, msg) in doc.get_all(ROOT, &key)? {
-            if !matches!(value, Value::Object(ObjType::Map)) {
-                continue;
-            }
-            let post = read_message(doc, &msg);
-            // Empty, non-canonical, or key-mismatched ids are inert. In particular,
-            // `status_post/` + `id=""` must not create a visible row no product command can address.
-            if valid_status_post_id(&post.id) && status_post_key(&post.id) == key {
-                out.push(StatusPostCandidate {
-                    post,
-                    obj: msg,
-                    location: StatusPostLocation::Keyed { key: key.clone() },
-                });
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Read legacy list posts plus conflict-free keyed posts in one deterministic oldest-first feed.
-/// A canonical non-empty id is rendered only when it addresses exactly one object across every
-/// representation/conflict. Ambiguous rows are hidden and all mutations fail closed, preventing
-/// authorization against one author followed by mutation of another object with the same id.
-/// Truly old id-less legacy posts remain readable but intentionally non-actionable.
-fn read_status_messages(doc: &AutoCommit) -> Vec<ChatMessage> {
-    let candidates = status_post_candidates(doc).unwrap_or_default();
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for candidate in &candidates {
-        if valid_status_post_id(&candidate.post.id) {
-            *counts.entry(candidate.post.id.clone()).or_default() += 1;
-        }
-    }
-    let mut out: Vec<ChatMessage> = candidates
-        .into_iter()
-        .filter(|candidate| {
-            (candidate.post.id.is_empty()
-                && matches!(candidate.location, StatusPostLocation::Legacy { .. }))
-                || (valid_status_post_id(&candidate.post.id)
-                    && counts.get(&candidate.post.id) == Some(&1))
-        })
-        .map(|candidate| candidate.post)
-        .collect();
-    out.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-    out
-}
-
-/// Resolve exactly one canonical post across keyed and every legacy-conflict representation.
-/// `None` covers missing, malformed, and ambiguous ids; all three must be non-actionable.
-fn resolve_status_message(
-    doc: &AutoCommit,
-    id: &str,
-) -> Result<Option<StatusPostCandidate>, AutomergeError> {
-    if !valid_status_post_id(id) {
-        return Ok(None);
-    }
-    let mut matches = status_post_candidates(doc)?
-        .into_iter()
-        .filter(|candidate| candidate.post.id == id);
-    let first = matches.next();
-    if first.is_none() || matches.next().is_some() {
-        return Ok(None);
-    }
-    Ok(first)
-}
-
-fn edit_status_message_in_doc(
-    doc: &mut AutoCommit,
-    id: &str,
-    new_text: &str,
-    edited_ts: u64,
-) -> Result<bool, AutomergeError> {
-    let Some(candidate) = resolve_status_message(doc, id)? else {
-        return Ok(false);
-    };
-    doc.put(&candidate.obj, TEXT, new_text)?;
-    doc.put(&candidate.obj, EDITED, edited_ts as i64)?;
-    Ok(true)
-}
-
-fn delete_status_message_in_doc(doc: &mut AutoCommit, id: &str) -> Result<bool, AutomergeError> {
-    let Some(candidate) = resolve_status_message(doc, id)? else {
-        return Ok(false);
-    };
-    match candidate.location {
-        StatusPostLocation::Keyed { key } => doc.delete(ROOT, key)?,
-        StatusPostLocation::Legacy { list, index } => doc.delete(&list, index)?,
-    }
-    Ok(true)
-}
-
-fn toggle_status_reaction_in_doc(
-    doc: &mut AutoCommit,
-    id: &str,
-    emoji: &str,
-    fp: &str,
-) -> Result<bool, AutomergeError> {
-    let Some(candidate) = resolve_status_message(doc, id)? else {
-        return Ok(false);
-    };
-    let key = format!("{emoji}{REACTION_SEP}{fp}");
-    if doc.get(&candidate.obj, &key)?.is_some() {
-        doc.delete(&candidate.obj, &key)?;
-    } else {
-        doc.put(&candidate.obj, &key, true)?;
-    }
-    Ok(true)
-}
-
-fn set_status_pin_in_doc(
-    doc: &mut AutoCommit,
-    id: &str,
-    pinned: bool,
-) -> Result<bool, AutomergeError> {
-    let Some(candidate) = resolve_status_message(doc, id)? else {
-        return Ok(false);
-    };
-    if pinned {
-        doc.put(&candidate.obj, PINNED, true)?;
-    } else {
-        doc.delete(&candidate.obj, PINNED)?;
-    }
-    Ok(true)
-}
-
-fn str_field(doc: &AutoCommit, obj: &ObjId, key: &str) -> String {
-    doc.get(obj, key)
-        .ok()
-        .flatten()
-        .and_then(|(v, _)| v.into_string().ok())
-        .unwrap_or_default()
-}
-
-/// Read an integer scalar field as `u64` (`0` if absent or another type).
-fn int_field(doc: &AutoCommit, obj: &ObjId, key: &str) -> u64 {
-    match doc.get(obj, key) {
-        Ok(Some((Value::Scalar(s), _))) => match s.as_ref() {
-            ScalarValue::Int(i) => *i as u64,
-            ScalarValue::Uint(u) => *u,
-            _ => 0,
-        },
-        _ => 0,
-    }
-}
-
-// --- the status feed's posting policy ---------------------------------------
-//
-// The status feed is the schema above on its own per-server document, so every message helper
-// already reaches it. What it does not inherit from a chat channel is *who may write*: a channel
-// is conversation, the feed is the server announcing itself. That decision is one boolean at the
-// feed document's ROOT, replicated with the feed, so there is no second document that could drift
-// out of step with the posts it governs.
-
-/// The status feed's root key holding its posting policy.
-const STATUS_MAY_POST: &str = "members_may_post";
-
-/// Whether plain members may post to this status feed. Absent (every feed written before the
-/// policy existed) and anything stored under the key that is not a boolean both read as `false`:
-/// a document from a peer that has never heard of the policy, or one carrying junk, closes the
-/// feed rather than opening it.
-fn read_status_may_post(doc: &AutoCommit) -> bool {
-    match doc.get(ROOT, STATUS_MAY_POST) {
-        Ok(Some((Value::Scalar(s), _))) => matches!(s.as_ref(), ScalarValue::Boolean(true)),
-        _ => false,
-    }
-}
-
-/// Set the posting policy: one scalar key at the ROOT (which always exists), so; like `pinned` on
-/// a message map; there is no container two admins could concurrently create and lose one of, and
-/// a concurrent change is a clean last-writer-wins.
-fn write_status_may_post(doc: &mut AutoCommit, allow: bool) -> Result<(), AutomergeError> {
-    doc.put(ROOT, STATUS_MAY_POST, allow)
 }
 
 // --- member profiles --------------------------------------------------------
@@ -2173,471 +1865,13 @@ fn read_device_revocations(doc: &AutoCommit) -> Vec<DeviceRevocation> {
 const FILE_INDEX_DOC: u128 = 0;
 /// The reserved document id for the per-server status feed (`DocType::Status`).
 const STATUS_DOC: u128 = 0;
-/// The reserved document id for the per-server wiki (`DocType::Wiki`); one doc that is a
-/// map of page name → page body.
-const WIKI_DOC: u128 = 0;
+use catcoms_replication::file_index::*;
+pub use catcoms_replication::file_index::{FileExpiry, MAX_FILE_ENTRIES};
 
-/// The reserved root key holding the wiki's **per-page metadata** map (`page name -> format`).
-///
-/// NUL-prefixed on purpose: a NUL is untypeable as a page name, so it can never collide with a
-/// real page, and; because it holds an automerge **`Map`**, not a `Text`; [`read_wiki_map`]
-/// (which only materializes `Text` values) is blind to it. That is the backward-compatibility
-/// mechanism: an older peer that has never heard of formats merges this key through the CRDT
-/// without ever showing it as a page.
-const WIKI_META_KEY: &str = "\u{0}meta";
-
-/// Maximum length of a wiki page name, in characters; the cap the frontend's `[[link]]` grammar
-/// enforces, mirrored here so an over-long name can never be *written* either.
-pub const MAX_WIKI_NAME_CHARS: usize = 120;
-
-/// The render formats a page may declare. A page **absent** from the metadata map has no
-/// declared format and renders as markdown; the default is "missing", never a written value,
-/// so a doc written before formats existed reads correctly.
-const WIKI_FORMATS: [&str; 2] = ["md", "wiki"];
-
-/// Write a wiki page's body. Each page body is an automerge **`Text`** object, so concurrent
-/// edits to the *same* page **merge character-by-character** (a real collaborative CRDT
-/// document), not last-writer-wins. `update_text` diffs the stored text against `body` and
-/// splices the minimal change, so two members' edits both survive on convergence.
-fn write_wiki_page(doc: &mut AutoCommit, name: &str, body: &str) -> Result<(), AutomergeError> {
-    let text = match doc.get(ROOT, name)? {
-        Some((Value::Object(ObjType::Text), id)) => id,
-        _ => doc.put_object(ROOT, name, ObjType::Text)?,
-    };
-    doc.update_text(&text, body)?;
-    Ok(())
-}
-
-/// Materialize the wiki document into a `page name -> body` map (each body a `Text` object).
-///
-/// Reserved (NUL-prefixed) root keys are skipped explicitly; defence in depth beside the
-/// `Text`-only type filter, so a reserved key can never surface as a page even if a future
-/// schema stores something text-shaped under one.
-fn read_wiki_map(doc: &AutoCommit) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for key in doc.keys(ROOT) {
-        if key.starts_with('\u{0}') {
-            continue;
-        }
-        if let Ok(Some((Value::Object(ObjType::Text), id))) = doc.get(ROOT, &key) {
-            if let Ok(body) = doc.text(&id) {
-                out.insert(key, body);
-            }
-        }
-    }
-    out
-}
-
-/// Trim and validate a wiki page name: non-empty, not reserved (no leading NUL), and within
-/// [`MAX_WIKI_NAME_CHARS`]; the same cap the frontend's `[[link]]` grammar enforces, so a name
-/// that can be written is always a name that can be linked.
 fn valid_wiki_name(name: &str) -> Result<String, AppError> {
-    let name = name.trim();
-    if name.is_empty() {
-        return Err(AppError::Invalid("empty wiki page name".into()));
-    }
-    if name.starts_with('\u{0}') {
-        return Err(AppError::Invalid("reserved wiki page name".into()));
-    }
-    if name.chars().count() > MAX_WIKI_NAME_CHARS {
-        return Err(AppError::Invalid(format!(
-            "wiki page name longer than {MAX_WIKI_NAME_CHARS} characters"
-        )));
-    }
-    Ok(name.to_string())
-}
-
-/// Every metadata map currently living at the reserved key, in automerge's conflict order;
-/// the **last** is the winner `doc.get` would return.
-///
-/// There is normally exactly one. But the map is created lazily by whoever first sets a format,
-/// so two members who do that concurrently each `put_object` a *fresh* `Map` at the same root
-/// key; on merge automerge keeps both objects and picks one winner. Reads therefore union all
-/// of them (winner last, so it takes precedence) and deletes hit all of them; otherwise a
-/// format set on the losing side would silently vanish, or a deleted page's entry resurface.
-fn wiki_meta_objs(doc: &AutoCommit) -> Vec<ObjId> {
-    reserved_map_objs(doc, WIKI_META_KEY)
-}
-
-/// Get (or create) the wiki's metadata map; the conflict winner if several exist.
-fn wiki_meta_obj(doc: &mut AutoCommit) -> Result<ObjId, AutomergeError> {
-    reserved_map_obj(doc, WIKI_META_KEY)
-}
-
-/// Record a page's render `format` (`"md"` or `"wiki"`). A plain last-writer-wins scalar put:
-/// a format is a toggle, so a concurrent flip resolving to one of the two values is correct;
-/// unlike the body, which merges character-by-character.
-fn set_wiki_format(doc: &mut AutoCommit, name: &str, format: &str) -> Result<(), AutomergeError> {
-    let meta = wiki_meta_obj(doc)?;
-    doc.put(&meta, name, format)?;
-    Ok(())
-}
-
-/// Materialize the wiki's `page name -> format` metadata (empty if the doc has none). A page
-/// absent from this map has no declared format and renders as markdown.
-fn read_wiki_meta(doc: &AutoCommit) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for meta in wiki_meta_objs(doc) {
-        for key in doc.keys(&meta) {
-            let format = str_field(doc, &meta, &key);
-            if WIKI_FORMATS.contains(&format.as_str()) {
-                out.insert(key, format);
-            }
-        }
-    }
-    out
-}
-
-/// Delete a wiki page; its body and its metadata entry. The body delete is guarded: a page
-/// can exist only as an accepted pending edit (review mode), with no stored body yet.
-fn delete_wiki_page_op(doc: &mut AutoCommit, name: &str) -> Result<(), AutomergeError> {
-    if doc.get(ROOT, name)?.is_some() {
-        doc.delete(ROOT, name)?;
-    }
-    for meta in wiki_meta_objs(doc) {
-        if doc.get(&meta, name)?.is_some() {
-            doc.delete(&meta, name)?;
-        }
-    }
-    Ok(())
-}
-
-/// Rename a wiki page: copy its body to `to`, carry its format, delete `from`.
-///
-/// automerge has no "move", so this is a **copy + delete**, and the new `Text` object is a fresh
-/// CRDT identity. Consequence, accepted deliberately: an edit made concurrently on the *old* key
-/// is lost by the rename (it merges into a page that no longer exists), where an edit made
-/// concurrently on the *new* key merges character-by-character as usual. Renames are rare and
-/// deliberate; the alternative (keeping a tombstone alias) buys little for the complexity.
-fn rename_wiki_page_op(doc: &mut AutoCommit, from: &str, to: &str) -> Result<(), AutomergeError> {
-    let body = match doc.get(ROOT, from)? {
-        Some((Value::Object(ObjType::Text), id)) => doc.text(&id)?,
-        _ => String::new(),
-    };
-    write_wiki_page(doc, to, &body)?;
-    let format = read_wiki_meta(doc).get(from).cloned();
-    if let Some(format) = format {
-        set_wiki_format(doc, to, &format)?;
-    }
-    delete_wiki_page_op(doc, from)
-}
-
-// --- wiki history + reviewed (pending) edits (11x) ---------------------------
-//
-// Three more reserved NUL-prefixed root keys beside `\u{0}meta`, invisible to the page reader
-// (`read_wiki_map` skips NUL keys and non-`Text` values) and merged straight through by older
-// peers, so none of this disturbs a client that predates the feature:
-//
-// * `\u{0}hist`    - `page name -> { revision id -> { author, ts, body, kind, actor, note } }`.
-//   Every materialized change appends a revision holding the **full body snapshot** (pages are
-//   small text; a snapshot makes diff/rollback trivial and survives merges losslessly).
-// * `\u{0}pending` - `pending id -> { page, author, ts, expires, body }`: member edits awaiting
-//   review while the server's review mode is on.
-// * `\u{0}cfg`     - wiki-wide settings; today `review_days` (0 = off), an owner/admin LWW put.
-//
-// **Auto-acceptance is read-time, not write-time.** A pending edit whose deadline has passed is
-// treated as the page's live body by every reader deterministically (`doc + now -> state`);
-// nobody races to "apply" it, which matters in a CRDT where two peers splicing the same text
-// concurrently would duplicate it. The expired entry is folded into `\u{0}hist` lazily, by the
-// next *direct* write to that page, under a **deterministic revision id (= the pending id)** so
-// two peers folding concurrently converge on one history entry.
-//
-// Like the meta map, each container is created lazily, so two peers can concurrently `put_object`
-// it and automerge keeps both with one winner: reads union **all** conflicting containers
-// (winner last) and deletes hit all of them.
-
-/// The reserved root key holding the wiki's revision history (`page -> rev id -> revision`).
-const WIKI_HIST_KEY: &str = "\u{0}hist";
-/// The reserved root key holding pending (review-mode) edits (`pending id -> pending edit`).
-const WIKI_PENDING_KEY: &str = "\u{0}pending";
-/// The reserved root key holding wiki-wide settings (`review_days`).
-const WIKI_CFG_KEY: &str = "\u{0}cfg";
-/// The `\u{0}cfg` field: days a member edit waits for review before auto-accepting; 0 = off.
-const WCFG_REVIEW_DAYS: &str = "review_days";
-/// The most a review window may be: an unreviewed edit auto-accepts after at most this long.
-pub const MAX_WIKI_REVIEW_DAYS: u32 = 30;
-/// One day in milliseconds (review windows are whole days).
-const DAY_MS: u64 = 86_400_000;
-
-const WH_AUTHOR: &str = "author";
-const WH_TS: &str = "ts";
-const WH_BODY: &str = "body";
-const WH_KIND: &str = "kind";
-const WH_ACTOR: &str = "actor";
-const WH_NOTE: &str = "note";
-
-const WP_PAGE: &str = "page";
-const WP_AUTHOR: &str = "author";
-const WP_TS: &str = "ts";
-const WP_EXPIRES: &str = "expires";
-const WP_BODY: &str = "body";
-
-/// One entry in a page's revision history, newest-last as [`read_wiki_history`] returns them.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WikiRevision {
-    /// Stable revision id. For a revision born from a pending edit (approved / auto-accepted /
-    /// rejected) this **is** the pending id, so concurrent folding converges on one entry.
-    pub id: String,
-    /// The **proposer's** device fingerprint (who wrote the words), resolved to a display name
-    /// at render time like a message author.
-    pub author: String,
-    /// When the revision took effect, epoch-millis (for an auto-accepted edit, its deadline).
-    pub ts: u64,
-    /// The full page body as of this revision.
-    pub body: String,
-    /// What happened: `"edit"`, `"approve"`, `"auto"`, `"reject"`, `"rollback"`, `"delete"`,
-    /// or `"rename"`. A `"reject"` revision records the *proposed* body that was declined; it
-    /// was never live.
-    pub kind: String,
-    /// The reviewer's fingerprint for `"approve"`/`"reject"`; empty otherwise.
-    pub actor: String,
-    /// Context: the old name for `"rename"`, the restored revision id for `"rollback"`.
-    pub note: String,
-}
-
-/// A member edit sitting in the review queue.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WikiPendingEdit {
-    /// Stable id (random hex, minted like a message id).
-    pub id: String,
-    /// The page this edit targets (which may not exist yet: page creation queues too).
-    pub page: String,
-    /// The proposer's device fingerprint.
-    pub author: String,
-    /// When it was submitted, epoch-millis.
-    pub ts: u64,
-    /// When it auto-accepts if nobody reviews it, epoch-millis.
-    pub expires_ts: u64,
-    /// The proposed full page body.
-    pub body: String,
-}
-
-/// Every map currently living at reserved root key `key`, in automerge's conflict order (the
-/// **last** is the winner `doc.get` would return). Same union-read rationale as
-/// [`wiki_meta_objs`]: lazily-created containers can conflict, and a read must see all of them.
-fn reserved_map_objs(doc: &AutoCommit, key: &str) -> Vec<ObjId> {
-    doc.get_all(ROOT, key)
-        .into_iter()
-        .flatten()
-        .filter_map(|(v, id)| matches!(v, Value::Object(ObjType::Map)).then_some(id))
-        .collect()
-}
-
-/// Get (or create) the winner map at reserved root key `key`.
-fn reserved_map_obj(doc: &mut AutoCommit, key: &str) -> Result<ObjId, AutomergeError> {
-    match doc.get(ROOT, key)? {
-        Some((Value::Object(ObjType::Map), id)) => Ok(id),
-        _ => doc.put_object(ROOT, key, ObjType::Map),
-    }
-}
-
-/// Append one revision to `page`'s history. Writing the same revision id twice (concurrent
-/// folding of the same expired pending) converges: both writers store identical fields, and
-/// the id keys one entry.
-fn append_wiki_rev(
-    doc: &mut AutoCommit,
-    page: &str,
-    rev: &WikiRevision,
-) -> Result<(), AutomergeError> {
-    let hist = reserved_map_obj(doc, WIKI_HIST_KEY)?;
-    let pmap = match doc.get(&hist, page)? {
-        Some((Value::Object(ObjType::Map), id)) => id,
-        _ => doc.put_object(&hist, page, ObjType::Map)?,
-    };
-    let entry = match doc.get(&pmap, rev.id.as_str())? {
-        Some((Value::Object(ObjType::Map), id)) => id,
-        _ => doc.put_object(&pmap, rev.id.as_str(), ObjType::Map)?,
-    };
-    doc.put(&entry, WH_AUTHOR, rev.author.as_str())?;
-    doc.put(&entry, WH_TS, rev.ts as i64)?;
-    doc.put(&entry, WH_BODY, rev.body.as_str())?;
-    doc.put(&entry, WH_KIND, rev.kind.as_str())?;
-    doc.put(&entry, WH_ACTOR, rev.actor.as_str())?;
-    doc.put(&entry, WH_NOTE, rev.note.as_str())?;
-    Ok(())
-}
-
-/// Materialize `page`'s stored revision history, oldest first (ties broken by id, so every
-/// member reads the same order). Unions all conflicting containers at both levels; a revision
-/// id seen twice keeps the winner's copy.
-fn read_wiki_history(doc: &AutoCommit, page: &str) -> Vec<WikiRevision> {
-    let mut by_id: HashMap<String, WikiRevision> = HashMap::new();
-    for hist in reserved_map_objs(doc, WIKI_HIST_KEY) {
-        let pmaps: Vec<ObjId> = doc
-            .get_all(&hist, page)
-            .into_iter()
-            .flatten()
-            .filter_map(|(v, id)| matches!(v, Value::Object(ObjType::Map)).then_some(id))
-            .collect();
-        for pmap in pmaps {
-            for id in doc.keys(&pmap) {
-                if let Ok(Some((Value::Object(ObjType::Map), entry))) = doc.get(&pmap, &id) {
-                    by_id.insert(
-                        id.clone(),
-                        WikiRevision {
-                            id,
-                            author: str_field(doc, &entry, WH_AUTHOR),
-                            ts: int_field(doc, &entry, WH_TS),
-                            body: str_field(doc, &entry, WH_BODY),
-                            kind: str_field(doc, &entry, WH_KIND),
-                            actor: str_field(doc, &entry, WH_ACTOR),
-                            note: str_field(doc, &entry, WH_NOTE),
-                        },
-                    );
-                }
-            }
-        }
-    }
-    let mut out: Vec<WikiRevision> = by_id.into_values().collect();
-    out.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-    out
-}
-
-/// Store one pending edit in the review queue.
-fn write_wiki_pending(doc: &mut AutoCommit, p: &WikiPendingEdit) -> Result<(), AutomergeError> {
-    let pend = reserved_map_obj(doc, WIKI_PENDING_KEY)?;
-    let entry = match doc.get(&pend, p.id.as_str())? {
-        Some((Value::Object(ObjType::Map), id)) => id,
-        _ => doc.put_object(&pend, p.id.as_str(), ObjType::Map)?,
-    };
-    doc.put(&entry, WP_PAGE, p.page.as_str())?;
-    doc.put(&entry, WP_AUTHOR, p.author.as_str())?;
-    doc.put(&entry, WP_TS, p.ts as i64)?;
-    doc.put(&entry, WP_EXPIRES, p.expires_ts as i64)?;
-    doc.put(&entry, WP_BODY, p.body.as_str())?;
-    Ok(())
-}
-
-/// Every pending edit in the doc (expired ones included; callers split on `expires_ts`),
-/// oldest first, ties broken by id.
-fn read_wiki_pending_all(doc: &AutoCommit) -> Vec<WikiPendingEdit> {
-    let mut by_id: HashMap<String, WikiPendingEdit> = HashMap::new();
-    for pend in reserved_map_objs(doc, WIKI_PENDING_KEY) {
-        for id in doc.keys(&pend) {
-            if let Ok(Some((Value::Object(ObjType::Map), entry))) = doc.get(&pend, &id) {
-                let page = str_field(doc, &entry, WP_PAGE);
-                if page.is_empty() {
-                    continue; // a cleared/malformed entry is not a pending edit
-                }
-                by_id.insert(
-                    id.clone(),
-                    WikiPendingEdit {
-                        id,
-                        page,
-                        author: str_field(doc, &entry, WP_AUTHOR),
-                        ts: int_field(doc, &entry, WP_TS),
-                        expires_ts: int_field(doc, &entry, WP_EXPIRES),
-                        body: str_field(doc, &entry, WP_BODY),
-                    },
-                );
-            }
-        }
-    }
-    let mut out: Vec<WikiPendingEdit> = by_id.into_values().collect();
-    out.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-    out
-}
-
-/// Remove a pending edit from **all** conflicting queue containers (like the meta delete).
-fn delete_wiki_pending(doc: &mut AutoCommit, id: &str) -> Result<(), AutomergeError> {
-    for pend in reserved_map_objs(doc, WIKI_PENDING_KEY) {
-        if doc.get(&pend, id)?.is_some() {
-            doc.delete(&pend, id)?;
-        }
-    }
-    Ok(())
-}
-
-/// Re-target every pending edit aimed at page `from` to page `to` (a rename keeps the queue
-/// meaningful; an orphaned proposal would otherwise resurrect the old name at its deadline).
-fn repoint_wiki_pending(doc: &mut AutoCommit, from: &str, to: &str) -> Result<(), AutomergeError> {
-    for pend in reserved_map_objs(doc, WIKI_PENDING_KEY) {
-        let ids: Vec<String> = doc.keys(&pend).collect();
-        for id in ids {
-            if let Ok(Some((Value::Object(ObjType::Map), entry))) = doc.get(&pend, &id) {
-                if str_field(doc, &entry, WP_PAGE) == from {
-                    doc.put(&entry, WP_PAGE, to)?;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-/// The configured review window in days (0 = review off). Unions conflicting config maps,
-/// winner last; junk or out-of-range values read as "off" rather than surprising behavior.
-fn read_wiki_review_days(doc: &AutoCommit) -> u32 {
-    let mut days = 0u32;
-    for cfg in reserved_map_objs(doc, WIKI_CFG_KEY) {
-        let v = int_field(doc, &cfg, WCFG_REVIEW_DAYS);
-        if v <= MAX_WIKI_REVIEW_DAYS as u64 {
-            days = v as u32;
-        }
-    }
-    days
-}
-
-/// Set the review window (a plain LWW put; a toggle, like a page format).
-fn write_wiki_review_days(doc: &mut AutoCommit, days: u32) -> Result<(), AutomergeError> {
-    let cfg = reserved_map_obj(doc, WIKI_CFG_KEY)?;
-    doc.put(&cfg, WCFG_REVIEW_DAYS, days as i64)?;
-    Ok(())
-}
-
-/// The pending edits that have passed their deadline as of `now`: auto-accepted, in
-/// acceptance order (oldest deadline first, ties by id). The **last** one per page is that
-/// page's effective body.
-fn expired_wiki_pending(doc: &AutoCommit, now: u64) -> Vec<WikiPendingEdit> {
-    let mut out: Vec<WikiPendingEdit> = read_wiki_pending_all(doc)
-        .into_iter()
-        .filter(|p| p.expires_ts <= now)
-        .collect();
-    out.sort_by(|a, b| {
-        a.expires_ts
-            .cmp(&b.expires_ts)
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    out
-}
-
-/// Overlay auto-accepted pending edits onto the stored page map: the read-time half of
-/// review mode. `map` is mutated into the **effective** wiki every reader (pages, bodies,
-/// backlinks, pinning) sees.
-fn overlay_accepted_pending(doc: &AutoCommit, now: u64, map: &mut HashMap<String, String>) {
-    for p in expired_wiki_pending(doc, now) {
-        map.insert(p.page, p.body);
-    }
-}
-
-/// Fold `page`'s expired pending edits into its history (kind `"auto"`, ts = the deadline,
-/// revision id = the pending id, so concurrent folds converge) and drop them from the queue.
-/// Called at the head of every direct write to the page; the caller then writes the new body,
-/// which supersedes the accepted content the history entry preserves.
-fn fold_expired_wiki_pending(
-    doc: &mut AutoCommit,
-    page: &str,
-    now: u64,
-) -> Result<(), AutomergeError> {
-    for p in expired_wiki_pending(doc, now) {
-        if p.page != page {
-            continue;
-        }
-        append_wiki_rev(
-            doc,
-            page,
-            &WikiRevision {
-                id: p.id.clone(),
-                author: p.author,
-                ts: p.expires_ts,
-                body: p.body,
-                kind: "auto".into(),
-                actor: String::new(),
-                note: String::new(),
-            },
-        )?;
-        delete_wiki_pending(doc, &p.id)?;
-    }
-    Ok(())
+    WikiPageName::parse(name)
+        .map(|name| name.as_str().to_owned())
+        .map_err(AppError::Invalid)
 }
 
 // --- server events (the calendar) -------------------------------------------
@@ -2654,123 +1888,10 @@ fn fold_expired_wiki_pending(
 // the gate is honest-client-enforced (the op log is inner-signed, so authorship of a forged write
 // is attributable either way; the documented R6 residual).
 
-/// The reserved document id for the per-server calendar document.
-const CALENDAR_DOC: u128 = 0;
-/// Schema version written into every calendar doc, so a later shape can be told apart.
-const CALENDAR_VERSION: i64 = 1;
-const C_V: &str = "v";
-/// The map of `event id -> { … }` inside the calendar document. Kept under its own key (like the
-/// badge map) so the schema version can live beside it without ever colliding with an event id.
-const C_EVENTS: &str = "events";
-const C_TITLE: &str = "title";
-const C_BODY: &str = "body";
-const C_START: &str = "start";
-const C_END: &str = "end";
-const C_AUTHOR: &str = "author";
-const C_CREATED: &str = "created";
-/// The event's optional poster image, stored as the file's lowercase hex content address (the
-/// same address a `![alt](cid:HEX)` embed names), never as inline bytes: the calendar document
-/// is replicated to every member, so it carries the pointer and the blob travels the file path.
-const C_IMAGE: &str = "image";
-
-/// Maximum length of a server-event title, in UTF-8 bytes. Events live in a document every
-/// member replicates, so; like the channel topic and the livery values; they are size-bounded.
-pub const MAX_EVENT_TITLE_BYTES: usize = 120;
-/// Maximum length of a server-event body (its longer description), in UTF-8 bytes.
-pub const MAX_EVENT_BODY_BYTES: usize = 1024;
-/// Maximum length of a server-event image reference: one 32-byte content address in hex.
-pub const MAX_EVENT_IMAGE_HEX: usize = 64;
-
-/// One scheduled server event as the UI sees it. The `author` is the creator's **device
-/// fingerprint** (the key its [`Profile`] is stored under), resolved to a display name at
-/// render time exactly like a message author.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ServerEvent {
-    /// A stable per-event id (random hex), minted like a message id; so a delete addresses
-    /// exactly one event under concurrent merges.
-    pub id: String,
-    /// The event title (never empty in a stored entry).
-    pub title: String,
-    /// A longer description; empty if none.
-    pub body: String,
-    /// When the event starts, epoch-millis.
-    pub start_ts: u64,
-    /// When the event ends, epoch-millis; `0` = no end time.
-    pub end_ts: u64,
-    /// The creator's device fingerprint.
-    pub author: String,
-    /// When the event was created, epoch-millis (the creator's injected clock).
-    pub created_ts: u64,
-    /// The lowercase hex content address of the event's poster image, or empty for none. The
-    /// blob is fetched over the file path like any other embed, so an event whose image has not
-    /// arrived yet still reads fine; it just shows without a picture.
-    pub image: String,
-}
-
-/// Write one event entry into the calendar document, keyed by its id.
-fn write_event(doc: &mut AutoCommit, e: &ServerEvent) -> Result<(), AutomergeError> {
-    doc.put(ROOT, C_V, CALENDAR_VERSION)?;
-    let events = match doc.get(ROOT, C_EVENTS)? {
-        Some((Value::Object(ObjType::Map), id)) => id,
-        _ => doc.put_object(ROOT, C_EVENTS, ObjType::Map)?,
-    };
-    let entry = match doc.get(&events, e.id.as_str())? {
-        Some((Value::Object(ObjType::Map), id)) => id,
-        _ => doc.put_object(&events, e.id.as_str(), ObjType::Map)?,
-    };
-    doc.put(&entry, C_TITLE, e.title.as_str())?;
-    doc.put(&entry, C_BODY, e.body.as_str())?;
-    doc.put(&entry, C_START, e.start_ts as i64)?;
-    doc.put(&entry, C_END, e.end_ts as i64)?;
-    doc.put(&entry, C_AUTHOR, e.author.as_str())?;
-    doc.put(&entry, C_CREATED, e.created_ts as i64)?;
-    doc.put(&entry, C_IMAGE, e.image.as_str())?;
-    Ok(())
-}
-
-/// Remove the event with `id` from the calendar document. Ids are unique keys, so this removes
-/// (at most) the single matching entry. Returns whether one was there.
-fn delete_event_in_doc(doc: &mut AutoCommit, id: &str) -> Result<bool, AutomergeError> {
-    let Some((Value::Object(ObjType::Map), events)) = doc.get(ROOT, C_EVENTS)? else {
-        return Ok(false);
-    };
-    if doc.get(&events, id)?.is_none() {
-        return Ok(false);
-    }
-    doc.delete(&events, id)?;
-    Ok(true)
-}
-
-/// Materialize the calendar document into events sorted by **start time ascending** (ties broken
-/// by id, so every member reads the same order). A missing/foreign-shaped or title-less entry is
-/// skipped, so a malformed doc degrades to "fewer events" rather than junk rows.
-fn read_events(doc: &AutoCommit) -> Vec<ServerEvent> {
-    let mut out = Vec::new();
-    if let Ok(Some((Value::Object(ObjType::Map), events))) = doc.get(ROOT, C_EVENTS) {
-        for id in doc.keys(&events) {
-            if let Ok(Some((Value::Object(ObjType::Map), entry))) = doc.get(&events, &id) {
-                let title = str_field(doc, &entry, C_TITLE);
-                if title.is_empty() {
-                    continue; // a cleared/malformed entry is not an event
-                }
-                out.push(ServerEvent {
-                    id,
-                    title,
-                    body: str_field(doc, &entry, C_BODY),
-                    start_ts: int_field(doc, &entry, C_START),
-                    end_ts: int_field(doc, &entry, C_END),
-                    author: str_field(doc, &entry, C_AUTHOR),
-                    created_ts: int_field(doc, &entry, C_CREATED),
-                    // A peer that predates the field, or one that wrote junk, reads as "no
-                    // image" rather than as a broken address the UI would try to fetch.
-                    image: hex_cid_field(doc, &entry, C_IMAGE),
-                });
-            }
-        }
-    }
-    out.sort_by(|a, b| a.start_ts.cmp(&b.start_ts).then_with(|| a.id.cmp(&b.id)));
-    out
-}
+use catcoms_replication::calendar::{delete_event_in_doc, read_events, write_event, CALENDAR_DOC};
+pub use catcoms_replication::calendar::{
+    ServerEvent, MAX_EVENT_BODY_BYTES, MAX_EVENT_IMAGE_HEX, MAX_EVENT_TITLE_BYTES,
+};
 
 // --- member roles (Phase 10h + item 3) -------------------------------------
 //
@@ -2827,8 +1948,6 @@ impl Role {
     }
 }
 
-const FILES: &str = "files";
-
 /// The reserved root key holding per-server fileshare settings; today the owner's upload limit.
 ///
 /// NUL-prefixed and holding a `Map`, exactly like the wiki's `\u{0}cfg`, for the same two
@@ -2841,77 +1960,13 @@ const FILE_CFG_KEY: &str = "\u{0}cfg";
 /// The `\u{0}cfg` field: the largest file this server accepts, in bytes.
 const FCFG_MAX_FILE_BYTES: &str = "max_file_bytes";
 
-const F_NAME: &str = "name";
-const F_AUTHOR: &str = "author";
-// 10c: a virtual folder path for organisation (e.g. "", "docs", "embed/<fp>", "wiki/<page>",
-// "emoji"). The blob itself is still content-addressed; the path is mutable index metadata.
-const F_PATH: &str = "path";
-// 9h: the encoded FileRef (ciphertext CID + wrapped per-file key + plaintext CID + size +
-// mime). The file's bytes are stored/shared as ciphertext keyed by the ciphertext CID; only
-// members with the group file-wrap key can open it. Size/mime/cid are read back from here.
-const F_REF: &str = "ref";
-// Optional v2 origin attestation. Older listings remain readable but are not eligible for
-// specific-uploader automatic media trust, because their author label was only CRDT metadata.
-const F_SIGNER_KEY: &str = "signer_key";
-const F_SIGNATURE: &str = "signature";
-const FILE_ENTRY_ATTEST_DOMAIN: &[u8] = b"catcoms/file-entry-attestation/v1";
-// Circulation expiry for THIS listing (see [`FileExpiry`]): absent = never recorded (a listing
-// written before expiry existed), an explicit `null` = keep forever, an integer = the absolute
-// ms-epoch deadline. Additive: a reader that predates the field ignores it, and a listing
-// written by such a peer simply decodes as "not recorded".
-const F_EXPIRES: &str = "exp";
-
 /// How long a shared file stays in **circulation**; the default lifetime stamped on every new
 /// listing by [`Server::add_file`].
 ///
 /// One month, matching `catcoms_storage::ONE_MONTH_MS` (the retention engine's global default);
 /// re-declared here rather than imported so the app-layer stamp and the storage-layer policy can
 /// drift apart deliberately rather than by accident.
-pub const FILE_EXPIRY_DEFAULT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
-
-/// A listing's circulation deadline.
-///
-/// **What "expired" means (product rule):** the file stops being auto-circulated / auto-shared.
-/// It is **never deleted** from anyone's disk, and it stays fetchable by cid for as long as any
-/// peer still holds its chunks. Expiry is per **listing**, not per content: the same bytes listed
-/// under two names/folders (content dedup in [`Server::add_file`]) carry two independent
-/// deadlines.
-///
-/// **Nothing enforces this deadline.** It is *recorded and displayed* metadata only; no
-/// drop-from-circulation consults it, and `catcoms-storage`'s
-/// [`RetentionIndex`](catcoms_storage::RetentionIndex) is not wired in. Separately, each device's
-/// cache follows its own per-server size limit ([`cache_plan`], [`cache_housekeeping`]), which
-/// drops the oldest listings first and ignores this field: "never expires" (`FileExpiry::Never`)
-/// and wiki embeds are circulation rules members set for everyone, so they are deliberately not
-/// cache pins. A future expiry-enforcement pass must still consult
-/// [`Server::wiki_pinned_cids`] (wiki-embedded files never drop out of circulation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FileExpiry {
-    /// No deadline was ever recorded; a listing written before this field existed, or by a peer
-    /// that predates it. Distinct from [`FileExpiry::Never`]: we do not know what was intended,
-    /// so the UI says "not recorded (older share)" rather than promising anything.
-    Unrecorded,
-    /// Explicitly "never expires" (the Properties button, formerly "Keep forever"): never drops
-    /// out of circulation. Not a cache pin; see the type docs.
-    Never,
-    /// Drops out of circulation at this absolute ms-epoch instant.
-    At(u64),
-}
-
-impl FileExpiry {
-    /// The deadline in ms epoch, if one is recorded. Both [`FileExpiry::Unrecorded`] and
-    /// [`FileExpiry::Never`] answer `None`; use the variant itself to tell them apart.
-    pub fn deadline_ms(self) -> Option<u64> {
-        match self {
-            FileExpiry::At(ms) => Some(ms),
-            _ => None,
-        }
-    }
-    /// Whether a deadline (or an explicit keep-forever) was ever recorded for this listing.
-    pub fn is_recorded(self) -> bool {
-        !matches!(self, FileExpiry::Unrecorded)
-    }
-}
+pub const FILE_EXPIRY_DEFAULT_MS: u64 = catcoms_sync::workspace_wiki::MEMBER_FILE_LIFETIME_MS;
 
 /// Hard maximum file size the protocol will carry. Chunked transfer splits a file into
 /// [`CHUNK_BYTES`] pieces, so this is a whole-**file** cap, no longer the per-blob transport
@@ -2940,21 +1995,11 @@ pub const DEFAULT_FILE_SIZE_LIMIT: u64 = 256 * 1024 * 1024;
 /// misconfiguration rather than a policy.
 pub const MIN_FILE_SIZE_LIMIT: u64 = 1024 * 1024;
 
-/// Maximum number of file-index rows this implementation publishes or materializes. A current
-/// malicious member can still append CRDT rows, but rows beyond this deterministic boundary do
-/// not trigger unbounded manifest parsing or Ed25519 verification on every file-list refresh.
-pub const MAX_FILE_ENTRIES: usize = 256;
 /// Maximum number of distinct wrapped-key/reference claims storage inspection will authenticate
 /// against one ciphertext CID. Honest deduplication reuses a byte-identical reference, while a
 /// larger set can only be contradictory or adversarial. Failing that CID closed prevents one held
 /// 8 MiB blob from being decrypted thousands of times inside the single server actor.
 const MAX_FILE_REF_VARIANTS_PER_CID: usize = 4;
-const MAX_FILE_NAME_BYTES: usize = 255;
-const MAX_FILE_AUTHOR_BYTES: usize = 128;
-const MAX_FILE_PATH_BYTES: usize = 2048;
-const MAX_FILE_MIME_BYTES: usize = 255;
-const MAX_FILE_REF_BYTES: usize = 64 * 1024;
-
 /// Plaintext chunk size for large-file transfer. Chosen well under the blob-fetch response cap
 /// (`MAX_BLOB_RESPONSE` = 16 MiB) so each *sealed* chunk (≈ chunk + ~44 B) fits one response.
 ///
@@ -2985,13 +2030,7 @@ pub struct FileRange {
     pub provider: Option<String>,
 }
 
-fn file_manifest_version(file_ref: &[u8]) -> [u8; 32] {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"mewtual-file-media-manifest/v1");
-    hasher.update(&(file_ref.len() as u64).to_be_bytes());
-    hasher.update(file_ref);
-    *hasher.finalize().as_bytes()
-}
+use catcoms_replication::file_index::file_manifest_version;
 
 /// Stable identity of one exact encrypted-chunk reference, including its wrapped key, declared
 /// size and MIME. A ciphertext CID alone identifies only the sealed bytes: a hostile listing can
@@ -3138,6 +2177,70 @@ pub struct FileListing {
     pub manifest_version: [u8; 32],
 }
 
+fn listing_presence(entry: &FileEntry, mut has: impl FnMut(&Cid) -> bool) -> (u32, u32) {
+    match FileManifest::decode_or_legacy(&entry.file_ref) {
+        Ok(manifest) => {
+            let total = manifest.chunks.len() as u32;
+            let held = manifest
+                .chunks
+                .iter()
+                .filter(|c| has(&c.ciphertext_cid))
+                .count() as u32;
+            (held, total)
+        }
+        Err(_) => (0, 0),
+    }
+}
+
+/// A shared file as serialized to the frontend. `cid` is the hex content address used to
+/// download it.
+#[derive(serde::Serialize, Clone, Debug)]
+pub struct UiFile {
+    pub name: String,
+    pub size: u64,
+    pub mime: String,
+    pub cid: String,
+    pub author: String,
+    /// Full attested signer identity. Empty for unsigned/invalid legacy listings.
+    pub author_identity: String,
+    /// Cryptographic group-bound proof for the uploader label; legacy listings are false.
+    pub author_verified: bool,
+    pub path: String,
+    /// Chunks of this file already held locally (availability indicator).
+    pub held: u32,
+    /// Total chunks the file is split into.
+    pub total: u32,
+    /// Internal join key for the exact actor snapshot. The webview neither needs nor gets this
+    /// digest; it only sees whether the native verified-inventory policy admitted the row.
+    #[serde(skip_serializing)]
+    pub manifest_version: [u8; 32],
+    /// When this listing drops out of circulation, ms epoch. `null` means either "keep forever"
+    /// or "never recorded"; `expires_known` tells those apart. Recorded metadata only: nothing
+    /// enforces it yet (see `catcoms_app::FileExpiry`).
+    pub expires: Option<u64>,
+    /// Whether an expiry was ever recorded for this listing. `false` = a legacy share from before
+    /// expiry existed ("not recorded"); `true` + `expires == null` = an explicit keep-forever.
+    pub expires_known: bool,
+}
+
+pub fn ui_file(listing: FileListing) -> UiFile {
+    UiFile {
+        name: listing.entry.name,
+        size: listing.entry.size,
+        mime: listing.entry.mime,
+        cid: hex::encode(&listing.entry.cid),
+        author: listing.entry.author,
+        author_identity: listing.entry.author_identity,
+        author_verified: listing.entry.author_verified,
+        path: listing.entry.path,
+        held: listing.held_chunks,
+        total: listing.total_chunks,
+        manifest_version: listing.manifest_version,
+        expires: listing.entry.expires.deadline_ms(),
+        expires_known: listing.entry.expires.is_recorded(),
+    }
+}
+
 /// The shared file list with per-file local-availability counts, plus whether a live peer has
 /// previously served roster-verified catch-up. `has_peers` is a cheap in-memory signal; it does
 /// NOT prove a given file is held by any peer, only that an authenticated fetch could be tried.
@@ -3209,40 +2312,7 @@ fn normalize_path(path: &str) -> String {
         .join("/")
 }
 
-fn push_attested_part(out: &mut Vec<u8>, part: &[u8]) {
-    out.extend_from_slice(&(part.len() as u64).to_be_bytes());
-    out.extend_from_slice(part);
-}
-
-/// Canonical, group-bound statement proving which device created one exact file listing.
-fn file_entry_attestation_payload(
-    group_id: &[u8],
-    name: &str,
-    author: &str,
-    path: &str,
-    file_ref: &[u8],
-) -> Vec<u8> {
-    let mut out = Vec::with_capacity(
-        FILE_ENTRY_ATTEST_DOMAIN.len()
-            + group_id.len()
-            + name.len()
-            + author.len()
-            + path.len()
-            + file_ref.len()
-            + 5 * 8,
-    );
-    out.extend_from_slice(FILE_ENTRY_ATTEST_DOMAIN);
-    for part in [
-        group_id,
-        name.as_bytes(),
-        author.as_bytes(),
-        path.as_bytes(),
-        file_ref,
-    ] {
-        push_attested_part(&mut out, part);
-    }
-    out
-}
+use catcoms_storage::filecrypto::file_entry_attestation_payload;
 
 /// The largest file this server accepts, from the index doc's reserved config map.
 ///
@@ -3267,141 +2337,6 @@ fn write_file_size_limit(doc: &mut AutoCommit, bytes: u64) -> Result<(), Automer
     let cfg = reserved_map_obj(doc, FILE_CFG_KEY)?;
     doc.put(&cfg, FCFG_MAX_FILE_BYTES, bytes)?;
     Ok(())
-}
-
-/// Concurrent first uploads can create distinct List objects at ROOT/FILES. Preserve every such
-/// list rather than treating Automerge's winning object as the whole index. Object-id ordering is
-/// stable across replicas and survives save/load; it also defines the shared bounded row prefix.
-///
-/// Automerge 0.10 internally materializes all conflicting property values in both get/get_all.
-/// This limits application-level list/row work, not the dependency's inherited history allocation.
-fn file_index_lists(doc: &AutoCommit) -> Result<Vec<ObjId>, AutomergeError> {
-    let values = doc.get_all(ROOT, FILES)?;
-    if values.len() > MAX_FILE_ENTRIES {
-        return Err(AutomergeError::Fail);
-    }
-    let mut lists: Vec<_> = values
-        .into_iter()
-        .filter_map(|(value, object)| {
-            matches!(value, Value::Object(ObjType::List)).then_some(object)
-        })
-        .collect();
-    lists.sort_by_key(ToString::to_string);
-    Ok(lists)
-}
-
-/// Snapshot locations before decoding or mutation. Malformed rows still consume the ONE shared
-/// 256-row budget. Deletion walks this snapshot backwards, never newly revealed tail rows.
-fn file_index_positions(
-    doc: &AutoCommit,
-) -> Result<Vec<(ObjId, usize, Option<ObjId>)>, AutomergeError> {
-    let mut positions = Vec::new();
-    for list in file_index_lists(doc)? {
-        let limit = doc.length(&list).min(MAX_FILE_ENTRIES - positions.len());
-        for index in 0..limit {
-            let row = match doc.get(&list, index)? {
-                Some((Value::Object(ObjType::Map), row)) => Some(row),
-                _ => None,
-            };
-            positions.push((list.clone(), index, row));
-        }
-        if positions.len() == MAX_FILE_ENTRIES {
-            break;
-        }
-    }
-    Ok(positions)
-}
-
-/// Append a file entry (name + author + folder path + encoded `FileRef` + circulation expiry)
-/// to the index doc.
-fn write_file_entry(
-    doc: &mut AutoCommit,
-    name: &str,
-    author: &str,
-    path: &str,
-    file_ref: &[u8],
-    expires: FileExpiry,
-    attestation: Option<(&[u8], &[u8])>,
-) -> Result<(), AutomergeError> {
-    let list = match file_index_lists(doc)?.pop() {
-        Some(id) => id,
-        None => doc.put_object(ROOT, FILES, ObjType::List)?,
-    };
-    let index = doc.length(&list);
-    let entry = doc.insert_object(&list, index, ObjType::Map)?;
-    doc.put(&entry, F_NAME, name)?;
-    doc.put(&entry, F_AUTHOR, author)?;
-    doc.put(&entry, F_PATH, path)?;
-    doc.put(&entry, F_REF, ScalarValue::Bytes(file_ref.to_vec()))?;
-    if let Some((public_key, signature)) = attestation {
-        doc.put(
-            &entry,
-            F_SIGNER_KEY,
-            ScalarValue::Bytes(public_key.to_vec()),
-        )?;
-        doc.put(&entry, F_SIGNATURE, ScalarValue::Bytes(signature.to_vec()))?;
-    }
-    put_expiry(doc, &entry, expires)?;
-    Ok(())
-}
-
-/// Write a listing's circulation expiry. [`FileExpiry::Unrecorded`] leaves the key **absent**;
-/// that is exactly what a legacy entry looks like, so it is the one state we never fabricate on
-/// an entry that already has a deadline (`set_file_expiry` can only ask for the other two).
-fn put_expiry(
-    doc: &mut AutoCommit,
-    entry: &ObjId,
-    expires: FileExpiry,
-) -> Result<(), AutomergeError> {
-    match expires {
-        FileExpiry::Unrecorded => {}
-        // An explicit null is distinguishable from an absent key on read, which is what keeps
-        // "keep forever" and "never recorded" apart across a merge.
-        FileExpiry::Never => doc.put(entry, F_EXPIRES, ScalarValue::Null)?,
-        FileExpiry::At(ms) => doc.put(entry, F_EXPIRES, ScalarValue::Uint(ms))?,
-    }
-    Ok(())
-}
-
-/// Read a listing's circulation expiry. Absent (or any unexpected scalar type) decodes as
-/// [`FileExpiry::Unrecorded`], so a legacy entry; and any entry a future peer writes oddly;
-/// round-trips without claiming a deadline it never had.
-fn expiry_field(doc: &AutoCommit, obj: &ObjId) -> FileExpiry {
-    match doc.get(obj, F_EXPIRES) {
-        Ok(Some((Value::Scalar(s), _))) => match s.as_ref() {
-            ScalarValue::Null => FileExpiry::Never,
-            ScalarValue::Uint(u) => FileExpiry::At(*u),
-            ScalarValue::Int(i) if *i >= 0 => FileExpiry::At(*i as u64),
-            _ => FileExpiry::Unrecorded,
-        },
-        _ => FileExpiry::Unrecorded,
-    }
-}
-
-/// Read a string without cloning a hostile oversized scalar out of the Automerge document.
-/// Absent/wrong-type fields retain the legacy empty-string behavior; oversized fields reject the
-/// row because they would make repeated materialization unbounded.
-fn bounded_file_string(doc: &AutoCommit, obj: &ObjId, key: &str, max: usize) -> Option<String> {
-    match doc.get(obj, key) {
-        Ok(Some((Value::Scalar(value), _))) => match value.as_ref() {
-            ScalarValue::Str(text) if text.len() <= max => Some(text.to_string()),
-            ScalarValue::Str(_) => None,
-            _ => Some(String::new()),
-        },
-        _ => Some(String::new()),
-    }
-}
-
-/// Read bytes only after checking their borrowed length, avoiding an attacker-sized clone.
-fn bounded_file_bytes(doc: &AutoCommit, obj: &ObjId, key: &str, max: usize) -> Option<Vec<u8>> {
-    match doc.get(obj, key) {
-        Ok(Some((Value::Scalar(value), _))) => match value.as_ref() {
-            ScalarValue::Bytes(bytes) if bytes.len() <= max => Some(bytes.clone()),
-            ScalarValue::Bytes(_) => None,
-            _ => Some(Vec::new()),
-        },
-        _ => Some(Vec::new()),
-    }
 }
 
 /// Materialize the file index document into the UI's file list (size/mime/cid come from the
@@ -3629,17 +2564,6 @@ impl FileUsage {
             && self.status_count == 0
             && self.chat_count == 0
             && self.event_count == 0
-    }
-}
-
-/// Read a content-address field: a lowercase hex string, or empty if absent, another type, or
-/// not a plausible address (so a malformed entry can never send the UI fetching nonsense).
-fn hex_cid_field(doc: &AutoCommit, obj: &ObjId, key: &str) -> String {
-    let v = str_field(doc, obj, key);
-    if !v.is_empty() && v.len() <= MAX_EVENT_IMAGE_HEX && v.bytes().all(|b| b.is_ascii_hexdigit()) {
-        v.to_ascii_lowercase()
-    } else {
-        String::new()
     }
 }
 
@@ -5225,52 +4149,7 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         let doc = self.sync.doc(DocType::FileIndex, FILE_INDEX_DOC)?.doc();
         let key = self.sync.my_public_key();
         let author = self.my_fingerprint();
-        for (_, _, row) in file_index_positions(doc).ok()? {
-            let Some(row) = row else {
-                continue;
-            };
-            if bounded_file_string(doc, &row, F_NAME, MAX_FILE_NAME_BYTES).as_deref() != Some(name)
-                || bounded_file_string(doc, &row, F_PATH, MAX_FILE_PATH_BYTES).as_deref()
-                    != Some(folder)
-                || bounded_file_string(doc, &row, F_AUTHOR, MAX_FILE_AUTHOR_BYTES).as_deref()
-                    != Some(&author)
-                || bounded_file_bytes(doc, &row, F_SIGNER_KEY, 32).as_deref()
-                    != Some(key.as_slice())
-            {
-                continue;
-            }
-            let Some(reference) = bounded_file_bytes(doc, &row, F_REF, MAX_FILE_REF_BYTES) else {
-                continue;
-            };
-            if !FileManifest::decode_or_legacy(&reference)
-                .is_ok_and(|manifest| manifest.plaintext_cid == *cid)
-            {
-                continue;
-            }
-            let Some(signature) = bounded_file_bytes(doc, &row, F_SIGNATURE, 64) else {
-                continue;
-            };
-            if signature
-                .as_slice()
-                .try_into()
-                .is_ok_and(|signature: &[u8; 64]| {
-                    verify_with_public_bytes(
-                        &key,
-                        &file_entry_attestation_payload(
-                            &self.sync.group_id(),
-                            name,
-                            &author,
-                            folder,
-                            &reference,
-                        ),
-                        signature,
-                    )
-                })
-            {
-                return Some(row);
-            }
-        }
-        None
+        owned_slot(doc, &self.sync.group_id(), &key, &author, name, folder, cid)
     }
 
     /// Publish the file-index entry for an upload whose chunks are already sealed and stored,
@@ -5394,43 +4273,16 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
                 "file index has reached its {MAX_FILE_ENTRIES}-entry limit"
             )));
         }
-        if listed
-            .iter()
-            .any(|entry| entry.cid == plaintext_cid.as_bytes())
+        let old_ref = replacement.as_ref().and_then(|row| {
+            self.sync
+                .doc(DocType::FileIndex, FILE_INDEX_DOC)
+                .and_then(|doc| bounded_file_bytes(doc.doc(), row, F_REF, MAX_FILE_REF_BYTES))
+        });
+        if let Err(error) =
+            file_resolution::admit_upload_variant(&listed, &manifest, old_ref.as_deref())
         {
-            let Some(resolved) = file_resolution::resolve(&listed, &plaintext_cid) else {
-                self.discard_upload_chunks(&manifest.chunks);
-                return Err(AppError::Invalid(
-                    "conflicting file manifests prevent repair".into(),
-                ));
-            };
-            if !file_resolution::equivalent(&resolved.variants[0].1, &manifest) {
-                self.discard_upload_chunks(&manifest.chunks);
-                return Err(AppError::Invalid(
-                    "repair upload differs from the listed chunk layout or MIME".into(),
-                ));
-            }
-            // Other names may still reference an owned row's old manifest. Reserve a variant
-            // unless replacing this row really removes the last reference to that encryption.
-            let old_ref = replacement.as_ref().and_then(|row| {
-                self.sync
-                    .doc(DocType::FileIndex, FILE_INDEX_DOC)
-                    .and_then(|doc| bounded_file_bytes(doc.doc(), row, F_REF, MAX_FILE_REF_BYTES))
-            });
-            let removes_variant = old_ref.as_ref().is_some_and(|reference| {
-                listed
-                    .iter()
-                    .filter(|entry| &entry.file_ref == reference)
-                    .count()
-                    == 1
-            });
-            if resolved.variants.len() >= file_resolution::MAX_MANIFEST_VARIANTS && !removes_variant
-            {
-                self.discard_upload_chunks(&manifest.chunks);
-                return Err(AppError::Invalid(
-                    "too many encrypted variants to publish a repair".into(),
-                ));
-            }
+            self.discard_upload_chunks(&manifest.chunks);
+            return Err(error);
         }
         // Promote before posting. A crash may leave orphans, never a successful listing that
         // depends on staging a restart clears. Verify the supplied whole-file claim as well.
@@ -5785,18 +4637,7 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
     /// How many of a listed file's chunks this device holds locally, as `(held, total)`. A pure
     /// local blob-store check (zero network cost). A corrupt/undecodable `file_ref` yields `(0, 0)`.
     fn chunk_holding(&self, entry: &FileEntry) -> (u32, u32) {
-        match FileManifest::decode_or_legacy(&entry.file_ref) {
-            Ok(manifest) => {
-                let total = manifest.chunks.len() as u32;
-                let held = manifest
-                    .chunks
-                    .iter()
-                    .filter(|c| self.sync.has_blob(&c.ciphertext_cid))
-                    .count() as u32;
-                (held, total)
-            }
-            Err(_) => (0, 0),
-        }
+        listing_presence(entry, |cid| self.sync.has_blob(cid))
     }
 
     /// The shared file list with per-file local-availability counts and a cheap "any peer
@@ -6609,46 +5450,19 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         end_ts: u64,
         image: &str,
     ) -> Result<String, AppError> {
-        let title = title.trim();
-        if title.is_empty() {
-            return Err(AppError::Invalid("an event needs a title".into()));
-        }
-        if title.len() > MAX_EVENT_TITLE_BYTES {
-            return Err(AppError::Invalid(format!(
-                "event title too long: {} bytes (max {MAX_EVENT_TITLE_BYTES})",
-                title.len()
-            )));
-        }
-        if body.len() > MAX_EVENT_BODY_BYTES {
-            return Err(AppError::Invalid(format!(
-                "event body too long: {} bytes (max {MAX_EVENT_BODY_BYTES})",
-                body.len()
-            )));
-        }
-        if end_ts != 0 && end_ts < start_ts {
-            return Err(AppError::Invalid(
-                "an event cannot end before it starts".into(),
-            ));
-        }
-        let image = image.trim().to_ascii_lowercase();
-        if !image.is_empty()
-            && (image.len() > MAX_EVENT_IMAGE_HEX || !image.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(AppError::Invalid(
-                "an event image must be a file content address".into(),
-            ));
-        }
-        let event = ServerEvent {
-            id: self.sync.random_id(),
-            title: title.to_string(),
-            body: body.to_string(),
+        let mut event = catcoms_replication::calendar::EventDraft {
+            title,
+            body,
             start_ts,
             end_ts,
-            author: self.my_fingerprint(),
-            created_ts: self.sync.now_ms(),
             image,
-        };
-        let id = event.id.clone();
+        }
+        .validated()
+        .map_err(AppError::Invalid)?;
+        let id = self.sync.random_id();
+        event.id = id.clone();
+        event.author = self.my_fingerprint();
+        event.created_ts = self.sync.now_ms();
         self.sync
             .post(DocType::Calendar, CALENDAR_DOC, |d| write_event(d, &event))
             .await?;
@@ -6661,11 +5475,18 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
     /// event is gone or you may not delete it.
     pub async fn delete_event(&mut self, id: &str) -> Result<(), AppError> {
         let me = self.my_fingerprint();
-        let Some(event) = self.events().into_iter().find(|e| e.id == id) else {
+        if !self.events().iter().any(|e| e.id == id) {
             return Err(AppError::Invalid("no such event".into()));
-        };
+        }
         let moderator = matches!(self.my_role(), Role::Owner | Role::Admin);
-        if event.author != me && !moderator {
+        if !moderator
+            && !self
+                .sync
+                .doc(DocType::Calendar, CALENDAR_DOC)
+                .is_some_and(|doc| {
+                    catcoms_replication::calendar::all_entries_by(doc.doc(), id, &me)
+                })
+        {
             return Err(AppError::Invalid(
                 "you can only delete your own events".into(),
             ));
@@ -6711,12 +5532,7 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         let now = self.sync.now_ms();
         self.sync
             .doc(DocType::Wiki, WIKI_DOC)
-            .map(|d| {
-                let doc = d.doc();
-                let mut map = read_wiki_map(doc);
-                overlay_accepted_pending(doc, now, &mut map);
-                map
-            })
+            .map(|d| effective_wiki_map(d.doc(), now))
             .unwrap_or_default()
     }
 
@@ -6760,41 +5576,27 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         kind: &str,
         note: &str,
     ) -> Result<bool, AppError> {
-        let name = valid_wiki_name(name)?;
-        let me = self.my_fingerprint();
-        let now = self.sync.now_ms();
-        let review = self.wiki_review_days();
-        if review > 0 && matches!(self.my_role(), Role::Member) {
-            let pending = WikiPendingEdit {
-                id: self.sync.random_id(),
-                page: name,
-                author: me,
-                ts: now,
-                expires_ts: now.saturating_add(u64::from(review) * DAY_MS),
-                body: body.to_string(),
-            };
-            self.sync
-                .post(DocType::Wiki, WIKI_DOC, |d| write_wiki_pending(d, &pending))
-                .await?;
-            return Ok(true);
-        }
+        let name = WikiPageName::parse(name).map_err(AppError::Invalid)?;
+        // Most Wikis publish immediately; skip roster verification when review is off.
+        let review_member_edit =
+            self.wiki_review_days() != 0 && matches!(self.my_role(), Role::Member);
         let rev = WikiRevision {
+            author: self.my_fingerprint(),
+            ts: self.sync.now_ms(),
             id: self.sync.random_id(),
-            author: me,
-            ts: now,
             body: body.to_string(),
             kind: kind.to_string(),
-            actor: String::new(),
             note: note.to_string(),
+            ..WikiRevision::default()
         };
+        let mut queued = false;
         self.sync
-            .post(DocType::Wiki, WIKI_DOC, |d| {
-                fold_expired_wiki_pending(d, &name, now)?;
-                write_wiki_page(d, &name, body)?;
-                append_wiki_rev(d, &name, &rev)
+            .post(DocType::Wiki, WIKI_DOC, |doc| {
+                queued = save_wiki_revision(doc, name, rev, review_member_edit)?;
+                Ok(())
             })
             .await?;
-        Ok(false)
+        Ok(queued)
     }
 
     /// A page's revision history, oldest first: the stored revisions plus a synthesized
@@ -6804,25 +5606,7 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         let now = self.sync.now_ms();
         self.sync
             .doc(DocType::Wiki, WIKI_DOC)
-            .map(|d| {
-                let doc = d.doc();
-                let mut revs = read_wiki_history(doc, page);
-                for p in expired_wiki_pending(doc, now) {
-                    if p.page == page && !revs.iter().any(|r| r.id == p.id) {
-                        revs.push(WikiRevision {
-                            id: p.id,
-                            author: p.author,
-                            ts: p.expires_ts,
-                            body: p.body,
-                            kind: "auto".into(),
-                            actor: String::new(),
-                            note: String::new(),
-                        });
-                    }
-                }
-                revs.sort_by(|a, b| a.ts.cmp(&b.ts).then_with(|| a.id.cmp(&b.id)));
-                revs
-            })
+            .map(|d| effective_wiki_history(d.doc(), page, now))
             .unwrap_or_default()
     }
 
@@ -6906,61 +5690,13 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         Ok(())
     }
 
-    /// Approve a pending edit: publish its body and record an `"approve"` revision (id = the
-    /// pending id, author = the proposer, actor = the approver). **Owner or admin only.**
-    pub async fn approve_wiki_edit(&mut self, pending_id: &str) -> Result<(), AppError> {
-        if !matches!(self.my_role(), Role::Owner | Role::Admin) {
-            return Err(AppError::Invalid(
-                "only an owner or admin can approve a wiki edit".into(),
-            ));
-        }
-        let now = self.sync.now_ms();
-        let Some(pending) = self
-            .sync
-            .doc(DocType::Wiki, WIKI_DOC)
-            .map(|d| read_wiki_pending_all(d.doc()))
-            .unwrap_or_default()
-            .into_iter()
-            .find(|p| p.id == pending_id)
-        else {
-            return Err(AppError::Invalid(format!(
-                "no pending wiki edit {pending_id:?}"
-            )));
-        };
-        let rev = WikiRevision {
-            id: pending.id.clone(),
-            author: pending.author.clone(),
-            ts: now,
-            body: pending.body.clone(),
-            kind: "approve".into(),
-            actor: self.my_fingerprint(),
-            note: String::new(),
-        };
-        self.sync
-            .post(DocType::Wiki, WIKI_DOC, |d| {
-                // Fold first: an OLDER proposal for this page that lapsed while this one waited
-                // is already the live body by the read-time overlay. Left in the queue it would
-                // keep overriding the body this approval just published, so it becomes stored
-                // history here and stops being an overlay.
-                fold_expired_wiki_pending(d, &pending.page, now)?;
-                write_wiki_page(d, &pending.page, &pending.body)?;
-                append_wiki_rev(d, &pending.page, &rev)?;
-                delete_wiki_pending(d, &pending.id)
-            })
-            .await?;
-        Ok(())
-    }
-
-    /// Decline a pending edit: drop it from the queue and record a `"reject"` revision holding
-    /// the proposed body (auditable, never live). **Owner or admin only.** An edit past its
-    /// deadline has already auto-accepted and errors; roll the page back instead.
-    pub async fn reject_wiki_edit(&mut self, pending_id: &str) -> Result<(), AppError> {
-        if !matches!(self.my_role(), Role::Owner | Role::Admin) {
-            return Err(AppError::Invalid(
-                "only an owner or admin can decline a wiki edit".into(),
-            ));
-        }
-        let now = self.sync.now_ms();
+    /// Review decisions can arrive after a page or review panel has been left open.
+    /// Read the same deadline as ordinary Wiki readers before authoring any decision.
+    fn reviewable_wiki_edit(
+        &self,
+        pending_id: &str,
+        now: u64,
+    ) -> Result<WikiPendingEdit, AppError> {
         let Some(pending) = self
             .sync
             .doc(DocType::Wiki, WIKI_DOC)
@@ -6978,6 +5714,55 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
                 "this edit already auto-accepted; roll the page back instead".into(),
             ));
         }
+        Ok(pending)
+    }
+
+    /// Approve a pending edit: publish its body and record an `"approve"` revision (id = the
+    /// pending id, author = the proposer, actor = the approver). **Owner or admin only.**
+    pub async fn approve_wiki_edit(&mut self, pending_id: &str) -> Result<(), AppError> {
+        if !matches!(self.my_role(), Role::Owner | Role::Admin) {
+            return Err(AppError::Invalid(
+                "only an owner or admin can approve a wiki edit".into(),
+            ));
+        }
+        let now = self.sync.now_ms();
+        let pending = self.reviewable_wiki_edit(pending_id, now)?;
+        let page = WikiPageName::parse(&pending.page).map_err(AppError::Invalid)?;
+        let rev = WikiRevision {
+            id: pending.id.clone(),
+            author: pending.author.clone(),
+            ts: now,
+            body: pending.body.clone(),
+            kind: "approve".into(),
+            actor: self.my_fingerprint(),
+            note: String::new(),
+        };
+        self.sync
+            .post(DocType::Wiki, WIKI_DOC, |d| {
+                // Fold first: an OLDER proposal for this page that lapsed while this one waited
+                // is already the live body by the read-time overlay. Left in the queue it would
+                // keep overriding the body this approval just published, so it becomes stored
+                // history here and stops being an overlay.
+                fold_expired_wiki_pending(d, &pending.page, now)?;
+                write_wiki_page(d, page, &pending.body)?;
+                append_wiki_rev(d, &pending.page, &rev)?;
+                delete_wiki_pending(d, &pending.id)
+            })
+            .await?;
+        Ok(())
+    }
+
+    /// Decline a pending edit: drop it from the queue and record a `"reject"` revision holding
+    /// the proposed body (auditable, never live). **Owner or admin only.** An edit past its
+    /// deadline has already auto-accepted and errors; roll the page back instead.
+    pub async fn reject_wiki_edit(&mut self, pending_id: &str) -> Result<(), AppError> {
+        if !matches!(self.my_role(), Role::Owner | Role::Admin) {
+            return Err(AppError::Invalid(
+                "only an owner or admin can decline a wiki edit".into(),
+            ));
+        }
+        let now = self.sync.now_ms();
+        let pending = self.reviewable_wiki_edit(pending_id, now)?;
         let rev = WikiRevision {
             id: pending.id.clone(),
             author: pending.author.clone(),
@@ -6989,9 +5774,8 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         };
         self.sync
             .post(DocType::Wiki, WIKI_DOC, |d| {
-                // Same fold as on approval: a lapsed older proposal is settled content, not a
-                // standing overlay, and declining this one must not leave that ambiguous.
-                fold_expired_wiki_pending(d, &pending.page, now)?;
+                // Declining this edit does not write a new body. An older auto-accepted
+                // edit remains the live page, including when it first created that page.
                 append_wiki_rev(d, &pending.page, &rev)?;
                 delete_wiki_pending(d, &pending.id)
             })
@@ -7084,7 +5868,8 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
     /// `"rename"` revision on the new name notes where it came from.
     pub async fn rename_wiki_page(&mut self, from: &str, to: &str) -> Result<(), AppError> {
         let from = valid_wiki_name(from)?;
-        let to = valid_wiki_name(to)?;
+        let target = WikiPageName::parse(to).map_err(AppError::Invalid)?;
+        let to = target.as_str();
         if self.wiki_review_days() > 0 && matches!(self.my_role(), Role::Member) {
             return Err(AppError::Invalid(
                 "only an owner or admin can rename a page while edit review is on".into(),
@@ -7094,7 +5879,7 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         let Some(body) = pages.get(&from).cloned() else {
             return Err(AppError::Invalid(format!("no such wiki page {from:?}")));
         };
-        if from != to && pages.contains_key(&to) {
+        if from != to && pages.contains_key(to) {
             return Err(AppError::Invalid(format!(
                 "wiki page {to:?} already exists"
             )));
@@ -7115,12 +5900,12 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
         self.sync
             .post(DocType::Wiki, WIKI_DOC, |d| {
                 fold_expired_wiki_pending(d, &from, now)?;
-                rename_wiki_page_op(d, &from, &to)?;
+                rename_wiki_page_op(d, &from, target)?;
                 // The stored body the op copied can trail the effective one (an accepted
                 // pending not folded elsewhere); write the body every reader saw.
-                write_wiki_page(d, &to, &body)?;
-                repoint_wiki_pending(d, &from, &to)?;
-                append_wiki_rev(d, &to, &rev)
+                write_wiki_page(d, target, &body)?;
+                repoint_wiki_pending(d, &from, to)?;
+                append_wiki_rev(d, to, &rev)
             })
             .await?;
         Ok(())
@@ -13116,8 +11901,8 @@ mod tests {
         // single container created by whoever gets there first, so this is the case that would
         // lose a write if each fork put a *fresh* Map at the reserved key.
         let mut base = AutoCommit::new();
-        write_wiki_page(&mut base, "A", "a").unwrap();
-        write_wiki_page(&mut base, "B", "b").unwrap();
+        write_wiki_page(&mut base, WikiPageName::parse("A").unwrap(), "a").unwrap();
+        write_wiki_page(&mut base, WikiPageName::parse("B").unwrap(), "b").unwrap();
         let mut a = base.fork();
         let mut b = base.fork();
         set_wiki_format(&mut a, "A", "wiki").unwrap();
@@ -13138,11 +11923,16 @@ mod tests {
         // Two members concurrently edit the SAME page in non-overlapping places; both
         // edits survive on convergence (a real CRDT merge, not last-writer-wins).
         let mut base = AutoCommit::new();
-        write_wiki_page(&mut base, "P", "Hello world").unwrap();
+        write_wiki_page(&mut base, WikiPageName::parse("P").unwrap(), "Hello world").unwrap();
         let mut a = base.fork();
         let mut b = base.fork();
-        write_wiki_page(&mut a, "P", "Hello dear world").unwrap(); // inserted "dear "
-        write_wiki_page(&mut b, "P", "Hello world!").unwrap(); // appended "!"
+        write_wiki_page(
+            &mut a,
+            WikiPageName::parse("P").unwrap(),
+            "Hello dear world",
+        )
+        .unwrap(); // inserted "dear "
+        write_wiki_page(&mut b, WikiPageName::parse("P").unwrap(), "Hello world!").unwrap(); // appended "!"
         a.merge(&mut b).unwrap();
         assert_eq!(
             read_wiki_map(&a).get("P").map(String::as_str),
@@ -13401,6 +12191,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wiki_rejecting_a_later_proposal_preserves_the_auto_accepted_page_on_both_peers() {
+        let clock = ManualClock::new(T0);
+        let (mut alice, mut bob, _) = wiki_duo(&clock).await;
+        alice.write_wiki_page("Existing", "base").await.unwrap();
+        alice.set_wiki_review_days(2).await.unwrap();
+        drain_sync(&mut bob).await;
+        for page in ["New", "Existing"] {
+            assert!(bob.write_wiki_page(page, "Accepted body").await.unwrap());
+        }
+        clock.advance_ms(DAY_MS);
+        for page in ["New", "Existing"] {
+            assert!(bob.write_wiki_page(page, "Declined body").await.unwrap());
+        }
+        drain_sync(&mut alice).await;
+        let pending = alice.wiki_pending_edits();
+        assert_eq!(pending.len(), 4);
+        clock.advance_ms(DAY_MS);
+        // A stale click at the exact expiry must preserve attribution and time.
+        for p in pending {
+            if p.body == "Accepted body" {
+                assert!(alice.approve_wiki_edit(&p.id).await.is_err());
+            } else {
+                alice.reject_wiki_edit(&p.id).await.unwrap();
+            }
+        }
+        drain_sync(&mut bob).await;
+        for reader in [&alice, &bob] {
+            for page in ["New", "Existing"] {
+                assert_eq!(reader.read_wiki_page(page), "Accepted body");
+                let history = reader.wiki_history(page);
+                let accepted = history.iter().find(|r| r.body == "Accepted body").unwrap();
+                assert_eq!(accepted.kind, "auto");
+                assert_eq!(accepted.ts, T0 + 2 * DAY_MS);
+                assert!(history
+                    .iter()
+                    .any(|r| r.body == "Declined body" && r.kind == "reject"));
+            }
+            assert!(reader.wiki_pending_edits().is_empty());
+        }
+    }
+
+    #[tokio::test]
     async fn review_mode_gates_member_delete_and_rename() {
         let clock = ManualClock::new(T0);
         let (mut alice, mut bob, _) = wiki_duo(&clock).await;
@@ -13458,7 +12290,7 @@ mod tests {
         // own direct write), then merge: the deterministic revision id (= the pending id)
         // keys ONE history entry, and the queue entry is gone everywhere.
         let mut base = AutoCommit::new();
-        write_wiki_page(&mut base, "P", "old").unwrap();
+        write_wiki_page(&mut base, WikiPageName::parse("P").unwrap(), "old").unwrap();
         write_wiki_pending(
             &mut base,
             &WikiPendingEdit {
@@ -13474,9 +12306,9 @@ mod tests {
         let mut a = base.fork();
         let mut b = base.fork();
         fold_expired_wiki_pending(&mut a, "P", 3_000).unwrap();
-        write_wiki_page(&mut a, "P", "a's edit").unwrap();
+        write_wiki_page(&mut a, WikiPageName::parse("P").unwrap(), "a's edit").unwrap();
         fold_expired_wiki_pending(&mut b, "P", 3_000).unwrap();
-        write_wiki_page(&mut b, "P", "b's edit").unwrap();
+        write_wiki_page(&mut b, WikiPageName::parse("P").unwrap(), "b's edit").unwrap();
         a.merge(&mut b).unwrap();
 
         assert!(read_wiki_pending_all(&a).is_empty());
@@ -14285,6 +13117,30 @@ mod tests {
         fifth.file_ref = manifest.encode();
         entries.push(fifth);
         assert!(file_resolution::resolve(&entries, &cid).is_none());
+        // A server selecting an exact signed variant still serves that listing after
+        // concurrent encryptions exceed the CID-only fallback cap.
+        assert_eq!(
+            file_resolution::attested_variant(&entries, &cid, &old_version)
+                .unwrap()
+                .encode(),
+            entries
+                .iter()
+                .find(|e| file_manifest_version(&e.file_ref) == old_version)
+                .unwrap()
+                .file_ref,
+        );
+        let clicked =
+            file_resolution::resolve_selection(&entries, &cid, Some(old_version)).unwrap();
+        assert_eq!(clicked.version, old_version);
+        assert_eq!(clicked.variants.len(), 1);
+        assert!(file_resolution::resolve_selection(&entries, &cid, None).is_none());
+        let chosen = entries
+            .iter_mut()
+            .find(|e| file_manifest_version(&e.file_ref) == old_version)
+            .unwrap();
+        chosen.author_verified = false;
+        assert!(file_resolution::attested_variant(&entries, &cid, &old_version).is_none());
+        assert!(file_resolution::attested_variant(&entries, &cid, &[0; 32]).is_none());
     }
 
     #[tokio::test]

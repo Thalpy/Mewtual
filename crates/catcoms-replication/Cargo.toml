@@ -21,6 +21,10 @@ sha2 = "0.10"
 hmac = "0.12"
 zeroize = "1"
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+base64 = "0.22"
+# Probe raster dimensions without decoding untrusted pixels or enabling other formats.
+imagesize = { version = "0.15", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
 
 [features]
 # Test instrumentation only: a per-thread count of branch reconstructions

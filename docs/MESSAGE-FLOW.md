@@ -1,5 +1,279 @@
 # Mewtual: message flow and micelle convergence
 
+## Sending from the V2 desktop composer
+
+Pressing Enter displays the local text immediately with a provisional `~` and
+seals the exact message, reply target and retry token in the vault. The mark’s
+tooltip describes the local operation. The composer can accept the next press
+once the first draft has been sealed, while one native writer signs the messages
+in order. Only this mounted conversation displays a provisional row. A failed
+seal leaves the original draft editable. An ambiguous reply retires the
+preview and keeps the sealed request for automatic recovery. A checked local
+receipt identifies the real action, whose selected revision supplies its text,
+message controls and delivery tick.
+If a history read already owns the native operation, the open view starts the
+first send as soon as that read finishes. Earlier Creates in the same conversation
+keep their order. An uncertain reply, failed save or restart uses the regular
+retry schedule with the original token.
+
+When a save adds exactly one Create to the open conversation’s loaded tail, the
+desktop reads the appended ordinal and selects its current revision. Earlier text
+stays visible. A previously pending tick is rechecked when its row comes into
+view. A gap, concurrent mutation or changed view uses the normal history read.
+The save receipt itself supplies no evidence of peer delivery.
+
+## Chat V2 connection bootstrap
+
+On an active multi-member native row, peer discovery runs beside workspace
+delivery. A same-link IPv4 handshake, a public referral through any reachable
+current member, or a previously authenticated public reconnect hint can bring
+up the direct Noise connection. Bilateral membership Discovery then admits the
+peer through the same paths used by chat catch-up, Files and Studio. The
+founder can leave after the membership change has reached the participating
+peers. The first mutual Discovery confirmation on a new connection wakes
+workspace replay so documents saved before verification reach the new reader.
+Each journal finishes its current pass before rewinding. A newly verified peer
+only needs a replay of entries already published. A local save wakes even a
+previously empty journal. Routine confirmations preserve both cursors and idle
+deadlines. Voice runs its own signaling, admission and media negotiation.
+The desktop voice admission path currently requires a legacy server actor.
+
+## Workspace catch-up alongside chat
+
+The native group also has a separate blinded workspace subscription on the original mesh.
+It transports epoch-sealed workspace changes. The founder signs its original changes.
+A member can also sign an additive file listing, a Wiki body proposal or edit, a calendar event creation or removal, a new announcement under the founder's open posting grant, its author's edit or deletion, or an emoji reaction on a shared announcement. Connected members exchange these changes while the founder is offline. A receiver
+checks the admission and the MLS signer and reconstructs the permitted change. A founder
+can subsequently certify that exact original for historical catch-up after its author leaves.
+A signed change binds the inner document type, group and profile. Each receiver stores the original in its current admission's
+journal and invalidates that tab. These journals, their replay cursors and local file availability
+do not advance a chat receipt. The chat timeline shows remote confirmation only when the backend
+has actual evidence for the message. An ordinary signed reply authenticates its
+author's admission and names the exact parent Create. On an existing authenticated connection the sender can ask that peer to
+return one of the sender's own signed revisions. Both the founder and joined
+members can answer. The positive response contains the exact signed bytes from
+the receiver's selected ordinary archive. A peer holding a separately approved
+archive can also return an exact original from a page it offered. Either kind of
+evidence can count a current admission once. Editing requires new evidence for
+the edit. Held posts, inventory IDs and local submission do not credit a peer.
+A group with one member can save and reopen its own work
+while peer-dependent publication waits in the background.
+
+Opening a shared file with missing bytes uses a current Discovery grant for the founder
+or another connected member. Each attempt gives one holder a bounded time to supply the
+whole chunk. The member requests consecutive windows for one signed ciphertext reference and
+rechecks the group, manifest, chunk address and file-key authentication before caching
+it. A complete read also checks the file's plaintext CID. This traffic can progress
+independently of the chat timeline and cannot confirm delivery of a chat message.
+
+A Studio provider retains the same incoming request during brief local contention.
+It charges the authenticated peer once per admitted query and keeps the prepared
+answer through a busy final membership check. Its original deadline, connection
+and grant still govern the reply.
+
+Direct Studio and Files requests select reachable holders by authenticated membership and by
+their current transport connection. The founder uses the same data paths as other holders.
+A common founder connection alone does not introduce all the other peers. To keep working
+after the founder disconnects, an ordinary member needs a route to a remaining member.
+
+The disabled Chat V2 joined path can request a bounded page of missed action
+IDs from a current member over an existing approved connection. The
+ordinary history worker accepts a verified temporary discovery grant or a
+manually approved contact. It fetches each original on the exact dependency
+path and rechecks its signature and dependencies before archiving it.
+The joined responder retains an accepted request when a short server table
+lookup is busy. It releases the row before retrying under the same request
+expiry, connection and row identity. One paid exact fetch per joined row
+keeps its queue place until the original preparation or ancestry
+deadline. This gives preparation up to 15 seconds across all attempts
+for the same entry, including FIFO wait and proof.
+An A1 provider holds its checked registry inventory while preparing an
+exact own-outbox or archive reply and rechecks the same original files
+before handing it to the responder. A2 uses the full rejoin proof.
+Inventory can run while that fetch waits. A retired page cancels the
+wait. A timely checked exchange gets up to the original ten-second
+wire window once preparation returns, still subject to the same page
+and active ancestry cutoff. A timely reply gets one local replay
+window of up to 15 seconds from receipt, capped by that ancestry.
+The single inventory task also keeps its row queue position
+until its bounded admission period ends or a continuation page retires.
+The native receiver can queue eight ciphertext frames while it verifies
+and saves a message. Each frame keeps its existing delivery budget charge.
+When several publishers lose live delivery on one row, bounded distinct
+hints keep the oldest eligible publisher's own-outbox turn. Repeated
+losses from one publisher keep its place. An unavailable publisher
+cannot block a queued eligible turn. At capacity new hints fall back
+to the ordinary sweep.
+If a live-gossip loss hint selects an own-outbox inventory whose
+request times out, the worker can prioritize that same outbox once
+after an ordinary discovery turn and the usual request backoff. An
+ordinary turn for the same outbox also uses the retry. The next
+attempt prepares a fresh request under the current approval.
+
+A joined member with a message ready to send reserves one wire publication
+before sealing it. The original transport retains that reservation and its
+memory charge. The two local preparation slots remain available during the
+network wait for a contact, a governing reply or a history read. Lock revokes the session. Source retirement waits for the original
+wire operation to release custody.
+
+The founder can also learn unknown ordinary action IDs from an approved
+holder. A newly created or reopened founder automatically looks for reachable holders. The holder independently approves access to its archive on that connection. Current signed Discovery binds the holder to
+the exact Noise connection. The holder independently checks its own
+approval whenever the founder asks for a page or original. Optional
+archive pages and exact replies alternate on one existing outbound
+slot. Live ancestry keeps its own slot. The original receiver checks
+one paid archive response per local turn, validates the signed author
+and dependencies and selects the same durable archive used for audit.
+
+On an ordinary offered ID, local coverage and request preparation use the
+same checked physical receiver. A paid reply keeps its row queue position
+across replay turns. Once the response is staged, the original row permit
+covers one fresh App capture and one bounded ancestry or selection slice.
+A paid own-outbox original can run its first read-only ancestor slice
+while staging still holds the checked registry. A selected archive miss
+keeps that exact ancestor for the normal continuation, which can consult
+the local outbox. The cached slice result is available after the registry
+recheck and remains scoped to the original reply and deadline. The final
+selector independently proves durable ancestry before writing.
+A busy or incomplete slice yields the same paid stage and its original
+deadline for the next turn. When a verified original needs another
+ancestor, the worker can keep that original in its one suspended slot.
+It can replace an older stage from the same inventory page and entry.
+Resuming still requires the original signed bytes, scope and deadline.
+An older original may need a fresh checked fetch after this substitution.
+Catalogue maintenance backs off when it cannot acquire the row
+and continues any partial batch that made progress. The desktop worker
+rotates bounded turns through approved contacts. It reserves an archive
+change only after the durable dependency and exact record checks, just
+before the writer can enter. An admitted write with an uncertain result
+keeps its exact change for reconciliation. Joined message reads use
+the guarded archive first, including when a delayed live notice concerns a recovered
+deletion. Local dependency replay also uses the selected archive first. A checked
+miss can fall through to the original outbox. A missed founder original can enter this path through the
+founder's own outbox after both sides verify current signed contacts on the
+same connected peer lifetime. The original invite supplies the expected
+founder route. Neither recovery nor paging requires the message's live
+gossip to arrive. A joined receiver with a known ActionId can also fetch the signed
+original from a different approved archive holder. The holder's authenticated
+connection carries the reply, and the author's original signature and open
+Admission determine whether it can enter the archive. The desktop can
+discover unknown IDs in a holder's bounded archive inventory and fetch each
+offered original on the same approved connection. A founder waiting to read that
+archive joins the row's local work queue. A live frame can interrupt the wait.
+The archive releases the row before any network exchange, and a busy row
+cannot extend the original reply's expiry. It will revisit a deferred
+entry when the required ancestors are available.
+The opt-in indexed holder can continue its ordinary inventory while new
+messages arrive. Each continuation verifies the last raw locator and the
+first page's fixed upper locator under the current archive Head. A fresh
+sweep can find records inserted behind the earlier cursor. The caller and
+holder keep the original grant for any continuation. An equal current
+grant can authorize a new sweep after the old one is retired.
+The opt-in range holder uses a separate strict Admission snapshot for
+removed-post review. It proves the original founder and selected Remove
+before paging that Admission, reopens and verifies each offered signed
+Create, and serves exact originals only through its provider-issued offer.
+It keeps at most the current and previous offers and does no archive-wide
+census for this mode. An empty filtered page may still advance. Archive read
+revision changes require a fresh review Start; ordinary relay's additive
+continuation rules do not renew a removed-review page. Legacy holders retain
+their bounded catalogue path. No reviewed original becomes ordinary history
+or a moderation decision merely because it was fetched.
+One ordinary discovery turn can confirm up to three contiguous offers
+that are already covered locally. It uses the same verified page and
+checked local row for the slice. The first missing offer still uses a
+single exact fetch. An active ancestry traversal keeps its original
+single-record path, and a retired page supplies no cursor progress.
+An active exact fetch or its retained local replay defers new review
+polls and local archive catalogue maintenance. The next idle turn
+considers due maintenance before starting another exact fetch.
+Ordinary inventory and work already in progress keep their own turns.
+[Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
+
+Before requesting history under a newer governing epoch, a joined
+member can request the signed successor to its selected parent. A
+connected founder can answer up to four already admitted polls with
+identical request bytes from one fresh archive check. Each reply uses its own
+original connection and delivery budget. A disconnected requester
+cannot retire another responder in the batch. The governing queue at
+each provider holds up to eight pending requests. The founder's scan
+skips retired positions and selects at most four responders including
+the lead. Other live polls keep their queue positions.
+If the lead disconnects while waiting for the local row, an already queued
+matching responder can keep that exact FIFO position. Its own connection,
+payment and deadline still apply.
+The founder's connected listener can omit an exact poll at its current
+tip before reserving a pending position. It uses the same bounded
+in-memory check as the worker after dequeue. When that check is
+unavailable, the original queue limit and checked response path apply.
+After its original row turn and capture, the worker also omits a
+reply when the idle warm founder has no installed governing Head.
+This skips blocking dispatch. An installed or recovered founder
+still checks each reply through the original App path.
+An idle joined row waits five seconds before polling. A transport
+omission or expired local wait increases the interval to ten and then
+fifteen seconds. Each locally selected governing frontier can count a
+total of one request window of completed connected waits toward its
+cooldowns. Each wait is used once, and an ordinary poll leaves at least
+five seconds after completion. An exhausted frontier waits the full
+interval. Durably selecting a signed successor restores the allowance.
+With just the pinned founder as a candidate, that advance also allows
+one poll after a second on the same connection. The next poll uses the
+ordinary delay. A route replacement restores the five-second cadence
+and keeps the amount already used. A received reply awaiting local
+verification keeps its normal retry and authority. An omission does
+not prove that the requested
+successor is absent.
+After its first checked capture, the same worker can defer a periodic
+poll before the row queue when its original founder is disconnected and
+no helper is approved. A connected or uncertain route still takes the
+row queue and prepares a fresh authenticated request.
+
+The founder can let an already waiting Join pass one Discovery turn at
+row admission. The same Discovery keeps its responder and deadline and
+rejoins the queue. The next live Discovery has its ordinary place even
+if the requeued request expires.
+On the original warm founder, Discovery can also defer until the first
+save binds the outbox. The joined member retries on its usual cadence
+and the grant then covers only that founder's outbox.
+
+After same-device rejoin, A2 can render a selected A1 reply while offline
+if its parent is only in the original device's outbox. The archive verifies
+the same selected A1 removal and the parent's covered, signed original
+before replay. A1 outbox ancestry supplies no independent message entry.
+
+The disabled Chat V2 path can exchange one founder review header or one
+covered approval over the current authenticated connection. Header reads
+use a group-wide exporter and proceed across the founder's open channels.
+Automatic remote review polling begins once the verified local prefix
+contains a Remove. Before then, the worker still checks the local
+journal and its frozen state on the periodic tip turn. An explicitly
+addressed review query follows its regular authorization checks.
+An approval additionally names the post's channel and exact entry. The
+original founder retains Reject and Reopen bodies. The joined source
+checks the decision's exact membership anchor and the approval's Remove
+against its own selected prefix. A founder can reopen its own selected
+outbox to verify a reply parent after restart. A joined receiver covers the
+exact approved original after its public case and ordinary reply ancestry
+are verified. This receipt leaves ordinary history unchanged.
+An exact joined history lookup with a verified ordinary archive miss can
+read the covered approval and render it through the original native
+source. A separate bounded history cursor discovers the selected review
+receipt IDs for that conversation, including after reopen. Each ID still
+requires its own exact guarded body read.
+When the original founder connection is available, the joined worker
+polls the next selected header and occasionally rechecks the current tip.
+This shares a single inventory slot with ordinary discovery. Exact
+ordinary history requests retain their own lower slot.
+An A1 joined desktop can restore that connection from its explicit saved
+founder address. It uses the signed original peer and TCP port, rechecks
+live membership, then releases its local row permit before dialing.
+When the row has established that standing consent is disabled, the
+periodic worker skips the restore before taking the row. A successful
+Remember enables the checked restore path on that row.
+The original invitation and normal Join alone retain only the peer hint.
+[Review flow](communication-recovery/CHAT-OWNER-V2-REVIEW-DECISION.md#founder-review-stream).
+
 Security prerequisite: an incoming subscription retries retained publication
 only for its exact canonical topic. Other retained originals preserve their
 ownership/order and normal periodic retry; wire and delivery claims below are

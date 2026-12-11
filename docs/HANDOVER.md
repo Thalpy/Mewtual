@@ -1,5 +1,3400 @@
 # Mewtual; Handover
 
+## Combined Chat V2 integration
+
+The combined branch includes the reviewed Alpha 23 follow-ups and uses the
+enabled Chat V2 Preview bundle and its isolated vault. The Alpha 24 release
+branch owns its own build and publication. Leave bounds UI observers separately
+from the admitted departure. Founders can reopen saved messages after leaving.
+Members keep their encrypted history and lose in-app access after leaving.
+
+## V2 server profiles
+
+The bottom-left avatar opens the per-server profile editor. Save keeps the full
+profile in the selected vault and queues it for current peers. Any current member
+holding the signed revision can relay it while its author or founder is offline.
+A solo member can edit and save before inviting anyone. An older private sidebar alias remains local. The initial shared draft uses
+the original admission name. Peers need a profile-capable build
+to display the new records. A damaged media bank does not hold up other profiles.
+A verified peer copy can repair it, and a solo member can save a replacement
+using the previous revision number retained in the authenticated directory.
+
+## Alpha 23 automatic peer discovery
+
+Multi-member native rows automatically discover on-link IPv4 peers and exchange
+public TCP referrals through any connected current member. A selected row's
+workspace receiver starts independently of contact signing. Revocation retires
+the pending challenges, introductions and queued dial authority. Fresh LAN
+discovery and bounded, vault-sealed, previously authenticated public routes
+support restart recovery. Discovery has no user controls. A new WAN peer needs
+a reachable common member or a valid saved route. Relay allocation and traversal
+of restrictive NATs are separate. Desktop voice call admission still opens a
+legacy server actor. A native Text V2 group needs its own call admission and
+signaling integration before members can use voice there.
+
+The desktop reuses the Wiki list's page bodies within its selected row and
+document generation for up to five seconds. A known change or pending review
+proposal forces a fresh read.
+Studio reads of an already bound child need one membership turn. A first open
+still verifies the original vault and membership files, and mutations still run
+storage accounting before committing. An ordinary Studio Save can project its
+durable result directly. Moving between tabs never needs a manual refresh.
+The Studio transport follows the device identity from the selected membership
+roster, including when it arrives after the editor opens. A delayed first tick
+or a seek starts each note at its elapsed envelope level on the local audio
+clock. In a score with a fresh sound rack, the first pitched note adds the
+Triangle instrument. Reopening a flattened PIX frame selects its base layer
+so saved pixels can be erased.
+
+The three-vault discovery regression covers founder-offline Wiki edits, restarting
+both members, and a subsequent edit from the returning founder. File bytes and
+Studio objects have their own transfer and storage checks. In the Studio Score
+regression a returning founder can receive the Index and an authenticated
+object page while the title is still missing at the test deadline.
+
+The `release/chat-v2-alpha.23` branch packages Text Chat V2 with Snow 0.10.2.
+It uses the same preview vault path as Alpha 21 and updates by manual installation.
+The integration branch and regular Mewtual releases keep Text Chat V2 disabled
+during acceptance. Preview results do not finish the release gates below.
+
+An ordinary member can keep editing a Wiki page created only in an older local preview.
+That page retains its local history. New pages use the peer-verifiable body format. A
+previous local formatting change on a shared page does not prevent its next body edit
+from reaching another peer.
+
+A full workspace journal is a known limit in this preview. Two disconnected writers
+can each use the last space in their own journal. Reconnecting retries their signed
+changes, but the combined history can exceed the space reserved on each device.
+A current member's edit can also depend on an offline predecessor whose author
+leaves before the founder can attest to it. A newly joined reader then needs an
+admissible copy of that predecessor. The automatic busy-vault retry covers temporary
+contention. Neither of these persistent cases is proof that every member has the edit.
+
+## Native Text Chat V2 founder audit
+
+The preview loads local and received messages when a group opens and pages
+as the reader scrolls. A new group can contain just its founder and have
+no received-message archive. The server wrench opens the desktop Settings
+dialog. My Profile opens from the sidebar identity or Ctrl+5. It can save a
+signed profile for the selected admission, including the name, bio, images and
+styling members with a profile-capable build can see. Edits stay in the draft
+while navigating within the mounted server, until saved, discarded, or the
+mount ends. Overview saves a private server label in sealed vault UI state.
+Older private sidebar aliases also stay on this device. Shared server branding
+is still pending. Global Notifications links to the selected group's message
+and mention sound overrides. Direct
+live Creates can ring outside the visible chat after a scoped projection read.
+History replay and edits stay quiet. Members can
+inspect the current roster or leave on this device. A founder with removal
+permission can remove a member from the roster in Server Settings.
+Founders can create a single-use invitation from **Invites**. The roster
+also works with the chat sidebar collapsed. A founder's reopened removal
+journal resumes automatically for its original member admission after unlock.
+A fresh removal still needs confirmation. **Chat debug details** in
+**Overview** exposes history diagnostics and
+the founder's audit entry. Orbit opens the same native group selection
+without requesting legacy presence or activity.
+
+Each V2 message carries its status beside the timestamp. Hovering the mark
+explains the selected revision. A yellow check indicates a pending local send,
+a green check indicates local submission or a verified incoming message,
+`!` marks a held revision and `?` marks provisional verification. Local
+submission supplies no evidence of peer receipt, including in a solo group.
+The sender counts each current peer admission once. A verified ordinary reply
+names its parent Create. A directly connected archive holder can also return the
+exact signed Create or Edit without posting a reply. The tooltip explains which
+evidence the sender observed. An amber mark indicates partial confirmation. A
+blue double tick requires evidence from every other current admission. Editing
+starts a fresh count. The sender tracks up to 64 recently selected revisions per
+mounted group. Copy evidence expires on lock or row replacement. Two current
+clients can ask each other for their own signed revisions after Discovery on
+the existing connection, including the original Join connection to the founder.
+Older clients can corroborate a revision through their ordinary archive grant
+or a signed reply. A missing route or a negative answer leaves the local mark visible.
+
+The preview Inbox shows mentions and replies in the loaded V2 conversation.
+It follows the same visible message projections as chat and can jump to the
+selected message. Chat renders inline Markdown, mentions, effects and
+spoilers from the selected revision. Reply and Inbox previews conceal hidden
+text. Large pastes use plain text with a bounded disclosure for concealed
+content. HTTP(S) links open in the system browser after activation.
+A confirmed Join can wait up to 30 seconds for local invocation capacity. The desktop
+reuses the exact approved inputs and the native vault generation that reviewed the
+invite. A connection or write that may already have started is never automatically
+reissued by this form.
+
+The native Create form always creates a peer-to-peer group. The founder approves
+membership changes. Connected members can exchange chat, files, calendar events
+and Wiki changes while the founder is offline. Members on the same LAN can discover each other directly. Across networks,
+a first connection needs a reachable common member with a verified route or
+a previously verified public address.
+V2 currently mounts one group per preview vault. Private
+DMs still need V2 backing.
+
+The preview mounts the original Files, Announcements, Wiki, Events, Studio and
+Transfers panes. The browser flow with `FLOW_SCENARIO=workspace-parity` opens each
+pane on both the v0.20 and V2 routes. Native tests exercise writes and replication
+against separate vaults, including direct member exchanges after the founder closes.
+
+The v0.20 `ServerActor` and the native V2 group have separate owners. The
+desktop binds each V2 workspace command to the selected native group context
+at creation or resume. A matching numeric server ID alone cannot authorize a
+workspace read or write. Wiki edits use the original group and device for signing
+and verification. Each admission keeps its own durable workspace state.
+The Sync Welcome regression now passes an original-format Wiki edit from
+the installed founder to the joined device. The device reopens its document
+snapshot, signs a proposed edit with its recovered MLS identity and sends it
+back. Both peers use the original Wiki save and review rules. The fixture
+checks that both keep the old body until the review deadline, then show the
+member's edit with the same revision ID and timestamp, without a second write.
+Declining a later proposal preserves the earlier accepted body. A late
+approval cannot rewrite the original acceptance or its timestamp.
+Wiki proposals keep their original signed V1 policy digest. The feed compares the
+founder's policy writes at the proposal's causal parents with the current policy
+writes by actor and operation counter. Learning another actor can change a local
+Automerge index without changing those writes. Reopening the same review window
+after a closure still creates a different policy.
+Loading Wiki history merges stored revisions and expired proposals by ID
+and sorts the result once. The server task previously rescanned its
+revision list for each expired proposal.
+After a V2 Remove, the removed device's old key cannot open a subsequent
+Wiki edit. These checks use real MLS groups and serialized operations in
+the Sync fixture. The desktop Wiki pane creates and edits pages and reads revision
+history through the selected native group. Each device seals the bounded signed
+change log under a vault key derived for its original group, profile, admission
+and signer. A fresh solo founder can work offline. A save retry carries the
+same revision token. The founder and a joined desktop now exchange founder-authored
+Wiki revisions over a separately scoped subscription on the original V2 connection.
+Newly admitted members can receive earlier founder Wiki revisions. This is shared
+workspace history, independent of the chat message history policy. The founder retries
+on a periodic pass when a peer subscribes. Joined members also publish
+authenticated file additions and Wiki body edits. Review-enabled body edits carry
+the author's proposal. The founder automatically starts its review interval on
+receipt. Legacy member-only workspace changes still have limited replication. Wiki, announcements and event poster pickers can upload attachments through the native Files service. The original Wiki controls now set render format, rename or delete a page,
+restore a revision and moderate a review window. A stable page identity and a
+signed retry receipt keep a delayed action tied to the selected incarnation. If a remote delete or replacement arrives while an editor has unsaved text, the original pane keeps it under a separate local draft title. Saving that draft creates a new page. A successful rename follows its original destination while the editor stays clean. Edits typed during a rename are kept as a draft if the source disappears.
+Events and Announcements keep their original display schemas. Two connected
+ordinary members can exchange newly created events and remove their own events
+with the founder offline. Older preview member events stay local. The founder
+can still moderate the calendar and certify an accepted edit for later arrivals.
+On an open noticeboard two connected members can post, edit and delete their own announcements and react while the founder is offline. The founder can certify these changes for later arrivals. If the founder closes the board during a partition, the feed retains the posts already observed at closure. The author sees a missed post marked withdrawn. A draft submitted after the local device learns of closure stays private. Earlier member-local journals remain local.
+The founder workspace publisher schedules four independent journals (Wiki,
+Calendar, Announcements and file listings). The original Files pane uploads
+in chunks, verifies and signs the final manifest, previews held text and images,
+and streams verified exports to Downloads or an OS-selected file. Transfers
+displays live upload progress and finished local saves. A joined device opening a
+listed file automatically retrieves missing chunks from the connected founder or another admitted member who holds the bytes. A three-desktop native test closes the founder before one joined member downloads a two-page chunk from the other.
+A two-vault native test reads a 304,000-byte file in two authenticated windows,
+compares the plaintext with the original upload and checks the new local presence.
+Resumable V2 external exports and replacing an older saved copy still require implementation.
+
+Studio uses the original Index, Score and Flipnote documents. The separate
+physical worker opens one encrypted creative child store per vault and scans
+its original five-family inventory outside the chat turn. A selected member
+turn borrows the actual MLS signer and commits the original durable P1 edit.
+Large score batches release the membership between slices. A cold-reopen
+native test creates and edits a score, publishes and references a real PIX
+frame, and reads the same canvas after restart. A three-desktop test connects two
+ordinary members and closes the founder. One member creates a Score, the second
+edits it, and the first receives that edit. When the founder reconnects to the
+first member its Studio list and Score catch up automatically. Both ordinary
+members also recover their copies after restarting. Studio document catch-up
+uses authorized peer pages. Receiving a new index entry wakes the scanner. Once
+an object is listed locally, the scanner alternates between fetching a document
+first and refreshing the index first for that peer. After a holder reports that
+an index or object has no new operations, the requester waits up to 15 seconds before polling that
+holder again for the same local heads. New heads and unfinished pages can
+proceed immediately. A departing requester also cancels its queued graph work.
+Opening a Flipnote fetches the selected frames from connected members and keeps
+verified pixels available after restart. A member with a verified copy can serve that
+same frame while its creator is offline. Missing or damaged frame cache entries
+are rechecked against a connected holder while the drawing is open. A crash
+after a signed local frame edit can recover the original publication receipt
+from the reserved slot and the exact retained local operation. Private uploads and frames written by a
+preview predating publication receipts have no egress receipt. Only a new verified
+frame apply or transfer grants one. Opening an existing V2 drawing now allows
+playback and export as soon as its document and pixels are available. It previously
+waited indefinitely for a legacy recovery read. Studio can attach a freshly built
+Flipnote package to a draft through Files. Fetching a saved PIXA version directly
+from another member's Studio history and legacy Studio recovery and administration
+controls still need V2 routes.
+The initial rollout can use fresh groups and leave existing vaults available
+to their original client.
+
+Each workspace server already has its own Tokio task. Its sync loop
+handles inbound events while waiting for catch-up, and the actor schedules
+peer exchange as bounded background work. Preserve that design when
+connecting the two backends. Membership transitions and ordered writes
+belong to the original group owner. File and history workers must check
+that the group is still current before publishing a result. The
+preview composer can seal a new message while a history read is in flight.
+The existing scheduler dispatches its exact token after the read completes.
+Verify responsiveness with a stalled peer as well as a quiet one-person group.
+
+The founder's Held posts view can check a connected member by its
+current contact code and the original removed admission. It refreshes
+the selected holds after a partial result or an uncertain reply.
+Approval stays separate. The connected-holder regression closes the
+founder before the author sends, lets another member archive the
+original, closes the author, then reopens the founder and selects the
+Remove. The fixture compares the held original and its digest before
+and after a solo founder reopen.
+
+The focused Windows native case passed in 99 seconds. The original
+lock-generation and cold founder Remove cases also passed. All 3,965
+frontend tests passed, along with Svelte checks, the production build
+and the 900 × 640 Native Text browser flow.
+
+After a checked Remove, the joined provider can prepare the local review
+catalogue before the founder reconnects. It uses the existing bounded
+maintenance turns and five-second cooldown. This includes holders with
+no ordinary archive peers and avoids waiting for the founder's separate
+outbox discovery. Each incoming review still proves the selected scope
+and the founder's authenticated connection.
+
+The founder can also discover missed ordinary messages through a
+connected member. The member uses the founder's signed contact code
+to approve its connection. After approval, the founder automatically
+checks the holder's archive and selects eligible signed originals with
+their dependencies. The original author can be offline. Both warm and reopened founders start checking connected members automatically.
+The holder must still approve the founder and prove current membership. The separate invite route still serves the
+founder's clean own outbox under its original checks.
+The optional archive worker releases expired cursors and gives aging
+continuations priority. It keeps two open sweeps at most, so full
+archives can delay later holders even when live receive stays active.
+
+The Windows TCP fixture passed in 168 seconds. It refused the unapproved
+inventory request, delivered fresh text while a real exact archive
+reply was parked, and recovered the original Create, Edit and Delete.
+The same signed records were available to the founder alone after a
+restart, while the deleted message stayed hidden in ordinary chat.
+The 49-holder scheduling tests passed with the repository's manual
+clock in an isolated harness. The complete native and scale gates on
+the combined revision are still required. Chat V2 remains disabled.
+
+The focused Windows run at `5c98cf68` passed the founder archive,
+exact removal and replacement rejoin cases. The held-post case had
+already found the selected signed original when a second test read
+for the audit digest returned Cancelled. The two audit fixtures now
+read the Admission and signature-bearing digest together through
+the existing timed archive observer. The corrected held-post and
+founder archive cases passed on Windows in 96 and 156 seconds.
+
+A completed Remove now waits within the existing membership reply budget
+if the original UI table is busy. The native tests hold that table after
+selection, check that the result can be delivered, and exercise the
+completion message when the wait expires. An exact replay still checks
+the same selected Head before returning its receipt.
+Both removal cases and the shared reply lock test passed on Windows in
+231 seconds. The cause of the older Windows CI Busy result is still
+unconfirmed.
+
+At `368fd483`, a full Linux run returned Busy from the Held posts
+check, and a full Windows run returned Busy from the roster command.
+The command errors did not identify which stage refused. Both commands
+now retain successful results during the bounded reply wait. The
+review work keeps its original 60-second budget. Test diagnostics mark
+whether a refusal came from admission, work or reply publication.
+The Windows roster, Held posts and shared reply-lock tests passed in
+147 seconds. The roster delivered the original snapshot after the
+table was released. The held original survived reply expiry and a
+solo reopen.
+
+## Native Text Chat V2 recovery under contention
+
+The hosted Windows 50-member run at `5c98cf68` enrolled 23 members.
+For the next Join, the first connected request expired during Add
+reservation. Its exact retry selected the original Welcome. The client's
+Net actor observed the reply 251 milliseconds after the connected deadline.
+The warm founder now reproves the complete selected parent before and
+after archive replay. Each replay step still checks the original mount,
+target directory and exact archive. This removes repeated namespace reads
+for each predecessor. The connected deadlines are the same.
+[Windows admission trace](https://github.com/Thalpy/Mewtual/actions/runs/46603203723/job/142489339667)
+
+A focused Windows test replaced the held seed with a file containing the
+same bytes after replay on the third warm Add. The founder refused before
+creating a successor and kept the original Head. Restoring the held seed
+let the exact request finish. The case passed in 17 seconds.
+
+The Linux run at `5c98cf68` verified all 50 members,
+recovered every missing signed operation through the reopened holders,
+and checked both complete archives after solo reopen. It took 271 seconds.
+[Linux 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46603203159)
+
+The local Windows 50-member run at `d9ec1dfa` passed in 1,418 seconds.
+Both restarted holders recovered every missing signed original and
+verified the full archive after reopening alone. The hosted Windows
+runner at the same commit saved member 22's Welcome after both initial
+requests had expired. The first two requests retain their 20-second
+cutoff. The client can now make one final send of the same covered
+request after an observed transport terminal, with a 30-second cap
+from the start of the original receive.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46620770585/job/142549616198)
+
+Six focused receive tests passed on Windows. The TCP case let both
+initial requests expire after the founder selected the Welcome. The
+final reply matched the two earlier signed payloads exactly. The
+joiner registered at epoch 1 and the founder still had two members.
+
+The hosted Windows 50-member run at `ef21a902` received `member-20`'s
+Welcome inside its first connected window. The joiner stored it and
+registered the original membership. The native selection took 17.196
+seconds from registration to the selected row, and the IPC reply
+arrived 3.487 seconds after the 45-second acceptance cutoff.
+[Hosted Windows selection trace](https://github.com/Thalpy/Mewtual/actions/runs/46632312743/job/142589761282)
+
+The warm review receiver now opens independent readers of the exact
+registration files and verifies their live names once more under the
+catalogue, index and receiver locks. It skips the duplicate verification
+between those steps. The initial row still waits for receiver selection.
+Test traces distinguish the checked row read, receiver declaration,
+selection and blocking dispatch. The regression replaces the original
+Welcome outcome with an equal-byte file at the final verification and
+checks refusal followed by recovery of the original row on cold reopen.
+The replacement, original receiver crash cut and successful warm
+selection passed together on Windows in 94 seconds. Adversarial review
+confirmed the paid readers and final storage locks stay in place.
+
+The standard hosted Windows 50-member run at `4dc497ac` verified
+`member-22`'s original Welcome on the bounded connected retry. The review
+catalogue was covered 194 milliseconds before the 45-second fixture
+cutoff. The remaining file checks and rebind took about 5.5 seconds.
+The same revision passed the full local Windows 50-member scenario in
+1,435 seconds, with both original archives verified after solo reopen.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46646292319/job/142638323488)
+
+The warm adopter now decodes the typed writer's held Current with the
+mounted catalogue grammar and its prepaid read. Under the original
+storage locks it matches the index's retained objects to the separate
+registration readers by file identity and bytes. One final named read
+verifies the matching copies. Directory, Stage and mount checks still
+run before publication.
+
+The hosted Linux review at `4dc497ac` reached its 45-second recovery
+cutoff before selecting the nested reply and carried Delete. The joiner
+received a valid Delete and traced its missing Edit to a missing Create.
+It fetched the Edit a second time after selecting the Create because the
+one suspended stage still held the older Delete. The older stage had
+expired by the time the Edit was selected.
+[Hosted Linux recovery trace](https://github.com/Thalpy/Mewtual/actions/runs/46646292416/job/142638333821)
+
+The worker can reuse the more recent verified stage for the same page
+and entry. It still owns one suspended stage and preserves the original
+deadlines and signed checks. A replaced original can be fetched again.
+The nested history fixture also records an exact durable reconciliation
+on its original row when the first write's result was uncertain. It
+still requires the same timed selection and independent signed readback.
+
+The selective Windows 50-member run at `4dc497ac` sent the final exact
+Join request after the second client turn retired. It received no
+response while the founder was still unwinding the second handler.
+The former same-turn handoff could hold the only waiting position and
+both lower credits for that peer until the second handler returned.
+The hosted trace did not record which limit refused the request.
+[Selective Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46646293109/job/142638328064)
+
+Exact handoff now consumes the first request's charged frame and
+releases the admitted replacement's waiting position. Its own body and
+responder still pay through lower retirement. The founder still handles
+one request at a time. One later request can wait and enter by the
+ordinary FIFO, within the original transport limits.
+
+The local Windows 50-member run at `a5fb5271` passed in 1,452 seconds
+with the standard test profile. All vaults verified the governing history and
+signed common parent. Both partitions selected their own changes and
+recovered all missing operations through the two restarted holders.
+Each holder verified the full archive after reopening alone.
+
+The standard hosted Windows run at `a5fb5271` received `member-19`'s
+Welcome within its original receive window. The review catalogue took
+9.083 seconds to cover. Opening the replacement readers took 3
+milliseconds. The receiver selection reached its final timed checkpoint
+181 milliseconds before the 45-second cutoff, and the joined row was
+published 2.440 seconds after the cutoff. The trace does not attribute
+the gap to a particular file operation or scheduler delay. Scale tests
+now write directly to their archived log with the same profile,
+deadline and signed-history assertions, removing live console forwarding
+from the measurement.
+[Hosted Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642046)
+
+The selective Windows run at the same revision received `member-22`'s
+Welcome on the bounded retry and published its row 1.678 seconds after
+the fixture cutoff. The standard Linux run recovered `member-31`'s
+Welcome with its final exact request. The review catalogue completed
+531 milliseconds before the cutoff, and the fixture timed out before
+it observed a joined row. Neither run reached the partition.
+[Selective Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253082/job/142719641806)
+· [Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46669253256/job/142719642679)
+
+All 34 focused Linux membership cases passed at `a5fb5271`. Windows
+passed 32 of 34. The stale-roster case got an expected Busy reply before
+scheduling, then the fixture panicked because it tried to poll a task
+that did not exist. The test now forces that Busy reply, retries the
+same read under its original generation, and closes the vault before
+polling the admitted task. It requires the exact stale-session reply.
+The nested-history case durably selected its last reply 515 milliseconds
+after the cutoff. Its wire response and first staging slice were timely.
+The new selection trace distinguishes the replay attempt, capture poll,
+dispatch and blocking start at the same deadline.
+[Windows membership](https://github.com/Thalpy/Mewtual/actions/runs/46669220287/job/142719666012)
+
+With direct artifact logging, hosted Windows completed 26 joins. It
+received the next Welcome on the third exact request. The warm review
+catalogue took 8.579 seconds and completed 1.037 seconds after the
+fixture cutoff. Receiver selection completed 3.748 seconds after it.
+The run ended during enrolment. Removing the console tee did not remove
+the observed catalogue delay.
+[Windows direct-log trace](https://github.com/Thalpy/Mewtual/actions/runs/46686273513/job/142781001949)
+
+The Linux direct-log run also completed 26 joins and received the next
+Welcome on the third exact request. Catalogue cover finished 1.535
+seconds before the cutoff. The full receiver selection finished 582
+milliseconds after it, before any partition checks.
+[Linux direct-log trace](https://github.com/Thalpy/Mewtual/actions/runs/46686273513/job/142781002301)
+
+Warm ActionV1 receiver declaration performs one full parent check
+before the first write after preparing its seed from held authenticated inputs.
+It keeps the original complete first-write check and each post-write
+proof. Cold recovery and RangesV2 keep their checks. The warm fixture
+replaces the original native Index with an equal-byte file at preflight,
+checks refusal before any receiver write, and restores the same Index
+for the subsequent successful selection.
+All five focused Windows App cases passed, including both Ranges cases
+and the existing selected-catalogue and warm-adoption cuts.
+
+At `459450a1`, the next standard Linux run completed 22 joins. The
+next member received its signed Welcome. Catalogue cover took 11.419
+seconds and finished with 1.747 seconds left. The fixture timed out
+before it observed the joined row. The native reader still checked
+the layout markers more than once while decoding the same held bytes.
+Warm ActionV1 now authenticates those held marker bytes after its original
+native inventory check. The complete first-write proof rechecks those
+same files. Cold and Ranges captures keep their existing checks. The
+warm replacement case checks the current layout marker as well as the
+native Index. The warm replacement case, cold receiver recovery and
+Ranges enrolment all passed on Windows. The existing optimized Linux
+lane compares the same 50-member graph, deadline and signed readback.
+[Standard Linux trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
+· [Optimized Linux comparison](https://github.com/Thalpy/Mewtual/actions/runs/46714331554)
+
+The standard Windows run at the same revision completed 21 joins. The
+next member received the original Welcome, then its review catalogue
+finished 3.738 seconds after the fixture cutoff. A reopen refusal was
+logged after the test had already timed out. The trace leaves its cause
+open. The run ended before partition recovery.
+[Standard Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058290)
+
+The local Windows 50-member run at `e69c191c` enrolled all members and
+verified epoch 49 on the oldest member. The second member received six
+full-queue refusals on its live founder connection during the measured
+tail. It selected epoch 48 with 734 milliseconds left, then missed the
+epoch 49 check before reaching the partition. Each provider now keeps
+eight pending governing requests. The founder still limits a shared
+proof to four responders. The original deadlines and transport budgets
+apply to every request.
+
+The local Windows 50-member run at `368fd483` enrolled all members and
+verified the governing history and signed common parent. During the
+partition one holder observed a loss hint from the publisher shortly
+after an Edit was sent. Other members archived the Edit. The holder
+opened the checked own-outbox page with 1.125 seconds left in the
+original window. The covered Create took a local proof turn and the
+Edit missed the check. The native inbox now accepts eight frames
+during a burst. Each frame keeps its existing byte and record charge.
+The test deadline and recovery fallback are unchanged.
+
+At `cca6cbda` the Linux 50-member TCP run verified the signed common
+parent before partitioning, isolated both sets of writes and recovered all
+missing operations through the approved holders. Both holders verified
+their full archives after reopening alone.
+[Linux native 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46581594682)
+
+The Linux run at `e8bb4c3a` enrolled all 50 vaults. One joined row
+proved epochs 40 through 46 over its original connection, with five
+seconds between successive requests. Its 45-second catch-up check ended
+three epochs short of 49, before the partitions formed. After a durable
+governing advance, the joined worker now allows one follow-up after a
+second on the same connection when the pinned founder is the only
+candidate. The next poll uses the ordinary delay.
+Every poll still prepares fresh authority and pays through the existing
+limits. The full scale deadline is unchanged.
+[Linux native governing trace](https://github.com/Thalpy/Mewtual/actions/runs/46584304891/job/142426339745)
+
+On Windows at `cca6cbda`, 18 joined rows selected the signed common
+parent within the bound. The first member authenticated and stored the
+same original 2.218 seconds after its cutoff. The test reached this
+phase before the partitions formed. The scale observer now waits for
+each new action's checked selection on the original row. It then
+requires the full signed readback. The same selection deadline applies.
+This removes the fixture's repeated foreground archive reads while
+the scheduler is still trying to write. The earlier trace did not
+measure how much those reads contributed to the missed deadline.
+[Windows native 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46581593747)
+
+The local Windows 20-member run at `805916a5` first stopped during
+Join exchange preparation for member 15. Its trace establishes that
+the request was saved and the dial had yet to start. The refusal
+reason remains unresolved. A repeat with the same native binary
+enrolled all members, verified the signed common parent and recovered
+every missing operation across the two partitions. Both holders
+verified their full archives after a solo reopen. The case took 481
+seconds with the standard test profile.
+
+At `70ceca19` the joined registry reads passed the focused App and
+native history lanes on Linux and Windows. The Windows 20-member run
+verified its common parent on all members and formed both partitions.
+Two requests to an approved author's outbox timed out waiting for a
+reply. Other holders selected that author's original. The first
+holder opened an archive page from that peer but did not
+select the reply before cutoff. The Windows 50-member run verified
+epoch 24 and then used its full connected window before the next
+Welcome was ready. The Windows executable reached the startup marker
+with a fresh WebView2 profile and passed the ten browser flows.
+[App checks](https://github.com/Thalpy/Mewtual/actions/runs/46569579202)
+· [Native history](https://github.com/Thalpy/Mewtual/actions/runs/46569579128)
+· [Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46569578445)
+· [Windows 50](https://github.com/Thalpy/Mewtual/actions/runs/46569577552).
+
+The `a0432530` Windows 50-member run verified epoch 23 on the oldest
+member. The next Join reached the founder 2 ms after connection approval.
+Its first handler was cancelled in Welcome preparation. The original retry
+finished, and the joiner's Net actor observed the reply 50 ms after the
+20-second connected deadline. A separate Windows profile at `8335dd50`
+received its Welcome on time, registered and selected the original row, but
+published the IPC reply after the fixture's 45-second cutoff.
+[Late wire reply](https://github.com/Thalpy/Mewtual/actions/runs/46563740546)
+· [Late IPC reply](https://github.com/Thalpy/Mewtual/actions/runs/46562401419).
+
+The original joined registration and its read-only A1 operations now decode
+the authenticated registry from the paid open files. The physical cell
+still protects selection. The observation checks the original registration
+and exact file identities before returning. A read callback also keeps both
+the before and after checks. Cold inspection and the installed A2 rejoin
+keep their fully checked decoder.
+
+At `c93ef780` the Windows 20-member run finished enrollment and verified
+epoch 19. The oldest member retained the common parent from live gossip
+before the archive read cutoff. Its archive write returned success about
+2.1 seconds after that cutoff. The run stopped before the partitions.
+The result leaves the common-parent deadline open on this revision.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46564978205).
+
+At `fc51fe23` the Windows 20-member test finished contact sharing
+and verified the shared parent. Inside a partition one holder missed
+a reply. It opened the correct own-outbox page and spent 8.7 seconds
+preparing the exact request. Its remaining receive time expired after
+6.7 seconds, leaving no time for the queued retry. An alternate
+provider's later preparation exceeded 15 seconds before it could send.
+The exact worker now keeps its original preparation deadline across
+all attempts. A timely checked exchange gets up to the existing ten
+seconds on the wire. The page and ancestry still bound its authority.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46560808759).
+
+Both `d79d1538` Windows 50-member profiles stopped during enrollment.
+The App-only profile exercised the new quick refusal, then a later
+Join waited behind a valid governing poll that was already running.
+The selective profile started the failing Join 7 ms after connection
+approval. Its first attempt spent 2.8 seconds preparing keys and
+expired before finishing reservation. The buffered exact retry took
+the same row turn, spent 2.7 seconds preparing keys again and admitted
+the Welcome to its responder roughly 173 ms before cutoff. Client
+receipt was unconfirmed. The Net test trace now records when the
+client actor observes a reply for the pending Join.
+[App-only run](https://github.com/Thalpy/Mewtual/actions/runs/46556151489)
+· [Selective run](https://github.com/Thalpy/Mewtual/actions/runs/46556150989).
+
+Native founder key preparation reads the selected creation status.
+The mounted index now captures and checks its original inventory,
+decodes the held marker, catalog and index bytes, then checks the
+same files and idle catalog again under the registry cell. Parsing
+uses the captured bytes throughout. This removes repeated pathname
+checks between pure decoding steps on both the original Join and its
+retry. A replacement with equal bytes or a late stage still refuses.
+
+At `1baeecb9` Windows admitted all 19 joiners and the oldest member
+verified epoch 19. The run stopped during contact sharing before the
+common-parent checkpoint. An admitted Share repeatedly returned Busy
+before a reply. Its trace could neither identify the contended lock
+nor establish that the partitions had formed. Share now retries a
+proven pre-sign Busy on the same invocation. It releases the earlier
+row permit and re-enters the FIFO within one five-second retry window.
+An admitted signing attempt returns its actual result, and the
+signed snapshot keeps the existing final reply check.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46555811129).
+
+The `0c36c62d` Windows focused history lane passed four of five cases.
+In the nested case the receiver selected three required originals and
+began staging the deepest reply 57 ms before cutoff. It reached that
+reply as the seventh own-outbox entry. Exact own-outbox replies now
+retain and recheck the same paid A1 registry inventory, as archive
+relay replies already do. The outbox recovery files are outside the
+held registry. The full installed-rejoin check still applies on A2.
+[Windows focused history](https://github.com/Thalpy/Mewtual/actions/runs/46552086340/job/142317752301).
+
+At `0c36c62d` the Windows 50-member test selected epoch 27 on the
+oldest peer, then the next Join's exact retry missed the receive
+cutoff. Three intervening governing polls returned the existing
+uninstalled-Head refusal. One held the local row across three seconds
+of blocking dispatch and return. The connected worker now checks the
+same warm-source refusal on its admitted row before sending work to
+the blocking pool. The App responder keeps its own check. The original
+20-second window and the exact retry's fresh proofs still apply.
+[Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46550367649).
+
+The `856cbb70` complete Linux native run stopped the revision test at
+the first history read after the second Edit. The fixture expected a
+queued task. The history router can respond Busy immediately when the
+server table is held. The fixture now verifies that response under a
+held table and retries only Busy for its positive reads, preserving
+the same revision, deletion and audit assertions.
+[Linux native job](https://github.com/Thalpy/Mewtual/actions/runs/46530090729/job/142241426165).
+
+The `bcc7649f` Windows 20-member run enrolled all members. Inside a
+partition, the holder took a loss hint for an approved author, but
+that author's own-outbox inventory request timed out. The holder
+later opened an archive page from the same author and never reached
+the missing original during the observation. A timed-out loss
+nomination now gives that same own outbox one bounded retry
+opportunity. An ordinary discovery turn comes first. The retry keeps
+the existing backoff, approval and page limits, and a normal turn for
+that outbox uses the same opportunity. A second timeout does not renew
+it. New loss hints remain independent.
+[Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46547378746).
+
+The `aeeb01f0` Windows 20-member repeat exercised the actual founder
+Discovery yield and completed enrollment. In a later partition, a
+holder missed a live reply from an approved author. The alternate
+holder returned the exact paid archive reply after 8.2 seconds of
+preparation and 1.1 seconds on the wire. Its local replay expired
+while waiting for the original row. A timely live reply now gets one
+15-second local replay window from receipt. The fetch still has its
+original entry deadline, and an active ancestry walk caps both phases.
+[Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46541317014).
+
+The same revision passed focused Join and governing on both platforms.
+Windows 50 progressed past an observed Discovery yield, then stalled
+on member 23. A different Discovery had already begun when that member
+connected. The exact retry covered the Welcome, and the connected
+window expired before the new governing Head could install.
+[Join](https://github.com/Thalpy/Mewtual/actions/runs/46541317393)
+· [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46541315960)
+· [Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46541317609).
+
+That 50-member trace had 76 founder Discovery turns before the first
+local save, including 66 stale refusals. One held the row for 4.1
+seconds immediately before the failed Join. Founder Discovery serves
+only its own outbox. On the original idle warm source it can now
+defer while that lane is unbound. A retry after the first save uses the
+full proof, and cold recovery still serves previously saved debt.
+
+At `5a0101e7`, the Windows 20-member test passed in 1,590.13 seconds.
+Both isolated groups recovered every expected signed original from the
+remaining bridge while their live receivers were parked. The prior
+`856cbb70` Linux 20- and 50-member tests passed in 149.07 and 367.74
+seconds respectively. Focused governing and history tests passed on
+both platforms at `5a0101e7`.
+[Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46534063926)
+· [Linux 20](https://github.com/Thalpy/Mewtual/actions/runs/46525491792)
+· [Linux 50](https://github.com/Thalpy/Mewtual/actions/runs/46525490936)
+· [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46534066731)
+· [History](https://github.com/Thalpy/Mewtual/actions/runs/46534064656).
+
+The Windows 50-member test stalled on member 24 after the oldest member
+selected epoch 24. The first handler entered 6.6 seconds after connection
+approval, following Discovery and governing work. Its retry covered the
+Welcome and handed it to the responder near cutoff. The joiner still
+timed out. The next candidate lets the original founder Discovery yield
+once to a waiting Join. If that Discovery expires, the next live Discovery
+still keeps its ordinary place. The transport windows and fresh authority
+checks are the same. The larger Windows scenario remains open.
+[Windows 50](https://github.com/Thalpy/Mewtual/actions/runs/46534065437).
+
+At `856cbb70`, the Linux and Windows focused Join, governing, history
+and populated-vault rollback lanes passed. The Windows application
+built and started with a fresh WebView2 profile. All ten browser flow
+checks also passed.
+[Join](https://github.com/Thalpy/Mewtual/actions/runs/46525491756)
+· [Governing](https://github.com/Thalpy/Mewtual/actions/runs/46525491547)
+· [History](https://github.com/Thalpy/Mewtual/actions/runs/46525491733)
+· [Rollback](https://github.com/Thalpy/Mewtual/actions/runs/46525949183).
+
+The Windows 50-member run stalled on the next Join after the oldest
+member verified epoch 21. More than nine seconds elapsed between
+connection approval and first admission, including a 4.6-second
+founder publication scan that returned no work. An original idle warm
+founder whose member lane has never been bound to an outbox can now
+skip publication preparation on its regular row turn. The initial
+test holds registry metadata immediately before and after the first
+save and verifies delivery of the same signed original over TCP.
+
+The Windows 20-member run enrolled all 19 joiners and verified their
+common parent. One holder lost a reply in live gossip, and its hint
+expired without a current Discovery grant for the author. Other
+members archived the exact reply. The holder opened an eight-entry
+archive page about 11 seconds before cutoff and did not reach that reply.
+The native Discovery worker now keeps its original paid reply observer
+for the shared ten-second transport window. The focused regression
+delays a real authenticated TCP reply past the former two-second
+cutoff and checks that the original attempt installs the grant.
+The specific cause of the missed Windows grant remains unconfirmed.
+[Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46525491919)
+· [Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46525492072).
+
+The complete root workspace passed on Linux and Windows at `c905657e`,
+with the single slow catch-up case deferred. The complete native run at
+`7baaeaca` passed 1,374 library tests on each platform, including the
+Text Chat V2 cases. It failed the tracked three-peer Voice V2 case on
+both platforms. The focused App gates passed on each platform. The
+Windows focused native lane missed one of four signed originals in the
+nested history case, which passed in the complete native run.
+[Root suite](https://github.com/Thalpy/Mewtual/actions/runs/46464462998)
+· [Native suite](https://github.com/Thalpy/Mewtual/actions/runs/46483331012)
+· [Focused native run](https://github.com/Thalpy/Mewtual/actions/runs/46483330984).
+
+The `7baaeaca` Windows 50-member run completed member 20's Welcome
+and selected epoch 21 on the oldest member. Member 21's first request
+then waited 4.5 seconds after connecting before founder admission and
+expired during Add reservation. Its retry entered after a further 3.0
+seconds, including one Discovery proof. The founder covered an SDK
+outcome just after the original 20-second connected window expired.
+The trace identifies overall phases, with no separate CPU estimate
+for the App, Sync, Replication or filesystem work. An optional Windows
+diagnostic profile adds opt-level 1 only for `catcoms-sync` and
+`catcoms-replication` alongside the existing App and crypto packages.
+It retains debug assertions, overflow checks, the same scenario and
+the original build and test deadlines. The existing profiles stay
+available for comparison.
+[Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46483323644).
+
+The selective `a8b84633` Windows 50-member diagnostic built and reached
+the oldest member's epoch 14 check. Its three governing submissions hit
+the four-position ingress limit, and no paid reply reached that member
+before cutoff. On `7baaeaca`, Windows 20 received the signed epoch 19
+reply. It then waited 6.4 seconds for the original row and spent 5.4
+seconds applying the reply. Selection finished 3.2 seconds after cutoff.
+Once the founder has its row permit, it now scans a snapshot of at most
+the existing four pending positions for exact matches. The other live
+requests keep their credits and their relative order ahead of new
+arrivals. Waiting for the row still requires the oldest live match to
+continue a retired responder's turn.
+[Windows 50-member diagnostic](https://github.com/Thalpy/Mewtual/actions/runs/46491154013)
+· [Windows 20-member result](https://github.com/Thalpy/Mewtual/actions/runs/46483331398).
+
+At `9fca9fee` the focused governing and populated-vault rollback lanes
+passed on Windows and Linux. The Windows application built at that
+commit passed the native startup check with a fresh WebView2 profile.
+The Windows audit and Leave lane passed. Its Linux counterpart stopped
+while waiting for the lost-reply Leave test to reach its final barrier.
+The test had left the original IPC reply unread. It now observes that
+reply and retries only the two recognized Busy results within the
+existing 60-second observation. An actual admission still binds the
+original task and reply to the subsequent Lock and cold-reopen checks.
+Native Leave returns Busy for a contended UI registry check, and an
+exact waiter sees the same Busy as the initiating command when controller
+contention prevents the Root from entering its fence.
+[Governing checks](https://github.com/Thalpy/Mewtual/actions/runs/46471059156)
+· [Rollback](https://github.com/Thalpy/Mewtual/actions/runs/46471737727)
+· [Audit and Leave](https://github.com/Thalpy/Mewtual/actions/runs/46471746045).
+
+The `9fca9fee` Windows 50-member run verified epoch 20 on the oldest
+member. The next Join retained its SDK outcome after the first request
+expired. Before the exact retry entered, a Discovery attempt took 2.1
+seconds and returned unavailable. An outbox probe took another 2.1
+seconds and returned no work. The retry covered the original Welcome,
+and the receive window expired before the joiner obtained it. The ready
+warm founder now omits these two operations after it takes their original
+row turn if its governing Head has yet to install. A running or cold
+source still follows the full proof, and Join retry keeps the original
+wire, authority, durable outcome and 20-second receive window.
+[Windows 50-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46471074352).
+The optimized Linux run at the same commit passed in 375.77 seconds.
+It enrolled all 49 joiners, checked both isolated sets of writes, recovered
+the exact signed union through one remaining bridge with gossip parked,
+and verified the complete archives after both holders reopened alone.
+[Linux 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46471089247).
+
+At the same head, Windows enrolled all 20 members and selected the common
+parent. Two recipients saved the exact offline reply that the oldest
+holder missed. The holder used the author's gossip loss hint, then its
+outbox and archive requests to that author both timed out. Its last
+completed checked read still found no original. Neither provider timeout
+has been attributed to a specific provider-side refusal. The requester
+spent 16.9 and 17.5 seconds respectively from entering the local queue
+to starting those requests. This includes both queueing and proof time.
+Page preparation now uses the existing held A1 registry read. It checks
+the original named files again before a request can leave and retains
+the existing full A2 rejoin check. Grant, payment, response and archive
+selection checks keep their existing boundaries.
+[Windows 20-member trace](https://github.com/Thalpy/Mewtual/actions/runs/46471068151).
+
+The full native run at `d01e3622` passed 1,371 Linux and 1,370 Windows
+library tests, with three ignored per platform. Both failed the Leave
+barrier and the tracked three-peer Voice V2 case. Windows also missed
+the carried Edit and Delete in the joined-provider history case. The
+later focused history lane passed on both platforms at `54bcd2b6`.
+[Full native run](https://github.com/Thalpy/Mewtual/actions/runs/46442425806)
+· [Voice V2 follow-up](https://github.com/Thalpy/Mewtual/issues/73).
+
+The Windows 50-member run at `11c6fcf2` enrolled 26 members before
+the oldest member stayed at epoch 25. Its first catch-up wait elapsed.
+The founder's four-position ingress queue rejected both later polls
+before App verification. Governing batches now skip retired positions
+within the existing scan bound and keep the first different live request
+in its original position. Each live response still owns its own credit.
+If the lead requester disconnects while waiting for the row, an already
+queued byte-identical request can use the original FIFO turn. The same
+turn can take at most three additional responders. A focused Windows TCP
+test closed the lead while holding the row and proved that the original
+batch kept its place ahead of a later local waiter. Both survivors obtained
+their own replies and selected the exact signed Add.
+[Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46436101153).
+
+The Windows rerun at `54bcd2b6` selected epoch 21 on the oldest member
+2.6 seconds after its cutoff. Two ten-second polls and another full
+cooldown delayed the successful third poll. At `39a6412c`, an exact
+at-tip omission and a full ingress queue both occurred before the new
+Welcome. They occupied 81 ms and 3 ms respectively and ended both tier
+increases before the first actual ten-second wait. The original route
+still worked at cutoff while the oldest member was at epoch 18.
+The worker now counts up to one request window of completed waits per
+locally selected governing frontier. A route change keeps the used
+allowance. A signed successor restores it. The completion cooldown
+stays at least five seconds, and a persistent omission uses the full
+interval after the allowance is exhausted.
+[Windows scale rerun](https://github.com/Thalpy/Mewtual/actions/runs/46449199361).
+[Further Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46457739839).
+
+The Windows 20-member run at `b52874ce` verified the common signed parent
+on every member and missed one offline reply inside a partition. The
+holder's recovery hint expired before it took a discovery turn. Its
+membership polls repeatedly waited on the same row and then found no
+route. A weak observation of the original joined row now suppresses
+these idle polls before the row queue when the founder is disconnected
+and no helper is approved. A pending loss for a current candidate can
+take one otherwise eligible ordinary discovery turn even after the
+rescan interval. The early bypass of catalogue and review work still
+requires a fresh hint. These changes preserve the original wire and
+scenario deadlines.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46432020818).
+
+At `54bcd2b6`, the Windows 20-member rerun passed in 1,817.13 seconds.
+Both isolated bubbles selected their own writes. After the two holders
+reopened with live gossip parked, the remaining bridge filled both signed
+archives. Each holder then verified its complete archive after reopening
+alone. The optional Linux-only scale dispatch uses the same test profiles
+and deadlines and can run alongside the separate Windows lane.
+[Passing 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46449192954).
+
+Both 20-member runs at `92f805f7` reached the founder twice on the last
+failed Join. The first Welcome preparation was cancelled after about
+7 seconds in the Linux handler and 9 seconds in the Windows handler.
+The caller retired while the second handler was still working. The
+Linux 50-member run stopped while the oldest member held epoch 16.
+The next candidate limits repeated passive discovery preparation for a
+silent peer during one lower request window. It skips periodic founder
+restore when the original row has already disabled it for the current
+mount. A successful Remember re-enables the same restore.
+[Linux 20 members](https://github.com/Thalpy/Mewtual/actions/runs/46459535080)
+· [Linux 50 members](https://github.com/Thalpy/Mewtual/actions/runs/46459540758)
+· [Windows 20 members](https://github.com/Thalpy/Mewtual/actions/runs/46459548302).
+
+At `e8f31e9e`, Linux passed the focused native history lane. In Windows
+CI the nested case selected three signed originals within 45 seconds.
+The carried Delete was selected 2.3 seconds before cutoff, and the next
+earlier outbox entry was still being prepared when the deadline arrived.
+The deepest reply was never requested in that observation window.
+The Windows run at `54bcd2b6` passed all 14 focused history checks locally.
+The five hosted native history cases at that revision passed on Linux and
+Windows. The Windows test selected the deepest signed reply 4.0 seconds
+before the same cutoff. Scale acceptance remains open.
+[Earlier history results](https://github.com/Thalpy/Mewtual/actions/runs/46437329484)
+· [Passing history reruns](https://github.com/Thalpy/Mewtual/actions/runs/46449186620).
+
+The `d01e3622` Windows native compile, strict root Clippy, formatting,
+offline dependency checks, and 38 focused frontend cases passed locally.
+The built application passed the Windows startup gate with a fresh
+WebView2 profile after the normal profile reported a resource in use.
+The Windows desktop built at `ef4e731d` passed the same actual startup
+gate with another fresh WebView2 profile.
+The complete desktop CI lane at `d01e3622` finished. Its native failures
+are recorded above. The earlier full Linux and Windows root suites
+passed with the slow case deferred. The slow
+case and independent two-desktop acceptance remain open. At final acceptance,
+the `root-final-catchup` CI scope builds and runs just the deferred Linux
+case after the other gates pass.
+[Full desktop CI](https://github.com/Thalpy/Mewtual/actions/runs/46442425806)
+· [Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46419949801).
+
+## Full Rust validation
+
+The root workspace passed on Linux and Windows at `b3479824`, with the
+single 10,000-operation test deferred. Both jobs printed 60 passing test
+summaries. The App crate passed 2,702 cases on Linux and 2,950 on Windows.
+Windows finished under the workflow's four-hour limit with less than half
+a minute to spare. The latest full run gets a 270-minute outer allowance
+with the same individual tests and deadlines.
+[Whole root results](https://github.com/Thalpy/Mewtual/actions/runs/46419949801).
+
+The Linux root run at `31d256a1` aborted in the Studio test for discovery
+across hidden owner tenures. Boxing the retained peers and exchanges
+alone still overflowed on Linux and Windows at `7aa45780`. A local phase
+probe placed the overflow inside the initial pair setup while the
+succession scenario was already on the stack. The fixture now finishes
+pair setup on its own Tokio task before creating the scenario future. The
+original regression passed on Linux and Windows at `ece16080`. The
+remaining newcomer cases now share that setup, and the repeated B→A→B
+case completes its original first phase before constructing its next
+scenario. All 21 succession cases passed on the default local Windows
+stack. Focused CI runs the same module on both default stacks.
+
+## Native Text V2 buffered Join retries
+
+The warm founder can give one already buffered Join retry the remainder of
+the current local row turn. The lookup runs only after the original lower
+responder retires and the original live host still holds the exact paid
+request. That preparation follows the signed invite and KeyPackage checks
+and may precede the first durable write. The retry must present the same
+authenticated peer, continuous connection, protocol and complete wire frame.
+It uses its own original responder and deadline and performs ordinary native
+capture and App checks again. The founder does not wait for a packet with
+the row held. A different request keeps its queue position and the next
+unrelated row waiter can proceed after one continuation.
+
+The earlier Windows scale runs reached the same warm Join twice, with
+other local work between the attempts. The 20-member run spent 4.7 seconds
+there and the 50-member run spent 4.6 seconds there. There are no changes
+to the Join cutoffs. Scale acceptance is pending at the revised head.
+The exact TCP regression passed on Linux and Windows at `592f15fc`. It
+expired the first reply, queued an older row waiter, and admitted the
+byte-identical Welcome before yielding the row to that waiter.
+
+## Native Text V2 scale validation
+
+The Windows 20-member run at `592f15fc` enrolled every new member and
+completed both bubbles' local writes. Its watchdog included a second
+353-second Cargo build after the prebuild. The scale runner now selects
+the exact native test executable from Cargo's artifact stream. It gives
+the original test watchdog to the executable and logs the phase before
+and after cold reopen, bridge recovery and solo archive verification.
+[Windows 20-member run](https://github.com/Thalpy/Mewtual/actions/runs/46404542578)
+
+The next Windows 50-member run at `7aa45780` reached the founder over TCP
+on both attempts for the seventeenth joining member. The first expired
+before an SDK outcome was retained. Two other row turns completed before
+the exact retry, which reached Welcome coverage as its original receive
+window expired. Later warm invite inspection now uses one held Current
+guard to validate both the signed invite and its original files. It
+still proves the selected Head and checks cancellation before release
+and before reservation. Scale acceptance is pending.
+[Windows 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46409242827)
+
+An admitted governing poll can decline before rereading the registry
+when its idle warm founder has no installed Head to serve. Ingress
+still uses the same authenticated tip check. The Windows regression
+cancels a real Add at Head selection, holds the exact registry slot, and
+verifies that the predecessor's original TCP request gets no response
+before installation. After exact Join recovery it verifies the same
+request gets the signed successor.
+
+The Windows run at `5962fdf6` selected four more Welcomes before the
+next connected receive expired. Starting each empty vault took about
+13 seconds at the start and nearly 115 seconds with 20 joined desktops
+and the founder running in the same test process. The fixture now serially unlocks
+the original empty vaults before creating the group. Each desktop
+then uses its actual native Join, and each Add still has the oldest
+member's checked readback. The same scenario checks the common parent,
+both offline bubbles, recovery through one bridge and solo reopen.
+[Windows 50-member timing](https://github.com/Thalpy/Mewtual/actions/runs/46424214449)
+
+## Native Text V2 contact replies
+
+A successful Connect keeps its original result while the native window
+is briefly busy. Approval is already durable when the user chose to
+remember it. The reply uses the same bounded UI publication wait as
+Share after dropping the row and storage guards. A lock or a replaced
+row still invalidates the reply. Expiry reports that the connection
+finished, so it cannot be mistaken for a new admission refusal.
+The focused Windows run passed the real table-contention and expiry
+checks, then recovered the original signed history through the same
+alternate member. The existing Share release and cancellation checks
+passed in the same run.
+
+The Linux native review at `a37d0243` returned Busy during the
+alternate-member history scenario. That run does not identify which
+part of Connect returned Busy. The focused native trace now identifies
+admission, the initial contact check, and approval preparation
+separately. It records no contact details.
+[Linux native review](https://github.com/Thalpy/Mewtual/actions/runs/46418630448)
+
+## Native Text V2 recovery after gossip loss
+
+A joined worker tracks distinct authenticated gossip publishers from dropped
+frames in arrival order. It can move the oldest eligible publisher's
+own-outbox inventory turn forward. Repeat hints keep their original place.
+An aged hint is pruned after 30 seconds if its publisher is absent from the
+current contacts. The ordinary sweep handles work beyond the queue bound.
+The usual approval, backoff, paid-page and exact-replay rules apply.
+A normal discovery turn follows a nominated turn. The real TCP regression
+filled the native inbox, observed the publisher hint and then read the
+unchanged queued frame. The Windows scale run at `a8adc3b8` enrolled all
+20 members, then one member archived an offline Edit 3.5 seconds after
+the existing recovery cutoff. Other members archived the same original
+earlier. The late recipient's live gossip path received, validated and
+stored the Edit. This Windows scale gate remains open.
+
+The split-timer Windows run at `53a23c57` enrolled all 20 members and
+verified the common parent. During the partition, one holder saw the
+publisher's loss hint before its own inventory lane was free. Another
+member archived the reply. The holder's only logged request to the
+author arrived late in its original 45-second observation window.
+The trace does not prove that the author was eligible during the
+earlier hint window.
+
+Once a free inventory lane would choose Discovery, it can take one
+still-fresh hint for an eligible own-outbox page before optional
+catalogue or review work. The next Discovery keeps ordinary order and
+the next free maintenance turn keeps its place even if ordinary
+Discovery overlaps Exact work. Paid exact replay, archive-change
+reconciliation, approval checks and existing deadlines all keep their
+prior boundaries. The trace records when a hint is used or expires.
+[Windows 20-member test](https://github.com/Thalpy/Mewtual/actions/runs/46418325732)
+
+Opening a live A1 gossip frame now uses the already authenticated,
+held registry through decryption and rechecks the original files
+before releasing the frame. The later ledger and archive writer still
+use their full checks. The Windows TCP fixture rejected an equal-byte
+registry replacement at the final proof, then restored the original
+file and archived the same signed frame.
+Private staging also reuses that proof while it keeps the verified
+record in memory. A missing dependency falls back to the full registry
+path before reading or reconciling the outbox. Windows verified that a
+failed final registry proof leaves the message held and the archive
+unchanged. Restoring the original permits the same signed message to
+be selected. A second fixture verified recovery of both missing parents.
+
+The own-outbox provider now holds and rechecks the same physical first-join
+registry while preparing a read-only reply. A real TCP App test replaced
+that catalog with equal bytes on a different file and verified the reply
+was refused. Restoring the original file let the requester recover the
+expected signed history. The test passed on Windows. Native scale traces
+now record the local queue, request and reply-open times separately.
+
+## Nested signed history through another member
+
+On a paid own-outbox reply, staging can read one bounded slice of its
+ancestors from the selected local archive under the same checked receiver.
+It keeps the result private until the original file proof succeeds.
+An archive miss yields the same paid stage to the normal outbox-aware
+continuation, with the exact ancestor still pending. Final selection takes
+its own native row capture and independently proves durable ancestry.
+This removes a duplicate registry and membership read on the common path
+where earlier originals in the sweep are already selected.
+
+When the initial scratch slice is incomplete, native parks the same
+paid reply immediately. The next real ancestry slice and archive write
+use fresh checked captures. The focused Windows App test passed with an
+expired reply, a retired original and late registry replacement. It
+consumed the valid incomplete result once and selected the exact signed
+record after the separate continuation.
+
+The worker can hold one already staged archive original while it retrieves
+the missing parent. It resumes that same original through the existing
+archive writer after the parent is durable. Deeper parents keep the
+bounded refetch path. A stale or expired stage is dropped, and pressure
+releases the stage so the parent can proceed. Rereading an expired stage
+requires a fresh request within the existing ancestry limits.
+
+Once its missing parent is selected, the original paid stage can take
+one Exact turn ahead of a fresh request. The original stage deadline and
+discovery schedule still apply. The next eligible Exact turn uses the
+normal queue. A stage that loses authority before replay sends no new
+request on the preferred turn. This addresses a Linux run in which the
+carried Edit was fetched again after waiting behind an unrelated fetch,
+leaving no time to select the carried Delete.
+The focused Linux TCP run at `31d256a1` selected all four expected
+records before the original cutoff. Its trace recorded the paid root
+resuming locally. The same run also passed the reopened joined-row
+test that now retries the exact saved token only on Busy.
+
+The Windows App test refused the original Edit before the Create was
+available, selected the Create over TCP and then selected the same signed
+Edit from its original stage. The Windows native test recovered all four
+expected originals before its existing cutoff with gossip parked. Its
+trace recorded one exact request and one local resumption for the staged
+archive root. The hosted Linux check is pending.
+
+## Native Text V2 Leave
+
+Temporary registry pressure is retryable while the original Leave is
+still preparing. A busy Root retirement claim also returns the same Busy
+result to callers already waiting for that Leave. Each retry checks the
+active row and vault again before either source or table fence enters.
+After either fence admits the operation, an uncertain result still
+requires reconciliation of the original claim.
+The Windows focused run passed the lock orderings, both kinds of
+pre-admission contention, lost reply and restart. The same run passed
+selected eviction and the retained signed-history audit.
+
+On a mounted native Text V2 row, the legacy Leave command now refuses.
+An empty success would hide a row that cold startup can still reopen.
+The Windows regression kept the original row, saved a message on it, and
+closed the vault through the normal sealed path.
+
+The default App startup can now finish a complete authenticated local
+departure claim for the original founder or first joined membership. It
+retains the original encrypted catalog and stored history. A partial private
+claim stays on disk for diagnosis. The actual joined-vault Windows test
+checks that the optional Ranges startup refuses, that a truncated claim
+survives, and that the default startup completes the restored exact claim.
+The App now prepares the exact claim for a live founder or first joined
+row. Final admission checks the original UI generation and row before
+fencing its sources. The admitted worker waits for source teardown and
+verifies the durable catalog before it returns a receipt. Seventeen
+focused Windows App cases passed, including both live roles, lock and
+unlock before admission, a retired original row and an unsupported vault
+layout.
+
+The desktop exposes local Leave through the authenticated main-window
+route. The Windows regression ordered Lock on both sides of admission,
+dropped the first completion reply, then reauthenticated and retrieved the
+same durable result. The renderer distinguishes this operation from file
+cleanup. The App can also authenticate the original terminal vault and
+read the selected shared history by page. It proves the founder from the
+retained genesis before showing audit entries. A former joined member can
+authenticate the terminal vault without gaining founder access. This read
+path leaves an unfinished departure claim and the archive files intact.
+The focused App tests passed on Windows and Linux. The desktop's locked
+main window offers to open saved history after detecting a departed vault.
+The original founder can view selected messages and revisions. The
+former joined member sees that the conversation is closed. Lock and
+window close revoke the viewer and join its file work. The founder-signed
+Remove and rejoin paths continue to use their original governing records.
+The Windows native route checked Lock before archive installation, a lost
+Open reply, Lock during a paid page, two overlapping Locks and whole close.
+The desktop browser fixture displayed an original, an edit and a deletion,
+then cleared them on Lock.
+The populated Windows TCP fixture also reopened a founder after Remove,
+completed local Leave, and compared the archived Create, Edit and Delete
+with the exact signed audit pages from before Leave. Opening, reading and
+locking the departed archive preserved the stored history bytes.
+
+## Cold founder ordinary saves before the first Add
+
+The reopened founder selects epoch zero from the original held promoted
+genesis. It restores the paid closed SDK, matches the verified founder
+Admission and exact device, and binds the current native MemberAction
+cut. The existing two-phase outbox saves and returns its normal receipt.
+The final job rechecks the same held names and Add fence before the
+write, while it still owns the original runtime and native guard.
+A physical refusal restores the same prepared request. Healthy restore
+pool pressure reports Busy.
+
+The Windows native regression passed. It placed an Add fence after
+native admission and verified the refusal preserved both the fence and
+empty history. Retrying the same token after restoring the original
+files saved one new message at epoch zero. A second reopen recovered
+its exact receipt. The focused Windows run also passed post-Remove
+founder recovery and the native admitted-write versus lock ordering.
+The same focused founder restart checks passed on Linux and Windows CI
+at `d11677eb`.
+
+Cold startup can also finish the original Head rename after a complete
+warm first Add. It checks the held genesis Head and pages, original pin
+and sealed source, each named Add record, the archive and the original
+unsuffixed Head stage. The archive replays through the signed first Add,
+and the closed MLS restore must agree with the replay before any flush
+or rename. When Head already selects the first Add, startup can cover
+the named Head and its self-contained original archive.
+
+The recovered genesis owner uses the warm first-invite journal and first
+Add format. It can recover the covered invite or use its original SDK
+device to sign the first invite for that parent. The first Join retains
+one request across the SDK, Header and Welcome cuts. It releases a
+never-entered reservation after checking genesis. A selected Add holds
+the same SDK and Core until their final source checks finish, and another
+worker cannot restore a second graph while the first owner is active.
+
+Three focused Windows native cases passed. The cases covered minting a new
+invite after reopen, returning the exact warm invite after temporarily
+removing and restoring its raw record, and the first real TCP Join from
+both recovered states. They checked the two-member roster, exact originals
+saved before and after the Add, and a second cold reopen. The transfer test
+interrupted once before the fence and once after selecting Head. The same
+request then returned a verified Welcome and an exact replay with the
+same selected Head. A reopened founder can serve a selected Remove and
+handle its successor Add.
+
+The reopened governed founder now accepts the normal native Remove
+command. It holds the exact target and advances one SDK and Core pair
+through the existing durable format. If Head is selected and the command
+is interrupted, it retries that same stored child. The Members panel
+shows **Finish member removal** while this retained transaction needs
+another authenticated command. A completed Remove at the current tip
+can acknowledge the same Admission after another restart. An early torn
+record that lacks a complete retained outcome still needs recovery.
+
+The focused Windows native test separated saved-address reconnect from
+Remove delivery. It reopened the founder while the other member stayed
+running and required a real connection before issuing Remove. It exercised
+refusal for the founder and an unrelated Admission. It interrupted the
+original Remove after Head was durable, checked the exact pending target,
+then retried through native IPC. The original member received the Remove
+and could no longer send. The same Head file and signed edit and deletion
+audit survived a second reopen. The Windows follow-up also locked and
+reauthenticated after the interrupted command and saved a reply using
+the retired admission's original ancestry. The focused Edge fixture
+passed the pending removal control and the immediate audit close and
+unmount. The original Linux checkpoint passed the live Remove case.
+Its older second-founder fixture stopped at an immediate send reply
+before it could check the receipt. That fixture now attempts the same
+token again only on Busy and still requires the original receipt.
+
+In the follow-up at `f362444d`, the complete founder restart lane passed
+on Windows. Linux passed the first- and later-Add recovery, staged Remove
+and second-founder refusal checks. The live Remove case stopped during
+saved-route reconnect. A ten-second dial during the restart was followed
+by immediate refusals, consistent with the default endpoint quota still
+being spent. The native fixture now advances the same scheduler's clock
+by one refill window after the original founder mounts again. It still
+requires the ordinary reconnect worker to establish a real authenticated
+TCP route before removal. The focused Windows run passed after refill,
+including removal, lock and reauthentication, exact retry and audit.
+The later Linux run at `55323938` passed all eleven founder restart
+tests, including the saved-route retry and the original joined-row
+readback after a held metadata slot. The fixture accepts the exact
+Busy result whether admission refuses it immediately or schedules work
+that returns the same result.
+
+Cold startup can also finish selecting a fully staged warm Remove. It
+authenticates and keeps the original intent, SDK entry, outcome and Header
+attempt, verifies the signed Remove and matching closed MLS roster, and
+checks those exact files at the rename. A missing original or a competing
+Add is preserved for recovery. Once Head selects the Remove, the archive
+contains the evidence needed to verify and cover it on subsequent opens.
+The focused Windows native test used a genuine warm Remove after a TCP
+Join. It preserved the same staged file when an original record was
+missing and when an Add record competed, then selected that file by
+identity. Reopening the selected Remove recovered the same roster even
+with the loose Header attempt parked. The removed member was already
+offline in this test.
+The focused founder restart workflow passed on Linux and Windows at
+`63fab613`.
+
+Both Remove writers now cover an exact parent-specific copy of the
+sealed Stage and Archive before writing their canonical names. Startup
+checks that copy against the original four journal files, signed Remove
+and matching MLS state. It can fill an absent file or extend the exact
+prefix of a held file in place. It then selects the original Stage and
+can retire a verified copy after the canonical files and directory
+commit are durable. A complete canonical pair remains sufficient when
+the private copy is damaged. A cut before either signed copy exists
+still preserves the original journal for recovery.
+
+All six focused Windows Remove cases passed. They covered an unentered
+reservation, the legacy Stage-only refusal, pair-only startup, extension
+of the exact Stage and Archive prefixes, and complete canonical outputs
+beside a damaged copy. Wrong prefixes and missing or competing journal
+files were preserved. The positive cases checked the original sealed
+archive, the selected Head and a second cold reopen.
+
+The same six focused cases passed in Linux and Windows CI at
+`e849578e`. Before covering a Remove Header Attempt, both writers now
+reserve capacity for the sealed outputs and their recovery copy from the
+original SDK outcome. The Windows App test filled the real pool at
+this boundary. It got Busy with the original Head and SDK Entry still
+in place and no Header Attempt. A retry completed the same Remove from
+the original SDK Entry.
+The focused Windows native Stage and Archive prefix recoveries also
+passed at `6fe5169c`, exercising both Remove writers after the change.
+
+The Windows native fixture recreates the pre-rename cut from a real
+warm TCP Add. It checks that missing original response bytes prevent
+startup without moving the Stage, then restores the file and verifies
+the same child file becomes Head, the two-member roster is available,
+and the same TCP request returns the exact stored Welcome. The focused
+later-Add recovery and the existing native lock and Welcome retry also
+passed.
+
+First-Add recovery can now finish from the original complete signed
+response journal before either canonical output is present. A private
+sealed output pair lets another startup finish the exact Stage and
+Archive prefixes. The first role carries its original held names
+through selection. A later-role handoff retains its exact observed Head
+and origin, and a complete canonical pair still proves itself if the
+private copy is damaged. Five focused Windows native cases passed
+with original TCP Welcome replay, including response alone, a torn
+private copy, and both partial outputs with a conflicting prefix
+refused. The fixtures recreate the file cuts from a real signed Add.
+
+The exact first-Add repair case also passed in Linux and Windows CI at
+`bcde10cb`. The separate Linux joined-send fixture panicked when the
+router queued no request. Its log omitted the immediate response. The
+fixture now checks that response, retries only Busy with the same token,
+and still requires the same send receipt and publication wake.
+
+Authenticated cold startup can release a fully verified first Add
+reservation before SDK entry. It rechecks the exact selected genesis and
+the original sealed files. It unlinks and syncs the Request before the
+Fence and covers the selected directory before making the founder available.
+The focused Windows native regression passed both a complete reservation
+and the Fence-only interruption state. A torn Entry blocked startup and
+left the evidence intact. Both positive cases kept the original genesis
+file and returned the same verified Welcome on a repeated TCP request.
+The fixture recreates the interruption states on disk. Separate sync
+fault and physical power-loss tests remain open.
+
+Cold startup also releases a verified, unentered Add reservation after
+a selected membership change. It checks the exact current Head, signed
+predecessors and the matching successor reservation. The Windows native
+test simulated an interrupted Add after removing the first member. A
+competing Remove Entry blocked recovery and preserved both Add files.
+With that obstruction removed, startup kept the original selected Head
+file. The original invite and saved request then joined successfully.
+The focused Windows run also passed both first-Add recovery controls.
+
+The same startup check retires a covered Remove Intent before SDK Entry.
+It authenticates the Remove role and the active nonfounder in the exact
+selected archive. The focused Windows run passed the new Remove case
+and the complete staged Remove and later Add controls. A torn Entry
+left the original Intent in place. Once that obstruction was removed,
+cold startup retained the original Head file and member roster, and
+the normal removal command succeeded on retry.
+
+Warm and recovered Remove now cover the unselected Head stage before
+the signed archive it names. The focused Windows native run passed the
+actual interruption after the recovered writer covered only the stage.
+Startup refused and preserved the same stage and selected parent.
+A separate real interruption after the warm writer covered both files
+let startup promote the original stage file. Missing Attempt and
+competing Add checks still refused. The verified roster survived a
+second reopen, and the unentered Remove recovery control passed.
+The focused founder restart lane passed on Linux and Windows at
+`404446d5`.
+
+First and later Add use the same write order after covering the original
+Welcome response. The focused Windows run passed a real first-Add cut
+after the stage and before the archive. Startup preserved the stage,
+response and original parent without opening the row. An actual later
+Add cut after both files were covered promoted the original stage after
+its missing-response refusal check. The same saved Join request then
+completed and the two-member roster survived cold reopen. The original
+first-Add signed Welcome replay control passed as well. The first-Add
+lane passed on Linux and Windows at `ffe4c99d`.
+
+An admitted founder Join now keeps its original TCP responder through a
+transient local capture refusal. It releases the row before retrying,
+stops with the original request or native session, and enters the App
+job once. The focused Windows native test held the actual server
+table and required the signed Welcome from one TCP request. The
+separate App preparation regression held the real vault metadata
+slot after native capture. It observed pre-entry Busy and got the
+signed Welcome from the same request. The lost-reply transfer
+regression passed in the same run.
+The scale fixture now wakes from the worker's successful apply on the
+exact row, then independently reads the signed Head and epoch from the
+mounted selection. The original deadline still applies. The Windows
+delayed-governing-reply test passed with that readback path. The larger
+scenarios still need to pass their membership and history phases.
+
+At `89085c2d` all four hosted scale scenarios still stopped in
+membership setup. Linux 20, Linux 50 and Windows 50 ended on the
+generic Join refusal. Their logs still lacked the failure phase.
+Windows 20 reached the correct original paid response. It waited
+4.4 seconds for the member row, then selected epoch 12 after the
+original 45-second acceptance deadline. The checked readback had
+correctly observed epoch 11 at the deadline. The split 20- and
+50-member CI lanes can now report their results independently.
+
+At `af518b25` the Linux 20-member case enrolled every peer, saved
+independent replies during the split and reached the pre-bridge
+absence check. The fixture treated a transient Busy from that
+checked read as a failure. Windows 20 stopped while receiving the
+Welcome for member 11. The founder entered that handler and it
+cancelled after 7.2 seconds of handler work. This did not identify
+the caller's specific transport error. In both 50-member cases the
+worker applied the requested epoch within the deadline. The fixture's
+separately queued physical read expired before it could prove it.
+The Linux case reached epoch 20 and the Windows case reached epoch 11.
+
+The follow-up scale fixture reads the exact signed position under the
+worker's original row permit after a successful apply. It accepts that
+proof only for the same row and UI generation, within the original cutoff.
+The pre-bridge and final reads retry a typed Busy within their existing
+local selection window. At `ffe4c99d`, membership CI on both Linux and
+Windows failed two older fixtures that tried to found two servers in one
+vault. The mixed founder and joined case also refuses at request save
+under the current single-scope layout. The native Join now reports the
+existing founder after checking the authenticated selection and original
+UI generation. The fixtures check the exact founder and joined contexts
+in separate vaults, and verify that the refused second group leaves the
+original files intact. Both focused Windows native regressions passed.
+Supporting multiple Chat V2 servers in the same
+vault remains open. That Windows CI run also missed the deepest offline
+reply in the nested history test after selecting the other expected changes.
+
+At `e40c94dc`, both Linux scale cases received repeated NoResponse on
+the oldest row despite a working TCP route. The worker itself stayed at
+epoch 18 or 15, respectively. Its target was epoch 19 or 16. Windows 20
+reported NoResponse and Windows 50 reported Timeout on the original
+Welcome exchange at about ten seconds. The founder's last observed
+handler in the 20-member case started after queueing and took 7.3
+seconds before cancellation. All four runs stopped before the partition
+history check.
+
+The founder checks the cached current governing tip again after gaining
+the original row permit. A poll already proved current can leave without
+another disk read. A genuinely older poll still uses the original checked
+reply path. The opt-in native test trace distinguishes an unavailable
+receiver, a full ingress queue and delivery-credit refusal. Warm Add
+selection keeps the first durable Stage and Archive cover and removes a
+second read of each inside the final guard. The exact response, stage,
+archive and post-rename proofs are still required.
+The focused Windows App run passed the signed history write-admission
+case and the next governing Add on the original row. The Net queue
+classification and two-peer TCP custody cases passed in the same run.
+At `e27089b0`, the focused Windows native run also passed governing
+contention, first-Add Stage-only refusal, and exact Welcome replay after
+reauthentication. The hosted Linux 20- and 50-member runs still stopped
+before the history partition. The oldest member stayed one epoch behind
+and the transport recorded 192 and 181 full governing-queue refusals,
+respectively. Windows 20 stopped while minting an invitation. Windows 50
+applied epoch 12 just before the cutoff but did not return the required
+physical readback. The signed apply alone cannot satisfy that check.
+
+A first native Join can repeat the held request once when the transport
+reports a terminal Timeout for its original peer. A terminal NoResponse
+also qualifies if at least one full transport window elapsed from actor
+admission. A prompt NoResponse or a result without that observation ends
+the exchange. Time spent waiting for command admission is excluded.
+Both attempts share one twenty-second connected receive window. The
+transport actor checks that window before sending any queued request.
+A timely Welcome keeps its original UI and vault authority for
+installation.
+Focused Windows App and Net checks passed the actor cutoff, exact-byte
+repeat, prompt and missing observations, real TCP omission, and
+late file replacement refusal. The founder also validates the
+governed-invite family and original namespace together during
+reservation. Each later parent, intake, and write check is retained.
+Two focused Windows native cases also passed, covering exact Welcome
+recovery after authenticated unlock and the original physical file loan
+during same-vault rejoin.
+The warm lost-Head-reply regression passed with an 8 MiB test stack
+after the default Windows test stack overflowed in that fixture.
+
+Invitation creation now joins the original founder row's FIFO before
+borrowing the App runtime and keeps its turn through final publication
+or refusal. It releases the runtime loan before the next row operation
+can enter. The focused Windows native run passed the queue-order test,
+including an exact retry, and the existing reopen and first-Join case.
+
+To reduce governing queue pressure, the connected founder can answer
+two identical paid polls from one checked archive read. The second
+request retains one of the original two pending slots until both
+independent reply admissions finish. The lower TCP regression showed
+that a fourth peer is refused while one request is active and both
+pending positions remain held. Moving an unrelated request to the
+front for the next turn preserved its FIFO position and credit.
+The focused Windows native test paired two real joined peers at epoch
+2, retired the first connection, and selected the original signed
+successor at epoch 3 on the surviving connection. The existing
+delayed-governing-reply test passed in the same run.
+
+The governing scenarios passed on Linux and Windows at `e6680ff2`.
+The 20-member Windows scale case selected 18 of its 19 joining members.
+The 50-member Windows and Linux runs selected 20 and 21 joining members,
+respectively. Those runs each stopped on a late NoResponse. The logs
+recorded 49, 62 and 67 governing proof turns that handed off both
+original replies, respectively. Scale acceptance remains open.
+
+The Linux 20-member run selected every Join, then reached its local
+history wait bound while recovering the founder's first original.
+Repeated idle governing probes competed for row turns with signed
+history work. The joined worker now increases its idle interval from
+five seconds to ten and then fifteen after network omissions or an
+elapsed receive window. It restarts at five seconds after verified
+governing progress or retirement or replacement of the exact observed
+connection. Paid replies keep their existing local retry cadence and
+the transport deadline is unchanged.
+
+Default same-vault rejoin rechecks the held Stage, Current and removal
+proof after final native admission and before renaming Stage. A Stage
+replaced during admission is refused before selection, even if its
+bytes are unchanged. The focused native registry test covers that cut
+while retaining the original staged file.
+
+At `3d336edc`, all seven focused Windows native tests passed, including
+the omission schedule, both governing queue and survivor tests, signed
+nested history with live gossip parked, exact Welcome retry and both
+default same-vault rejoin cases. The first-Add recovery run at `88a2ab50`
+and connected Join run at `4ae1bc86` passed on Linux and Windows. The
+hosted scale reruns are separate from these results.
+
+At `3d336edc`, the focused governing lane passed on Linux and Windows.
+New automatic review polls now yield while an exact history fetch or
+a retained local replay is active. This avoids queuing extra checks
+of the same local row during recovery. The next idle turn still
+considers review before starting another exact fetch.
+Local archive catalogue maintenance now uses that same opportunity.
+Paid archive replay keeps its FIFO waiter through queue timeouts. After
+the grant, it gets a fresh short capture turn within the same absolute
+deadline. The three Windows scheduler regressions passed, covering a
+late grant, absolute expiry, and permit release on a short capture
+timeout. In the nested-history run, the final carried Delete selected
+180 ms before the cutoff. The test's subsequent on-disk read missed
+the cutoff, so the fixture still reported a failure.
+The fixture now records only the original joined row's successful App
+selection of each exact signed action and target against the same
+45-second cutoff. It verifies the durable records separately with live
+gossip still parked. The Windows timing-observer regression and nested
+restart case both passed with this split.
+
+Hosted `890a173b` native review passed on Linux. Windows recovered three
+of the four required originals before the cutoff. The deepest reply
+reached archive write admission and then returned Cancelled after the
+cutoff. The same Windows run reached its final pinned-range history
+read after a cold Join and got Busy. Both results are from the same
+focused run, `46314296229`.
+
+The Linux `70694064` optimized 50-member run `46310628603` passed the
+signed union, remaining TCP bridge and solo-reopen scenario in 422.91 s.
+The Windows job reached its 70-minute prebuild guard before executing
+the scenario. Both default-profile 20-member jobs at `890a173b`, run
+`46314295810`, stopped during enrollment. Both selected and published
+member-16's signed Welcome within 39 seconds. The mock caller was still
+awaiting connected worker startup when its 45-second operation expired.
+Those runs did not reach the partition or bridge.
+
+The scale fixture now times the actual Join IPC reply and separately
+checks the tracked startup workers for failure. The Join bound and
+the later signed-history assertions are unchanged. The startup history
+fixture retries the same pinned range on Busy and compares the complete
+response.
+
+The A1 ancestry advance now holds its original authenticated inventory
+across the scratch replay slice. The archive writer keeps its separate
+authority and durable-ancestry checks. In the Windows App TCP fixture, an
+equal-byte registry replacement at the final advance check blocked
+writer admission and produced no missing-parent request. Restoring the
+original file let the same staged signed reply finish without refetching.
+The focused Remove unit test also passed after replacing the copy during
+its final live check. The replacement and the parked original survived.
+
+The joined archive provider now uses the same held-inventory check for
+preparing an exact archive reply, including ancestor requests. It
+rechecks the held files before handing that reply to TCP. The Windows
+App relay test verified that an equal-byte replacement on the holder
+retired the original request without a reply. Restoring the file and
+sending a fresh request returned the original signed Edit.
+The focused Windows native nested-history test passed at `6fe5169c`,
+with all four required originals selected by the existing cutoff and
+separately verified while live gossip was still parked.
+At `c6d861f3` the hosted native review and all six Remove recovery
+cases also passed on Linux and Windows.
+
+At `a4cee200`, the Linux 20-member scenario joined all 19 members before
+one contact-sharing command continued to return Busy. Windows selected
+the oldest member's epoch 16 about 2.3 seconds after the cutoff. The logs
+show the stage of each failure. The Linux native review passed and
+Windows passed 11 of 12 cases, including the pinned-range startup read.
+
+Native contact sharing keeps its original signed reply while the UI
+publisher waits briefly for the original row and vault checks. The
+Windows native regression took the actual server-table lock after
+signing and verified the exact original reply when the lock cleared.
+It also requested vault lock during a pending table wait. The reply
+retired before the table was released, and the real lock then drained.
+The earlier Linux scale log did not identify which Share stage returned
+Busy.
+
+The Windows 50-member diagnostic can now use opt-level 1 for seven
+pinned crypto and MLS packages while keeping the App and native test
+crate on their ordinary profile. The lane retains the same ignored test,
+runtime deadlines and assertions. It reports its profile alongside the
+build and test logs.
+
+At `c6d861f3`, that diagnostic built on Windows in 11 minutes 24 seconds
+and enrolled 15 members. Both attempts for the next Join reached the
+founder. The first request waited about 2.2 seconds in the founder's row
+and ran for 7.9 seconds before its attempt expired. The retry waited
+about 6.3 seconds behind work on the same row. The original 20-second
+Welcome window expired 4 seconds into the retry. The test ended during
+enrollment before exercising the larger partition and history scenario.
+[Windows diagnostic](https://github.com/Thalpy/Mewtual/actions/runs/46324584273)
+
+At `0e55da51`, Linux again used both attempts for a Join and exhausted
+the same 20-second Welcome window. Dependency work, a governing
+reply, and a periodic outbox check occupied the founder's row
+between the attempts. Windows enrolled all 19 members, then missed
+one saved reply within a partition before opening the bridge. Its
+last completed archive read found no reply. The diagnostic for the
+holder's grant waited behind other local work and timed out.
+[20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46329246963)
+
+The Windows Add regression now checks covered Entry and Outcome
+read-only retries by replacing each file with equal bytes. Both
+replacements were refused. Restoring the original files let the
+request continue through its existing signed stages.
+
+After a checked idle outbox turn, the timer takes the row only if it is
+free. A busy row makes this timer yield once. The next retry queues
+behind existing work after the normal retry interval and cooldown.
+A save or Join notification queues through the same original row.
+The exact receipt still uses the existing checkpoint path. The new
+native test checks both idle roles and cancellation at a ready permit.
+
+Both root jobs at `c6d861f3` hit a stale fixture assertion in the UI
+candidate budget test. Both later stopped the App test binary when
+the governed Add retry fixture overflowed its stack. The old budget
+fixture reproduced locally with 65 candidates against its expected 64.
+The regression now holds the real retired-source charge
+through exhaustion and verifies its release. The five Add cases use
+their existing bounded multi-vault fixture stack. The focused root
+CI lane checks that all six cases ran with the default global stack.
+[Root CI](https://github.com/Thalpy/Mewtual/actions/runs/46327600775)
+
+Exact history offers for an original A1 row now reuse its paid registry
+inventory across local coverage and request preparation. The final
+check still proves the same named files. Direct requests, explicit
+relays and installed A2 use their existing checks. The focused Windows
+App history and governing TCP tests both passed. The history fixture
+refuses equal-byte Current replacement at the final proof for both an
+exact request and an already covered result.
+
+The three focused Windows tests at `08fe652d` passed, covering the
+scheduler, custody through first selection, and nested history.
+The hosted review lane at `08fe652d` passed all twelve cases on Linux.
+Windows passed eleven. Its deepest reply arrived over the wire before
+the cutoff, then waited for local archive selection. Cleanup cancelled
+the retained replay after the cutoff.
+The Linux review lane at `e41af69e` passed the held-post audit checks.
+Its nested-history case selected the carried Edit near the deadline,
+but the deepest reply and carried Delete were pending. The reported
+page retirement followed the fixture's cleanup after the cutoff.
+
+An Add-only verified prefix now skips automatic remote review queries.
+Its periodic local journal and freeze check still runs. The same verified
+prefix keeps every selected Remove, and after one applies the ordinary
+automatic review path can resume. Explicit addressed review is available
+through its existing authorization path.
+All three focused Windows App cases passed. They exercised the quiet
+check on a connected Add-only member, the explicit TCP exchange, the
+review declaration before first row publication, and a decision across
+lock and reopen.
+
+At `3d336edc`, Linux passed the five-client signed history union and
+solo reopen. The nested case fetched the deepest reply just before
+the cutoff and reached local replay after it. The Linux 20-member case
+selected sixteen Welcomes. The next Add became selected on the founder,
+but the original joined command reached its deadline. Test traces now
+mark successful TCP connection, Welcome, install, registration and
+publication separately. The Windows 50-member case rejected two
+governing polls from the oldest member at a full queue after epoch 18
+was selected. The original founder listener now omits a checked
+at-tip poll before reserving an ingress position. Unknown observations
+and genuine successor requests keep the existing bounded path.
+Three focused Windows Net tests passed. They covered exact listener
+replacement, both paid pending positions and real TCP omission with
+the new check.
+The corrected desktop attachment at `a7b4f5f0` passed all three nearby
+Windows native tests for delayed governing replies, independent paired
+replies and exact Welcome retry.
+In the subsequent 20-member Windows run, all nineteen joining members
+were admitted. The oldest member then missed the common parent before
+the split. The timed exact fetch spent 13.3 seconds preparing and timed
+out during the remaining 1.8 seconds of its original turn. The
+20-member Linux run and both 50-member runs stopped before an original
+Welcome reached a late joiner.
+The optimized diagnostic at `597a1e6c` enrolled all 49 joining members
+on Linux, in about four minutes. The holder in one partition still
+missed a member's offline reply before the cross-bridge phase. The
+Windows comparison exhausted its job command allowance during the
+optimized build. These runs provide no scale acceptance.
+The default `e847c667` 20-member runs both admitted all 19 joiners and
+selected the common parent. Linux missed an offline Edit inside one
+partition. Windows reached the corresponding Delete but its final
+archive read was Busy at the cutoff. Neither run reached the bridge
+phase.
+
+All five isolated Windows native tests passed at `e41af69e`. They
+covered the review scheduler, complete later Add staging, recovery of
+the signed Response, refusal and exact completion of partial outputs,
+and nested history with live gossip parked.
+All twelve focused Windows CI review cases passed at that revision.
+
+When a warm founder admits a fresh Join request, it keeps the paid
+invitation files from the early signed-invite check through the Add
+reservation. The writer compares the exact parent and checks the
+original invite files around the existing Fence write. An exact
+already-installed Join goes directly to the guarded saved Welcome
+reader. A pending selector still completes its original install.
+Four focused Windows App tests passed. They verified exact Welcome
+replay, recovery after a lost selector reply and refusal of an equal-byte
+invite replacement immediately after preflight. The replacement left
+the Fence and Request absent. Restoring the original file allowed the
+same prepared reservation to proceed.
+The connected Join lane at `521ac8bc` passed on Linux and Windows.
+Warm joined registration now builds its receipt from the retained
+request bytes, then checks the exact named Pending, Entry and Outcome
+before returning it. The ordinary recipient's review declaration
+authenticates its already held inventory once before parsing the
+catalogue and still rechecks the original afterward. Both focused
+Windows App cases passed. A late equal-byte Outcome replacement
+refused before the review declaration and restoring the original
+allowed selection.
+
+Later Add recovery can rebuild the standard successor archive from the
+covered signed Response and its ten preceding original records. The
+parent-specific recovery copy covers the exact sealed output pair, so
+a repeat completes the same bytes. The final rename for any later
+membership step rechecks the held predecessor files, journal and
+opposite operation. A Remove whose signed Header never reached its
+archive still cannot be completed from the loose records.
+For the first Add, startup also reconstructs a missing Response from
+the exact retained Welcome signature and output when no original Stage
+is named. It verifies the full signed delivery and closed MLS snapshot,
+syncs the sealed output pair, then covers the canonical Response before
+Stage and Archive. A matching torn Response can only be extended from
+the authenticated copy. Conflicting bytes are preserved.
+All six focused Windows first-Add cases passed across the batch and
+the isolated retry. The partial-Response case reached the recovered
+files in the batch but timed out waiting for the TCP replay. It then
+passed on its own, including byte-for-byte comparison of the replayed
+signed delivery. The RawWelcome cases recreated both the missing and
+torn recovery-copy cuts from an actual connected Join.
+The later-Add writer now uses the same original-journal recovery.
+When restarting with the exact later parent, it checks the complete
+governing delivery and closed MLS state before covering the pair and
+Response. A competing Remove or a canonical Stage without its complete
+Response still stops selection. Both new focused Windows cases passed
+individually after a prior Remove. They preserve the original Pending
+and signed Welcome through the TCP Join, refuse a damaged Raw or
+conflicting Response prefix, and reopen the selected admission.
+
+Warm Remove now checks its original parent, signed archive, staged
+Head, and held journal files immediately before rename. It also
+rechecks the original native authorization. The focused Windows App
+fixture replaced Stage with an equal-byte file at that boundary.
+Selection refused with the old Head unchanged. Restoring the original
+Stage let the same signed Remove complete and reach the surviving peer.
+Both new later-Add recovery cases passed on Linux and Windows at
+`05f03df8`. The full focused membership lane passed all 32 Windows
+cases. Linux passed 31 cases and missed the deepest nested-history reply.
+
+The later membership and review runs on both platforms missed at least
+the deepest offline reply by the nested-history cutoff. The signed
+ancestor fetches were still making progress. The history worker now
+keeps its original row permit through staging and one bounded ancestry
+or selection slice, using a fresh App capture within the original
+deadline. A busy or incomplete slice yields the same paid replay.
+The focused Windows run passed the nested-history case and the TCP
+regression in which the next queued reader saw the recovered Create
+already selected. The exact governing pair and founder/member reopen
+tests also passed in that run.
+
+The Linux five-client history lane passed at `43b193e2`. The Windows
+five-client bridge missed one signed original after fetching two of
+its ancestors. Its last target attempt retired at the acceptance
+cut. The Windows nested-history case selected the own Delete but
+missed the deepest reply and the carried Edit and Delete. Both
+remain open for repeatable acceptance.
+
+The history inventory worker now keeps listening for the original paid
+page to its ten-second TCP bound. Some previous waits ended at three
+seconds while the original request and its slot remained active. The
+ancestor walk checks the selected archive first and only tries the local
+outbox after a verified miss or when the archive is unmounted. Temporary
+archive pressure preserves the paid replay under its original deadline,
+including a pre-write refusal during the final dependency check. Damaged
+or ambiguous selected history still fails the check.
+The archive lane passed 28 checks on each platform at `e40c94dc`,
+including contention with the selected archive publication guard. The
+Linux five-client bridge and solo-reopen case passed at the same commit.
+Linux CI and a focused Windows run still missed the deepest original in
+the nested-history case. Both logs reached the last offered outbox entry
+near the acceptance cutoff.
+The next Windows focused run passed the original nested-history cutoff
+after moving reservation of the exact archive change to write admission.
+The trace observed a pre-write Unavailable and no new reconciliation
+entry for it. Admitted uncertain writes still reconcile. The focused
+history lane passed on Linux and Windows at `9985e19b`, including the
+five-client bridge, solo reopen, and nested recovery. The scale matrix
+remains open.
+
+After a successful founder outbox scan finds no publication work, the
+worker now waits on a notification plus the existing 15-second fallback.
+A successful Join or confirmed save wakes it. Failed scans keep the
+five-second retry. The Windows native outbox regression observed the
+real Join wake and the separate save wake, then compared the warm and
+cold founder's signed originals on a joined device with live receive
+parked. The five-client TCP bridge regression passed in the same run.
+Scale traces record Join failure phases and the duration of the
+founder's publication, dependency and governing work after each row
+permit leaves.
+
+## Selected reply history after same-device rejoin
+
+A solo A2 reopen can render a previously selected A1 reply even when its
+parent exists only in that device's original signed outbox. The archive
+replays the parent as ancestry for the selected reply. It checks the
+installed same-device predecessor, stable outbox context and exact Core
+Remove. The parent gains no independent archive entry or new publication
+authority. The original outbox Head and action records must be covered.
+An unselected journal remains untouched for the normal outbox writer.
+
+The focused Windows native test used a real TCP Join, a populated A1 archive
+and same-device rejoin. With the founder offline and publication parked, A2
+recovered the reply's exact signed digest and rendered text. Substituting
+an equal-byte A2 index refused the read until the original file returned.
+The hosted rejoin lane passed on Linux and Windows at `9176c457`.
+The focused App test also checked read-only refusal of an unselected
+journal and normal recovery by its writer. Opt-in Ranges A2 migration is
+still separate acceptance work.
+
+## Chat V2 discovery and empty outbox scheduling
+
+Each installed founder keeps one worker set for its authenticated
+generation. Join and governing retry temporary attachment contention
+independently. A failed capture releases its payment before retrying,
+and scope revocation stops both listeners. The focused Windows native
+test held the real server table across both first captures. After release,
+two members joined without another unlock, and the first selected the
+same signed successor as the second.
+
+A paid joined-history reply or staged replay keeps its original deadline
+and custody when the native row capture is busy. The worker releases the
+local permit, retries on the next replay turn, and clears the parked
+original when the row is stale. The Windows native nested-history test
+passed with the real metadata slot held on top of the existing FIFO
+wait barrier. It checked that the original request was reused and that
+the signed history was archived before any live gossip could supply it.
+
+The native discovery worker refreshes its signed card and prepares its
+probe in separate row turns. The two operations each check the actual
+selected storage, so retaining a single permit over both kept waiting
+membership and history work behind both reads. The probe checks the
+current head, session and connection on its own turn. App TCP tests
+cover discovery from an empty requester cache, refusing another row's
+session and recovering the exact signed original from an eligible holder.
+
+A joined worker that has checked its outbox and found no debt can skip
+the wake from an Add. Only the already paid scan sets this hint on the
+original worker. The scan counts Held items as debt. Confirmed saves
+still wake the worker, and the 15-second scan covers missed notifications
+and uncertain saves. The Windows native governing bridge passed with
+the original TCP Add and its idle wake check. The existing native test
+also passed with a confirmed save waking that idle worker.
+
+At `37c8708a`, both operating systems missed the five-client bridge and
+nested-history deadlines. The five-client bridge had passed on both at
+`ba3c9619`. The 20- and 50-member runs still stopped before partition
+during governing catch-up, in attempts to advance to epoch 7 or 8.
+Focused test traces now record FIFO wait, native capture and blocking
+preparation separately from transport response time.
+The subsequent `cfa604af` checks passed the five-client bridge on Linux
+and Windows and missed the separate nested-history deadline on both.
+All four scale cases stopped before partition. The Linux 20-member and
+Windows 50-member logs show the exact first row applying the requested
+epoch before its fixture reported a failed readback. Windows 20-member
+and Linux 50-member still showed the oldest member behind. A successful
+worker selection now helps the fixture retry a Busy read quickly and
+appears in its diagnostics. The original checked read and deadline still
+decide success.
+
+A joined A1 governing poll can retain one paid registry inventory in
+its blocking read. It authenticates the registered row once, then
+rechecks the same file identities and bytes, missing stages, and exact
+Warm or Cold registration before the prepared request leaves the read.
+A2 continues through its existing rejoin checks. A routine removed-post
+review poll skips its expensive read when the original founder route is
+known to be absent. The periodic local tip check still runs offline.
+The Windows native TCP test proved a queued operation enters between
+refresh and probe preparation. After releasing that turn it required
+the signed reply from the original peer.
+
+The Windows native join regression passed at ba3c9619. It recovered the
+original joined row, returned the same saved receipt after reopen and
+refused changed text using the same token. The second-founder regression
+confirmed that the registry and network file were unchanged and the
+original founder reopened. Its final new send failed with Stale. The
+cold authoring path requires a selected Add even when startup verified
+the original promoted genesis. This remaining case needs a closed
+epoch-zero member authority at both prepare and final admission.
+The epoch-zero read proof alone has no signing authority. Cold first
+invite and publication still need their own owning paths.
+
+## Chat V2 scale and bridge checkpoint
+
+At 3d029390 the 20- and 50-member native scenarios stopped during
+membership catch-up on Linux and Windows, before the split and signed
+history union. The Linux 20-member client eventually selected
+the expected Add after a 6.3-second wait on its local row. The other
+cases showed repeated unanswered requests during the observation window.
+Both native workspace checks passed. The scale fixture now observes the
+worker's membership notice before falling back to a less frequent disk
+check. The exact epoch proof and acceptance deadline remain the same.
+
+The same revision passed the Linux five-client bridge and passed the
+founder outbox and linked-stage cases on Linux and Windows. On Windows
+one side of the five-client bridge missed four signed originals. The
+nested recovery missed records on both platforms. Test traces now mark
+the acceptance cutoff before fixture shutdown, so that a retired page
+can be distinguished from a replay deadline.
+
+The focused Windows App test verified refusal of a new founder while the
+original was Pending, with the exact registry and network bytes intact.
+The native cold-reopen regression is checking the same boundary with an
+active founder. Only one native founder remains supported by this profile.
+
+A Windows cold-join test exposed a separate error classification problem.
+The joined outbox found a different saved request for the same token, but
+the read translated it to a generic failure. The cold path now carries
+that exact conflict through the original row and session checks. Ordinary
+lookup failures keep their existing refusal. The native regression requires
+the same saved receipt on an exact retry and a conflict on changed text.
+The focused Windows App cold-join fixture passed both checks. Native and
+cross-platform reruns follow on this checkpoint.
+
+## Retaining a paid history request while the reader is busy
+
+A joined provider keeps the original incoming request when its pending or
+mounted reader lock is contended before any read. The native worker retries
+once under the same route cutoff. A closed source, changed binding or later
+refusal still consumes the request. The Windows App TCP test held the real
+mounted reader lock, then verified that the original responder returned the
+exact signed record after release. The focused native nested test recovered
+the member's Delete, deepest reply and relayed Edit, but missed the relayed
+Delete within its existing deadline.
+
+## Chat V2 governing requests under history load
+
+Each native mesh gives governing requests one outbound slot of their own.
+Exact history, history inventory and discovery each keep their existing
+slot. A request keeps its charge until the lower transport retires it.
+The governing exchange still uses the same authenticated peer connection,
+request kind, proof checks and incoming transport limits.
+The focused Windows TCP test held inventory and exact replies open while a
+governing request reached a different peer and got its reply. A second
+governing request was refused while the first was in flight. The 20- and
+50-member runs remain open.
+
+The joined governing provider also keeps one already admitted request in
+the original row queue while local disk work holds the permit. Caller or
+row retirement cancels the wait. The focused Windows native test proved
+FIFO order and cancellation precedence. The native TCP survivor test
+then passed locally on Windows. With the founder and the new member
+offline, the survivor kept the same request through a held row permit
+and a busy server table. The caller selected the exact signed Add and
+retained it after a graceful solo reopen. The focused hosted
+`native-governing` lane checks these two cases.
+
+An idle warm founder can omit a governing poll at its installed tip before
+taking the row queue. The request must match the installed header and epoch
+and the verifier derived from that epoch's MLS proof. An older request, a
+malformed or wrong bearer, a transition in progress or an unavailable cache
+uses the existing checked responder. The shortcut supplies no reply or
+authorization. The focused Windows TCP test passed with the valid, wrong
+and previous-tip controls, exact successor delivery and solo recovery.
+The next hosted scale run skipped 168 up-to-date polls in the Linux
+20-member case and 265 in the 50-member case. The oldest recipient stayed
+at epochs 8 and 10, respectively, then received a paid successor near
+failure cleanup without recording an apply. Both Windows runs also
+stopped in membership setup. No deadline was raised. The native trace
+now reports the local permit, source capture and checked work separately.
+
+Native member commands now distinguish temporary UI credit, registry,
+server-table and physical metadata contention from lock or row replacement.
+Join and preview keep their original bounded retry, and exact relay work
+can wait for the same original source while its request is live. Local
+Windows tests passed with an actual held UI registry and after exhausting
+the live contact command's UI credits and holding its metadata slot. The
+same unlocked row then shared its contact, served the exact TCP successor
+and recovered it after a solo reopen. The earlier hosted Windows run
+had stopped at the contact command's false session-change message.
+
+An already paid governing reply gets one short local retry on a Busy
+capture or apply. The worker releases the permit before retrying and
+keeps the original connection, reply and parent checks. The focused
+Windows TCP test held the recipient's table after the reply arrived
+and verified that the short retry selected the exact epoch without
+another network request. A stale reply retires. The network poll
+interval stays at five seconds.
+
+The next Linux scale run still stopped in membership setup. The oldest
+members held epoch 10 of 11 in the 20-member case and epoch 8 of 9 in the
+50-member case. Request capture took about a millisecond or less. Median
+founder row waits were 1.1 and 0.9 seconds, while median checked replies
+took 1.0 and 0.9 seconds. Median receiver row waits were 2.2 and 1.1 seconds
+before the actual apply. Neither test reached the partition.
+Windows stopped one epoch short as well, at 7 of 8 and 8 of 9.
+
+After the joined row confirms an empty publication outbox, its periodic
+fallback now checks again after 15 seconds. A confirmed save or governing
+change wakes it as before. The first scan, a founder scan, and a failed
+publication still use the five-second interval. An uncertain save with no
+wake can take longer to reach the fallback.
+
+The focused Windows native save and publication test passed with the new
+cadence. A stronger run parked the worker after a checked empty outbox and
+proved that the real save notification, FIFO admission and publication
+completed. That run failed later on an archive read after reconnect. A
+repeat stopped on a native retryable invitation response. Those broader
+failure paths still need diagnosis.
+
+History reads now report actual joined metadata and command-capture
+contention using the same Busy result the renderer already retries. The
+native fixture held the original metadata slot, then read successfully
+after releasing it with the same row and context. That run still failed
+later after reconnect, when the joined archive lookup returned Cancelled.
+The current evidence does not identify which original proof retired.
+
+A joined source now distinguishes its two occupied preparation slots from
+a closed source at the original atomic admission. The focused App test
+passed for full, one release, closure while full, and final drainage. A
+governing poll gives pre-wire capture contention one short local retry.
+It releases the row before waiting, then reacquires the same original.
+The focused Windows TCP regression passed, including one wire attempt
+after both preparation slots were held, a separate contention after the
+paid reply, and checked successor recovery through the surviving member.
+The focused Windows gated Join passed in the same build. It verified
+Busy with both original preparation slots occupied, the same history
+cursor after one release, then durable publication and the archive reads
+after reconnect. Earlier cold read and invitation failures remain useful
+for cross-platform checks.
+
+The native governing ingress can queue four distinct transport peers
+while one request is served. A single checked archive read can serve the
+primary request and up to three consecutive requests with identical wire
+bytes. The first different request keeps its place. Each peer has at most
+one governing request within its ordinary allowance, and each extra keeps
+its queue position through App handoff. Lower transport credit stays live
+through retirement. The older two-position version passed focused Windows
+FIFO and credit checks, but the 50-member run later refused the oldest
+member twice when both positions were occupied. The wider batch is pending
+scale validation.
+
+The newest warm Add reply uses its already retained bytes and a full
+selected Head proof before release. The focused App TCP test refused a
+wrong proof and an equal-byte replacement Head, then succeeded on the
+restored original. Older archived replies still reprove physical custody
+before opening their files and before sending.
+
+An autonomous poll can defer its disk turn if the checked original
+row has no approved governing helper and cannot reach its founder.
+An inconclusive lookup goes through the full receiver. The focused Net
+test passed for a disconnected route, a held connection table and a
+later live connection. The focused Windows native test passed with a
+disconnected founder and no governing helper. The same row later selected
+the exact signed Add through the permitted surviving member over TCP.
+
+## Recover missed founder originals on the original connection
+
+The disabled native Chat V2 founder can prove its selected Founder
+Admission and authentic TCP peer in the existing signed Discovery
+exchange. It opens ordinary own-outbox inventory only for the exact
+current requester proof on the original continuous peer connection.
+Joined native recovery gives this one outbound sweep and follows the
+existing exact-signed-original path into its archive.
+
+The focused Windows native test passed at 00120627. It parks live
+receive, compares exact signed Create, Edit and Delete originals,
+and checks that the ordinary view hides the deleted message. It
+closes both desktop instances, reopens their original vaults, and
+recovers a signed original saved while the joined desktop was offline.
+The test reconnects using the original signed invite. It does not
+exercise automatic redial or the five-client partition. The shipping
+switch remains off.
+
+## Combined focused Chat V2 history and vault recovery
+
+The ordinary history worker keeps the single inventory task queued within
+one admission window. It gives up a continuation if its original page
+retires. An offered ID now checks local coverage and prepares any exact
+fetch under the same checked physical receiver. On Windows, the native
+five-client bridge with solo reopen and warm/cold founder recovery passed.
+Nested recovery received its own Delete and the carried Edit and Delete,
+but missed the deepest reply before the unchanged 45-second test deadline.
+The hosted native bubbles lane now also runs that nested case.
+
+A paid history inventory reply is now retained if the original local
+receiver is temporarily busy. The worker releases the row between attempts
+and checks the original request, route and approval again within the same
+deadline. The focused Windows App TCP test held the actual mounted runtime
+while opening a reply, then opened the same reply and fetched the exact
+signed original without reissuing the inventory request. A joined provider
+also keeps its original incoming request when source capture reports
+temporary metadata contention.
+
+Passive discovery now skips repeat probes for up to 15 seconds after a
+verified outbound reply on the same live grant. An inbound probe alone
+does not start that interval. After it expires, the normal peer rotation
+can check again, including when a remote provider restarted on the same
+connection. The focused Windows App TCP test covered the exact timing
+boundary and invalidation when a different approval replaces the grant.
+The next focused Windows native run reached the deepest reply's own-outbox
+inventory entry and still missed its selection deadline.
+
+The hosted run at 7f6d53d9 passed nested history on Windows. Linux
+selected the deepest reply and missed one relayed Delete. Linux passed
+the five-client bridge. Windows reached the union and then refused an
+exact archive read with Cancelled during final verification. The two
+governing-request checks at 10154f0a passed on Windows and Linux.
+
+An archive parent's local coverage check and any required fetch now run
+under one checked receiver. A suspended entry with a signed ancestry
+witness still fetches its exact original bytes. Both focused Windows App
+TCP profiles passed, including missing and already selected parents, the
+wrong page, and the unconditional fetch after local coverage.
+
+The next Linux run passed the five-client bridge, warm and cold founder
+history, and linked Stage recovery. Its nested test still missed the
+deepest reply. A focused Windows run with the paid inventory retry also
+selected the member's Delete and the relayed Edit and Delete, but did not
+reach the deepest reply by the deadline.
+In the hosted Windows run, the five-client bridge left two originals
+missing on one side and four on the other. Nested history selected only
+the member's Delete there. Warm and cold founder history and linked Stage
+recovery passed on both platforms.
+
+The scheduled `native-scale` lane runs distinct TCP vaults at 20 and 50
+members. Writers stay connected within their separate bubbles while
+submitting replies, edits and deletes. Both surviving archive holders
+reopen with their live receivers parked, link over one TCP bridge and
+check the exact signed union. Each then reopens alone with the same
+originals. The first hosted Linux runs stopped while the oldest peer was
+waiting for a governing successor, at epoch 7 in the 20-member case and
+epoch 9 in the 50-member case. Both Windows cases stopped at epoch 8.
+None reached the partition or the signed-union checks. The scale fixture
+now wakes on its own selected membership notice, then verifies the signed
+head through the same native row. This reduces repeated inspection of the
+oldest member's vault. The governing trace reports preparation, receipt,
+apply and founder admission separately under the original deadlines.
+The diagnostic Linux rerun stopped during membership setup again. The
+oldest 20-member recipient remained at epoch 7. The oldest 50-member
+recipient selected epoch 10 during failure cleanup, after the cutoff.
+Only the original founder route is available during this setup. The
+trace shows immediate no-response results, full wire timeouts and a
+later paid response. Neither case tested history convergence yet.
+The follow-up run at 7f6d53d9 still stopped during membership setup. Both
+Linux cases stopped at epoch 7 and both Windows cases stopped at epoch 8.
+Linux's oldest 20-member recipient received the next paid reply near
+cleanup. The 50-member trace still includes immediate refusals and full
+request timeouts. Neither fixture reached the partition.
+At `b18a808a` both hosted platforms passed the focused governing and
+bubble lanes. The 20- and 50-member runs still stopped during membership
+setup. Linux's oldest peer retained epoch 7 in both cases. Windows retained
+epochs 11 and 12. Near failure the founder's queued requests spent roughly
+one second waiting for its row and another second or more on reply proof.
+That left some requests unable to finish within the existing wire window.
+The warm founder now proves its original namespace once for a latest Add
+reply, under the same locks as the held Head and archive proof. The exact
+bearer and current caller remain required. Older replies and Remove keep
+their previous checks. A real TCP fixture rejects same-byte substitutions
+of the selected Head and governance marker.
+The subsequent `f24cae36` scale run still stopped before partition
+on both platforms. The oldest Linux peers retained epoch 7. Windows
+retained epochs 9 and 8 in the 20- and 50-member cases. Near cutoff,
+the three-second exchange often expired behind the founder's queued
+work even though the original connection was available.
+The joined worker now waits for the existing ten-second transport window.
+The previous three-second wait ended only the desktop's interest. The
+transport kept that paid request in flight, and the founder could still
+spend a queue turn on it. The transport limits, row ownership and overall
+scale acceptance deadline are unchanged. The delayed-reply regression
+requires the original signed successor from one request.
+All five focused governing cases passed on both hosted platforms at
+`5239c1e3`. In its scale run, the oldest Linux 20-member peer selected
+epoch 14 in time, and the oldest Windows 50-member peer selected epoch 13
+in time. Their separate native readbacks did not finish by the case
+deadline. Linux 50 retained epoch 14 of 15. Windows 20 stopped later
+during a new Join with the generic same-invite retry result. The result
+does not identify the underlying Join phase.
+The five-client bridge passed on hosted Linux at
+f17682a4 and missed four originals on one side on hosted Windows.
+Nested dependency recovery failed on both hosted platforms at that head.
+The run at 56ba2001 passed warm/cold founder recovery and linked rejoin
+on both platforms. The five-client bridge passed on Windows. On Linux
+only one side recovered all four of its missing originals. Nested recovery
+still missed two originals on Linux and three on Windows. Both focused
+ledger tests independently passed with 20 and 50 authors, including
+reordered delivery and concurrent original, reply, edit and delete
+records. Those ledger tests do not exercise native membership or TCP.
+
+## Native vaults with two Chat V2 founder rows
+
+The focused Linux membership run at 541bade7 failed both two-server
+fixtures during the second Found. The selected moderation catalog
+requires a proof owned by the first creation. The second request could
+save a registry row and network reservation before failing to install it
+in the server list. That made the first founder unavailable on reopen.
+The selected index now refuses a new native founder before any birth
+write if the first native founder is Pending or already active. Exact
+retries keep their existing receipt. Existing two-founder vaults need
+separate recovery. App recovery retains the founder network proof for
+one row, and the native startup switch also accepts only one.
+
+The hold area partitions records by scope. The moderation decision
+journal and the mounted shared archive still select one scope. The
+original founder pin prevents reuse across groups. Completing ordinary
+multi-server recovery needs both exact founder sources, and enabling
+moderation and shared history for both groups needs independent journal
+and archive storage under their verified scopes.
+
+At 9a69779e, the focused five-client Windows native bridge passed. Each
+holder recovered four missing signed originals across the only remaining
+TCP connection with live receive parked. Both verified the nine exact
+originals, including their common parent. One holder reopened alone with
+the same signed union and visible messages. The 20–50-peer connected matrix
+and repeated acceptance on both platforms are still pending.
+The focused Linux job at 111919ff also passed the five-client bridge
+and linked Stage recovery on that earlier diagnostic checkpoint. Its
+Windows job passed linked Stage recovery and reached the bridge, but
+both holders missed their four originals after repeated row-access
+failures. That job used the earlier code without founder catch-up.
+
+At 1d26ddf2, hosted Linux passed the linked Stage. It stopped the bridge
+case before the split because the left holder had not selected the
+founder's Create, and stopped the separate founder case at a missed warm
+Edit. The logs place both failures before exact transport, with repeated
+timeouts while waiting for a row permit. Hosted Windows passed the linked
+Stage, missed the same warm founder Edit, and timed out after reaching
+the bridge.
+
+At 79d68c23, the focused native provider test twice passed the new
+table-contention assertion on the original TCP request. Both runs then
+missed the deepest reply and carried edit and delete before the
+existing automatic-history deadline with live receive parked. The own
+delete was recovered. The provider change does not close that later
+recovery gap.
+
+The exact-history scheduler now keeps one paid fetch queued until its
+original entry or ancestry deadline, while inventory can continue.
+Paid replay retains the same row waiter across pacing turns. The focused
+Windows test verified both the original TCP response through table
+contention and the paid reply keeping its place ahead of a later waiter.
+Its later four-record acceptance still failed on the current code:
+only the own delete was present before the existing deadline. The
+deepest reply and the carried edit and delete were missing.
+
+A second focused Windows run at 86fbc229 passed the warm and cold
+founder outbox case. At the five-client bridge deadline, the left holder
+had recovered all four remote originals and the right holder had
+confirmed none of its four. The bridge still fails its complete union
+assertion. Its timeout path now closes both native vaults before
+reporting the same missing exact IDs.
+
+At combined commit 5153b2ac, all 17 focused Windows App tests passed.
+They cover the funded 80-peer responder limit, original sweep approval,
+mutually exclusive storage claims, both indexed JOIN Stage formats,
+and the exact ordinary history relay on real TCP. The range case
+retains the registered Welcome and archive Head, retires a verified
+duplicate Stage, and cold-reopens all 18 matching signed originals.
+The mounted passive case uses an already connected peer with a
+temporary proof. The range and passive modes still have separate
+authority checks.
+
+The same build passes the governing Welcome reproof test with the
+bounded test-thread stack. Broader native partition acceptance,
+cross-profile review migration, and full release gates are still pending.
+
+The range holder's removed-post path passed five focused Store and
+provider tests. A real TCP follow-up also passed after reopening the
+founder and holder. It checks the exact signed original in the founder's
+cold audit and the absence of an ordinary history entry for it. The
+passive-to-range TCP test also passed on that App build.
+
+The first five-node native run stopped during its governing catch-up.
+After queuing governing work behind the row's other activity, the
+Windows hosted rerun reached the offline chat bubbles and then timed
+out waiting for the bridge's temporary discovery grant. The linked
+Stage case passed in the same Windows job. A later local Windows run
+with cancellation-aware discovery obtained both temporary grants and
+recovered several exact originals. It reached the unchanged bridge
+deadline before the test demonstrated the full signed union on both sides.
+
+The hosted runs at 1e736b2f passed the native linked Stage case and all
+26 range and relay cases on both Linux and Windows. The Linux
+five-client case timed out waiting for an original in a local receiver's
+archive before reaching bridge verification. Its log could identify
+the original only. The Windows case reached the bridge. Exact fetches
+repeatedly reported `LocallyBusy`, and neither side confirmed its four
+missing records. The revised test output distinguishes row access,
+request preparation, and transport.
+
+The pinned Windows and Linux predecessor checks passed for both the
+linked rejoin and the range archive. Each older binary accepted its
+compatible controls and refused covered newer layouts without changing
+their contents or physical identities. The current binary recovered
+the original protected states.
+
+The focused founder test passed with 20 active Admissions and distinct
+MLS devices. It accepted the actual last Welcome, reopened the same
+founder catalog and roster, and reproduced the exact signed Welcome
+delivery. The group-scale connected convergence test remains open.
+
+## First-admission range archive and review storage
+
+The App now has an explicit profile for a fresh registered A1 with
+RangesV2 and the ordinary review receiver. The cold Windows TCP
+registration fixture passed. It checks exact claim and Stage recovery,
+the same selected archive and Welcome files, and refusal before
+mutation when a late scratch or equal-byte replacement appears.
+
+The warm Windows TCP fixture also passed. It reopens the original Pending,
+selects review storage before publishing the registered row, and reads a
+signed review reply on that same row. Native desktop dispatch, A2 and
+populated migration, and ordinary history plus receipt acceptance are
+still pending. Shipping remains disabled.
+
+All five focused App tests passed on the combined Windows build at
+8a1beb54. They cover these two first-admission cases, passive discovery
+on the original TCP connection, exact passive range relay, and recovery
+of a removed member's signed original in the authorized review journal.
+
+## Stream the checked governing prefix during founder restore
+
+Cold founder recovery replays selected signed Add and Remove records in
+order. It builds the complete encoded prefix only when there is a Welcome
+reply to serve. After packing, it checks the same predecessor chain and
+selected Current again before releasing bytes. The Welcome framing and
+existing 64-step and byte limits are unchanged.
+
+The focused Sync Add/Remove replay test and two App restore tests passed
+on Windows. The App tests check exact pinned ancestry and a write to the
+first Add after the Welcome was packed. The larger debug replay fixture
+uses the same 8 MiB test-thread stack as the existing mounted fixtures.
+Long-lived membership churn beyond the current wire/storage bound remains
+open.
+
+## Preserve the catalog used to bind an installed rejoin
+
+Installed A2 recovery checks the exact seven selected replacement files and
+the original live Current throughout reconstruction. The recovery path can
+read those files and synchronize an existing record. It cannot start a
+transport exchange, enter Welcome, or create a missing replacement record.
+
+The private ID12 predecessor reader verifies an original encrypted catalog
+and the exact insertion of a receiver descriptor. An installed owner keeps
+the predecessor file, identity and digest through attachment and later
+membership changes. It checks that proof before writing a new membership
+record. A selected removal can still retire the row when a final proof
+check fails. The ordinary reader and writer use the original catalog format.
+
+The explicit linked startup profile can resume the covered declaration
+before common inventory. The writer consumes the unpublished owner and
+replays terminal A1 and continuing A2 in isolation. Both governing
+transcripts need exact selectors and resolved headers. The shared
+authenticated claim gates older openers before it writes receiver files.
+The same selected Current, predecessor, marker and initial manifest stay
+held through reopening. Normal startup still defers this migration.
+
+The reader checkpoint passed the linked and direct-format Windows native
+restart tests and two focused App file-binding tests. The writer adds
+deterministic cuts through claim, Stage, catalog selection and claim
+retirement. Both focused App tests and two Windows native cases passed.
+The native cases use the actual writer to reopen after completion and to
+recover the same synced Stage from a fresh native Unlock. Both exercise
+ordinary chat and later removal. A further Windows native case queues a
+membership read during table contention, receives Busy, then retries on
+the same row. It also covers a genuine intervening Add, cold restore of
+all three registered members, two-way chat and removal. Hosted
+predecessor-binary verification remains pending.
+
+Three focused App tests and two desktop-native tests passed. The native
+tests exercise the existing direct-format A2 startup, later removal, and
+retirement of the original file loan. The App checks cover exact birth
+catalog data and held-file custody, including replacement, truncation,
+growth, and in-place changes.
+
+## Discover current chat members over an existing connection
+
+The native Chat V2 preview can verify both current members on an attached
+TCP actor. It caches one signed card per selected head and keeps temporary
+ordinary-history grants under the same authenticated peer lifetime. The
+worker rotates candidates on its own bounded lane and reuses the next
+candidate while transport capacity is busy. A changed row or governing head
+retires the original grant. An explicit approval displaces a conflicting
+temporary grant. The collection reserves 192 KiB for bounded control and
+joined state, plus the exact bounded allocation for ordinary relay slots.
+Both ordinary relay modes can retain a sweep for each of the 80 admitted
+history peers. Continuing a sweep still requires its original grant at
+the requester and responder, together with current authority.
+
+The focused App tests passed on Windows. Two genuine joined peers already
+connected by TCP discover each other, page the holder's history, and fetch
+an exact original with no saved contact approval. A conflicting explicit
+replacement cancels both the parked request and the old inventory grant.
+The test also verifies that passive discovery supplies no governing
+exchange. The Net delivery and sizing tests passed.
+
+The first Windows native run exposed a timeout in the ordinary joined
+publication control. The original outbox worker could give up its turn
+when another task held the row lock, then wait for its periodic retry.
+Publication now queues for a cancellation-aware local turn and releases
+the permit before transport. The native regression held the real row
+permit, observed the publication wait, then checked the original arrived
+over TCP and its outbox recorded submission. Both focused native tests
+passed on rerun. The Chat V2 shipping switch remains off.
+
+## Reconnect to the original A1 founder after explicit approval
+
+The original joined row can remember a user-approved founder address after
+an authenticated direct outbound connection. After reopen the same mounted
+row can dial the remembered endpoint without another invitation. The normal
+join remains one-shot, and A2 does not inherit A1 consent. Forget immediately
+stops queued retries in that mount and covers an encrypted clear before
+returning success. A live inbound-only connection cannot supply an address.
+Three focused Windows native regressions passed. They exercise the exact
+command, cold TCP reconnect only after opt-in, a failed Forget with a
+queued retry, successful cold Forget, and rejection from an installed A2
+row. The App file-replacement and Net connection-retirement regressions
+passed. The focused renderer tests, Svelte check, production build, and
+900 × 640 browser flow also passed.
+
+## Indexed ordinary relay draft
+
+The isolated ID13 draft now links bounded selected-root pages through the
+existing mounted App/native archive request handler. It retains current and
+previous exact offers per approved connection, with independent work and
+retained payments, instead of an ordinary whole-archive catalogue. Legacy ID8
+and the separate capped removed-review compatibility path remain available.
+Source/connection/member cancellation and exact known-ID fetch are unchanged.
+Primary passed eight focused relay/physical checks and 18 indexed engine/seed
+tests for the first relay increment. The Windows three-vault TCP regression
+passed. The third vault selects ID13 before its first Source and Pending,
+receives 17 signed originals, and serves three pages with exact retry and
+body checks. The same case checks old connection retirement and the exact
+Head and selected records after cold reopen. The requester already owns
+the fetched original. First-time import across an indexed route and a
+filtered-empty page after real removal still need separate TCP cases.
+An ordinary indexed sweep can now continue across appends on the original
+mount. A delayed retained continuation rechecks its exact old offer. A new
+sweep finds inserts behind the frontier or beyond the original cutoff.
+All 15 focused Windows App tests passed in the append run. The real TCP
+fixture sends one more signed original between pages two and three,
+checks both retry windows and cold-reopens the resulting 18 originals.
+The pinned ID8 predecessor gate passed on Windows and Linux.
+The 2,048 cap and default-ID8/off boundaries still apply.
+
+## Fresh range archive profile
+
+The explicit fresh ID13 version 2 profile stores one signed original with
+canonical, target and Admission indexes. Windows passed all 13 focused
+engine, physical issuance, JOIN encoding and TCP checks. The indexed holder
+selected the profile before its first Pending, received 18 originals and
+reopened the same indexed Head after continuing an in-flight sweep.
+Ordinary JOIN Stage recovery, populated-vault migration and predecessor
+tests against ID13-v2 remain open.
+[Range archive details](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
+
+## Remember the original A1 founder identity
+
+During first registration, the original A1 owner can cover an encrypted
+copy of the signed founder reservation. It binds the vault, pin, exact
+request and local Add and Admission. Exact retries keep the same bytes.
+A torn or damaged optional file stays preserved and the original join
+can finish using its separate Pending and Welcome proofs.
+
+A cold A1 can use a verified saved peer identity to select the original
+founder's authenticated connection. The optional record carries only
+the signed zero-address reservation. A final file and its byte-identical
+Stage can survive an interrupted write and be read together. A Stage
+alone yields no hint. ID9 and A2 continue to require their own route
+proof. The ordinary startup path can open a row with no saved hint.
+The four-vault TCP regression recovers the original survivor before any
+invite-based reconnect. It proves the hint cannot authorize a poll by
+itself and that the next header is fetched once the connection is live.
+
+## Audit held posts while the original founder stays online
+
+After its first Add, the original founder can audit held posts and answer
+authenticated review header and approved-original requests on its live
+TCP actor. Both this actor and the recovered founder recheck the selected
+governing prefix and keep the held files through decision status lookup.
+Replacing a held file with an identical copy during that lookup removes
+the affected row and withholds the old statuses.
+
+The focused App run passed 12 tests. It exercised the same-session audit
+and a real checked empty-journal response after a warm Join, plus the
+four-vault restart, retained registration, changed-file and torn-stage
+cases.
+
+The same original founder can now fetch a removed member's exact signed
+Create from a current holder, retain it in Held posts and sign and select
+the requested decision. It verifies the selected Remove and ordinary
+reply ancestry. Both warm and recovered founders can retry an exact
+Attempt after the original native key cut confirms that signing did not
+start. A lost key result keeps the Attempt held.
+
+Five focused Windows App tests passed. The live TCP fixture checks stale
+reply refusal, two covered holds, and the real founder key on both sides
+of UI lock. It verifies that an old invocation can cover its admitted
+signature and that a fresh invocation selects those same bytes. A lost
+key result cannot sign again. The cold four-vault scenario and the
+original founder declaration cases passed on the same build.
+
+## Recover signed founder decisions on a joined vault
+
+The original joined source can cover public founder decision headers in an
+encrypted recipient journal. It reports the missing sequence for a gap,
+recognizes exact retries and preserves a signed contradiction before
+freezing that review lane. The ordinary chat archive keeps its own selector.
+An authenticated admission tag lets cold startup settle an interrupted
+metadata write from its original pin and exact write-ahead file.
+
+The first native join provisions the receiver after registering the
+original row and before publishing it. A pre-write capacity refusal can
+retry the same join. An interrupted catalog write requires cold recovery
+of that same vault. Native startup also provisions eligible recovered
+joined vaults. The first ID9 declaration preserves ID12. Existing ID9 vaults keep
+their exact catalog and require a separate migration for the receiver.
+A pending same-vault rejoin takes precedence over fresh receiver
+provisioning. The retired session can still finish its original catalog
+Stage against the same Current.
+
+The joined source can save the exact original named by a selected Approve.
+It first checks the signed header and case, the removed Admission and any
+reply parent from verified local history. It reports the missing header or
+reply parent so the caller can retry. The encrypted receipt has a separate
+action index. Exact retries and cold recovery preserve the selected copy
+without changing ordinary history.
+
+An exact joined history lookup can use the approved copy after a verified
+ordinary archive miss. It rechecks the receipt, original membership,
+Remove and any ordinary reply parent before producing the display. The
+original archive absence and receipt selection both stay current through
+publication. Joined history pages now discover retained approvals with a
+separate cursor and read each body through the exact guarded lookup.
+
+The joined desktop worker polls signed headers from the original founder
+connection. It resumes from the selected journal, occasionally rechecks
+the last header, and shares inventory turns with ordinary history. It
+uses the original route when that connection is already available.
+An existing A1 created before the optional record needs the original
+invitation to supply its peer identity.
+
+The joined worker also fetches exact approvals for its attached channel
+in bounded turns. It revisits a waiting reply without holding up later
+cases. The current row can refresh a covered post. A verified review
+freeze clears the current display and reloads ordinary history.
+The same guarded receipts are available after reopen or after returning
+to an inactive conversation.
+
+The recovered founder can see selected decision status in Held posts.
+The exact native decision command uses the original founder, held case and
+previous decision label. The dialog offers the permitted decision for the
+verified case and saves the exact request before sending it to native.
+A generic failure keeps that request for retry. Native can confirm that
+an already superseded request never reached admission, which lets the
+dialog clear the retry and show the current decision.
+
+A fresh native Found also covers the hold and decision catalogs before
+it publishes the original founder row. It keeps the same live TCP actor
+and rejects an older or replaced Current. Pre-write pressure can retry
+the original request. An interrupted write can need a cold reopen.
+
+Reconnect after explicit approval is covered for the original A1 row.
+Reconnection for ID9 and A2, migration of existing ID9 review journals,
+and combined acceptance remain open. The desktop Chat V2 switch remains off.
+
+The ordinary received archive still enforces a 2,048-record limit and
+a 256 MiB quota. Hot ledger rotation still reaches that durable limit.
+Long-lived acceptance must cover additional saves, revision reads and
+relay with bounded work while retaining the signed older operations.
+[Archive successor design](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
+
+## View held posts in founder chat history
+
+The founder's Chat history dialog has a Held posts view. It
+shows the exact signed originals that have a covered hold receipt and
+verified removal. Damaged or unwitnessed cases are reported as gaps.
+The scan describes surviving local files. If both files for a case
+are removed while the vault is offline, a surviving optional receipt
+alone cannot prove that the case is missing.
+Continuation tokens stay with the original vault, channel, native
+session and review revision. Native rechecks the original founder
+and row before releasing text.
+
+The App TCP fixture retrieves one withheld post through a survivor
+and reads it after a second founder restart. It verifies that ordinary
+chat cannot display the post and that audit refuses a replaced directory.
+The founder journal retains each exact decision across both startup paths.
+Final acceptance remains open.
+
+## Recover removed-member posts for founder review
+
+The reopened founder can check one explicitly chosen current member over
+its existing authenticated connection. The request names the original
+removed Admission. The holder offers only that Admission's archived
+Creates. The founder verifies each exact original against the selected
+Remove and checks its own history before holding the post. A duplicate
+keeps the first held original and an independently retained message
+stays in ordinary history.
+
+The three-vault TCP test closes the original founder connection, reopens
+the vault, and retrieves the same removed member's original twice through
+the surviving peer. It checks that the normal message view cannot read
+that post. The main-window command is wired behind the disabled Chat V2
+switch and returns the summary for one checked device.
+
+## Encrypted storage for removed-member hold cases
+
+A verified founder vault can open a selected review namespace with the
+original marker and directory. A case keeps the first exact signed
+Create and its Remove proof coordinates under a key specific to the
+vault and channel. A complete stage can finish the same partial final
+file. A torn stage holds its own case and counts against the quota.
+
+Native founder startup selects this namespace before exposing a
+recovered row. It reopens through the same vault secret once to mount
+the exact new catalog. Cold recovery verifies the saved founder,
+transport reservation, joined pins, and original archive before
+finishing a covered declaration. A recognized incomplete private
+scratch can be cleared while the original catalog and all selected
+leaves still agree, with no declaration outputs present.
+
+The storage entry keeps the ordinary archive locked across the clean
+absence check and hold selection. An independently selected original
+keeps its place in history. First-session founder provisioning,
+signed decisions and the admin view remain open. Chat V2 remains disabled.
+
+Native startup extends a recovered founder's selected hold
+catalog with a decision journal. The authenticated empty head is covered
+before the catalog is selected. The original hold marker, joined pins
+and archive must still agree when cold recovery selects the catalog.
+Startup mounts the new catalog before exposing the founder. First-session
+provisioning for a newly created founder remains open.
+An ID10-only build refuses a vault once ID11 is selected.
+After selection, a missing or damaged decision marker or directory leaves
+ordinary chat available and review unavailable. Startup preserves the
+declared journal and any surviving files.
+The Windows cold fixture selects the original covered Stage after the
+hold marker is restored. Once the declaration is settled, an unexpected
+journal file stays on disk and stops review work. The founder row still
+opens. The old grammar was exercised in-process.
+
+The App can cover the first exact review signature on the original
+recovered founder. It retains one bounded retry in the same vault after
+a short write. A recovered complete file receives its own sync before
+the writer relies on it. The private result stays in the journal.
+Eleven focused App tests passed on Windows. The three-vault TCP fixture
+exercised retries before signing, exact recovery of a short write and
+a full reopen after a torn signature file. The torn file stays
+unchanged while the founder can read its roster and ordinary archive.
+The review operation can also check a covered signature against its
+original membership Header after a later Add. It still checks the exact
+current archive and held original, and uses the old Header only to
+verify the retained signature.
+
+The internal founder operation can select the first covered decision.
+An authenticated write-ahead file binds the exact signing files, the
+encrypted decision record, the intent and case indexes, and the next
+journal head. The writer syncs the record and both index pages before
+installing the head. An exact retry after installation rechecks the
+record and indexes, finishes retiring the signing files, and retires
+the write-ahead file last. The saved result can be read independently
+of the original hold file. Earlier authenticated first-decision files
+can still recover using their original controls. If the entire journal
+contents are lost, review refuses to create a new first decision.
+Ten focused Windows App regressions passed for this checkpoint. The
+TCP fixture reopens after head installation and partial input
+retirement, checks the original outcome with its hold file unavailable,
+and verifies ordinary founder recovery when all journal files are lost.
+The recovered founder can select later private decisions against the
+exact case revision. A saved intent is looked up before checking the
+current case tip, so retry can still return an earlier result. The
+write-ahead file covers both changed index paths and the record.
+Retirement proves obsolete index pages are unreachable. It keeps every
+original decision record. The two-case TCP fixture checks Reject, Reopen
+and Approve across cold reopens, an interrupted index retirement, and an
+exact retry of the earlier Reject. It also checks that a decision in
+one case leaves the other case's revision independent. Approval delivery,
+native admin controls and activation remain open.
+
+Fresh review signatures now cover the choice, the exact case predecessor
+and a commitment to the original and its Remove. This gives peers enough
+signed data to verify case transitions without reading rejected or
+reopened posts. Original version 1 signatures and old retries still use
+their exact saved bytes. An older private stream cannot seed the public
+one.
+
+The original founder can serve a covered header or approval over the
+connected dependency path. The joined source binds the original invite
+founder and live peer generation. It checks both the decision membership
+anchor and the approval's Remove against its selected prefix. The TCP
+fixture exchanges four headers across different open channels and shows
+that only the approved original is returned. Review reads and their
+bounded ancestry evidence are separate from ordinary membership selection.
+Durable recipient selection, ordinary projection and admin commands
+remain open. The Chat V2 switch is still off.
+
+## Rejoin from the retired native session
+
+The rejoin form passes a signed invite and the numeric IP that the user
+approves to the native retired session. The command covers the rejoin
+catalog and asks for a process reopen. Entering the same invite after
+that reopen can complete the replacement through its exact TCP and
+sealed local phases. The last reopen installs the selected membership.
+The command never retains a passphrase across network I/O.
+
+Lock waits for any previously admitted exact file loan and cancels
+the original network scope without joining it. Close drains the real
+replacement TCP listener. The Windows TCP fixtures prove both rejoin
+checkpoints, reauthentication before an old verified response returns,
+A2 chat in both directions, and refusal of a pre-ID9 catalog with a
+surviving Pending. The exact request recovers after its matching catalog
+is restored. Later same-device successors, automatic restart, and final
+acceptance remain open. Chat V2 stays disabled.
+
+## Finish or retire an interrupted rejoin key operation
+
+The warm retired writer can retire its own exact Attempt when
+cancelled before irreversible device or Welcome entry. It rechecks
+the held name and bytes, absence of all later roles, and directory
+sync. A cold ambiguous Attempt still holds the original files.
+
+The same successful key operation may save its exact Pending or
+Outcome after cancellation. It sends no stale receipt and advances
+no later phase. Native TCP fixtures covered cancellation on both
+sides of both key entries and a genuinely ambiguous cold Welcome.
+Chat V2 remains disabled.
+
+## Authenticate the retired rejoin catalog writer
+
+Retired-vault authentication binds the same physical mount and
+passphrase, independently of the closed row. A new rejoin catalog
+requires a fresh signed invite that matches the original donor's
+anchor and policy. The writer separately admits the Stage and Current
+rename. Once the rename may have run, the next authenticated mount
+must confirm the result.
+
+The Windows rejoin scenario checked a wrong secret, the old invite,
+expiry, cancellation between Stage and rename, a newer generation
+and an exact retry without new entropy. It also checked that an
+authentication proof cannot authorize a different reopen. The renderer
+has no command for this writer yet. Chat V2 remains disabled.
+
+## Retain the authenticated retired vault at native unlock
+
+Native unlock and resume can return a recovery session for a proved
+terminal A1. Its native row table is empty, and ordinary IPC stays
+locked. The retired mount has a separate permit bound to the same
+native lock generation. It retains the original physical owner until
+close drains its readers. The renderer opens a recovery screen without
+loading or saving the ordinary chat screen state.
+
+## Read all selected revisions of a saved message
+
+A message read takes one complete target snapshot and opens the exact
+selected originals. It can replay beyond the 64-entry hot receive limit.
+The worker charges each original before retaining it and keeps the
+archive observation through final publication. A later selected Delete
+makes an earlier view unusable. History and audit pages keep their
+existing limits.
+
+The real Windows TCP fixture selects 65 sibling edits and then deletes
+the original. It checks the selected text and rejects the earlier
+publication after the delete. Total on-disk retention, deep per-action
+writer ancestry and worst-case replay latency remain open.
+
+## Verify late posts before holding them for review
+
+The Core proof binds an exact signed Create or reply to its original
+Admission and selected Remove. A signed reply with an unresolved parent
+can be identified for holding and rechecked when the exact parent is
+valid. Its immutable plaintext record retains the original envelope,
+digest and removal context. Decoding the record cannot establish local
+selection or release a post.
+
+The 49 focused Core tests passed on Windows, including changes to the
+Remove coordinates and signature, a missing or invalid reply target,
+and same-device rejoin. Encrypted storage, approved-holder delivery,
+decision selection and the admin UI remain open. Chat V2 stays disabled.
+
+## Continue receiving when a paid history cache fills
+
+The native receiver can replace one full hot ledger and retry the same
+original on its current mounted row. It replays missing causal evidence
+from the local selected archive before requesting it again over the
+network. Warm and cold founders and joined members use the same limit
+classification. A stale caller or carrier and other resource errors
+still refuse, and an unmounted source keeps its existing behavior.
+
+The focused Windows checks covered the typed Core limit, 68 incoming
+Creates in one stable epoch followed by an exact Delete of an older
+Create, and a joined replacement ledger recovering both a Create and its
+earlier Edit through real TCP delivery and local archive replay. The
+native workspace compiled. A full rollover after cold founder restart,
+long target histories, total archive retention and final acceptance are open.
+
+## Display received messages after archive selection
+
+A mounted Text Chat V2 receiver stages incoming signed originals in its
+paid ledger. Both new messages and revisions come from its selected
+archive. An unfinished archive write does not become visible through
+the live ledger. Older unmounted layouts can still use a live view.
+
+A native notice invalidates one Create. It carries neither the body nor a
+save receipt. When an archive write is uncertain, the notice clears any
+old text and the read remains fenced until the exact attempt is resolved.
+Warm and reopened founders now reconcile one exact debt per background
+turn using the original mounted row. The write may have completed after
+the carrier disconnected. An unresolved or damaged WAL is preserved.
+
+Archive retention still needs capacity work. An interruption before a
+recoverable write still depends on signed redelivery. This checkpoint
+leaves Text Chat V2 disabled by default.
+
+## Replay dense revisions from the selected archive
+
+The archive renderer now uses the same bounded dependency stack as
+incoming history recovery. A queued ActionId occupies one slot, and a
+verified predecessor uses no extra read. The renderer still requires
+the complete saved target and rechecks the archive revision when
+returning the body.
+
+The Windows App fixture passed 24 signed revisions over TCP. It
+displayed the exact winning Edit, selected the final Delete, and
+refused publication from the earlier view. Targets beyond the
+existing replay or storage bounds still need additional work.
+
+## Reply to an original saved before membership changes
+
+A current member can reply to an exact original it verified and saved
+under the prior membership. The receiver rechecks its own selected bytes
+and the original retired Admission. A live message cannot use the retired
+Admission as its author or as the target of a new mutation. An exact
+retired original can still explain the earlier causal history of a
+current target. The receiver does not expose the ancestor's text.
+
+The local dependency read leaves the history WAL intact. It can read an
+earlier exact selector while a complete, authenticated WAL names a
+different original. A failed authentication or a WAL for the same record
+still defers. Separate local recovery can complete a write already
+admitted under the old active source. The record becomes eligible here
+only after that selection. These rules establish local selection and
+provide no authority for a peer missing that evidence.
+
+The 102 Core projection tests and six focused App tests passed on Windows.
+The App checks cover WAL custody, a five-record chain, five independent
+roots, and a dense 24-record ancestry that resolves in 47 reads. Direct
+ingress and resumable discovery use the same bounded stack and keep one
+queued visit per original. The native fixture verified that both the warm
+and reopened founder saved a reply with the original removed member's
+ActionId. Three-peer incoming acceptance and wider archive retention
+remain open.
+
+## Render a dense set of saved revisions
+
+The selected message readers for joined members and warm and reopened
+founders now budget for all parent edges in one paid archive replay.
+Core expands each ancestor once, while an edge can still supersede an
+already expanded revision. A selected Delete takes precedence before
+the ancestor walk. The 101 focused Core projection tests passed on
+Windows, including a Create with 13 dense signed revisions and a
+deliberately insufficient budget. The App test targets also compiled.
+Targets beyond the archive replay limit still require paging support.
+
+## Keep verified chat history visible after member removal
+
+A device can still display messages and edits it had already verified and
+saved when a member leaves the roster. A selected Delete remains hidden.
+A normal targeted refresh checks the selected archive before using the
+live ledger. The owner can still read the exact signed history in audit.
+
+The 44 focused Core tests passed, including retained revisions, reply
+ancestry, and rejecting a stale view after a selected Delete. Ten focused
+App archive tests and the real MLS join test passed on Windows. Two
+Windows native tests passed. The removal test sent real TCP Creates and
+revisions, checked both history commands and owner audit, removed the
+sender, then repeated those checks after reopening the vault.
+
+The joined reader needs a separate mounted restart result for this case.
+Remote removed-member originals still need their own historical acceptance
+evidence. Founder reception now reserves mutation capacity before
+projection, and both warm and recovered founders check the exact durable
+ancestor set before writing an archive record. A targeted refresh can retire
+one confirmed revision while another unresolved revision still blocks that
+message. A newly reserved slot is released when the original never gains a
+visible effect. The focused reservation test passed on Windows. Twelve
+focused App archive tests and three Windows native tests passed before the
+final reservation policy test. The live ledger and per-target archive
+replay bounds remain open. So do the 2,048-record and 256 MiB archive
+ceilings and independent founder replay of an unsaved received original.
+Chat V2 stays disabled.
+
+## Reopen the replacement membership through native startup
+
+An authenticated startup with the covered replacement index replays the
+first membership's terminal Remove without opening its old TCP port.
+The replacement uses its own reserved transport, registered row, closed
+Welcome and later governing journal. The per-vault outbox and received
+history remain available under their existing scope.
+
+Before a replacement is selected, verified terminal A1 also replays in
+isolation. A bounded journal check routes the one saved Welcome graph
+to isolated replay or to the continuing A1 transport. Native unlock
+still reports the terminal result. It has no renderer rejoin action.
+
+The Windows native fixture reopens with the old port occupied, verifies
+that only the replacement row is present, exchanges real messages with
+the founder and observes a later selected Remove. It also refuses the
+earlier catalog and membership files when the replacement index survives
+a partial rollback. Starting a same-vault rejoin from the renderer,
+further same-device successors and final acceptance remain open.
+Chat V2 remains disabled.
+
+## Cover and recover the replacement membership's native index
+
+The original retired vault can cover an Index4 successor under the
+checked native registry cell. It retains the original Index3 and
+matches the exact selected Remove, replacement Add and covered signed
+history. The successor records the original row as retired and gives
+the replacement a new row ID. A cold recovery obtains the invite and
+token from the original authenticated Attempt and signed Pending.
+It preserves partial records and refuses a missing parent.
+
+The Windows native fixture completed the first Join, Remove and A2 reply
+over TCP, covered Index4, and recovered it without caller credentials or
+randomness. It refused a same-byte replacement of the held Index, a torn
+Index and an orphaned Index with its original Prefix parked. Two App
+codec tests preserved prior rows and rejected invalid successors.
+
+This checkpoint prepares selection data. Live source attachment,
+renderer rejoin, further same-device successors and final acceptance
+remain open. Chat V2 remains disabled.
+
+## Cover the signed initial history for a replacement membership
+
+The retired vault matches the exact closed Welcome with the selected
+replacement Add and covers its signed initial history. A warm retry retains
+the Core preparation if file work refuses after Sync has issued it. A cold
+opener reconstructs the same history from its exact closed Outcome and
+covered delivery. The new record is bound to the five original journals and
+the old terminal membership.
+
+The Windows native test passed warm cover, cold recovery without key
+generation, equal-byte file replacement refusal and preservation of a partial
+history record. The receipt identifies the prepared replacement. Index4
+selection, live source attachment and the renderer command remain open.
+
+## Cover the closed Welcome for a replacement membership
+
+The retired vault verifies the saved delivery and restores its exact
+private Pending under a native PendingSource cut. Before the Welcome
+SDK cut, it covers a separate possible-entry file. The same warm owner
+retains the completed graph for sealing and retry. A cold opener can
+recover the closed Outcome under a fresh UI capture, without preparing
+either key cut. A possible entry without an Outcome stays held. The
+original A1 registration remains terminal.
+
+The Windows native fixture exercised the closed warm Outcome, its
+cold recovery, and an ambiguous retained attempt. The selected Core
+prefix, Index4 installation, native renderer route and physical
+acceptance still need integration.
+
+## Recover a received replacement membership reply
+
+The retired vault can cover the authenticated A2 delivery in a separate
+received-data record. It binds the selected ID9 catalog, the original
+Remove and held Attempt and Pending files to the exact delivery. A fresh
+admitted UI generation can recover that record after restart without
+contacting the founder again or generating keys. An incomplete record
+is preserved. An occupied Received with missing original request files
+prevents a new replacement attempt.
+
+The Windows native fixture passed real TCP, warm same-file retry, cold
+retry without randomness, partial-file refusal and protection of an
+orphaned Received. The A1 row remained terminal. The Welcome attempt
+fence, sealed Outcome, Index4 membership activation and renderer
+command remain open.
+
+## Exchange a saved replacement membership request
+
+A retired vault can reuse its covered replacement Pending over TCP. It
+retains the original Attempt and Pending files on warm and cold paths,
+and checks their identities and contents before starting a new exchange.
+The caller approves a numeric host for the exact invited peer. The
+authenticated response must match the saved request and the original
+Remove before the native caller receives it.
+
+The Windows native test passed an actual first Join, Remove, cold
+reopen and A2 request to the founder. It also refused an equal-byte
+replacement of the Pending file and a previous UI generation. The test
+holds the A1 retirement and checks that it remains selected throughout.
+The delivery is held in memory. Durable delivery, Welcome processing,
+membership installation and the renderer route remain open.
+
+## Save the exact second membership request
+
+A newly opened retired vault covers the selected ID9 catalog again before
+it can admit the replacement device operation. A separate UI generation
+and key source bind the operation to that vault. Its attempt and Pending
+files bind the original Remove, same device signer, stable pin, original
+vault and exact fresh invitation. The Pending keeps the newly generated
+KeyPackage and transport reservation. The existing pin and A1 registration
+stay in place.
+
+A complete journal returns the same request digest and context after a
+restart, including an exact expired retry. It draws no randomness on that
+path. Warm retries require the original file handles and keep the original
+memory reservation. An ambiguous cold attempt or partial Pending is
+preserved. A returned refusal before actual device entry can retry from
+a current UI generation. Errors after entry retain the attempt.
+
+The Windows fixture passed real first membership, selected removal and
+warm and cold rejoin Pending recovery using a new invite. The new native
+backend returns historical receipts. The separate exchange now carries
+these saved bytes over TCP. Welcome and outcome files, Index4 activation,
+the renderer route and real multi-device acceptance are still open.
+
+## Same-device rejoin proof and cold removal
+
+Cold native recovery verifies the original selected Remove before reporting
+that the local device was removed. If the selector is missing, it preserves
+the records and refuses to open the original membership. The Windows native
+fixture checked both cases.
+
+The native rejoin request retains the old signer in a fresh MLS provider and
+generates a new KeyPackage. Its sealed Pending commits to the exact prior
+Remove, Admission and epoch. The warm Welcome, cold Outcome and joined
+prefix creation all check that the same Remove precedes the new Add. The
+Windows Sync fixture completed a real Add after Remove with the original
+signer, refused a different Native Source at the Welcome and restored the
+new sealed SDK outcome. The bare MLS regression refused the old Welcome
+with the replacement provider. Ordinary first-pin paths refuse rejoin
+Pending records.
+
+The retired vault keeps the original file owner and waits for its actual
+TCP actor to retire before preparing the exact namespace9 catalog. It retains
+one paid candidate. An explicit staging step writes and syncs that candidate
+under a private fixed name. The selected catalog stays unchanged. A cold
+retired owner can reuse the same candidate after authenticating it against
+the original Current. The Windows native fixture rejected equal-byte
+replacements of the selector and Stage, rejected a late conflict, reused
+the complete cold Stage without another draw, and preserved a partial Stage.
+JOIN rewrites now preserve the existing shared-history descriptor and the
+new rejoin descriptor byte for byte. The registry replacement format is
+tested as data. When the exact ID9 catalog is already selected, native cold
+startup can recover only the verified retired A1. It refuses a conflicting
+JOIN stage, native index WAL or declaration seed. The writer selects and
+syncs the same Stage under Current, while rechecking the original native
+index, pin, Welcome and selected Remove. The old mount cannot issue new
+membership. It must release its files before the cold opener can take over.
+The Windows TCP fixture passed with the production rename, same-file retry,
+retained vault lock and terminal-only cold reopen. Deterministic faults during
+the file and directory sync calls remain untested. Per-incarnation journals,
+replacement registry selection and the desktop
+replacement route remain open.
+The existing 20- and 50-writer ledger tests passed with reordered pages,
+restart and concurrent changes. Those are
+protocol simulations. The larger native topology and physical acceptance
+are still open.
+
+## Recover a fully staged cold Add
+
+A returning founder can finish a fully written later Add that stopped before
+the Head rename. Recovery checks the exact authenticated parent, staged child
+and all referenced journal files, restores the paired MLS and Core state, and
+covers the existing files before activation. An already named later Add is
+also synced before activation. Missing or conflicting records stay on disk
+and block startup. Epoch-zero recovery and early incomplete transactions
+remain open.
+
+The Windows native TCP regression passed. It reconstructs the pre-rename
+cut from a real accepted Add and verifies that removal of one required
+record blocks startup without changing the staged or selected bytes. Restoring
+that record allows startup to select the exact new Head and roster.
+
+## Fresh Add on a recovered founder
+
+The native listener can answer a fresh signed invitation after recovering a
+selected Add or Remove. The original runtime retains the exact request and
+its paid journal, covers each native key stage, and selects matching durable
+MLS and Core state before it releases a Welcome. A lost response can use the
+selected archive. The writer rejects a different request while its original
+transaction is pending. It uses the existing encrypted Add and Head format.
+
+The initial Windows native test passed a real TCP Add after a selected
+Remove and two founder restarts, then confirmed the new Admission after
+another restart. Review identified lock placement, final file checks and
+payment tail defects. The corrected version runs the SDK outside Root and
+rechecks the actual invitation, journal and selector at the key and commit
+boundaries. The previous combined run reproduced a cold invitation that
+reported registry contention as a data error. The cold invite now asks
+for the same request again only when the actual registry cell is held.
+The Windows combined run then passed both the cold invitation replay and
+the alternate-provider case. The latter recovered the deepest reply and
+the offline author's edit and deletion within its original 45-second bound.
+The full frontend suite passed all 3,949 tests.
+
+Rejoin in the same member vault remains open. Chat V2 stays disabled.
+
+
+## 27 November 2026 — Prepare a real Add on the recovered founder graph
+
+The recovered founder can stage one private MLS Add in Sync using its
+original policy, L0 routing and file keys, the checked selected Core
+parent, and distinct native SDK, Header, and Welcome key cuts. Exact
+retries reuse the same result. The selected graph stays at its previous
+epoch until the host covers and installs the successor. The UI lock and
+permanent Source close reclaim the original cuts and Ends before drain.
+
+Cold join classification uses the original founder and signed genesis
+anchor. It returns a historical response for the exact original request,
+rejects a different request that reuses a consumed invitation, and only
+reports an unused nonce after rereading the original predecessor digests.
+The desktop listener still serves historical responses only.
+
+Focused Windows Sync tests passed through the actual MLS Add after a
+restored Remove, cached Header and Welcome signing, and native-key
+retirement fixtures. Two focused Windows App tests passed, covering the
+mounted TCP request and predecessor identity and byte checks. The tests
+use controlled native credentials. Durable cold Add selection, fresh
+desktop admission, and rejoin remain open.
+
+## 27 November 2026 — Save invitations at a restored founder's selected parent
+
+The disabled native Chat V2 founder restored after a covered Add or Remove
+uses its original policy, TCP reservation and verified native signing key to
+save an invitation. The same exact packet can be reissued after a restart.
+Torn, orphaned and foreign journal data are refused and preserved.
+
+The Windows App all-features compile check and both focused native tests
+passed. The mounted regression covered a real Remove, exact cold replay
+after another process restart and refusal with the torn signature and its
+companion files preserved. The native parser test also passed.
+
+The cold listener still needs a fresh governed Add before another member can
+use this invitation. Rejoin in the removed member's original vault, the
+combined suites and physical acceptance remain open. Chat V2 stays disabled.
+
+## 26 November 2026 — Founder read of retained received history
+
+The founder can open Chat history from the Chat V2 Members panel. It
+lists originals in this device's selected received archive and shows
+the signed edits and deletions for an exact message. The same native
+authorization covers warm and restored founders. An unfinished archive
+write or corrupt selected record refuses the read without settling it.
+
+The same dialog can show originals saved on this device, including edits,
+deletions, and their local send disposition. It uses the existing
+channel-scoped history reader and keeps the first page's finite endpoint.
+The focused renderer tests, Svelte check and production build pass.
+
+Focused Windows App tests passed for bounded original and revision
+pages, authenticated restart, corrupt selected records and an unfinished
+archive write. The full frontend suite passed with 3,948 tests and the
+additional compiled Svelte dialog test passed separately. The browser
+flow could not connect to the local browser debugger.
+
+The native parser and mounted Windows desktop audit scenario passed on
+the integrated invitation stack at 675ca565. The scenario covered
+founder and joined role checks, warm and cold reads, and the original
+Source retiring while the response waited. Audit covers selected received
+records on this device. Own outbox audit and unproven late originals
+from removed members remain open. Chat V2 stays disabled.
+
+## 26 November 2026 — Restore approved joined contacts after reopening
+
+The disabled native Chat V2 joined row can remember a signed contact for
+its current covered Header and epoch. A verified outbound connection can
+retain its approved numeric address. Passive consent waits for the same
+authenticated peer to connect. Forget cancels saved approvals and prevents
+earlier Remember requests from restoring them.
+
+Two focused Windows App tests passed. The mounted three-peer TCP test
+retired and reopened both joined peers, verified passive and outbound
+restoration, fetched an archive inventory with the restored approvals,
+and rejected a Remember proof after Forget. The fault cases covered
+a nonregular approval file and a truncated authenticated record.
+The focused renderer and command-policy checks passed, as did Svelte
+checking and the production renderer build. Native desktop automation
+and cross-platform suite evidence are pending.
+
+Each consent record is scoped to the original joined row and current
+Header. A change of governing state requires fresh contact consent.
+This does not cover governed rejoin or physical network acceptance.
+Chat V2 remains disabled.
+
+## 27 November 2026 — Keep paid history replay moving
+
+The joined worker advances a paid original in short local slices before
+starting unrelated inventory work. Each slice releases the row permit.
+Local admission contention leaves the wire attempt budget intact and the
+original deadline still applies.
+
+A clean own outbox can prove that the author already has an archive-offered
+Create or reply. This skips one inventory fetch. Received audit data and
+notifications are unchanged. The shortcut does not apply to edits, deletes,
+or a targeted replay that needs the peer's exact signed bytes.
+
+The focused mounted Windows App test passed over actual TCP, including the
+own Create hit, Edit and Delete exclusions, and the separate received
+archive. Prior native combined runs selected the offline Edit and Delete
+but did not select the deepest reply within the test's deadline. Native
+execution of the revised worker and wider acceptance remain open.
+
+## 26 November 2026 — Fetch exact missing parents before the next archive page
+
+A verified archive-stage miss can steer the desktop to a specific missing
+parent. The worker retains the original page scope and signed identities,
+drops the child's staging ledger, and selects the parent before retrying
+the same child. Each chain has a fixed deadline, depth and attempt limit.
+An authenticated exact reply can wait for local staging with its
+original connection, approval, deadline and memory reservation. Local
+transport saturation has a distinct pre-submission result and preserves
+the wire retry. A running replay gets shorter local turns while idle
+peer scans keep their ordinary interval.
+
+The focused Windows mounted App test passed with the offline founder's
+Edit presented before its Create. It rejected a ticket presented with
+another opened page, fetched the exact parent, checked the same signed
+Edit on retry and verified the edited message after reopening. The
+adversarial re-review found no remaining blocker, high or medium finding.
+The focused Windows transport test held the lower owner after caller
+cancellation, observed local Busy, then observed a real retry after
+the lower owner retired. An earlier desktop run selected the offline
+author's Edit and Delete but missed the deepest nested reply within
+the scenario's bound. The latest combined desktop regression is pending.
+
+Chat V2 remains disabled. Cold contact approval, governed rejoin,
+authorized audit and wider acceptance remain open.
+
+## 26 November 2026 — Discover missed IDs at a joined archive holder
+
+The joined desktop runs distinct own-outbox and archive sweeps through
+approved contacts. The holder builds an index locally and offers a bounded
+page from an eligible snapshot. The continuation follows the original
+approved peer connection incarnation. Exact fetch still verifies the
+original author and selects durable ancestry before publishing a change.
+
+Three focused Windows App tests passed. They covered a frozen cursor and
+its retry and replacement behavior, selected storage with a missing bundle,
+and a mounted three-peer TCP exchange in which the recipient found and
+saved an offline founder's exact original, then read it after reopening.
+The desktop's automatic offline-author revision regression is separate.
+The final review found no remaining blocker or high-severity finding.
+
+The worker still needs targeted fetches for missing ancestors, durable
+contact approvals, and broader acceptance. Chat V2 remains disabled.
+
+## 26 November 2026 — Fetch exact originals through a joined archive holder
+
+A joined archive holder can serve an exact known ActionId over the existing
+connected request class. Each side checks the other's signed contact. The
+exchange uses separate authenticated domains and the reply preserves the
+original author's still-open Admission and signed bytes. The holder reads
+only selected records without settling a local archive write. The receiver
+uses the existing verification and durable ancestry path.
+
+The focused Windows MLS test passed wire isolation, original bytes and
+request binding. The mounted Windows test also passed with three native
+TCP actors. A second joiner fetched the offline founder's exact original
+from the first joiner's archive after a governing Add, and read the same
+message after a cold reopen. The holder refused the request before approving
+the requester, and the separate own-outbox request returned empty.
+These checks preceded the change to return empty for ineligible authors.
+Coverage for a pending archive WAL and approval replacement at staging
+remains open.
+
+Automatic archive inventory, removed-author proof and wider acceptance
+remain open. The native Chat V2 switch remains off.
+
+## 26 November 2026 — Require stored ancestry before archive selection
+
+A joined receiver checks the complete signed ancestry of each original
+before selecting its archive write. The check uses the same lookup order
+as cold replay, holds one paid original at a time and covers at most
+63 unique ancestors. An earlier archive with a missing ancestor can be
+read again once that ancestor is recovered.
+
+Two focused mounted Windows tests passed. The compatibility test seeded an
+earlier archive whose selected edit relied on a memory-only parent. A later
+deletion remained absent until the missing original was saved, then reopened
+with all its selected ancestors. The missed-history fixture also passed with
+the new selection guard. The root dependency audit and both repository
+static gates passed. Chat V2 stays disabled pending combined acceptance.
+
+The missed-history rerun also tested the return path. The receiver signed
+a reply using an archived parent, then the original author fetched the
+exact signed reply over the approved TCP connection. It resolved the
+ancestors from its own outbox and verified the reply after reopening.
+
+## 26 November 2026 — Resume local reply-chain recovery
+
+The joined worker parks one paid original and its verified ancestor traversal
+between bounded local turns. The mounted Windows test recovered five nested
+replies over the approved TCP route. The deepest reply needed a second local
+turn, refused selection before that turn, survived a cancelled invocation,
+and reopened with its exact saved projection. A replaced approval could
+not revive the original stage. The focused App run passed 12 tests.
+
+The native scheduler and hosted acceptance still need execution. The
+continuation fits the existing 64-action and 1 MiB staging ledger. Recovery
+of missing cross-author ancestors and longer chains remains open.
+
+## 26 November 2026 — Open saved received history with the conversation
+
+The normal text conversation view requests one received archive page.
+Navigation or a connection reset queues the current conversation until
+existing chat work retires. Additional pages remain explicit. A guarded
+deletion clears older live bodies even if a later body is busy, and a blocked
+page preserves its previous cursor. All 3,947 frontend tests passed.
+Chat V2 remains disabled. [Navigation pull request](https://github.com/Thalpy/Mewtual/pull/148).
+
+## 26 November 2026 — Automatic history recovery checkpoint
+
+Joined desktop rows now schedule bounded automatic discovery and archive
+recovery from explicitly approved connected authors. Parked pages release wire
+and native invocation credits. A guarded archive read takes precedence over a
+delayed live body. The joined row tracks at most eight exact attempted writes
+and reconciles selected records even after a peer disconnects. Mounted joined
+mutations enter the semantic ledger before disk selection without gaining a
+live effect.
+
+The focused Windows native suite passed two tests. The mounted provider
+retained an approved request while its row was busy, and the desktop
+recovered an original reply and deletion before live gossip ran. The final
+hosted and physical gates remain open.
+[Native acceptance](communication-recovery/CHAT-FILES-VOICE-ACCEPTANCE.md#automatic-received-history-on-the-desktop-26-november-2026).
+
+The text switch remains off. Retry with no reachable approved author,
+cross-author and relay recovery, cold governing work, audit and wider
+acceptance remain open.
+[Ordinary member path](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
+
+## 26 November 2026 — Connected history discovery
+
+`93caf758` adds bounded discovery of missed action IDs from the own outbox of
+an explicitly approved joined member. The Windows mounted test saved a
+Create, Edit and Delete before the two members connected. With the founder
+retired, the recipient needed only the new page to learn the IDs. It fetched
+each exact signed original, selected its archive record and verified the
+deleted projection after reopening. The same run passed 13 focused App tests.
+Adversarial review found and the branch fixed approval revival on remap and
+acceptance of a different author's response. Hosted validation remains pending.
+
+Chat V2 stays disabled. Next work is automatic scheduling, guarded archive
+refresh in the desktop and safe progress when a dependency or peer is absent.
+History from archives held by other members and historical admissions need
+their own authorization and acceptance. [Ordinary member path](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
+
+## 26 November 2026 — PR #143 merged, Chat V2 acceptance continues
+
+`main` at `95763d15` includes durable native invite and JoinRequest handling,
+governed Add/Welcome and Remove, joined cold startup, and signed shared chat
+with local and received history. The text switch remains off. The focused
+desktop membership workflow passed on both operating systems at PR head
+`160b7f63`. The broader joined-source checks timed out waiting for a reopened
+founder's first message on Linux and the removal fixture's first Welcome on
+Windows. [Desktop checks](https://github.com/Thalpy/Mewtual/actions/runs/45853047336)
+and [joined-source checks](https://github.com/Thalpy/Mewtual/actions/runs/45853047305).
+
+The [current completion overview](communication-recovery/CHAT-FILES-VOICE-PLAN.md)
+tracks missed-action catch-up, cold governing recovery and rejoin, archive
+migration and audit, and end-to-end acceptance. The entries below are historical.
+
 ## 22 November 2026 — Invitation and join branch CI
 
 Both focused workflows passed on Linux and Windows at `3d3bce63` on
@@ -19500,3 +22895,16 @@ Chat V2. The App joined source, governing transport, registered archive,
 cold authority reconstruction and native admission remain separate work.
 Details and exact acceptance gaps:
 [CHAT-V2-SELECTED-HISTORY-PROOFS.md](communication-recovery/CHAT-V2-SELECTED-HISTORY-PROOFS.md).
+
+## RangesV2 removed-review provider draft (28 November)
+
+The explicit fresh range holder now has a production-connected, paid strict
+Admission-page path for removed-review serving. Original live-founder,
+frozen Admission/Remove/epoch and authenticated connection checks remain;
+two exact offers replace its old full compatibility census. Legacy holders,
+wire formats, default selection and quotas are unchanged. Any selected-read
+revision change can invalidate the checkpoint; sustained-write completion
+is not claimed. Five focused Store/provider cases and one genuine TCP/ID10
+audit variant are authored, pending the coordinator's single Cargo queue.
+No compilation/full-suite/production-readiness claim accompanies this draft.
+See [the archive contract](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md#admission-range-provider-draft-28-november-new-tests-pending).

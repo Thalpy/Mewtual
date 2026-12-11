@@ -32,6 +32,13 @@ pub const MAX_ACTION_CHUNK_PAGE_BYTES: usize = 4
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct OriginalActionDigest([u8; 32]);
 impl OriginalActionDigest {
+    /// Digest of exact bytes only. The caller separately validates the action.
+    pub(crate) fn for_original_bytes(bytes: &[u8]) -> Self {
+        let mut hasher = original_hasher();
+        hasher.update(bytes);
+        Self(*hasher.finalize().as_bytes())
+    }
+
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
@@ -235,6 +242,7 @@ impl std::fmt::Debug for ActionPagesExpectation<'_> {
 pub struct AssembledActionOriginal {
     original: Zeroizing<Vec<u8>>,
     action: SignedAction,
+    digest: OriginalActionDigest,
 }
 impl std::fmt::Debug for AssembledActionOriginal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -248,6 +256,10 @@ impl AssembledActionOriginal {
     }
     pub fn action(&self) -> &SignedAction {
         &self.action
+    }
+    /// Digest of the exact signature-bearing bytes verified during assembly.
+    pub fn original_digest(&self) -> OriginalActionDigest {
+        self.digest
     }
 }
 
@@ -291,7 +303,11 @@ pub fn assemble_action(
     if action.id() != expected.action || action.spec().realm.group() != expected.group {
         return Err(ChatError::Scope);
     }
-    Ok(AssembledActionOriginal { original, action })
+    Ok(AssembledActionOriginal {
+        original,
+        action,
+        digest: expected.original,
+    })
 }
 fn original_hasher() -> blake3::Hasher {
     let mut h = blake3::Hasher::new();

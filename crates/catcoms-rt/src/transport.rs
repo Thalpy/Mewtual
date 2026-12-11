@@ -38,6 +38,23 @@ pub const CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES: usize = 512 * 1024;
 pub const CHAT_V2_GOVERNING_KIND: u8 = 33;
 pub const CHAT_V2_GOVERNING_REQUEST_MAX_BYTES: usize = 256;
 pub const CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES: usize = 64 * 1024;
+/// Passive proof exchange on an already authenticated native connection.
+/// This transport class has no authority to dial or return group data.
+pub const CHAT_V2_DISCOVERY_KIND: u8 = 34;
+pub const CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES: usize = 256;
+pub const CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES: usize = 256;
+
+/// Direct on-demand file pages between the two original V2 members. The
+/// authenticated application request must select a listed manifest and window.
+pub const WORKSPACE_FILE_PAGE_KIND: u8 = 35;
+pub const WORKSPACE_FILE_REQUEST_MAX_BYTES: usize = 512;
+pub const WORKSPACE_FILE_RESPONSE_MAX_BYTES: usize = 256 * 1024 + 256;
+
+/// Native Studio pulls carry P1's bounded query and original sealed operations
+/// over the selected V2 connection. The outer class has its own transport quota.
+pub const WORKSPACE_STUDIO_PAGE_KIND: u8 = 36;
+pub const WORKSPACE_STUDIO_REQUEST_MAX_BYTES: usize = 3 * 1024;
+pub const WORKSPACE_STUDIO_RESPONSE_MAX_BYTES: usize = 512 * 1024 + 256;
 
 /// A stable peer identifier. In production this is derived from a libp2p public
 /// key; here it is an opaque 32-byte value so tests need no real keys.
@@ -112,6 +129,9 @@ pub enum TransportError {
     /// The transport has shut down.
     #[error("transport closed")]
     Closed,
+    /// The request could not obtain local capacity before entering the driver.
+    #[error("local request capacity is busy")]
+    Busy,
     /// The caller explicitly retired this request before a response arrived.
     #[error("request cancelled")]
     Cancelled,
@@ -274,6 +294,22 @@ pub trait RequestAuthority: Send + Sync + fmt::Debug {
     async fn revoked(&self);
 }
 
+/// Two independent gates for a single already-budgeted request. Fixed
+/// protocol stages add these gates, never an input-sized list of authorities.
+#[derive(Debug)]
+struct BothAuthorities(Arc<dyn RequestAuthority>, Arc<dyn RequestAuthority>);
+
+#[async_trait]
+impl RequestAuthority for BothAuthorities {
+    fn authorized(&self) -> bool {
+        self.0.authorized() && self.1.authorized()
+    }
+
+    async fn revoked(&self) {
+        tokio::select! { _ = self.0.revoked() => {}, _ = self.1.revoked() => {} }
+    }
+}
+
 /// Cancellation signal, optional current-effect authority and actual-completion accounting.
 #[derive(Clone)]
 pub struct RequestCancellation {
@@ -294,6 +330,19 @@ impl fmt::Debug for RequestCancellation {
     }
 }
 
+/// A later stage can retain a second caller's full lifetime, including its
+/// signal and custody, when detached work outlives the originating call.
+#[async_trait]
+impl RequestAuthority for RequestCancellation {
+    fn authorized(&self) -> bool {
+        !self.is_cancelled()
+    }
+
+    async fn revoked(&self) {
+        self.clone().cancelled().await;
+    }
+}
+
 impl RequestCancellation {
     /// Bind a native cancellation receiver to accounting that outlives the caller future.
     pub fn new(signal: watch::Receiver<bool>, keepalive: Option<SharedRequestKeepalive>) -> Self {
@@ -304,11 +353,23 @@ impl RequestCancellation {
         }
     }
 
-    /// Add an exact native effect owner without changing lower-layer accounting custody.
+    /// Set the complete native effect owner without changing lower-layer accounting custody.
+    /// A composite supplied here must already include every required earlier gate.
     /// A queued driver checks it synchronously, so a separate task need not propagate revocation
     /// through another cancellation channel before the driver can refuse stale work.
     pub fn with_authority(mut self, authority: Arc<dyn RequestAuthority>) -> Self {
         self.authority = Some(authority);
+        self
+    }
+
+    /// Add an independent necessary gate while retaining the previous authority,
+    /// cancellation signal and custody. Call only a fixed number of times for
+    /// a funded operation. Either revocation stops an already queued request.
+    pub fn require_also(mut self, additional: Arc<dyn RequestAuthority>) -> Self {
+        self.authority = Some(match self.authority.take() {
+            Some(original) => Arc::new(BothAuthorities(original, additional)),
+            None => additional,
+        });
         self
     }
 
@@ -544,6 +605,7 @@ pub struct Responder {
     pub(crate) _keepalive: Option<SharedRequestKeepalive>,
     lifetime: Arc<ReplyLifetime>,
     response_budget: Option<Arc<dyn ResponseBudget>>,
+    original_connection: Option<ConnectionLease>,
 }
 
 impl Responder {
@@ -664,6 +726,22 @@ impl Responder {
         !self.reply.is_closed() && self.lifetime.authorized()
     }
 
+    /// Attach the same transport lease that owns this request's ingress.
+    /// Dedicated native services can then bind continuations to that exact
+    /// connection. This lease grants no application authority by itself.
+    pub fn with_original_connection(mut self, connection: ConnectionLease) -> Self {
+        debug_assert!(self.original_connection.is_none());
+        self.original_connection = Some(connection);
+        self
+    }
+
+    pub fn original_connection(&self) -> Option<ConnectionLease> {
+        self.original_connection
+            .as_ref()
+            .filter(|connection| connection.is_live() && self.is_current())
+            .cloned()
+    }
+
     /// A bounded native lifetime for deferred reply-bearing work. A receiver drop revokes it
     /// synchronously, so a queued lower driver can refuse work without waiting for a forwarding
     /// task to propagate cancellation. It also follows the original ingress revocation.
@@ -696,6 +774,7 @@ impl Responder {
                 _keepalive: None,
                 lifetime: lifetime.clone(),
                 response_budget: None,
+                original_connection: None,
             },
             ResponderRx {
                 reply: rx,
@@ -721,6 +800,7 @@ impl Responder {
                 _keepalive: Some(keepalive.clone()),
                 lifetime: lifetime.clone(),
                 response_budget: Some(response_budget),
+                original_connection: None,
             },
             ResponderRx {
                 reply: receiver,
@@ -1534,6 +1614,32 @@ mod authority_tests {
         authority.revoke();
         assert!(cancellation.is_cancelled());
         cancellation.cancelled().await;
+    }
+
+    #[tokio::test]
+    async fn each_independent_workspace_gate_retires_the_original_waiter() {
+        for lost in 0..4 {
+            let (cancel, receiver) = watch::channel(false);
+            let gates = [Gate::new(false), Gate::new(false), Gate::new(false)];
+            let scope = RequestCancellation::new(receiver, None)
+                .with_authority(gates[0].clone())
+                .require_also(gates[1].clone())
+                .require_also(gates[2].clone());
+            let mut queued = scope.clone();
+            let mut waiting = std::pin::pin!(queued.cancelled());
+            std::future::poll_fn(|cx| {
+                assert!(waiting.as_mut().poll(cx).is_pending());
+                std::task::Poll::Ready(())
+            })
+            .await;
+            if lost < 3 {
+                gates[lost].revoke();
+            } else {
+                cancel.send_replace(true);
+            }
+            assert!(scope.is_cancelled());
+            waiting.await;
+        }
     }
 
     #[tokio::test]

@@ -5,6 +5,10 @@ mod work;
 use crate::store::critical_namespaces::native_registry::lifecycle::{
     cell, founder, network, refresh, rename,
 };
+use crate::store::critical_namespaces::review_hold_namespace::declaration::ReviewDeclarationKind;
+use crate::store::persistence::governance_layout::joined::review_hold::{
+    WarmFounderReviewCurrent, WarmFounderReviewOrigin,
+};
 use std::sync::Mutex;
 pub(in crate::store::critical_namespaces::native_registry) use work::WorkDrain;
 use work::{Slot, SlotAck};
@@ -99,7 +103,7 @@ impl Physical {
             crate::store::persistence::governance_layout::joined::JoinedRuntimeInputs<T, R>,
         >,
         output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<catcoms_sync::SelectedRejoinRemoval>, AppError> {
         self.cell.get_mut().map_err(|_| refused())?.require_idle()?;
         self.handler.require()?;
         self.handler.require_idle_cached()?;
@@ -194,10 +198,79 @@ impl Physical {
             .recovered_join_registration_data()
     }
 
+    pub(super) fn optional_a1_founder_peer(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+    ) -> Result<Option<catcoms_rt::PeerId>, AppError> {
+        self.handler.require()?;
+        let store = self.current()?.checked_store()?;
+        let pool = &store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(refused)?
+            .current
+            .archive
+            .pending
+            .pool;
+        let fee =
+            pool.try_reserve(crate::store::persistence::v2_founder_route::FOUNDER_ROUTE_FEE)?;
+        self.with_registered_native_join(data, |store, _| store.read_a1_founder_peer(data, &fee))
+    }
+
+    pub(super) fn select_review_storage_before_founder_startup(
+        &self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<bool, AppError> {
+        if !self.handler.accepts_rejoin_startup() {
+            return Err(refused());
+        }
+        let store = self.current()?.checked_store()?;
+        if !store.has_mounted_shared_history()? || store.has_declared_review_decision()? {
+            return Ok(false);
+        }
+        let kind = if store.has_mounted_review_hold()? {
+            ReviewDeclarationKind::Decision
+        } else {
+            ReviewDeclarationKind::Hold
+        };
+        // The caller retains the original unpublished native owner. No
+        // listener or native command can observe a half-selected catalog.
+        let Some(founder) = self.recovered_cold_founder()? else {
+            return Ok(false);
+        };
+        self.require_recovered_cold_founder(&founder)?;
+        let mut declaration = store.prepare_founder_review_declaration(kind, rng)?;
+        declaration.select(store)?;
+        Ok(true)
+    }
+
+    pub(super) fn select_review_storage_before_joined_startup(
+        &self,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<bool, AppError> {
+        if !self.handler.accepts_rejoin_startup() {
+            return Err(refused());
+        }
+        self.handler.require()?;
+        self.handler.require_idle_cached()?;
+        let store = self.current()?.checked_store()?;
+        store.select_review_receiver_before_native_startup(rng)
+    }
+
+    pub(super) fn has_mounted_review_hold(&self) -> Result<bool, AppError> {
+        self.current()?.checked_store()?.has_mounted_review_hold()
+    }
+
     pub(super) fn recovered_cold_founder(
         &self,
     ) -> Result<Option<network::ColdFounderSelection>, AppError> {
-        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        // A registry listing or another metadata reader can temporarily
+        // hold the cell. Keep this nonblocking and distinguish contention
+        // from poison or an incomplete transaction on disk.
+        let cell = self.cell.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => AppError::ChatV2RegistryBusy,
+            std::sync::TryLockError::Poisoned(_) => refused(),
+        })?;
         cell.require_idle()?;
         self.handler.require()?;
         self.handler.require_idle_cached()?;
@@ -223,16 +296,7 @@ impl Physical {
         let store = self.current()?.checked_store()?;
         let source = store
             .read_saved_bootstrap_source_data(&original.binding.group, original.binding.signer)?;
-        let data = source.data();
-        let context = data.view_data().context.spec_data();
-        if context.vault != original.binding.vault
-            || context.group != original.binding.group
-            || context.signer != original.binding.signer
-            || context.profile.as_bytes() != &original.binding.profile
-            || data.source_id_data().as_bytes() != &original.binding.source
-        {
-            return Err(refused());
-        }
+        original.require_saved_source_data(&source)?;
         self.require_recovered_cold_founder(original)?;
         source.validate_original(store)?;
         Ok(source)
@@ -275,6 +339,346 @@ impl Physical {
         &self,
         data: crate::store::NativeTextJoinedRegistrationData,
     ) -> Result<(), AppError> {
+        let store = self.current()?.checked_store()?;
+        if store
+            .with_installed_rejoin(|original| original.row(store, data).map(drop))?
+            .is_some()
+        {
+            return Ok(());
+        }
+        self.with_registered_native_join(data, |_, _| Ok(()))
+    }
+
+    pub(super) fn has_recovered_terminal_candidate(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+    ) -> Result<bool, AppError> {
+        self.with_registered_native_join(data, |store, _| {
+            store.has_recovered_terminal_candidate(data)
+        })
+    }
+
+    pub(super) fn require_recovered_native_join_removal(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<(), AppError> {
+        self.with_registered_native_join(data, |store, _| {
+            store.require_recovered_joined_removal(data, removal)
+        })
+    }
+
+    pub(super) fn prepare_retired_rejoin_catalog(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<
+        crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+        AppError,
+    > {
+        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        cell.require_idle()?;
+        self.handler.require_idle_cached()?;
+        if !self.handler.uses_joined_pin_layout() {
+            return Err(refused());
+        }
+        let store = self.current()?.checked_store()?;
+        // The handler funds the original classification. When its checked
+        // fixed leaves survive the call, retain a separate scoped invoice.
+        let pool = &store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(refused)?
+            .current
+            .archive
+            .pending
+            .pool;
+        let inventory =
+            UpgradeInventory::capture(store, self.handler.debit(), self.handler.pool())?;
+        super::super::super::super::lifecycle::preparation::require_registered_native_join(
+            store, &inventory, data,
+        )?;
+        if store.recovered_join_registration_data()? != Some(data) {
+            return Err(refused());
+        }
+        use crate::store::persistence::governance_layout::joined::rejoin::RetainedNativeRejoinInventory;
+        let original = RetainedNativeRejoinInventory::retain(inventory, pool)?;
+        store.prepare_retired_rejoin_catalog(data, removal, original, rng)
+    }
+
+    pub(super) fn require_fresh_rejoin_invite(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        invite: &catcoms_replication::chat::join_bindings::SignedInviteBindingData,
+        now_ms: u64,
+    ) -> Result<(), AppError> {
+        self.with_registered_native_join(data, |store, _| {
+            store.require_fresh_rejoin_invite(data, removal, invite, now_ms)
+        })
+    }
+
+    pub(super) fn require_original_rejoin_catalog(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        prepared: &crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+    ) -> Result<(), AppError> {
+        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        cell.require_idle()?;
+        self.handler.require_idle_cached()?;
+        let store = self.current()?.checked_store()?;
+        store.require_recovered_joined_removal(data, removal)?;
+        prepared.require_original(store)
+    }
+
+    /// Classification only. Subsequent A1 recovery still rechecks the
+    /// exact selected physical files before exposing anything.
+    pub(super) fn rejoin_catalog_selected(&self) -> Result<bool, AppError> {
+        let store = self.current()?.checked_store()?;
+        let catalog = store
+            .pending_join_catalog
+            .try_lock()
+            .map_err(|_| refused())?;
+        Ok(catalog
+            .as_ref()
+            .ok_or_else(refused)?
+            .current
+            .rejoin_payload_digest
+            .is_some())
+    }
+
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(super) fn stage_retired_rejoin_catalog(
+        &self,
+        prepared: &mut crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+    ) -> Result<(), AppError> {
+        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        cell.require_idle()?;
+        self.handler.require_idle_cached()?;
+        prepared.stage_catalog(self.current()?.checked_store()?, &|| Ok(()))
+    }
+
+    pub(super) fn select_retired_rejoin_catalog(
+        &self,
+        prepared: &mut crate::store::persistence::governance_layout::joined::rejoin::RejoinCatalogPreparation,
+        admit: &impl Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        cell.require_idle()?;
+        self.handler.require_idle_cached()?;
+        prepared.select_catalog(self.current()?.checked_store()?, admit)
+    }
+
+    pub(super) fn cover_selected_rejoin_catalog(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<[u8; 32], AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join(data, |store, inventory| {
+            store.cover_selected_rejoin_catalog(data, removal, inventory)
+        })
+    }
+
+    pub(super) fn prepare_rejoin_transport(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        warm: &mut Option<
+            crate::store::persistence::governance_layout::joined::rejoin::RejoinPendingOwner,
+        >,
+        invitation: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+    ) -> Result<
+        crate::store::persistence::governance_layout::joined::rejoin::PreparedRejoinTransport,
+        AppError,
+    > {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join(original.0, |store, inventory| {
+            store.prepare_rejoin_transport(inventory, original, warm, invitation)
+        })
+    }
+
+    pub(super) fn cover_rejoin_pending(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        warm: &mut Option<
+            crate::store::persistence::governance_layout::joined::rejoin::RejoinPendingOwner,
+        >,
+        request: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32], u64),
+        native: crate::store::persistence::governance_layout::joined::rejoin::RejoinKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinPendingReceipt, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join(original.0, |store, inventory| {
+            store.cover_rejoin_pending(
+                (inventory, original),
+                warm,
+                request,
+                native,
+                rng,
+                require_current,
+            )
+        })
+    }
+
+    pub(super) fn cover_rejoin_received(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        funds: (&RejoinPendingOwner, &mut Option<RejoinReceivedOwner>),
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        input: RejoinReceivedInput<'_>,
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<Option<crate::store::NativeTextRejoinReceivedReceipt>, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        // The Received writer performs its final inventory and exact file
+        // proof here under the same cell. Do not do later physical checks
+        // after it has established the original reply receipt.
+        self.with_registered_native_join_inventory(original.0, |store, inventory| {
+            store.cover_rejoin_received(
+                (inventory, original),
+                funds,
+                invite,
+                input,
+                rng,
+                require_current,
+            )
+        })
+    }
+
+    pub(super) fn cover_rejoin_welcome(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinWelcomeOwners<'_>,
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        authority: (
+            Option<RejoinWelcomeKeyEntry<'_>>,
+            &catcoms_rt::RequestCancellation,
+        ),
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinWelcomeStatus, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join_inventory(original.0, |store, inventory| {
+            store.cover_rejoin_welcome(
+                (inventory, original),
+                sources,
+                invite,
+                authority,
+                rng,
+                require_current,
+            )
+        })
+    }
+
+    pub(super) fn cover_rejoin_prefix(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinPrefixInputs<'_>,
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinPrefixReceipt, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join_inventory(original.0, |store, inventory| {
+            store.cover_rejoin_prefix(inventory, original, sources, invite, rng, require_current)
+        })
+    }
+
+    pub(super) fn cover_rejoin_index(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinIndexInputs<'_>,
+        invite: (&crate::store::NativeTextInvitePacketData<'_>, [u8; 32]),
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinIndexReceipt, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join_inventory(original.0, |store, inventory| {
+            store.cover_rejoin_index(inventory, original, sources, invite, rng, require_current)
+        })
+    }
+
+    pub(super) fn recover_rejoin_index(
+        &self,
+        original: (
+            crate::store::NativeTextJoinedRegistrationData,
+            catcoms_sync::SelectedRejoinRemoval,
+        ),
+        sources: RejoinIndexRecovery<'_>,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+        require_current: impl Fn() -> Result<(), AppError>,
+    ) -> Result<crate::store::NativeTextRejoinIndexReceipt, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_registered_native_join_inventory(original.0, |store, inventory| {
+            store.recover_rejoin_index(inventory, original, sources, caller, rng, require_current)
+        })
+    }
+
+    fn with_registered_native_join<T>(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        require: impl FnOnce(&ServerStore, &UpgradeInventory) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.with_registered_native_join_inventory(data, |store, inventory| {
+            let output = require(store, inventory)?;
+            inventory.require(store)?;
+            Ok(output)
+        })
+    }
+
+    fn with_registered_native_join_inventory<T>(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        complete_under_cell: impl FnOnce(&ServerStore, &UpgradeInventory) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.with_owned_join_inventory(data, |store, inventory| {
+            complete_under_cell(store, &inventory)
+        })
+    }
+
+    fn with_owned_join_inventory<T>(
+        &self,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        complete_under_cell: impl FnOnce(&ServerStore, UpgradeInventory) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
         let cell = self.cell.try_lock().map_err(|_| refused())?;
         cell.require_idle()?;
         self.handler.require_idle_cached()?;
@@ -290,7 +694,74 @@ impl Physical {
         if store.recovered_join_registration_data()? != Some(data) {
             return Err(refused());
         }
-        inventory.require(store)
+        complete_under_cell(store, inventory)
+    }
+
+    pub(super) fn has_rejoin_index(&self) -> Result<bool, AppError> {
+        self.current()?.checked_store()?.has_rejoin_index()
+    }
+
+    pub(super) fn has_rejoin_evidence(&self) -> Result<bool, AppError> {
+        self.current()?.checked_store()?.has_rejoin_evidence()
+    }
+
+    pub(super) fn recover_installed_rejoin(
+        &self,
+        registration: crate::store::NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        negative: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<crate::store::NativeTextJoinedRegistrationData>, AppError> {
+        if !self.rejoin_catalog_selected()? {
+            return Err(refused());
+        }
+        self.with_owned_join_inventory(registration, |store, inventory| {
+            if !store.has_rejoin_index()? {
+                return Ok(None);
+            }
+            store
+                .recover_installed_rejoin(inventory, (registration, removal), negative, rng)
+                .map(Some)
+        })
+    }
+
+    pub(super) fn attach_recovered_rejoin<T: catcoms_rt::MeshTransport, R: CryptoRngCore>(
+        &self,
+        inputs: &mut Option<JoinedRuntimeInputs<T, R>>,
+        output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
+    ) -> Result<(), AppError> {
+        let store = self.current()?.checked_store()?;
+        store
+            .with_installed_rejoin_mut(|original| original.attach(store, inputs, output))?
+            .ok_or_else(refused)
+    }
+
+    pub(super) fn cover_linked_review_storage(
+        &self,
+        epoch: u64,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        let cell = self.cell.try_lock().map_err(|_| refused())?;
+        cell.require_idle()?;
+        self.handler.require_idle_cached()?;
+        let store = self.current()?.checked_store()?;
+        store
+            .with_installed_rejoin(|original| {
+                original.cover_linked_review_storage(store, epoch, caller, rng)
+            })?
+            .ok_or_else(refused)
+    }
+
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub(super) fn linked_review_fixture_files(
+        &self,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<[(&'static str, Vec<u8>); 4], AppError> {
+        let store = self.current()?.checked_store()?;
+        store
+            .with_installed_rejoin(|original| original.linked_review_fixture_files(store, rng))?
+            .ok_or_else(refused)
     }
 
     pub(super) fn prepare_recovered_native_join_tcp(
@@ -301,7 +772,14 @@ impl Physical {
         let store = self.current()?.checked_store()?;
         let (mount, fee) =
             self.joined_exchange_resources(catcoms_net::NATIVE_TCP_LIFETIME_BYTES)?;
-        let seed = store.recovered_join_transport_seed(data)?;
+        let seed = match store.with_installed_rejoin(|original| {
+            original.row(store, *data)?;
+            original.prepare_tcp(store)
+        })? {
+            Some(seed) => seed,
+            None if self.handler.accepts_linked_review_replay() => return Err(refused()),
+            None => store.recovered_join_transport_seed(data)?,
+        };
         if mount.is_cancelled() {
             return Err(refused());
         }
@@ -523,9 +1001,7 @@ impl Physical {
         self.cell.get_mut().map_err(|_| refused())?.require_idle()?;
         self.handler.require()?;
         self.handler.require_idle_cached()?;
-        let handler = self.handler.clone().with_shared_history_layout(
-            crate::store::critical_namespaces::shared_history_namespace::Opening::Required,
-        );
+        let handler = self.handler.clone().with_warm_review_layout();
         self.current
             .as_mut()
             .ok_or_else(refused)?
@@ -547,6 +1023,48 @@ impl Physical {
         self.handler.require_idle_cached()?;
         let store = self.current()?.checked_store()?;
         store.require_mounted_shared_history()?;
+        declaration.require_promoted(store)
+    }
+
+    pub(super) fn advance_indexed_history_layout(
+        &mut self,
+        previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
+        declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
+        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        self.cell.get_mut().map_err(|_| refused())?.require_idle()?;
+        self.handler.require()?;
+        self.handler.require_idle_cached()?;
+        let handler = match format {
+            crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 => self.handler.clone().with_indexed_history(),
+            crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2 => self.handler.clone().with_indexed_ranges(),
+        };
+        self.current
+            .as_mut()
+            .ok_or_else(refused)?
+            .advance_native_indexed_history(
+                previous,
+                declaration,
+                NativeRegistryHandler::GovernedLifecycle(handler.clone()),
+                rng,
+            )?;
+        self.handler = handler;
+        Ok(())
+    }
+
+    pub(super) fn require_indexed_history_layout(
+        &self,
+        declaration: &crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration,
+    ) -> Result<(), AppError> {
+        self.handler.require()?;
+        self.handler.require_idle_cached()?;
+        if self.handler.indexed_history_format() != Some(declaration.format()) {
+            return Err(refused());
+        }
+        let store = self.current()?.checked_store()?;
+        store.require_mounted_shared_history()?;
+        store.require_mounted_indexed_history_format(declaration.format())?;
         declaration.require_promoted(store)
     }
 
@@ -605,6 +1123,10 @@ impl Physical {
         joined: JoinedPinOpening,
         keep_native_founder: bool,
     ) -> Result<(), AppError> {
+        if self.handler.indexed_history_format() == Some(crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2) {
+            self.current()?.checked_store()?.require_cold_indexed_history_format(
+                crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2)?;
+        }
         let networks = tail.finish(self.current()?.checked_store()?, joined)?;
         if keep_native_founder {
             self.cold_networks = networks;
@@ -732,10 +1254,13 @@ impl Physical {
         let store = current.checked_store()?;
         let inventory =
             UpgradeInventory::capture(store, self.handler.debit(), self.handler.pool())?;
-        let result =
-            super::super::super::super::lifecycle::preparation::lookup_selected_creation_data(
-                store, &inventory, invocation, request,
-            )?;
+        let result = super::super::super::super::lifecycle::preparation::lookup_held_creation_data(
+            store, &inventory, invocation, request,
+        )?;
+        // The decode used only paid, held bytes. Check these exact named
+        // inputs while the original cell and catalog are still guarded.
+        #[cfg(test)]
+        tests::before_creation_lookup_recheck();
         let guard = store
             .pending_join_catalog
             .try_lock()
@@ -818,6 +1343,90 @@ impl Physical {
 }
 
 impl SourceWork {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn for_local_departure(
+        &self,
+        _credit: &crate::store::NativeUiInvocationMetadata,
+    ) -> Option<Self> {
+        self.physical.capture_source()
+    }
+    pub(in crate::store::critical_namespaces::native_registry) fn require_warm_founder_review_current(
+        &self,
+        current: &WarmFounderReviewCurrent,
+        complete: bool,
+    ) -> Result<(), AppError> {
+        let store = self.physical.current()?.checked_store()?;
+        if complete {
+            current.require_complete(store)
+        } else {
+            current.require(store)
+        }
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn require_warm_founder_review_selection(
+        &self,
+        current: Option<&WarmFounderReviewCurrent>,
+    ) -> Result<(), AppError> {
+        if let Some(current) = current {
+            return self.require_warm_founder_review_current(current, true);
+        }
+        self.physical.handler.require()?;
+        let store = self.physical.current()?.checked_store()?;
+        if self.physical.handler.uses_joined_pin_layout()
+            && store
+                .founder_review_catalog_step(ReviewDeclarationKind::Hold)?
+                .is_some()
+        {
+            return Err(refused());
+        }
+        Ok(())
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_warm_founder_review(
+        &self,
+        kind: ReviewDeclarationKind,
+        origin: &WarmFounderReviewOrigin<'_>,
+        admitted: &mut bool,
+        latest: &mut Option<WarmFounderReviewCurrent>,
+        require_current: impl FnOnce() -> Result<(), AppError>,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<(), AppError> {
+        // Old non-joined profiles cannot declare these namespaces.
+        if !self.physical.handler.uses_joined_pin_layout() {
+            self.physical.handler.require()?;
+            return require_current();
+        }
+        let metadata = self.metadata().ok_or_else(|| {
+            if self.is_live_cached() {
+                AppError::ChatV2RegistryBusy
+            } else {
+                refused()
+            }
+        })?;
+        let cell = metadata
+            .physical
+            .cell
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => AppError::ChatV2RegistryBusy,
+                std::sync::TryLockError::Poisoned(_) => refused(),
+            })?;
+        cell.require_idle()?;
+        metadata.require_joined_store()?;
+        let store = metadata.physical.current()?.checked_store()?;
+        store.cover_warm_founder_review(
+            kind,
+            origin,
+            admitted,
+            latest,
+            || {
+                metadata.require_joined_store()?;
+                require_current()
+            },
+            rng,
+        )
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn recovered_founder_resources(
         &self,
         bytes: usize,
@@ -1064,7 +1673,10 @@ impl SourceWork {
                 Error::Unavailable
             }
         })?;
-        run(&work.physical).map_err(|_| Error::Storage)
+        run(&work.physical).map_err(|error| match error {
+            AppError::ChatV2FounderAlreadyExists => Error::FounderAlreadyExists,
+            _ => Error::Storage,
+        })
     }
     /// The concrete source factory reserves its runtime invoice BEFORE asking
     /// for this additional original pin. There is no public Clone/getter and
@@ -1341,6 +1953,20 @@ impl SourceWork {
         driver.governed_roster_native(self.physical.current()?, keys, negative)
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn save_workspace_page<
+        T: catcoms_rt::MeshTransport,
+        R: catcoms_rt::CryptoRngCore,
+    >(
+        &self,
+        driver: &mut crate::store::PreparedFreshV2TextFounder<T, R>,
+        request: crate::store::persistence::workspace_wiki::WikiRequest<'_>,
+        keys: &crate::store::critical_namespaces::archive_bootstrap::founder::NativeFounderKeys,
+        entry: catcoms_sync::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+    ) -> Result<crate::store::NativeWikiReply, AppError> {
+        driver.save_workspace_page(self.physical.current()?, request, keys, entry, rng)
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store::critical_namespaces::native_registry) fn current_for_governed_add_test(
         &self,
@@ -1380,6 +2006,20 @@ impl SourceWork {
                 keys,
             ),
         )
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn finish_warm_founder_review<
+        T: catcoms_rt::MeshTransport,
+        R: catcoms_rt::CryptoRngCore,
+    >(
+        &self,
+        driver: &mut crate::store::PreparedFreshV2TextFounder<T, R>,
+        request: (crate::store::NativeTextInitialReviewRequest, bool),
+        keys: crate::store::critical_namespaces::native_registry::founder_review_intake::WarmFounderReviewKeys<'_>,
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut dyn catcoms_rt::CryptoRngCore,
+    ) -> Result<Option<catcoms_replication::chat::owner_bodies::ReviewStreamEntry>, AppError> {
+        driver.finish_warm_founder_review(self.physical.current()?, request, keys, caller, rng)
     }
 
     pub(in crate::store::critical_namespaces::native_registry) fn run_founder_member_receive<
@@ -1540,7 +2180,91 @@ pub(in crate::store::critical_namespaces::native_registry) struct JoinedConnecti
     pub(in crate::store::critical_namespaces::native_registry) fee: CatalogReadReservation,
 }
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+type JoinedRecheckHook = std::cell::RefCell<Option<Box<dyn FnOnce()>>>;
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+thread_local! {
+    static BEFORE_JOINED_INVENTORY_RECHECK: JoinedRecheckHook =
+        const { std::cell::RefCell::new(None) };
+    static BEFORE_A1_JOINED_ROW_RECHECK: JoinedRecheckHook =
+        const { std::cell::RefCell::new(None) };
+}
+
 impl MetadataWork {
+    /// Run only the exact local-departure storage cut. Its caller proves the
+    /// live selection when preparing and the matching source drain at commit.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store::critical_namespaces::native_registry) fn local_departure<T>(
+        &self,
+        run: impl FnOnce(&ServerStore) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        let physical = &self.physical;
+        let contention = |would_block| {
+            if would_block {
+                AppError::ChatV2RegistryBusy
+            } else {
+                refused()
+            }
+        };
+        let cell = physical
+            .cell
+            .try_lock()
+            .map_err(|error| contention(matches!(error, std::sync::TryLockError::WouldBlock)))?;
+        cell.require_idle()?;
+        physical.handler.require()?;
+        physical.handler.require_idle_cached()?;
+        if !physical.handler.uses_joined_pin_layout() {
+            return Err(refused());
+        }
+        let store = physical.current()?.checked_store()?;
+        let pending = store
+            .pending_join_catalog
+            .try_lock()
+            .map_err(|error| contention(matches!(error, std::sync::TryLockError::WouldBlock)))?;
+        if pending.as_ref().ok_or_else(refused)?.pending.is_some() {
+            return Err(refused());
+        }
+        run(store)
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn after_joined_inventory_read_for_test<
+        T,
+    >(
+        hook: Box<dyn FnOnce()>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        Self::with_joined_recheck_hook_for_test(&BEFORE_JOINED_INVENTORY_RECHECK, hook, run)
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn before_a1_joined_row_recheck_for_test<
+        T,
+    >(
+        hook: Box<dyn FnOnce()>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        Self::with_joined_recheck_hook_for_test(&BEFORE_A1_JOINED_ROW_RECHECK, hook, run)
+    }
+
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    fn with_joined_recheck_hook_for_test<T>(
+        slot: &'static std::thread::LocalKey<JoinedRecheckHook>,
+        hook: Box<dyn FnOnce()>,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        struct Reset(&'static std::thread::LocalKey<JoinedRecheckHook>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                self.0.replace(None);
+            }
+        }
+        assert!(slot.replace(Some(hook)).is_none());
+        let _reset = Reset(slot);
+        (run(), slot.with(|slot| slot.borrow().is_none()))
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn with_registered_joined_member<
         T,
     >(
@@ -1555,6 +2279,40 @@ impl MetadataWork {
             &ServerStore,
         ) -> Result<T, crate::store::V2MemberSaveRefusal>,
     ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        self.with_original_joined_member(original, warm, row, false, run)
+    }
+
+    /// Read from a continuously held, paid A1 registry
+    /// inventory. The exact row is authenticated once. Its files and A1
+    /// registration are still rechecked before the result can escape.
+    pub(in crate::store::critical_namespaces::native_registry) fn with_registered_joined_read<T>(
+        &self,
+        original: crate::store::NativeTextJoinedRegistrationData,
+        warm: Option<
+            &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        row: crate::store::NativeTextJoinedRegistryRowData,
+        run: impl FnOnce(
+            &V2CurrentLayoutStore,
+            &ServerStore,
+        ) -> Result<T, crate::store::V2MemberSaveRefusal>,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        self.with_original_joined_member(original, warm, row, true, run)
+    }
+
+    fn with_original_joined_member<T>(
+        &self,
+        original: crate::store::NativeTextJoinedRegistrationData,
+        warm: Option<
+            &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        row: crate::store::NativeTextJoinedRegistryRowData,
+        reuse_a1_read_inventory: bool,
+        run: impl FnOnce(
+            &V2CurrentLayoutStore,
+            &ServerStore,
+        ) -> Result<T, crate::store::V2MemberSaveRefusal>,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
         use crate::store::V2MemberSaveRefusal as Refusal;
         let guard = self.physical.cell.try_lock().map_err(|_| Refusal::Busy)?;
         guard.require_idle().map_err(|_| Refusal::Busy)?;
@@ -1562,6 +2320,15 @@ impl MetadataWork {
             .map_err(|_| Refusal::Unavailable)?;
         let layout = self.physical.current().map_err(|_| Refusal::Unavailable)?;
         let store = layout.checked_store().map_err(|_| Refusal::Unavailable)?;
+        if reuse_a1_read_inventory
+            && store
+                .with_installed_rejoin(|_| Ok(()))
+                .map_err(|_| Refusal::Unavailable)?
+                .is_none()
+        {
+            return self
+                .with_a1_joined_inventory(store, original, warm, row, || run(layout, store));
+        }
         let require_original = || {
             if self
                 .registered_joined_row_in(store, original, warm)
@@ -1576,6 +2343,49 @@ impl MetadataWork {
         require_original()?;
         let result = run(layout, store)?;
         require_original()?;
+        Ok(result)
+    }
+
+    fn with_a1_joined_inventory<T>(
+        &self,
+        store: &ServerStore,
+        data: crate::store::NativeTextJoinedRegistrationData,
+        warm: Option<
+            &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        expected: crate::store::NativeTextJoinedRegistryRowData,
+        run: impl FnOnce() -> Result<T, crate::store::V2MemberSaveRefusal>,
+    ) -> Result<T, crate::store::V2MemberSaveRefusal> {
+        use crate::store::V2MemberSaveRefusal as Refusal;
+        let inventory = UpgradeInventory::capture(
+            store,
+            self.physical.handler.debit(),
+            self.physical.handler.pool(),
+        )
+        .map_err(|_| Refusal::Unavailable)?;
+        let (row, _) = super::super::super::super::lifecycle::preparation::
+            observe_held_registered_native_join(store, &inventory, data)
+            .map_err(|_| Refusal::Unavailable)?;
+        if row != expected {
+            return Err(Refusal::Stale);
+        }
+        require_registered_a1_layout(store, data, warm).map_err(|_| Refusal::Unavailable)?;
+        inventory.require(store).map_err(|_| Refusal::Unavailable)?;
+        let result = run()?;
+        // Authentication above gave a meaning to these original bytes.
+        // A re-open here could accept a different physical row with equal
+        // data. Require the same held inventory, including absent stages.
+        self.require_joined_store()
+            .map_err(|_| Refusal::Unavailable)?;
+        require_registered_a1_layout(store, data, warm).map_err(|_| Refusal::Unavailable)?;
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        BEFORE_JOINED_INVENTORY_RECHECK.with(|slot| {
+            let hook = slot.borrow_mut().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        });
+        inventory.require(store).map_err(|_| Refusal::Unavailable)?;
         Ok(result)
     }
 
@@ -1651,10 +2461,26 @@ impl MetadataWork {
             self.physical.handler.debit(),
             self.physical.handler.pool(),
         )?;
-        let result =
-            super::super::super::super::lifecycle::preparation::observe_registered_native_join(
-                store, &inventory, data,
-            )?;
+        if let Some((row, prior)) = store.with_installed_rejoin(|original| {
+            if warm.is_some() {
+                return Err(refused());
+            }
+            Ok((original.row(store, data)?, original.prior_registration()))
+        })? {
+            let (_, names) =
+                super::super::super::super::lifecycle::preparation::observe_registered_native_join(
+                    store, &inventory, prior,
+                )?;
+            inventory.require(store)?;
+            return Ok((row, names));
+        }
+        // A genuine older A1 can still be restored from old files. Surviving
+        // A2 evidence prevents publishing it through the normal row route.
+        if store.has_rejoin_evidence()? {
+            return Err(refused());
+        }
+        let result = super::super::super::super::lifecycle::preparation::
+            observe_held_registered_native_join(store, &inventory, data)?;
         if let Some(warm) = warm {
             if warm.data() != data {
                 return Err(refused());
@@ -1662,6 +2488,10 @@ impl MetadataWork {
             warm.require(store)?;
         } else if store.recovered_join_registration_data()? != Some(data) {
             return Err(refused());
+        }
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(hook) = BEFORE_A1_JOINED_ROW_RECHECK.take() {
+            hook();
         }
         inventory.require(store)?;
         Ok(result)
@@ -1678,7 +2508,7 @@ impl MetadataWork {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<(catcoms_replication::chat::ActionId, u64)>, AppError> {
         use crate::store::persistence::v2_member_outbox::{
-            member_outbox_key, MemberRequestData, MemberRequestToken,
+            member_outbox_key, MemberOutboxRefusal, MemberRequestData, MemberRequestToken,
         };
         self.with_joined_store(|store| {
             let require_original = || {
@@ -1690,21 +2520,27 @@ impl MetadataWork {
             require_original()?;
             let mount = store.member_outbox_mount()?;
             let key = member_outbox_key(store)?;
-            let receipt = mount
-                .lookup_existing(
-                    store,
-                    data.member_outbox_context_data()?,
-                    &key,
-                    &MemberRequestData {
-                        token: MemberRequestToken::from_bytes(request.token),
-                        channel: request.channel,
-                        parents: request.parents,
-                        body: request.body,
-                    },
-                    rng,
-                )
-                .map_err(|_| refused())?;
+            let receipt = mount.lookup_existing(
+                store,
+                data.member_outbox_context_data()?,
+                &key,
+                &MemberRequestData {
+                    token: MemberRequestToken::from_bytes(request.token),
+                    channel: request.channel,
+                    parents: request.parents,
+                    body: request.body,
+                },
+                rng,
+            );
             require_original()?;
+            // A cold outbox can prove the same token conflict as the live
+            // lane. Other lookup errors cannot establish that proof.
+            let receipt = receipt.map_err(|error| match error.refusal() {
+                Some(MemberOutboxRefusal::TokenConflict(_)) => {
+                    AppError::ChatV2MemberRequestConflict
+                }
+                _ => refused(),
+            })?;
             Ok(receipt.map(|receipt| (receipt.action, receipt.ordinal)))
         })
     }
@@ -1750,9 +2586,11 @@ impl MetadataWork {
             if pending.is_none() {
                 let handler = &self.physical.handler;
                 let inventory = UpgradeInventory::capture(store, handler.debit(), handler.pool())?;
-                super::super::super::super::lifecycle::preparation::require_no_selected_native_founder(
+                let available = super::super::super::super::lifecycle::preparation::require_no_selected_native_founder(
                     store, &inventory,
-                )?;
+                );
+                require_current()?;
+                available?;
             }
             store.cover_accepted_first_join(pending, accepted, require_current, rng)
         })
@@ -1885,6 +2723,53 @@ impl MetadataWork {
         self.with_joined_store(|store| pending.capture_registration_dependency(store))
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn select_warm_review_receiver(
+        &self,
+        pending: &mut JoinedPendingIo,
+        original: &mut Arc<
+            crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+        >,
+        require_current: impl FnOnce() -> Result<(), AppError>,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<bool, AppError> {
+        self.with_joined_store(|store| {
+            pending.select_warm_review_receiver(
+                store,
+                original,
+                || {
+                    self.require_joined_store()?;
+                    require_current()
+                },
+                rng,
+            )
+        })
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn prepare_a1_founder_route(
+        &self,
+        pending: &JoinedPendingIo,
+        invite: &crate::store::NativeTextInvitePacketData<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::store::persistence::v2_founder_route::FounderRouteWrite, AppError> {
+        let (_, fee) = self.joined_transport_resources(
+            crate::store::persistence::v2_founder_route::FOUNDER_ROUTE_FEE,
+        )?;
+        self.with_joined_store(|store| {
+            let original = pending.warm_registration_data(store)?;
+            pending.require_original_join_intent(invite.binding(), original.invocation)?;
+            store.prepare_a1_founder_route(pending, invite, fee, rng)
+        })
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn cover_a1_founder_route(
+        &self,
+        pending: &JoinedPendingIo,
+        plan: &mut crate::store::persistence::v2_founder_route::FounderRouteWrite,
+        admit: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.with_joined_store(|store| store.cover_a1_founder_route(pending, plan, admit))
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn register_joined(
         &self,
         name: String,
@@ -2000,6 +2885,29 @@ impl MetadataWork {
     ) -> Result<(rename::Metadata, Option<cell::CompletedDebt>), AppError> {
         self.physical.rename_metadata_data(request, rng)
     }
+}
+
+fn require_registered_a1_layout(
+    store: &ServerStore,
+    data: crate::store::NativeTextJoinedRegistrationData,
+    warm: Option<
+        &crate::store::persistence::governance_layout::joined::JoinedRegistrationDependency,
+    >,
+) -> Result<(), AppError> {
+    // The originally authenticated A1 row cannot authorize through a
+    // newly installed replacement, even while the A1 index remains named.
+    if store.with_installed_rejoin(|_| Ok(()))?.is_some() || store.has_rejoin_evidence()? {
+        return Err(refused());
+    }
+    if let Some(warm) = warm {
+        if warm.data() != data {
+            return Err(refused());
+        }
+        warm.require(store)?;
+    } else if store.recovered_join_registration_data()? != Some(data) {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 #[cfg(test)]

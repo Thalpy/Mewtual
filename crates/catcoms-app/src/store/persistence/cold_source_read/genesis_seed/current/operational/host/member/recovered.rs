@@ -3,7 +3,7 @@ use super::*;
 use crate::store::persistence::v2_member_outbox::MemberAppendAdmissionFacts;
 use catcoms_replication::chat::ProjectionGroupView;
 use catcoms_rt::{Clock, NativeChatKeyPurpose};
-use catcoms_sync::owner_v2::{PreparedV2FounderRecoveredAdd, V2MemberPublicationObservation};
+use catcoms_sync::owner_v2::{V2MemberPublicationObservation, V2RecoveredFounderMember};
 
 pub(in crate::store) struct RecoveredMemberLane {
     pub(in super::super) requests: MemberRequests,
@@ -15,8 +15,9 @@ pub(in crate::store) struct RecoveredMemberLane {
 }
 
 pub(in crate::store) struct RecoveredMemberSource<'a, R> {
-    pub(in crate::store) sdk: &'a PreparedV2FounderRecoveredAdd,
+    pub(in crate::store) sdk: V2RecoveredFounderMember<'a>,
     pub(in crate::store) verifier: &'a V2GeneralPrefixVerifier,
+    pub(in crate::store) retired: &'a [V2FrozenAdmission],
     pub(in crate::store) view: &'a ProjectionGroupView,
     pub(in crate::store) cut: &'a mut NativeChatPreparedKeyCut,
     pub(in crate::store) ends: &'a mut NativeChatKeyEnds,
@@ -57,6 +58,13 @@ impl RecoveredMemberLane {
         self.context
     }
 
+    pub(in crate::store) fn require_quiescent_for_add(&self) -> Result<(), AppError> {
+        if self.requests.request.is_some() {
+            return Err(refused());
+        }
+        self.save_source.require_open_idle()
+    }
+
     pub(in crate::store) fn close_and_drained(&self) -> bool {
         self.save_source.close();
         self.save_source.drained()
@@ -73,7 +81,7 @@ impl RecoveredMemberLane {
     pub(in super::super) fn admit_save_source(
         &self,
         facts: MemberAppendAdmissionFacts,
-        sdk: &PreparedV2FounderRecoveredAdd,
+        sdk: V2RecoveredFounderMember<'_>,
         cut: &NativeChatPreparedKeyCut,
     ) -> Result<V2MemberSaveSourceEnd, AppError> {
         self.require_cut(cut)?;
@@ -112,7 +120,7 @@ impl RecoveredMemberLane {
     pub(in crate::store) fn retry_request<R: CryptoRngCore>(
         &mut self,
         store: &ServerStore,
-        request: &V2MemberSignRequest<'_>,
+        (request, selected_reply): (&V2MemberSignRequest<'_>, Option<&SavedSharedOriginal>),
         source: &mut RecoveredMemberSource<'_, R>,
     ) -> Result<(), AppError> {
         let pool = &store
@@ -155,7 +163,13 @@ impl RecoveredMemberLane {
         if pending.plan.is_none() {
             let view =
                 member_channel_view(&mut self.channels, group, pending.channel, source.view)?;
-            pending.prepare_plan(source.verifier, own, request.dependencies, view)?;
+            pending.prepare_plan(
+                source.verifier,
+                own,
+                request.dependencies,
+                (selected_reply, source.retired),
+                view,
+            )?;
         }
         pending.sign_and_complete(|inputs, draft, plan| {
             (source.require_files)()?;

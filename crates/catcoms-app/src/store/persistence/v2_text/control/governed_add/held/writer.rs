@@ -8,11 +8,60 @@ mod removal;
 use crate::store::persistence::v2_text::head::TextPendingData;
 use catcoms_storage::kept::session_id;
 use catcoms_sync::owner_v2::{V2FounderAddOutcomeData, V2InstalledFounderAddData};
-pub(in crate::store) use removal::PreparedGovernedRemoveFence;
+pub(in crate::store::persistence::v2_text::control::governed_add) use removal::{
+    open_remove_intent, read_removal_record, REMOVE_INTENT_MAX,
+};
+pub(in crate::store) use removal::{PreparedColdGovernedRemove, PreparedGovernedRemoveFence};
 use std::fs::OpenOptions;
 use std::io::Write;
 
+mod cold;
 mod header;
+pub(in crate::store) use cold::PreparedColdGovernedAdd;
+
+#[cfg(feature = "native-chat-test-hooks")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AddStageCut {
+    StageOnly,
+    CompleteStage,
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+thread_local! {
+    static REFUSE_STAGED_ADD: std::cell::Cell<Option<AddStageCut>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+fn refuse_staged_add_for_test(cut: AddStageCut) -> Result<(), AppError> {
+    if REFUSE_STAGED_ADD.get() == Some(cut) {
+        REFUSE_STAGED_ADD.set(None);
+        return Err(refused());
+    }
+    Ok(())
+}
+
+impl PreparedColdGovernedAdd {
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub(in crate::store) fn with_staged_refusal_for_test<T>(
+        archive_covered: bool,
+        run: impl FnOnce() -> T,
+    ) -> (T, bool) {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                REFUSE_STAGED_ADD.set(None);
+            }
+        }
+        let cut = if archive_covered {
+            AddStageCut::CompleteStage
+        } else {
+            AddStageCut::StageOnly
+        };
+        assert!(REFUSE_STAGED_ADD.replace(Some(cut)).is_none());
+        let _reset = Reset;
+        (run(), REFUSE_STAGED_ADD.get().is_none())
+    }
+}
 
 /// File custody is cached immediately after creation and survives errors or
 /// interruption. Retrying this owner can append only its own verified prefix.
@@ -53,7 +102,21 @@ impl PreparedSmallControl {
         maximum: usize,
         guard: &V2TextCurrentGroupGuard<'_, '_>,
     ) -> Result<(), AppError> {
-        let (target, directory, id) = guard.target_directory_data();
+        self.cover_named(path, maximum, guard.target_directory_data())?;
+        guard.validate_source_only()
+    }
+
+    // The owning writer has already proved this original directory and
+    // its admission. This is only the mechanics of one immutable stage.
+    fn cover_named(
+        &mut self,
+        path: &Path,
+        maximum: usize,
+        (target, directory, id): (&Path, &std::fs::File, catcoms_storage::kept::SessionId),
+    ) -> Result<(), AppError> {
+        if path.parent() != Some(target) {
+            return Err(refused());
+        }
         if !self.covered {
             ensure_original(
                 path,
@@ -72,8 +135,7 @@ impl PreparedSmallControl {
             )?;
             self.covered = true;
         }
-        self.require_covered(path)?;
-        guard.validate_source_only()
+        self.require_covered(path)
     }
 
     fn require_covered(&mut self, path: &Path) -> Result<(), AppError> {
@@ -101,7 +163,24 @@ fn select_governed_head(
     current: &mut OpenedTextControl,
     entered: &mut bool,
 ) -> Result<(), AppError> {
-    let (target, directory, id) = guard.target_directory_data();
+    select_named_head(
+        guard.target_directory_data(),
+        stage,
+        head_path,
+        current,
+        entered,
+        || guard.validate_source_only(),
+    )
+}
+
+pub(in crate::store::persistence::v2_text) fn select_named_head(
+    (target, directory, id): (&Path, &std::fs::File, catcoms_storage::kept::SessionId),
+    stage: &Path,
+    head_path: &Path,
+    current: &mut OpenedTextControl,
+    entered: &mut bool,
+    require_authority: impl FnOnce() -> Result<(), AppError>,
+) -> Result<(), AppError> {
     if stage.parent() != Some(target) || head_path != fixed_child(target, "head.bin")?.as_path() {
         return Err(refused());
     }
@@ -109,7 +188,8 @@ fn select_governed_head(
         target, directory, id,
     )?;
     require_exact_held(head_path, current)?;
-    guard.validate_source_only()?;
+    require_authority()?;
+    require_exact_held(head_path, current)?;
     *entered = true;
     fs::rename(stage, head_path).map_err(io)
 }
@@ -131,6 +211,18 @@ const WRITER_BYTES: usize = 3 * MAX_TEXT_PATH
     + 1024;
 
 impl PreparedGovernedAddFence {
+    pub(in crate::store) fn require_warm_review_parent_anchor(
+        &mut self,
+        guard: &V2TextCurrentGroupGuard<'_, '_>,
+        anchor: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    ) -> Result<(), AppError> {
+        self.held
+            .later
+            .as_mut()
+            .ok_or_else(refused)?
+            .require_warm_review_parent_anchor(guard, anchor)
+    }
+
     pub(in crate::store) fn has_prepared_outcome_data(&self) -> bool {
         self.outcome.is_some()
     }
@@ -169,12 +261,12 @@ impl PreparedGovernedAddFence {
     ) -> Result<Self, AppError> {
         selected_head::next_supported_epoch(installed.1.epoch)?;
         source.require_original_negative(store)?;
-        let original = Box::new(HeldColdFounderAdd::capture(
+        let original = Box::new(HeldColdFounderAdd::capture_warm_add_parent(
             store,
             source.source(),
             *seed.head_data().context.spec_data().pin.as_bytes(),
+            installed,
         )?);
-        original.require_installed_parent(source.source(), installed.0, installed.1)?;
         Self::prepare_bound(
             store,
             source,
@@ -363,13 +455,17 @@ impl PreparedGovernedAddFence {
         guard: &V2TextCurrentGroupGuard<'_, '_>,
         selected: &SelectedV2TextHead,
     ) -> Result<(), AppError> {
+        if self.entry.as_ref().is_some_and(|entry| entry.covered) {
+            // The original Entry is durable. A retry only reads it, so
+            // one full proof can check the same files and live authority.
+            guard.require_text_control_io_quiescent()?;
+            return self.require_covered_sdk_entry(guard, selected);
+        }
         self.require_covered(guard, selected)?;
         guard.require_text_control_io_quiescent()?;
         let entry = self.entry.as_mut().ok_or_else(refused)?;
-        if !entry.covered {
-            require_absent(&self.held.outcome_path)?;
-            self.held.require_header_stages_absent()?;
-        }
+        require_absent(&self.held.outcome_path)?;
+        self.held.require_header_stages_absent()?;
         entry.cover(&self.held.entry_path, ENTRY_BYTES, guard)?;
         self.require_covered_sdk_entry(guard, selected)
     }
@@ -380,9 +476,12 @@ impl PreparedGovernedAddFence {
         selected: &SelectedV2TextHead,
     ) -> Result<(), AppError> {
         self.require_covered(guard, selected)?;
+        let (target, directory, id) = guard.target_directory_data();
+        if self.held.entry_path.parent() != Some(target) {
+            return Err(refused());
+        }
         let entry = self.entry.as_mut().ok_or_else(refused)?;
         entry.require_covered(&self.held.entry_path)?;
-        let (target, directory, id) = guard.target_directory_data();
         crate::store::persistence::v2_genesis_activation::require_directory_name(
             target, directory, id,
         )?;
@@ -443,7 +542,10 @@ impl PreparedGovernedAddFence {
         guard: &V2TextCurrentGroupGuard<'_, '_>,
         selected: &SelectedV2TextHead,
     ) -> Result<(), AppError> {
-        self.require_covered_sdk_entry(guard, selected)?;
+        let covered = self.outcome.as_ref().is_some_and(|outcome| outcome.covered);
+        if !covered {
+            self.require_covered_sdk_entry(guard, selected)?;
+        }
         guard.require_text_control_io_quiescent()?;
         let (target, directory, id) = guard.target_directory_data();
         let outcome = self.outcome.as_mut().ok_or_else(refused)?;
@@ -453,7 +555,9 @@ impl PreparedGovernedAddFence {
             .and_then(|entry| entry.original.as_ref())
             .ok_or_else(refused)?;
         outcome.sealed.require_entry(&entry.frame)?;
-        if !outcome.covered {
+        // No writes occur on a covered retry. The final proof below still
+        // checks the original Entry, Outcome and governing parent.
+        if !covered {
             self.held.require_header_stages_absent()?;
             ensure_original(
                 &self.held.outcome_path,
@@ -542,7 +646,7 @@ fn ensure_original(
     Ok(())
 }
 
-fn fill_original(path: &Path, original: &mut OpenedTextControl) -> Result<(), AppError> {
+pub(super) fn fill_original(path: &Path, original: &mut OpenedTextControl) -> Result<(), AppError> {
     require_named(path, original)?;
     let prefix = read_matching_prefix(&mut original.file, &original.frame)?;
     require_named(path, original)?;

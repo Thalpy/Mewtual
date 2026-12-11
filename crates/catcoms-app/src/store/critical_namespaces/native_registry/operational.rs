@@ -12,14 +12,18 @@ mod cell;
 pub(super) mod data;
 mod facade;
 mod governed;
+pub(in crate::store) use governed::founder_review_intake;
 mod join_tcp;
 pub use governed::{
     NativeTextColdFounderGoverningRequest, NativeTextColdFounderGoverningRequests,
     NativeTextColdFounderJoinRequest, NativeTextColdFounderJoinRequests,
     NativeTextColdFounderMemberIngress, NativeTextColdFounderMemberReceiver,
     NativeTextColdFounderPublication, NativeTextColdFounderPublicationReceipt,
-    NativeTextColdFounderSource, NativeTextGovernedStorage, NativeTextJoinedRuntime,
-    NativeTextJoinedStorage,
+    NativeTextColdFounderSource, NativeTextFounderReviewExchange, NativeTextFounderReviewPage,
+    NativeTextFounderReviewReply, NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
+    NativeTextGovernedStorage, NativeTextJoinedRecovery, NativeTextJoinedRuntime,
+    NativeTextJoinedStorage, NativeTextRejoinDelivery, NativeTextRejoinExchange,
+    NativeTextRemovedJoinedVault,
 };
 mod history_response;
 pub use history_response::{NativeTextHistoryResponseBudget, NativeTextHistoryResponseCredit};
@@ -36,17 +40,24 @@ pub use sources::{
     NativeTextCreationRequest, NativeTextCreationSettings, NativeTextFounderDependencyProvider,
     NativeTextFounderMemberIngressPreparation, NativeTextFounderMemberPublication,
     NativeTextFounderMemberPublicationReceipt, NativeTextFounderMemberReceiver,
-    NativeTextInvitePublication, NativeTextJoinedArchivedActions, NativeTextJoinedDelivery,
+    NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
+    NativeTextInvitePublication, NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
+    NativeTextJoinedArchivedActions, NativeTextJoinedContactApprovalProof,
+    NativeTextJoinedContactConsent, NativeTextJoinedDelivery,
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyExchange,
     NativeTextJoinedDependencyProvider, NativeTextJoinedDependencyResponse,
     NativeTextJoinedExchange, NativeTextJoinedGoverningExchange, NativeTextJoinedGoverningIncoming,
-    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
-    NativeTextJoinedInstallation, NativeTextJoinedMemberFinalPreparation,
-    NativeTextJoinedMemberIngressPreparation, NativeTextJoinedMemberLedger,
-    NativeTextJoinedMemberProjection, NativeTextJoinedMemberPublication,
-    NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedMemberReceiver,
-    NativeTextJoinedMemberSaveJob, NativeTextJoinedReceivedOriginal, NativeTextJoinedReconnect,
-    NativeTextJoinedRequestPreparation, NativeTextJoinedRowSelection,
+    NativeTextJoinedGoverningPollObservation, NativeTextJoinedGoverningProvider,
+    NativeTextJoinedGoverningResponse, NativeTextJoinedHistoryExchange,
+    NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse, NativeTextJoinedInstallation,
+    NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberIngressPreparation,
+    NativeTextJoinedMemberLedger, NativeTextJoinedMemberProjection,
+    NativeTextJoinedMemberPublication, NativeTextJoinedMemberPublicationReceipt,
+    NativeTextJoinedMemberReceiver, NativeTextJoinedMemberSaveJob,
+    NativeTextJoinedReceivedOriginal, NativeTextJoinedReconnect,
+    NativeTextJoinedRequestPreparation, NativeTextJoinedReviewExchange,
+    NativeTextJoinedReviewResponse, NativeTextJoinedReviewedActions, NativeTextJoinedReviewedPage,
+    NativeTextJoinedRowSelection, NativeTextJoinedSavedContactApprovals,
     NativeTextJoinedSelectionPreparation, NativeTextMemberAdmissionFailure, NativeTextMemberBudget,
     NativeTextMemberFinalPreparation, NativeTextMemberHistoryItem, NativeTextMemberHistoryPage,
     NativeTextMemberHistoryStatus, NativeTextMemberJob, NativeTextMemberPreparation,
@@ -54,9 +65,18 @@ pub use sources::{
     NativeTextSourceCommand, NativeTextSourcePolicy, NativeTextSourcePreparation,
     NativeTextSourceRetirement, NativeTextSourceRetirementPreparation,
     NativeTextSourceRetirementRefusal, NativeTextSourceRetirementStatus, NativeTextSources,
-    NativeTextUiAddRetirement,
+    NativeTextUiAddRetirement, NativeWorkspaceFileProvider,
+};
+pub use sources::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
 };
 mod ui_state;
+#[cfg(any(windows, target_os = "linux"))]
+pub use sources::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 mod work_retirement;
 pub use work_retirement::{NativeTextWorkRetirement, NativeTextWorkRetirementPreparation};
 mod upgrade;

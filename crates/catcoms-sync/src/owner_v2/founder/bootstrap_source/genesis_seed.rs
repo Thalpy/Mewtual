@@ -30,13 +30,17 @@ mod governance;
 mod invite;
 mod ordinary_member;
 #[cfg(not(target_arch = "wasm32"))]
+mod recovered_member;
+
+#[cfg(not(target_arch = "wasm32"))]
 pub use governance::{
     PreparedV2FounderAddInstall, PreparedV2FounderGovernanceNode, PreparedV2FounderRecoveredAdd,
-    PreparedV2FounderRemoveInstall, RetiredV2FounderAddInstall, RetiredV2FounderAddNativeCustody,
-    RetiredV2FounderRemoveInstall, V2FounderAddNativeStage, V2FounderAddOutcomeData,
-    V2FounderAddPreparationRefusal, V2FounderAddRequestData, V2FounderAddSigning,
-    V2FounderGovernanceNegative, V2FounderRemoveOutcomeData, V2FounderRemoveSigning,
-    V2InstalledFounderAddData, FOUNDER_GOVERNANCE_DATA_BYTES, MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES,
+    PreparedV2FounderRemoveInstall, PreparedV2RecoveredAddInstall, RetiredV2FounderAddInstall,
+    RetiredV2FounderAddNativeCustody, RetiredV2FounderRemoveInstall, V2FounderAddNativeStage,
+    V2FounderAddOutcomeData, V2FounderAddPreparationRefusal, V2FounderAddRequestData,
+    V2FounderAddSigning, V2FounderGovernanceNegative, V2FounderRemoveOutcomeData,
+    V2FounderRemoveSigning, V2FounderReviewSignOutcome, V2InstalledFounderAddData,
+    V2RecoveredFounderAddSigning, FOUNDER_GOVERNANCE_DATA_BYTES, MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use invite::{
@@ -53,6 +57,8 @@ pub use ordinary_create::{
     MAX_CREATE_CIPHERTEXT_BYTES, MAX_CREATE_ENCRYPTED_PAYLOAD_BYTES, MAX_CREATE_ENVELOPE_BYTES,
     MAX_CREATE_PADDED_BYTES,
 };
+#[cfg(not(target_arch = "wasm32"))]
+pub use recovered_member::PreparedV2FounderRecoveredGenesis;
 
 /// Negative closed-source allowances. These cannot reserve provider/metadata/SDK memory or
 /// authenticate a source. The actual host must retain those separate fees for the node lifetime.
@@ -102,6 +108,9 @@ struct GenesisMetadata {
     _empty: ClosedEmptyInventories,
 }
 struct SeedBody {
+    // The native warm reopen admitted this exact graph. An unrelated UI's
+    // matching purpose cut cannot authorize workspace edits on its device.
+    workspace_source: Option<catcoms_rt::NativeChatSourceObservation>,
     source: BootstrapSourceId,
     context: BootstrapSourceContextData,
     genesis: codec::VerifiedGenesisData,
@@ -282,7 +291,7 @@ pub fn prepare_v2_genesis_seed_native_warm(
     ends: &mut catcoms_rt::NativeChatSdkRestoreEnds,
     negatives: [&catcoms_rt::RequestCancellation; 3],
 ) -> Result<UnboundV2GenesisSeed, SyncError> {
-    prepare_genesis_seed(
+    let mut seed = prepare_genesis_seed(
         source,
         limits,
         sdk,
@@ -292,7 +301,9 @@ pub fn prepare_v2_genesis_seed_native_warm(
             ends,
             negatives,
         },
-    )
+    )?;
+    seed.body.workspace_source = Some(original.clone());
+    Ok(seed)
 }
 
 enum GenesisSdkAccess<'a> {
@@ -425,6 +436,7 @@ fn prepare_genesis_seed(
     };
     Ok(UnboundV2GenesisSeed {
         body: Box::new(SeedBody {
+            workspace_source: None,
             source: source.id,
             context: view.context.clone(),
             genesis: source.genesis.clone(),
@@ -660,6 +672,39 @@ pub struct UnboundV2GenesisNode<T, R> {
     _parts: V2GenesisRuntimeParts<T, R>,
 }
 impl<T, R> UnboundV2GenesisNode<T, R> {
+    /// The solo founder uses the same device and original native source that
+    /// opened its genesis graph. The host independently checks its current files.
+    pub fn save_workspace_wiki(
+        &self,
+        doc: Option<&mut catcoms_replication::EncryptedDoc>,
+        edit: crate::workspace_wiki::WorkspaceEdit<'_>,
+        keys: crate::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::workspace_wiki::WikiSaveResult, SyncError> {
+        self.ordinary_member_signer_data()
+            .map_err(|_| unavailable())?;
+        let seed = &self.seed.body;
+        if !seed
+            .workspace_source
+            .as_ref()
+            .is_some_and(|original| original.same_original(keys.0))
+        {
+            return Err(unavailable());
+        }
+        edit.apply(
+            doc,
+            (
+                &seed.device,
+                &seed.group,
+                self.data().profile.id().as_bytes(),
+            ),
+            Some(&seed.metadata._file_wrap_key),
+            None,
+            None,
+            keys,
+            rng,
+        )
+    }
     /// Immutable closed genesis DATA/resource loan. Owning/mutable seed operations cannot be
     /// invoked through this reference, and no SDK, run method or owned extraction is exposed.
     /// App borrows BOTH this seed and its SAME separate resources for final post-pair checks.

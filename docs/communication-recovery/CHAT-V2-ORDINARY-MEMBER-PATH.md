@@ -177,19 +177,22 @@ then wakes the single worker for that installed row. The worker retries unchange
 interruption, polls for debt after an authenticated reopen and stops when the row retires.
 Foreground reads and saves share the row's local work permit with publication preparation
 and checkpointing. Transport submission runs after that permit is released.
-The main renderer receives an action ID notification and reads the exact live projection
-through a fresh authenticated invocation. Provisional bodies are labelled separately from
-local receipts. **Saved received messages** pages the selected joined archive after
-restart. For each of at most eight Create IDs, a separate native invocation enters the
+The main renderer receives a target invalidation and refreshes through a
+fresh authenticated invocation. A mounted row reads only the selected archive.
+An older unmounted layout can use its live projection. Provisional bodies are
+labelled separately from local receipts. **Saved received messages** pages the
+selected archive after restart. For each of at most eight Create IDs, a separate native invocation enters the
 guarded projection before returning a body. A live update in the active view retires the
 older saved body and cancels a pending archive read. The renderer labels a partial page
 when any individual original cannot be replayed. Recovery beyond the live worker's
 bounded direct dependency window remains open.
 The native row serializes live application, archive selection and body publication.
-A failed archive write for a live mutation holds that target out of archive replies
-for the installed row. The mounted Store can resume the held WAL before replay.
-An exact selected retry clears its entry. A fresh archive projection can also clear
-it when its authenticated target action set contains that exact mutation. This
+A failed archive write holds that target out of archive replies for the
+installed row. The mounted Store can resume the held WAL before replay.
+The current row can invalidate the target while the write is unresolved.
+A background point read retires only the exact attempted selection after
+proof of durable selection or clean absence. A founder projection can also
+clear a selected entry when its authenticated target set includes it. The
 bounded in-session state stays with the row through receiver reattachment.
 Durable protection after unsettled mutations and a process or vault restart
 still needs a selected negative record.
@@ -245,6 +248,106 @@ Removal changes active view, never deletes the audit. Unproven late removed acti
 Held pending the separately authorized moderation path; ordinary concurrent edits resolve
 automatically without a user repair prompt.
 
+In **Chat history → Held posts**, the founder can select a removal and
+paste the current contact code from an already connected member. The app
+checks that member for eligible posts from the removed admission and
+refreshes the held list. Checking a device leaves any moderation
+decision for the founder to make separately.
+
+## Discovering missed originals from a joined member
+
+An explicitly approved joined contact can answer a connected request for one
+page of its own durable outbox. Both sides require the signed contact's
+Admission in the current selected prefix and the original transport lease.
+The signed contact is cached for that mounted row. Contact discovery and
+approval persistence are separate work.
+
+The page uses the bounded native dependency lane with separate request and
+reply tags and key domains. The MLS exporter binds the group, Profile,
+governing Header, epoch and channel. The request also binds the ordered
+transport peers. A reply is sealed to the exact request ciphertext. Older
+peers can still serve exact-ID dependency requests and decline discovery.
+
+A page scans at most eight consecutive provider-local outbox ordinals.
+Its first reply freezes the exclusive end. The requester derives the next
+position from the window, including when all IDs in it were filtered out.
+Appends appear in a later sweep. The provider releases IDs only for the
+requested channel and its current Admission, including submitted originals
+and ordinary edits and deletions. Held records stay local. An approved peer
+can observe the size of the scanned ordinal range. Page gaps and the end of
+a sweep describe this provider's response only.
+
+The service reads only an already installed clean owner under its paid
+history reservation. It checks the selected head before and after the read.
+Busy, missing and uncertain owners refuse. The remote request leaves
+initialization, reopening and WAL recovery to local work.
+
+Each offered ID is fetched separately over the original lease and verified
+against the current Core Admission and its signed dependencies. A bounded
+staging ledger can rehydrate required originals from the selected local
+archive, validate an action and cover its archive write. Advance past a page
+only after its offered entries have durable results or explicitly retained
+retry work. A failed archive write or unavailable ancestor leaves recovery
+pending. An archived action can change the projection only through a fresh
+guarded read.
+
+The desktop runs one recovery worker per original joined row. It rotates
+through approved contacts and attempts at most one page or original in a
+turn. A slice yields after four pages and retains the exact earlier cursor.
+An unavailable original keeps a rescan due while other originals and
+contacts can still progress. A failed connection, retired admission or
+replaced approval discards its old page. Each parked page retains bounded
+metadata and the original approval and lease. Parking a page releases its
+wire reservation and native invocation. Disk work holds the
+original row permit, which is released before waiting on the network.
+
+Each staged original keeps its verified ledger and exact unfinished ancestor
+traversal across local batches. One row parks at most one active paid original
+with its original reply and staging charges. Preparing and receiving an
+exact original has one 15-second entry deadline. After timely receipt,
+local replay has a separate fixed 15-second window from receipt. An active
+ancestor walk caps both windows at its original deadline. Work already
+admitted can finish.
+Other peer sweeps resume when that original settles or expires. The worker
+releases the row permit between batches and
+rechecks the original connection, approval and governing selection whenever
+it resumes. It considers up to eight ancestors per turn and 128 exact
+lookups in total. A selected archive entry can settle work without another
+fetch. A new original settles work after the archive returns its exact
+selection. Writes reserve
+one of eight exact action/target slots before touching the archive. A failed
+write postpones that target while the local row rechecks its exact selector,
+including after the original connection ends. A staged live mutation supplies
+dependency knowledge without publishing a new body before archive selection.
+On authenticated absence the attempted write releases its slot. An approved
+author's next history sweep can retry it. Joined message reads use the
+guarded archive when mounted. Only unmounted layouts can read from the
+hot ledger. IPC output retains the row permit until publication, and the renderer
+invalidates older in-flight bodies. Normal conversation navigation and full
+invalidation request one guarded received-history page after active chat work
+finishes. One physical page read remains in flight across view changes.
+A Busy body leaves the cursor unchanged while earlier confirmed deletions
+in that page still retire their live copies.
+
+The worker scans one approved author's outbox at a time. It can resume a
+paused slice on the same lease and safely starts again after a restart.
+The semantic ledger still limits this traversal to 64 actions and 1 MiB.
+An absent local ancestor or a chain beyond the stage's capacity defers that
+action. Persisted frontiers, retry without a reachable author and bounded
+target lookup remain open. Before selecting a new joined archive original,
+the writer checks its complete ancestry against the exact signed originals
+and Admissions in the verified ledger. It follows the same archive-first
+order as cold replay and requires the mutation's Create in the shared
+archive. An older selected record that still depends on a missing original
+waits at that boundary. New descendants can select once the missing ancestor
+is available.
+
+Final selection checks up to 63 unique local ancestors, one paid record
+at a time. This checks per-original dependency closure. Rendering all
+revisions of a message still uses the existing bounded projection work.
+Archive relaying and scale tests are pending.
+Chat V2 remains disabled.
+
 ## Resource and acceptance gates
 
 Reuse the general cold Action chunk codec and private-page crypto/native hold/barrier
@@ -264,3 +367,76 @@ reordered dependencies/duplicates; transport epoch changes; A1/A2 isolation; bou
 and memory pressure; original File/session/payment destruction; real 20/50-member bubbles,
 restart and native dispatch. Complete root/native/frontend and adversarial review remain
 mandatory. Two-device physical acceptance is unavailable on the current single desktop.
+### Fetching a known original from a joined archive holder
+
+A joined member can request one exact ActionId from another joined member's
+selected archive. Both sides must have approved the other's signed contact
+under the selected governing state, and the request uses the existing
+authenticated connection. The reply uses a separate request and key domain,
+bound to that exact request, channel, governing Header and current MLS epoch.
+The archive holder reads the selected record without finishing an in-flight
+save or a cold recovery write. Both sides check that the original author's
+Admission is still open and matches the original signature and delegation.
+The author can be offline. The reply carries the original signed bytes and
+Admission, so the holder never becomes the author.
+
+The receiver still verifies ancestry and selects the archive record through
+the same path as a directly fetched original. A missing reply only describes
+this exchange. The original own-outbox request still serves the provider's
+own saved originals. Relay of proven historical actions from removed authors
+remains open.
+
+### Discovering unknown originals at a joined archive holder
+
+The desktop rotates own-outbox and archive discovery among approved contacts.
+Each holder builds an index from selected archive files locally. One bounded
+initial directory inventory is followed by at most eight exact bundle reads
+per local work turn. Successful selected writes extend the index. A remote
+request uses the clean index and a bounded set of exact reads. It cannot
+finish a pending archive write or start the index build. An unreadable
+original is preserved for local retry and does not stop offers of intact
+records. A pending WAL or replaced archive directory refuses the whole page.
+
+A sweep uses a sorted snapshot of eligible IDs. Each page offers up to
+eight IDs for an exact fetch and can carry an opaque continuation. The
+holder keeps at most one paid sweep per approved peer. It pins the original
+peer connection incarnation, contact approval, channel and governing scope. An unchanged
+continuation can be retried after a lost reply. A new governing scope or
+complete disconnect followed by reconnect requires a new sweep. Overlapping
+physical connections can share one authenticated peer incarnation. An inactive
+sweep can expire.
+
+The holder checks each offered original's still-open Admission and signed
+delegation against the selected prefix. Its continuation carries no raw
+archive offset or filtered ID. A fetched signed original can reference
+earlier actions. A verified exact local miss can trigger a parent fetch
+before the next page. The recipient keeps the original page and its
+approval and connection, drops the child's staging ledger, and asks for
+only that missing ActionId. The parent must be selected locally before
+the recipient retries the child's exact signed bytes and Admission.
+An authenticated empty archive reply permits one own-outbox lookup under
+the holder's author Admission. The worker allows eight nested parents and
+24 attempts across a 45-second chain. A refusal or exhausted chain
+defers that item while other pages and peers progress.
+
+The native worker gives authenticated pages already in hand up to two
+contested exact turns before the oldest due discovery or continuation.
+Own-outbox and archive entries share the same order. An authenticated reply
+starts its first bounded local replay slice promptly, while later slices
+and idle work yield at the regular rates. Peer turns keep their existing
+500 ms start-to-start spacing and the same per-request, replay and ancestry deadlines.
+One inventory exchange can overlap one exact exchange. They use separate
+single-slot native transport allowances and the same authenticated request
+protocol. A local timeout leaves the original driver allowance
+with its own request until the driver finishes. A paid inventory reply waits
+for the original local row under the bounded replay window, so an exact
+write's local permit does not trigger a duplicate network request.
+
+Automatic discovery requires reciprocal approved contacts on the installed
+rows. **Remember this contact** saves that approval for this device. A
+restored row rebuilds it from the exact registered Profile, current Header,
+epoch, and member Admission. It dials a saved numeric address only when an
+earlier outbound connection to that address authenticated the expected peer.
+A passive saved contact can be approved once that peer connects. Forgetting
+saved contacts closes the restored approvals and retires pending reconnects.
+The existing archive limits and original author requirements still apply.

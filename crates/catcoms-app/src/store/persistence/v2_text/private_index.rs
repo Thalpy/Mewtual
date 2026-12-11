@@ -1,4 +1,4 @@
-//! Separate token/publication index DATA codecs and bounded COW geometry.
+//! Private text point-index DATA codecs and bounded COW geometry.
 //!
 //! Cid is a caller expectation, never source/Current/acceptance authority. These domains
 //! are NOT accepted-index scopes and introduce no synthetic Admission. Actual selected O,
@@ -15,23 +15,56 @@ use catcoms_storage::private_chat_page::PrivateChatPageId;
 use catcoms_wire::{Decoder, Encoder};
 use zeroize::Zeroizing;
 
+mod cow;
 mod path;
+mod review;
+mod review_approval;
+mod review_receiver;
 mod rewrite;
+mod shared_archive;
+mod shared_archive_range;
 pub(in crate::store) use path::{
-    PrivateIndexPathData, PRIVATE_INDEX_BOUNDARY_OPEN_BYTES, PRIVATE_INDEX_PATH_METADATA_BYTES,
+    PrivateIndexPathData, PrivateIndexSuccessorData, PRIVATE_INDEX_BOUNDARY_OPEN_BYTES,
+    PRIVATE_INDEX_PATH_METADATA_BYTES,
 };
+pub(in crate::store) use review::ReviewIndexValueData;
+pub(in crate::store) use review_approval::ApprovedReviewIndexValueData;
+pub(in crate::store) use review_receiver::ReceivedReviewIndexValueData;
 pub(in crate::store) use rewrite::{
     rewrite_private_branch_data, rewrite_private_leaf_data, PrivateIndexRewriteData,
     PRIVATE_INDEX_REWRITE_METADATA_BYTES, PRIVATE_INDEX_REWRITE_TEMPORARY_BYTES,
 };
+pub(in crate::store) use shared_archive::SharedArchiveIndexValueData;
+pub(in crate::store) use shared_archive_range::SharedArchiveDirectoryValueData;
 
 const TOKEN_DOMAIN: &[u8] = b"catcoms/private-chat-text-token-index/v1\0";
 const PUBLICATION_DOMAIN: &[u8] = b"catcoms/private-chat-text-publication-index/v1\0";
+const REVIEW_INTENT_DOMAIN: &[u8] = b"catcoms/private-chat-review-intent-index/v1\0";
+const REVIEW_CASE_DOMAIN: &[u8] = b"catcoms/private-chat-review-case-index/v1\0";
+const RECEIVED_REVIEW_ORDINAL_DOMAIN: &[u8] =
+    b"catcoms/private-chat-received-review-ordinal-index/v1\0";
+const RECEIVED_REVIEW_CASE_DOMAIN: &[u8] = b"catcoms/private-chat-received-review-case-index/v1\0";
+const APPROVED_REVIEW_ACTION_DOMAIN: &[u8] =
+    b"catcoms/private-chat-reviewed-original-action-index/v1\0";
+const SHARED_ARCHIVE_ACTION_DOMAIN: &[u8] =
+    b"catcoms/private-chat-shared-archive-action-index/v1\0";
+const SHARED_ARCHIVE_TARGET_DIRECTORY_DOMAIN: &[u8] =
+    b"catcoms/private-chat-shared-archive-target-directory/v2\0";
+const SHARED_ARCHIVE_TARGET_BUCKET_DOMAIN: &[u8] =
+    b"catcoms/private-chat-shared-archive-target-bucket/v2\0";
+const SHARED_ARCHIVE_ADMISSION_DIRECTORY_DOMAIN: &[u8] =
+    b"catcoms/private-chat-shared-archive-admission-directory/v2\0";
+const SHARED_ARCHIVE_ADMISSION_BUCKET_DOMAIN: &[u8] =
+    b"catcoms/private-chat-shared-archive-admission-bucket/v2\0";
 const VERSION: u16 = 1;
 const BRANCH_ROW_BYTES: usize = 80;
 const MAX_VALUE_BYTES: usize = 384;
 const TOKEN_HEADER_BYTES: usize = 180;
 const PUBLICATION_HEADER_BYTES: usize = 186;
+const REVIEW_INTENT_HEADER_BYTES: usize =
+    TOKEN_HEADER_BYTES - TOKEN_DOMAIN.len() + REVIEW_INTENT_DOMAIN.len();
+const REVIEW_CASE_HEADER_BYTES: usize =
+    TOKEN_HEADER_BYTES - TOKEN_DOMAIN.len() + REVIEW_CASE_DOMAIN.len();
 const _: () = assert!(
     4 + TOKEN_DOMAIN.len() + 2 + 36 + 1 + 1 + 1 + 2 + 16 + 36 + 36 + 4 == TOKEN_HEADER_BYTES
 );
@@ -45,6 +78,14 @@ const _: () = assert!(
     PUBLICATION_HEADER_BYTES + MAX_LEAF_ROWS * (34 + MAX_VALUE_BYTES) <= MAX_INDEX_NODE_BYTES
 );
 const _: () = assert!(MAX_INDEX_NODE_BYTES == 16384 && MAX_INDEX_FRAME_BYTES == 16470);
+const SHARED_ARCHIVE_HEADER_BYTES: usize =
+    TOKEN_HEADER_BYTES - TOKEN_DOMAIN.len() + SHARED_ARCHIVE_ACTION_DOMAIN.len();
+const _: () = assert!(
+    SHARED_ARCHIVE_HEADER_BYTES + MAX_BRANCH_ROWS * BRANCH_ROW_BYTES <= MAX_INDEX_NODE_BYTES
+);
+const _: () = assert!(
+    SHARED_ARCHIVE_HEADER_BYTES + MAX_LEAF_ROWS * (34 + MAX_VALUE_BYTES) <= MAX_INDEX_NODE_BYTES
+);
 
 /// Fixed nonallocating refusal: untrusted lengths/prefixes cannot select a diagnostic size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,24 +102,66 @@ type Result<T> = std::result::Result<T, PrivateIndexError>;
 pub(in crate::store) enum PrivateIndexKindData {
     Token,
     Publication,
+    ReviewIntent,
+    ReviewCase,
+    ReviewReceivedOrdinal,
+    ReviewReceivedCase,
+    ReviewApprovedAction,
+    SharedArchiveAction,
+    SharedArchiveTargetDirectory,
+    SharedArchiveTargetBucket,
+    SharedArchiveAdmissionDirectory,
+    SharedArchiveAdmissionBucket,
 }
 impl PrivateIndexKindData {
     fn domain(self) -> &'static [u8] {
         match self {
             Self::Token => TOKEN_DOMAIN,
             Self::Publication => PUBLICATION_DOMAIN,
+            Self::ReviewIntent => REVIEW_INTENT_DOMAIN,
+            Self::ReviewCase => REVIEW_CASE_DOMAIN,
+            Self::ReviewReceivedOrdinal => RECEIVED_REVIEW_ORDINAL_DOMAIN,
+            Self::ReviewReceivedCase => RECEIVED_REVIEW_CASE_DOMAIN,
+            Self::ReviewApprovedAction => APPROVED_REVIEW_ACTION_DOMAIN,
+            Self::SharedArchiveAction => SHARED_ARCHIVE_ACTION_DOMAIN,
+            Self::SharedArchiveTargetDirectory => SHARED_ARCHIVE_TARGET_DIRECTORY_DOMAIN,
+            Self::SharedArchiveTargetBucket => SHARED_ARCHIVE_TARGET_BUCKET_DOMAIN,
+            Self::SharedArchiveAdmissionDirectory => SHARED_ARCHIVE_ADMISSION_DIRECTORY_DOMAIN,
+            Self::SharedArchiveAdmissionBucket => SHARED_ARCHIVE_ADMISSION_BUCKET_DOMAIN,
         }
     }
     fn code(self) -> u8 {
         match self {
             Self::Token => 1,
             Self::Publication => 2,
+            Self::ReviewIntent => 3,
+            Self::ReviewCase => 4,
+            Self::ReviewReceivedOrdinal => 5,
+            Self::ReviewReceivedCase => 6,
+            Self::ReviewApprovedAction => 7,
+            Self::SharedArchiveAction => 8,
+            Self::SharedArchiveTargetDirectory => 9,
+            Self::SharedArchiveTargetBucket => 10,
+            Self::SharedArchiveAdmissionDirectory => 11,
+            Self::SharedArchiveAdmissionBucket => 12,
         }
     }
     fn header_bytes(self) -> usize {
         match self {
             Self::Token => TOKEN_HEADER_BYTES,
             Self::Publication => PUBLICATION_HEADER_BYTES,
+            Self::ReviewIntent => REVIEW_INTENT_HEADER_BYTES,
+            Self::ReviewCase => REVIEW_CASE_HEADER_BYTES,
+            Self::ReviewReceivedOrdinal
+            | Self::ReviewReceivedCase
+            | Self::ReviewApprovedAction
+            | Self::SharedArchiveAction
+            | Self::SharedArchiveTargetDirectory
+            | Self::SharedArchiveTargetBucket
+            | Self::SharedArchiveAdmissionDirectory
+            | Self::SharedArchiveAdmissionBucket => {
+                TOKEN_HEADER_BYTES - TOKEN_DOMAIN.len() + self.domain().len()
+            }
         }
     }
 }
@@ -95,6 +178,11 @@ pub(in crate::store) struct PrivateIndexContextData {
 pub(in crate::store) enum PrivateIndexValueData {
     Token(TokenValueData),
     Publication(PublicationValueData),
+    Review(ReviewIndexValueData),
+    ReceivedReview(ReceivedReviewIndexValueData),
+    ApprovedReview(ApprovedReviewIndexValueData),
+    SharedArchive(SharedArchiveIndexValueData),
+    SharedArchiveDirectory(SharedArchiveDirectoryValueData),
 }
 impl PrivateIndexValueData {
     fn check_key(self, context: PrivateIndexContextData, key: [u8; 32]) -> Result<()> {
@@ -117,6 +205,29 @@ impl PrivateIndexValueData {
                     .map_err(|_| PrivateIndexError::Context)?;
                 Ok(())
             }
+            (
+                PrivateIndexKindData::ReviewIntent | PrivateIndexKindData::ReviewCase,
+                Self::Review(value),
+            ) => value.require_key(context, key),
+            (
+                PrivateIndexKindData::ReviewReceivedOrdinal
+                | PrivateIndexKindData::ReviewReceivedCase,
+                Self::ReceivedReview(value),
+            ) => value.require_key(context, key),
+            (PrivateIndexKindData::ReviewApprovedAction, Self::ApprovedReview(value)) => {
+                value.require_key(context, key)
+            }
+            (
+                PrivateIndexKindData::SharedArchiveAction
+                | PrivateIndexKindData::SharedArchiveTargetBucket
+                | PrivateIndexKindData::SharedArchiveAdmissionBucket,
+                Self::SharedArchive(value),
+            ) => value.require_key(context, key),
+            (
+                PrivateIndexKindData::SharedArchiveTargetDirectory
+                | PrivateIndexKindData::SharedArchiveAdmissionDirectory,
+                Self::SharedArchiveDirectory(value),
+            ) => value.require_key(context, key),
             _ => Err(PrivateIndexError::Context),
         }
     }
@@ -128,6 +239,25 @@ impl PrivateIndexValueData {
             PrivateIndexKindData::Publication => Self::Publication(
                 PublicationValueData::decode_data(raw).map_err(|_| PrivateIndexError::Malformed)?,
             ),
+            PrivateIndexKindData::ReviewIntent | PrivateIndexKindData::ReviewCase => {
+                Self::Review(ReviewIndexValueData::decode(raw)?)
+            }
+            PrivateIndexKindData::ReviewReceivedOrdinal
+            | PrivateIndexKindData::ReviewReceivedCase => {
+                Self::ReceivedReview(ReceivedReviewIndexValueData::decode(raw)?)
+            }
+            PrivateIndexKindData::ReviewApprovedAction => {
+                Self::ApprovedReview(ApprovedReviewIndexValueData::decode(raw)?)
+            }
+            PrivateIndexKindData::SharedArchiveAction
+            | PrivateIndexKindData::SharedArchiveTargetBucket
+            | PrivateIndexKindData::SharedArchiveAdmissionBucket => {
+                Self::SharedArchive(SharedArchiveIndexValueData::decode(raw)?)
+            }
+            PrivateIndexKindData::SharedArchiveTargetDirectory
+            | PrivateIndexKindData::SharedArchiveAdmissionDirectory => {
+                Self::SharedArchiveDirectory(SharedArchiveDirectoryValueData::decode(raw)?)
+            }
         };
         value.check_key(context, key)?;
         Ok(value)
@@ -137,6 +267,11 @@ impl PrivateIndexValueData {
         let raw = match self {
             Self::Token(value) => value.encode_data(),
             Self::Publication(value) => value.encode_data(),
+            Self::Review(value) => return value.encode(),
+            Self::ReceivedReview(value) => return value.encode(),
+            Self::ApprovedReview(value) => return value.encode(),
+            Self::SharedArchive(value) => return value.encode(),
+            Self::SharedArchiveDirectory(value) => return value.encode(),
         }
         .map_err(|_| PrivateIndexError::Malformed)?;
         if raw.is_empty() || raw.len() > MAX_VALUE_BYTES {
@@ -402,13 +537,6 @@ pub(in crate::store) fn encode_private_leaf_data(
     PrivateIndexNodeFrame::decode(&raw, context, placement)?;
     Ok(raw)
 }
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Retained tested branch codec reference; operational branch rewriting is unwired"
-    )
-)]
 pub(in crate::store) fn encode_private_branch_data(
     context: PrivateIndexContextData,
     children: &[PrivateIndexChildRefData],

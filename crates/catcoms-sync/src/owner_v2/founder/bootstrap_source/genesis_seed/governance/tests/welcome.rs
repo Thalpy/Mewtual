@@ -7,6 +7,162 @@ async fn v2_join_request_and_welcome_complete_with_actual_add() {
     complete_original_welcome(false).await;
 }
 
+#[test]
+fn native_rejoin_request_uses_only_the_original_signer_and_a_fresh_package() {
+    use crate::{
+        DirectJoinLimits, NativeV2JoinKeyEntry, NativeV2RejoinFailure, PreparedV2JoinRequest,
+        RecoveredV2PendingJoinSource, SealedV2PendingJoinSource, V2JoinRequestPacketData,
+    };
+    use rand_core::SeedableRng;
+    let (node, _reservation, _opened, _fee) = prepared_node(0x5e31);
+    let mut origin = Some(node);
+    let mut governed = None;
+    UnboundV2GenesisNode::prepare_governance_into_data(&mut origin, &mut governed).unwrap();
+    let node = governed.take().unwrap();
+    let a1_invite = Request::new(&node, 75).invite;
+    let a2_invite = Request::new(&node, 78).invite;
+    let limits = DirectJoinLimits::new(RAW, RAW, 256 * 1024).unwrap();
+    let mut a1 = PreparedV2JoinRequest::prepare(
+        MlsDevice::generate().unwrap(),
+        &a1_invite.spec_data().anchor,
+        &a1_invite,
+        [76; 32],
+        NOW,
+        limits,
+    )
+    .unwrap();
+    let a1_wire = a1.request_bytes_data().to_vec();
+    let a1_packet = V2JoinRequestPacketData::decode(&a1_wire).unwrap();
+    let a1_request = a1_packet.founder_add_data().request.spec_data();
+    let context = crate::V2PendingJoinContextData {
+        vault: [101; 32],
+        root: [102; 32],
+        original_pending: [103; 32],
+        pin: [104; 32],
+    };
+    let vault_key = [105; 32];
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(106);
+    let sealed = a1
+        .seal_pending_source(&vault_key, context, &mut rng)
+        .unwrap();
+    let (nonce, ciphertext) = sealed.encrypted_parts();
+    let saved = SealedV2PendingJoinSource::from_encrypted_parts(*nonce, ciphertext).unwrap();
+    let previous_remove = (
+        OwnerHeaderId::from_bytes([79; 32]),
+        OwnerFactId::from_bytes([80; 32]),
+        2,
+    );
+    let input = |invite, token| crate::NativeV2RejoinInputs {
+        previous_invite: &a1_invite,
+        previous_context: context,
+        previous_request: &a1_wire,
+        previous_signer: a1_request.joiner,
+        previous_remove,
+        invite,
+        token,
+        now_ms: NOW,
+        limits,
+    };
+    let mut native = Native::new();
+    let original = native.source.observe();
+    let mut cut = native.cut(NativeChatKeyPurpose::JoinerDevice);
+    let mut ends = catcoms_rt::NativeChatKeyEnds::new();
+    assert!(saved
+        .prepare_native_rejoin(
+            &vault_key,
+            input(&a1_invite, [79; 32]),
+            NativeV2JoinKeyEntry::new(&original, &mut cut, &mut ends),
+        )
+        .is_err());
+    assert!(saved
+        .prepare_native_rejoin(
+            &vault_key,
+            input(&a2_invite, [76; 32]),
+            NativeV2JoinKeyEntry::new(&original, &mut cut, &mut ends),
+        )
+        .is_err());
+    native.generation.store(8, SeqCst);
+    assert!(matches!(
+        saved.prepare_native_rejoin_classified(
+            &vault_key,
+            input(&a2_invite, [79; 32]),
+            NativeV2JoinKeyEntry::new(&original, &mut cut, &mut ends),
+            || true,
+        ),
+        Err(NativeV2RejoinFailure::BeforeDeviceEntry(_))
+    ));
+    native.reauthenticate();
+    let mut cancelled = native.cut(NativeChatKeyPurpose::JoinerDevice);
+    let mut cancelled_ends = catcoms_rt::NativeChatKeyEnds::new();
+    assert!(matches!(
+        saved.prepare_native_rejoin_classified(
+            &vault_key,
+            input(&a2_invite, [79; 32]),
+            NativeV2JoinKeyEntry::new(&original, &mut cancelled, &mut cancelled_ends),
+            || false,
+        ),
+        Err(NativeV2RejoinFailure::BeforeDeviceEntry(_))
+    ));
+    assert!(
+        !cancelled_ends.holds_admitted_purpose_data(&original, NativeChatKeyPurpose::JoinerDevice)
+    );
+    let mut failing = native.cut(NativeChatKeyPurpose::JoinerDevice);
+    let mut failed_ends = catcoms_rt::NativeChatKeyEnds::new();
+    assert!(matches!(
+        saved.prepare_native_rejoin_classified(
+            &[200; 32],
+            input(&a2_invite, [79; 32]),
+            NativeV2JoinKeyEntry::new(&original, &mut failing, &mut failed_ends),
+            || true,
+        ),
+        Err(NativeV2RejoinFailure::AfterDeviceEntry(_))
+    ));
+    let mut cut = native.cut(NativeChatKeyPurpose::JoinerDevice);
+    let mut a2 = saved
+        .prepare_native_rejoin(
+            &vault_key,
+            input(&a2_invite, [79; 32]),
+            NativeV2JoinKeyEntry::new(&original, &mut cut, &mut ends),
+        )
+        .unwrap();
+    a2.validate_retained_package_data().unwrap();
+    let a2_packet = V2JoinRequestPacketData::decode(a2.request_bytes_data()).unwrap();
+    let a2_request = a2_packet.founder_add_data().request.spec_data();
+    assert_eq!(a2_request.joiner, a1_request.joiner);
+    assert_ne!(
+        a2_request.key_package_reference,
+        a1_request.key_package_reference
+    );
+    assert_ne!(a2_request.request_token, a1_request.request_token);
+    assert_eq!(saved.encrypted_parts().1, ciphertext);
+
+    let a2_context = crate::V2PendingJoinContextData {
+        original_pending: [107; 32],
+        ..context
+    };
+    assert_eq!(a2.rejoin_remove_data(), Some(previous_remove));
+    let sealed_rejoin = a2
+        .seal_pending_source(&vault_key, a2_context, &mut rng)
+        .unwrap();
+    assert!(RecoveredV2PendingJoinSource::open(
+        sealed_rejoin,
+        &vault_key,
+        context,
+        &a2_invite,
+        limits,
+    )
+    .is_err());
+    let restarted = RecoveredV2PendingJoinSource::open(
+        sealed_rejoin,
+        &vault_key,
+        a2_context,
+        &a2_invite,
+        limits,
+    )
+    .unwrap();
+    assert_eq!(restarted.rejoin_remove_data(), Some(previous_remove));
+}
+
 #[tokio::test]
 async fn native_joiner_welcome_requires_the_original_device_source_and_sdk_cut() {
     complete_original_welcome(true).await;
@@ -276,8 +432,11 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     let pending =
         RecoveredV2PendingJoinSource::open(source, &keys, context, &fixture.invite, join_limits)
             .unwrap();
-    let wire = joiner.request_bytes_data().to_vec();
-    let request = V2JoinRequestPacketData::decode(&wire).unwrap();
+    let (nonce, ciphertext) = source.encrypted_parts();
+    let previous_source =
+        crate::SealedV2PendingJoinSource::from_encrypted_parts(*nonce, ciphertext).unwrap();
+    let previous_request = joiner.request_bytes_data().to_vec();
+    let request = V2JoinRequestPacketData::decode(&previous_request).unwrap();
     let request = request.founder_add_data();
     let genesis = node.genesis_data();
     let stale = catcoms_replication::chat::owner_state::transition::ReplayMath::from_genesis(
@@ -304,15 +463,19 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     node.materialize_welcome_data().unwrap();
     let header = node.signed_admission_data().unwrap();
     let (admission, output) = node.unsigned_admission_data().unwrap();
-    let encoded = V2GoverningJoinPrefixData::encode(
-        first,
-        &[V2GoverningJoinStepData {
-            header,
-            image: output.image_data(),
-            body: ReplayBody::Admission(admission),
-        }],
+    let later_step = || V2GoverningJoinStepData {
+        header,
+        image: output.image_data(),
+        body: ReplayBody::Admission(admission),
+    };
+    V2GoverningJoinPrefixData::validate_encoding(first, &[later_step()]).unwrap();
+    assert!(V2GoverningJoinPrefixData::validate_encoding(first, &[]).is_err());
+    assert!(V2GoverningJoinPrefixData::validate_encoding(
+        &first[..first.len() - 1],
+        &[later_step()]
     )
-    .unwrap();
+    .is_err());
+    let encoded = V2GoverningJoinPrefixData::encode(first, &[later_step()]).unwrap();
     let result = node.completed_add_data().unwrap();
     let remove_admission = admission.id();
     let removed_id = admission.admission_id();
@@ -499,8 +662,35 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     )
     .unwrap();
     assert_eq!(reopened.fingerprint_data(), expected);
+    drop(reopened);
+    let restore_steps = |selected, steps, expected| {
+        PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+            original,
+            expected,
+            selected,
+            steps,
+            result.secret_snapshot_data(),
+            payment(),
+        )
+    };
+    let selected = Some(admission.admission_id());
+    let steps = || [only_first.add_step_for_tests(), later_step()].into_iter();
+    let reopened = restore_steps(selected, steps(), expected).unwrap();
+    assert_eq!(reopened.fingerprint_data(), expected);
+    drop(reopened);
+    assert!(restore_steps(None, steps(), expected).is_err());
+    assert!(restore_steps(
+        selected,
+        [later_step(), only_first.add_step_for_tests()].into_iter(),
+        expected,
+    )
+    .is_err());
     let mut wrong = expected;
     wrong.authenticator[0] ^= 1;
+    assert!(restore_steps(selected, steps(), wrong).is_err());
+    let mut wrong_head = expected;
+    wrong_head.header = header.spec().parent;
+    assert!(restore_steps(selected, steps(), wrong_head).is_err());
     assert!(
         PreparedV2FounderRecoveredAdd::restore_from_governing_prefix(
             original,
@@ -823,6 +1013,11 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     assert_eq!(node.raw_removal_signature_data(), Some(&raw));
     let header = node.materialize_signed_removal_data().unwrap().clone();
     let removal = node.removal_outcome_data().unwrap();
+    let selected_remove_record = (
+        header.clone(),
+        removal.unsigned.body_data().clone(),
+        removal.unsigned.image_data().to_vec(),
+    );
     let old = recovered.selected_join_data().unwrap();
     let old_publication = recovered
         .observe_member_publication(foreign_prefix)
@@ -906,7 +1101,7 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
         payment(),
     )
     .is_err());
-    let restored = PreparedV2FounderRecoveredAdd::restore_selected_removal(
+    let mut restored = PreparedV2FounderRecoveredAdd::restore_selected_removal(
         original,
         selected_remove,
         &mixed,
@@ -915,6 +1110,42 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     )
     .unwrap();
     assert_eq!(restored.fingerprint_data(), selected_remove);
+    let steps = || {
+        [
+            only_first.add_step_for_tests(),
+            V2GoverningJoinStepData {
+                header: &retained_later.0,
+                body: ReplayBody::Admission(&retained_later.1),
+                image: &retained_later.2,
+            },
+            V2GoverningJoinStepData {
+                header: &header,
+                body: ReplayBody::Removal(removal.unsigned.body_data()),
+                image: removal.unsigned.image_data(),
+            },
+        ]
+        .into_iter()
+    };
+    let streamed = PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+        original,
+        selected_remove,
+        None,
+        steps(),
+        snapshot,
+        payment(),
+    )
+    .unwrap();
+    assert_eq!(streamed.fingerprint_data(), restored.fingerprint_data());
+    drop(streamed);
+    assert!(PreparedV2FounderRecoveredAdd::restore_from_governing_steps(
+        original,
+        selected_remove,
+        None,
+        steps().take(2),
+        snapshot,
+        payment(),
+    )
+    .is_err());
     assert_eq!(candidate.as_ref().unwrap().selected_epoch_data(), epoch);
     let selected = V2HostSelectionExpectation::from_trusted_host(header.id(), header.spec().state);
     assert!(recovered
@@ -928,7 +1159,7 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     let retired = recovered
         .install_host_selected_membership(foreign_prefix, &mut candidate, &selected, epoch)
         .unwrap();
-    assert!(retired.frozen_admission_data().is_some());
+    assert_eq!(foreign_prefix.retired_history_data().len(), 1);
     assert!(candidate.is_none());
     assert!(!old_publication.is_current_cached());
     assert_eq!(
@@ -964,12 +1195,21 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
         evicted_original
     );
     assert!(evicted_publication.is_current_cached());
+    assert_eq!(
+        evicted_publication
+            .with_workspace_publication(|| "original row")
+            .unwrap(),
+        "original row"
+    );
     let mut retired_own = installed_warm
         .install_host_selected_eviction(&mut warm, &mut eviction, &selected, removed)
         .unwrap();
     assert!(eviction.is_none());
     assert!(retired_own.take_close_completion().unwrap().try_complete());
     assert!(retired_own.take_frozen_admission().is_some());
+    assert!(evicted_publication
+        .with_workspace_publication(|| panic!("a retired Wiki read reached the window"))
+        .is_err());
     assert!(!evicted_publication.is_current_cached());
     assert!(installed_warm.selected_join_data().is_err());
     assert!(installed_warm
@@ -1004,12 +1244,369 @@ fn complete_second_governing_welcome<T: catcoms_rt::MeshTransport, R: catcoms_rt
     assert!(retired.take_frozen_data().is_some());
     drop(retired);
     assert_eq!(node.installed_add_data(), Some(fingerprint));
+    installed_warm.assert_removed_member_cannot_read_workspace_wiki(
+        &warm,
+        (&node.node.seed.body.group, &node.node.seed.body.device),
+    );
+    restored.bind_selected_member(verifier).unwrap();
+    let mut next_invite = Request::new(node, 97);
+    let expiry = now + 60_000;
+    next_invite.change_invite(node, |spec| spec.expires_at_ms = expiry);
+    let rejoining = Native::new();
+    let rejoining_source = rejoining.source.observe();
+    let mut device_cut = rejoining.cut(NativeChatKeyPurpose::JoinerDevice);
+    let mut device_ends = catcoms_rt::NativeChatKeyEnds::new();
+    let mut next_join = previous_source
+        .prepare_native_rejoin(
+            &keys,
+            crate::NativeV2RejoinInputs {
+                previous_invite: &fixture.invite,
+                previous_context: context,
+                previous_request: &previous_request,
+                previous_signer: retained_later.1.spec().subject,
+                previous_remove: (fingerprint.header, removed_id, fingerprint.epoch),
+                invite: &next_invite.invite,
+                token: [98; 32],
+                now_ms: now,
+                limits: join_limits,
+            },
+            crate::NativeV2JoinKeyEntry::new(&rejoining_source, &mut device_cut, &mut device_ends),
+        )
+        .unwrap();
+    let next_wire = next_join.request_bytes_data().to_vec();
+    let packet = V2JoinRequestPacketData::decode(&next_wire).unwrap();
+    let next_request = packet.founder_add_data();
+    let seed = &node.node.seed.body;
+    let (policy, l0, file_key) = next_request.verify_recovered(original).unwrap();
+    assert_eq!(policy, next_request.verify_seed(seed).unwrap());
+    assert!(l0 == &*seed.metadata.routing[0].1);
+    assert!(file_key == &*seed.metadata._file_wrap_key);
+    assert!(restored
+        .preflight_recovered_add_package_data(
+            foreign_prefix.selected_member_verifier().unwrap(),
+            original,
+            next_request,
+            &ManualClock::new(now),
+            limits,
+        )
+        .is_err());
+    restored
+        .preflight_recovered_add_package_data(
+            verifier,
+            original,
+            next_request,
+            &ManualClock::new(now),
+            limits,
+        )
+        .unwrap();
+    assert!(restored
+        .preflight_recovered_add_package_data(
+            verifier,
+            original,
+            next_request,
+            &ManualClock::new(expiry),
+            limits,
+        )
+        .is_err());
+    let owner = Native::new();
+    let other = Native::new();
+    let observation = owner.source.observe();
+    restored
+        .bind_native_member_source(
+            verifier,
+            &observation,
+            &owner.cut(NativeChatKeyPurpose::MemberAction),
+        )
+        .unwrap();
+    let paid = Arc::new(AtomicUsize::new(0));
+    let native_inputs = |origin: &Native| {
+        (
+            origin.source.observe(),
+            super::admission(&paid),
+            [
+                origin.cut(NativeChatKeyPurpose::AddSdk),
+                origin.cut(NativeChatKeyPurpose::GoverningHeader),
+                origin.cut(NativeChatKeyPurpose::JoinWelcome),
+            ],
+        )
+    };
+    assert!(restored
+        .prepare_recovered_add_data((verifier, original), next_request, native_inputs(&other))
+        .is_err());
+    assert_eq!(paid.load(SeqCst), 0);
+    restored
+        .prepare_recovered_add_data((verifier, original), next_request, native_inputs(&owner))
+        .ok()
+        .unwrap();
+    assert!(restored
+        .prepare_recovered_add_data((verifier, original), next_request, native_inputs(&owner))
+        .is_err());
+    let mut rng = ChaCha20Rng::seed_from_u64(98);
+    let clock = ManualClock::new(now);
+    assert!(restored
+        .execute_recovered_add_native(
+            (verifier, original),
+            V2FounderAddRequestData {
+                key_package: &[],
+                ..next_request
+            },
+            (&clock, &mut rng),
+        )
+        .is_err());
+    assert!(restored.completed_recovered_add_data().is_err());
+    restored
+        .execute_recovered_add_native((verifier, original), next_request, (&clock, &mut rng))
+        .unwrap();
+    let outcome = restored.completed_recovered_add_data().unwrap();
+    assert_eq!(outcome.after_epoch_data(), fingerprint.epoch + 1);
+    let commit = blake3::hash(outcome.commit_data());
+    restored
+        .execute_recovered_add_native((verifier, original), next_request, (&clock, &mut rng))
+        .unwrap();
+    assert_eq!(
+        blake3::hash(
+            restored
+                .completed_recovered_add_data()
+                .unwrap()
+                .commit_data()
+        ),
+        commit,
+    );
+    assert_eq!(restored.fingerprint_data(), fingerprint);
+    assert!(restored.recovered_add_outcome_data().is_err());
+    restored
+        .prepare_recovered_admission_data(verifier, original)
+        .unwrap();
+    let outcome = restored.recovered_add_outcome_data().unwrap();
+    assert_eq!(
+        outcome.unsigned_data().header_spec_data().parent,
+        fingerprint.header
+    );
+    assert_eq!(blake3::hash(outcome.result_data().commit_data()), commit);
+    outcome.require_request_data(next_request).unwrap();
+    let mut key = restored
+        .recovered_add_signing_parts(verifier, original)
+        .unwrap();
+    assert!(key.sign_welcome_native().is_err());
+    key.sign_header_native().unwrap();
+    let header_raw = *restored.raw_recovered_add_header_data().unwrap();
+    restored.prepare_recovered_welcome_data().unwrap();
+    assert!(!restored
+        .recovered_welcome_intent_data()
+        .unwrap()
+        .1
+        .is_empty());
+    let mut key = restored
+        .recovered_add_signing_parts(verifier, original)
+        .unwrap();
+    key.sign_header_native().unwrap();
+    key.sign_welcome_native().unwrap();
+    let welcome_raw = *restored.raw_recovered_welcome_data().unwrap();
+    restored.materialize_recovered_welcome_data().unwrap();
+    let (header, response) = restored.recovered_join_response_data().unwrap();
+    assert_eq!(header.spec().parent, fingerprint.header);
+    let outcome = restored.recovered_add_outcome_data().unwrap();
+    let selected_rejoin_admission = outcome.admission_data().admission_id();
+    let with_ancestor = V2GoverningJoinPrefixData::encode(
+        first,
+        &[
+            V2GoverningJoinStepData {
+                header: &retained_later.0,
+                body: ReplayBody::Admission(&retained_later.1),
+                image: &retained_later.2,
+            },
+            V2GoverningJoinStepData {
+                header: &selected_remove_record.0,
+                body: ReplayBody::Removal(&selected_remove_record.1),
+                image: &selected_remove_record.2,
+            },
+            V2GoverningJoinStepData {
+                header,
+                body: ReplayBody::Admission(outcome.admission_data()),
+                image: outcome.unsigned_data().image_data(),
+            },
+        ],
+    )
+    .unwrap();
+    let rejoin_wire = V2GoverningJoinDeliveryData::encode(
+        &response.encode_packet_data().unwrap(),
+        &with_ancestor,
+    )
+    .unwrap();
+    let with_ancestor = V2GoverningJoinPrefixData::decode(&with_ancestor).unwrap();
+    let accepted = &next_invite.invite.spec_data().anchor;
+    let new_admission = (header.id(), selected_rejoin_admission);
+    let old_remove = (fingerprint.header, removed_id, fingerprint.epoch);
+    assert!(with_ancestor
+        .verify_rejoin_ancestry(accepted, new_admission, old_remove)
+        .is_ok());
+    for unrelated in [
+        (retained_later.0.id(), removed_id, fingerprint.epoch),
+        (fingerprint.header, old.1, fingerprint.epoch),
+        (fingerprint.header, removed_id, fingerprint.epoch - 1),
+    ] {
+        assert!(with_ancestor
+            .verify_rejoin_ancestry(accepted, new_admission, unrelated)
+            .is_err());
+    }
+    assert_eq!(
+        response.binding.spec_data().add_header,
+        *header.id().as_bytes()
+    );
+    next_join
+        .validate_pinned_join_delivery_data(&rejoin_wire)
+        .unwrap();
+    assert!(next_join
+        .validate_first_join_delivery_data(&rejoin_wire)
+        .is_err());
+    let next_context = V2PendingJoinContextData {
+        original_pending: [116; 32],
+        ..context
+    };
+    let next_source = next_join
+        .seal_pending_source(&keys, next_context, &mut journal_rng)
+        .unwrap();
+    let next_pending = RecoveredV2PendingJoinSource::open(
+        next_source,
+        &keys,
+        next_context,
+        &next_invite.invite,
+        join_limits,
+    )
+    .unwrap();
+    next_pending
+        .validate_pinned_join_delivery_data(&rejoin_wire)
+        .unwrap();
+    let (_rejoin_cancel, signal) = tokio::sync::watch::channel(false);
+    let rejoin_caller = catcoms_rt::RequestCancellation::new(signal, None);
+    let wrong_native = other.source.observe();
+    let mut wrong_cut = other.cut(NativeChatKeyPurpose::JoinerWelcomeSdk);
+    let mut welcome_ends = catcoms_rt::NativeChatKeyEnds::new();
+    assert!(next_join
+        .finish_pinned_join_delivery(
+            &rejoin_wire,
+            Some(&rejoin_caller),
+            Some(crate::NativeV2JoinKeyEntry::new(
+                &wrong_native,
+                &mut wrong_cut,
+                &mut welcome_ends
+            )),
+        )
+        .is_err());
+    next_join.fund_warm_sdk_graph(payment()).unwrap();
+    let mut welcome_cut = rejoining.cut(NativeChatKeyPurpose::JoinerWelcomeSdk);
+    let next_completed = next_join
+        .finish_pinned_join_delivery(
+            &rejoin_wire,
+            Some(&rejoin_caller),
+            Some(crate::NativeV2JoinKeyEntry::new(
+                &rejoining_source,
+                &mut welcome_cut,
+                &mut welcome_ends,
+            )),
+        )
+        .unwrap();
+    assert_eq!(
+        next_completed.facts_data().signer_data(),
+        &retained_later.1.spec().subject
+    );
+    assert_eq!(
+        next_completed.facts_data().join_epoch_data(),
+        fingerprint.epoch + 1
+    );
+    let sealed_outcome = next_join
+        .seal_joined_outcome(&keys, next_context, &mut journal_rng)
+        .unwrap();
+    let cold_join = RecoveredV2JoinedOutcome::open(
+        sealed_outcome,
+        &keys,
+        &next_pending,
+        &rejoin_wire,
+        payment(),
+    )
+    .unwrap();
+    assert_eq!(cold_join.governing_head_data(), new_admission.0);
+    assert_eq!(cold_join.epoch_data(), fingerprint.epoch + 1);
+    assert_eq!(
+        *restored.raw_recovered_add_header_data().unwrap(),
+        header_raw
+    );
+    assert_eq!(*restored.raw_recovered_welcome_data().unwrap(), welcome_raw);
+    let foreign = other.ui.retire();
+    assert!(restored
+        .retire_recovered_add_for_closed_ui(&[Some(&foreign)], &mut rng)
+        .unwrap()
+        .is_none());
+    let ui_close = owner.ui.retire();
+    assert!(!ui_close.is_drained());
+    let retired = restored
+        .retire_recovered_add_for_closed_ui(&[Some(&ui_close)], &mut rng)
+        .unwrap()
+        .unwrap();
+    assert!(!ui_close.is_drained());
+    drop(retired);
+    assert!(ui_close.is_drained());
+    assert!(restored.recovered_add_outcome_data().is_ok());
+    let source_close = owner.source.observe_retirement();
+    assert!(restored
+        .discard_recovered_add_for_closed_source(&source_close)
+        .is_err());
     assert_eq!(
         node.prepare_member_subscription(verifier, 42).unwrap().0,
         recovered
             .selected_member_topic_data(foreign_prefix, 42)
             .unwrap()
     );
+    let (_source, signal) = tokio::sync::watch::channel(false);
+    let source = catcoms_rt::RequestCancellation::new(signal, None);
+    let old_selection = restored
+        .prepare_member_topic(verifier, 42, source.clone())
+        .unwrap()
+        .1;
+    let mut selected = Some(
+        restored
+            .derive_recovered_add_selection_data(verifier, original)
+            .unwrap(),
+    );
+    let install = restored
+        .prepare_recovered_add_install(verifier, original)
+        .unwrap();
+    assert!(install
+        .check_host_selection_data(
+            foreign_prefix.selected_member_verifier().unwrap(),
+            selected.as_ref().unwrap(),
+        )
+        .is_err());
+    assert!(install.finish_host_selected(verifier, &mut None).is_err());
+    assert_eq!(restored.fingerprint_data(), fingerprint);
+    assert!(old_selection.is_current_cached());
+    let install = restored
+        .prepare_recovered_add_install(verifier, original)
+        .unwrap();
+    install
+        .check_host_selection_data(verifier, selected.as_ref().unwrap())
+        .unwrap();
+    let expected = install.expected_data();
+    install
+        .finish_host_selected(verifier, &mut selected)
+        .unwrap();
+    assert!(selected.is_none());
+    assert_eq!(expected.epoch, fingerprint.epoch + 1);
+    assert_eq!(verifier.replay_data().header().id(), expected.header);
+    assert_eq!(restored.fingerprint_data(), expected);
+    assert!(!old_selection.is_current_cached());
+    drop(restored.take_retired_recovered_add_install().unwrap());
+    assert!(restored
+        .prepare_member_topic(verifier, 42, source)
+        .unwrap()
+        .1
+        .is_current_cached());
+    owner.source.close();
+    restored
+        .discard_recovered_add_for_closed_source(&source_close)
+        .unwrap();
+    assert!(source_close.is_drained());
+    assert!(restored.recovered_add_outcome_data().is_err());
 }
 
 async fn complete_original_welcome(native_joiner: bool) {
@@ -1497,6 +2094,12 @@ async fn complete_original_welcome(native_joiner: bool) {
         .unwrap();
     assert!(cold_inputs.is_none());
     assert!(cold_node.was_recovered_data());
+    joined_node.assert_workspace_wiki_round_trip(
+        &warm_prefix,
+        &cold_node,
+        &prefix,
+        (&node.node.seed.body.group, &node.node.seed.body.device),
+    );
     assert_eq!(
         cold_node.selected_join_data().unwrap(),
         joined_node.selected_join_data().unwrap()

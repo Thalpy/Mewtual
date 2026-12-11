@@ -2,7 +2,8 @@
 //! A staged declaration stays under the predecessor-visible governance claim.
 use super::*;
 use crate::store::critical_namespaces::{
-    native_registry::verify_shared_history_parent, shared_history_namespace::declaration as history,
+    native_registry::verify_shared_history_parent, read_pool::CriticalCatalogReadPool,
+    shared_history_namespace::declaration as history,
 };
 use crate::store::persistence::v2_member_outbox::{
     fs::{bounded_entries, create_namespace, open_exact_write, HeldDirectory, WriteMode},
@@ -10,13 +11,25 @@ use crate::store::persistence::v2_member_outbox::{
 };
 use crate::store::persistence::v2_shared_history::{
     disk::{
-        PreparedSharedHistorySave, SavedSharedOriginal, SelectedHistoryRecord, SharedHistoryDisk,
-        SharedHistoryDiskQuota, DISK_FEE,
+        PreparedSharedHistorySave, SavedSharedOriginal, SelectedHistoryRecord,
+        SelectedSharedHistoryAuditPage, SharedHistoryDisk, SharedHistoryDiskQuota,
+        SharedHistoryRelayIndex, RELAY_INDEX_FEE,
     },
-    SharedHistoryActionPage, SharedHistoryActionQuery, SharedHistoryScope,
+    ArchiveRelayEntry, SharedHistoryActionPage, SharedHistoryActionQuery, SharedHistoryScope,
 };
-use catcoms_replication::chat::ActionId;
+use catcoms_replication::chat::{ActionId, SignedAction};
+use catcoms_rt::RequestCancellation;
 use catcoms_storage::private_chat_page::PrivateChatPageId;
+
+mod indexed;
+mod relay;
+mod removed_review;
+pub(in crate::store) use indexed::INDEXED_MARKER_NAME;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) use relay::observe_relay_scans_for_test;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) use removed_review::observe_removed_review_scans_for_test;
+pub(in crate::store) use removed_review::SelectedRemovedReviewPage;
 
 pub(in crate::store) const MARKER_NAME: &str = "chat-critical-namespaces.shared-history.marker";
 pub(in crate::store) const DIRECTORY_NAME: &str = "chat-v2-received-history";
@@ -31,11 +44,57 @@ pub(in crate::store) struct SelectedSharedHistory {
     directory: HeldDirectory,
     pending: Option<PreparedSharedHistorySave>,
     disk: Option<SharedHistoryDisk>,
+    relay_index: Option<SharedHistoryRelayIndex>,
     mount: crate::store::chat_admission::PhysicalMountNegative,
+    indexed: Option<indexed::IndexedArchiveMount>,
     _fee: CatalogReadReservation,
 }
 
 impl SelectedSharedHistory {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn read_selected_audit(
+        &self,
+        store: &ServerStore,
+        scope: SharedHistoryScope,
+        query: SharedHistoryActionQuery,
+        caller: &RequestCancellation,
+    ) -> Result<SelectedSharedHistoryAuditPage, AppError> {
+        self.require(store)?;
+        let pool = &store
+            .governance_layout_policy
+            .as_ref()
+            .ok_or_else(denied)?
+            .current
+            .archive
+            .pending
+            .pool;
+        let key = member_outbox_key(store)?;
+        let disk = self.open_disk(scope, pool.clone(), &key)?;
+        let page = disk.selected_audit_page(&key, query, &store._session, caller)?;
+        self.require(store)?;
+        Ok(page)
+    }
+
+    pub(super) fn matches_original(&self, other: &Self) -> Result<bool, AppError> {
+        Ok(self.directory.same_original(&other.directory)
+            && match (&self.indexed, &other.indexed) {
+                (None, None) => true,
+                (Some(left), Some(right)) => left.matches_original(right)?,
+                _ => false,
+            }
+            && session_id(&self.marker.0).map_err(io)?
+                == session_id(&other.marker.0).map_err(io)?
+            && self.marker.1 == other.marker.1)
+    }
+
+    pub(super) fn marker_digest(&self) -> [u8; 32] {
+        *blake3::hash(&self.marker.1).as_bytes()
+    }
+
+    pub(super) fn clone_original_directory(&self) -> Result<HeldDirectory, AppError> {
+        self.directory.try_clone()
+    }
+
     pub(super) fn capture(
         store: &ServerStore,
         descriptor: &[u8],
@@ -43,7 +102,12 @@ impl SelectedSharedHistory {
         key: &[u8; 32],
     ) -> Result<Self, AppError> {
         let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
-        let fee = policy.current.archive.pending.pool.try_reserve(16 * 1024)?;
+        let fee = policy
+            .current
+            .archive
+            .pending
+            .pool
+            .try_reserve_classified(16 * 1024, || AppError::ChatV2ArchiveBusy)?;
         let path = fixed(store, false, MARKER_NAME)?;
         let directory = HeldDirectory::open(fixed(store, false, DIRECTORY_NAME)?)?;
         let marker = read(&path, history::MARKER_BYTES)?.ok_or_else(denied)?;
@@ -53,7 +117,9 @@ impl SelectedSharedHistory {
             directory,
             pending: None,
             disk: None,
+            relay_index: None,
             mount: store.capture_physical_mount_negative(),
+            indexed: None,
             _fee: fee,
         };
         value.require(store)?;
@@ -63,6 +129,9 @@ impl SelectedSharedHistory {
     pub(super) fn require(&self, store: &ServerStore) -> Result<(), AppError> {
         store.require_original_physical_mount(&self.mount)?;
         self.directory.require()?;
+        if let Some(indexed) = &self.indexed {
+            indexed.require(store)?;
+        }
         exact_held(
             &fixed(store, false, MARKER_NAME)?,
             &self.marker.0,
@@ -110,9 +179,12 @@ impl ServerStore {
         opened.validate_original(self)?;
         let key = Zeroizing::new(self.keys.db_key()?);
         let plain = Zeroizing::new(unseal(&key, &unframe(&declaration.prepared.candidate)?)?);
-        let (layout, descriptor) = self.parse_joined_catalog_descriptors(&plain)?;
-        let descriptor = descriptor.ok_or_else(denied)?;
-        let mounted = SelectedSharedHistory::capture(self, descriptor, layout, &key)?;
+        let parsed = self.parse_joined_catalog_descriptors(&plain)?;
+        if parsed.review_hold.is_some() || parsed.review_decision.is_some() {
+            return Err(denied());
+        }
+        let descriptor = parsed.shared_history.ok_or_else(denied)?;
+        let mounted = SelectedSharedHistory::capture(self, descriptor, parsed.layout, &key)?;
         let expected_marker = declaration.marker.as_ref().ok_or_else(denied)?;
         if expected_marker.identity != Some(session_id(&mounted.marker.0).map_err(io)?) {
             return Err(denied());
@@ -147,6 +219,7 @@ impl ServerStore {
         perform: impl FnOnce(
             &SharedHistoryDisk,
             &mut Option<PreparedSharedHistorySave>,
+            &mut Option<SharedHistoryRelayIndex>,
             &[u8; 32],
             CatalogReadReservation,
         ) -> Result<T, AppError>,
@@ -155,21 +228,24 @@ impl ServerStore {
             return Err(denied());
         }
         self.validate_mounted_governance_layout()?;
-        let mut slot = self.shared_history_mount.try_lock().map_err(|_| denied())?;
+        let mut slot = self
+            .shared_history_mount
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => AppError::ChatV2ArchiveBusy,
+                std::sync::TryLockError::Poisoned(_) => denied(),
+            })?;
         let mounted = slot.as_mut().ok_or_else(denied)?;
         mounted.require(self)?;
         let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
         let pool = &policy.current.archive.pending.pool;
         let key = member_outbox_key(self)?;
         if mounted.disk.is_none() {
-            let disk = SharedHistoryDisk::from_held(
-                mounted.directory.try_clone()?,
-                scope,
-                SharedHistoryDiskQuota::native(),
-                pool.clone(),
-                &key,
-            )?;
-            disk.recover(&key, &self._session, pool.try_reserve(DISK_FEE)?)?;
+            let disk = mounted.open_disk(scope, pool.clone(), &key)?;
+            let paid = pool
+                .try_reserve(disk.disk_fee())
+                .map_err(|_| AppError::ChatV2ArchiveBusy)?;
+            disk.recover(&key, &self._session, paid)?;
             mounted.require(self)?;
             mounted.disk = Some(disk);
         }
@@ -177,13 +253,16 @@ impl ServerStore {
         disk.require_scope(scope)?;
         if let Some(previous) = mounted.pending.as_mut() {
             previous.commit(disk, &key)?;
+            note_relay_selection(&mut mounted.relay_index, disk, previous.relay_entry());
             mounted.pending = None;
         }
         let result = perform(
             disk,
             &mut mounted.pending,
+            &mut mounted.relay_index,
             &key,
-            pool.try_reserve(DISK_FEE)?,
+            pool.try_reserve(disk.disk_fee())
+                .map_err(|_| AppError::ChatV2ArchiveBusy)?,
         )?;
         mounted.require(self)?;
         Ok(result)
@@ -197,7 +276,7 @@ impl ServerStore {
         bundle: &[u8],
         rng: &mut impl CryptoRngCore,
     ) -> Result<PrivateChatPageId, AppError> {
-        self.with_shared_history(scope, |disk, pending, key, payment| {
+        self.with_shared_history(scope, |disk, pending, relay, key, payment| {
             let prepared = disk.prepare_save(
                 key,
                 SelectedHistoryRecord { action, manifest },
@@ -208,6 +287,9 @@ impl ServerStore {
             )?;
             let original = pending.insert(prepared);
             let result = original.commit(disk, key);
+            if result.is_ok() {
+                note_relay_selection(relay, disk, original.relay_entry());
+            }
             if result.is_ok() || !original.has_wal() {
                 *pending = None;
             }
@@ -215,13 +297,198 @@ impl ServerStore {
         })
     }
 
+    /// Reconcile one attempted write in the selected local archive.
+    /// An unavailable namespace or unresolved WAL is distinct from absence.
+    pub(in crate::store) fn selected_shared_history_target(
+        &self,
+        scope: SharedHistoryScope,
+        action: ActionId,
+    ) -> Result<Option<ActionId>, AppError> {
+        if !self.has_mounted_shared_history()? {
+            return Err(denied());
+        }
+        self.read_shared_history_record(scope, action)
+            .map(|record| {
+                record.map(|record| {
+                    record
+                        .original
+                        .action()
+                        .spec()
+                        .body
+                        .create()
+                        .unwrap_or(action)
+                })
+            })
+    }
+
     pub(in crate::store) fn read_shared_history_record(
         &self,
         scope: SharedHistoryScope,
         action: ActionId,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
-        self.with_shared_history(scope, |disk, _, key, payment| {
+        self.with_shared_history(scope, |disk, _, _, key, payment| {
             disk.read(key, action, &self._session, payment)
+        })
+    }
+
+    /// Serve only a selected record. Remote requests must never finish a
+    /// local in-flight save or recover a cold WAL to make an answer visible.
+    pub(in crate::store) fn read_selected_shared_history_record(
+        &self,
+        scope: SharedHistoryScope,
+        action: ActionId,
+    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+            disk.read(
+                key,
+                action,
+                &self._session,
+                pool.try_reserve(disk.disk_fee())?,
+            )
+        })
+    }
+
+    /// Read already selected bytes for a private local dependency check.
+    /// A complete authenticated WAL for a different record cannot replace
+    /// this original. The ordinary display and peer paths stay strict.
+    pub(in crate::store) fn read_selected_shared_history_ancestor(
+        &self,
+        scope: SharedHistoryScope,
+        action: ActionId,
+    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        self.with_selected_shared_history(scope, Some(action), |disk, _, key, pool| {
+            let payment =
+                pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
+            disk.read_ancestor(key, action, &self._session, payment)
+        })
+    }
+
+    /// Inventory work belongs to the local owner. At most one scan plus
+    /// eight exact bundle reads occur on the initial turn. Later turns
+    /// resume that scan while concurrent selected writes extend the index.
+    pub(in crate::store) fn advance_shared_history_relay_index(
+        &self,
+        scope: SharedHistoryScope,
+    ) -> Result<bool, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        removed_review::observe_compatibility_advance_for_test();
+        self.with_shared_history(scope, |disk, _, relay, key, scratch| {
+            if relay.is_none() {
+                let payment = scratch.reserve_more(RELAY_INDEX_FEE)?;
+                *relay = Some(SharedHistoryRelayIndex::start(
+                    disk,
+                    key,
+                    &self._session,
+                    payment,
+                    &scratch,
+                )?);
+            }
+            relay
+                .as_mut()
+                .ok_or_else(denied)?
+                .advance(disk, key, &self._session, &scratch)
+        })
+    }
+
+    /// Visit the built index under its original selected storage. The
+    /// caller owns payment for any filtered results kept after this borrow.
+    pub(in crate::store) fn inspect_shared_history_relay_index(
+        &self,
+        scope: SharedHistoryScope,
+        mut inspect: impl FnMut(ArchiveRelayEntry),
+    ) -> Result<bool, AppError> {
+        self.with_selected_shared_history(scope, None, |disk, relay, _, _| {
+            disk.require_clean_relay()?;
+            let Some(entries) = relay.and_then(SharedHistoryRelayIndex::entries) else {
+                return Ok(false);
+            };
+            for entry in entries {
+                inspect(entry);
+            }
+            Ok(true)
+        })
+    }
+
+    pub(in crate::store) fn visit_selected_shared_history_relay_page(
+        &self,
+        scope: SharedHistoryScope,
+        entries: &[ArchiveRelayEntry],
+        require_current: impl Fn() -> Result<(), AppError>,
+        visit: impl FnMut(ArchiveRelayEntry, &SignedAction) -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+            disk.visit_relay_page(
+                key,
+                &self._session,
+                &pool.try_reserve(disk.disk_fee())?,
+                entries,
+                require_current,
+                visit,
+            )
+        })
+    }
+
+    pub(super) fn with_selected_shared_history<T>(
+        &self,
+        scope: SharedHistoryScope,
+        local_ancestor: Option<ActionId>,
+        perform: impl FnOnce(
+            &SharedHistoryDisk,
+            Option<&SharedHistoryRelayIndex>,
+            &[u8; 32],
+            &CriticalCatalogReadPool,
+        ) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        if scope.vault != self.chat_vault_domain()? {
+            return Err(denied());
+        }
+        self.validate_mounted_governance_layout()?;
+        let slot = self
+            .shared_history_mount
+            .try_lock()
+            .map_err(|error| match error {
+                // A local dependency may be retried after this mount's current
+                // turn. Ambiguous or invalid archive state stays a refusal.
+                std::sync::TryLockError::WouldBlock if local_ancestor.is_some() => {
+                    AppError::ChatV2ArchiveBusy
+                }
+                _ => denied(),
+            })?;
+        let mounted = slot.as_ref().ok_or_else(denied)?;
+        mounted.require(self)?;
+        if mounted
+            .pending
+            .as_ref()
+            .is_some_and(|pending| local_ancestor.is_none_or(|action| action == pending.action()))
+        {
+            return Err(denied());
+        }
+        let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
+        let pool = &policy.current.archive.pending.pool;
+        let key = member_outbox_key(self)?;
+        let unmounted;
+        let disk = if let Some(disk) = &mounted.disk {
+            disk
+        } else {
+            unmounted = mounted.open_disk(scope, pool.clone(), &key)?;
+            &unmounted
+        };
+        disk.require_scope(scope)?;
+        let result = perform(disk, mounted.relay_index.as_ref(), &key, pool)?;
+        mounted.require(self)?;
+        Ok(result)
+    }
+
+    pub(in crate::store) fn shared_history_target_snapshot(
+        &self,
+        scope: SharedHistoryScope,
+        create: ActionId,
+    ) -> Result<crate::store::persistence::v2_shared_history::SharedHistoryTargetSnapshot, AppError>
+    {
+        // Install the same original disk owner and keep the local page
+        // recovery policy. A temporary disk cannot observe later writes.
+        self.with_shared_history(scope, |disk, _, _, key, payment| {
+            disk.target_snapshot(key, create, &self._session, payment)
         })
     }
 
@@ -230,8 +497,25 @@ impl ServerStore {
         scope: SharedHistoryScope,
         query: SharedHistoryActionQuery,
     ) -> Result<SharedHistoryActionPage, AppError> {
-        self.with_shared_history(scope, |disk, _, key, payment| {
+        self.with_shared_history(scope, |disk, _, _, key, payment| {
             disk.action_page(key, query, &self._session, payment)
+        })
+    }
+
+    /// Read-only access for the original founder's audit. A pending save
+    /// remains the responsibility of the local writer or recovery owner.
+    pub(in crate::store) fn selected_shared_history_audit_page(
+        &self,
+        scope: SharedHistoryScope,
+        query: SharedHistoryActionQuery,
+        caller: &RequestCancellation,
+    ) -> Result<Option<SelectedSharedHistoryAuditPage>, AppError> {
+        if !self.has_mounted_shared_history()? {
+            return Ok(None);
+        }
+        self.with_selected_shared_history(scope, None, |disk, _, key, _| {
+            disk.selected_audit_page(key, query, &self._session, caller)
+                .map(Some)
         })
     }
 
@@ -317,6 +601,21 @@ impl ServerStore {
         };
         value.require_original(self)?;
         Ok(value)
+    }
+}
+
+fn note_relay_selection(
+    index: &mut Option<SharedHistoryRelayIndex>,
+    disk: &SharedHistoryDisk,
+    entry: ArchiveRelayEntry,
+) {
+    if index
+        .as_mut()
+        .is_some_and(|index| index.note_selected(entry, disk.relay_quota()).is_err())
+    {
+        // This cache cannot prevent or turn an already selected write into a
+        // failure. Drop inconsistent metadata and let maintenance rebuild it.
+        *index = None;
     }
 }
 
@@ -670,7 +969,7 @@ pub(super) fn recover_declaration(
     }))
 }
 
-fn reopen_output(
+pub(super) fn reopen_output(
     path: &Path,
     captured: Option<OpenedArchiveObject>,
     expected: &[u8],
@@ -687,7 +986,7 @@ fn reopen_output(
     }
 }
 
-fn reopen_held_output(path: &Path, captured: &File) -> Result<CreatedStage, AppError> {
+pub(super) fn reopen_held_output(path: &Path, captured: &File) -> Result<CreatedStage, AppError> {
     let id = session_id(captured).map_err(io)?;
     held(path, captured, id)?;
     let (file, original) = open_exact_write(path, WriteMode::Existing)?;
@@ -700,7 +999,7 @@ fn reopen_held_output(path: &Path, captured: &File) -> Result<CreatedStage, AppE
     })
 }
 
-fn stage_output(
+pub(super) fn stage_output(
     store: &ServerStore,
     path: &Path,
     held: &mut Option<CreatedStage>,

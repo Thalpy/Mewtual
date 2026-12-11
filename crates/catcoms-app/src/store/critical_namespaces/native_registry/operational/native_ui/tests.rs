@@ -69,6 +69,33 @@ fn retired(owner: &UiAdmissionOwner, generation: u64) -> RetirementBatch {
 }
 
 #[test]
+fn current_ui_capture_can_retry_registry_contention_without_unlocking() {
+    let f = Fixture::new();
+    let original = f.capture();
+    let mut retry = f.candidate();
+    let lock = f.owner.registry.state.lock().unwrap();
+    assert!(matches!(
+        f.owner.admit(&mut retry),
+        Err(AppError::ChatV2RegistryBusy)
+    ));
+    assert!(matches!(
+        f.owner.require_capture(&original),
+        Err(AppError::ChatV2RegistryBusy)
+    ));
+    drop(lock);
+    let retried = f.owner.admit(&mut retry).unwrap();
+    f.owner.require_capture(&retried).unwrap();
+
+    f.requested.store(true, SeqCst);
+    let lock = f.owner.registry.state.lock().unwrap();
+    assert!(f
+        .owner
+        .require_capture(&original)
+        .is_err_and(|error| { !matches!(error, AppError::ChatV2RegistryBusy) }));
+    drop(lock);
+}
+
+#[test]
 fn original_drain_observer_requires_closed_and_zero_even_after_batch_is_dropped() {
     let f = Fixture::new();
     let capture = f.capture();
@@ -210,7 +237,12 @@ fn final_canonical_admission_rejects_late_generation_foreign_registry_and_foreig
 #[test]
 fn every_transient_candidate_has_its_own_charge_and_exhaustion_precedes_construction() {
     let f = Fixture::new();
+    let idle = f.pool.charged_for_test();
+    // Exercise the capacity with the same retired source a rejoin can
+    // retain. An idle vault can also spend that headroom on candidates.
+    let retired_source = f.owner.retired_key_source().unwrap();
     let baseline = f.pool.charged_for_test();
+    assert_eq!(baseline, idle + RETIRED_SOURCE_BYTES);
     let mut candidates = Vec::new();
     while let Ok(credit) = f.budget.prepare() {
         candidates.push(f.owner.prepare_capture(7, credit).finish().unwrap());
@@ -228,6 +260,8 @@ fn every_transient_candidate_has_its_own_charge_and_exhaustion_precedes_construc
     drop(replacement);
     drop(candidates);
     assert_eq!(f.pool.charged_for_test(), baseline);
+    drop(retired_source);
+    assert_eq!(f.pool.charged_for_test(), idle);
 }
 
 #[test]

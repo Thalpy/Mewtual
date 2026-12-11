@@ -200,7 +200,20 @@ impl ChatLedger {
         if group.life.group.as_ref() != self.realm.group() || !group.life.live() {
             return Err(ChatError::Scope);
         }
-        Ok(self.projection.begin(Some(group.life.clone())))
+        Ok(self.projection.begin(Some(group.life.clone()), false))
+    }
+
+    /// Start a detached local archive display view. Ordinary selected
+    /// originals are provisional. A verified review receipt can prove its
+    /// exact Create in this view.
+    pub fn begin_local_archive_projection_view_in(
+        &mut self,
+        group: &ProjectionGroupView,
+    ) -> Result<ProjectionView, ChatError> {
+        if group.life.group.as_ref() != self.realm.group() || !group.life.live() {
+            return Err(ChatError::Scope);
+        }
+        Ok(self.projection.begin(Some(group.life.clone()), true))
     }
 }
 

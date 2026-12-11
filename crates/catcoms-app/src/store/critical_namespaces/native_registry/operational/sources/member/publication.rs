@@ -91,6 +91,15 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         caller: RequestCancellation,
     ) -> Result<Option<NativeTextFounderMemberPublication<T, R>>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        self.require_current()?;
+        if caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        if self.row.founder_publication_is_idle() {
+            // Before the Add installs, wait for the next publication turn.
+            // An installed warm host with an unbound lane has no saved debt.
+            return Ok(None);
+        }
         let (cell, mut keys) = self.prepare_keys()?;
         let source = keys.member_entry().1.observe_current();
         let signal =

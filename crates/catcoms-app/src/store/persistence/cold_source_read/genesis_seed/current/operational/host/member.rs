@@ -54,15 +54,18 @@ use crate::store::persistence::v2_member_outbox::{
     MemberSignedOriginal,
 };
 use crate::store::persistence::v2_member_transport::{FounderDebtOperation, FounderDebtOutcome};
+use crate::store::persistence::v2_shared_history::disk::SavedSharedOriginal;
 use crate::store::persistence::v2_text::{PreparedV2TextParentCapture, V2TextFounderAnchorData};
 use crate::store::{NativeTextJoinedRowSelection, ServerStore};
 use catcoms_replication::chat::owner_facts::OwnerFactId;
+use catcoms_replication::chat::owner_header::OwnerHeaderId;
 use catcoms_replication::chat::owner_state::transition::REPLAY_MATH_PRIVATE_INVOICE;
 use catcoms_replication::chat::{
-    ActionDraft, ActionId, ActionSpec, Body, ChatLedger, LedgerLimits,
+    ActionDraft, ActionId, ActionSpec, Body, ChatError, ChatLedger, LedgerLimits,
     OriginalV2OrdinarySigningPlanObservation, ProjectionView, Realm, SignedAction,
-    V2AuthenticatedAdmission, V2GeneralPrefixVerifier, V2OrdinaryDependency, V2OrdinarySigningPlan,
-    MAX_ACTION_BYTES, MAX_GROUP_ID_BYTES, MAX_PARENTS, MAX_TEXT_BYTES,
+    V2AuthenticatedAdmission, V2FrozenAdmission, V2GeneralPrefixVerifier, V2LocalArchiveOriginal,
+    V2OrdinaryDependency, V2OrdinarySigningPlan, MAX_ACTION_BYTES, MAX_GROUP_ID_BYTES, MAX_PARENTS,
+    MAX_TEXT_BYTES,
 };
 use catcoms_rt::{
     CryptoRngCore, MeshTransport, NativeChatKeyEnds, NativeChatPreparedKeyCut,
@@ -73,7 +76,7 @@ use catcoms_sync::{ClosedV2JoinedNode, PreparedV2JoinedPrefix};
 use std::collections::VecDeque;
 mod receive;
 mod recovered;
-use receive::FounderReceivedLedger;
+use crate::store::persistence::v2_member_transport::FounderReceiveLedger;
 pub(in crate::store) use recovered::{RecoveredMemberLane, RecoveredMemberSource};
 
 /// Bounded live channel views per lane. Refuse beyond it; a view with a live Plan is never
@@ -90,6 +93,17 @@ const MAX_UNSAVED_RETIREMENTS: usize = 64;
 const FOUNDER_TRANSPORT_FEE: usize = 5 * MAX_V2_MEMBER_TRANSPORT_BYTES + 4096;
 
 impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
+    /// An unbound member lane in the original warm host has never admitted a
+    /// save. Even a detached save job needs the lane's bound context before
+    /// it can write. A bound lane still needs the full outbox proof.
+    pub(in crate::store) fn founder_publication_is_idle(&self) -> bool {
+        self.lacks_installed_governing_head()
+            || self
+                .member
+                .as_deref()
+                .is_some_and(|lane| lane.outbox_context().is_none())
+    }
+
     pub(in crate::store) fn run_founder_member_debt(
         &mut self,
         layout: &V2CurrentLayoutStore,
@@ -194,16 +208,35 @@ fn check_governed_member<T: MeshTransport, R: CryptoRngCore>(
     verifier: &V2GeneralPrefixVerifier,
     store: &ServerStore,
 ) -> Result<(), AppError> {
+    check_governed_member_at(owner, governed, domain, verifier, store, None)
+}
+
+fn check_governed_member_at<T: MeshTransport, R: CryptoRngCore>(
+    owner: &V2TextOwnedCurrent<T, R>,
+    governed: &mut super::governed_add::PendingGovernedAdd,
+    domain: &V2TextProjectionDomain,
+    verifier: &V2GeneralPrefixVerifier,
+    store: &ServerStore,
+    anchor: Option<(OwnerHeaderId, u64)>,
+) -> Result<(), AppError> {
     let original = owner.borrow_current()?;
     let resources = governed.parent.resources().clone();
     store.with_v2_text_current(&original, |admission| {
         let guard = store.lock_v2_text_current_group(admission, &resources)?;
         domain.require_current_source(admission)?;
-        governed.require_selected_member_head(&guard, verifier.replay_data())
+        match anchor {
+            Some(anchor) => {
+                governed.require_selected_review_anchor(&guard, verifier.replay_data(), anchor)
+            }
+            None => governed.require_selected_member_head(&guard, verifier.replay_data()),
+        }
     })
 }
 
 const MEMBER_CHANNEL_LAYOUT_BYTES: usize = std::mem::size_of::<MemberChannel>() + 4 * 1024;
+const WARM_FOUNDER_LANE_BYTES: usize = V2_MEMBER_LANE_BYTES
+    + catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS
+        * catcoms_replication::chat::V2FrozenAdmission::retained_layout_bytes();
 
 /// Lane invoice, reserved BEFORE the lane/domain/capture/verifier allocations: the general
 /// verifier's replay math and named metadata, the bounded channel ledgers/views and finished
@@ -514,6 +547,7 @@ impl PendingMemberRequest {
         verifier: &V2GeneralPrefixVerifier,
         own: &V2AuthenticatedAdmission,
         dependencies: &[V2MemberDependency<'_>],
+        (selected_reply, retired): (Option<&SavedSharedOriginal>, &[V2FrozenAdmission]),
         view: &ProjectionView,
     ) -> Result<(), AppError> {
         let draft = self.draft.as_ref().ok_or_else(refused)?;
@@ -521,18 +555,39 @@ impl PendingMemberRequest {
         // checks the real signature, delegation and exact minimal set.
         let mut resolved = Vec::with_capacity(dependencies.len());
         for dependency in dependencies {
-            resolved.push((
-                dependency.action,
-                verifier
-                    .admission(dependency.admission)
-                    .map_err(|_| refused())?,
-            ));
+            let admission = match verifier.admission(dependency.admission) {
+                Ok(current) => Some(current),
+                Err(ChatError::Dependency)
+                    if selected_reply.is_some_and(|selected| {
+                        selected.admission == dependency.admission
+                            && std::ptr::eq(selected.original.action(), dependency.action)
+                    }) =>
+                {
+                    None
+                }
+                Err(_) => return Err(refused()),
+            };
+            resolved.push((dependency.action, admission));
         }
         resolved.sort_by_cached_key(|(action, _)| action.id());
-        let dependencies: Vec<_> = resolved
+        let dependencies = resolved
             .iter()
-            .map(|(action, admission)| V2OrdinaryDependency::new(action, admission))
-            .collect();
+            .map(|(action, admission)| {
+                if let Some(admission) = admission {
+                    return Ok(V2OrdinaryDependency::new(action, admission));
+                }
+                let selected = selected_reply.ok_or_else(refused)?;
+                let proven = V2LocalArchiveOriginal::from_trusted_local_selection(
+                    action,
+                    selected.admission,
+                    selected.original.original_bytes(),
+                )
+                .map_err(|_| refused())?;
+                verifier
+                    .local_archive_reply_parent(proven, retired)
+                    .map_err(|_| refused())
+            })
+            .collect::<Result<Vec<_>, AppError>>()?;
         let plan = verifier
             .prepare_ordinary_signing_plan(draft, own, &dependencies, view)
             .map_err(|_| refused())?;
@@ -557,7 +612,8 @@ struct MemberChannel {
 pub(super) struct V2MemberLane {
     requests: MemberRequests,
     channels: Vec<MemberChannel>,
-    received: Option<FounderReceivedLedger>,
+    received: Option<FounderReceiveLedger>,
+    pub(super) retired_history: Vec<catcoms_replication::chat::V2FrozenAdmission>,
     verifier: Option<V2GeneralPrefixVerifier>,
     bound: Option<BoundV2TextFounderAnchor>,
     anchor: Option<V2TextFounderAnchorData>,
@@ -719,7 +775,7 @@ impl JoinedMemberLane {
     pub(super) fn retry_request<T: MeshTransport, R: CryptoRngCore>(
         &mut self,
         store: &ServerStore,
-        request: &V2MemberSignRequest<'_>,
+        (request, selected_reply): (&V2MemberSignRequest<'_>, Option<&SavedSharedOriginal>),
         source: &mut JoinedMemberSource<'_, T, R>,
     ) -> Result<(), AppError> {
         let pool = &store
@@ -759,7 +815,13 @@ impl JoinedMemberLane {
         if pending.plan.is_none() {
             let view =
                 member_channel_view(&mut self.channels, group, pending.channel, source.view)?;
-            pending.prepare_plan(verifier, &own, request.dependencies, view)?;
+            pending.prepare_plan(
+                verifier,
+                &own,
+                request.dependencies,
+                (selected_reply, source.prefix.retired_history_data()),
+                view,
+            )?;
         }
         pending.sign_and_complete(|inputs, draft, plan| {
             source
@@ -881,8 +943,8 @@ impl V2MemberLane {
             .ok_or_else(refused)?
             .pending
             .pool;
-        let fee = pool.try_reserve(V2_MEMBER_LANE_BYTES)?;
-        fee.validate(pool, V2_MEMBER_LANE_BYTES)?;
+        let fee = pool.try_reserve(WARM_FOUNDER_LANE_BYTES)?;
+        fee.validate(pool, WARM_FOUNDER_LANE_BYTES)?;
         // The member domain pays its own metadata and repeats original negatives across its
         // waits. Its role forbids minting the founder verifier on it, and vice versa.
         let domain = Arc::new(V2TextProjectionDomain::prepare_member(
@@ -902,6 +964,7 @@ impl V2MemberLane {
             requests: MemberRequests::new(),
             channels: Vec::with_capacity(MAX_MEMBER_CHANNELS),
             received: None,
+            retired_history: Vec::with_capacity(catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS),
             verifier: None,
             bound: None,
             anchor: None,
@@ -922,7 +985,7 @@ impl V2MemberLane {
             .ok_or_else(refused)?
             .pending
             .pool;
-        self.fee.validate(pool, V2_MEMBER_LANE_BYTES)?;
+        self.fee.validate(pool, WARM_FOUNDER_LANE_BYTES)?;
         self.domain.validate_accounts(store)?;
         if let Some(request) = self.requests.request.as_deref() {
             request.validate_accounts(store)?;
@@ -1124,7 +1187,7 @@ impl V2MemberLane {
         store: &ServerStore,
         owner: &mut V2TextOwnedCurrent<T, R>,
         governed_add: Option<&mut super::governed_add::PendingGovernedAdd>,
-        request: &V2MemberSignRequest<'_>,
+        (request, selected_reply): (&V2MemberSignRequest<'_>, Option<&SavedSharedOriginal>),
         mut access: FounderAccess<'_>,
     ) -> Result<(), AppError> {
         if self.requests.retry_completed(request)? {
@@ -1152,6 +1215,7 @@ impl V2MemberLane {
             domain,
             group,
             admission,
+            retired_history,
             ..
         } = self;
         let pending = requests.request.as_deref_mut().ok_or_else(refused)?;
@@ -1177,6 +1241,7 @@ impl V2MemberLane {
                 verifier,
                 &own,
                 request.dependencies,
+                (selected_reply, retired_history),
                 &channels[channel_index].view,
             )?;
         }
@@ -1468,12 +1533,12 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
         layout: &V2CurrentLayoutStore,
         request: V2MemberSignRequest<'_>,
     ) -> Result<(), AppError> {
-        self.retry_sign_member_request_with_access(layout, request, FounderAccess::Library)
+        self.retry_sign_member_request_with_access(layout, (request, None), FounderAccess::Library)
     }
     pub(in crate::store) fn retry_sign_member_request_with_access(
         &mut self,
         layout: &V2CurrentLayoutStore,
-        request: V2MemberSignRequest<'_>,
+        (request, selected_reply): (V2MemberSignRequest<'_>, Option<&SavedSharedOriginal>),
         access: FounderAccess<'_>,
     ) -> Result<(), AppError> {
         access.require(&self.origin)?;
@@ -1499,7 +1564,7 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 store,
                 &mut self.owner,
                 self.governed_add.as_deref_mut(),
-                &request,
+                (&request, selected_reply),
                 access,
             );
         }
@@ -1513,7 +1578,13 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
             let observer = self.observer.as_ref().ok_or_else(refused)?;
             V2MemberLane::prepare(store, &owner, observer)?
         };
-        let result = lane.retry_request(store, &mut self.owner, None, &request, access);
+        let result = lane.retry_request(
+            store,
+            &mut self.owner,
+            None,
+            (&request, selected_reply),
+            access,
+        );
         if lane.verifier.is_some() {
             self.member = Some(Box::new(lane));
         }

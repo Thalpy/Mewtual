@@ -42,6 +42,7 @@ pub enum NativeTextInviteRecovery {
 /// Verified signature, policy and reservation relationships. No accepted pin,
 /// present membership, expiry, possession or permission to dial is implied.
 pub struct NativeTextInvitePacketData<'a> {
+    encoded: &'a [u8],
     binding: SignedInviteBindingData,
     policy: &'a [u8],
     reservation: &'a [u8],
@@ -76,6 +77,7 @@ impl<'a> NativeTextInvitePacketData<'a> {
         let binding = SignedInviteBindingData::decode(binding)?;
         let (peer, peer_address_id, tcp_port) = check_parts(&binding, policy, reservation)?;
         Ok(Self {
+            encoded: bytes,
             binding,
             policy,
             reservation,
@@ -83,6 +85,12 @@ impl<'a> NativeTextInvitePacketData<'a> {
             peer_address_id,
             tcp_port,
         })
+    }
+
+    /// The complete validated packet, including the exact authenticated
+    /// policy and transport reservation retained by a native attempt.
+    pub fn encoded_data(&self) -> &'a [u8] {
+        self.encoded
     }
 
     pub fn binding(&self) -> &SignedInviteBindingData {
@@ -131,6 +139,42 @@ fn check_parts<'a>(
         return Err(ChatError::Scope);
     }
     check_reservation(reservation, &anchor.group)
+}
+
+pub(in crate::store) fn checked_founder_peer(
+    binding: &SignedInviteBindingData,
+    reservation: &[u8],
+) -> Result<catcoms_rt::PeerId, ChatError> {
+    checked_founder_reservation(binding, reservation).map(|value| value.0)
+}
+
+/// Reconstruct a numeric route from the signed reservation and separate local consent.
+pub(in crate::store) fn checked_founder_route(
+    binding: &SignedInviteBindingData,
+    reservation: &[u8],
+    host: std::net::IpAddr,
+) -> Result<(catcoms_rt::PeerId, String), ChatError> {
+    let (peer, address, port) = checked_founder_reservation(binding, reservation)?;
+    let family = if host.is_ipv4() { "ip4" } else { "ip6" };
+    Ok((peer, format!("/{family}/{host}/tcp/{port}/p2p/{address}")))
+}
+
+fn checked_founder_reservation<'a>(
+    binding: &SignedInviteBindingData,
+    reservation: &'a [u8],
+) -> Result<(catcoms_rt::PeerId, &'a str, u16), ChatError> {
+    use catcoms_replication::chat::join_bindings::JoinPayloadKindData;
+    if reservation.len() > MAX_ROUTING
+        || !binding.verify()
+        || binding.spec_data().inviter != binding.spec_data().anchor.founder
+        || JoinPayloadKindData::RoutingPlan.commitment_data(reservation)?
+            != binding.spec_data().public_routing_plan
+    {
+        return Err(ChatError::Scope);
+    }
+    // The same closed reservation grammar as the original invitation:
+    // authenticated identity, TCP port and exactly zero contact addresses.
+    check_reservation(reservation, &binding.spec_data().anchor.group)
 }
 
 fn check_reservation<'a>(

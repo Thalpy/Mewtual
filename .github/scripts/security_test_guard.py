@@ -65,11 +65,14 @@ def stop_owned_cohort(process: subprocess.Popen[str], timed_out: threading.Event
 def run_logged(name: str, command: list[str], directory: Path, *, cwd: Path = REPO,
                env: dict[str, str] | None = None, limit: int = 15 * 60,
                markers: tuple[re.Pattern[str], ...] = (),
+               artifact_only: bool = False,
                ) -> tuple[int, list[str], bool, list[list[tuple[str, ...]]]]:
     """Stream a child to disk, retaining at most two summaries/marker matches.
 
     Two summaries already fail the exact-one check. Always retire the child on
     exceptional output/log handling too, before cancelling its deadline thread.
+    Timed fixtures can write directly to the artifact so the runner's console
+    cannot hold up a child writing a diagnostic between timed operations.
     """
     if limit <= 0:
         raise ValueError("execution limit must be positive")
@@ -77,19 +80,27 @@ def run_logged(name: str, command: list[str], directory: Path, *, cwd: Path = RE
     print(f"{name}: {' '.join(command)}", flush=True)
     summaries: list[str] = []
     found: list[list[tuple[str, ...]]] = [[] for _ in markers]
-    with (directory / f"{name}.log").open("w", encoding="utf-8") as log:
-        with subprocess.Popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
+    with (directory / f"{name}.log").open("w+", encoding="utf-8", errors="replace") as log:
+        stdout = log if artifact_only else subprocess.PIPE
+        with subprocess.Popen(command, cwd=cwd, env=env, stdout=stdout,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                               errors="replace", start_new_session=sys.platform != "win32") as process:
             timed_out = threading.Event()
             deadline = threading.Timer(limit, stop_owned_cohort, args=(process, timed_out, limit))
             deadline.start()
             try:
-                assert process.stdout is not None
-                for line in process.stdout:
-                    log.write(line)
-                    log.flush()
-                    print(line, end="", flush=True)
+                if artifact_only:
+                    process.wait()
+                    log.seek(0)
+                    lines = log
+                else:
+                    assert process.stdout is not None
+                    lines = process.stdout
+                for line in lines:
+                    if not artifact_only:
+                        log.write(line)
+                        log.flush()
+                        print(line, end="", flush=True)
                     plain = ANSI.sub("", line)
                     if len(summaries) < 2 and SUMMARY.search(plain):
                         summaries.append(line)
@@ -105,4 +116,7 @@ def run_logged(name: str, command: list[str], directory: Path, *, cwd: Path = RE
             finally:
                 deadline.cancel()
                 deadline.join()
+    if artifact_only:
+        for summary in summaries:
+            print(summary.rstrip(), flush=True)
     return code, summaries, timed_out.is_set(), found

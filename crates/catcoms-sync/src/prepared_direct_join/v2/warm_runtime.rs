@@ -11,6 +11,10 @@ use super::first_add_proof::SelectedJoinData;
 use super::received_add::TransitionBody;
 use super::*;
 mod contact;
+mod member_discovery;
+mod review_delivery;
+#[cfg(test)]
+mod wiki_compat;
 use catcoms_mls::{
     group::text_current_add::{
         PreparedTextCurrentReceivedAdd, RetiredTextReceivedAdd, TextCurrentReceivedAddData,
@@ -18,15 +22,16 @@ use catcoms_mls::{
     },
     persist::text_current_add::TextCurrentAddAdmission,
 };
-pub use contact::{V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
+pub use contact::{RouteContactRoster, V2MemberContactData, V2_MEMBER_CONTACT_BYTES};
 
 pub type V2JoinedRuntimeInputs<T, R> = (T, R, Box<dyn Clock + Send>);
 use crate::owner_v2::{
-    open_v2_member_envelope_data, seal_v2_member_envelope_data, v2_member_envelope_topic_data,
-    JoinFactsSlot, JoinedFenceNode, MemberTransportFence, OpenedV2MemberDependencyRequest,
-    PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
-    V2JoinedFenceAdmission, V2JoinedSourceFence, V2MemberDependencyRoute, V2MemberDraftInputs,
-    V2MemberEnvelopeScopeData, V2MemberPublicationObservation, V2MemberSignRefusal,
+    open_v2_member_envelope_data, require_live_relay_author, seal_v2_member_envelope_data,
+    v2_member_envelope_topic_data, JoinFactsSlot, JoinedFenceNode, MemberTransportFence,
+    OpenedV2MemberDependencyRequest, PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission,
+    SelectedV2MemberEnvelope, V2JoinedFenceAdmission, V2JoinedMemberHistoryAccess,
+    V2JoinedSourceFence, V2MemberDependencyRoute, V2MemberDraftInputs, V2MemberEnvelopeScopeData,
+    V2MemberPublicationObservation, V2MemberSignRefusal,
 };
 use catcoms_replication::chat::{
     join_bindings::SignedWelcomeBindingData,
@@ -34,9 +39,10 @@ use catcoms_replication::chat::{
     owner_facts::OwnerFactId,
     owner_header::{HeaderKind, OwnerHeaderId, SignedOwnerHeader},
     owner_profile::AdmissionOrigin,
-    ActionDraft, ActionId, V2AdmissionCloseCompletion, V2AuthenticatedAdmission, V2FrozenAdmission,
-    V2GeneralCandidate, V2GeneralPrefixVerifier, V2GeneralRetiredData, V2HostSelectionExpectation,
-    V2OrdinarySigningGuard, V2OrdinarySigningPlan, V2PreparedSelectedHistoryData,
+    ActionDraft, ActionId, SignedAction, V2AdmissionCloseCompletion, V2AuthenticatedAdmission,
+    V2FrozenAdmission, V2GeneralCandidate, V2GeneralPrefixVerifier, V2GeneralRetiredData,
+    V2HostSelectionExpectation, V2OrdinarySigningGuard, V2OrdinarySigningPlan,
+    V2PreparedSelectedHistoryData,
 };
 
 /// Owns the original verified group, device, routing and runtime. Only a
@@ -121,12 +127,6 @@ pub struct RetiredV2JoinedAdd {
     _sdk: RetiredTextReceivedAdd,
 }
 
-impl RetiredV2JoinedAdd {
-    pub fn frozen_admission_data(&self) -> Option<&catcoms_replication::chat::V2FrozenAdmission> {
-        self._core.frozen_data()
-    }
-}
-
 impl PreparedV2JoinedMembership {
     /// Check that the bytes about to be retained by the host are the same
     /// ones this SDK candidate consumed, including the signed Core image.
@@ -192,6 +192,83 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         (self.initial.0, self.admission_id, self.initial.1)
     }
 
+    /// A normal member submits a proposal when the original Wiki has edit
+    /// review enabled. A renderer cannot supply author, role or a review bypass.
+    pub fn save_workspace_wiki(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        doc: Option<&mut catcoms_replication::EncryptedDoc>,
+        edit: crate::workspace_wiki::WorkspaceEdit<'_>,
+        keys: crate::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<crate::workspace_wiki::WikiSaveResult, SyncError> {
+        let original = self.observe_member_publication(prefix)?;
+        if !original.is_current_cached()
+            || !self
+                .native_origin
+                .as_ref()
+                .is_some_and(|bound| bound.same_original(keys.0))
+        {
+            return Err(SyncError::JoinRejected);
+        }
+        let result = edit.apply(
+            doc,
+            (
+                &self.node.device,
+                &self.node.group,
+                self.member_prefix(prefix)?
+                    .replay_data()
+                    .profile()
+                    .id()
+                    .as_bytes(),
+            ),
+            Some(&self.node.file_wrap_key),
+            Some(prefix.own_admission_data().as_bytes()),
+            Some(self.member_prefix(prefix)?.replay_data()),
+            keys,
+            rng,
+        )?;
+        original
+            .is_current_cached()
+            .then_some(result)
+            .ok_or(SyncError::JoinRejected)
+    }
+
+    /// Apply a founder-authored v0.20 Wiki update to this joined device's
+    /// detached replica. Only the owning host may commit the result after
+    /// rechecking its mounted row. No SDK or exporter leaves the node.
+    pub fn receive_founder_wiki(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        wire: &[u8],
+    ) -> Result<catcoms_replication::VerifiedFounderWorkspace, SyncError> {
+        if wire.len() > catcoms_storage::pad::OP_PAD_CEILING + 1024 {
+            return Err(SyncError::Malformed);
+        }
+        let original = self.observe_member_publication(prefix)?;
+        let verifier = self.member_prefix(prefix)?;
+        let replay = verifier.replay_data();
+        let profile = replay.profile().spec();
+        if !original.is_current_cached()
+            || self.node.group.group_id_ref() != profile.group
+            || self.node.group.epoch() != replay.mls_epoch_data()
+        {
+            return Err(SyncError::JoinRejected);
+        }
+        let sealed = catcoms_replication::SealedOp::decode(wire)?;
+        let changed = catcoms_replication::VerifiedFounderWorkspace::open(
+            &sealed,
+            &self.node.group,
+            &self.node.device,
+            &profile.founder,
+            replay.profile().id().as_bytes(),
+        )?;
+        if !original.is_current_cached() {
+            return Err(SyncError::JoinRejected);
+        }
+        Ok(changed)
+    }
+
     /// Hold the real installed node's final fence while the host issues its
     /// original save-source end. Host custody must also cover the original
     /// selected prefix through issuance. This guard performs no SDK or IO.
@@ -241,6 +318,21 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         cut: &NativeChatPreparedKeyCut,
     ) -> Result<(), SyncError> {
         self.bind_recovered_native_source(prefix, original, cut, NativeChatKeyPurpose::MemberAction)
+    }
+
+    /// Bind only the reopened node whose original selected admission still matches.
+    pub fn bind_recovered_workspace_source(
+        &mut self,
+        prefix: &PreparedV2JoinedPrefix,
+        original: &NativeChatSourceObservation,
+        cut: &NativeChatPreparedKeyCut,
+    ) -> Result<(), SyncError> {
+        self.bind_recovered_native_source(
+            prefix,
+            original,
+            cut,
+            NativeChatKeyPurpose::WorkspaceDocument,
+        )
     }
 
     fn bind_recovered_native_source(
@@ -611,6 +703,7 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         selection: &V2HostSelectionExpectation,
         selected_sdk: (u64, [u8; 32]),
     ) -> Result<RetiredV2JoinedAdd, SyncError> {
+        prefix.require_retired_history_room()?;
         let verifier = self.member_prefix(prefix)?;
         let core = candidate.core.as_ref().ok_or(SyncError::JoinRejected)?;
         verifier
@@ -630,7 +723,8 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
             .fence
             .prepare_selected_membership(*self.admission_id.as_bytes(), before, selected_sdk)
             .map_err(|_| SyncError::JoinRejected)?;
-        let core = prefix.select_member_successor(selection, &mut candidate.core)?;
+        let mut core = prefix.select_member_successor(selection, &mut candidate.core)?;
+        prefix.retain_frozen_history(&mut core);
         let sdk = sdk.install();
         self.head = header;
         self.epoch = selected_sdk.0;
@@ -649,6 +743,31 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         let scope =
             V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
         v2_member_envelope_topic_data(&self.node.group, &self.node.device, &scope)
+    }
+
+    pub fn selected_workspace_topic(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+    ) -> Result<catcoms_rt::Topic, SyncError> {
+        let scope =
+            V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
+        crate::owner_v2::workspace_topic(&self.node.group, &self.node.device, &scope)
+    }
+
+    pub fn selected_workspace_route(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+    ) -> Result<crate::owner_v2::SubscriptionRoute, SyncError> {
+        let scope =
+            V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
+        crate::owner_v2::workspace_route(
+            &self.node.group,
+            &self.node.device,
+            &scope,
+            self.member_prefix(prefix)?,
+        )
     }
 
     /// Current encrypted attempt for the host's exact saved own Admission.
@@ -702,6 +821,52 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         })
     }
 
+    /// Only a grant addressed to this selected joined node can open or answer a file page.
+    pub fn workspace_peer_responder(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+        peer: &crate::owner_v2::DiscoveredV2Member,
+    ) -> Result<crate::owner_v2::WorkspacePeerResponder<'_>, SyncError> {
+        let verifier = self.member_prefix(prefix)?;
+        self.member_history_access(prefix, channel)?.peer_responder(
+            verifier,
+            self.admission_id,
+            peer,
+        )
+    }
+
+    /// Bind an author-only copy request to the currently selected member and peer.
+    pub fn author_copy_endpoint<'a>(
+        &'a self,
+        prefix: &'a PreparedV2JoinedPrefix,
+        channel: u128,
+        peer: &'a crate::owner_v2::DiscoveredV2Member,
+    ) -> Result<crate::owner_v2::AuthorCopyEndpoint<'a>, SyncError> {
+        self.member_history_access(prefix, channel)?
+            .author_copy_endpoint(self.member_prefix(prefix)?, self.admission_id, peer)
+    }
+
+    pub fn member_history_access(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+    ) -> Result<V2JoinedMemberHistoryAccess<'_>, SyncError> {
+        let scope =
+            V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
+        Ok(V2JoinedMemberHistoryAccess {
+            group: &self.node.group,
+            device: &self.node.device,
+            scope,
+            local: self.local_peer_data(),
+        })
+    }
+
+    /// The original runtime's clock for expiring local relay cursors.
+    pub fn member_history_time_ms(&self) -> u64 {
+        self.node.clock.monotonic_ms()
+    }
+
     pub fn prepare_member_dependency_request(
         &self,
         prefix: &PreparedV2JoinedPrefix,
@@ -746,6 +911,95 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         )
     }
 
+    /// Prepare an exact archive fetch on the caller's approved connected
+    /// route. This purpose never falls back to the provider's own outbox.
+    pub fn prepare_member_archive_relay_request(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+        route: V2MemberDependencyRoute,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<PreparedV2MemberDependencyRequest, SyncError> {
+        if route.requester != self.local_peer_data() {
+            return Err(SyncError::JoinRejected);
+        }
+        let scope =
+            V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
+        PreparedV2MemberDependencyRequest::prepare_archive_relay(
+            &self.node.group,
+            &self.node.device,
+            scope,
+            route,
+            action,
+            rng,
+        )
+    }
+
+    /// Authenticate one exact relay request. The host must separately check
+    /// its contact approval and retain the original transport lease.
+    pub fn open_member_archive_relay_request(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+        route: V2MemberDependencyRoute,
+        wire: &[u8],
+    ) -> Result<OpenedV2MemberDependencyRequest, SyncError> {
+        if route.provider != self.local_peer_data() {
+            return Err(SyncError::JoinRejected);
+        }
+        let scope =
+            V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
+        OpenedV2MemberDependencyRequest::open_archive_relay(
+            &self.node.group,
+            &self.node.device,
+            scope,
+            route,
+            wire,
+        )
+    }
+
+    /// Seal a copy of the exact selected original. A connected holder may
+    /// carry the action only while its original author Admission is live.
+    pub fn seal_member_archive_relay_reply(
+        &self,
+        prefix: &PreparedV2JoinedPrefix,
+        channel: u128,
+        route: V2MemberDependencyRoute,
+        request: &OpenedV2MemberDependencyRequest,
+        saved: Option<(OwnerFactId, &SignedAction, &[u8])>,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Vec<u8>, SyncError> {
+        if route.provider != self.local_peer_data() {
+            return Err(SyncError::JoinRejected);
+        }
+        let verifier = self.member_prefix(prefix)?;
+        let scope = V2MemberEnvelopeScopeData::for_selected_prefix(verifier, channel)?;
+        // Do not distinguish an ineligible retained original from a miss
+        // on the wire. Storage failures still fail in the caller.
+        let eligible = saved.filter(|(admission, action, _)| {
+            require_live_relay_author(verifier, *admission, action).is_ok()
+        });
+        let original = if let Some((admission, action, bytes)) = eligible {
+            // Both the parsed action and bytes come from the selected bundle.
+            // Confirm their equality at this boundary before using its author.
+            if SignedAction::decode(bytes).as_ref().ok() != Some(action) {
+                return Err(SyncError::Malformed);
+            }
+            Some((admission, bytes))
+        } else {
+            None
+        };
+        request.seal_archive_reply(
+            &self.node.group,
+            &self.node.device,
+            &scope,
+            route,
+            original,
+            rng,
+        )
+    }
+
     pub fn seal_member_dependency_reply(
         &self,
         prefix: &PreparedV2JoinedPrefix,
@@ -780,14 +1034,25 @@ impl<T: MeshTransport, R: CryptoRngCore> ClosedV2JoinedNode<T, R> {
         request: &PreparedV2MemberDependencyRequest,
         wire: &[u8],
     ) -> Result<Option<SelectedV2MemberEnvelope>, SyncError> {
-        if route.requester != self.local_peer_data() {
+        if route.requester != self.local_peer_data()
+            || !(request.is_own_original() || request.is_archive_relay())
+        {
             return Err(SyncError::JoinRejected);
         }
         let observation = self.observe_member_publication(prefix)?;
-        let scope =
-            V2MemberEnvelopeScopeData::for_selected_prefix(self.member_prefix(prefix)?, channel)?;
+        let verifier = self.member_prefix(prefix)?;
+        let scope = V2MemberEnvelopeScopeData::for_selected_prefix(verifier, channel)?;
         let opened =
             request.open_reply(&self.node.group, &self.node.device, &scope, route, wire)?;
+        if request.is_archive_relay() {
+            if let Some(original) = &opened {
+                require_live_relay_author(
+                    verifier,
+                    original.admission_data(),
+                    original.action_data(),
+                )?;
+            }
+        }
         Ok(opened.map(|opened| SelectedV2MemberEnvelope {
             opened,
             recipient: self.admission.clone(),

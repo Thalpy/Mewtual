@@ -26,6 +26,16 @@ test("native GIF reveal failure remains an acknowledged save at its real path", 
   assert.equal("name" in ipc.calls[0].args, false); assert.equal("path" in ipc.calls[0].args, false);
 });
 
+test("GIF export sends the channel and original Chat V2 membership captured with the frames", async () => {
+  const ipc = fakeIpc();
+  const target = { server: 7, channel: "1", expectedContext: id64(12) };
+  ipc.on("export_studio_gif", () => ({ path: "clip.gif", displayed: true, warning: null, contentValidation: "matched" }));
+  await exportStudioGif(ipc, target, packageBytes());
+  const { bytesB64, ...actual } = ipc.calls[0].args;
+  assert.deepEqual(actual, target);
+  assert.equal(typeof bytesB64, "string");
+});
+
 test("media input is validated before IPC and malformed GIF acknowledgements refuse", async () => {
   const ipc = fakeIpc();
   await assert.rejects(publishStudioPixa(ipc, 7, new Uint8Array([1])));

@@ -1,5 +1,324 @@
 # Chat, files and voice implementation evidence
 
+## Native Text Chat V2 membership and history integration
+
+The 50-member TCP case passed with the standard profile on local Windows
+at `5c98cf68`, `d9ec1dfa` and `4dc497ac`. Hosted Linux passed on the
+first two revisions and again at `ef21a902` in 261 seconds.
+Both partitions selected their own writes, recovered the complete signed
+union through the two restarted holders, and read both archives after
+solo reopen. [Latest Linux scale result](https://github.com/Thalpy/Mewtual/actions/runs/46632318514)
+
+The hosted Windows scale run at `ef21a902` received the
+next Welcome before the connected deadline. It registered the membership
+and published the native row 3.487 seconds after the 45-second cutoff.
+The run ended during enrolment, before partition and recovery.
+[Windows trace](https://github.com/Thalpy/Mewtual/actions/runs/46632312743/job/142589761282)
+
+The standard hosted Windows run at `4dc497ac` used the bounded fallback
+to receive the exact Welcome and covered the review catalogue just
+before the same cutoff. Adopting the selected catalogue and verifying
+the original row exceeded the remaining time. The next warm path keeps
+the final named checks and uses the held catalogue and matched index
+copies to reduce repeated reads. Hosted scale and physical two-desktop
+acceptance remain open. [Windows standard-profile trace](https://github.com/Thalpy/Mewtual/actions/runs/46646292319/job/142638323488)
+
+The five-client TCP test exchanged exact signed originals between independent
+partitions through the only remaining bridge and proved the selected history
+after solo reopen. The focused governing and bubble lanes passed on Linux
+and Windows at `b18a808a`. The five-client case passed again on Windows with
+the founder's idle outbox scheduling change.
+
+- At `5312d98c`, the Linux 20- and 50-member tests passed. The 50-member
+  test took 355.84 seconds and checked exact signed history through the
+  remaining bridge and after solo reopen. A prior Windows 20-member run
+  passed at `5a0101e7`. At `a0432530`, Windows 50 verified epoch 23,
+  then the next Welcome reached its joiner 50 ms after the connected
+  receive deadline on that revision.
+  [Linux 20](https://github.com/Thalpy/Mewtual/actions/runs/46559206403)
+  · [Linux 50](https://github.com/Thalpy/Mewtual/actions/runs/46559420042)
+  · [Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46534063926)
+  · [Windows 50](https://github.com/Thalpy/Mewtual/actions/runs/46563740546).
+- At `c93ef780`, all five native history tests passed on each hosted
+  platform, including the five-node bridge, nested history without live
+  gossip, and the retained row proof. All 22 focused history tests passed
+  locally on Windows. The Windows 20-member run selected epoch 19. Its
+  oldest member's common-parent archive write returned success about
+  2.1 seconds after the read cutoff. The partition checks did not run.
+  [Native history](https://github.com/Thalpy/Mewtual/actions/runs/46564976214)
+  · [Windows 20](https://github.com/Thalpy/Mewtual/actions/runs/46564978205).
+
+- Linux and Windows passed the first-Add startup recovery lane at `1287fd41`.
+  A torn SDK Entry preserved the original reservation. A covered unentered
+  reservation or its Fence-only remainder allowed the original request to
+  complete with the same selected genesis file.
+  [First-Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46261534787).
+- The later-Add regression passed locally on Windows and in Linux and
+  Windows CI at `4c4c9220`.
+  It preserved a competing Remove Entry and the original Add files. After
+  removing the obstruction, the same saved Join request completed and the
+  previous selected Head file remained in place until that Join.
+  [Founder restart CI](https://github.com/Thalpy/Mewtual/actions/runs/46263682020).
+- The focused Windows cases passed Join table contention at `89085c2d` and
+  an unentered Remove Intent at `7dcd5e8c`. The Join used one TCP request.
+  Remove startup retained the original selected Head and roster after
+  the obstruction was removed. The normal removal then succeeded.
+- At `88a2ab50`, Linux and Windows passed first-Add recovery from the
+  original signed Response and exact recovery copies.
+  [Cold Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46292112180).
+- At `4ae1bc86`, Linux and Windows passed the focused connected Join
+  lane with the original bounded retry.
+  [Connected Join CI](https://github.com/Thalpy/Mewtual/actions/runs/46293075498).
+- At `3d336edc`, both platforms passed the governing lane, including the
+  test that a surviving requester gets its own original reply. Seven
+  focused Windows cases passed locally, including nested history with
+  gossip parked and the exact Stage replacement refusal on rejoin.
+  [Governing CI](https://github.com/Thalpy/Mewtual/actions/runs/46293974916).
+
+- At `70694064`, Linux and Windows passed the focused governing and later
+  Add lanes, including stable signed discovery and recovery from the
+  original later Welcome signature.
+  [Governing CI](https://github.com/Thalpy/Mewtual/actions/runs/46310630070)
+  · [Later Add CI](https://github.com/Thalpy/Mewtual/actions/runs/46310628608).
+- The optimized Linux 50-member scenario at `70694064` passed in
+  422.91 seconds. It exchanged the exact signed union through the
+  remaining TCP bridge and verified it after solo reopen. The Windows
+  job reached its 70-minute prebuild guard before the test ran.
+  [50-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46310628603).
+- Both default-profile 20-member jobs at `890a173b` published the member-16
+  Join reply within 39 seconds. Both test callers exceeded their
+  45-second bound while still awaiting connected worker startup. These
+  jobs ended before partition. The Linux native review passed. The Windows
+  review missed the deepest of four signed originals at the cutoff and
+  stopped on Busy in the separate pinned-range history read.
+  [20-member CI](https://github.com/Thalpy/Mewtual/actions/runs/46314295810)
+  · [Native review CI](https://github.com/Thalpy/Mewtual/actions/runs/46314296229).
+- All six focused Remove cases passed on Linux and Windows at `e849578e`, covering
+  unentered intent, the legacy Stage-only refusal, the covered pair alone,
+  the exact Stage and Archive prefixes, and independent completion from
+  intact canonical files beside a damaged copy. The positive recovery
+  cases checked the exact signed archive and repeated cold reopen.
+  [Hosted Remove lane](https://github.com/Thalpy/Mewtual/actions/runs/46319362555).
+- At `a4cee200`, the corrected Linux 20-member fixture joined all 19 members
+  and then stopped on Busy during contact sharing. Windows stopped when
+  the oldest member selected epoch 16 about 2.3 seconds after its cutoff.
+  Linux passed the native review lane. Windows passed 11 of 12, including
+  the cold Join's pinned history read. The Windows nested-history case
+  still missed the cutoff.
+  [20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46320184163)
+  · [Native review rerun](https://github.com/Thalpy/Mewtual/actions/runs/46320185547).
+- Both focused Windows App tests passed at `6fe5169c`. The Remove case
+  exhausted the output pool before Header Attempt and then selected the
+  same Remove. The relay case preserved an equal-byte substituted file,
+  refused to reply, and returned the exact signed Edit after restoration
+  and a fresh request. The Windows native nested case then selected all
+  four originals before the same deadline with live gossip parked.
+- At `c6d861f3` the focused native review and all six Remove recovery
+  tests passed on both Linux and Windows. This includes the hosted
+  nested history case, the pinned-range read, and authorized held-post
+  review and lock tests.
+  [Native review](https://github.com/Thalpy/Mewtual/actions/runs/46324586751)
+  · [Remove recovery](https://github.com/Thalpy/Mewtual/actions/runs/46324584633).
+- At `0e55da51`, native governing and default indexed archive
+  predecessor checks passed on Linux and Windows. The Linux 20-member
+  run exhausted the original Welcome window during enrollment.
+  The Windows run finished enrollment and missed one reply inside
+  a partition before relinking its bridge. Both scale results remain
+  open. [Governing checks](https://github.com/Thalpy/Mewtual/actions/runs/46329245726)
+  · [Archive predecessor](https://github.com/Thalpy/Mewtual/actions/runs/46329245503)
+  · [20-member rerun](https://github.com/Thalpy/Mewtual/actions/runs/46329246963).
+- At `0e5ee5fc`, both default 20-member jobs exhausted the existing
+  20-second Welcome window during enrollment. Both attempts reached the
+  founder. Their window included waiting behind other work on the same row.
+  The Windows 50-member run with the crypto packages optimized reached
+  Add 17. The oldest member still held epoch 16 at its cutoff. One proof
+  failed before the Welcome was returned, and two later requests could
+  not enter the full governing queue.
+  [20-member results](https://github.com/Thalpy/Mewtual/actions/runs/46337984368)
+  · [Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46337983751).
+- The full native run at `0e55da51` passed 1,362 tests on Linux and 1,361
+  on Windows, with two ignored on each. Both failed the previously
+  recorded three-peer Voice V2 case. Windows also missed one of four
+  signed originals in the nested Text V2 history case. At `0e5ee5fc`
+  that Text case passed a focused Windows rerun with the same cutoff.
+  [Full native results](https://github.com/Thalpy/Mewtual/actions/runs/46329246232).
+- At `a0f3a17e`, all six focused App cases passed on Linux and Windows,
+  including the exact installed Join response and its governing archive.
+  At `9dc53dd0`, the Windows regression also refused an equal-byte
+  replacement of the governance marker at the retained Welcome read.
+  Restoring the file yielded the same original response and signed proof.
+  [Focused App results](https://github.com/Thalpy/Mewtual/actions/runs/46342011644).
+- At `a0f3a17e`, the populated default-archive rollback passed on Linux
+  and Windows. The five-client test closed both history holders after
+  bridging. A probe built from pinned main `95763d15` opened the ordinary
+  control vault, explicitly refused the populated selected vault and
+  verified its files byte for byte. The candidate reopened the same vault
+  alone and verified the exact signed originals and deletion projection.
+  [Populated rollback results](https://github.com/Thalpy/Mewtual/actions/runs/46342010856).
+- At `fd283d70`, the focused governing lane passed on Linux and Windows.
+  The same row turn accepted three identical TCP requests. After the
+  first connection closed, both survivors selected the signed successor
+  through their own replies. The Windows Net test also held four queue
+  positions and verified that a different request kept its FIFO place.
+  [Native governing results](https://github.com/Thalpy/Mewtual/actions/runs/46345148299).
+- At `fd283d70`, the default Linux 20-member test completed enrollment,
+  both partitions, bridge convergence and solo reopen. Windows enrolled
+  all 19 joiners. Its cutoff expired while observing a partition Edit on
+  the oldest holder. That holder logged an archive result for the same
+  signed Edit. The log lacks monotonic times for that result and its last
+  completed read, so it cannot determine which crossed the cutoff.
+  [20-member results](https://github.com/Thalpy/Mewtual/actions/runs/46345148454).
+- At `c98fc730`, the two-process TCP test passed on Linux and Windows.
+  The pinned main actor omitted the three reserved request tags and
+  returned an empty reply for the later discovery tag. Its mode, roster and history
+  held through those requests. The candidate then joined the same legacy
+  group normally, and the pinned actor selected its actual message.
+  [Mixed-version TCP results](https://github.com/Thalpy/Mewtual/actions/runs/46347070166).
+- The `fd283d70` Windows 50-member diagnostic enrolled 27 joiners
+  before another Welcome expired. The earlier whole-harness opt-level 1
+  attempt at `9dc53dd0` hit its 70-minute Windows build limit. New
+  Windows runs optimize the App crate alongside the existing seven
+  crypto crates, with debug checks and the same scenario deadlines.
+  [50-member results](https://github.com/Thalpy/Mewtual/actions/runs/46345146585)
+  · [Whole-harness optimization results](https://github.com/Thalpy/Mewtual/actions/runs/46343617956).
+- The Linux native review at `44fb7a7b` passed the mounted Leave refusal
+  case. The joined-provider history case fetched from the correct holder,
+  then ran out of its original 45-second window before selecting two
+  records. The deepest reply was still queued. The carried Delete had
+  been fetched again after its signed ancestors arrived. The Windows
+  native review passed the same case. The focused Windows App regression
+  for the new held registry read refused a late equal-byte replacement,
+  then staged the same paid TCP reply after restoring the original file.
+  The last archive write still uses its full proof.
+  [Native review results](https://github.com/Thalpy/Mewtual/actions/runs/46348480193).
+- At `fe9c757f`, the default Windows 20-member run reached both
+  partitions. Eight other recipients archived the same signed reply.
+  The isolated holder reported a live gossip drop and its final completed
+  archive read still found no reply from that author. The cached contact
+  was present at cutoff. The run recorded neither a received history
+  offer from that author to the holder nor an exact reply request for
+  that action. The drop event had no action ID.
+  [Windows scale result](https://github.com/Thalpy/Mewtual/actions/runs/46350257342).
+- At `a0798bf9` the focused Windows native review passed, including
+  the four exact originals from the joined provider. Linux selected
+  the first three originals before the existing 45-second cutoff.
+  The worker had selected the last Delete's ancestors and attempted the
+  last fetch again when the cutoff expired. Both platforms exercised the
+  same authorized archive path.
+  [Held archive review results](https://github.com/Thalpy/Mewtual/actions/runs/46352858608).
+- At `4c92085a`, the Windows 50-member diagnostic optimized the App and
+  crypto crates. It enrolled 24 joiners and stopped while checking the
+  oldest member for epoch 25. The received signed successor spent 4.0
+  seconds waiting for its row and 3.7 seconds in the final apply. It
+  selected 286 ms after the scenario cutoff. The job ended before the
+  partition cases. [Windows 50-member result](https://github.com/Thalpy/Mewtual/actions/runs/46352557000).
+- The older full native jobs at `fd283d70` reached the two-hour workflow
+  limit before printing their failure summaries. Four Text V2 cases
+  had failed on Linux and five had failed on Windows, including the
+  joined-provider history case on both. Linux also reported Voice
+  failures. The new full native lane isolates one test at a time and
+  allows the runner to reach its summary. The test deadlines and
+  slow root catch-up deferral are unchanged.
+  [Linux job](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378571)
+  · [Windows job](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378569).
+- The `a0798bf9` Linux 20-member run again completed both partitions,
+  bridge recovery and solo reopen. The Windows run appeared to reject
+  its common parent. The writer log shows all 19 native rows selected
+  that exact signed action before the cutoff. The oldest recipient's
+  last checked read finished before any of those writes.
+  The fixture now accepts a dated successful write for the same exact
+  row and action by the existing cutoff. It still checks the archived
+  signed bytes under the same topology. The Windows five-client bridge
+  test and the focused readback test passed with this change.
+  [20-member comparison](https://github.com/Thalpy/Mewtual/actions/runs/46354647151).
+- Both hosted native review jobs passed at `678dcbee`, including
+  the loss-hint scheduler case and the nested signed history test.
+  The later retained-stage change passed the focused Windows App and
+  native tests. New scale and native review results are pending.
+  [Gossip-loss review](https://github.com/Thalpy/Mewtual/actions/runs/46356905128).
+- The full Linux root run at `fd283d70` reported a failure in the exact
+  row-close authorization test. A separate Studio fixture then overflowed
+  its test thread stack and aborted the App test binary before it could
+  print the earlier failure's details. The Studio fixture now runs on
+  a dedicated test stack with the same actor logic and existing timeout.
+  Both cases are in the focused root lane. The full root gate remains open.
+  [Linux root run](https://github.com/Thalpy/Mewtual/actions/runs/46345393148/job/141606378457).
+
+The native text switch is off. Durable voluntary Leave has a focused
+TCP regression covering lock ordering, a lost reply, the retained signed
+eviction and read-only founder audit. At `e8f31e9e`, Linux passed the
+focused native history lane. Windows passed the smaller native scenarios
+before missing the deepest signed reply in the nested case. Its final
+45-second observation recorded the other three signed originals.
+The same case passed locally on Windows. The newer Windows scale runs
+ended while the oldest member was catching up to epoch 26 in the 50-member
+case and while a partition lacked one signed reply in the 20-member case.
+At `54bcd2b6` the five focused native history cases passed on both hosted
+platforms. Windows selected the deepest reply with 4.0 seconds left of
+the original observation window. See the current handover for the scale
+queue evidence and corrections.
+[Focused native history](https://github.com/Thalpy/Mewtual/actions/runs/46437329484)
+· [Passing history reruns](https://github.com/Thalpy/Mewtual/actions/runs/46449186620)
+· [Handover](../HANDOVER.md#native-text-chat-v2-recovery-under-contention).
+
+Cross-platform scale evidence, whole-suite gates, mixed-version
+deployment testing and independent two-device testing remain open.
+Ambiguous SDK entry without a covered signed outcome still holds the
+original journal for recovery. Populated opt-in archive migration remains
+broader rollout work.
+
+
+## Automatic received history on the desktop (26 November 2026)
+
+PR #147's Windows native rerun passed both focused cases. A real approved
+TCP request waited on the busy provider's original row permit. After its
+release, the same request returned the three offered actions. With the
+founder stopped and the recipient's live gossip receiver parked, the desktop
+worker selected the missed reply and deletion and emitted its ordinary
+renderer invalidations. A guarded read showed the reply and omitted the
+deleted parent. The archive-debt regression also passed.
+
+Earlier runs exposed a discard at the provider's local permit. The provider
+now waits with both its native row and original request cancellations active.
+An additional test-only observation guard serializes the final archive
+assertions for the hosted rerun. Root and native suite sign-off, cross-author
+recovery, and physical acceptance remain open.
+[Automatic history pull request](https://github.com/Thalpy/Mewtual/pull/147).
+
+## Recovery of missed own-outbox originals (26 November 2026)
+
+The Windows mounted test on `93caf758` used real loopback TCP between two
+joined members after the founder retired. The sender saved the exact Create,
+Edit and Delete before connectivity. The receiver had no subscription or IDs
+for those actions. A one-sided contact approval received no page. With both
+contacts approved, the receiver learned the ordered IDs, fetched the matching
+signed envelopes and durably archived them. Reopening the sender recovered all
+three exact saved requests. Reopening the recipient verified all three archive
+IDs and the deletion. Reapproving a replaced contact left the earlier page
+revoked on the same lease.
+
+The focused Windows App run passed 13 tests. The two wire tests exercised
+frozen ends, filtered pages, bounds, exact request binding and wrong routes.
+The compiled App inventory contained 384 ordinary native-registry tests,
+including 108 in operational sources. The exact-count script, formatting and
+both static repository gates passed. Hosted validation is pending. Automatic
+worker scheduling, cross-author dependency recovery, archive relaying and
+physical testing remain open.
+
+## Founder-offline history across joined restarts (26 November 2026)
+
+The focused Windows run of the mounted regression in `01f74681` passed.
+The founder admitted two members and fully retired. One member then sent a
+Create, Edit and Delete over real loopback TCP. The recipient matched each
+full signed envelope against the sender's outbox and saved it to the
+selected archive. Guarded projection showed the edit and then the deletion.
+
+After both original sources drained, independent store reopens recovered
+the sender's three exact retry receipts and the recipient's three original
+action IDs. The recipient's archive still projected the deletion. This
+covers a graceful restart of both joined vaults. Missed-action catch-up,
+abrupt-crash recovery and physical network acceptance remain open.
+
 ## Native joined text and ordinary member transport (22 November 2026)
 
 Windows and Linux exercised native Join, local joined text save with the founder

@@ -63,3 +63,9 @@ test("failed release refreshes its partially committed state only in the current
   await assert.rejects(mutateFileInventory(failure, refresh, () => false), /after rename/);
   assert.equal(refreshes, 1);
 });
+
+test("a native listing describes local custody while peer availability is unknown", () => {
+  assert.equal(fileAvailability(0, 2, null).label, "Not cached here");
+  assert.equal(fileAvailability(1, 2, null).label, "Partial 1/2");
+  assert.equal(fileAvailability(2, 2, null).label, "Cached here");
+});

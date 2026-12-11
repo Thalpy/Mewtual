@@ -7,19 +7,29 @@ use super::*;
 use catcoms_crypto::DeviceId;
 use catcoms_mls::persist::{restore_server_text_current_bounded, TextCurrentSdkRestoreAdmission};
 use catcoms_replication::chat::{
-    join_bindings::GenesisAnchorBindingData, owner_facts::OwnerFactId, owner_header::HeaderKind,
-    owner_state::StateFrame,
+    join_bindings::GenesisAnchorBindingData,
+    owner_facts::OwnerFactId,
+    owner_header::HeaderKind,
+    owner_state::{transition::ReplayBody, StateFrame},
 };
 
+mod add;
+mod invite;
 mod member_signing;
 mod member_transport;
+mod removal;
+mod review;
+pub use add::{PreparedV2RecoveredAddInstall, V2RecoveredFounderAddSigning};
 
 /// Paid private graph. Source installation, Core replay and publication have
 /// their own Host proofs and cannot be authorized by these recovered labels.
 pub struct PreparedV2FounderRecoveredAdd {
+    pending: Option<Box<PendingAdd>>,
+    removal: Option<Box<PendingRemoval>>,
     device: MlsDevice,
     group: ServerGroup,
     expected: V2InstalledFounderAddData,
+    source: BootstrapSourceId,
     founder: OwnerFactId,
     signer: [u8; 32],
     member: Option<V2AuthenticatedAdmission>,
@@ -28,6 +38,7 @@ pub struct PreparedV2FounderRecoveredAdd {
 }
 
 struct GenesisRestoreScope<'a> {
+    source: BootstrapSourceId,
     group: &'a [u8],
     signer: [u8; 32],
     profile: OwnerFactId,
@@ -48,6 +59,7 @@ impl PreparedV2FounderRecoveredAdd {
         let context = original.context.spec_data();
         Self::restore_checked(
             GenesisRestoreScope {
+                source: original.source,
                 group: context.group,
                 signer: context.signer,
                 profile: original.profile.id(),
@@ -73,10 +85,12 @@ impl PreparedV2FounderRecoveredAdd {
         snapshot: &[u8],
         admission: TextCurrentSdkRestoreAdmission,
     ) -> Result<Self, SyncError> {
+        let source = original.source_id_data();
         let original = original.genesis_public_data();
         let context = original.context_data().spec_data();
         Self::restore_checked(
             GenesisRestoreScope {
+                source,
                 group: context.group,
                 signer: context.signer,
                 profile: original.profile_data().id(),
@@ -123,6 +137,51 @@ impl PreparedV2FounderRecoveredAdd {
         Self::restore_selected_membership(original, expected, None, proof, snapshot, admission)
     }
 
+    /// Restore a closed SDK graph from the host's selected membership archive.
+    /// The host holds the original files and pays for replay. This method
+    /// starts from the original bootstrap and checks each signed successor
+    /// without accepting a precomputed prefix or assembling a Welcome frame.
+    pub fn restore_from_governing_steps<'a>(
+        original: &OpenedBootstrapSourceData,
+        expected: V2InstalledFounderAddData,
+        selected_admission: Option<OwnerFactId>,
+        steps: impl Iterator<Item = crate::V2GoverningJoinStepData<'a>>,
+        snapshot: &[u8],
+        admission: TextCurrentSdkRestoreAdmission,
+    ) -> Result<Self, SyncError> {
+        if !(2..=crate::MAX_V2_GOVERNING_JOIN_STEPS as u64).contains(&expected.epoch) {
+            return Err(unavailable());
+        }
+        let genesis = original.genesis_public_data();
+        let mut replay = ReplayMath::from_genesis(
+            genesis.profile_data(),
+            genesis.admission_data(),
+            genesis.header_data(),
+            genesis.image_data(),
+        )
+        .map_err(|_| unavailable())?;
+        let mut last = None;
+        for (index, step) in steps.enumerate() {
+            if index as u64 >= expected.epoch {
+                return Err(unavailable());
+            }
+            let member = match &step.body {
+                ReplayBody::Admission(body) => Some(body.admission_id()),
+                ReplayBody::Removal(_) if index != 0 => None,
+                _ => return Err(unavailable()),
+            };
+            replay = replay
+                .derive_successor(step.header, step.body, step.image)
+                .map_err(|_| unavailable())?
+                .next;
+            last = Some(member);
+        }
+        if last != Some(selected_admission) {
+            return Err(unavailable());
+        }
+        Self::restore_replayed_membership(original, expected, &replay, snapshot, admission)
+    }
+
     fn restore_selected_membership(
         original: &OpenedBootstrapSourceData,
         expected: V2InstalledFounderAddData,
@@ -152,7 +211,18 @@ impl PreparedV2FounderRecoveredAdd {
             Some(joined) => proof.verify_selected_add(&anchor, expected.header, joined)?,
             None => proof.verify_selected_removal(&anchor, expected.header)?,
         };
-        if replay.header().spec().state != expected.state
+        Self::restore_replayed_membership(original, expected, &replay, snapshot, admission)
+    }
+
+    fn restore_replayed_membership(
+        original: &OpenedBootstrapSourceData,
+        expected: V2InstalledFounderAddData,
+        replay: &ReplayMath,
+        snapshot: &[u8],
+        admission: TextCurrentSdkRestoreAdmission,
+    ) -> Result<Self, SyncError> {
+        if replay.header().id() != expected.header
+            || replay.header().spec().state != expected.state
             || replay.mls_epoch_data() != expected.epoch
         {
             return Err(unavailable());
@@ -161,13 +231,16 @@ impl PreparedV2FounderRecoveredAdd {
         state
             .verify_header_binding(replay.header())
             .map_err(|_| unavailable())?;
+        let genesis = original.genesis_public_data();
+        let context = genesis.context_data().spec_data();
         Self::restore_graph(
             GenesisRestoreScope {
+                source: original.source_id_data(),
                 group: context.group,
                 signer: context.signer,
-                profile: profile.id(),
-                header: genesis_header.id(),
-                founder,
+                profile: genesis.profile_data().id(),
+                header: genesis.header_data().id(),
+                founder: genesis.admission_data().admission_id(),
             },
             expected,
             &state,
@@ -244,9 +317,12 @@ impl PreparedV2FounderRecoveredAdd {
             return Err(unavailable());
         }
         Ok(Self {
+            pending: None,
+            removal: None,
             device,
             group,
             expected,
+            source: context.source,
             founder: context.founder,
             signer: context.signer,
             member: None,

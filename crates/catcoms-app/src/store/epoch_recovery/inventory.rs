@@ -359,12 +359,31 @@ impl EpochStorageInventory {
         server: u64,
         group: &[u8],
     ) -> Result<Vec<StorageRecord>, AppError> {
+        self.records_for_scopes(server, group, false)
+    }
+
+    /// Native Studio records bind visibility to one admission. All prior admissions
+    /// of the same MLS group still consume that group's physical storage allowance.
+    pub(crate) fn studio_records_for_group(
+        &self,
+        server: u64,
+        group: &[u8],
+    ) -> Result<Vec<StorageRecord>, AppError> {
+        self.records_for_scopes(server, group, true)
+    }
+
+    fn records_for_scopes(
+        &self,
+        server: u64,
+        group: &[u8],
+        include_prior: bool,
+    ) -> Result<Vec<StorageRecord>, AppError> {
         StorageScope::new(server, group).map_err(invalid)?;
         if self.unresolved_orphans() != 0 {
             return Err(invalid("unresolved epoch staging ownership"));
         }
         let belongs = |entry: &EpochStorageInventoryEntry| {
-            entry.server == server && entry.document.server_id == group
+            (include_prior || entry.server == server) && entry.document.server_id == group
         };
         let mut result: Vec<_> = self
             .records

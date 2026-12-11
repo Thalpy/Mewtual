@@ -117,6 +117,10 @@ pub struct EpochStudioState {
     source: Option<source::SourceVersion>,
 }
 impl EpochStudioState {
+    /// Read-only P1 view of a source revalidated for this native membership.
+    pub(in crate::store) fn native_unit(&mut self) -> &mut StudioEpoch {
+        &mut self.unit
+    }
     /// Exact current signed-log envelopes, never seed-attributed values.
     pub(crate) fn current_operations(
         &self,
@@ -192,6 +196,16 @@ impl ServerStore {
         group: &ServerGroup,
         inventory: &EpochStorageInventory,
     ) -> Result<EpochStudioBudget, AppError> {
+        self.studio_storage_budget_for_group(server, group.group_id_ref(), inventory, false)
+    }
+
+    pub(crate) fn studio_storage_budget_for_group(
+        &mut self,
+        server: u64,
+        group: &[u8],
+        inventory: &EpochStorageInventory,
+        include_prior: bool,
+    ) -> Result<EpochStudioBudget, AppError> {
         if inventory.coverage()
             != EpochInventoryCoverage::RecoveryOwnerReceiptsIntentsRegistryAndStudio
             || !Arc::ptr_eq(&inventory.studio_generation, &self.studio_generation)
@@ -200,10 +214,14 @@ impl ServerStore {
         {
             return Err(invalid("fresh five-family inventory required"));
         }
-        let scope = StorageScope::new(server, &group.group_id()).map_err(invalid)?;
+        let scope = StorageScope::new(server, group).map_err(invalid)?;
         let storage = EpochStorageBudget::from_inventory(
             scope.clone(),
-            inventory.records_for_server(server, &group.group_id())?,
+            if include_prior {
+                inventory.studio_records_for_group(server, group)?
+            } else {
+                inventory.records_for_server(server, group)?
+            },
         )
         .map_err(invalid)?;
         let intents = EpochIntentBudget::from_inventory(inventory)?;
@@ -321,7 +339,19 @@ impl ServerStore {
         target: StudioTarget,
         device: &MlsDevice,
     ) -> Result<Option<EpochStudioState>, AppError> {
-        let logical = target.document(&group.group_id()).map_err(invalid)?;
+        self.load_studio_epoch_for(server, group.group_id_ref(), target, |bytes| {
+            source::restore_unit(bytes, group, target, device.device_id())
+        })
+    }
+
+    pub(crate) fn load_studio_epoch_for(
+        &self,
+        server: u64,
+        group: &[u8],
+        target: StudioTarget,
+        restore: impl FnOnce(&[u8]) -> Result<StudioEpoch, AppError>,
+    ) -> Result<Option<EpochStudioState>, AppError> {
+        let logical = target.document(group).map_err(invalid)?;
         let scope = scope_bytes(server, &logical)?;
         self.read_studio_record(&scope)?
             .map(|bytes| {
@@ -330,7 +360,7 @@ impl ServerStore {
                 if stored != target {
                     return Err(invalid("wrong object channel"));
                 }
-                let unit = source::restore_unit(snapshot, group, target, device.device_id())?;
+                let unit = restore(snapshot)?;
                 let source =
                     self.studio_source_version(server, &unit, &bytes.plain, bytes.physical_bytes)?;
                 Ok(EpochStudioState {
@@ -404,9 +434,7 @@ impl ServerStore {
         // cannot silently become a fresh epoch-zero document with a newly stranded intent.
         let (mut unit, observed, before) =
             self.checked_studio_source(server, group, target, device, true, &mut budget.storage)?;
-        if unit.doc_id() != expected_doc_id {
-            return Err(invalid("edit belongs to a retired epoch"));
-        }
+        require_edit_epoch(unit.doc_id(), expected_doc_id)?;
         unit.validate_local_edit(device, group, &operation, ts)
             .map_err(invalid)?;
         self.prepare_epoch_intent_with_io(
@@ -439,6 +467,56 @@ impl ServerStore {
         )?;
         Ok((sealed, state))
     }
+    /// The native V2 signer stays in the original node. Both backends use
+    /// the same five-family budget and intent-before-signed-epoch barriers.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn edit_native_studio_epoch(
+        &mut self,
+        server: u64,
+        access: &mut catcoms_sync::workspace_wiki::studio::StudioAccess<'_>,
+        target: StudioTarget,
+        expected: u128,
+        op: DomainOp,
+        ts: u64,
+        budget: &mut EpochStudioBudget,
+    ) -> Result<EpochStudioState, AppError> {
+        self.enter_studio_budget_scope(server, access.group(), budget)?;
+        let logical = target.document(access.group()).map_err(invalid)?;
+        let (mut unit, observed, before) = self.checked_studio_source_for(
+            server,
+            access.group(),
+            target,
+            true,
+            &mut budget.storage,
+            |bytes| Ok(access.restore(target, bytes)?),
+        )?;
+        require_edit_epoch(unit.doc_id(), expected)?;
+        access.validate(&unit, &op, ts)?;
+        self.prepare_verified_member_intent(
+            server,
+            &logical,
+            op.clone(),
+            access.device_id(),
+            &mut access.storage_rng(),
+            &mut budget.storage,
+            &mut budget.intents,
+            WriteStep::new(WriteTag::Intents),
+            &mut WriteHooks::None,
+        )?;
+        access.seal(&mut unit, &op, ts)?;
+        self.save_studio_source(
+            server,
+            unit,
+            observed,
+            &before,
+            WritePurpose::Ordinary,
+            &mut access.storage_rng(),
+            &mut budget.storage,
+            WriteStep::new(WriteTag::Epoch),
+            &mut WriteHooks::None,
+        )
+    }
+
     /// Saved Duplicate/Late results cross a flush barrier too. Late is quarantine, not edit ack.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_studio_epoch(
@@ -554,7 +632,29 @@ impl ServerStore {
         allow_create: bool,
         budget: &mut EpochStorageBudget,
     ) -> Result<CheckedStudioSource, AppError> {
-        let logical = target.document(&group.group_id()).map_err(invalid)?;
+        self.checked_studio_source_for(
+            server,
+            group.group_id_ref(),
+            target,
+            allow_create,
+            budget,
+            |snapshot| match snapshot {
+                Some(bytes) => source::restore_unit(bytes, group, target, device.device_id()),
+                None => StudioEpoch::new(group, target, device.device_id()).map_err(invalid),
+            },
+        )
+    }
+
+    fn checked_studio_source_for(
+        &self,
+        server: u64,
+        group: &[u8],
+        target: StudioTarget,
+        allow_create: bool,
+        budget: &mut EpochStorageBudget,
+        restore: impl FnOnce(Option<&[u8]>) -> Result<StudioEpoch, AppError>,
+    ) -> Result<CheckedStudioSource, AppError> {
+        let logical = target.document(group).map_err(invalid)?;
         let scope = scope_bytes(server, &logical)?;
         let loaded = (|| {
             let held = self.read_studio_record(&scope)?;
@@ -565,9 +665,9 @@ impl ServerStore {
                     if stored != target {
                         return Err(invalid("wrong object channel"));
                     }
-                    source::restore_unit(snapshot, group, target, device.device_id())?
+                    restore(Some(snapshot))?
                 }
-                None => StudioEpoch::new(group, target, device.device_id()).map_err(invalid)?,
+                None => restore(None)?,
             };
             let observed = held
                 .as_ref()
@@ -1005,6 +1105,13 @@ pub(super) fn sync_studio(
     m.sync_parent_io(path.parent().ok_or_else(|| invalid("missing parent"))?)
         .map_err(|e| AppError::Io(e.to_string()))
 }
+fn require_edit_epoch(actual: u128, expected: u128) -> Result<(), AppError> {
+    if actual != expected {
+        return Err(invalid("edit belongs to a retired epoch"));
+    }
+    Ok(())
+}
+
 fn invalid(error: impl std::fmt::Display) -> AppError {
     AppError::Invalid(format!("epoch studio: {error}"))
 }

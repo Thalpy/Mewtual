@@ -810,3 +810,10 @@ test("the queue digest stays short enough to read in a log line", () => {
   const long = Array.from({ length: 200 }, (_unused, at) => queued(`track-${at}`));
   assert.ok(queueDigest(long).length <= 20, queueDigest(long));
 });
+
+test("a clicked native manifest stays in its own media URL", () => {
+  const version=Array.from({length:32},(_,i)=>i);
+  const current=mediaUrl(7,"file","Windows","member");
+  assert.equal(mediaUrl(7,"file","Windows","member",version),current+"/000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+  assert.equal(mediaUrl(7,"file","Windows",undefined,version),mediaUrl(7,"file","Windows"));
+});

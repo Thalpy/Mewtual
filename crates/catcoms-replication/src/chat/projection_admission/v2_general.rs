@@ -24,10 +24,18 @@ macro_rules! redacted_debug {
         }
     })+ };
 }
+mod late_review;
 mod ordinary;
 mod selected_history;
 mod signing;
-pub use ordinary::{V2GeneralAcceptanceSource, V2OrdinaryDependency, V2OrdinaryReceiveStatus};
+pub use late_review::{
+    V2CheckedReviewedCreate, V2RemovedCreateEvidence, V2RemovedCreateRecord, V2ReviewedCreateCheck,
+    MAX_REMOVED_CREATE_RECORD_BYTES,
+};
+pub use ordinary::{
+    V2GeneralAcceptanceSource, V2LocalArchiveOriginal, V2OrdinaryDependency,
+    V2OrdinaryReceiveStatus,
+};
 pub use selected_history::{
     V2ArchivedHeaderRefusal, V2PreparedSelectedHistoryData, V2SelectedHistoryHashData,
     V2SelectedHistoryNodeData, V2SelectedHistoryTipData, V2SelectedParentProof,
@@ -91,10 +99,27 @@ pub struct V2LiveMemberObservation {
 }
 
 impl V2LiveMemberObservation {
+    /// Publish an already prepared projection while a Remove or group close
+    /// must still wait for the original group's admitted readers to drain.
+    pub fn with_publication<T>(&self, publish: impl FnOnce() -> T) -> Result<T, ChatError> {
+        let _reader = self.group.gate.try_read().map_err(|_| ChatError::Scope)?;
+        if !self.is_live_cached() {
+            return Err(ChatError::Scope);
+        }
+        Ok(publish())
+    }
     pub fn is_live_cached(&self) -> bool {
         self.selected_sequence.load(Ordering::Acquire) == self.sequence
             && self.group.live()
             && self.admission.is_open_data()
+    }
+
+    /// Check that this observation belongs to the exact current verifier.
+    /// A separately restored verifier can have identical signed history.
+    pub fn is_current_in(&self, verifier: &V2GeneralPrefixVerifier) -> bool {
+        Arc::ptr_eq(&self.group, &verifier.group)
+            && Arc::ptr_eq(&self.selected_sequence, &verifier.selected_sequence)
+            && self.is_live_cached()
     }
 }
 impl std::fmt::Debug for V2LiveMemberObservation {
@@ -299,6 +324,44 @@ impl V2GeneralRetiredData {
 pub struct V2FrozenAdmission {
     admission: V2AuthenticatedAdmission,
     cut: FrozenCutData,
+    // The accepted-log tip in the cut predates the actual closing Header.
+    removal: (OwnerHeaderId, u64),
+}
+
+impl V2FrozenAdmission {
+    /// Address this exact retired incarnation. Same-key membership after
+    /// rejoin has a different Admission. Verification still requires the
+    /// original checked cut and this verifier's selected prefix.
+    pub fn admission_id_data(&self) -> crate::chat::owner_facts::OwnerFactId {
+        self.admission.admission_data().admission_id()
+    }
+
+    /// Device key of this frozen Admission for a checked history display.
+    /// Reading it confers no permission to act for that device.
+    pub fn subject_data(&self) -> [u8; 32] {
+        self.admission.admission_data().spec().subject
+    }
+
+    /// Compare the actual closed Core cut with authenticated host removal
+    /// coordinates. A match does not make the old Admission live.
+    pub fn matches_removal_data(
+        &self,
+        (header, admission, epoch): (OwnerHeaderId, crate::chat::owner_facts::OwnerFactId, u64),
+    ) -> bool {
+        self.removal == (header, epoch) && self.admission_id_data() == admission
+    }
+
+    /// Conservative custody charge for the cut and the full retired Admission
+    /// allocation. The active verifier is free to refill its slots after removal.
+    pub const fn retained_layout_bytes() -> usize {
+        std::mem::size_of::<Self>()
+            + std::mem::size_of::<AdmissionCore>()
+            + std::mem::size_of::<AdmissionLife>()
+            + std::mem::size_of::<AdmissionNegative>()
+            + V2ProjectionOrigin::retained_layout_bytes()
+            + crate::chat::owner_profile::MAX_ADMISSION_BYTES
+            + 16 * std::mem::size_of::<usize>()
+    }
 }
 
 /// General selected governing prefix. At most 64 CURRENT Admission owners are retained;
@@ -619,9 +682,17 @@ impl V2GeneralPrefixVerifier {
         // into returned archive custody; copying only its tip would discard the
         // tip-header/subject/frontier that Root must durably retain. This is fixed
         // DATA, not a new allocation or a caller-reconstructed acceptance witness.
+        let removal = (
+            next.step.next.header().id(),
+            next.step.next.mls_epoch_data(),
+        );
         let frozen = frozen_admission
             .zip(next.step.removal)
-            .map(|(admission, cut)| V2FrozenAdmission { admission, cut });
+            .map(|(admission, cut)| V2FrozenAdmission {
+                admission,
+                cut,
+                removal,
+            });
         if let Some(removed) = &next.removed {
             removed.core.life.closed.store(true, Ordering::Release);
         }

@@ -14,7 +14,7 @@ use catcoms_mls::{MlsDevice, ServerGroup};
 use catcoms_replication::chat::{
     owner_facts::OwnerFactId, owner_header::OwnerHeaderId, ActionState, ChatError, ChatLedger,
     ProjectionAdmissionToken, ProjectionView, SignedAction, V2AuthenticatedAdmission,
-    V2GeneralPrefixVerifier, V2LiveMemberObservation, V2OrdinaryDependency,
+    V2FrozenAdmission, V2GeneralPrefixVerifier, V2LiveMemberObservation, V2OrdinaryDependency,
     V2OrdinaryReceiveStatus, MAX_ACTION_BYTES,
 };
 use catcoms_rt::{
@@ -70,6 +70,20 @@ pub(crate) enum MemberTransportFence {
 }
 
 impl V2MemberPublicationObservation {
+    /// A captured joined Wiki reply crosses the original Core and MLS
+    /// barriers at the same point its main-window resolver receives it.
+    pub fn with_workspace_publication<T>(
+        &self,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, SyncError> {
+        let MemberTransportFence::Joined(fence) = &self.fence else {
+            return Err(SyncError::JoinRejected);
+        };
+        self.member
+            .with_publication(|| fence.with_publication(publish))
+            .map_err(|_| SyncError::JoinRejected)?
+            .map_err(|_| SyncError::JoinRejected)
+    }
     pub fn is_current_cached(&self) -> bool {
         self.member.is_live_cached()
             && match &self.fence {
@@ -201,6 +215,21 @@ pub struct OpenedV2MemberEnvelopeData {
 }
 
 impl OpenedV2MemberEnvelopeData {
+    /// The caller authenticates the enclosing wire and binds this original
+    /// to the expected purpose and request before parsing the signed bytes.
+    pub(super) fn from_authenticated_original(
+        scope: &V2MemberEnvelopeScopeData,
+        admission: OwnerFactId,
+        original: &[u8],
+    ) -> Result<Self, SyncError> {
+        Ok(Self {
+            scope: *scope,
+            admission,
+            action: checked_action(original, scope, admission)?,
+            original: Zeroizing::new(original.to_vec()),
+        })
+    }
+
     pub(super) fn matches_scope_data(&self, scope: &V2MemberEnvelopeScopeData) -> bool {
         &self.scope == scope
     }
@@ -296,6 +325,39 @@ impl SelectedV2MemberEnvelope {
         verifier.project_provisional_from_ledger(ledger, view, self.action_data(), &admission, work)
     }
 
+    /// Supply historical dependency knowledge while the receiver selects the
+    /// original in its archive. No live projection is issued here.
+    pub fn stage_from_ledger(
+        &self,
+        verifier: &V2GeneralPrefixVerifier,
+        ledger: &mut ChatLedger,
+        view: &ProjectionView,
+        work: usize,
+    ) -> Result<V2OrdinaryReceiveStatus, ChatError> {
+        let admission = self.original_admission(verifier)?;
+        verifier.stage_provisional_from_ledger(ledger, view, self.action_data(), &admission, work)
+    }
+
+    /// Apply a current envelope using this vault's already selected ancestry.
+    /// An ancestor receipt cannot authenticate the envelope's own author.
+    pub fn apply_with_local_ancestry(
+        &self,
+        (verifier, retired): (&V2GeneralPrefixVerifier, &[&V2FrozenAdmission]),
+        (ledger, view): (&mut ChatLedger, &ProjectionView),
+        work: usize,
+        publish: bool,
+    ) -> Result<V2OrdinaryReceiveStatus, ChatError> {
+        let admission = self.original_admission(verifier)?;
+        verifier.apply_with_locally_selected_ancestors(
+            ledger,
+            view,
+            self.action_data(),
+            &admission,
+            retired,
+            (work, publish),
+        )
+    }
+
     fn original_admission(
         &self,
         verifier: &V2GeneralPrefixVerifier,
@@ -379,7 +441,65 @@ pub fn v2_member_envelope_topic_data(
     Ok(Topic::new(domain_hash(TOPIC, &base, scope).to_vec()))
 }
 
-fn checked_action(
+/// Workspace documents share one independently revoked inbox. The metadata
+/// exporter and dedicated domain separate its visible topic from native chat.
+pub fn workspace_topic(
+    group: &ServerGroup,
+    device: &MlsDevice,
+    scope: &V2MemberEnvelopeScopeData,
+) -> Result<Topic, SyncError> {
+    require_group(group, device, scope)?;
+    let seed = Zeroizing::new(group.metadata_secret(device, DocType::Channel, scope.channel)?);
+    Ok(Topic::new(
+        domain_hash("mewtual/workspace/gossip/topic/v1", &seed, scope).to_vec(),
+    ))
+}
+
+/// Private discovery material travels only with the selected native subscription.
+/// The public gossip topic alone cannot open a LAN discovery packet.
+pub struct SubscriptionRoute {
+    pub topic: Topic,
+    pub discovery: Option<(Zeroizing<[u8; 32]>, crate::RouteContactRoster)>,
+}
+catcoms_rt::redacted_debug! {SubscriptionRoute;}
+impl From<Topic> for SubscriptionRoute {
+    fn from(topic: Topic) -> Self {
+        Self {
+            topic,
+            discovery: None,
+        }
+    }
+}
+
+pub(crate) fn workspace_route(
+    group: &ServerGroup,
+    device: &MlsDevice,
+    scope: &V2MemberEnvelopeScopeData,
+    verifier: &V2GeneralPrefixVerifier,
+) -> Result<SubscriptionRoute, SyncError> {
+    let topic = workspace_topic(group, device, scope)?;
+    let discovery = (group.member_count() > 1)
+        .then(|| {
+            // Discovery is group-wide even when two people select different channels.
+            let binding = V2MemberEnvelopeScopeData {
+                channel: 0,
+                ..*scope
+            };
+            let seed = Zeroizing::new(group.metadata_secret(device, DocType::Channel, 0)?);
+            Ok::<_, SyncError>((
+                Zeroizing::new(domain_hash(
+                    "mewtual/member-introductions/lan-aead/v1",
+                    &seed,
+                    &binding,
+                )),
+                crate::RouteContactRoster::capture(verifier),
+            ))
+        })
+        .transpose()?;
+    Ok(SubscriptionRoute { topic, discovery })
+}
+
+pub(super) fn checked_action(
     original: &[u8],
     scope: &V2MemberEnvelopeScopeData,
     admission: OwnerFactId,
@@ -474,13 +594,7 @@ pub fn open_v2_member_envelope_data(
     );
     let original = wire_data(input.get_bytes())?;
     wire_data(input.finish())?;
-    let action = checked_action(original, scope, admission)?;
-    Ok(OpenedV2MemberEnvelopeData {
-        scope: *scope,
-        admission,
-        action,
-        original: Zeroizing::new(original.to_vec()),
-    })
+    OpenedV2MemberEnvelopeData::from_authenticated_original(scope, admission, original)
 }
 
 #[cfg(test)]

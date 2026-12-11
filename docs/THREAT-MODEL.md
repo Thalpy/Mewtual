@@ -1,5 +1,829 @@
 # Threat model; client integrity & enforcement boundaries
 
+## Server profile presentation
+
+An active member may choose a duplicate name, image, or bio. The signed record binds
+the governance profile, group, admission, revision and presentation. Peers compare
+the complete author key with the current admission before storing or relaying it.
+Chat labels require the signed message’s admission and signer. Names and styling
+grant no permissions. The receiver checks raster dimensions and caps compressed media
+before display. Up to 64 current admissions have replaceable slots, each
+with two encrypted banks. A relay may withhold an update. Peers converge once a
+holder of the newer record can reach them. Removing a member stops future
+distribution through the app and cannot retract media already seen or copied.
+Recovery after a failed profile index flush is scoped to the mounted row and
+keeps at most one revision digest and sequence per current admission. It needs a
+fresh authenticated replay of the exact still-selected record and uses that
+receive's publication guards. Pending invalidations live in memory for the
+mounted row's synchronization worker, including subscription renewal.
+
+## Automatic V2 route discovery
+
+The native row derives a dedicated LAN AEAD key from the selected MLS metadata
+exporter, group, profile, governing head and epoch. A one-member group cannot
+enable this protocol. Network input cannot select the row or transfer a route
+between groups. The receiving client verifies the current admission's signed
+contact card and the proposed Noise key. LAN response packets also prove
+possession of that Noise key on fresh challenges at the observed on-link UDP
+source. Only the TCP port in the signed contact is eligible on this path.
+
+A recovered member can lack the historical founder transport pin. Its workspace
+can accept the genesis holder on a live connection after verifying the holder's
+signed contact, the current genesis admission and the original profile and
+creation. This provisional grant lives in a separate slot, confers no archive,
+copy, or governing authority, and expires on disconnect, membership change,
+or installation of a historical pin. A conflicting known pin rejects the proof.
+
+Public introductions accept a single direct numeric public TCP socket.
+A currently authorized introducer checks the subject's signed public offer
+against the IP observed on their own authenticated stream. The recipient relies
+on that introducer's observation. Colluding admitted peers can nominate a
+third-party public socket within the shared dial budget. No history, file or
+workspace grant follows from a route. Normal bilateral Discovery must succeed
+on the resulting authenticated connection.
+
+Each sender consents to recent referrals for three minutes and reconnects by
+previously connected members for up to one day. An endpoint only enters the
+bounded vault-encrypted restart cache after an exact outbound Noise connection
+and current-group authorization. Locking the row, changing membership or
+passing the signed expiry retires its authority. Private, loopback and
+relay addresses cannot enter that cache. These mechanisms do not create a
+publicly reachable endpoint through a restrictive NAT.
+
+## Joined chat publication and source retirement
+
+An admitted joined device can hold one paid outbound chat publication per
+original source. Reserving it requires a live local preparation and a real
+outbox item. The frame charge precedes sealing. The transport keeps the
+charge, physical source custody and publication reservation while it owns
+the operation. A stalled send leaves two local preparation slots available.
+Closing the source atomically prevents new reservations. The source can
+finish retiring only when both local preparations and the publication drain.
+
+An archive inventory is only an offer of action IDs. To credit a silent holder,
+the sender must open an exact response bound to the holder's original live grant
+and connection. It compares the original signed bytes, including the signature,
+to the digest of the selected local revision. The admission counted is the
+authenticated holder's. The evidence means the holder could return that revision
+at that time. The sender's current row retains at most 64 revisions and 64 holders
+per revision in memory. An author-copy request deliberately reveals the queried
+ActionId to that connected current peer even if it missed the message. It
+carries neither the original signature nor its digest. Both endpoints verify
+the exact Discovery grant, channel, live admission and original connection.
+Before disk access the provider charges a separate per-grant and process budget.
+Missing and foreign records yield the same empty encrypted answer. A positive
+response also requires a valid current signing delegation for the requester's
+admission and the exact revision. The grant confers no inventory or forwarding
+rights and never opens review-only history.
+
+## Workspace document and Studio boundaries
+
+A Flipnote pixel reply requires a current peer grant, the playable selected frame
+in an open document and an encrypted publication receipt for that exact reference.
+A local edit reserves its receipt slot after validating the actual PIX. That
+pending record carries the digest of the full local operation and cannot serve
+pixels. A successful signed commit promotes it. Following interruption, a
+request can finish promotion only with the original admission's matching local
+intent and the identical signed operation in the current open document. Receiving the complete,
+verified pixels from a peer can also earn it. A private upload and a remote
+declaration with the same CID cannot create this receipt. Graph mutations revoke
+prepared replies and the original peer grant fences egress. The recipient checks
+the live selection, the 64 KiB limit, exact length, hash, format and 192 by 144
+dimensions before storing the bytes. Content and receipts share one bounded
+physical inventory. A crash between their writes leaves the frame eligible for retry.
+
+
+An encrypted workspace frame can select four original document types. The
+receiver checks the live V2 epoch, inner and outer type and ID, author signature,
+signed group and profile origin, and bounded Automerge change before
+choosing the current admission's journal. The workspace subscription has its
+own resources on the existing mesh connection. Admitting a member makes the
+founder's shared workspace revisions available to that member. Chat history
+continues to follow its separate membership and history rules.
+
+A calendar creation binds its full device, admission, group, profile, token and
+normalized event fields. A member removal names exact creation hashes. Receivers
+reconstruct the signed operation and check each observed creator and admission
+before applying it. Missing creations can arrive on a later journal pass.
+Independent creations with a reused token can coexist, and a removal only
+covers the versions its author observed. A founder may certify an accepted
+operation for later historical replay.
+
+An ordinary member's file ADD or Wiki body save requires the current MLS signing key
+and its exact Admission. Ordinary publishers need a signed Discovery grant on the physical
+connection. The receiver reconstructs the restricted change before inserting it. The
+founder's signed receipt can subsequently prove historical authorship after a departure.
+For reviewed Wiki changes the founder signs the observation time, bound to the exact
+original. An editor-supplied timestamp cannot start or shorten that review interval.
+
+Studio borrows the selected member's original MLS device for a typed P1 operation.
+The encrypted physical Studio store derives its keys from the authenticated parent
+vault. It verifies the child identity, the member map and the native directory
+identities. One account-wide inventory covers all original epoch families and
+retired admissions. Creative media names and encryption keys are scoped to the
+full admission. The account-wide limit includes unpublished media, with one
+additional fixed crash-recovery staging slot. Reading a known content ID requires
+the matching admission. A frame edit needs verified 192 by 144 PIX bytes. Signed
+references and durable media are independent operations. The storage worker checks
+membership again before publishing results to the window.
+
+V2 file uploads and exports use the selected device and group file key. Decryption
+checks each original reference and the full plaintext CID before external publication.
+A member list, a signed listing and a local message submission each prove different
+facts. File availability and compact message status indicators report only their
+respective evidence.
+
+A source accepts connected file reads only on the original live Discovery grant.
+Every window binds the group and governing scope, both parties, manifest version,
+chunk CID, index and offset. The reply key also binds the request. A physical read
+pins the original vault and blob owner. Replacing the index, losing the selected
+membership, or disconnecting invalidates its publication authority. One cached chunk
+can serve successive windows for 30 seconds of inactivity and at most two minutes
+total. The source admits at most 16 sealed pages per second per grant and 64 per
+process. Rejected per-grant requests consume no aggregate egress allowance.
+
+Automatic member removal recovery uses the current founder's exclusive
+runtime loan to check the saved writer and its original admission before
+continuing that same writer. A roster entry alone cannot authorize a fresh
+removal through this recovery operation. Session and row retirement still
+invalidate the native command. A settled or missing writer refuses.
+
+The native Text V2 timeline can request a received post's signer, presentation
+timestamp and reply reference alongside its text. The bridge releases these
+fields inside the same publication guard as a visible live or archived body.
+The timestamp sorts the display only. Reply, edit, review and membership
+authority still come from the selected native context and revision.
+
+Default native Text V2 startup can finish a local departure when an
+authenticated claim binds both catalog frames and the original paid
+registry. It selects the closure only for the matching original founder
+or first joined row. It retains the exact encrypted predecessor and
+archive. Ambiguous files are preserved and startup refuses. A local
+departure supplies no governing membership evidence, transport authority,
+or authorization to read the retained history. The App prepares one claim
+for a supported original live row and consumes that preparation into
+an admitted job under the original UI and row fence. The job commits
+only after the original source drains. Each IPC observer uses one of four
+slots, including when it shares an existing Leave. Lock retires the original
+observers and independently waits for the admitted job to finish. A failed
+storage cut requires cold reconciliation.
+
+The explicit App archive opener authenticates the vault password, the
+selected terminal catalog and the original paid registry. A founder
+history page also requires the retained founder genesis and the exact
+selected archive. A former joined member cannot request these pages.
+The opener reads only an already selected terminal catalog and leaves
+incomplete claims and archive WALs untouched. A page loses authority if
+its original mount or the caller's observation is retired. Audit reads
+give the viewer no membership, publication or network authority.
+
+A cold native founder can prepare an ordinary save at epoch zero only
+through the original sealed bootstrap graph, exact promoted genesis files,
+the live founder Admission, and the native MemberAction key cut for this
+row. Startup also proves the Add journal is empty before selecting
+epoch zero. The blocking save rechecks the held files and Add fence under
+its existing native commit custody before starting its outbox write.
+A refusal leaves the same presealed request available for retry. Cold
+first-invite issuance and first-Add execution have separate authorization
+and persistence gates.
+
+The opt-in RangesV2 removed-review provider narrows its selected archive by
+the requested old Admission only after proving the original live founder,
+the exact selected Remove/epoch, channel and original authenticated connection.
+Its paid strict snapshot checks the secondary locator against the canonical
+selected original, then rechecks the frozen delegation and actual signed
+Create. It never reads ID10 held data or ID12 receipts as ordinary history.
+The continuation can reveal the requested Admission's scanned volume,
+including filtered non-Create rows, but does not enumerate unrelated authors.
+Missing/damaged selected range files refuse rather than imply absence. This
+optional path cannot disable independent ordinary canonical reads or relay.
+Each sweep retains only two paid exact offers; older/foreign tokens refuse
+before a new locator scan. Any selected-read revision change can invalidate
+it, so progress under sustained archive writes is not guaranteed. This
+provider remains disabled by default.
+
+An explicit RangesV2 startup profile supports the ordinary review
+receiver for a freshly registered first admission. Before covering the
+declaration it checks the original native row, pin, Pending and Welcome,
+and the authenticated empty indexed Head and companion marker. The
+covered claim binds their authenticated contents and the two catalog
+frames. Once cold recovery observes the files, it keeps those physical
+identities through selection and retirement. It refuses a scratch that
+appears after preflight or a Stage replaced after observation. The native
+shipping profile remains unchanged. Installed A2 and populated archive
+migration remain outside this profile.
+
+The native Chat V2 founder can inspect the locally selected received
+archive, including the exact original bodies of messages that were edited
+or deleted. Native checks the original founder row, channel, authentication
+and current membership before reading, then rechecks the source and UI
+generation before releasing any data to the main renderer. Each audited
+record is checked against its selected manifest and signed bytes. A pending
+archive write or corrupt selected record refuses the page without settling
+the write. This interface provides local signature and storage evidence.
+It neither establishes group-wide delivery nor grants a new membership or
+moderation permission. Members holding old ciphertext and keys may have
+the same historical plaintext independently of this native UI restriction.
+
+The removed-post hold proof verifies historical delegation against the
+actual selected Remove before returning an exact signed envelope binding.
+Automatic review polling uses the joined prefix's complete retained
+removal history to decide when a remote query can advance. The periodic
+local freeze check and the original verification of each review record
+still apply.
+It cannot import, serve or release a post. Waiting for a valid reply
+parent changes no stored identity. A plaintext record's matching digest
+and real signature do not authenticate its claimed removal or store
+scope. A future host must obtain those from its own selected prefix and
+encrypted case selection, then enforce current authorization for access.
+
+The public review header authenticates the choice, a stable case ID and
+commitment, and the exact case predecessor under the original founder
+pin. This exposes decision choice, order and case correlation when served.
+Private Reject and Reopen bodies are never valid approval records. The
+recipient still has to prove the membership anchor, selected case and
+original Remove before selecting an effect. Version 1 private headers
+provide no public case transition evidence.
+
+A portable announcement binds the founder's unique open-policy write, the current member's signing identity and admission, and the request token. Edit and delete additionally bind the original post object and its creating admission. Each receiver checks the exact signed change against its shared causal parents. At the first closure, the feed retains the creations that the founder had observed. Reopening the feed or witnessing a late creation cannot retroactively admit that post. Its original signed bytes can remain with peers and in historical catch-up. Only the creating admission sees it marked withdrawn. Subsequent local draft text stays in the origin vault. The journal reserves storage for member deletion, its future certificate and founder moderation.
+
+A portable V2 announcement reaction authenticates the original member's admission
+and restricts a change to that device's emoji on the exact post object it observed.
+The receiving member reconstructs the expected change on authenticated, shareable
+parents and compares its bytes with the signed original. Old private edits cannot
+be used as dependencies. Concurrent deletion or replacement keeps the reaction
+attached to its original object. A portable desired state takes precedence over an older
+private reaction from that same signer on that object and emoji. Concurrent signed intents
+from one equivocating device can change its own reaction. A retry token does not prove
+that device issued only one intent. A founder may sign a historical witness for this
+one accepted change. The vault reserves space for outstanding witnesses and feed
+moderation before committing another edit.
+
+Chat V2 history discovery can reveal IDs and the scanned ordinal range of a
+current member's outbox to an authorized current peer with the channel
+exporter. Authorization can come from an explicitly approved contact or a
+temporary passive proof on the original attached native actor. The native
+Source binds the contact Admission and original authenticated peer lifetime
+into admission and revocation. The service reads one
+paid window and excludes other channels, Admissions and Held originals.
+Staging a paid own-outbox reply can also read one bounded slice of the
+selected local ancestry. The first-admission path holds and rechecks its
+original registry files before releasing the private result. Rejoined rows
+revalidate their full registration around the read. An archive miss leaves
+the original ancestor pending. Any outbox
+lookup that can settle an earlier WAL runs on the normal checked continuation.
+Selection still requires fresh native admission and a full durable proof.
+The native ancestry walk can retain one suspended staged original. A
+replacement must belong to the same paid inventory page and offered entry.
+Resumption still verifies the exact signed child and its original scope
+and deadline.
+The separate outbound governing slot leaves incoming per-peer and process
+limits shared with ordinary requests. The responder still checks the
+original request, governing proof and selected parent.
+
+Once the governing worker owns its original row turn, it can share one
+checked proof among up to four byte-identical requests. The founder can
+scan up to eight original pending positions. A live different request keeps
+its permit and stays ahead of later arrivals. Each peer may hold one live
+governing credit, and every responder still has its own authenticated
+scope, deadlines and lower credit. While the row is still queued, only
+the first live queued request can keep a retired responder's turn.
+After taking the row turn, a checked capture can omit the reply when
+its idle original warm runtime has no installed governing Head. This
+observation grants no key, response, or storage authority. The ordinary
+verification still runs when the observation is unavailable.
+
+The mounted native creation lookup decodes only its paid original
+marker, index and catalog bytes. It keeps the original registry cell
+and rechecks the named files and mount under the idle catalog guard
+before returning the selected status or absence. Key preparation
+then checks the exact current runtime, command and issuer as usual.
+
+After a warm Join's lower responder retires, the founder can give one
+already paid retry the same local row turn if the original host retained
+the exact paid request after checking the signed invite and KeyPackage.
+This preparation may still be in memory before the first reservation
+write. Queue matching binds the
+new responder to the same authenticated peer and uninterrupted transport
+lease, protocol and complete request bytes. This is local scheduling
+only. The new responder's own lease, deadline, native row, session keys
+and App checks still gate every effect. No additional capacity is
+reserved and a different queued request retains its original position.
+
+A current responder on the founder's original Discovery lane can yield
+its row turn once before capture when an admitted Join is waiting on
+that same source. It keeps the original lower responder, deadline and
+payment when it rejoins the FIFO. The founder then owes Discovery an
+ordinary turn until one live Discovery hands its checked reply to the
+responder. Probe expiry and provider reattachment keep that obligation.
+The Join still needs the full invite, key and request checks at entry.
+
+The founder's responder keeps a separate bounded proof for each enrolled
+requester. A signed Discovery card proves its current Admission and exact
+connected Noise identity against the founder's selected verifier. The
+grant lasts only for the original provider, verified governing selection,
+and continuous authenticated peer lifetime. Concurrent sockets to the same
+peer share that lifetime. Transport loss or a new UI or governing session
+retires it. A cursor carries no authorization. The joined requester
+retains its original grant and peer lifetime through paging and exact
+reads. A cold joined row without its original saved founder hint will
+still recover history from other verified members. A remote inventory
+cannot initialize or settle an outbox. Local publication or authoring
+must open the selected outbox first.
+
+A warm founder answers signed Discovery after its governing Head installs,
+including before it sends chat or creates any workspace documents. A fresh
+outbox stays idle until authoring or publication binds the member lane.
+The founder's own-outbox inventory still requires its original stored data.
+Cold recovery and publication checkpoints retain their full storage checks.
+
+Warm and reopened founders automatically look for eligible archive holders.
+An empty group makes no archive request. A holder's denial or repeated quiet
+sweeps back off to one minute. A fresh grant starts immediately and a live loss
+can bring that publisher's next attempt forward. The holder independently
+authorizes access to archived conversations.
+The original session, exact Noise connection and current governing
+membership fence each page, original and dependency. Optional archive
+requests alternate on the existing inventory slot. Live ancestry keeps
+its own slot. A checked reply's local window starts at wire receipt.
+The founder rechecks the live author Admission and original
+signature and selects durable ancestry before committing the original.
+
+Native member gossip keeps up to eight frames in its original inbox.
+Each frame pays for its retained bytes and a record through the shared
+driver and process delivery budgets. A full inbox or budget still leaves
+recovery work for the original receiver.
+On a native gossip drop the original joined worker retains bounded
+scheduling hints for distinct authenticated transport publishers.
+The publisher may differ from the signed message author. Repeated hints
+keep the first arrival time. At capacity the queue preserves pending
+hints, and an unapproved publisher can never take a turn.
+The hint only reorders an already due own-outbox request to a currently
+approved contact and leaves an ordinary discovery turn owed afterward.
+The same original route, proof, payment and retry bounds still apply.
+A timed-out nominated request leaves at most one temporary ordering
+opportunity for the same own outbox, after an ordinary discovery turn
+and the existing backoff. Omission from the current candidate snapshot
+discards it, and fresh preparation checks live approval and the
+original row before sending. Any selected turn for that outbox spends
+an unexpired opportunity, and that attempt cannot renew it. The
+worker retains no reply or route authority for the retry.
+Replies authenticate only that request and offer no proof of global absence,
+authorization to write, or remote custody. The receiver verifies signed
+originals and dependencies before selecting an archive write. Archive relay
+also requires an approved holder and the original author's still-open
+Admission matching the original signature and delegation. Share retries
+only pre-sign contention within the already admitted UI invocation. It
+releases its row and checked capture before waiting for another turn.
+The final signing and reply require the original live selection. Exact relay
+requests read selected records without settling a pending archive write.
+Exact own-outbox and archive responses from A1 retain the paid checked
+registry inventory through preparation and recheck its original files
+before consuming the responder. An exact own-outbox lookup may recover
+its previously declared outbox WAL inside that outbox. It cannot
+change the registry inventory or authorize a reply from A2. An installed
+rejoin uses its full original registration checks.
+The opt-in indexed relay draft keeps at most two paid offers per approved
+peer and scans eight raw rows per turn. Under a newer authenticated Head of
+the same owner it point-checks the full original cutoff and last raw locator
+before scanning. An already issued continuation also requires exact checks
+of its offered rows and current author delegation. The original and current
+contact approvals and physical mount must still authorize the reply.
+Legacy inventory replies also retain both grants through transport. On
+the requesting side a continuation keeps its first grant independently
+of the most recent call, so paging never extends an expired grant.
+Tokens older than the retained windows or from a replaced connection refuse.
+An approved current member can observe aggregate raw progress through empty
+filtered pages; those pages expose neither filtered ActionIds nor bodies.
+Records inserted behind the frontier or beyond the cutoff are visible in a
+later sweep. The existing quota and disabled/default-ID8 boundary stay in place.
+Relay replies and own-outbox replies use separate domains. The writer
+checks each reachable ancestor against its exact selected local original and
+verified Admission. This keeps a new write from relying on memory-only
+proof or extending an earlier archive with a missing dependency. The walk
+checks at most 63 paid originals separately. A parked page
+releases its old UI invocation and full wire fee. Fresh effects recheck the
+same original row and approval. One paid exact task can use up to 15
+seconds for preparation, including FIFO wait and checks. Busy and
+retryable failures keep that original preparation cutoff. A timely
+checked request has up to ten seconds for the existing transport
+exchange. A late proof cannot start a request. Each phase checks the
+original page and remains subject to the active ancestry deadline.
+The same live reply can then hold its local staging slot for up to 15
+seconds from receipt. Capture retries do not renew either deadline. An
+active ancestry walk keeps its original deadline across both phases.
+Inventory work can run on its own slot.
+The worker may suspend one already paid archive root while acquiring a
+missing parent. The stage keeps its original approval, connection, row,
+signed digest and earlier deadline. Its weak page reference cannot
+revive a retired offer. A pre-write capacity refusal releases the
+suspended stage and keeps any independently paid parent work. Fresh
+refetch uses the original ancestry path and request limit. All resumed
+writes still prove the durable ancestor closure before selection.
+Retirement drops the queued observer. A started blocking cut retains the
+permit and fees until it exits, and a discarded result cannot send.
+Archive-first reads keep already deleted
+bodies from reappearing through delayed live notices. A typed full-ledger
+result allows one replacement of the transient receive cache on the same
+mounted row. The worker drops the old paid ledger before admitting the
+replacement, rechecks the caller and original carrier, and retries the
+same input once. Replay can restore only previously selected signed local
+evidence, within its existing work bounds. An older unmounted layout
+cannot use this replacement path. A mounted projection uses the archive's
+full selected target snapshot, opens each exact signed original, and
+retains its observation until publication. Replay has a bound for the
+selected archive and a separate 64-original bound for local outbox
+ancestors. Each distinct original takes an allowance before retention.
+A failed read cannot release partial text.
+Mounted rows render only the selected archive. A notice without text marks
+an affected Create dirty even when the corresponding write is uncertain.
+The original row confirms exact selection or clean absence before
+releasing the associated in-memory debt. An unknown write remains fenced.
+A crash before an authenticated write exists still requires redelivery.
+[Discovery contract](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
+
+A current author can reference a verified and locally selected retired
+original as a reply parent. Incoming current originals can use the same
+locally selected evidence for older causal dependencies. Native and Core
+bind that evidence to the exact signed bytes and frozen original
+Admission. It grants no current author or mutation-target authority.
+An unrelated complete, authenticated WAL can permit an exact local
+ancestor read while peer and audit reads still refuse. An ambiguous or
+same-original WAL defers the local read. Local verification cannot make
+an unproven late post from a removed member eligible for delivery.
+
+Founder review storage has its own scope-derived encryption and names.
+Native startup requires the original founder source and held marker
+before it accepts that selected namespace. A surviving rejoin journal
+refuses this mount. A scoped directory and first covered case stay
+bound to their original files on warm retry. The host holds the
+ordinary archive gate during absence and selection. A corrupt or
+unfinished ordinary record cannot grant that absence. None of these
+storage checks issues an approval or an ordinary history effect.
+
+The founder's checked roster can display exact retired Admission IDs,
+device fingerprints and removal epochs from its original selected prefix.
+These fields confer no review authority. The user selects one removal and supplies a current
+signed holder contact. The backend checks the existing connection and
+the holder's live Admission before a bounded review request. The contact
+is not saved by this view. Counts apply to one holder's offered window.
+Only the original UI session can receive the result. The hold and a
+moderation decision remain separate effects.
+
+A joined provider that has verified a removed Admission can prepare its
+local review catalogue even if it has no ordinary archive peers. It
+observes the removal when attaching the provider under the checked
+prefix. The local worker owns the existing maintenance budget. A remote
+review request only reads verified entries from a catalogue already
+selected for that channel and governing Head.
+
+Before exposing a recovered founder, startup can declare the namespace
+under the existing predecessor-visible governance claim. Recovery
+authenticates the exact old and new catalog and rechecks the unchanged
+native files, founder source, joined pins and original history mount.
+Only a recognized short private scratch can be discarded after proving
+the original founder and absence of the shared claim, catalog Stage and
+review outputs. The unauthenticated outer length classifies torn
+scratch writes. It grants no authority to select a catalog. Complete
+claims with invalid authentication are preserved.
+
+An explicit profile can migrate a previously installed A2 to linked
+recipient storage. Admission requires the exact retired A1 and active A2
+graphs replayed in isolation and both selected membership transcripts.
+The new claim uses an authenticated native governance envelope with a
+separate kind and sealed inner payload. A prior native reader can
+authenticate the envelope and refuses its unknown kind. The shared
+claim and containing directory are synced before a receiver output is
+created. Cold repair reproves the authenticated fixed role and
+membership footprints without running the old repair paths. It checks
+the actual selected file names and contents before retiring the claim.
+The linked opener authenticates the one-entry insertion and old
+encrypted digest and holds the predecessor through later native row
+checks. This grants no fresh rejoin or TCP capability to A1. Default
+startup continues to refuse the linked catalog.
+
+A joined holder serves removed-member review only to the authenticated
+transport peer from the pinned founder's original invite. It also
+verifies the current Founder Admission and the exact historical
+Removal in the chosen channel scope. Group exporter encryption and
+a caller's metadata alone do not authorize review service. The
+bounded inventory is built by local maintenance per former Admission.
+The first offered IDs stay fixed for the life of the connection and
+sweep. A retrieval must reprove the exact selected Create from an
+unchanged offer. Remote review never performs ordinary archive recovery.
+
+The original mounted founder accepts review replies through that same
+approved connection and selected prefix. Native expiry, lock and row
+replacement revoke the check and later disclosure of its result.
+An offered ID is a retrieval hint. Only an exact authenticated Create
+and the verified frozen Remove can supply withholding evidence. Reads
+of the ordinary archive and own outbox establish local ancestry or
+absence without applying unrelated pending writes. Only the
+founder-only hold storage receives a new unproven original.
+
+The founder-held audit requires a local authenticated receipt over
+the exact retained ciphertext and selected ID10 marker. The writer
+covers the body and its directory before making that receipt. A gap
+in receipt storage leaves the exact body available for retry and
+withholds it from the audit. The read keeps the original file handles
+through the founder checkpoint checks, verifies their exact bytes and
+names again, then releases the physical lease. Native final publication
+orders the same audit revision and installed row against session lock.
+
+A holder's archive page exposes eligible IDs to a reciprocally approved
+peer on the original authenticated connection. Its continuation gives no
+raw offset, author ID or unoffered ActionId. The cursor is replayable on
+the same sweep to tolerate reply loss. The source rechecks the exact
+selected files and the open Admission for each offered original. A fetched
+original can carry references in its signed content. Those references
+confer no authority on the referenced action.
+The native worker can follow an exact unresolved dependency only after
+verifying its child and checking the selected local stores. An original
+page, approval and connection bound the request. Chains have a fixed
+deadline, attempt cap and depth cap.
+
+Authenticated cold founder startup can release a never-entered first Add
+reservation. It proves the original promoted genesis and the held sealed
+Fence and optional matching Request. Any SDK Entry, later record or
+competing successor blocks release. It covers the Request unlink before
+unlinking the Fence and syncs the selected directory before publishing
+the recovered genesis row. These checks assume the original exclusive
+vault and cooperative private-directory writers. Startup never reissues
+an SDK operation from an ambiguous journal.
+
+For same-device Chat V2 rejoin, the retired vault retains the exact
+Attempt and Pending file handles across the exchange. It authenticates
+and rechecks both files, the selected ID9 catalog, and the original A1
+Remove. The A2 TCP loan binds the current UI generation, vault mount,
+explicit numeric host and authenticated founder peer. The response must
+verify against the original request and the Remove-to-Add prefix. The
+returned delivery grants no MLS Welcome or active member authority.
+The retired vault may cover the exact authenticated reply in a private
+Received file. Warm retries retain its original identity and bytes.
+Cold recovery checks the same selected request and delivery with a fresh
+authorized UI capture. Torn records and replies missing their original
+Pending pair are preserved. Neither permits generation of a new package.
+The Welcome SDK requires a separate native cut and a durable
+possible-entry fence bound to the held Received and Pending frames.
+A verified complete Outcome recovers the closed graph. A cold
+possible-entry without Outcome preserves the journal and does not
+enter Welcome again. Index4 and a selected Core prefix are required
+before the graph can serve an active membership. The initial prefix
+record checks the exact paid, closed graph against the selected Add and
+the replacement Admission. It binds the signed history to the held
+Attempt, Pending, Received, SDK Attempt and Outcome. The prefix is
+covered before its Core transition can finish. Its receipt is data and
+cannot authorize native installation. A cold retry replays the original
+inputs and refuses a torn or different prefix record. Index4 can then
+cover one successor retaining the exact terminal A1 row and a distinct
+A2 row. The writer binds the original Index3 frame and private prefix
+within the original checked native cell. Cold recovery reconstructs
+the intent only from held, authenticated Attempt and Pending files,
+then rechecks the same parents and UI generation before returning.
+An existing successor with a missing parent denies recovery before
+any replacement prefix is written. The covered Index4 receipt grants
+no live membership. Authenticated startup can use the private held
+Index4 owner with its exact files, closed SDK graph and selected Core
+prefix. When a replacement selector is present, or the authenticated
+local journal indicates possible self-removal, startup verifies the
+original removal in isolation without an A1 network listener. The
+journal hint supplies no membership authority. A surviving selector
+whose body is missing refuses before the old listener can start.
+A2 gets its own native row, transport, source and governing context.
+An older catalog with surviving rejoin records cannot issue an active
+A1, idle or founder owner. This check detects partial rollback that
+leaves those records. A coherent rollback of the whole vault is
+outside this proof.
+
+Before the first rejoin catalog write, the retired owner authenticates
+the new invite against the sealed original donor. The old nonce, a
+different anchor or policy, and an expired fresh invite refuse. The
+same UI generation and invocation must separately admit the Stage
+write and the rename. A warm response after a possible rename requires
+an authenticated cold confirmation. It cannot publish an active row.
+
+Recovered terminal A1 can open a native retired session after the same
+vault's passphrase is verified. Its checked authorization is separate
+from the ordinary UI fence. It grants no chat row, ordinary media
+activation or legacy Store access. Native resume compares the exact
+mounted owner and generation before replying. The same native lock
+invalidates both gates, and close waits for any original retired
+physical reader before dropping the vault.
+
+The main-window rejoin command requires the exact retired authorization
+and an explicitly approved numeric host. An admitted disk phase lends
+the original affine vault to a blocking worker and parks its exact return
+in a paid slot, including on unwind. Lock fences the generation before
+it waits for older file custody. The network phase restores the Store
+first and uses only the original cancellable TCP exchange. Irreversible
+close also waits for that operation and its actual TCP actor. The full
+network wait observes the original cancelled scope even before enqueue.
+A pre-ID9 Current with later rejoin journals cannot replace their bound
+catalog ciphertext. The command reports expiry only for a verified
+invite without a saved request. A live row requires cold activation.
+
+A warm retired writer can discard only its own held exact unentered
+Attempt or SDK Attempt, with every subsequent role absent. It covers
+the unlink on the held original parent and proves the name absent
+before reuse. Cold ambiguous entry preserves the files. A successful
+key operation can finish its own Pending or Outcome under its actual
+retained entry permit after revocation. The old caller receives no
+receipt and cannot start transport, prefix selection or publication.
+
+Cold founder startup can complete a fully staged first Add, later Add or Remove after vault
+authentication and replay under the original pin. It retains and rechecks
+the new and previous named files throughout selection. After a later Add's
+signed Response is covered, the same startup can reconstruct its outputs
+from the eleven matched journal roles. It binds a sealed recovery copy to
+the exact encrypted parent and verifies the signed Core chain and a closed
+MLS snapshot before any output write. A complete conflicting copy or an
+unexplained Stage is held for recovery. An admitted Remove needs either
+its complete canonical outputs or its authenticated sealed output pair.
+
+First-Add startup can reconstruct a missing Response when its original
+Welcome signature and preceding journal are covered and no canonical
+Stage exists. It validates the full first-Join envelope and closed MLS
+state before writing. If a synced recovery copy contains the original
+sealed Response, an existing partial Response must match those bytes
+and keep its physical identity. The copy is synced before Response,
+Stage and Archive. Resealing an absent Response uses only storage
+randomness. The original signing and SDK operations are never retried
+by this path.
+
+The same completion rule applies to a later Add with the exact selected
+parent. Startup verifies the whole predecessor chain and complete
+governing delivery. Add and Remove retain their mutually exclusive
+named journals. A missing Response beside a canonical Stage is still
+held for recovery.
+
+Warm Remove rechecks the original journal, Stage, Archive, parent and
+live native authorization in the final selector callback. Replacing
+its held Stage before this proof cannot select a new file even if the
+replacement contains equal bytes.
+
+Both live Remove writers cover a parent-specific sealed copy of the
+Stage and Archive before writing either canonical file. Startup can
+finish these exact outputs from this copy only after checking the original
+Remove journal, signed governing replay and closed MLS state. A partial
+canonical file keeps its identity and must match a prefix of the verified
+bytes. Complete canonical files can prove themselves independently of the
+copy. Cleanup of a held copy is optional after both canonical files and
+their selection are durable. A damaged or substituted copy is preserved.
+Both writers reserve capacity for these exact outputs before covering the
+Header Attempt. Quota pressure can defer the SDK outcome before signing.
+
+For fully staged membership, startup checks
+the named parent, archive, stage and each journal record against their
+authenticated bytes. It restores the closed MLS result and its matching
+Core prefix before selecting the exact staged Head. Recovery draws no new
+keys and issues no Welcome or live Source before durable selection. Missing,
+replaced or conflicting journal files refuse staged selection and are preserved.
+For the first Add the exact generation-1 Head and initial pages must
+agree with the sealed promotion seed, and the final pre-rename check
+requires the original unsuffixed Stage and journal files. An already
+selected membership head continues to authenticate its self-contained journal
+from the archive. Staged Remove also requires the original intent, SDK
+entry, outcome and Header attempt, with their exact ciphertext links.
+The intent must bind the removed Admission to the original Head. The
+closed MLS state must agree with the signed replay. A competing Add
+blocks the rename. After covering the prerequisite response or recovery
+copy, the writers cover the unselected Head stage and then the exact
+archive it names. Both recheck the held stage after the archive flush.
+Without independently verified recovery material, startup preserves an
+incomplete Stage whose archive is absent or damaged. The covering flush
+adds no new source of authority.
+
+Authenticated startup can also finish the first Add after the original
+signed Welcome and its complete journal have been written. It checks
+the sealed promotion, exact original genesis pages, all eleven journal
+records and the closed SDK snapshot. It seals a private recovery copy
+of both output frames before creating the canonical Stage or Archive.
+A retry covers only the verified exact prefixes in their original
+files. The Stage is directory-synced before creating the Archive. A
+short scratch with no Stage can be retired only while the original
+promoted Head and the complete original journal still verify. A
+conflicting complete copy or output stays in place. The ordinary
+staged proof remains available for an independently complete pair.
+After its child or a descendant is selected, the recovery copy grants
+no authority. Recovery reuses the existing MLS result, signed Header
+and Welcome. Fresh randomness is limited to storage nonces.
+
+The connected founder may use one fresh checked archive read for its
+active governing request and up to three queued requests with identical
+canonical bytes. Each queued responder keeps its original pending position
+until the App hands off or refuses the replies. Each responder keeps its own
+authenticated connection, cancellation and lower reply credit. The
+founder holds its original row and runtime through the submissions and
+stops proof work when no responder remains live. A bounded scan discards
+retired positions and keeps the first live unequal request in its original
+queue. The proof expires with the current turn and is never reused for
+later requests.
+The original founder row wait can keep its place if the lead retires and
+another already admitted identical request is at the live queue front.
+Each replacement occupies one of the same three extra positions, even if
+it also retires. The source's own cancellation takes precedence. Each
+survivor still needs its exact live request authority before proof and
+lower transport submission.
+The joined worker's pre-queue route observation holds weak references to
+the original row, mount and TCP owner. It can suppress one periodic poll
+only after checking the original cancellation, the absence of the founder
+route and the absence of approved helpers. It cannot issue a route,
+read a proof or authorize sending. Unknown or contended state goes through
+the ordinary checked poll.
+An authenticated cold startup may also retire an unentered Add
+reservation. It verifies the original selected genesis or governing
+archive, the exact parent-bound Fence and any Request, and no SDK Entry,
+later stage or competing Remove. The same startup path distinguishes a
+Remove Intent by its authenticated WAL version and role. The Intent must
+bind the exact selected Head, archive and open nonfounder Admission.
+Competing Request, Entry or later stage files prevent retirement.
+Startup syncs each unlink before checking absence. The original selected
+Head remains in place. A possible SDK Entry without a complete staged
+child remains preserved for recovery.
+
+After startup positively selects promoted genesis, its original native
+owner can issue the first invite and handle the first Join. The original
+physical Head and the unsuffixed journal are checked independently.
+The owner checks both member-save lanes before covering the first Add
+fence and retains the separate SDK, Header and Welcome key cuts. A
+refusal before the fence was attempted can release the memory reservation
+after rechecking strict genesis. Entered work stays with its exact request.
+Once Head selects the first Add, other workers wait for the original
+Core and MLS graph to transfer together. The last fallible source and
+physical checks occur before either graph is moved. The ordinary reply
+path then proves the selected archive before returning Welcome.
+
+The reopened governed founder can start a Remove for an exact current
+Admission under its original native row. It reserves the retired cut
+before writing and uses separate Remove SDK and Header key cuts. The
+original target remains fixed through a lost reply and a late Head
+selection. An exact selected Remove can supply a retry receipt only for
+the Admission in its signed body. The absence of a slot grants no
+receipt. An interrupted live transaction exposes its original target to
+the same authenticated founder for retry. That indication grants no key
+or selector permission. Pending removal still blocks competing founder
+mutations, and Source retirement drains the original close witness.
+After a successful Remove, the native reply waits within the ordinary
+membership confirmation budget. It rechecks the same vault, row and UI
+generation with the session commit guard before publishing. Retiring
+that session cancels the pending confirmation.
+
+A saved rejoin request commits to the exact prior Remove Header, its target
+Admission and the removal epoch. Its new prejoin provider contains only
+the old device signer and a fresh KeyPackage. Welcome validation replays
+the pinned prefix through the selected new Add and checks that the old
+Remove occurs in that prefix. The same check runs before restoring a
+sealed outcome. Ordinary first-pin paths refuse the new Pending format.
+The retired native vault covers ID9 and reproves the original native
+registry, pin, Pending, Welcome and terminal Remove before replacement
+device entry. Its separate current UI generation grants one cut to reuse
+the signer in a fresh provider. An authenticated attempt precedes that
+cut. The covered Pending binds the exact same attempt, original removal
+and private provider. Cold incomplete work remains on disk and does not
+redraw a KeyPackage. The renderer and replacement row installation still
+need their own paths. The retained coordinates grant no membership or
+message write authority.
+
+Cold joined-contact recovery begins with explicit local recurring consent.
+The saved contact is tenant-bound and epoch-bound, and the current signed
+Admission and expected peer must authenticate again. An outbound route to
+the exact approved numeric address supplies a future dial target. Passive
+consent requires a fresh authenticated connection and contains no dial
+address. Forgetting the contacts revokes the original live approval.
+Rolling the local contact file back to an earlier authentic version at the
+same governing head can restore its previous consent.
+
+The separate optional A1 founder-peer record is not contact consent. It
+binds the complete original registration and only the original signed
+zero-address reservation. Cold startup can recover its PeerId for use on
+an independently authenticated existing connection; it retains no host/IP
+and cannot dial. Stage-only, foreign, partial or malformed optional bytes
+grant no hint. A complete final plus Stage grants a hint only when their
+ciphertext is identical and authentic for the original A1 scope; the cold
+reader retains both native identities and writes nothing. Create-new final
+output preserves a racing destination. An optional failure does not block
+the separately reverified original Join registration or ordinary startup;
+ID9 declaration/A2 always refuses this A1 interpretation. The same-vault
+component rollback boundary applies, but replaying this immutable original
+hint supplies no membership, signing, message or new-connection permission.
+
+An explicit A1 Remember can add one separate encrypted standing consent.
+The accepted zero-address reservation supplies the original founder, peer
+and signed TCP port. The local user supplies the numeric host. Saving also
+requires a live outbound connection to that exact endpoint. An inbound
+socket, another endpoint, or a replacement socket that preserves the peer
+lease cannot complete that proof. Attached workers reprove the original
+registration and current local and founder membership before using the
+same bounded endpoint scheduler. Incomplete or unreadable optional bytes
+grant no dial authority, and ID9/A2 use their own route proof.
+
+Forget rotates the original row's approval before it writes the clear.
+If the write fails, this mount keeps older approvals suppressed. A restart
+before durable Forget can recover the last selected complete record if
+there is no unresolved Stage. A cold rollback of authentic vault files
+can also restore the earlier consent, under the same local rollback model
+as existing member contact records.
+
 16 November Score/voice integration candidate: this branch combines the reviewed
 Score and voice admission history with the newer Chat/security and Studio save
 baseline. The entries below retain each branch's evidence; they do not establish
@@ -28,6 +852,26 @@ known local pre-primitive refusal, and unknown/native/key entry cannot be
 laundered by retry. Root must prove the same saved operation and current
 parent/source for every new command. Its real cleanup/covering consumers are
 still absent. [Exact boundary](communication-recovery/CHAT-V2-FOUNDER-GOVERNED-RUNTIME.md).
+
+Each connected Text V2 governing provider can hold eight pending requests.
+The founder can perform one fresh archive proof for up to four byte-identical requests.
+The worker gathers them from one bounded queue snapshot after row admission.
+While waiting for the row, only the first live queued request may continue
+the turn of a retired identical responder. Noise transport identity limits
+each peer to one governing request within the ordinary budget. The request
+token still authorizes the governing successor. Every extra request holds
+its own pending position through App handoff, pays separately for its
+response, and rechecks its own lower responder lifetime before queueing
+the bytes. Remaining requests keep their relative order ahead of later
+arrivals. Full admission can still omit a response and the caller retries
+within its existing bounded cadence.
+After a joined row durably selects the next exact governing record, one
+follow-up can use a one-second delay when the pinned founder is its sole
+candidate. Preparation still checks the original row and current
+connection. A replacement connection or a helper present in that
+checked route selection discards the early turn before sending. The
+next poll waits at least the ordinary five seconds. Omission backoff
+continues to apply.
 
 The disabled governed Add library now freezes both authenticated signed join
 inputs and bounded exact package bytes before native SDK entry. The actual
@@ -475,7 +1319,14 @@ and whole-component rollback model. Context/role-authenticated records, exact
 request lookup, bounded WAL recovery and retained originals do not establish
 membership authority. Unknown/foreign/corrupt state is preserved; IO failure never
 means absence. After same-context removal/rejoin, A1 receipts remain historical
-while A2 cannot adopt A1 publication debt. Submission checkpoints do not attest peer
+while A2 cannot adopt A1 publication debt. A same-device A2 replay of an
+already selected archive item may authenticate
+an A1 outbox original solely as that item's ancestor. The installed
+predecessor, stable context and retired Core Remove must agree. The lookup
+holds the original directory and covered Head, refuses pending recovery,
+and rechecks the active native row before replay returns. It changes no
+outbox state and grants no live publication or admission authority.
+Submission checkpoints do not attest peer
 receipt. Append reserves bounded checkpoint quota before admission and never evicts;
 external ENOSPC, lowered policy or finite trie exhaustion can still stop progress.
 Production source/UI admission and sender-state persistence remain required.
@@ -1745,6 +2596,17 @@ take room in an older peer's log. No wire or storage format change.
 ## Crypto dependency boundary (24 October, update PR)
 
 Plan of record and evidence: `docs/design-crypto-bigint-upgrade.md`.
+
+**Curve25519 backend (RUSTSEC-2026-0620).** Both workspaces lock the 5.x
+line to the upstream fix in 5.1.0. The Ed25519 2.2 dependency still
+requires Curve25519-Dalek 4.1.3. That version compiles the affected
+AVX-512 backend only under `cfg(nightly)`. The build script emits that
+configuration only on nightly, and the supported toolchain and release
+jobs pin stable Rust 1.94.0. The dependency audit exception relies on that
+stable build. Its bans reject other affected stable releases and the
+published prerelease families. Revisit the exception on compiler or
+backend-flag changes, a new prerelease family, or removal of the 4.x
+dependency. [RustSec advisory](https://rustsec.org/advisories/RUSTSEC-2026-0620.html)
 
 **Native local-channel ECDH (RUSTSEC-2026-0387).** The voice bootstrap is the only place a secret
 P-256 scalar exists in native code. It is reachable through the main-window `setup_voice_channel`
@@ -4038,6 +4900,147 @@ capacity refusal. Both first confirmation-result directions reject an epoch chan
 first effect, while exact accepted/rejected history remains recoverable. Production IPC, other
 protected roles, SDP transfer and live V2 remain open. Slot reservation or private Hello intake
 alone is not whole-chain progress, browser readiness, live signalling or media evidence.
+
+## Chat V2 archived originals after a Remove
+
+A selected device-local history receipt binds the exact original bytes, scope
+and author Admission. The mounted verifier checks its original selected
+governing prefix and retains each actual removal cut within the existing
+64-step membership bound. Archive display revalidates the signature and
+causal dependencies against that verifier. It publishes only after checking
+the captured archive observation and current native source again. A selected
+Delete remains hidden and its signed original is still available to the
+authorized local audit. A missing, changed or incomplete target fails the
+read.
+
+The archive view cannot sign or admit ordinary live effects. Local receipt
+selection does not establish when another device received an original.
+Remote originals under an obsolete Admission still require separate
+authorization evidence. Local outbox ancestry carries no display effect.
+
+The ID11 decision namespace succeeds only the founder's authenticated
+ID10 catalog. Its recovery seed uses a separate key and domain. Declaration
+retains the original ID10 marker and directory, shared history, pin and native
+founder leaves through exact Stage selection. The declaration covers the
+original authenticated empty decision head before Stage selection. A foreign claim, crossed
+marker, unexpected entry or unsupported opener stops before the journal
+can acquire authority. Once selected, ID11 prevents an ID10-only binary
+from treating the vault as an older layout. Native startup provisions it
+after covering and reopening the original ID10 declaration. The mounted
+declaration supplies no decision or message admission. Once declared, a
+damaged marker or directory leaves the optional mount unavailable and
+prevents reprovisioning. Review checks its exact mount before classifying
+transaction files. Recovery of an in-progress catalog declaration still
+requires all of the original physical evidence.
+
+The first review signature requires the original founder, exact witnessed
+hold, the selected frozen admission and a strict ID8 absence check. A
+successful dedicated native key entry is required before obtaining Raw.
+Once obtained, that exact output can be covered after UI cancellation.
+A same-vault warm retry can finish its own short file and an Attempt
+provably left before its signer was called. Cold or ambiguous Attempt
+has no permission to enter the key again. A file that is merely readable
+is synced by its original identity before use. Result disclosure remains
+bound to the current native command. Historical recovery may use an
+earlier exact membership Header only for a retained signature. It must
+prove that Header and MLS epoch in the selected lineage and recheck the
+original current archive and held record.
+
+The recipient ID12 journal has its own critical declaration, authenticated
+selector and write-ahead file. The live source binds each new signed header
+to the original pinned founder, current native row and selected membership
+ancestry. Cold recovery can complete a covered metadata write with the
+original pin and exact physical predecessor. New admission and display
+require their own live proofs. The selector binds each lane's exact Head.
+Missing files under a selected lane stop that lane's review, and an exact
+signed contradiction freezes the lane. The ordinary message index stays
+independent. Encrypted storage detects substitutions against a surviving
+selector. Cold restoration of an earlier authenticated selector can select
+the older Head when its exact index files survive. That can rewind the
+remembered review freeze or storage allowance. An external monotonic
+anchor would be needed to detect replay of the entire component.
+
+A recipient approval receipt requires the same exact signed Approve under
+both selected header indexes, the current joined source, its selected
+historical Remove and an exact verified local reply parent when present.
+The receipt preserves the original signed Create in its own encrypted
+record and immutable action index. Its write-ahead tag covers the already
+admitted effect. Recovery rechecks the old selector, exact immutable
+outputs and the single index change before retiring the pending record.
+Ordinary ID8 and publication authority remain separate.
+
+An exact joined display can use a covered receipt after a healthy ID8
+lookup establishes that the Create is absent. The selected case,
+original signature and membership lineage are rechecked in a detached
+archive view. At final native publication both the ordinary absence and
+the group-specific receipt observation must still be current. A new
+ordinary archive write or a conflicting review selection can revoke the
+prepared view. The reviewed copy grants no authority to sign, mutate,
+serve the post as an ordinary original, or supply a new reply parent.
+
+The first private selection checks the same exact Raw, signing files
+and held original under the founder loan. An authenticated write-ahead
+file commits the encrypted immutable record, the intent and case index
+pages, and the encrypted first head. These outputs are synced before the staged head is renamed and
+covered. Only the pre-commit scratch name can classify a short frame
+for replacement, and only while all selection outputs are absent.
+After covering the exact selected head, recovery proves the immutable
+record and both index pages before retiring the exact signing inputs.
+The write-ahead file retires last, with a final absence check for the
+inputs. Loss of the whole journal cannot supply a new empty baseline.
+Later decisions bind the original encrypted head before key entry.
+The pending append verifies both original selected index paths and
+replays the exact copy-on-write edits. When the new head is covered, a
+bounded path at each obsolete page's authenticated minimum proves it
+unreachable before removal. The selected head and exact file handles
+remain held through retirement. The immutable decision records stay
+available for original-intent recovery. The connected route can disclose the
+exact selected Approve proof to a current member. The joined member can
+cover its own receipt for that original. Exact-ID display uses the
+separate guarded archive path described above. A selected-only encrypted
+receipt index can enumerate exact IDs on navigation or restart.
+
+The background header poll uses the same original connected founder and
+selected member prefix as the explicit request. The durable cursor is
+scoped to the original pin. A cached local signed card stays on its
+original native row and is revalidated against the selected membership
+on every send. The same source can fetch an approved body by exact ordinal
+and entry for its already attached channel. It keeps a bounded cache of
+recent active-row receipts. Waiting for a parent leaves later approvals
+eligible. An authenticated selected review freeze suppresses further
+review work and invalidates the original row's displayed receipt data.
+Receipt enumeration checks the original row, channel, membership view and
+revision again at native publication. At most two selected entries are
+inspected per page. Only the requested channel's IDs can leave native. The
+fixed-width encrypted continuation can advance a filtered page without
+exposing another channel's index key. First Join can declare the receiver
+only after proving original warm registration. It preserves the exact
+Pending, pin, Welcome, Outcome and native registry. Storage admitted
+before a lock can finish without making the old native reply current.
+The private warm native handler recognizes the exact review successors
+of its original shared-history layout. This parsing capability gives no
+rejoin or cold declaration recovery authority. Fresh Found retains the
+original current file after each declaration. The protected row selector
+requires both review mounts and the exact selected file before and after
+reading the native row. A close between declarations prevents the stale
+request from starting the next one.
+
+A main-window decision command takes exact held-case coordinates and an
+intent. It uses the original warm or recovered founder's own key and
+signed Case index. The warm founder binds its protected signing scope to
+the original issuer installed with its first Add.
+The held-post status read checks the original hold and current decision
+independently. Missing required files cannot prove an undecided case.
+The original mounted warm founder also rechecks the exact current
+membership and its authenticated archived predecessors when reading or
+serving decisions from earlier epochs. The private journal and signed
+requester retain their independent checks through the final response.
+The result of a retried mutation belongs to that exact intent and may be
+older than the case's current status. An authenticated miss in the Intent
+index and a different selected revision of the exact case can retire a
+superseded request. Outstanding signing controls, staged selection or
+retained warm work defeat this proof. The renderer retains the same request
+after an uncertain response or continuity write.
 
 ## Chat history admission and retained audit (20 October, continuation)
 
@@ -7205,3 +8208,29 @@ renew unknown Clock/RNG/key entry. This supplies no SavedInvite/current Add or
 publication authority. Durable KeyAttempt/cold no-resign, persistent quotas and
 covering journal/IO admission remain unfinished. Chat V2 stays OFF.
 [Detailed limits](communication-recovery/CHAT-V2-INVITE-ISSUER.md).
+
+The subsequent cold issuer checks a covered Add or Remove, the exact original
+pin and encrypted Head, and the restored founder's native JoinInvite cut.
+If any journal file exists, all three exact records must authenticate and
+link to one another before publication. A restart never retries the signer
+after an incomplete attempt. The desktop keeps the original runtime loan
+until the final row, vault and UI session checks. Fresh cold membership
+admission still requires a separate governed Add.
+
+For a later Add on the warm founder, full named-file and mounted-origin
+checks bracket read-only replay of the selected governing archive. Every
+step requires the original source and target directory, and verifies the
+exact archive data. A replacement seed, pin, Head or archive still
+causes refusal before a new reservation can be covered. Cold startup
+and recovery keep their separate full checks during replay.
+
+First Join recovery carries the original paid request and live UI, mount
+and authenticated peer lease. After the initial receive deadline, the
+client discards any late reply and observes the already-started second
+request only for its transport terminal result. The actor removes that
+request before one final connected send can start. Pending, cancelled
+and pre-admission results do not grant a send. The final send carries
+the same signed bytes and shares the absolute 30-second limit. The
+founder uses its normal exact request and nonce checks for every attempt.
+Transport custody keeps its own charge until the lower request retires,
+including when the client has already stopped waiting.

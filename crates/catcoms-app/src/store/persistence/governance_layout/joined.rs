@@ -23,13 +23,25 @@ pub(in crate::store) enum JoinedPinOpening {
     Idle,
     NativeWithoutRow,
 }
+pub(in crate::store) mod indexed_history_declaration;
+mod indexed_join;
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store) mod local_departure;
+#[cfg(test)]
+pub(in crate::store) use indexed_join::set_indexed_join_before_change_for_test;
 mod pending;
+pub(in crate::store) mod rejoin;
+pub(in crate::store) mod review_decision;
+pub(in crate::store) mod review_hold;
+pub(in crate::store) mod review_receive;
 pub(in crate::store) mod shared_history;
 pub(in crate::store) use pending::{
     AcceptedFirstJoin, AcceptedJoinTransport, JoinedPendingIo, JoinedRegistrationDependency,
 };
 #[cfg(test)]
-pub(in crate::store) use pending::{AFTER_PIN_INDEX_SELECT, BEFORE_WELCOME_SDK};
+pub(in crate::store) use pending::{
+    AFTER_PIN_INDEX_SELECT, BEFORE_WARM_REGISTRATION_PROOF, BEFORE_WELCOME_SDK,
+};
 
 fn install_catalog_stage(stage: &Path, current: &Path) -> std::io::Result<()> {
     fs::rename(stage, current)
@@ -64,10 +76,19 @@ pub(in crate::store) struct JoinedPinDeclaration {
 pub(in crate::store) struct ColdJoinedSelection {
     current: File,
     bytes: Zeroizing<Vec<u8>>,
+    linked_catalog: Option<rejoin::InstalledCatalogWitness>,
     directory: GovernanceDirectoryCapture,
     original_leaves: Option<(OpenedArchiveObject, VerifiedGovernanceNative)>,
     index: SelectedPinIndex,
     shared_history: Option<shared_history::SelectedSharedHistory>,
+    review_hold: Option<review_hold::SelectedReviewHold>,
+    review_decision: Option<review_decision::SelectedReviewDecision>,
+    review_decision_declared: bool,
+    review_receive: Option<review_receive::SelectedReviewReceiver>,
+    review_receive_declared: bool,
+    // Present only for the explicit cold indexed profile and an actual
+    // authenticated ordinary JOIN pair. Common settlement alone advances it.
+    indexed_join: Option<std::sync::Arc<indexed_join::IndexedJoinStage>>,
     _fee: CatalogReadReservation,
 }
 
@@ -84,11 +105,16 @@ pub(in crate::store) struct SelectedPinIndex {
 struct ColdPendingCatalog {
     current: OpenedArchiveObject,
     directory: GovernanceDirectoryCapture,
+    linked_catalog: Option<rejoin::InstalledCatalogWitness>,
     _fee: CatalogReadReservation,
 }
 
 impl ColdPendingCatalog {
-    fn require(&self, store: &ServerStore) -> Result<(), AppError> {
+    fn require_with_rejoin_catalog(
+        &self,
+        store: &ServerStore,
+        rejoin_catalog: Option<&rejoin::SelectedRejoinCatalog<'_>>,
+    ) -> Result<(), AppError> {
         validate_directory(store, &self.directory)?;
         absent(&fixed(store, false, governance::GOVERNANCE_SEED)?)?;
         absent(&fixed(
@@ -97,12 +123,23 @@ impl ColdPendingCatalog {
             critical_namespaces::Slot::Stage.name(),
         )?)?;
         let (file, raw) = &self.current;
+        let identity = session_id(file).map_err(io)?;
+        if let Some(rejoin) = rejoin_catalog {
+            if self.linked_catalog.is_some() {
+                return Err(denied());
+            }
+            return rejoin.require_replaced_current(store, identity, raw);
+        }
         exact_held(
             &fixed(store, false, critical_namespaces::Slot::Current.name())?,
             file,
-            session_id(file).map_err(io)?,
+            identity,
             raw,
-        )
+        )?;
+        if let Some(linked) = &self.linked_catalog {
+            linked.require_current_data(store, identity, raw)?;
+        }
+        Ok(())
     }
 }
 
@@ -134,10 +171,20 @@ impl SelectedPinIndex {
     }
 
     fn require(&self, store: &ServerStore) -> Result<(), AppError> {
+        self.require_with_rejoin_catalog(store, None)
+    }
+
+    fn require_with_rejoin_catalog(
+        &self,
+        store: &ServerStore,
+        rejoin_catalog: Option<&rejoin::SelectedRejoinCatalog<'_>>,
+    ) -> Result<(), AppError> {
         self.require_file(store)?;
         pending::require_pending_names(store, self.pending.as_ref())?;
         if let Some(catalog) = &self.cold_catalog {
-            catalog.require(store)?;
+            catalog.require_with_rejoin_catalog(store, rejoin_catalog)?;
+        } else if rejoin_catalog.is_some() {
+            return Err(denied());
         }
         Ok(())
     }
@@ -153,15 +200,43 @@ impl SelectedPinIndex {
 }
 
 impl ColdJoinedSelection {
+    pub(in crate::store) fn has_indexed_join_stage(&self) -> bool {
+        self.indexed_join.is_some()
+    }
+
     fn require(&self, store: &ServerStore) -> Result<(), AppError> {
         let seed_path = fixed(store, false, governance::GOVERNANCE_SEED)?;
         let stage_path = fixed(store, false, critical_namespaces::Slot::Stage.name())?;
         absent(&seed_path)?;
-        absent(&stage_path)?;
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)?;
+        } else {
+            absent(&stage_path)?;
+        }
         store.require_governance_directory_matches_root_if_mounted(&self.directory)?;
         self.index.require(store)?;
+        if let Some(linked) = &self.linked_catalog {
+            store.require_no_linked_review_declaration_debt()?;
+            linked.require_current_data(
+                store,
+                session_id(&self.current).map_err(io)?,
+                &self.bytes,
+            )?;
+        }
         if let Some(shared) = &self.shared_history {
             shared.require(store)?;
+        }
+        if let Some(review) = &self.review_hold {
+            review.require(store)?;
+        }
+        // Review repair debt is independent of ordinary joined history.
+        // When an authenticated descriptor is selected its missing files
+        // cannot create a fresh review journal during ordinary startup.
+        if !self.review_decision_declared {
+            review_decision::require_absent(store)?;
+        }
+        if !self.review_receive_declared {
+            review_receive::require_absent(store)?;
         }
         if let Some(((marker, bytes), native)) = &self.original_leaves {
             native.require(store)?;
@@ -172,18 +247,58 @@ impl ColdJoinedSelection {
                 bytes,
             )?;
         }
-        exact_held(
-            &fixed(store, false, critical_namespaces::Slot::Current.name())?,
-            &self.current,
-            session_id(&self.current).map_err(io)?,
-            &self.bytes,
-        )?;
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)?;
+        } else {
+            exact_held(
+                &fixed(store, false, critical_namespaces::Slot::Current.name())?,
+                &self.current,
+                session_id(&self.current).map_err(io)?,
+                &self.bytes,
+            )?;
+        }
         absent(&seed_path)?;
-        absent(&stage_path)
+        if let Some(pair) = &self.indexed_join {
+            pair.require(store)
+        } else {
+            absent(&stage_path)
+        }
     }
 }
 
 impl ServerStore {
+    pub(in crate::store) fn uses_ranges_review(&self) -> bool {
+        self.current_layout_policy
+            .as_ref()
+            .and_then(|p| p.native_registry.as_ref())
+            .and_then(|h| h.lifecycle())
+            .is_some_and(|h| h.accepts_ranges_review())
+    }
+    fn require_no_linked_review_declaration_debt(&self) -> Result<(), AppError> {
+        self.require_no_prior_governance_declaration_debts()?;
+        review_hold::require_no_scratch(self)?;
+        review_receive::require_no_claim_stage(self)?;
+        absent(&fixed(self, false, shared_history::CLAIM_STAGE_NAME)?)?;
+        // A different explicit storage profile may have started writing
+        // before its shared claim was published. Preserve all of that
+        // evidence before linked recovery can promote its own Stage.
+        absent(&fixed(
+            self,
+            false,
+            indexed_history_declaration::CLAIM_STAGE_NAME,
+        )?)?;
+        absent(&fixed(self, false, shared_history::INDEXED_MARKER_NAME)?)?;
+        rejoin::require_no_rejoin_catalog_stage(self)
+    }
+
+    pub(in crate::store) fn uses_linked_review_replay(&self) -> bool {
+        self.current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|handler| handler.lifecycle())
+            .is_some_and(|handler| handler.accepts_linked_review_replay())
+    }
+
     pub(in crate::store) fn uses_joined_pin_layout(&self) -> bool {
         self.current_layout_policy
             .as_ref()
@@ -205,14 +320,106 @@ impl ServerStore {
     pub(in crate::store) fn select_joined_pin_catalog(
         &self,
     ) -> Result<ColdJoinedSelection, AppError> {
-        let recovered = if self.shared_history_opening() != Opening::Disabled {
+        if self.uses_ranges_review() {
+            // This carrier is classified before *all* old declaration and
+            // native repair gates. No other profile may reinterpret its seed.
+            let mut recovered = review_receive::ranges_declaration::recover(self)?;
+            let pair = if recovered.is_none() {
+                indexed_join::IndexedJoinStage::capture_if_staged(self)?
+            } else {
+                None
+            };
+            let selected = self.select_joined_pin_catalog_with(None, pair)?;
+            if let Some(recovered) = recovered.as_mut() {
+                recovered.require(self, &selected)?;
+            }
+            return Ok(selected);
+        }
+        if self.uses_linked_review_replay() {
+            // Cover this exact transaction before any ordinary inventory
+            // gate sees its shared name. The strict reader then captures
+            // the selected Current and predecessor again under this owner.
+            let recovered = review_receive::linked_declaration::recover(self)?;
+            self.require_no_linked_review_declaration_debt()?;
+            let selected = self.select_joined_pin_catalog_with(None, None)?;
+            if let Some(mut recovered) = recovered {
+                recovered.require(&selected)?;
+                selected.require(self)?;
+            }
+            return Ok(selected);
+        }
+        let handler = self
+            .current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref());
+        let supports_review = handler.is_some_and(|handler| handler.accepts_review_recovery());
+        let indexed = if handler
+            .and_then(|handler| handler.lifecycle())
+            .is_some_and(|handler| handler.accepts_indexed_history())
+        {
+            review_receive::require_no_linked_claim_scratch(self)?;
+            indexed_history_declaration::recover(self)?
+        } else {
+            None
+        };
+        // Classify the exact ordinary pair before any optional review or
+        // older namespace repair can run. This never settles it early.
+        let indexed_join = if indexed.is_none()
+            && handler
+                .and_then(|handler| handler.lifecycle())
+                .is_some_and(|handler| handler.accepts_indexed_history())
+        {
+            indexed_join::IndexedJoinStage::capture_if_staged(self)?
+        } else {
+            None
+        };
+        let receiver = if indexed.is_some() {
+            review_receive::require_no_claim_stage(self)?;
+            None
+        } else if supports_review {
+            review_receive::recover(self)?
+        } else {
+            review_receive::require_no_claim_stage(self)?;
+            None
+        };
+        let review = if indexed.is_some() {
+            review_hold::require_no_scratch(self)?;
+            None
+        } else if receiver.is_some() {
+            None
+        } else if supports_review {
+            review_hold::recover(self)?
+        } else {
+            review_hold::require_no_scratch(self)?;
+            None
+        };
+        let recovered = if indexed.is_none()
+            && receiver.is_none()
+            && review.is_none()
+            && self.shared_history_opening() != Opening::Disabled
+        {
             shared_history::recover_declaration(self)?
         } else {
             None
         };
-        let selected = self.select_joined_pin_catalog_with(None)?;
+        let selected = self.select_joined_pin_catalog_with(None, indexed_join)?;
+        if let Some(indexed) = indexed {
+            indexed.require(self, &selected)?;
+        }
         if let Some(recovered) = recovered {
             recovered.require(self, &selected)?;
+        }
+        if let Some(review) = review {
+            review.require(self, &selected)?;
+        }
+        if let Some((file, bytes)) = receiver {
+            if session_id(&file).map_err(io)? != session_id(&selected.current).map_err(io)?
+                || bytes != selected.bytes
+                || selected.review_receive.is_none()
+            {
+                return Err(denied());
+            }
+            selected.require(self)?;
         }
         Ok(selected)
     }
@@ -221,12 +428,13 @@ impl ServerStore {
         &self,
         declaration: &JoinedPinDeclaration,
     ) -> Result<ColdJoinedSelection, AppError> {
-        self.select_joined_pin_catalog_with(Some(declaration))
+        self.select_joined_pin_catalog_with(Some(declaration), None)
     }
 
     fn select_joined_pin_catalog_with(
         &self,
         warm: Option<&JoinedPinDeclaration>,
+        indexed_join: Option<std::sync::Arc<indexed_join::IndexedJoinStage>>,
     ) -> Result<ColdJoinedSelection, AppError> {
         let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
         if !self.uses_joined_pin_layout() || policy.native_pool.is_none() {
@@ -249,24 +457,101 @@ impl ServerStore {
         let seed_path = fixed(self, false, governance::GOVERNANCE_SEED)?;
         let marker_path = fixed(self, true, governance::GOVERNANCE_MARKER)?;
         let index_path = fixed(self, false, INDEX_NAME)?;
-        let (current, raw) = inventory.current.ok_or_else(denied)?;
+        let (mut current, mut raw) = inventory.current.ok_or_else(denied)?;
+        if let Some(pair) = &indexed_join {
+            if warm.is_some() || inventory.seed.is_some() {
+                return Err(denied());
+            }
+            pair.require_captured_pair(
+                (&current, &raw),
+                inventory.stage.as_ref().map(|(f, b)| (f, b.as_slice())),
+                &inventory.directory,
+            )?;
+            pair.require(self)?;
+            (current, raw) = pair.clone_chosen()?;
+        }
         let key = Zeroizing::new(self.keys.db_key()?);
-        let directory = inventory.directory;
-        let opening = self.shared_history_opening();
-        let shared_history = if opening != Opening::Disabled
-            && inventory.seed.is_none()
-            && inventory.stage.is_none()
-        {
-            let plain = Zeroizing::new(unseal(&key, &unframe(&raw)?)?);
-            let (layout, descriptor) = self.parse_joined_catalog_descriptors(&plain)?;
-            descriptor
-                .map(|descriptor| {
-                    shared_history::SelectedSharedHistory::capture(self, descriptor, layout, &key)
-                })
-                .transpose()?
+        let linked_catalog = if self.uses_linked_review_replay() {
+            if warm.is_some() || inventory.seed.is_some() || inventory.stage.is_some() {
+                return Err(denied());
+            }
+            Some(rejoin::InstalledCatalogWitness::capture_linked(
+                self,
+                &key,
+                (&current, &raw),
+            )?)
         } else {
             None
         };
+        let directory = inventory.directory;
+        let opening = self.shared_history_opening();
+        let (shared_history, review_hold, review_decision, review_receive, review_receive_declared) =
+            if opening != Opening::Disabled
+                && inventory.seed.is_none()
+                && (inventory.stage.is_none() || indexed_join.is_some())
+            {
+                let plain = Zeroizing::new(unseal(&key, &unframe(&raw)?)?);
+                let parsed = self.parse_joined_catalog_descriptors(&plain)?;
+                if parsed.indexed_history.is_none() {
+                    absent(&fixed(self, false, shared_history::INDEXED_MARKER_NAME)?)?;
+                }
+                let history = parsed
+                    .shared_history
+                    .map(|descriptor| {
+                        if let Some(indexed) = parsed.indexed_history {
+                            let format = critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::from_version(
+                                parsed.indexed_history_version.ok_or_else(denied)?)?;
+                            if format == critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 {
+                                return shared_history::SelectedSharedHistory::capture_indexed(
+                                self,
+                                descriptor,
+                                indexed,
+                                parsed.layout,
+                                &key,
+                            );
+                            }
+                            return shared_history::SelectedSharedHistory::capture_indexed_format(self, descriptor,
+                                indexed, parsed.layout, &key, format);
+                        }
+                        shared_history::SelectedSharedHistory::capture(
+                            self,
+                            descriptor,
+                            parsed.layout,
+                            &key,
+                        )
+                    })
+                    .transpose()?;
+                let review = parsed
+                    .review_hold
+                    .map(|descriptor| {
+                        review_hold::SelectedReviewHold::capture(self, &key, descriptor)
+                    })
+                    .transpose()?;
+                let journal = parsed.review_decision.map(|descriptor| {
+                    review_decision::SelectedReviewDecision::capture(self, &key, descriptor)
+                });
+                let receiver = parsed.review_receive.and_then(|descriptor| {
+                    review_receive::SelectedReviewReceiver::capture(self, descriptor, &key).ok()
+                });
+                (
+                    history,
+                    review,
+                    journal,
+                    receiver,
+                    parsed.review_receive.is_some(),
+                )
+            } else {
+                (None, None, None, None, false)
+            };
+        if review_hold.is_none() {
+            review_hold::require_absent(self)?;
+        }
+        if review_decision.is_none() {
+            review_decision::require_absent(self)?;
+        }
+        if !review_receive_declared {
+            review_receive::require_absent(self)?;
+        }
         if shared_history.is_none() {
             if opening == Opening::Required {
                 return Err(denied());
@@ -441,7 +726,7 @@ impl ServerStore {
             let original_leaves = cold_native.map(|native| (marker, native));
             (selected, candidate_bytes, original_leaves, index)
         } else {
-            if inventory.stage.is_some() {
+            if inventory.stage.is_some() && indexed_join.is_none() {
                 return Err(denied());
             }
             let plain = Zeroizing::new(unseal(&key, &unframe(&raw)?)?);
@@ -454,6 +739,10 @@ impl ServerStore {
                     return Err(denied());
                 }
                 index
+            } else if let Some(pair) = &indexed_join {
+                pending::select_settled_indexed_stage(
+                    self, &key, layout, &directory, pair, index_fee,
+                )?
             } else {
                 pending::select(
                     self,
@@ -462,18 +751,32 @@ impl ServerStore {
                     &directory,
                     (&current, &raw),
                     index_fee,
-                    None,
+                    if linked_catalog.is_some() {
+                        pending::Selection::SelectedOnly
+                    } else {
+                        pending::Selection::Recover
+                    },
                 )?
             };
             (current, raw, None, index)
         };
+        if review_hold.is_some() && (!index.index.is_empty() || index.pending.is_some()) {
+            return Err(denied());
+        }
         let value = ColdJoinedSelection {
             current,
             bytes,
+            linked_catalog,
             directory,
             original_leaves,
             index,
             shared_history,
+            review_hold,
+            review_decision_declared: review_decision.is_some(),
+            review_decision: review_decision.and_then(Result::ok),
+            review_receive,
+            review_receive_declared,
+            indexed_join,
             _fee: fee,
         };
         value.require(self)?;
@@ -552,6 +855,9 @@ impl ServerStore {
             .map_err(|_| denied())?
             .take()
             .ok_or_else(denied)?;
+        if let Some(pair) = &selected.indexed_join {
+            pair.require_selected(self)?;
+        }
         selected.require(self)?;
         match requirement {
             JoinedPinOpening::Any => (),
@@ -565,6 +871,17 @@ impl ServerStore {
         if let Some(pending) = selected.index.pending.as_mut() {
             pending.finish_core()?;
         }
+        if selected.linked_catalog.is_some()
+            && selected
+                .index
+                .pending
+                .as_ref()
+                .ok_or_else(denied)?
+                .registration_data()?
+                .is_none()
+        {
+            return Err(denied());
+        }
         selected.require(self)?;
         if selected.index.pending.is_some() {
             let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
@@ -577,18 +894,50 @@ impl ServerStore {
             selected.index.cold_catalog = Some(ColdPendingCatalog {
                 current: (selected.current, selected.bytes),
                 directory: selected.directory,
+                linked_catalog: selected.linked_catalog,
                 _fee: fee,
             });
         }
         selected.index.require(self)?;
         let mut index = self.joined_pin_index.lock().map_err(|_| denied())?;
         let mut shared = self.shared_history_mount.lock().map_err(|_| denied())?;
-        if index.is_some() || shared.is_some() {
+        let mut review = self.review_hold_mount.lock().map_err(|_| denied())?;
+        let mut decisions = self.review_decision_mount.lock().map_err(|_| denied())?;
+        let mut received = self.review_receive_mount.lock().map_err(|_| denied())?;
+        if index.is_some()
+            || shared.is_some()
+            || review.is_some()
+            || decisions.is_some()
+            || received.is_some()
+        {
             return Err(denied());
         }
+        *received = selected.review_receive;
+        *decisions = selected.review_decision;
+        *review = selected.review_hold;
         *shared = selected.shared_history;
         *index = Some(selected.index);
         Ok(())
+    }
+
+    pub(in crate::store) fn has_mounted_review_hold(&self) -> Result<bool, AppError> {
+        let review = self.review_hold_mount.try_lock().map_err(|_| denied())?;
+        if let Some(owner) = review.as_ref() {
+            owner.require(self)?;
+        }
+        Ok(review.is_some())
+    }
+
+    #[cfg(test)]
+    pub(in crate::store) fn has_mounted_review_decision(&self) -> Result<bool, AppError> {
+        let decisions = self
+            .review_decision_mount
+            .try_lock()
+            .map_err(|_| denied())?;
+        if let Some(owner) = decisions.as_ref() {
+            owner.require(self)?;
+        }
+        Ok(decisions.is_some())
     }
 
     pub(in crate::store) fn require_mounted_shared_history(&self) -> Result<(), AppError> {

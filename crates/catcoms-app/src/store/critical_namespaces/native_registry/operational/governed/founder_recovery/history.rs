@@ -4,25 +4,148 @@ use crate::store::persistence::v2_member_outbox::{
     member_outbox_key, MemberHistoryPage, MemberHistoryRead, MemberOutboxContextData,
     MemberOutboxContextSpec, MemberRequestData, MemberRequestToken, MemberSavedOriginal,
 };
-use crate::store::persistence::v2_member_transport::{
-    FOUNDER_RECEIVE_ACTIONS as ACTION_LIMIT, FOUNDER_RECEIVE_BYTES as ACTION_BYTES,
-    FOUNDER_RECEIVE_LEDGER_FEE as LEDGER_FEE, FOUNDER_RECEIVE_WORK as WORK_LIMIT,
-};
+use crate::store::persistence::v2_member_transport::FOUNDER_RECEIVE_LEDGER_FEE as LEDGER_FEE;
 use crate::store::persistence::v2_shared_history::{
-    SharedHistoryActionQuery, SharedHistoryProjectionLease, SharedHistoryReplay, SharedHistoryScope,
+    SharedHistoryActionQuery, SharedHistoryProjectionLease, SharedHistoryReplay,
+    SharedHistoryReplayCredit, SharedHistoryScope, ARCHIVED_LEDGER_LIMITS,
+    ARCHIVED_PROJECTION_WORK,
 };
 use crate::store::{
+    NativeTextFounderAudit, NativeTextHeldReviewContinuation, NativeTextHeldReviewPage,
     NativeTextJoinedArchivedActions, NativeTextJoinedMemberProjection, ServerStore,
     V2MemberSaveRefusal, V2MemberSignRequest,
 };
-use catcoms_replication::chat::{ActionId, ChatLedger, LedgerLimits, Realm, MAX_ACTION_BYTES};
+use catcoms_replication::chat::{ActionId, ChatLedger, Realm, MAX_ACTION_BYTES};
 
 impl NativeTextColdFounderSource {
+    /// Read at most eight covered, independently reverified held posts for
+    /// this original founder and channel. This supplies admin evidence only.
+    pub fn selected_held_review_window(
+        &mut self,
+        channel: u128,
+        after: Option<&NativeTextHeldReviewContinuation>,
+        limit: usize,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextHeldReviewPage, AppError> {
+        let (_, observation, fee) = self.prepare_member_subscription(channel, caller)?;
+        let signal = observation.constrain(caller.clone());
+        let scope = self.history_scope(channel)?;
+        let governed = self.governed.as_mut().ok_or_else(refused)?;
+        let page =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    governed.with_checked_member_parts(
+                        store,
+                        &self.source,
+                        |verifier, _, removed, current| {
+                            store.read_selected_review_window(
+                                scope,
+                                after,
+                                limit,
+                                || {
+                                    if signal.is_cancelled() {
+                                        return Err(refused());
+                                    }
+                                    current()
+                                },
+                                |record| {
+                                    let author = record.target_data().spec().context.admission;
+                                    let frozen = removed
+                                        .iter()
+                                        .find(|origin| origin.admission_id_data() == author)
+                                        .ok_or_else(refused)?;
+                                    verifier
+                                        .verify_removed_create_record_for_audit(record, frozen)
+                                        .map_err(|_| refused())
+                                },
+                            )
+                        },
+                    )
+                })?;
+        self.require_recovered_checkpoint(&signal)?;
+        // ID10 contents remain useful if the independent optional ID11
+        // journal is absent, legacy, damaged or interrupted. Such failure
+        // supplies Unavailable, never a fabricated undecided case. Keep
+        // the original live founder negative even when tolerating it.
+        let decisions = if let Some((window, _)) = page.as_ref() {
+            let pin = super::review_decision::original_review_anchor(&self.source);
+            let governed = self.governed.as_mut().ok_or_else(refused)?;
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    governed.with_checked_review_parts(store, &self.source, |_, _, _, current| {
+                        store.read_founder_review_statuses(
+                            &pin,
+                            channel,
+                            window.records_data(),
+                            |position| {
+                                if signal.is_cancelled() {
+                                    return Err(refused());
+                                }
+                                current(position.map(|position| {
+                                    (position.membership_header, position.membership_epoch)
+                                }))
+                            },
+                        )
+                    })
+                })
+                .ok()
+        } else {
+            None
+        };
+        self.require_recovered_checkpoint(&signal)?;
+        if signal.is_cancelled() {
+            return Err(refused());
+        }
+        // Check the selected hold files and covering receipts after the
+        // decision journal and the final blocking founder source proof.
+        let page = page
+            .map(|(prepared, revision)| prepared.finish_files().map(|page| (page, revision)))
+            .transpose()?;
+        Ok(NativeTextHeldReviewPage::new(page, scope, signal)
+            .with_decisions(decisions)
+            .with_runtime_fee(fee))
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn selected_history_audit(
+        &mut self,
+        channel: u128,
+        query: SharedHistoryActionQuery,
+        caller: &RequestCancellation,
+    ) -> Result<NativeTextFounderAudit, AppError> {
+        let (_, observation, _fee) = self.prepare_member_subscription(channel, caller)?;
+        let signal = observation.constrain(caller.clone());
+        let scope = self.history_scope(channel)?;
+        let page =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    store.selected_shared_history_audit_page(scope, query, &signal)
+                })?;
+        self.require_recovered_checkpoint(&signal)?;
+        Ok(NativeTextFounderAudit::new(page, signal))
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn governed_roster(
         &mut self,
         caller: &RequestCancellation,
     ) -> Result<crate::store::NativeTextRoster, AppError> {
         use crate::store::NativeTextRoster;
+        if let Some(pending) = &self.removal {
+            if caller.is_cancelled() {
+                return Err(refused());
+            }
+            let roster =
+                self.work
+                    .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                        NativeTextRoster::for_pending_removal(
+                            store,
+                            pending.writer.pending_admission(&self.source)?,
+                        )
+                    })?;
+            if caller.is_cancelled() {
+                return Err(refused());
+            }
+            return Ok(roster);
+        }
         let (_, epoch) = self.require_recovered_checkpoint(caller)?;
         let genesis = self.source.data().genesis_public_data();
         let own = genesis.admission_data().id();
@@ -44,17 +167,26 @@ impl NativeTextColdFounderSource {
             self.prove_promoted_genesis(caller)?;
             return Ok(roster);
         }
+        let can_remove = self.index.is_none();
         let governed = self.governed.as_deref_mut().ok_or_else(refused)?;
         let roster = self.work.with_recovered_founder_layout(
             &self.selection,
             &self.source,
             |_, store| {
-                governed.with_checked_member_parts(store, &self.source, |verifier, _, require| {
-                    let roster =
-                        NativeTextRoster::from_selected(store, verifier.replay_data(), own)?;
-                    require()?;
-                    Ok(roster)
-                })
+                governed.with_checked_member_parts(
+                    store,
+                    &self.source,
+                    |verifier, _, retired, require| {
+                        let roster =
+                            NativeTextRoster::from_selected_founder(store, verifier, own, retired)?;
+                        require()?;
+                        Ok(if can_remove {
+                            roster.with_founder_removal()
+                        } else {
+                            roster
+                        })
+                    },
+                )
             },
         )?;
         if caller.is_cancelled() {
@@ -145,6 +277,27 @@ impl NativeTextColdFounderSource {
         Ok(receipt.map(|value| (value.action, value.ordinal)))
     }
 
+    pub(in crate::store::critical_namespaces::native_registry) fn selected_archive_target(
+        &mut self,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<Option<ActionId>, AppError> {
+        let (_, observation, _fee) = self.prepare_member_subscription(channel, caller)?;
+        let signal = observation.constrain(caller.clone());
+        let scope = self.history_scope(channel)?;
+        let selected =
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    if signal.is_cancelled() {
+                        return Err(refused());
+                    }
+                    store.selected_shared_history_target(scope, action)
+                })?;
+        self.require_recovered_checkpoint(&signal)?;
+        Ok(selected)
+    }
+
     pub fn archived_action_page(
         &mut self,
         channel: u128,
@@ -183,16 +336,29 @@ impl NativeTextColdFounderSource {
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<NativeTextJoinedMemberProjection>, AppError> {
+        self.received_archive_lookup(channel, create, caller, rng)
+            .map(|(_, projection)| projection)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn received_archive_lookup(
+        &mut self,
+        channel: u128,
+        create: ActionId,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(bool, Option<NativeTextJoinedMemberProjection>), AppError> {
         self.restore_first_add(caller)?;
         let scope = self.history_scope(channel)?;
-        let (verifier, group_view) = self.governed.as_ref().ok_or_else(refused)?.member_parts()?;
+        let governed = self.governed.as_ref().ok_or_else(refused)?;
+        let (verifier, group_view) = governed.member_parts()?;
+        let retired = governed.retired_member_history()?;
         let sdk = self.sdk.as_ref().ok_or_else(refused)?;
         let original = &self.source;
         let result =
             self.work
                 .with_recovered_founder_store(&self.selection, &self.source, |store| {
                     if !store.has_mounted_shared_history()? {
-                        return Ok(None);
+                        return Ok((false, None));
                     }
                     let pool = &store
                         .archive_bootstrap_policy
@@ -200,21 +366,18 @@ impl NativeTextColdFounderSource {
                         .ok_or_else(refused)?
                         .pending
                         .pool;
-                    let fee = pool.try_reserve(LEDGER_FEE)?;
+                    let fee = pool
+                        .try_reserve(LEDGER_FEE)
+                        .map_err(|_| AppError::ChatV2ArchiveBusy)?;
                     let (_, observation) =
                         sdk.prepare_member_topic(verifier, channel, store.chat_mount.observer())?;
                     let signal = observation.constrain(caller.clone());
                     let realm = Realm::new(&scope.group, channel).map_err(|_| refused())?;
-                    let mut ledger = ChatLedger::new(
-                        realm,
-                        LedgerLimits {
-                            max_actions: ACTION_LIMIT,
-                            max_action_bytes: ACTION_BYTES,
-                        },
-                    )
-                    .map_err(|_| refused())?;
+                    let mut replay = SharedHistoryReplayCredit::default();
+                    let mut ledger =
+                        ChatLedger::new(realm, ARCHIVED_LEDGER_LIMITS).map_err(|_| refused())?;
                     let mut view = ledger
-                        .begin_projection_view_in(group_view)
+                        .begin_local_archive_projection_view_in(group_view)
                         .map_err(|_| refused())?;
                     if !view.try_ready() {
                         return Err(refused());
@@ -225,29 +388,39 @@ impl NativeTextColdFounderSource {
                         verifier,
                         caller: &signal,
                     }
-                    .replay_message(&mut ledger, &view, create, |id| {
+                    .replay_message(&mut ledger, &view, create, retired, &mut replay, |id| {
                         saved_dependency(store, self.outbox_context(), original, scope, id, rng)
                     })
-                    .map_err(|_| refused())?;
+                    .map_err(|error| match error {
+                        V2MemberSaveRefusal::Busy => AppError::ChatV2ArchiveBusy,
+                        _ => refused(),
+                    })?;
                     let Some(selected) = original else {
-                        return Ok(None);
+                        return Ok((true, None));
                     };
-                    let projection_fee = pool.try_reserve(2 * MAX_ACTION_BYTES + 32 * 1024)?;
+                    let projection_fee = pool
+                        .try_reserve(2 * MAX_ACTION_BYTES + 32 * 1024)
+                        .map_err(|_| AppError::ChatV2ArchiveBusy)?;
                     let projection = ledger
-                        .guarded_projection(create, WORK_LIMIT)
+                        .guarded_projection(create, ARCHIVED_PROJECTION_WORK)
                         .map_err(|_| refused())?;
-                    Ok(Some(NativeTextJoinedMemberProjection::from_archive(
-                        projection,
-                        signal,
-                        projection_fee,
-                        Box::new(SharedHistoryProjectionLease {
-                            selected,
-                            _view: view,
-                            _ledger: ledger,
-                            _invocation: None,
-                            _fee: fee,
-                        }),
-                    )))
+                    Ok((
+                        true,
+                        Some(NativeTextJoinedMemberProjection::from_archive(
+                            projection,
+                            signal,
+                            projection_fee,
+                            Box::new(SharedHistoryProjectionLease {
+                                selected,
+                                _view: view,
+                                _ledger: ledger,
+                                review: None,
+                                _invocation: None,
+                                _fee: fee,
+                                _replay: replay,
+                            }),
+                        )),
+                    ))
                 })?;
         self.restore_first_add(caller)?;
         Ok(result)
@@ -309,7 +482,7 @@ pub(super) fn saved_dependency(
     original: &RetainedBootstrapSourceData,
     scope: SharedHistoryScope,
     id: ActionId,
-    rng: &mut impl CryptoRngCore,
+    rng: &mut dyn CryptoRngCore,
 ) -> Result<Option<MemberSavedOriginal>, V2MemberSaveRefusal> {
     use V2MemberSaveRefusal as Refusal;
     let founder = original

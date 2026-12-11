@@ -68,7 +68,7 @@ jobs:
               ('vendor-library', ['--manifest-path', 'vendor/libp2p-gossipsub/Cargo.toml', '--lib'], 159),
               # Include the native join, dependency exchange, member gossip,
               # and publication custody regressions.
-              ('net', ['-p', 'catcoms-net', '--lib'], 191),
+              ('net', ['-p', 'catcoms-net', '--lib'], 214),
               ('protocol-rng', ['-p', 'catcoms-rt', '--lib', 'protocol_rng::tests'], 3),
           )
           for label, arguments, count in cohorts:

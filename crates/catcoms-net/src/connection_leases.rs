@@ -145,6 +145,7 @@ mod tests {
                 peer: server.local_peer(),
                 data: Bytes::from_static(b"stale"),
                 reply,
+                native_join_timing: None,
                 cancellation: Some(
                     RequestCancellation::new(signal, None)
                         .with_authority(Arc::new(LeaseAuthority(old))),
@@ -164,6 +165,7 @@ mod tests {
                 peer: server.local_peer(),
                 data: Bytes::from_static(b"fresh"),
                 reply,
+                native_join_timing: None,
                 cancellation: Some(
                     RequestCancellation::new(signal, None)
                         .with_authority(Arc::new(LeaseAuthority(current.clone()))),

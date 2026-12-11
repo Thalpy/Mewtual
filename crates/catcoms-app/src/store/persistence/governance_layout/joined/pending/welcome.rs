@@ -5,13 +5,13 @@ use catcoms_mls::persist::{
     text_current_add::TextCurrentAddLimits, TextCurrentSdkGraphReservation,
     TextCurrentSdkRestoreAdmission, TextCurrentSdkRestoreLimits,
 };
-use catcoms_replication::chat::owner_header::OwnerHeaderId;
 use catcoms_replication::chat::{
     cold_selected_history::{encode_selected_history_node_page, SelectedHistoryNodePage},
     owner_state::transition::REPLAY_MATH_PRIVATE_INVOICE,
     ProjectionGroup, ProjectionGroupView, V2GeneralPrefixVerifier, V2HostSelectionExpectation,
     V2ProjectionOrigin,
 };
+use catcoms_replication::chat::{owner_facts::OwnerFactId, owner_header::OwnerHeaderId};
 use catcoms_sync::{
     PreparedV2JoinedPrefix, RecoveredV2JoinedOutcome, V2JoinDeliveryData, V2PendingJoinContextData,
 };
@@ -19,7 +19,7 @@ use critical_namespaces::joined_pin::pending::SelectedJoinData;
 use critical_namespaces::joined_pin::welcome as codec;
 use std::sync::Arc;
 
-mod member_add;
+pub(in crate::store::persistence::governance_layout::joined) mod member_add;
 
 pub(super) const ENTRY: &str = "chat-critical-namespaces.joined-welcome-entry.bin";
 pub(super) const OUTCOME: &str = "chat-critical-namespaces.joined-welcome-outcome.bin";
@@ -70,7 +70,7 @@ impl WarmWelcome {
             welcome,
             (&mut selected.core, node),
             delivery,
-            caller,
+            (caller, || Ok(())),
             rng,
         )
     }
@@ -298,16 +298,42 @@ struct ClosedOutcome {
 
 /// Paid capture of the exact independently replayed cold prefix. It retains
 /// no physical graph, transport, or native key owner.
-pub(in crate::store) struct RecoveredMemberPrefix(Arc<JoinedCore>);
+pub(in crate::store) struct RecoveredMemberPrefix {
+    core: Arc<JoinedCore>,
+    prior_removal: Option<catcoms_sync::SelectedRejoinRemoval>,
+}
 
 impl RecoveredMemberPrefix {
+    pub(in crate::store::persistence::governance_layout::joined) fn capture(
+        core: &Arc<JoinedCore>,
+    ) -> Self {
+        Self {
+            core: Arc::clone(core),
+            prior_removal: None,
+        }
+    }
+
+    pub(in crate::store::persistence::governance_layout::joined) fn with_rejoin_predecessor(
+        mut self,
+        original: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Self {
+        self.prior_removal = Some(original);
+        self
+    }
+
+    pub(in crate::store) fn rejoin_predecessor(
+        &self,
+    ) -> Option<catcoms_sync::SelectedRejoinRemoval> {
+        self.prior_removal
+    }
+
     pub(in crate::store) fn member_parts(&self) -> (&PreparedV2JoinedPrefix, &ProjectionGroupView) {
-        (&self.0.core, &self.0._view)
+        (&self.core.core, &self.core._view)
     }
 }
 
-struct JoinedCore {
-    core: PreparedV2JoinedPrefix,
+pub(in crate::store::persistence::governance_layout::joined) struct JoinedCore {
+    pub(in crate::store::persistence::governance_layout::joined) core: PreparedV2JoinedPrefix,
     expected: V2HostSelectionExpectation,
     initial: Option<SelectedJoinData>,
     public_headers: (OwnerHeaderId, OwnerHeaderId),
@@ -318,7 +344,7 @@ struct JoinedCore {
 }
 
 impl JoinedCore {
-    fn prepare(
+    pub(in crate::store::persistence::governance_layout::joined) fn prepare(
         store: &ServerStore,
         group: &[u8],
         delivery: &[u8],
@@ -331,7 +357,9 @@ impl JoinedCore {
         const CORE_FEE: usize = 2 * REPLAY_MATH_PRIVATE_INVOICE
             + V2GeneralPrefixVerifier::metadata_layout_bytes()
             + ProjectionGroup::initial_metadata_layout_bytes()
-            + 4 * std::mem::size_of::<JoinedCore>();
+            + 4 * std::mem::size_of::<JoinedCore>()
+            + PreparedV2JoinedPrefix::retired_history_layout_bytes()
+            + PreparedV2JoinedPrefix::review_ancestry_layout_bytes();
         let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
         let bytes = CORE_FEE
             .checked_add(delivery.len().checked_mul(2).ok_or_else(denied)?)
@@ -362,7 +390,17 @@ impl JoinedCore {
         })
     }
 
-    fn finish(&mut self) -> Result<(), AppError> {
+    pub(in crate::store::persistence::governance_layout::joined) fn encode_initial_history(
+        &self,
+        vault: &[u8; 32],
+    ) -> Result<Zeroizing<Vec<u8>>, AppError> {
+        let append = self.core.pending_history_data().ok_or_else(denied)?;
+        encode_selected_history_node_page(vault, append).map_err(|_| denied())
+    }
+
+    pub(in crate::store::persistence::governance_layout::joined) fn finish(
+        &mut self,
+    ) -> Result<(), AppError> {
         if self.initial.is_none() {
             let retired = self
                 .core
@@ -393,7 +431,9 @@ impl JoinedCore {
         Some((selected.governing_add, selected.epoch))
     }
 
-    fn selected_data(&self) -> Option<SelectedJoinData> {
+    pub(in crate::store::persistence::governance_layout::joined) fn selected_data(
+        &self,
+    ) -> Option<SelectedJoinData> {
         self.initial
     }
 
@@ -470,6 +510,48 @@ impl ClosedOutcome {
 }
 
 impl RecoveredWelcome {
+    /// Retain a complete initial Welcome and prove that no later membership
+    /// file/header/selector exists. This read never covers or repairs a role.
+    pub(super) fn pristine_review_inventory(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+    ) -> Result<member_add::LinkedMembershipInventory, AppError> {
+        let outcome = self.outcome.as_ref().ok_or_else(denied)?;
+        let epoch = outcome.graph.epoch_data();
+        let cut = outcome.member_adds.linked_review_cut(
+            store,
+            context,
+            epoch,
+            member_add::LinkedMemberCut::Continuing(epoch),
+        )?;
+        self.registration_files()?;
+        member_add::LinkedMembershipInventory::capture(store, cut)
+    }
+    pub(super) fn has_selected_outcome(&self) -> bool {
+        self.outcome.is_some()
+    }
+
+    pub(super) fn linked_terminal_cut(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        birth_epoch: u64,
+        removed: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut, AppError>
+    {
+        self.require(store)?;
+        let outcome = self.outcome.as_ref().ok_or_else(denied)?;
+        let result = outcome.member_adds.linked_review_cut(
+            store,
+            context,
+            birth_epoch,
+            member_add::LinkedMemberCut::Terminal(removed),
+        )?;
+        self.require(store)?;
+        Ok(result)
+    }
+
     pub(super) fn encode_member_successor(
         &self,
         store: &ServerStore,
@@ -488,6 +570,24 @@ impl RecoveredWelcome {
         Ok(frame)
     }
 
+    pub(super) fn has_terminal_candidate(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        original: (OwnerFactId, u64),
+    ) -> Result<bool, AppError> {
+        self.require(store)?;
+        let outcome = self.outcome.as_ref().ok_or_else(denied)?;
+        let terminal = member_add::MemberAdds::has_terminal_candidate(
+            store,
+            context,
+            &outcome.file.1,
+            original,
+        )?;
+        self.require(store)?;
+        Ok(terminal)
+    }
+
     pub(super) fn recover_member_adds<
         T: catcoms_rt::MeshTransport,
         R: catcoms_rt::CryptoRngCore,
@@ -496,15 +596,20 @@ impl RecoveredWelcome {
         store: &ServerStore,
         context: V2PendingJoinContextData,
         node: &mut catcoms_sync::ClosedV2JoinedNode<T, R>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<catcoms_sync::SelectedRejoinRemoval>, AppError> {
         self.require(store)?;
         let outcome = self.outcome.as_mut().ok_or_else(denied)?;
         let selected = Arc::get_mut(&mut outcome.selection).ok_or_else(denied)?;
         selected.initial.ok_or_else(denied)?;
-        outcome
-            .member_adds
-            .recover(store, context, &outcome.file.1, &mut selected.core, node)?;
-        self.require(store)
+        let removed = outcome.member_adds.recover(
+            store,
+            context,
+            &outcome.file.1,
+            &mut selected.core,
+            node,
+        )?;
+        self.require(store)?;
+        Ok(removed)
     }
 
     pub(super) fn cover_member_add<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore>(
@@ -525,9 +630,24 @@ impl RecoveredWelcome {
             &outcome.file.1,
             (&mut selected.core, node),
             delivery,
-            caller,
+            (caller, || Ok(())),
             rng,
         )
+    }
+
+    pub(super) fn require_recovered_removal(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        expected: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<(), AppError> {
+        self.require(store)?;
+        self.outcome
+            .as_ref()
+            .ok_or_else(denied)?
+            .member_adds
+            .require_recovered_removal(store, context, expected)?;
+        self.require(store)
     }
 
     pub(super) fn require_member_adds(&self) -> Result<(), AppError> {
@@ -615,7 +735,7 @@ impl RecoveredWelcome {
             .as_ref()
             .filter(|outcome| outcome.selection.initial.is_some())
             .ok_or_else(denied)?;
-        Ok(RecoveredMemberPrefix(outcome.selection.clone()))
+        Ok(RecoveredMemberPrefix::capture(&outcome.selection))
     }
 
     #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -654,7 +774,9 @@ impl TextCurrentSdkGraphReservation for RestorePayment {
     }
 }
 
-fn reserve_sdk_graph(store: &ServerStore) -> Result<TextCurrentSdkRestoreAdmission, AppError> {
+pub(in crate::store::persistence::governance_layout::joined) fn reserve_sdk_graph(
+    store: &ServerStore,
+) -> Result<TextCurrentSdkRestoreAdmission, AppError> {
     let restore = TextCurrentAddLimits::governed_text_v2();
     let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
     let fee = policy

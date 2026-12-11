@@ -9,6 +9,10 @@ publish = false
 native-chat-test-hooks = []
 
 [dependencies]
+catcoms-crypto = { path = "../catcoms-crypto" }
+zeroize = "1"
+socket2 = "0.6"
+catcoms-discovery = { path = "../catcoms-discovery" }
 catcoms-rt = { path = "../catcoms-rt" }
 thiserror.workspace = true
 async-trait.workspace = true
@@ -74,7 +78,6 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Observe process-global provider state only in isolated transport regressions.
 # Provider features come from the actual production QUIC/WS dependency edges.
 rustls = { version = "0.23", default-features = false }
-catcoms-discovery = { path = "../catcoms-discovery" }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [lints]

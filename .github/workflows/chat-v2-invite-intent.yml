@@ -299,6 +299,9 @@ jobs:
       - name: Check three native vaults across the later Add and the founder disconnect
         if: inputs.scope == 'mounted-governing'
         run: python .github/scripts/check-chat-v2-invite-intent.py mounted-governing
+      - name: Check original vault identity after warm Add replay
+        if: github.event_name == 'pull_request' || inputs.scope == 'mounted-governing'
+        run: python .github/scripts/check-chat-v2-invite-intent.py warm-add-parent-replay
       - name: Reopen the founder at the supported governing epoch limit
         if: inputs.scope == 'mounted-governing'
         run: python .github/scripts/check-chat-v2-invite-intent.py governing-epoch-limit

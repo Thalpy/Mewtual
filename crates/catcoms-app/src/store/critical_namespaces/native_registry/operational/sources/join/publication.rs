@@ -20,8 +20,9 @@ const FRAME_FEE: usize = 5 * MAX_V2_MEMBER_TRANSPORT_BYTES + 4096;
 
 struct PublicationCustody {
     _work: SourceWork,
-    _end: retirement::PreparationEnd,
     _fee: CatalogReadReservation,
+    // Last: the original wire effect and its paid custody retire first.
+    _wire: retirement::PublicationEnd,
 }
 
 struct PublicationMaterial {
@@ -29,6 +30,7 @@ struct PublicationMaterial {
     batch: MemberDebtBatch,
     data: NativeTextJoinedRegistrationData,
     fee: CatalogReadReservation,
+    wire: retirement::PublicationEnd,
 }
 
 enum Operation {
@@ -64,6 +66,17 @@ pub struct NativeTextJoinedMemberPublicationReceipt {
 }
 
 impl NativeTextJoinedMemberPublication {
+    /// Test evidence for the selected original and whether it can be sent.
+    #[cfg(any(test, feature = "native-chat-test-hooks"))]
+    pub fn item_for_test(&self) -> Option<(catcoms_replication::chat::ActionId, bool)> {
+        self.receipt.batch.items().first().map(|item| {
+            (
+                item.action().id(),
+                matches!(self.operation, Operation::Send(_)),
+            )
+        })
+    }
+
     pub async fn submit(
         self,
     ) -> Result<Option<NativeTextJoinedMemberPublicationReceipt>, catcoms_sync::SyncError> {
@@ -109,6 +122,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .require_current(&caller)
             .map_err(|_| Refusal::Cancelled)?;
         let metadata = self.original.work.as_ref().ok_or(Refusal::Unavailable)?;
+        let preparing = self.original.end.as_ref().ok_or(Refusal::Unavailable)?;
         let auth = metadata
             .authentication_negative()
             .map_err(|_| Refusal::Unavailable)?;
@@ -155,6 +169,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         return Ok(None);
                     };
                     let item = &batch.items()[0];
+                    // Only an actual outbox item reserves the independent wire turn.
+                    // Acquire it before sealing while local admission still fences retirement.
+                    let wire = preparing
+                        .reserve_publication()
+                        .map_err(|error| match error {
+                            retirement::PreparationRefusal::Busy => Refusal::Busy,
+                            retirement::PreparationRefusal::Closed => Refusal::Cancelled,
+                        })?;
                     let fee = metadata
                         .reserve_join_node(FRAME_FEE)
                         .map_err(|_| Refusal::Busy)?;
@@ -194,6 +216,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         batch,
                         data,
                         fee,
+                        wire,
                     }))
                 },
             )?
@@ -210,12 +233,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         let work = metadata
             .capture_source_work()
             .map_err(|_| Refusal::Unavailable)?;
-        let end = self.original.end.ok_or(Refusal::Unavailable)?;
         let PublicationMaterial {
             operation,
             batch,
             data,
             fee,
+            wire,
         } = material;
         let (invocation, live) = watch::channel(false);
         let authority = Arc::new(JoinEffect {
@@ -231,8 +254,8 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .clone()
             .retain_custody(Arc::new(PublicationCustody {
                 _work: work,
-                _end: end,
                 _fee: fee,
+                _wire: wire,
             }));
         Ok(Some(NativeTextJoinedMemberPublication {
             operation,

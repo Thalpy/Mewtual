@@ -3,10 +3,10 @@
 //! installed objects before resolving an invocation.
 use super::*;
 use catcoms_app::store::{
-    NativeTextHistoryResponseCredit, NativeTextJoinedMemberProjection,
-    NativeTextJoinedRowSelection, NativeTextJoinedSelectionPreparation,
-    NativeTextMemberHistoryPage, NativeTextMemberHistoryStatus, NativeTextMemberPreparation,
-    V2MemberSaveRefusal,
+    NativeTextFounderAudit, NativeTextHistoryResponseCredit, NativeTextJoinedMemberProjection,
+    NativeTextJoinedReviewedPage, NativeTextJoinedRowSelection,
+    NativeTextJoinedSelectionPreparation, NativeTextMemberHistoryPage,
+    NativeTextMemberHistoryStatus, NativeTextMemberPreparation, V2MemberSaveRefusal,
 };
 use catcoms_replication::chat::{
     ActionId, Body, GuardedProjection, ProjectionCertainty, SignedAction,
@@ -16,6 +16,8 @@ use std::io::Write;
 use tauri::ipc::InvokeResponseBody;
 use tokio::sync::OwnedMutexGuard;
 
+pub(super) mod held_posts;
+
 enum Preparation {
     Founder(NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>),
     Joined(
@@ -24,7 +26,7 @@ enum Preparation {
     ),
 }
 const STALE: &str = "The chat session changed. Refresh this chat.";
-const BUSY: &str = "Chat history is busy. Try again.";
+pub(super) const BUSY: &str = "Chat history is busy. Try again.";
 // Eight maximum-size texts, even with sixfold JSON escaping, fit below this
 // cap. Another MiB of the invoice covers bounded metadata and semantic-ID
 // scratch. IPC, WebView and allocator overhead are not claimed as bounded RSS.
@@ -34,8 +36,17 @@ struct Payment {
     _permit: OwnedSemaphorePermit,
     _credit: NativeTextHistoryResponseCredit,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Presentation {
+    None,
+    Message,
+    SignedReply,
+    Copies,
+}
+
 #[derive(Clone, Copy)]
 struct Read {
+    presentation: Presentation,
     server: u64,
     channel: u128,
     context: [u8; 32],
@@ -46,6 +57,18 @@ enum ReadRequest {
     Own(OwnRead),
     Live(ActionId),
     Archived(ArchiveRead),
+    Audit {
+        target: Option<ActionId>,
+        after: Option<ActionId>,
+        limit: usize,
+    },
+    HeldPosts {
+        cursor: Option<[u8; 32]>,
+        limit: usize,
+    },
+    ReviewedPosts {
+        cursor: Option<[u8; NativeTextJoinedReviewedPage::CURSOR_BYTES]>,
+    },
 }
 #[derive(Clone, Copy)]
 enum OwnRead {
@@ -100,11 +123,60 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
                     | "limit"
                     | "ownAction"
                     | "receivedAction"
+                    | "presentation"
                     | "archivedAction"
                     | "archiveAfter"
+                    | "auditAction"
+                    | "auditAfter"
+                    | "heldAfter"
+                    | "reviewedAfter"
                     | "trace"
             )
         })
+    {
+        return Err("Invalid history request.");
+    }
+    // Older clients get their original exact schema. Presentation is an
+    // opt-in only on individual guarded message reads, never on audit/index reads.
+    let presentation = match object.get("presentation") {
+        None => Presentation::None,
+        Some(value) if value.as_bool() == Some(true) => Presentation::Message,
+        Some(value) if value.as_str() == Some("signed-reply") => Presentation::SignedReply,
+        Some(value) if value.as_str() == Some("confirmed-copies") => Presentation::Copies,
+        _ => return Err("Invalid history request."),
+    };
+    if presentation == Presentation::Copies
+        && (!object.contains_key("ownAction")
+            || object.keys().any(|k| {
+                !matches!(
+                    k.as_str(),
+                    "server"
+                        | "channel"
+                        | "expectedContext"
+                        | "ownAction"
+                        | "presentation"
+                        | "trace"
+                )
+            }))
+    {
+        return Err("Invalid history request.");
+    }
+    if matches!(
+        presentation,
+        Presentation::Message | Presentation::SignedReply
+    ) && (!(object.contains_key("receivedAction") ^ object.contains_key("archivedAction"))
+        || object.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "server"
+                    | "channel"
+                    | "expectedContext"
+                    | "presentation"
+                    | "receivedAction"
+                    | "archivedAction"
+                    | "trace"
+            )
+        }))
     {
         return Err("Invalid history request.");
     }
@@ -148,6 +220,76 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
             .map(|n| n as usize)
             .ok_or("Invalid history page size.")
     };
+    if let Some(after) = object.get("heldAfter") {
+        if object.len() != 5 {
+            return Err("Invalid held-post request.");
+        }
+        let cursor = match after {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(value) => {
+                Some(membership::decode_exact_hex(value).map_err(|_| "Invalid held-post cursor.")?)
+            }
+            _ => return Err("Invalid held-post cursor."),
+        };
+        let limit = limit()?;
+        if limit > 2 {
+            return Err("Invalid history page size.");
+        }
+        return Ok(Read {
+            server,
+            channel,
+            context,
+            request: ReadRequest::HeldPosts { cursor, limit },
+            presentation,
+        });
+    }
+    if let Some(after) = object.get("reviewedAfter") {
+        if object.len() != 4 {
+            return Err("Invalid reviewed history request.");
+        }
+        let cursor = match after {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(value) => Some(
+                membership::decode_exact_hex(value)
+                    .map_err(|_| "Invalid reviewed history cursor.")?,
+            ),
+            _ => return Err("Invalid reviewed history cursor."),
+        };
+        return Ok(Read {
+            server,
+            channel,
+            context,
+            request: ReadRequest::ReviewedPosts { cursor },
+            presentation,
+        });
+    }
+    if object.contains_key("auditAction") || object.contains_key("auditAfter") {
+        if object.len() != 6 {
+            return Err("Invalid audit request.");
+        }
+        let canonical_action = |value: &str| {
+            if value.len() != 64 || value.bytes().any(|byte| byte.is_ascii_uppercase()) {
+                return Err("Invalid audit message.");
+            }
+            action_id(value)
+        };
+        let nullable_action = |key| match object.get(key) {
+            Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(value)) => canonical_action(value).map(Some),
+            _ => Err("Invalid audit request."),
+        };
+        return Ok(Read {
+            server,
+            channel,
+            context,
+            request: ReadRequest::Audit {
+                target: nullable_action("auditAction")?,
+                after: nullable_action("auditAfter")?,
+                limit: limit()?,
+            },
+            presentation,
+        });
+    }
     let own = object.contains_key("start") || object.contains_key("endExclusive");
     let request = match (
         object.contains_key("receivedAction"),
@@ -218,6 +360,7 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
         channel,
         context,
         request,
+        presentation,
     })
 }
 pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task)) -> bool {
@@ -304,11 +447,32 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 .await
                 .map(Response::Saved),
             ReadRequest::Archived(read) => execute_archive(&state, &invocation, read).await,
+            ReadRequest::Audit {
+                target,
+                after,
+                limit,
+            } => execute_audit(&state, &invocation, target, after, limit)
+                .await
+                .map(Response::Audit),
+            ReadRequest::HeldPosts { cursor, limit } => {
+                held_posts::execute(&state, &invocation, cursor, limit)
+                    .await
+                    .map(Response::HeldPosts)
+            }
+            ReadRequest::ReviewedPosts { cursor } => execute_reviewed(
+                &state,
+                &invocation,
+                cursor.as_ref().map(|raw| raw.as_slice()),
+            )
+            .await
+            .map(|output| Response::ReviewedPage(Box::new(output))),
         };
         #[cfg(test)]
         {
             let edge = state.native_text.text_reply_edge.lock().unwrap().clone();
-            if let Some(edge) = edge {
+            let audit_succeeded = !matches!(invocation.read.request, ReadRequest::Audit { .. })
+                || matches!(&result, Ok(Response::Audit(_)));
+            if let Some(edge) = edge.filter(|_| audit_succeeded) {
                 edge.wait_once().await;
             }
         }
@@ -322,10 +486,18 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 Ok(Response::Saved(output)) => {
                     resolver.resolve(InvokeResponseBody::Json(output.body.take().unwrap()))
                 }
-                Ok(Response::Received(output)) => output.resolve(resolver),
+                Ok(Response::Received(output)) => {
+                    output.resolve(resolver, invocation.read.presentation)
+                }
                 Ok(Response::ArchivePage(output)) => {
                     resolver.resolve(InvokeResponseBody::Json(output.body.take().unwrap()))
                 }
+                Ok(Response::Audit(output)) if output.audit.is_current_cached() => {
+                    resolver.resolve(InvokeResponseBody::Json(output.body.take().unwrap()))
+                }
+                Ok(Response::Audit(_)) => resolver.reject(STALE),
+                Ok(Response::HeldPosts(output)) => output.resolve(&state, resolver),
+                Ok(Response::ReviewedPage(output)) => output.resolve(resolver),
                 Err(error) => resolver.reject(&*error),
             }
         }
@@ -365,7 +537,17 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
     } else {
         None
     };
-    let mut ui = Some(founding::ui_capture(state, call.generation, &call.target).await?);
+    let mut ui = Some(
+        founding::ui_capture(state, call.generation, &call.target)
+            .await
+            .map_err(|error| {
+                if error == founding::BUSY {
+                    BUSY.to_owned()
+                } else {
+                    error
+                }
+            })?,
+    );
     let mut founder = None;
     let mut joined = None;
     let result = {
@@ -387,18 +569,27 @@ async fn capture(state: &AppState, call: &Invocation) -> Result<Preparation, Str
             }
         }
     };
-    result.map_err(str::to_owned)?;
+    result.map_err(|error| match error {
+        founding::BUSY | membership::BUSY => BUSY.to_owned(),
+        _ => error.to_owned(),
+    })?;
     match (&call.selection, founder, joined) {
         (server_table::NativeSelection::Founder(_), Some(original), _) => {
             Ok(Preparation::Founder(original))
         }
         (server_table::NativeSelection::Joined(row), _, Some(original)) => {
+            // The App captured the original command, but another worker
+            // still owns its physical metadata slot. No read was admitted.
+            if original.is_capture_busy_cached() {
+                return Err(BUSY.to_owned());
+            }
             Ok(Preparation::Joined(original, row.clone()))
         }
         _ => Err(STALE.to_owned()),
     }
 }
 struct Work {
+    copies: Option<Arc<server_table::NativeMemberWork>>,
     preparation: Preparation,
     scope: RequestCancellation,
     read: OwnRead,
@@ -421,11 +612,111 @@ enum Response {
     Saved(Output),
     Received(ReceivedOutput),
     ArchivePage(ArchivePageOutput),
+    Audit(AuditOutput),
+    HeldPosts(held_posts::Output),
+    ReviewedPage(Box<ReviewedPageOutput>),
+}
+
+struct AuditOutput {
+    audit: NativeTextFounderAudit,
+    body: Option<String>,
+    _payment: Arc<Payment>,
 }
 
 struct ArchivePageOutput {
     body: Option<String>,
     _payment: Arc<Payment>,
+}
+
+struct ReviewedPageOutput {
+    page: NativeTextJoinedReviewedPage,
+    row: Option<NativeTextJoinedRowSelection>,
+    channel: u128,
+    _permit: OwnedMutexGuard<()>,
+    _payment: Arc<Payment>,
+}
+
+impl ReviewedPageOutput {
+    fn resolve<R: tauri::Runtime>(&self, resolver: tauri::ipc::InvokeResolver<R>) {
+        let body = |status, ids: &[ActionId], next: Option<&[u8]>| {
+            serde_json::json!({
+                "backend": "text-v2",
+                "scope": "reviewed-archive-index",
+                "status": status,
+                "ids": ids.iter().map(|id| hex::encode(id.as_bytes())).collect::<Vec<_>>(),
+                "next": next.map(hex::encode),
+            })
+            .to_string()
+        };
+        match (&self.page, &self.row) {
+            (NativeTextJoinedReviewedPage::Unavailable, _) => {
+                resolver.resolve(InvokeResponseBody::Json(body("unavailable", &[], None)))
+            }
+            (NativeTextJoinedReviewedPage::StaleCursor, _) => {
+                resolver.resolve(InvokeResponseBody::Json(body("stale", &[], None)))
+            }
+            (NativeTextJoinedReviewedPage::Current(page), Some(row)) => {
+                let mut resolver = Some(resolver);
+                let _ = page.with_publication(row, self.channel, |ids, next| {
+                    resolver
+                        .take()
+                        .unwrap()
+                        .resolve(InvokeResponseBody::Json(body("current", ids, next)));
+                });
+                if let Some(resolver) = resolver {
+                    resolver.reject(STALE);
+                }
+            }
+            (NativeTextJoinedReviewedPage::Current(_), None) => resolver.reject(STALE),
+        }
+    }
+}
+
+async fn execute_reviewed(
+    state: &AppState,
+    call: &Invocation,
+    cursor: Option<&[u8]>,
+) -> Result<ReviewedPageOutput, String> {
+    let scope = call.scope.clone();
+    let permit = call
+        .member_work
+        .foreground(scope.clone())
+        .await
+        .ok_or(STALE)?;
+    let original = capture(state, call).await?;
+    let channel = call.read.channel;
+    let payment = call.payment.clone();
+    let cursor = cursor.map(<[u8]>::to_vec);
+    tauri::async_runtime::spawn_blocking(move || {
+        let (page, row) = match original {
+            Preparation::Joined(original, row) => {
+                let page = original
+                    .reviewed_action_page(
+                        &row,
+                        channel,
+                        cursor.as_deref(),
+                        &scope,
+                        &mut OsCryptoRng,
+                    )
+                    .map_err(|error| match error {
+                        V2MemberSaveRefusal::Busy => BUSY,
+                        V2MemberSaveRefusal::Stale | V2MemberSaveRefusal::Cancelled => STALE,
+                        _ => "Approved posts could not be read.",
+                    })?;
+                (page, Some(row))
+            }
+            Preparation::Founder(_) => (NativeTextJoinedReviewedPage::Unavailable, None),
+        };
+        Ok(ReviewedPageOutput {
+            page,
+            row,
+            channel,
+            _permit: permit,
+            _payment: payment,
+        })
+    })
+    .await
+    .map_err(|_| STALE.to_owned())?
 }
 
 struct ReceivedOutput {
@@ -436,9 +727,18 @@ struct ReceivedOutput {
 }
 
 impl ReceivedOutput {
-    fn resolve<R: tauri::Runtime>(&self, resolver: tauri::ipc::InvokeResolver<R>) {
+    fn resolve<R: tauri::Runtime>(
+        &self,
+        resolver: tauri::ipc::InvokeResolver<R>,
+        presentation: Presentation,
+    ) {
         let Some(projection) = &self.projection else {
-            resolver.resolve(InvokeResponseBody::Json(received_body(self.scope, None)));
+            resolver.resolve(InvokeResponseBody::Json(received_body(
+                self.scope,
+                None,
+                false,
+                presentation,
+            )));
             return;
         };
         let mut resolver = Some(resolver);
@@ -449,6 +749,8 @@ impl ReceivedOutput {
                 .resolve(InvokeResponseBody::Json(received_body(
                     self.scope,
                     Some(result),
+                    projection.is_reviewed_only(),
+                    presentation,
                 )));
         });
         if let Some(resolver) = resolver {
@@ -457,8 +759,13 @@ impl ReceivedOutput {
     }
 }
 
-fn received_body(scope: &'static str, projection: Option<&GuardedProjection>) -> String {
-    let item = match projection {
+fn received_body(
+    scope: &'static str,
+    projection: Option<&GuardedProjection>,
+    reviewed_only: bool,
+    presentation: Presentation,
+) -> String {
+    let mut item = match projection {
         Some(GuardedProjection::Visible {
             create,
             text,
@@ -474,6 +781,36 @@ fn received_body(scope: &'static str, projection: Option<&GuardedProjection>) ->
         }),
         _ => serde_json::Value::Null,
     };
+    if reviewed_only && item.is_object() {
+        item["replyAllowed"] = false.into();
+    }
+    if let (
+        true,
+        Some(GuardedProjection::Visible {
+            author,
+            presented_ms,
+            reply_to,
+            reply_admission,
+            author_admission,
+            ..
+        }),
+    ) = (presentation != Presentation::None, projection)
+    {
+        item["presentation"] = serde_json::json!({
+            "signer": hex::encode(author), "presented_ms": presented_ms.to_string(),
+            "reply_to": reply_to.map(|action| hex::encode(action.as_bytes())),
+        });
+        if let (Presentation::SignedReply, false, Some(admission)) =
+            (presentation, reviewed_only, author_admission)
+        {
+            item["presentation"]["author_admission"] = hex::encode(admission.as_bytes()).into();
+        }
+        if let (Presentation::SignedReply, false, Some(admission)) =
+            (presentation, reviewed_only, reply_admission)
+        {
+            item["presentation"]["reply_admission"] = hex::encode(admission.as_bytes()).into();
+        }
+    }
     serde_json::json!({"backend":"text-v2","scope":scope,"item":item}).to_string()
 }
 
@@ -484,43 +821,90 @@ async fn execute_received(
 ) -> Result<ReceivedOutput, String> {
     let local = call.member_work.clone();
     let guard = local.foreground(call.scope.clone()).await.ok_or(STALE)?;
-    let founder = if call.selection.founder().is_some() {
-        let Preparation::Founder(original) = capture(state, call).await? else {
-            return Err(STALE.to_owned());
-        };
-        Some(original)
-    } else {
-        None
-    };
+    let reader = capture(state, call).await?;
     let channel = call.read.channel;
     let scope = call.scope.clone();
     let payment = call.payment.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = guard;
-        let projection = if let Some(original) = founder {
-            original
-                .read_founder_member_projection(channel, action, &scope)
-                .map_err(|failure| match failure {
-                    V2MemberSaveRefusal::Busy => BUSY.to_owned(),
-                    _ => STALE.to_owned(),
-                })?
-        } else {
-            let slot = local.received.lock().map_err(|_| STALE.to_owned())?;
-            slot.as_ref()
-                .map(|ledger| ledger.read_message_projection(action))
-                .transpose()
-                .map_err(|_| STALE.to_owned())?
-                .flatten()
-        };
+        let projection =
+            read_archived_target(reader, channel, action, &scope, &local, TargetRead::Refresh)?;
         Ok(ReceivedOutput {
             scope: "received-live",
             projection,
-            _archive_permit: None,
+            _archive_permit: Some(guard),
             _payment: payment,
         })
     })
     .await
     .map_err(|_| STALE.to_owned())?
+}
+
+enum TargetRead {
+    Refresh,
+    Archive,
+}
+
+fn read_archived_target(
+    original: Preparation,
+    channel: u128,
+    action: ActionId,
+    scope: &RequestCancellation,
+    local: &server_table::NativeMemberWork,
+    read: TargetRead,
+) -> Result<Option<NativeTextJoinedMemberProjection>, String> {
+    const INCOMPLETE: &str = "A received change is waiting to be saved.";
+    let unsettled = local.unsettled_archive_changes(action).ok_or(INCOMPLETE)?;
+    let founder = matches!(&original, Preparation::Founder(_));
+    let projection = match original {
+        Preparation::Founder(original) => match read {
+            TargetRead::Refresh => original.read_founder_target_projection(channel, action, scope),
+            TargetRead::Archive => {
+                original.archived_founder_message_projection(channel, action, scope)
+            }
+        },
+        Preparation::Joined(original, row) => original
+            .received_archive_lookup(&row, channel, action, scope.clone(), &mut OsCryptoRng)
+            .and_then(|(mounted, projection)| {
+                if mounted || matches!(read, TargetRead::Archive) {
+                    return Ok(projection);
+                }
+                let slot = local
+                    .received
+                    .lock()
+                    .map_err(|_| V2MemberSaveRefusal::Stale)?;
+                slot.as_ref()
+                    .map(|ledger| ledger.read_message_projection(action))
+                    .transpose()
+                    .map(Option::flatten)
+            }),
+    }
+    .map_err(|failure| {
+        #[cfg(test)]
+        eprintln!("native archive lookup refused (founder {founder}): {failure:?}");
+        match failure {
+            V2MemberSaveRefusal::Busy => BUSY.to_owned(),
+            _ => "Saved received messages could not be read. Try again.".to_owned(),
+        }
+    })?;
+    // A selected change can retire its exact slot while other changes
+    // still block this target. Never retire unresolved debt by association.
+    let mut incomplete = false;
+    for change in unsettled.into_iter().flatten() {
+        if projection
+            .as_ref()
+            .is_some_and(|original| original.archived_includes(change))
+        {
+            if founder {
+                local.settle_archive_change(change, action);
+            }
+        } else {
+            incomplete = true;
+        }
+    }
+    if incomplete {
+        return Err(INCOMPLETE.into());
+    }
+    Ok(projection)
 }
 
 async fn execute_archive(
@@ -565,33 +949,14 @@ async fn execute_archive(
             }))
         }
         ArchiveRead::Message(action) => {
-            const INCOMPLETE: &str = "A received change is waiting to be saved.";
-            let unsettled = local.unsettled_archive_changes(action).ok_or(INCOMPLETE)?;
-            let projection = match original {
-                Preparation::Founder(original) => {
-                    original.archived_founder_message_projection(channel, action, &scope)
-                }
-                Preparation::Joined(original, row) => original.archived_message_projection(
-                    &row,
-                    channel,
-                    action,
-                    scope,
-                    &mut OsCryptoRng,
-                ),
-            }
-            .map_err(|_| "Saved received messages could not be read. Try again.")?;
-            // Opening the target may finish its original in-process WAL. Only
-            // the exact actions in the replayed archive can settle that debt.
-            if unsettled.iter().flatten().any(|change| {
-                !projection
-                    .as_ref()
-                    .is_some_and(|original| original.archived_includes(*change))
-            }) {
-                return Err(INCOMPLETE.into());
-            }
-            for change in unsettled.into_iter().flatten() {
-                local.note_archive_change(change, action, true);
-            }
+            let projection = read_archived_target(
+                original,
+                channel,
+                action,
+                &scope,
+                &local,
+                TargetRead::Archive,
+            )?;
             Ok(Response::Received(ReceivedOutput {
                 scope: "received-archive",
                 projection,
@@ -599,6 +964,47 @@ async fn execute_archive(
                 _payment: payment,
             }))
         }
+    })
+    .await
+    .map_err(|_| STALE.to_owned())?
+}
+
+async fn execute_audit(
+    state: &AppState,
+    call: &Invocation,
+    target: Option<ActionId>,
+    after: Option<ActionId>,
+    limit: usize,
+) -> Result<AuditOutput, String> {
+    if call.selection.founder().is_none() {
+        return Err("Only the server owner can inspect retained records.".into());
+    }
+    let scope = call.scope.clone();
+    let local = call
+        .member_work
+        .foreground(scope.clone())
+        .await
+        .ok_or(STALE)?;
+    let Preparation::Founder(original) = capture(state, call).await? else {
+        return Err(STALE.into());
+    };
+    let channel = call.read.channel;
+    let payment = call.payment.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let _local = local;
+        let audit = original
+            .audit_founder_history(channel, target, after, limit, &scope)
+            .map_err(|failure| match failure {
+                V2MemberSaveRefusal::Busy => BUSY,
+                V2MemberSaveRefusal::Cancelled | V2MemberSaveRefusal::Stale => STALE,
+                _ => "The retained records could not be verified. Try again.",
+            })?;
+        let body = serialize_audit(&audit, target)?;
+        Ok(AuditOutput {
+            audit,
+            body: Some(body),
+            _payment: payment,
+        })
     })
     .await
     .map_err(|_| STALE.to_owned())?
@@ -658,7 +1064,12 @@ impl Work {
                     Err(V2MemberSaveRefusal::Busy) => None,
                     Err(_) => return Err("The saved message could not be read. Try again.".into()),
                 };
-                let body = serialize_revision(page.as_ref(), target)?;
+                let body = serialize_revision(
+                    page.as_ref(),
+                    target,
+                    self.channel,
+                    self.copies.as_deref(),
+                )?;
                 (page, body, Some(self.local))
             }
         };
@@ -695,6 +1106,7 @@ async fn execute(state: &AppState, call: &Invocation, read: OwnRead) -> Result<O
         }
     }
     let work = Work {
+        copies: (call.read.presentation == Presentation::Copies).then(|| call.member_work.clone()),
         preparation,
         scope: call.scope.clone(),
         read,
@@ -778,7 +1190,19 @@ fn record<'a>(
     ordinal: u64,
     status: NativeTextMemberHistoryStatus,
 ) -> Record<'a> {
-    let body = match &action.spec().body {
+    Record {
+        ordinal: ordinal.to_string(),
+        action: hex::encode(action.id().as_bytes()),
+        signer: hex::encode(action.signer()),
+        channel: action.spec().realm.channel().to_string(),
+        presented_ms: action.spec().presented_ms.to_string(),
+        status: status_data(status),
+        body: action_body(action),
+    }
+}
+
+fn action_body(action: &SignedAction) -> BodyData<'_> {
+    match &action.spec().body {
         Body::Create { text, reply_to } => BodyData::Create {
             text,
             reply_to: reply_to.map(|id| hex::encode(id.as_bytes())),
@@ -793,16 +1217,69 @@ fn record<'a>(
         Body::Join { create } => BodyData::Join {
             create: hex::encode(create.as_bytes()),
         },
-    };
-    Record {
-        ordinal: ordinal.to_string(),
-        action: hex::encode(action.id().as_bytes()),
-        signer: hex::encode(action.signer()),
-        channel: action.spec().realm.channel().to_string(),
-        presented_ms: action.spec().presented_ms.to_string(),
-        status: status_data(status),
-        body,
     }
+}
+
+#[derive(Serialize)]
+struct AuditRecord<'a> {
+    action: String,
+    signer: String,
+    admission: String,
+    original_digest: String,
+    presented_ms: String,
+    parents: Vec<String>,
+    body: BodyData<'a>,
+}
+
+#[derive(Serialize)]
+struct AuditPage<'a> {
+    backend: &'static str,
+    scope: &'static str,
+    target: Option<String>,
+    next: Option<String>,
+    items: Option<Vec<AuditRecord<'a>>>,
+}
+
+pub(super) fn serialize_audit(
+    audit: &NativeTextFounderAudit,
+    target: Option<ActionId>,
+) -> Result<String, String> {
+    audit
+        .with_records(|records, next| {
+            let items = records.map(|records| {
+                records
+                    .iter()
+                    .map(|(admission, original)| {
+                        let action = original.action();
+                        AuditRecord {
+                            action: hex::encode(action.id().as_bytes()),
+                            signer: hex::encode(action.signer()),
+                            admission: hex::encode(admission.as_bytes()),
+                            original_digest: hex::encode(original.original_digest().as_bytes()),
+                            presented_ms: action.spec().presented_ms.to_string(),
+                            parents: action
+                                .spec()
+                                .parents
+                                .iter()
+                                .map(|id| hex::encode(id.as_bytes()))
+                                .collect(),
+                            body: action_body(action),
+                        }
+                    })
+                    .collect()
+            });
+            encode(
+                &AuditPage {
+                    backend: "text-v2",
+                    scope: "selected-shared-history-audit",
+                    target: target.map(|id| hex::encode(id.as_bytes())),
+                    next: next.map(|id| hex::encode(id.as_bytes())),
+                    items,
+                },
+                SERIALIZED_LIMIT,
+            )
+        })
+        .map_err(|_| STALE.to_owned())?
 }
 
 #[derive(Serialize)]
@@ -816,6 +1293,8 @@ struct SelectedOwnMessage<'a> {
 
 #[derive(Serialize)]
 struct OwnMessageRevision<'a> {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    holders: Vec<String>,
     revision: String,
     text: &'a str,
     status: &'static str,
@@ -824,6 +1303,8 @@ struct OwnMessageRevision<'a> {
 fn serialize_revision(
     page: Option<&NativeTextMemberHistoryPage>,
     target: ActionId,
+    channel: u128,
+    owner: Option<&server_table::NativeMemberWork>,
 ) -> Result<String, String> {
     let selected = page.and_then(|page| page.items().next());
     let item = if let Some(item) = &selected {
@@ -833,12 +1314,27 @@ fn serialize_revision(
             Body::Edit { create, text } if *create == target => text,
             _ => return Err(STALE.into()),
         };
+        let revision = action.id();
+        let holders = owner.map_or_else(Vec::new, |work| {
+            if matches!(item.status(), NativeTextMemberHistoryStatus::Held) {
+                work.copies.forget(channel, target);
+                Vec::new()
+            } else {
+                work.copies
+                    .observe(channel, target, revision, item.original_bytes())
+            }
+        });
         Some(OwnMessageRevision {
-            revision: hex::encode(action.id().as_bytes()),
+            holders,
+            revision: hex::encode(revision.as_bytes()),
             text,
             status: status_data(item.status()),
         })
     } else {
+        // A partial scan has no conclusion. A completed empty selection does.
+        if let (Some(_), Some(work)) = (page, owner) {
+            work.copies.forget(channel, target);
+        }
         None
     };
     encode(
@@ -849,7 +1345,7 @@ fn serialize_revision(
             scanning: page.is_none(),
             item,
         },
-        6 * catcoms_replication::chat::MAX_TEXT_BYTES + 1024,
+        6 * catcoms_replication::chat::MAX_TEXT_BYTES + 1024 + 68 * super::copy_receipts::HOLDERS,
     )
 }
 #[derive(Serialize)]
@@ -929,6 +1425,177 @@ const _: () =
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn presentation_is_opt_in_and_only_leaves_a_visible_projection() {
+        let id = ActionId::from_bytes([7; 32]);
+        let args = serde_json::json!({
+            "server": 1, "channel": "2", "expectedContext": hex::encode([3; 32]),
+            "receivedAction": hex::encode(id.as_bytes()), "presentation": true
+        });
+        assert_eq!(
+            parse(&InvokeBody::Json(args.clone())).unwrap().presentation,
+            Presentation::Message
+        );
+        let mut other = args.clone();
+        other.as_object_mut().unwrap().remove("receivedAction");
+        other["ownAction"] = args["receivedAction"].clone();
+        assert!(parse(&InvokeBody::Json(other)).is_err());
+        let visible = GuardedProjection::Visible {
+            create: id,
+            author: [6; 32],
+            presented_ms: u64::MAX,
+            reply_to: Some(id),
+            author_admission: Some(
+                catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes([8; 32]),
+            ),
+            reply_admission: Some(
+                catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes([8; 32]),
+            ),
+            selected: id,
+            text: "Selected revision".into(),
+            certainty: ProjectionCertainty::Proven,
+        };
+        let item = |projection: &GuardedProjection, rich| {
+            serde_json::from_str::<serde_json::Value>(&received_body(
+                "received-archive",
+                Some(projection),
+                true,
+                if rich {
+                    Presentation::Message
+                } else {
+                    Presentation::None
+                },
+            ))
+            .unwrap()["item"]
+                .clone()
+        };
+        assert!(item(&visible, false).get("presentation").is_none());
+        let rich = item(&visible, true);
+        assert_eq!(rich["replyAllowed"], false);
+        assert_eq!(
+            rich["presentation"],
+            serde_json::json!({
+                "signer": hex::encode([6; 32]), "presented_ms": u64::MAX.to_string(), "reply_to": hex::encode(id.as_bytes())
+            })
+        );
+        for reviewed in [false, true] {
+            let body = received_body(
+                "received-archive",
+                Some(&visible),
+                reviewed,
+                Presentation::SignedReply,
+            );
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(
+                result["item"]["presentation"].get("author_admission"),
+                (!reviewed)
+                    .then(|| serde_json::json!(hex::encode([8; 32])))
+                    .as_ref()
+            );
+            let admission = result["item"]["presentation"].get("reply_admission");
+            assert_eq!(
+                admission.and_then(|value| value.as_str()),
+                (!reviewed).then_some(hex::encode([8; 32])).as_deref()
+            );
+        }
+        assert!(item(&GuardedProjection::Held { create: id }, true).is_null());
+    }
+
+    #[test]
+    fn audit_requests_are_disjoint_and_require_canonical_cursors() {
+        let action = hex::encode([0xab; 32]);
+        let valid = serde_json::json!({
+            "server": 1, "channel": "2", "expectedContext": hex::encode([3; 32]),
+            "auditAction": action, "auditAfter": null, "limit": 8,
+        });
+        let action_id = ActionId::from_bytes([0xab; 32]);
+        assert!(matches!(
+            parse(&InvokeBody::Json(valid.clone())).unwrap().request,
+            ReadRequest::Audit { target: Some(target), after: None, limit: 8 } if target == action_id
+        ));
+        let mut list = valid.clone();
+        list["auditAction"] = serde_json::Value::Null;
+        assert!(matches!(
+            parse(&InvokeBody::Json(list)).unwrap().request,
+            ReadRequest::Audit {
+                target: None,
+                after: None,
+                limit: 8
+            }
+        ));
+        for (field, invalid) in [
+            ("archiveAfter", serde_json::Value::Null),
+            ("ownAction", serde_json::json!(action)),
+            ("auditAfter", serde_json::json!(action.to_uppercase())),
+            ("limit", serde_json::json!(9)),
+        ] {
+            let mut request = valid.clone();
+            request[field] = invalid;
+            assert!(parse(&InvokeBody::Json(request)).is_err());
+        }
+    }
+
+    #[test]
+    fn held_posts_accept_only_their_own_small_page_and_cursor() {
+        let cursor = "ab".repeat(32);
+        let mut payload = serde_json::json!({
+            "server": 1, "channel": "2", "expectedContext": hex::encode([3; 32]),
+            "heldAfter": null, "limit": 2,
+        });
+        assert!(matches!(
+            parse(&InvokeBody::Json(payload.clone())).unwrap().request,
+            ReadRequest::HeldPosts {
+                cursor: None,
+                limit: 2
+            }
+        ));
+        payload["heldAfter"] = serde_json::json!(cursor);
+        assert!(
+            matches!(parse(&InvokeBody::Json(payload.clone())).unwrap().request,
+            ReadRequest::HeldPosts { cursor: Some(value), limit: 2 } if value == [0xab; 32])
+        );
+        for (field, invalid) in [
+            ("limit", serde_json::json!(3)),
+            ("heldAfter", serde_json::json!("AB".repeat(32))),
+            ("heldAfter", serde_json::json!("ab".repeat(31))),
+            ("auditAction", serde_json::Value::Null),
+            ("ownAction", serde_json::json!(cursor)),
+        ] {
+            let mut request = payload.clone();
+            request[field] = invalid;
+            assert!(parse(&InvokeBody::Json(request)).is_err());
+        }
+    }
+
+    #[test]
+    fn reviewed_history_requires_one_exact_opaque_cursor() {
+        let mut payload = serde_json::json!({
+            "server": 1, "channel": "7", "expectedContext": "01".repeat(32),
+            "reviewedAfter": null,
+        });
+        assert!(matches!(
+            parse(&InvokeBody::Json(payload.clone())).unwrap().request,
+            ReadRequest::ReviewedPosts { cursor: None }
+        ));
+        let width = NativeTextJoinedReviewedPage::CURSOR_BYTES;
+        assert_eq!(width, 219, "the frontend must use the same opaque width");
+        payload["reviewedAfter"] = "ab".repeat(width).into();
+        assert!(matches!(
+            parse(&InvokeBody::Json(payload.clone())).unwrap().request,
+            ReadRequest::ReviewedPosts { cursor: Some(raw) } if raw == [0xab; 219]
+        ));
+        for (field, value) in [
+            ("reviewedAfter", "ab".repeat(width - 1).into()),
+            ("reviewedAfter", "AB".repeat(width).into()),
+            ("archiveAfter", serde_json::Value::Null),
+            ("limit", 2.into()),
+        ] {
+            let mut invalid = payload.clone();
+            invalid[field] = value;
+            assert!(parse(&InvokeBody::Json(invalid)).is_err());
+        }
+    }
+
     #[test]
     fn history_cursor_is_lossless_canonical_and_bounded() {
         assert_eq!(decimal("18446744073709551615"), Ok(u64::MAX));

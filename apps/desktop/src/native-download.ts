@@ -57,6 +57,8 @@ export async function saveGroupFile(
   cid: string,
   name: string,
   options?: {
+    expectedContext?: string;
+    manifestVersion?: number[];
     resume?: string; expectedIntent?: string; operation?: string; freshCopy?: boolean;
     /** Native opens the OS "Save as" dialog itself; no path or folder is ever sent from here. */
     saveAs?: boolean;
@@ -67,6 +69,8 @@ export async function saveGroupFile(
 ): Promise<SavedFileResult> {
   return checkedResult(await invoke<unknown>("save_group_file", {
     server, cid, name,
+    ...(options?.expectedContext ? {expectedContext: options.expectedContext} : {}),
+    ...(options?.expectedContext && options.manifestVersion ? {manifestVersion: options.manifestVersion} : {}),
     ...(options?.resume ? { resume: options.resume, expectedIntent: options.expectedIntent } : {}),
     // Only meaningful with a resume ID: native removes the partly saved file it can prove it
     // created, forgets that journal under the same intent CAS, then saves a separate file.

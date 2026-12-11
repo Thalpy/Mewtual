@@ -15,11 +15,12 @@ const restore = ts.transpileModule(source.slice(start, end), {
 function reopen(reloaded: object[]) {
   return new Function("reloaded", "decodeRestoredChatSession", `
     let servers = [], locked = true, windowCloseInFlight = false, uiStateLoadGeneration = 0;
-    let chatBackend=null,startTab="join",uiSessionRetired=false;
+    let chatBackend=null,startTab="join",uiSessionRetired=false,nativeRejoinRequired=false;
     const studioExit={begin:()=>({current:()=>true})};
     const warnings = [];
     let callControllerClaims = 0;
     const callMappingSession = { claimController() { callControllerClaims++; return Promise.resolve(null); } };
+    const clearJoinForm = () => {};
     const sessionStorage = { removeItem() {} };
     const toast = (...args) => warnings.push(args);
     const loadUiContinuity = () => new Promise(() => {});

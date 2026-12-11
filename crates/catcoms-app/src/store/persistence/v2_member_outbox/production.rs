@@ -30,6 +30,7 @@ use super::data::{
     canonical_member_parents, MemberOutboxContextData, MemberOutboxContextId, MemberReceiptData,
     MemberRequestData, MemberRequestToken, MemberSignedOriginal,
 };
+use super::engine::history::{MemberHistoryPage, MEMBER_OUTBOX_HISTORY_FEE};
 use super::engine::{
     MemberDebtBatch, MemberLookup, MemberOutbox, MemberOutboxError, MemberOutboxOpen,
     MemberOutboxParentDirectory, MemberOutboxQuota, MemberOutboxRefusal, MemberOutboxRegistry,
@@ -405,6 +406,111 @@ impl MemberOutboxMount {
         .map(Option::flatten)
     }
 
+    /// Serve hints only from an already installed clean owner. Remote reads
+    /// cannot initialize an outbox, finish an interrupted write, or take over
+    /// a local save. The same physical selection is required after the read.
+    pub(in crate::store) fn read_selected_history_page(
+        &self,
+        store: &ServerStore,
+        context: MemberOutboxContextId,
+        key: &[u8; 32],
+        range: (u64, Option<u64>),
+        maximum: usize,
+    ) -> Result<MemberHistoryPage, MemberOutboxError> {
+        self.require_live(store)?;
+        let cell = self
+            .existing_cell(context)?
+            .ok_or(MemberOutboxRefusal::Busy)?;
+        let state = cell.try_lock()?.ok_or(MemberOutboxRefusal::Busy)?;
+        let owner = state.owner.as_ref().ok_or(MemberOutboxRefusal::Busy)?;
+        if owner.context_id() != context {
+            return Err(MemberOutboxRefusal::Foreign.into());
+        }
+        let payment = self
+            .pay(MEMBER_OUTBOX_HISTORY_FEE)
+            .map_err(|_| MemberOutboxRefusal::Payment)?;
+        let page = owner.history_page(key, range.0, range.1, maximum, payment)?;
+        self.require_live(store)?;
+        Ok(page)
+    }
+
+    /// Read a selected action without opening, repairing, or changing an
+    /// outbox. An unsettled owner cannot establish local coverage.
+    pub(in crate::store) fn read_selected_history_action(
+        &self,
+        store: &ServerStore,
+        context: MemberOutboxContextId,
+        key: &[u8; 32],
+        action: ActionId,
+    ) -> Result<Option<MemberSavedOriginal>, MemberOutboxError> {
+        self.require_live(store)?;
+        let Some(cell) = self.existing_cell(context)? else {
+            return Ok(None);
+        };
+        let state = cell.try_lock()?.ok_or(MemberOutboxRefusal::Busy)?;
+        let owner = state.owner.as_ref().ok_or(MemberOutboxRefusal::Busy)?;
+        if owner.context_id() != context {
+            return Err(MemberOutboxRefusal::Foreign.into());
+        }
+        let payment = self
+            .pay(MEMBER_OUTBOX_LOOKUP_FEE)
+            .map_err(|_| MemberOutboxRefusal::Payment)?;
+        let selected = owner.lookup_action_original(key, action, payment)?;
+        self.require_live(store)?;
+        Ok(selected)
+    }
+
+    /// Read a clean selected original without depending on a publication
+    /// worker to open the context first. Never repairs, creates, or retains
+    /// a cold owner. An exact save or repair keeps its ordinary exclusion.
+    pub(in crate::store) fn read_clean_history_action(
+        &self,
+        store: &ServerStore,
+        context: MemberOutboxContextData,
+        key: &[u8; 32],
+        action: ActionId,
+    ) -> Result<Option<MemberSavedOriginal>, MemberOutboxError> {
+        self.require_live(store)?;
+        let id = context.id();
+        let cell = self.existing_cell(id)?;
+        let state = cell
+            .as_ref()
+            .map(|cell| {
+                cell.try_lock()?
+                    .ok_or(MemberOutboxError::from(MemberOutboxRefusal::Busy))
+            })
+            .transpose()?;
+        if state.as_ref().is_some_and(|state| {
+            matches!(state.custody, Some(MemberOriginalCustody::Running { .. }))
+        }) {
+            return Err(MemberOutboxRefusal::Busy.into());
+        }
+        let lookup = self
+            .pay(MEMBER_OUTBOX_LOOKUP_FEE)
+            .map_err(|_| MemberOutboxRefusal::Payment)?;
+        let _lease = store._session.retain_for_physical_work();
+        let result = if let Some(owner) = state.as_ref().and_then(|state| state.owner.as_ref()) {
+            if owner.context_id() != id {
+                return Err(MemberOutboxRefusal::Foreign.into());
+            }
+            owner.lookup_clean_selected_action(key, action, lookup)?
+        } else {
+            if state.as_ref().is_some_and(|state| state.custody.is_some()) {
+                return Err(MemberOutboxRefusal::Busy.into());
+            }
+            let metadata = self
+                .pay(MEMBER_OUTBOX_OWNER_FEE)
+                .map_err(|_| MemberOutboxRefusal::Payment)?;
+            MemberOutbox::lookup_cold_selected_action(
+                (&self.registry, &self.parent, context),
+                (&self.pool, metadata, lookup),
+                (key, action),
+            )?
+        };
+        self.require_live(store)?;
+        Ok(result)
+    }
+
     pub(in crate::store) fn read_publication_debt(
         &self,
         store: &ServerStore,
@@ -486,6 +592,28 @@ impl MemberOutboxMount {
             run.outcome
         })?
         .ok_or_else(|| MemberOutboxRefusal::Incomplete.into())
+    }
+
+    /// Use under the original row's exclusive runtime after checking that
+    /// no member save End survives. Settle only the exact existing outbox
+    /// so an uncertain original cannot silently cross a governing cut.
+    pub(in crate::store) fn require_quiescent_for_add(
+        &self,
+        store: &ServerStore,
+        context: MemberOutboxContextData,
+        key: &[u8; 32],
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<(), MemberOutboxError> {
+        self.with_existing_outbox(store, context, key, rng, |state, _| {
+            if matches!(
+                state.custody,
+                Some(MemberOriginalCustody::Prepared(_) | MemberOriginalCustody::Unresolved { .. })
+            ) {
+                return Err(MemberOutboxRefusal::Busy.into());
+            }
+            Ok(())
+        })?;
+        Ok(())
     }
 
     fn with_existing_outbox<T>(

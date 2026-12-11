@@ -4,7 +4,7 @@ use catcoms_app::store::{
     NativeTextInvitePacketData, NativeUiInvocationMetadata, MAX_NATIVE_TEXT_INVITE_PACKET_BYTES,
 };
 
-const BUSY: &str = "Invite preview is busy. Try again.";
+pub(super) const BUSY: &str = "Invite preview is busy. Try again.";
 const INVALID: &str = "Enter a valid Chat V2 invite.";
 const EXPIRED: &str = "This Chat V2 invite has expired.";
 const STALE: &str = listing::STALE;
@@ -27,10 +27,13 @@ struct NativePreview {
     #[serde(flatten)]
     metadata: InvitePreview,
     approved_host_required: bool,
+    // A confirmed Join may wait for local admission. Pin every attempt to the
+    // native vault that authenticated this preview, even across a queued IPC.
+    join_generation: String,
 }
 
 impl Work {
-    fn verify(self) -> Result<(NativePreview, Zeroizing<Vec<u8>>), &'static str> {
+    fn verify(self, generation: u64) -> Result<(NativePreview, Zeroizing<Vec<u8>>), &'static str> {
         let mut bytes = Zeroizing::new(vec![0; self.hex.len() / 2]);
         hex::decode_to_slice(self.hex.as_bytes(), &mut bytes).map_err(|_| INVALID)?;
         let packet = NativeTextInvitePacketData::decode(&bytes).map_err(|_| INVALID)?;
@@ -44,6 +47,7 @@ impl Work {
                 communication_mode: group_policy::mode_name(catcoms_mls::GroupMode::PeerToPeer),
             },
             approved_host_required: true,
+            join_generation: generation.to_string(),
         };
         Ok((preview, bytes))
     }
@@ -132,7 +136,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             resolver.reject(STALE);
             return;
         }
-        let result = tauri::async_runtime::spawn_blocking(move || work.verify())
+        let result = tauri::async_runtime::spawn_blocking(move || work.verify(generation))
             .await
             .unwrap_or(Err(INVALID));
         let result = match result {

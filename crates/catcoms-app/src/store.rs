@@ -51,16 +51,16 @@ mod chat_admission;
 mod chat_fences;
 mod critical_namespaces;
 mod governance_open;
+#[cfg(any(windows, target_os = "linux"))]
+pub use persistence::governance_layout::joined::local_departure::NativeTextDepartedArchive;
 mod mounted;
 mod native_text_invite;
 mod native_text_roster;
-pub use critical_namespaces::NativeTextFounderDependencyProvider;
 pub use critical_namespaces::NativeTextInvitePublication;
 pub use critical_namespaces::NativeTextJoinedRegistrationData;
 pub use critical_namespaces::NativeTextJoinedRegistryRowData;
 pub use critical_namespaces::NativeTextJoinedRequestPreparation;
 pub use critical_namespaces::NativeTextJoinedRowSelection;
-pub use critical_namespaces::NativeTextJoinedRuntime;
 pub use critical_namespaces::NativeTextJoinedVaultUpgrade;
 pub use critical_namespaces::{
     ActivatedCheckpointJoin, ArchiveBootstrapCatalogPolicy, ArchiveFounderBegin,
@@ -98,29 +98,50 @@ pub use critical_namespaces::{
     ReturnedArchiveFounderPlanning, ReturnedCheckpointJoinActivation, V2CurrentLayoutPolicy,
     V2CurrentLayoutStore, V2GovernanceLayoutPolicy, V2GovernanceLayoutStore, V2MemberOutboxPolicy,
 };
+#[cfg(any(windows, target_os = "linux"))]
+pub use critical_namespaces::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 pub use critical_namespaces::{
     NativeTextColdFounderGoverningRequest, NativeTextColdFounderGoverningRequests,
     NativeTextColdFounderJoinRequest, NativeTextColdFounderJoinRequests,
     NativeTextColdFounderMemberIngress, NativeTextColdFounderMemberReceiver,
     NativeTextColdFounderPublication, NativeTextColdFounderPublicationReceipt,
-    NativeTextColdFounderSource,
+    NativeTextColdFounderSource, NativeTextFounderReviewExchange, NativeTextFounderReviewPage,
+    NativeTextFounderReviewReply, NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
 };
+pub use critical_namespaces::{NativeTextFounderDependencyProvider, NativeWorkspaceFileProvider};
 pub use critical_namespaces::{
-    NativeTextJoinedArchivedActions, NativeTextJoinedDependencyAttachRefusal,
+    NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
+    NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
+    NativeTextJoinedArchivedActions, NativeTextJoinedContactApprovalProof,
+    NativeTextJoinedContactConsent, NativeTextJoinedDependencyAttachRefusal,
     NativeTextJoinedDependencyExchange, NativeTextJoinedDependencyProvider,
     NativeTextJoinedDependencyResponse, NativeTextJoinedGoverningExchange,
-    NativeTextJoinedGoverningIncoming, NativeTextJoinedGoverningProvider,
-    NativeTextJoinedGoverningResponse, NativeTextJoinedMemberIngressPreparation,
-    NativeTextJoinedMemberLedger, NativeTextJoinedMemberProjection,
-    NativeTextJoinedMemberPublication, NativeTextJoinedMemberPublicationReceipt,
-    NativeTextJoinedMemberReceiver, NativeTextJoinedReceivedOriginal, NativeTextJoinedReconnect,
-    NativeTextJoinedSelectionPreparation,
+    NativeTextJoinedGoverningIncoming, NativeTextJoinedGoverningPollObservation,
+    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
+    NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
+    NativeTextJoinedMemberIngressPreparation, NativeTextJoinedMemberLedger,
+    NativeTextJoinedMemberProjection, NativeTextJoinedMemberPublication,
+    NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedMemberReceiver,
+    NativeTextJoinedReceivedOriginal, NativeTextJoinedReconnect, NativeTextJoinedReviewExchange,
+    NativeTextJoinedReviewResponse, NativeTextJoinedReviewedActions, NativeTextJoinedReviewedPage,
+    NativeTextJoinedSavedContactApprovals, NativeTextJoinedSelectionPreparation,
 };
 pub use critical_namespaces::{
     NativeTextJoinedDelivery, NativeTextJoinedExchange, NativeTextJoinedInstallation,
 };
 pub use critical_namespaces::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
+pub use critical_namespaces::{
     NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberSaveJob,
+};
+pub use critical_namespaces::{
+    NativeTextJoinedRecovery, NativeTextJoinedRuntime, NativeTextRejoinDelivery,
+    NativeTextRejoinExchange, NativeTextRemovedJoinedVault,
 };
 pub(crate) use mounted::LegacyStoreCustody;
 pub use mounted::{MountedLeaseRefusal, MountedLeaseRefusalKind, MountedVault};
@@ -128,10 +149,44 @@ pub use native_text_invite::{
     NativeTextInvitePacketData, NativeTextInviteRecovery, NativeTextSavedInvite,
     NativeTextSavedJoinResponse, MAX_NATIVE_TEXT_INVITE_PACKET_BYTES,
 };
-pub use native_text_roster::{NativeTextRoster, NativeTextRosterMember};
+pub use native_text_roster::{NativeTextReviewRemoval, NativeTextRoster, NativeTextRosterMember};
+pub use persistence::v2_member_transport::founder_history::workspace_files::{
+    NativeWorkspaceSourceRead, NativeWorkspaceSourceTask,
+};
+pub use persistence::v2_member_transport::founder_history::workspace_pull::{
+    NativeFounderWorkspaceExchange, NativeFounderWorkspaceReply, NativeWorkspacePage,
+    NativeWorkspaceQuery,
+};
+pub use persistence::workspace_wiki::{
+    NativeDiscoveryRegistration, NativeFileRequest, NativeFileResult, NativeMissingFileChunk,
+    NativeStudioAnswer, NativeStudioInbound, NativeStudioMedia, NativeStudioPager,
+    NativeStudioPeerAction, NativeStudioPeerResult, NativeStudioPreparation, NativeStudioRequest,
+    NativeStudioResult, NativeUploadOrigin, NativeUploadPlan, NativeWikiAction, NativeWikiReply,
+    NativeWorkspaceChange, NativeWorkspaceJournal, NativeWorkspaceNotices, NativeWorkspaceSender,
+    NativeWorkspaceSession, NativeWorkspaceSubscription,
+};
+mod native_text_review;
+pub use native_text_review::NativeTextInitialReviewRequest;
+pub use persistence::governance_layout::joined::rejoin::{
+    NativeTextRejoinIndexReceipt, NativeTextRejoinOutcomeReceipt, NativeTextRejoinPendingReceipt,
+    NativeTextRejoinPrefixReceipt, NativeTextRejoinReceivedReceipt, NativeTextRejoinWelcomeStatus,
+};
+pub use persistence::governance_layout::joined::review_receive::{
+    NativeTextReviewApprovalStatus, NativeTextReviewHeaderPollStatus, NativeTextReviewHeaderStatus,
+};
+pub use persistence::v2_member_transport::founder_history::recovery::{
+    NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventory,
+    NativeTextFounderArchiveInventoryReply, NativeTextFounderArchivePage,
+    NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
+};
 pub use persistence::v2_member_transport::{
+    NativeTextArchiveCopy, NativeTextCopyHolder, NativeTextFounderAudit,
     NativeTextFounderDependencyExchange, NativeTextFounderDependencyResponse,
     NativeTextFounderFrameOutcome, NativeTextFounderReceived,
+};
+pub use persistence::v2_review_hold::{
+    NativeTextHeldCase, NativeTextHeldReviewContinuation, NativeTextHeldReviewDecision,
+    NativeTextHeldReviewPage,
 };
 mod owner_evidence;
 pub use chat_admission::{
@@ -603,6 +658,7 @@ fn decode_server_net(bytes: &[u8]) -> Result<ServerNet, AppError> {
     })
 }
 
+pub use persistence::v2_member_transport::FounderArchiveAdmission;
 /// Every physical persistence write lives here, and nothing else does.
 ///
 /// This module exists for one reason: Rust privacy cannot express "visible to `store` but not
@@ -632,6 +688,7 @@ pub use persistence::{
     V2MemberDependency, V2MemberSaveOutcome, V2MemberSaveRefusal, V2MemberSignRequest,
     V2TextHostPolicy,
 };
+
 mod persistence {
     use super::*;
     /// One existing fixed object's held handle and bounded sealed frame. This is raw DATA;
@@ -645,8 +702,8 @@ mod persistence {
         prepare_joined_member_history, prepare_recovered_founder_history, JoinedMemberLane,
         JoinedMemberSource, OriginalV2TextResidentObservation, OriginalV2UnsignedPlanObservation,
         PreparedV2NextUnsignedAppend, PreparedV2TextResidentProjection,
-        PreparedV2UnsignedOriginalCustody, RecoveredMemberLane, RecoveredMemberSource,
-        V2AdvancedAppendBasis,
+        PreparedV2UnsignedOriginalCustody, RecoveredFounderInvite, RecoveredMemberLane,
+        RecoveredMemberSource, V2AdvancedAppendBasis,
     };
     mod current_group;
     mod current_layout;
@@ -655,12 +712,17 @@ mod persistence {
     mod member_outbox_layout;
     /// Strict bounded native-registry migration reads; deliberately no writer yet.
     pub(in crate::store) mod native_registry;
+    pub(in crate::store) mod v2_contact_approvals;
+    pub(in crate::store) mod v2_founder_consent;
+    pub(in crate::store) mod v2_founder_route;
     mod v2_group_directory;
     /// Chat V2 ordinary-member durable outbox; independent of the founder `v2_text` journal.
     pub(in crate::store) mod v2_member_outbox;
     pub(in crate::store) mod v2_member_transport;
+    pub(super) mod v2_review_hold;
     pub(in crate::store) mod v2_shared_history;
     pub(in crate::store) mod v2_text;
+    pub(in crate::store) mod workspace_wiki;
     pub(in crate::store) use cold_source_read::v2_genesis_activation;
     pub use cold_source_read::RetainedBootstrapSourceData;
     pub(in crate::store) use cold_source_read::RetainedPromotedGenesisSdk;
@@ -2850,9 +2912,29 @@ mod persistence {
             Ok(())
         }
 
-        /// Strict bounded original-root read and real barriers. Root/marker IDs remain held for
-        /// final on-demand absence checks; authenticated labels alone never construct this value.
+        /// Cover the exact read-only capture before selecting the archive.
         pub(super) fn open_declared_archive_root(
+            &self,
+            descriptor: &critical_namespaces::archive_bootstrap::Descriptor,
+            fee: critical_namespaces::read_pool::CatalogReadReservation,
+        ) -> Result<critical_namespaces::archive_bootstrap::MountedRoot, AppError> {
+            let root = self.capture_declared_archive_root(descriptor, fee)?;
+            root.marker
+                .sync_all()
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            root.directory
+                .sync_all()
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            sync_directory(&self.dir).map_err(|error| AppError::Io(error.to_string()))?;
+            let path = self.dir.join(critical_namespaces::ARCHIVE_BOOTSTRAP_ROOT);
+            validate_archive_root_session(&path, &root)?;
+            Ok(root)
+        }
+
+        /// Read the actual named ID2 leaf under the original vault session.
+        /// A declaration can use this read before the common opener publishes
+        /// an archive root. This does not add publication or mutation authority.
+        pub(in crate::store) fn capture_declared_archive_root(
             &self,
             descriptor: &critical_namespaces::archive_bootstrap::Descriptor,
             fee: critical_namespaces::read_pool::CatalogReadReservation,
@@ -2876,25 +2958,7 @@ mod persistence {
             archive::verify_marker_frame(&self.keys.db_key()?, descriptor, &raw)?;
             let marker_id = catcoms_storage::kept::session_id(&marker)
                 .map_err(|error| AppError::Io(error.to_string()))?;
-            marker
-                .sync_all()
-                .map_err(|error| AppError::Io(error.to_string()))?;
-            directory
-                .sync_all()
-                .map_err(|error| AppError::Io(error.to_string()))?;
-            sync_directory(&self.dir).map_err(|error| AppError::Io(error.to_string()))?;
-            let reopened = open_archive_directory(&path)?;
-            if catcoms_storage::kept::session_id(&reopened)
-                .map_err(|error| AppError::Io(error.to_string()))?
-                != directory_id
-                || !matches!(
-                    catcoms_storage::kept::session_at(&path.join(archive::ROOT_MARKER), marker_id),
-                    catcoms_storage::kept::SessionAt::Ours
-                )
-            {
-                return Err(refused());
-            }
-            Ok(archive::MountedRoot {
+            let root = archive::MountedRoot {
                 descriptor: descriptor.clone(),
                 directory,
                 directory_id,
@@ -2904,7 +2968,9 @@ mod persistence {
                 mount: self.registry_mount(),
                 negative: self.chat_mount.observer(),
                 _fee: fee,
-            })
+            };
+            validate_archive_root_session(&path, &root)?;
+            Ok(root)
         }
 
         pub(super) fn archive_target_absent_under_original_root(
@@ -3123,16 +3189,28 @@ mod persistence {
             // settlement path without recursively acquiring that mutex.
             self.require_native_index_idle_cached()?;
             opened.validate_original(self)?;
+            let indexed_pair = self.indexed_join_stage_for_settlement(opened)?;
             for file in opened.current.iter().chain(opened.stage.iter()) {
                 file.sync_all()
                     .map_err(|error| AppError::Io(error.to_string()))?;
             }
             sync_directory(&self.dir).map_err(|error| AppError::Io(error.to_string()))?;
+            if let Some(pair) = &indexed_pair {
+                #[cfg(test)]
+                self.indexed_join_before_change_for_test();
+                // Borrow the continuously held native proof outside the
+                // joined-selection mutex, before any common catalog write.
+                self.require_original_indexed_join_native()?;
+                self.require_indexed_join_before_change(pair, opened)?;
+            }
             match opened.settle {
                 Settle::None => {}
                 Settle::DuplicateStage => {
                     fs::remove_file(self.dir.join(Slot::Stage.name()))
                         .map_err(|error| AppError::Io(error.to_string()))?;
+                    if let Some(pair) = &indexed_pair {
+                        pair.record_selected();
+                    }
                     self.sync_critical_catalog_parent()
                         .map_err(|error| AppError::CommittedButNotDurable(error.to_string()))?;
                 }
@@ -3142,9 +3220,15 @@ mod persistence {
                         self.dir.join(Slot::Current.name()),
                     )
                     .map_err(|error| AppError::Io(error.to_string()))?;
+                    if let Some(pair) = &indexed_pair {
+                        pair.record_selected();
+                    }
                     self.sync_critical_catalog_parent()
                         .map_err(|error| AppError::CommittedButNotDurable(error.to_string()))?;
                 }
+            }
+            if let Some(pair) = &indexed_pair {
+                self.require_indexed_join_after_change(pair)?;
             }
             opened.validate_original(self)
         }
@@ -4082,7 +4166,19 @@ mod persistence {
     fn atomic_write_with_hook_and_sync(
         path: &Path,
         bytes: &[u8],
+        phase: impl FnMut(AtomicWritePhase, &Path),
+        sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
+    ) -> Result<(), AppError> {
+        atomic_write_checked(path, bytes, phase, |_| Ok(()), sync_parent)
+    }
+
+    /// A checked replacement validates the captured previous destination and
+    /// its live owner after staging/fsync, at the final rename admission.
+    fn atomic_write_checked(
+        path: &Path,
+        bytes: &[u8],
         mut phase: impl FnMut(AtomicWritePhase, &Path),
+        before_rename: impl FnOnce(&Path) -> Result<(), AppError>,
         sync_parent: impl FnOnce(&Path) -> std::io::Result<()>,
     ) -> Result<(), AppError> {
         let (mut staged, mut staging) = create_staging_file(path)?;
@@ -4094,6 +4190,7 @@ mod persistence {
             .map_err(|error| AppError::Io(error.to_string()))?;
         drop(staged);
         phase(AtomicWritePhase::TempSynced, &staging.path);
+        before_rename(&staging.path)?;
         fs::rename(&staging.path, path).map_err(|e| AppError::Io(e.to_string()))?;
         staging.remove_on_drop = false;
         phase(AtomicWritePhase::Renamed, &staging.path);
@@ -4271,6 +4368,7 @@ mod persistence {
         // because starting one would need the store back. The phantom names the real relationship
         // rather than an anonymous lifetime, so the exclusion cannot be weakened by accident later.
         _store: std::marker::PhantomData<&'a mut ServerStore>,
+        scope: Option<catcoms_rt::RequestCancellation>,
     }
 
     /// Result of attempting to replace one inventoried record.
@@ -4305,7 +4403,22 @@ mod persistence {
         /// this gives the eight physical replacement sites the same type-level discipline that
         /// the guard already gives inventory-generation rotation.
         pub(in crate::store) fn write(self, path: &Path, bytes: &[u8]) -> EpochWrite {
-            let result = atomic_write(path, bytes);
+            let result = match self.scope {
+                Some(scope) => atomic_write_checked(
+                    path,
+                    bytes,
+                    |_, _| {},
+                    |_| {
+                        if scope.is_cancelled() {
+                            Err(AppError::Invalid("Studio membership changed".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                    sync_directory,
+                ),
+                None => atomic_write(path, bytes),
+            };
             let visible =
                 result.is_ok() || matches!(&result, Err(AppError::CommittedButNotDurable(_)));
             EpochWrite { visible, result }
@@ -4359,6 +4472,7 @@ mod persistence {
             self.inventory_generation = std::sync::Arc::new(());
             EpochMutation {
                 _store: std::marker::PhantomData,
+                scope: self.studio_write_scope.clone(),
             }
         }
 
@@ -5593,12 +5707,28 @@ mod persistence {
         ) -> Result<(), AppError> {
             atomic_write(&self.cache_setting_path(id), bytes)
         }
+        #[cfg(test)]
         pub(super) fn write_saved_files_record(
             &self,
             id: u64,
             bytes: &[u8],
         ) -> Result<(), AppError> {
-            atomic_write(&self.saved_files_path(id), bytes)
+            self.write_saved_files_record_checked(id, bytes, || Ok(()))
+        }
+
+        pub(super) fn write_saved_files_record_checked(
+            &self,
+            id: u64,
+            bytes: &[u8],
+            before_rename: impl FnOnce() -> Result<(), AppError>,
+        ) -> Result<(), AppError> {
+            atomic_write_checked(
+                &self.saved_files_path(id),
+                bytes,
+                |_, _| {},
+                |_| before_rename(),
+                sync_directory,
+            )
         }
         pub(super) fn write_saved_limit_record(
             &self,
@@ -5759,6 +5889,17 @@ impl SavedLimitLoad {
     }
 }
 
+/// Weak, per-group physical file owners shared by concurrent member operations.
+type WorkspaceFileOwners = std::sync::Mutex<
+    std::collections::HashMap<
+        Vec<u8>,
+        (
+            catcoms_crypto::DeviceId,
+            std::sync::Weak<std::sync::Mutex<Box<dyn BlobStore + Send>>>,
+        ),
+    >,
+>;
+
 /// A passphrase-gated, on-disk store for a member's servers.
 pub struct ServerStore {
     // Caller handle only, NEVER an outstanding prepaid fee. Every actual configured catalog
@@ -5779,9 +5920,34 @@ pub struct ServerStore {
         std::sync::Mutex<Option<persistence::governance_layout::joined::ColdJoinedSelection>>,
     joined_pin_index:
         std::sync::Mutex<Option<persistence::governance_layout::joined::SelectedPinIndex>>,
+    // Only the authenticated retired native opener can install this
+    // replacement owner. It shares the Store but uses distinct private files.
+    installed_rejoin: std::sync::Mutex<
+        Option<Box<persistence::governance_layout::joined::rejoin::InstalledRejoin>>,
+    >,
     shared_history_mount: std::sync::Mutex<
         Option<persistence::governance_layout::joined::shared_history::SelectedSharedHistory>,
     >,
+    review_hold_mount: std::sync::Mutex<
+        Option<persistence::governance_layout::joined::review_hold::SelectedReviewHold>,
+    >,
+    review_decision_mount: std::sync::Mutex<
+        Option<persistence::governance_layout::joined::review_decision::SelectedReviewDecision>,
+    >,
+    review_receive_mount: std::sync::Mutex<
+        Option<persistence::governance_layout::joined::review_receive::SelectedReviewReceiver>,
+    >,
+    // Foreground saves and received Wiki edits share the same sealed replica on this mount.
+    // Never hold this across a network request or a wait for a native row.
+    workspace_wiki_writer: std::sync::Mutex<()>,
+    workspace_studio: persistence::workspace_wiki::StudioMountSlot,
+    // Present only during a member-authorized transaction in the account's creative child.
+    // The original parent and the selected joined-prefix negatives reach the rename itself.
+    studio_write_scope: Option<catcoms_rt::RequestCancellation>,
+    // File cache and retained-transfer accounting have one physical owner per mounted group.
+    workspace_files: WorkspaceFileOwners,
+    workspace_file_generation: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    workspace_file_next_read: std::sync::atomic::AtomicU64,
     // Namespace5 marker + held member-outbox parent, installed only by the concrete configured
     // handler. Its presence is mount DATA, never a member-source or save permission.
     member_outbox_layout: std::sync::Mutex<
@@ -5998,7 +6164,66 @@ impl ServerStore {
         policies: governance_open::CatalogPolicies,
         session: VaultSessionGuard,
     ) -> Result<Self, AppError> {
-        let joined = policies.requires_existing_joined_vault();
+        Self::refuse_orphaned_catalog(&dir, &policies)?;
+        let (keys, format) = if policies.requires_existing_joined_vault() {
+            Self::read_existing_catalog_wrapper(&dir, passphrase, &session)?
+        } else {
+            let keys_and_format =
+                open_or_create_vault_classified(&dir, passphrase, rng)?.into_parts();
+            fs::create_dir_all(dir.join("servers")).map_err(|e| AppError::Io(e.to_string()))?;
+            keys_and_format
+        };
+        let store = Self::from_authenticated_catalog(dir, keys, policies, session);
+        // Classify from the SAME authenticated wrapper bytes, then validate mandatory lineage
+        // before returning any usable mount. A later public-header read cannot replace this
+        // evidence. Even legacy wrappers cannot ignore a nonempty prior managed inventory.
+        store.open_critical_namespace_gate(format, passphrase, rng)?;
+        // Persist the directory entry as well as later contents.
+        store
+            .sync_own_vault_root()
+            .map_err(|error| AppError::Io(error.to_string()))?;
+        Ok(store)
+    }
+
+    fn refuse_orphaned_catalog(
+        dir: &Path,
+        policies: &governance_open::CatalogPolicies,
+    ) -> Result<(), AppError> {
+        critical_namespaces::refuse_orphan_before_vault_creation(
+            dir,
+            policies
+                .current_layout_policy
+                .as_ref()
+                .is_some_and(|policy| policy.native_registry.is_some()),
+        )?;
+        owner_evidence::operations::refuse_orphaned_intent_before_vault_creation(dir)
+    }
+
+    /// Authenticate an existing vault. This path cannot create a wrapper or
+    /// any of the directories required by the selected catalog.
+    fn read_existing_catalog_wrapper(
+        dir: &Path,
+        passphrase: &[u8],
+        session: &VaultSessionGuard,
+    ) -> Result<(KeyHierarchy, catcoms_storage::VaultFormat), AppError> {
+        let servers =
+            fs::symlink_metadata(dir.join("servers")).map_err(|e| AppError::Io(e.to_string()))?;
+        if !servers.is_dir() {
+            return Err(critical_namespaces::refused());
+        }
+        Ok(session
+            .open_existing_critical(dir, passphrase)?
+            .into_parts())
+    }
+
+    /// Internal constructor state. The normal gate or the dedicated terminal
+    /// archive proof must select the catalog before this can be consumed.
+    fn from_authenticated_catalog(
+        dir: PathBuf,
+        keys: KeyHierarchy,
+        policies: governance_open::CatalogPolicies,
+        session: VaultSessionGuard,
+    ) -> Self {
         let governance_open::CatalogPolicies {
             catalog_read_pool,
             pending_join_policy,
@@ -6006,29 +6231,7 @@ impl ServerStore {
             current_layout_policy,
             governance_layout_policy,
         } = policies;
-        critical_namespaces::refuse_orphan_before_vault_creation(
-            &dir,
-            current_layout_policy
-                .as_ref()
-                .is_some_and(|policy| policy.native_registry.is_some()),
-        )?;
-        owner_evidence::operations::refuse_orphaned_intent_before_vault_creation(&dir)?;
-        let (keys, format) = if joined {
-            let servers = fs::symlink_metadata(dir.join("servers"))
-                .map_err(|e| AppError::Io(e.to_string()))?;
-            if !servers.is_dir() {
-                return Err(critical_namespaces::refused());
-            }
-            session
-                .open_existing_critical(&dir, passphrase)?
-                .into_parts()
-        } else {
-            let keys_and_format =
-                open_or_create_vault_classified(&dir, passphrase, rng)?.into_parts();
-            fs::create_dir_all(dir.join("servers")).map_err(|e| AppError::Io(e.to_string()))?;
-            keys_and_format
-        };
-        let store = Self {
+        Self {
             catalog_read_pool,
             pending_join_policy,
             archive_bootstrap_policy,
@@ -6037,7 +6240,17 @@ impl ServerStore {
             governance_layout: Default::default(),
             joined_pin_selection: Default::default(),
             joined_pin_index: Default::default(),
+            installed_rejoin: Default::default(),
             shared_history_mount: Default::default(),
+            review_hold_mount: Default::default(),
+            review_decision_mount: Default::default(),
+            review_receive_mount: Default::default(),
+            workspace_wiki_writer: Default::default(),
+            workspace_studio: Default::default(),
+            studio_write_scope: None,
+            workspace_files: Default::default(),
+            workspace_file_generation: Default::default(),
+            workspace_file_next_read: Default::default(),
             member_outbox_layout: Default::default(),
             member_outbox_mount: Default::default(),
             current_layout: Default::default(),
@@ -6084,18 +6297,7 @@ impl ServerStore {
             critical_namespace_fault: std::sync::atomic::AtomicU8::new(0),
             replay_mount: std::sync::Arc::new(()),
             _session: session,
-        };
-        // Classify from the SAME authenticated wrapper bytes, then validate mandatory lineage
-        // before returning any usable mount. A later public-header read cannot replace this
-        // evidence. Even legacy wrappers cannot ignore a nonempty prior managed inventory.
-        store.open_critical_namespace_gate(format, passphrase, rng)?;
-        // Persist the `servers` directory entry as well as later contents. Without this flush, a
-        // first-launch power loss could retain a synced record but forget the newly created
-        // parent. It runs through the store so the destination cannot be supplied by a caller.
-        store
-            .sync_own_vault_root()
-            .map_err(|error| AppError::Io(error.to_string()))?;
-        Ok(store)
+        }
     }
 
     /// Authenticate a secret against the already-mounted vault without trying to acquire a
@@ -6517,6 +6719,19 @@ impl ServerStore {
         list: &catcoms_storage::kept::SavedFiles,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(), AppError> {
+        self.save_saved_files_checked(id, owner, list, rng, || Ok(()))
+    }
+
+    /// Revalidate the original selection after sealing and flushing the private
+    /// temporary file, immediately before the saved list's atomic replacement.
+    fn save_saved_files_checked(
+        &self,
+        id: u64,
+        owner: &[u8],
+        list: &catcoms_storage::kept::SavedFiles,
+        rng: &mut impl CryptoRngCore,
+        before_rename: impl FnOnce() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         if list.owner() != owner {
             return Err(AppError::Invalid(
                 "the saved-files list names another membership".into(),
@@ -6534,7 +6749,7 @@ impl ServerStore {
             ));
         }
         let sealed = seal(&self.keys.db_key()?, &plain, rng)?;
-        self.write_saved_files_record(id, &frame(&sealed))
+        self.write_saved_files_record_checked(id, &frame(&sealed), before_rename)
     }
 
     /// Seal + atomically write a server's "Remember saved files" setting for `owner` (the list's

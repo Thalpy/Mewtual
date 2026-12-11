@@ -13,9 +13,10 @@ mod context;
 mod control;
 mod head;
 mod index;
+mod invite_context;
 mod io;
 mod ordinary_data;
-mod private_index;
+pub(in crate::store::persistence) mod private_index;
 mod promotion;
 mod query;
 mod records;
@@ -28,6 +29,14 @@ mod transaction;
 mod wal;
 mod workspace;
 
+#[cfg(all(test, any(windows, target_os = "linux")))]
+thread_local! {
+    // Fault cut after actual cold Welcome packing, before the immutable files
+    // are compared with the authenticated predecessor digests one last time.
+    pub(in crate::store) static BEFORE_PACKED_GOVERNING_REPLY_RECHECK: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
 pub(in crate::store) use accepted_query::{
     CapturedV2TextAcceptedQuery, OriginalV2TextAcceptedQueryObservation,
     PreparedV2TextAcceptedQuery, V2TextAcceptedQueryCaptureClaim, V2TextAcceptedQueryReaderClaim,
@@ -39,6 +48,7 @@ pub(in crate::store) use archive::TextArchiveData;
 pub(in crate::store) use artifacts::TextArtifactRoleData;
 pub(in crate::store) use capture::{PreparedV2TextParentCapture, SelectedV2TextHead};
 pub(in crate::store) use capture::{V2TextFounderAnchorData, V2_TEXT_FOUNDER_ANCHOR_LAYOUT_BYTES};
+pub(in crate::store::persistence) use common::TextContextIdData;
 pub(in crate::store) use common::{
     TextHeadIdData, TextRetirementPlanIdData, TextTransactionIdData,
 };
@@ -49,12 +59,16 @@ pub(in crate::store) use control::governed_add::held::{
     HeldGovernedAddFence,
 };
 pub(in crate::store) use control::governed_add::held::{
-    PreparedGovernedAddFence, PreparedGovernedRemoveFence,
+    PreparedColdGovernedAdd, PreparedColdGovernedRemove, PreparedGovernedAddFence,
+    PreparedGovernedRemoveFence,
 };
 #[cfg(all(test, any(windows, target_os = "linux")))]
 pub(in crate::store) use control::governed_add::HeldGovernedArchiveRead;
-pub(in crate::store) use control::governed_add::{HeldColdFounderAdd, HeldColdFounderGenesis};
+pub(in crate::store) use control::governed_add::{
+    ColdAddParent, ColdInviteParent, HeldColdFounderAdd, HeldColdFounderGenesis,
+};
 pub(in crate::store) use head::{TextPendingData, TextRootData};
+pub(in crate::store) use invite_context::invite_base_context;
 #[cfg(all(test, windows))]
 pub(in crate::store) use ordinary_data::{
     encode_unsigned_intent_data, TextUnsignedIntentBindingsData, TextUnsignedIntentFrameData,

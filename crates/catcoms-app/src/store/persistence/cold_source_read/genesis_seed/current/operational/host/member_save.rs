@@ -68,7 +68,7 @@ use crate::AppError;
 use catcoms_replication::chat::{ActionId, ActionSpec, Body};
 use catcoms_rt::{CryptoRngCore, MeshTransport, NativeChatPreparedKeyCut, RequestCancellation};
 use catcoms_storage::VaultPhysicalWorkLease;
-use catcoms_sync::owner_v2::PreparedV2FounderRecoveredAdd;
+use catcoms_sync::owner_v2::V2RecoveredFounderMember;
 use catcoms_sync::ClosedV2JoinedNode;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
@@ -131,7 +131,9 @@ pub enum V2MemberSaveOutcome {
     Ready,
 }
 
-/// Why a phase refused. None of these means a write happened, and none means "absent".
+/// Why a phase refused. Ordinary failures prove neither a write nor
+/// absence. The specifically checked founder-review supersession below
+/// is the sole no-admission disposition for its exact obsolete request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum V2MemberSaveRefusal {
     /// No namespace5 handler or mount, or the Store, mount or original source closed.
@@ -139,6 +141,9 @@ pub enum V2MemberSaveRefusal {
     /// A running job holds this context, or a logical payment is not available right now.
     /// Retry later; nothing was lost.
     Busy,
+    /// An authenticated ordinary ingress or dependency filled its paid
+    /// receive ledger. This is independent of archive and outbox quotas.
+    ReceiveCapacity,
     /// The Store retains ANOTHER request's exact original for this context (presealed or
     /// unresolved). Finish that token first (retry it with its own persisted request DATA);
     /// one request per context at a time. `token` names it so a composer can resume it.
@@ -146,6 +151,14 @@ pub enum V2MemberSaveRefusal {
     /// The token holds a DIFFERENT request (saved, presealed or retained), or the original
     /// does not belong here. A same-token retry with changed DATA always lands here.
     Conflict,
+    /// This exact founder-review nonce has an authenticated selected-index
+    /// miss, while the same case already selects a different decision-body
+    /// predecessor. All signing/selection roles were proved absent under
+    /// the original source. No signature or selection was admitted for this
+    /// request. Only this exact request's UI retry custody may be retired;
+    /// a new choice requires a fresh current-case read and user intent.
+    /// Generic errors and ambiguous/pending attempts never return this.
+    ReviewSupersededBeforeAdmission,
     /// A persistent quota or index bound would be exceeded. Nothing was evicted; the exact
     /// original is kept for a retry.
     Pressure,
@@ -170,6 +183,9 @@ pub enum V2MemberSaveRefusal {
 pub enum MemberSaveJobReport {
     /// Durably selected (SavedLocal), cached in the Store's cell before anything was released.
     SavedLocal,
+    /// The admitted job's original physical proof changed before its write.
+    /// It restored the exact presealed request for retry.
+    RefusedBeforeWrite,
     /// Stopped before the outcome was known. The exact original is kept in the Store's cell.
     Uncertain,
 }
@@ -337,7 +353,7 @@ enum MemberSaveFinal<'a, 'key, T: MeshTransport, R: CryptoRngCore> {
     },
     Recovered {
         lane: &'a RecoveredMemberLane,
-        sdk: &'a PreparedV2FounderRecoveredAdd,
+        sdk: V2RecoveredFounderMember<'a>,
         cut: &'a NativeChatPreparedKeyCut,
     },
 }
@@ -443,7 +459,7 @@ impl RecoveredMemberLane {
         &self,
         layout: &V2CurrentLayoutStore,
         token: [u8; 32],
-        sdk: &PreparedV2FounderRecoveredAdd,
+        sdk: V2RecoveredFounderMember<'_>,
         cut: &NativeChatPreparedKeyCut,
         native: MemberSaveNativeAdmission,
     ) -> Result<MemberSaveJob, (MemberSaveNativeAdmission, V2MemberSaveRefusal)> {
@@ -613,7 +629,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
         {
             self.sign_selected_dependencies(&mut env, state, request, archived_replies, negative)?
         } else {
-            self.sign_and_lend(&env, request)?
+            self.sign_and_lend(&env, request, None)?
         };
 
         // 4. The Store's independently paid slot owns the known original BEFORE any
@@ -731,7 +747,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
                 }
                 (*create, *parent, None)
             }
-            _ => return self.sign_and_lend(env, request),
+            _ => return self.sign_and_lend(env, request, None),
         };
         let original =
             Self::read_selected_dependency(env, state, target, request.channel, archive)?;
@@ -764,6 +780,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
                     dependencies: &[target, revision],
                     ..request
                 },
+                None,
             )
         } else {
             self.sign_and_lend(
@@ -771,6 +788,10 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
                 V2MemberSignRequest {
                     dependencies: &[target],
                     ..request
+                },
+                match &original {
+                    SavedDependency::Received(selected) => Some(selected),
+                    SavedDependency::Own(_) => None,
                 },
             )
         }
@@ -795,7 +816,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
             Some(original) => SavedDependency::Own(original),
             None => SavedDependency::Received(
                 env.store
-                    .read_shared_history_record(archive.ok_or(Refusal::Signing)?, id)
+                    .read_selected_shared_history_ancestor(archive.ok_or(Refusal::Signing)?, id)
                     .map_err(|_| Refusal::Failed)?
                     .ok_or(Refusal::Signing)?,
             ),
@@ -811,6 +832,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
         &mut self,
         env: &SaveEnvironment<'_>,
         request: V2MemberSignRequest<'_>,
+        selected_reply: Option<&SavedSharedOriginal>,
     ) -> Result<MemberSignedOriginal, V2MemberSaveRefusal> {
         let token = request.token;
         match self {
@@ -819,8 +841,12 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
                     lane.bind_outbox_context(env.id)
                         .map_err(|_| V2MemberSaveRefusal::Stale)?;
                 }
-                host.retry_sign_member_request_with_access(env.layout, request, access.reborrow())
-                    .map_err(|_| V2MemberSaveRefusal::Signing)?;
+                host.retry_sign_member_request_with_access(
+                    env.layout,
+                    (request, selected_reply),
+                    access.reborrow(),
+                )
+                .map_err(|_| V2MemberSaveRefusal::Signing)?;
                 host.member
                     .as_deref_mut()
                     .ok_or(V2MemberSaveRefusal::Signing)?
@@ -835,14 +861,14 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSavePath<'_, T, R> {
                 }
             }
             Self::Joined(lane, source, _) => {
-                lane.retry_request(env.store, &request, source)
+                lane.retry_request(env.store, (&request, selected_reply), source)
                     .map_err(|_| V2MemberSaveRefusal::Signing)?;
                 lane.requests
                     .take_signed(token)
                     .map_err(|_| V2MemberSaveRefusal::Unresolved)
             }
             Self::Recovered(lane, source, _) => {
-                lane.retry_request(env.store, &request, source)
+                lane.retry_request(env.store, (&request, selected_reply), source)
                     .map_err(|_| V2MemberSaveRefusal::Signing)?;
                 lane.requests
                     .take_signed(token)
@@ -949,7 +975,7 @@ impl<T: MeshTransport, R: CryptoRngCore> MemberSaveFinal<'_, '_, T, R> {
                 facts.admission,
             ),
             Self::Joined { lane, node, .. } => lane.admit_save_source(facts, node),
-            Self::Recovered { lane, sdk, cut } => lane.admit_save_source(facts, sdk, cut),
+            Self::Recovered { lane, sdk, cut } => lane.admit_save_source(facts, *sdk, cut),
         };
         let Ok(source) = source else {
             return Err((native, V2MemberSaveRefusal::Stale));

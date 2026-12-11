@@ -69,6 +69,7 @@ function harness(script: Scripted = {}) {
   let cid = 0;
   const scope = {
     MAX_UPLOAD_BATCH_FILES: 32,
+    nativeSelectedRemoved: false,
     get videoEditorScope() { return state.scope; },
     get videoScopeEpoch() { return state.epoch; },
     get activeServerId() { return 1; },
@@ -81,6 +82,7 @@ function harness(script: Scripted = {}) {
     get uploading() { return state.uploading; }, set uploading(v: boolean) { state.uploading = v; },
     get draft() { return state.draft; }, set draft(v: string) { state.draft = v; },
     get statusDraft() { return state.statusDraft; }, set statusDraft(v: string) { state.statusDraft = v; },
+    setStatusDraft: (value: string) => { state.statusDraft = value; },
     get folder() { return state.folder; },
     get activeWikiPage() { return state.wikiPage; },
     insertIntoWikiBody: (text: string) => { state.wikiBody.push(text); },
@@ -119,7 +121,7 @@ function harness(script: Scripted = {}) {
     },
   };
   const parts = UNDER_TEST.map((name) => `const ${name} = (${stripTypeScriptTypes(functionText(name), { mode: "strip" }).trim()});`);
-  const fns = new Function("state", `with (state) { ${parts.join("\n")} return { ${UNDER_TEST.join(", ")} }; }`)(scope) as {
+  const fns = new Function("state", "cur", `with (state) { ${parts.join("\n")} return { ${UNDER_TEST.join(", ")} }; }`)(scope, null) as {
     embedMedia: (target: "chat" | "status", items: { file: File; name: string }[], asIs?: boolean) => Promise<void>;
     wikiEmbed: (files: File[] | null, asIs?: boolean) => Promise<void>;
     uploadFile: (files: File[] | null, asIs?: boolean) => Promise<void>;
@@ -507,7 +509,7 @@ test("an announcement is posted once even when post now and Enter overlap, and n
   let release: () => void = () => {};
   const posted: string[] = [];
   const scope = {
-    statusDraft: "news ![a.mp4](cid:1)", activeServerId: 1, statusPosting: false, error: "",
+    nativeNews:{},cur:null,statusDraft: "news ![a.mp4](cid:1)", activeServerId: 1, statusPosting: false, error: "",
     locked: false, uiStateReady: true, windowCloseInFlight: false, uiStateLoadGeneration: 1, viewGeneration: 1,
     viewCurrent: () => true,
     invokeDebugged: async (_cmd: string, args: { text: string }) => {
@@ -541,7 +543,7 @@ test("status posting refuses close/loading and old replies cannot clear or expos
       let release!: () => void;
       let posts = 0;
       const scope = {
-        statusDraft: "same text", activeServerId: 1, statusPosting: false, error: "replacement message",
+        nativeNews:{},cur:null,statusDraft: "same text", activeServerId: 1, statusPosting: false, error: "replacement message",
         locked: false, uiStateReady: true, windowCloseInFlight: false, uiStateLoadGeneration: 1, viewGeneration: 1,
         viewCurrent: (gen: number, server: number) => gen === scope.viewGeneration && server === scope.activeServerId,
         invokeDebugged: async () => { posts++; await new Promise<void>(resolve => { release = resolve; }); if (failed) throw "old error"; },

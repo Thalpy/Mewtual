@@ -14,12 +14,31 @@ use critical_namespaces::joined_pin::pending::{
 
 const PENDING_NAME: &str = "chat-critical-namespaces.joined-pending.bin";
 const INDEX_STAGE: &str = "chat-critical-namespaces.joined-pin.stage";
+pub(super) const LINKED_A1_ROLES: [(&str, usize); 4] = [
+    (INDEX_NAME, MAX_INDEX_FRAME),
+    (PENDING_NAME, MAX_FRAME),
+    (
+        welcome::ENTRY,
+        critical_namespaces::joined_pin::welcome::ENTRY_FRAME,
+    ),
+    (
+        welcome::OUTCOME,
+        critical_namespaces::joined_pin::welcome::OUTCOME_FRAME,
+    ),
+];
+
+pub(super) fn require_no_linked_a1_pin_stage(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, INDEX_STAGE)?)
+}
 const SOURCE_FEE: usize = 12 * MAX_FRAME + 4 * 1024 * 1024;
 const SOURCE_ID_DOMAIN: &str = "catcoms/private-chat-v2-native-pending-source-id/v1";
 mod registration;
-mod welcome;
+mod review_parent;
+pub(super) use review_parent::SettledReviewA1;
+pub(super) mod welcome;
 pub(in crate::store) use registration::JoinedRegistrationDependency;
 pub(in crate::store) use welcome::RecoveredMemberPrefix;
+pub(super) use welcome::{reserve_sdk_graph, JoinedCore};
 
 fn joined_welcome_limits() -> Result<DirectJoinLimits, AppError> {
     DirectJoinLimits::new(
@@ -59,6 +78,26 @@ pub(super) struct SelectedPending {
 }
 
 impl SelectedPending {
+    pub(super) fn registration_data(
+        &self,
+    ) -> Result<Option<NativeTextJoinedRegistrationData>, AppError> {
+        let selected = self
+            .welcome
+            .as_ref()
+            .and_then(welcome::RecoveredWelcome::selected_data);
+        let (Some(transport), Some(selected)) = (self._pending.transport_data()?, selected) else {
+            return Ok(None);
+        };
+        let (request, context) = self._pending.pending_data();
+        NativeTextJoinedRegistrationData::from_selection(
+            request.request_bytes_data(),
+            context,
+            transport,
+            selected,
+        )
+        .map(Some)
+    }
+
     pub(super) fn finish_core(&mut self) -> Result<(), AppError> {
         if let Some(welcome) = self.welcome.as_mut() {
             welcome.finish_core()?;
@@ -71,6 +110,12 @@ pub(super) struct WarmSelection<'a> {
     original_pending: &'a CreatedStage,
     previous_index: &'a SelectedPinIndex,
     stage: &'a mut Option<CreatedStage>,
+}
+
+pub(super) enum Selection<'a> {
+    Recover,
+    SelectedOnly,
+    Warm(WarmSelection<'a>),
 }
 
 pub(super) fn require_pending_names(
@@ -99,8 +144,13 @@ pub(super) fn select(
     directory: &GovernanceDirectoryCapture,
     catalog: (&File, &[u8]),
     index_fee: CatalogReadReservation,
-    mut warm: Option<WarmSelection<'_>>,
+    mode: Selection<'_>,
 ) -> Result<SelectedPinIndex, AppError> {
+    let selected_only = matches!(&mode, Selection::SelectedOnly);
+    let mut warm = match mode {
+        Selection::Warm(selection) => Some(selection),
+        _ => None,
+    };
     let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
     let fee = policy
         .current
@@ -117,7 +167,7 @@ pub(super) fn select(
     let Some(original) = read(&pending_path, MAX_FRAME)? else {
         // This profile inserts its first pin only through the exact covered
         // Pending. A selected pin already names its original acceptance.
-        if warm.is_some() || !index.index.is_empty() {
+        if selected_only || warm.is_some() || !index.index.is_empty() {
             return Err(denied());
         }
         require_pending_names(store, None)?;
@@ -145,6 +195,9 @@ pub(super) fn select(
         return Err(denied());
     }
     let selected = index.selected.1.as_slice();
+    if selected_only && selected != after {
+        return Err(denied());
+    }
     let welcome = if selected == after && warm.is_none() {
         absent(&stage_path)?;
         store.require_governance_directory_matches_root_if_mounted(directory)?;
@@ -156,6 +209,13 @@ pub(super) fn select(
         welcome::require_absent(store)?;
         None
     };
+    if selected_only
+        && !welcome
+            .as_ref()
+            .is_some_and(welcome::RecoveredWelcome::has_selected_outcome)
+    {
+        return Err(denied());
+    }
     if selected == before {
         let mut cold_stage;
         let stage = if let Some(owned) = warm.as_mut() {
@@ -226,6 +286,68 @@ pub(super) fn select(
     Ok(index)
 }
 
+/// The indexed Stage loan cannot finance a second, nested repair. Load only
+/// an independently settled original pin and fully covered Welcome. The
+/// ordinary common JOIN operation below may change scheduling rows, never
+/// these private A1 originals or the immutable archive descriptors.
+pub(super) fn select_settled_indexed_stage(
+    store: &ServerStore,
+    key: &[u8; 32],
+    layout: CurrentLayoutData,
+    directory: &GovernanceDirectoryCapture,
+    pair: &indexed_join::IndexedJoinStage,
+    index_fee: CatalogReadReservation,
+) -> Result<SelectedPinIndex, AppError> {
+    let policy = store.governance_layout_policy.as_ref().ok_or_else(denied)?;
+    let fee = policy
+        .current
+        .archive
+        .pending
+        .pool
+        .try_reserve(SOURCE_FEE)?;
+    pair.require_unselected(store)?;
+    absent(&fixed(store, false, INDEX_STAGE)?)?;
+    let mut index = SelectedPinIndex::open(store, key, layout, None, index_fee)?;
+    let Some(original) = read(&fixed(store, false, PENDING_NAME)?, MAX_FRAME)? else {
+        if !index.index.is_empty() {
+            return Err(denied());
+        }
+        require_pending_names(store, None)?;
+        pair.require_unselected(store)?;
+        return Ok(index);
+    };
+    let pending = RecoveredPinnedPending::open(key, layout, &original.1, joined_welcome_limits()?)?;
+    let (before, after) = pending.index_frames();
+    let (request, context) = pending.pending_data();
+    if index.selected.1.as_slice() != after
+        || context.original_pending
+            != original_pending_id(
+                key,
+                layout,
+                before,
+                request.request_bytes_data(),
+                pending.transport_data()?,
+            )
+    {
+        return Err(denied());
+    }
+    store.require_governance_directory_matches_root_if_mounted(directory)?;
+    pair.require_unselected(store)?;
+    let welcome = welcome::recover(store, key, &original.1, &pending)?.ok_or_else(denied)?;
+    // Entry-only/ambiguous SDK work is retained by its own cold owner. It is
+    // not made settled by an unrelated, otherwise valid catalog successor.
+    welcome.registration_files()?;
+    index.pending = Some(SelectedPending {
+        original,
+        _pending: pending,
+        welcome: Some(welcome),
+        _fee: fee,
+    });
+    index.require(store)?;
+    pair.require_unselected(store)?;
+    Ok(index)
+}
+
 pub(in crate::store) struct JoinedPendingIo {
     prepared: PreparedPinnedPending,
     exact: Zeroizing<Vec<u8>>,
@@ -235,6 +357,7 @@ pub(in crate::store) struct JoinedPendingIo {
     directory: GovernanceDirectoryCapture,
     catalog: OpenedArchiveObject,
     welcome: Option<welcome::WarmWelcome>,
+    review_reopen_required: bool,
     _fee: CatalogReadReservation,
     _catalog_fee: CatalogReadReservation,
 }
@@ -258,11 +381,45 @@ std::thread_local! {
 }
 
 impl ServerStore {
+    pub(super) fn linked_a1_cut(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removed: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<
+        crate::store::critical_namespaces::review_receive_namespace::bootstrap::linked::ChainCut,
+        AppError,
+    > {
+        let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+        let selected = slot.as_ref().ok_or_else(denied)?;
+        selected.require(self)?;
+        let original = selected.pending.as_ref().ok_or_else(denied)?;
+        if original.registration_data()? != Some(registration) {
+            return Err(denied());
+        }
+        let cut = original
+            .welcome
+            .as_ref()
+            .ok_or_else(denied)?
+            .linked_terminal_cut(
+                self,
+                registration.context,
+                registration.selected_data().2,
+                removed,
+            )?;
+        selected.require(self)?;
+        Ok(cut)
+    }
+
     pub(in crate::store) fn encode_recovered_member_successor(
         &self,
         expected: NativeTextJoinedRegistrationData,
         request: &catcoms_sync::V2MemberAddRequestData,
     ) -> Result<Vec<u8>, AppError> {
+        if let Some(frame) =
+            self.with_installed_rejoin(|owner| owner.encode_successor(self, expected, request))?
+        {
+            return Ok(frame);
+        }
         if self.recovered_join_registration_data()? != Some(expected) {
             return Err(denied());
         }
@@ -289,6 +446,35 @@ impl ServerStore {
         caller: &catcoms_rt::RequestCancellation,
         rng: &mut impl catcoms_rt::CryptoRngCore,
     ) -> Result<critical_namespaces::joined_pin::welcome::RetiredJoinedMembership, AppError> {
+        let (retired, verified) = self.observe_recovered_member_add(node, delivery, caller, rng)?;
+        verified?;
+        Ok(retired)
+    }
+
+    /// Return the actual retired graph even if the final physical reproof
+    /// refuses. Native must still revoke the terminal source and drop that
+    /// graph outside its guards. Only successful reproof may report success.
+    pub(in crate::store) fn observe_recovered_member_add<
+        T: catcoms_rt::MeshTransport,
+        R: catcoms_rt::CryptoRngCore,
+    >(
+        &self,
+        node: &mut catcoms_sync::ClosedV2JoinedNode<T, R>,
+        delivery: &[u8],
+        caller: &catcoms_rt::RequestCancellation,
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+    ) -> Result<
+        (
+            critical_namespaces::joined_pin::welcome::RetiredJoinedMembership,
+            Result<(), AppError>,
+        ),
+        AppError,
+    > {
+        if let Some(retired) = self.with_installed_rejoin_mut(|owner| {
+            owner.cover_successor(self, node, delivery, caller, rng)
+        })? {
+            return Ok(retired);
+        }
         let (_, context) = self.selected_pending_join_data()?.ok_or_else(denied)?;
         let (retired, verified) = {
             let mut slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
@@ -302,8 +488,7 @@ impl ServerStore {
             let retired = welcome.cover_member_add(self, context, node, delivery, caller, rng)?;
             (retired, selected.require(self))
         };
-        verified?;
-        Ok(retired)
+        Ok((retired, verified))
     }
 
     #[cfg(all(test, any(windows, target_os = "linux")))]
@@ -390,6 +575,11 @@ impl ServerStore {
         &self,
         expected: NativeTextJoinedRegistrationData,
     ) -> Result<RecoveredMemberPrefix, AppError> {
+        if let Some(prefix) =
+            self.with_installed_rejoin(|owner| owner.capture_prefix(self, expected))?
+        {
+            return Ok(prefix);
+        }
         if self.recovered_join_registration_data()? != Some(expected) {
             return Err(denied());
         }
@@ -550,6 +740,7 @@ impl ServerStore {
                 Zeroizing::new(original_catalog.current.1.to_vec()),
             ),
             welcome: None,
+            review_reopen_required: false,
             _fee: fee,
             _catalog_fee: catalog_fee,
         };
@@ -633,6 +824,7 @@ impl ServerStore {
             directory: inventory.directory,
             catalog,
             welcome: None,
+            review_reopen_required: false,
             _fee: fee,
             _catalog_fee: catalog_fee,
         };
@@ -669,25 +861,30 @@ impl ServerStore {
         let Some(pending) = original.pending.as_ref() else {
             return Ok(None);
         };
-        let selected = pending
-            .welcome
-            .as_ref()
-            .and_then(welcome::RecoveredWelcome::selected_data);
-        let receipt = if let (Some(transport), Some(selected)) =
-            (pending._pending.transport_data()?, selected)
-        {
-            let (request, context) = pending._pending.pending_data();
-            Some(NativeTextJoinedRegistrationData::from_selection(
-                request.request_bytes_data(),
-                context,
-                transport,
-                selected,
-            )?)
-        } else {
-            None
-        };
+        let receipt = pending.registration_data()?;
         original.require(self)?;
         Ok(receipt)
+    }
+
+    /// Borrow the request of this exact recovered registration after
+    /// Welcome. The pre-Welcome retry API intentionally refuses this state.
+    pub(in crate::store) fn with_recovered_registration_request<T>(
+        &self,
+        receipt: NativeTextJoinedRegistrationData,
+        inspect: impl FnOnce(&[u8]) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.validate_mounted_governance_layout()?;
+        let guard = self.joined_pin_index.lock().map_err(|_| denied())?;
+        let original = guard.as_ref().ok_or_else(denied)?;
+        original.require(self)?;
+        let pending = original.pending.as_ref().ok_or_else(denied)?;
+        if pending.registration_data()? != Some(receipt) {
+            return Err(denied());
+        }
+        let (request, _) = pending._pending.pending_data();
+        let result = inspect(request.request_bytes_data())?;
+        original.require(self)?;
+        Ok(result)
     }
 
     pub(in crate::store) fn recovered_join_transport_seed(
@@ -836,6 +1033,127 @@ impl ServerStore {
         self.require_recovered_request(selected).map(|_| ())
     }
 
+    /// Lend only the old sealed donor inside the authenticated retired
+    /// owner. It cannot restore a live A1 graph.
+    pub(super) fn with_rejoin_donor<T>(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        perform: impl FnOnce(CurrentLayoutData, &[u8]) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        self.validate_mounted_governance_layout()?;
+        let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+        let selected = slot.as_ref().ok_or_else(denied)?;
+        selected.require(self)?;
+        let original = selected.pending.as_ref().ok_or_else(denied)?;
+        let (_, context) = original._pending.pending_data();
+        if context != registration.context {
+            return Err(denied());
+        }
+        let layout = CurrentLayoutData {
+            vault: context.vault,
+            root: context.root,
+        };
+        perform(layout, &original.original.1)
+    }
+
+    /// Check a fresh candidate without creating a catalog stage, entering
+    /// a device key, taking signer custody or using entropy. After Pending
+    /// exists the exact saved-request recovery path handles invite expiry.
+    pub(in crate::store) fn require_fresh_rejoin_invite(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        invite: &SignedInviteBindingData,
+        now_ms: u64,
+    ) -> Result<(), AppError> {
+        super::rejoin::require_no_rejoin_journals(self)?;
+        self.require_recovered_joined_removal(registration, removal)?;
+        let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
+        let _fee = policy
+            .current
+            .archive
+            .pending
+            .pool
+            .try_reserve(SOURCE_FEE)?;
+        let key = Zeroizing::new(self.keys.db_key()?);
+        self.with_rejoin_donor(registration, |layout, raw| {
+            RecoveredPinnedPending::require_rejoin_invite(
+                &key,
+                layout,
+                raw,
+                registration.context,
+                invite,
+            )
+        })?;
+        self.require_recovered_joined_removal(registration, removal)?;
+        if invite.expired_at_data(now_ms) {
+            return Err(AppError::ChatV2RejoinNeedsFreshInvite);
+        }
+        Ok(())
+    }
+
+    pub(in crate::store) fn require_recovered_joined_removal(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<(), AppError> {
+        self.require_removal_with_rejoin_catalog(registration, removal, None)
+    }
+
+    pub(super) fn require_recovered_removal_after_rejoin(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        selected: &super::rejoin::SelectedRejoinCatalog<'_>,
+    ) -> Result<(), AppError> {
+        self.require_removal_with_rejoin_catalog(registration, removal, Some(selected))
+    }
+
+    fn require_removal_with_rejoin_catalog(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removal: catcoms_sync::SelectedRejoinRemoval,
+        rejoin_catalog: Option<&super::rejoin::SelectedRejoinCatalog<'_>>,
+    ) -> Result<(), AppError> {
+        self.validate_mounted_governance_layout()?;
+        let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+        let selected = slot.as_ref().ok_or_else(denied)?;
+        selected.require_with_rejoin_catalog(self, rejoin_catalog)?;
+        let original = selected.pending.as_ref().ok_or_else(denied)?;
+        if original._pending.pending_data().1 != registration.context
+            || registration.selected.own_admission != removal.1
+        {
+            return Err(denied());
+        }
+        original
+            .welcome
+            .as_ref()
+            .ok_or_else(denied)?
+            .require_recovered_removal(self, registration.context, removal)?;
+        selected.require_with_rejoin_catalog(self, rejoin_catalog)
+    }
+
+    /// Read a routing hint from this mounted original. It cannot select a
+    /// retired membership or take the affine Welcome graph.
+    pub(in crate::store) fn has_recovered_terminal_candidate(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+    ) -> Result<bool, AppError> {
+        let (_, own, epoch) = registration.selected_data();
+        let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+        let selected = slot.as_ref().ok_or_else(denied)?;
+        selected.require(self)?;
+        let pending = selected.pending.as_ref().ok_or_else(denied)?;
+        if pending._pending.pending_data().1 != registration.context {
+            return Err(denied());
+        }
+        pending
+            .welcome
+            .as_ref()
+            .ok_or_else(denied)?
+            .has_terminal_candidate(self, registration.context, (own, epoch))
+    }
+
     /// Exclusive access keeps the original held index and Welcome outside
     /// mutex guards during runtime assembly.
     pub(in crate::store) fn attach_recovered_joined_node<
@@ -845,7 +1163,7 @@ impl ServerStore {
         &mut self,
         inputs: &mut Option<JoinedRuntimeInputs<T, R>>,
         output: &mut Option<catcoms_sync::ClosedV2JoinedNode<T, R>>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<catcoms_sync::SelectedRejoinRemoval>, AppError> {
         let original = self.recovered_join_outcome_data()?.ok_or_else(denied)?;
         if output.is_none() {
             let welcome = self
@@ -866,14 +1184,14 @@ impl ServerStore {
         let mut slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
         let selected = slot.as_mut().ok_or_else(denied)?;
         selected.require(self)?;
-        selected
+        let removed = selected
             .pending
             .as_mut()
             .and_then(|pending| pending.welcome.as_mut())
             .ok_or_else(denied)?
             .recover_member_adds(self, context, node)?;
         selected.require(self)?;
-        Ok(())
+        Ok(removed)
     }
 }
 
@@ -1009,7 +1327,7 @@ impl JoinedPendingIo {
             &self.directory,
             (&self.catalog.0, &self.catalog.1),
             index_fee,
-            Some(WarmSelection {
+            Selection::Warm(WarmSelection {
                 original_pending: claim,
                 previous_index,
                 stage: &mut self.stage,
@@ -1137,17 +1455,23 @@ impl JoinedPendingIo {
         &self,
         store: &ServerStore,
     ) -> Result<NativeTextJoinedRegistrationData, AppError> {
-        let request = self.request_data(store)?;
         let transport = self.transport_data()?.ok_or_else(denied)?;
         let welcome = self.welcome.as_ref().ok_or_else(denied)?;
-        welcome.require_outcome(store)?;
         let selected = welcome.selected_data().ok_or_else(denied)?;
+        // Assemble from the retained immutable bytes. The exact Pending
+        // and Welcome are still checked before the receipt can escape.
         let receipt = NativeTextJoinedRegistrationData::from_selection(
-            request,
+            self.prepared.request_bytes_data(),
             self.prepared.context_data(),
             transport,
             selected,
         )?;
+        #[cfg(test)]
+        BEFORE_WARM_REGISTRATION_PROOF.with(|slot| {
+            if let Some(run) = slot.take() {
+                run();
+            }
+        });
         self.request_data(store)?;
         welcome.require_outcome(store)?;
         Ok(receipt)
@@ -1237,4 +1561,5 @@ fn require_join_intent(
 #[cfg(test)]
 std::thread_local! {
     pub(in crate::store) static BEFORE_WELCOME_SDK: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+    pub(in crate::store) static BEFORE_WARM_REGISTRATION_PROOF: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
 }

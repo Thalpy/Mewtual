@@ -177,6 +177,7 @@ impl std::fmt::Debug for Owner {
     }
 }
 pub(super) struct Spawn {
+    pub(super) signer: libp2p::identity::Keypair,
     owner: Owner,
     actor: End,
     executor: Executor,
@@ -286,6 +287,7 @@ impl NativeTcpPreparation {
             complete: false,
         };
         let actor = self.actor.take().expect("one prearmed original Actor");
+        let signer = key.clone();
         let mut swarm = SwarmBuilder::with_existing_identity(key)
             .with_tokio()
             .with_other_transport(|key| {
@@ -300,7 +302,12 @@ impl NativeTcpPreparation {
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| NetError::Build(e.to_string()))?
             .with_behaviour(move |key, relay| {
-                MeshBehaviour::new_with_port_mapping(key, relay, enable_port_mapping)
+                let mut behaviour =
+                    MeshBehaviour::new_with_port_mapping(key, relay, enable_port_mapping)?;
+                behaviour.member_introductions = libp2p::swarm::behaviour::toggle::Toggle::from(
+                    Some(super::member_introductions::behaviour()),
+                );
+                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(behaviour)
             })
             .map_err(|e| NetError::Build(e.to_string()))?
             .with_swarm_config(|_| libp2p::swarm::Config::with_executor(self.executor.clone()))
@@ -319,6 +326,7 @@ impl NativeTcpPreparation {
             return Err(NetError::Build("native TCP construction was closed".into()));
         }
         let spawn = Spawn {
+            signer,
             owner: self.owner.take().expect("one original transport owner"),
             actor,
             executor: self.executor.clone(),

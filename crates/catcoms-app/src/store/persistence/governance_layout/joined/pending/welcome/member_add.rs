@@ -6,16 +6,21 @@ use catcoms_sync::{
 };
 use codec::{JoinedMembershipCandidate, RetiredJoinedMembership};
 mod header_witness;
+mod linked_cut;
 use header_witness::HeaderWitness;
+pub(in crate::store::persistence::governance_layout::joined) use linked_cut::{
+    HeldLinkedRole, LinkedMemberCut, LinkedMembershipInventory,
+};
 
 const MAX_EPOCH: u64 = MAX_V2_GOVERNING_JOIN_STEPS as u64;
 const RECORD_FEE: usize = 8 * (codec::MEMBER_ADD_FRAME + codec::MEMBER_SELECTION_FRAME + 1) + 4096;
 
 #[derive(Default)]
-pub(super) struct MemberAdds {
+pub(in crate::store::persistence::governance_layout::joined) struct MemberAdds {
     covered: Vec<Covered>,
     pending: Option<Pending>,
     evicted: bool,
+    recovered_removal: Option<catcoms_sync::SelectedRejoinRemoval>,
     first: Option<HeaderWitness>,
     fork: Option<HeaderWitness>,
 }
@@ -26,6 +31,7 @@ struct Covered {
     parent: (OwnerHeaderId, u64),
     fetch_verifier: [u8; 32],
     selection: Option<SelectionRecord>,
+    witness: Option<HeaderWitness>,
     _fee: CatalogReadReservation,
 }
 
@@ -59,12 +65,20 @@ fn selection_path(
     context: V2PendingJoinContextData,
     epoch: u64,
 ) -> Result<PathBuf, AppError> {
+    selection_path_for(store, &context.original_pending, epoch)
+}
+
+fn selection_path_for(
+    store: &ServerStore,
+    original_pending: &[u8; 32],
+    epoch: u64,
+) -> Result<PathBuf, AppError> {
     fixed(
         store,
         false,
         &format!(
             "chat-critical-namespaces.joined-member-selected.{}.{epoch}.bin",
-            hex::encode(context.original_pending)
+            hex::encode(original_pending)
         ),
     )
 }
@@ -72,6 +86,14 @@ fn selection_path(
 fn path(
     store: &ServerStore,
     context: V2PendingJoinContextData,
+    epoch: u64,
+) -> Result<PathBuf, AppError> {
+    path_for(store, &context.original_pending, epoch)
+}
+
+fn path_for(
+    store: &ServerStore,
+    original_pending: &[u8; 32],
     epoch: u64,
 ) -> Result<PathBuf, AppError> {
     if !(2..=MAX_EPOCH).contains(&epoch) {
@@ -82,7 +104,7 @@ fn path(
         false,
         &format!(
             "chat-critical-namespaces.joined-member-add.{}.{epoch}.bin",
-            hex::encode(context.original_pending)
+            hex::encode(original_pending)
         ),
     )
 }
@@ -93,6 +115,45 @@ fn reserve(store: &ServerStore) -> Result<CatalogReadReservation, AppError> {
 }
 
 impl MemberAdds {
+    /// Choose whether startup must stay offline. An authenticated local
+    /// journal record can indicate a potential self-Remove but cannot prove
+    /// membership or issue authority. The one real graph replay does that.
+    pub(super) fn has_terminal_candidate(
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        welcome: &[u8],
+        (own, epoch): (OwnerFactId, u64),
+    ) -> Result<bool, AppError> {
+        let _fee = reserve(store)?;
+        let key = Zeroizing::new(store.keys.db_key()?);
+        let mut predecessor = None::<OpenedArchiveObject>;
+        let mut gap = false;
+        for next in epoch.checked_add(1).ok_or_else(denied)?..=MAX_EPOCH {
+            let path = path(store, context, next)?;
+            let Some(file) = read(&path, codec::MEMBER_ADD_FRAME)? else {
+                // An orphaned selector is uncertainty, even if no later
+                // bodies survived. Never bind the old transport in this case.
+                absent(&selection_path(store, context, next)?)?;
+                gap = true;
+                continue;
+            };
+            if gap {
+                return Err(denied());
+            }
+            let latest = predecessor
+                .as_ref()
+                .map_or(welcome, |entry| entry.1.as_slice());
+            let record = codec::open_member_add(&key, context, latest, &file.1)?;
+            let frame = V2MemberTransitionFrameData::decode(&record.delivery)?;
+            exact_held(&path, &file.0, session_id(&file.0).map_err(io)?, &file.1)?;
+            if frame.removal_admission_data()? == Some(own) {
+                return Ok(true);
+            }
+            predecessor = Some(file);
+        }
+        Ok(false)
+    }
+
     fn require_original(&self) -> Result<(), AppError> {
         for covered in &self.covered {
             let (file, raw) = &covered.file;
@@ -104,7 +165,43 @@ impl MemberAdds {
         Ok(())
     }
 
-    pub(super) fn require_current(&self) -> Result<(), AppError> {
+    /// Reprove the exact selected terminal cut while retaining the old
+    /// chain. A new fork or future transition cannot silently coexist
+    /// with this handoff to the rejoin writer.
+    pub(super) fn require_recovered_removal(
+        &self,
+        store: &ServerStore,
+        context: V2PendingJoinContextData,
+        expected: catcoms_sync::SelectedRejoinRemoval,
+    ) -> Result<(), AppError> {
+        if self.recovered_removal != Some(expected)
+            || !self.evicted
+            || self.pending.is_some()
+            || self.first.is_some()
+            || self.fork.is_some()
+            || self
+                .covered
+                .last()
+                .is_none_or(|value| value.selection.is_none())
+        {
+            return Err(denied());
+        }
+        self.require_original()?;
+        for entry in &self.covered {
+            let epoch = entry.parent.1.checked_add(1).ok_or_else(denied)?;
+            header_witness::require_covered_names(store, context, epoch, entry.witness.as_ref())?;
+        }
+        for epoch in expected.2.checked_add(1).ok_or_else(denied)?..=MAX_EPOCH {
+            absent(&path(store, context, epoch)?)?;
+            absent(&selection_path(store, context, epoch)?)?;
+            header_witness::require_covered_names(store, context, epoch, None)?;
+        }
+        Ok(())
+    }
+
+    pub(in crate::store::persistence::governance_layout::joined) fn require_current(
+        &self,
+    ) -> Result<(), AppError> {
         if self.pending.is_some() || self.evicted || self.fork.is_some() {
             return Err(denied());
         }
@@ -124,7 +221,7 @@ impl MemberAdds {
         self.covered.try_reserve(1).map_err(|_| denied())
     }
 
-    pub(super) fn encode_selected_successor(
+    pub(in crate::store::persistence::governance_layout::joined) fn encode_selected_successor(
         &self,
         store: &ServerStore,
         context: V2PendingJoinContextData,
@@ -150,13 +247,19 @@ impl MemberAdds {
         Ok(data.delivery)
     }
 
-    pub(super) fn cover<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore>(
+    pub(in crate::store::persistence::governance_layout::joined) fn cover<
+        T: catcoms_rt::MeshTransport,
+        R: catcoms_rt::CryptoRngCore,
+    >(
         &mut self,
         (store, context): (&ServerStore, V2PendingJoinContextData),
         welcome: &[u8],
         (core, node): (&mut PreparedV2JoinedPrefix, &mut ClosedV2JoinedNode<T, R>),
         delivery: &[u8],
-        caller: &catcoms_rt::RequestCancellation,
+        (caller, require_catalog): (
+            &catcoms_rt::RequestCancellation,
+            impl Fn() -> Result<(), AppError>,
+        ),
         rng: &mut impl catcoms_rt::CryptoRngCore,
     ) -> Result<RetiredJoinedMembership, AppError> {
         let require_live = || {
@@ -165,7 +268,15 @@ impl MemberAdds {
             }
             store.validate_mounted_governance_layout()
         };
-        require_live()?;
+        let require_write = || {
+            require_live()?;
+            require_catalog()?;
+            if caller.is_cancelled() {
+                return Err(denied());
+            }
+            Ok(())
+        };
+        require_write()?;
         if self.evicted || self.fork.is_some() {
             return Err(denied());
         }
@@ -191,7 +302,7 @@ impl MemberAdds {
             (&mut self.first, &mut self.fork),
             (core, node),
             frame.header_data(),
-            &require_live,
+            &require_write,
             rng,
         )?;
         if self.pending.is_none() {
@@ -240,12 +351,12 @@ impl MemberAdds {
         {
             return Err(denied());
         }
-        require_live()?;
+        require_write()?;
         write_held(store, &pending.path, &pending.sealed, &mut pending.original)?;
         let opened = codec::open_member_add(&key, context, predecessor, &pending.sealed)?;
         let selected = opened.require_original_candidate(&context.vault, &pending.candidate)?;
         let fetch = node.member_add_request_data(core)?;
-        require_live()?;
+        require_write()?;
         self.first.as_ref().ok_or_else(denied)?.require_current()?;
         write_held(
             store,
@@ -267,9 +378,12 @@ impl MemberAdds {
             &pending.sealed,
         )?;
         pending.selection.require_current()?;
+        // The exact selector was already admitted and covered. Finishing
+        // its in-memory transition must preserve an actual terminal result
+        // even when the caller's final catalog reproof subsequently refuses.
         require_live()?;
         let retired = install_transition(core, node, &mut pending.candidate, selected)?;
-        self.first = None;
+        let witness = self.first.take();
         self.evicted = retired.terminal_data().is_some();
         let pending = self
             .pending
@@ -284,24 +398,29 @@ impl MemberAdds {
             parent: fetch.parent_data(),
             fetch_verifier: fetch.verifier_data(),
             selection: Some(pending.selection),
+            witness,
             _fee: pending.fee,
         });
         Ok(retired)
     }
 
-    pub(super) fn recover<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore>(
+    pub(in crate::store::persistence::governance_layout::joined) fn recover<
+        T: catcoms_rt::MeshTransport,
+        R: catcoms_rt::CryptoRngCore,
+    >(
         &mut self,
         store: &ServerStore,
         context: V2PendingJoinContextData,
         welcome: &[u8],
         core: &mut PreparedV2JoinedPrefix,
         node: &mut ClosedV2JoinedNode<T, R>,
-    ) -> Result<(), AppError> {
+    ) -> Result<Option<catcoms_sync::SelectedRejoinRemoval>, AppError> {
         self.require_current()?;
         store.validate_mounted_governance_layout()?;
         let key = Zeroizing::new(store.keys.db_key()?);
         let mut missing = false;
-        let (_, _, epoch) = node.selected_join_data()?;
+        let mut removed = None;
+        let (_, own, epoch) = node.selected_join_data()?;
         for expected_epoch in epoch.checked_add(1).ok_or_else(denied)?..=MAX_EPOCH {
             let path = path(store, context, expected_epoch)?;
             let selection_path = selection_path(store, context, expected_epoch)?;
@@ -370,18 +489,38 @@ impl MemberAdds {
             let fetch = node.member_add_request_data(core)?;
             store.validate_mounted_governance_layout()?;
             let retired = install_transition(core, node, &mut candidate, selected)?;
-            self.evicted = retired.terminal_data().is_some();
+            removed = retired.terminal_data();
+            self.evicted = removed.is_some();
+            // A merely present outcome can be historical recovery material,
+            // but cannot prove a selected terminal Admission for rejoin.
+            if self.evicted && selection.is_none() {
+                return Err(denied());
+            }
             self.covered.push(Covered {
                 path,
                 file,
                 parent: fetch.parent_data(),
                 fetch_verifier: fetch.verifier_data(),
                 selection,
+                witness: first,
                 _fee: fee,
             });
             drop(retired);
         }
-        self.require_current()
+        if let Some(terminal) = removed {
+            if self.pending.is_some() || self.first.is_some() || self.fork.is_some() {
+                return Err(denied());
+            }
+            self.require_original()?;
+            store.validate_mounted_governance_layout()?;
+            self.require_original()?;
+            let original = (terminal.0, own, terminal.1);
+            self.recovered_removal = Some(original);
+            self.require_recovered_removal(store, context, original)?;
+            return Ok(Some(original));
+        }
+        self.require_current()?;
+        Ok(None)
     }
 }
 
