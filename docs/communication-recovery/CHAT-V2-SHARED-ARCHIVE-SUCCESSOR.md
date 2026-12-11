@@ -174,6 +174,15 @@ Mounted recovery coverage uses the current binary. Real predecessor
 acceptance, retirement of an actual staged archive, and production
 shadow recovery and selection remain open.
 
+Before enabling production migration, establish an authenticated preparation
+owner that can recover a torn claim after the census changes. Make Linux
+retirement preserve ambiguous files if the retired name cannot be bound to
+the checked file for removal. A temporary preflight refusal currently consumes
+the in-memory census. Preserve progress for retryable contention only while
+the original revision and authorization can still be rechecked and the turn
+has made no progress. Before selecting a successor, independently verify the
+complete physical source and destination under the selection guard.
+
 ### Initial storage implementation
 
 The development opener selects ID13 explicitly on an empty ID8 vault

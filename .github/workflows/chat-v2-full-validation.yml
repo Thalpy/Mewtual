@@ -95,7 +95,7 @@ jobs:
     name: Chat V2 archive tests (${{ matrix.os }}, ${{ inputs.scope }})
     if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'archive-ranges' || inputs.scope == 'archive-claim')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -129,6 +129,15 @@ jobs:
           if timed_out:
               raise RuntimeError('Archive claim checks exceeded their deadline')
           guard['validate'](''.join(summaries), code, 3)
+          code, summaries, timed_out, _ = guard['run_logged'](
+              'parked-cancellation', [
+                  'cargo', 'test', '--locked', '-p', 'catcoms-rt', '--lib',
+                  'parked_cancellation_observation_does_not_retain_request_owners',
+              ], directory, limit=12 * 60,
+          )
+          if timed_out:
+              raise RuntimeError('Parked cancellation check exceeded its deadline')
+          guard['validate'](''.join(summaries), code, 1)
           if os.environ['CHAT_V2_ARCHIVE_SCOPE'] == 'archive-claim':
               code, summaries, timed_out, _ = guard['run_logged'](
                   'mounted-archive-claim', [
@@ -142,15 +151,6 @@ jobs:
                   raise RuntimeError('Mounted archive claim checks exceeded their deadline')
               guard['validate'](''.join(summaries), code, 2)
               raise SystemExit(0)
-          code, summaries, timed_out, _ = guard['run_logged'](
-              'parked-cancellation', [
-                  'cargo', 'test', '--locked', '-p', 'catcoms-rt', '--lib',
-                  'parked_cancellation_observation_does_not_retain_request_owners',
-              ], directory, limit=12 * 60,
-          )
-          if timed_out:
-              raise RuntimeError('parked cancellation check exceeded its deadline')
-          guard['validate'](''.join(summaries), code, 1)
           command = [
               'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
               '--test-threads=1', 'indexed_ranges_v2_', 'ranges_history_physical_',

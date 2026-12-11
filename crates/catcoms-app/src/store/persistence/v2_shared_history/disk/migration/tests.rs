@@ -18,10 +18,10 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
         creation: [107; 32],
         channel: 108,
     };
-    let directory = tempfile::tempdir().unwrap();
-    let archive = directory.path().join("received");
+    let source_directory = tempfile::tempdir().unwrap();
+    let archive = source_directory.path().join("received");
     std::fs::create_dir(&archive).unwrap();
-    let session = acquire_vault_session(directory.path()).unwrap();
+    let session = acquire_vault_session(source_directory.path()).unwrap();
     let pool = CriticalCatalogReadPool::new(ARCHIVE_CENSUS_FEE + DISK_FEE).unwrap();
     let owner = |quota| {
         SharedHistoryDisk::from_held(
@@ -186,10 +186,10 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     std::fs::create_dir(&stage_path).unwrap();
     let layout = indexed::IndexedRangesLayout([113; 32]);
     let head = indexed::prepare_empty_indexed_ranges_head(&KEY, layout, &mut rng).unwrap();
-    let directory = HeldDirectory::open(stage_path.clone()).unwrap();
-    ensure_exact_held(&directory.child(indexed::INDEXED_HEAD_NAME), &head).unwrap();
-    directory.sync().unwrap();
-    drop(directory);
+    let shadow_directory = HeldDirectory::open(stage_path.clone()).unwrap();
+    ensure_exact_held(&shadow_directory.child(indexed::INDEXED_HEAD_NAME), &head).unwrap();
+    shadow_directory.sync().unwrap();
+    drop(shadow_directory);
     let shadow_pool = CriticalCatalogReadPool::new(indexed::INDEXED_RANGES_DISK_FEE).unwrap();
     let open_shadow = || {
         let directory = HeldDirectory::open(stage_path.clone()).unwrap();
@@ -289,7 +289,7 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 20);
 
     #[cfg(any(windows, target_os = "linux"))]
-    let vault = crate::store::persistence::open_archive_directory(directory.path()).unwrap();
+    let vault = crate::store::persistence::open_archive_directory(source_directory.path()).unwrap();
     #[cfg(any(windows, target_os = "linux"))]
     cover_chat_archive_migration_claim(&vault, claim.bytes(), |previous| {
         claim.authenticates(previous)
@@ -334,7 +334,7 @@ fn shared_history_migration_census_reads_all_targetless_originals_in_paid_turns(
     assert!(updated.authenticates(claim.bytes()));
     #[cfg(any(windows, target_os = "linux"))]
     {
-        let metapath = directory.path().join(CHAT_ARCHIVE_MIGRATION_CLAIM);
+        let metapath = source_directory.path().join(CHAT_ARCHIVE_MIGRATION_CLAIM);
         let stale_prefix = &claim.bytes()[..48];
         assert!(!updated.bytes().starts_with(stale_prefix));
         std::fs::write(&metapath, stale_prefix).unwrap();
