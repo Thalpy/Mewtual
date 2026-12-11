@@ -3,8 +3,9 @@
 ## Sending from the V2 desktop composer
 
 Pressing Enter displays the local text immediately with a provisional `~` and
-seals the exact message, reply target and retry token in the vault. The mark’s
-tooltip describes the local operation. The composer can accept the next press
+seals the exact message, reply target and retry token in the vault. After the
+checked local save receipt, a single `✓` identifies the saved preview. Peer
+delivery has its own indicators. The composer can accept the next press
 once the first draft has been sealed, while one native writer signs the messages
 in order. Only this mounted conversation displays a provisional row. A failed
 seal leaves the original draft editable. An ambiguous reply retires the
@@ -13,14 +14,36 @@ receipt identifies the real action, whose selected revision supplies its text,
 message controls and delivery tick.
 If a history read already owns the native operation, the open view starts the
 first send as soon as that read finishes. Earlier Creates in the same conversation
-keep their order. An uncertain reply, failed save or restart uses the regular
+keep their order. That first dispatch reuses the successful seal from this
+mount. An uncertain reply, failed save or restart uses the regular
 retry schedule with the original token.
 
-When a save adds exactly one Create to the open conversation’s loaded tail, the
-desktop reads the appended ordinal and selects its current revision. Earlier text
-stays visible. A previously pending tick is rechecked when its row comes into
-view. A gap, concurrent mutation or changed view uses the normal history read.
-The save receipt itself supplies no evidence of peer delivery.
+After saving one or more Creates at a loaded tail, the desktop verifies the
+intervening ordinal range against exact receipts in up to four eight-operation
+native pages, with a shared Busy retry limit. It appends the verified range and preserves earlier rows within
+the window limit. Known edits, deletions and joins retire any older selected
+revisions. Their checked selections supply the text and controls. A previously
+pending tick is rechecked when its row comes into view. An unproven range or
+changed view uses the normal history read.
+
+Opening the conversation reads one page of up to eight saved originals directly
+from the authenticated outbox tail. The newest Create gets an immediate
+selected-revision read when the send queue is idle. Other rows resolve their
+current revision as they enter the viewport. Earlier and later pages use the
+fixed end of the selected window and release the read lane between requests.
+When the loaded own history contains no Create candidate, the browser searches
+backward even if received or archived messages are visible. It pauses
+progressively between pages and stops when it finds a candidate, reaches
+ordinal zero or attempts 2,048 ordinal slots for the current snapshot in the
+mounted chat view. Recovered Creates still need a selected revision for display.
+It pauses while the window is hidden. Explicit navigation, visible selections
+and queued sends can take turns between these background reads.
+A standalone edit or deletion in the open conversation keeps that window and
+cursor. The same applies when retrying only edits or deletions. The desktop
+reselects the affected Creates. The checked revision supplies the updated
+body, and a confirmed empty selection hides the row.
+Received archive rows appear as their individual guarded reads succeed. The
+archive cursor advances only after the full batch is checked.
 
 ## Chat V2 connection bootstrap
 

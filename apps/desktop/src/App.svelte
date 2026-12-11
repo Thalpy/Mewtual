@@ -229,7 +229,7 @@
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
-  import { extendNativeCreateWindow, mergeNativeOriginalWindow, nativeInboxEntries, readNativeOriginalPage } from "./native-text-history";
+  import { mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, nativeInboxEntries, readNativeCreateExtension } from "./native-text-history";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
   } from "./window-close";
@@ -7717,7 +7717,10 @@
       createFinished: (intent, action) => {
         if (session !== uiStateLoadGeneration || uiSessionRetired) return;
         if (nativeWritingToken === intent.token) nativeWritingToken = null;
-        nativeChatPane?.finishEcho(intent.token, action);
+        if (!action) nativeChatPane?.finishEcho(intent.token, null);
+      },
+      createSaved: (intent, action) => {
+        if (current()) nativeChatPane?.finishEcho(intent.token, action);
       },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
@@ -7805,8 +7808,11 @@
   }
   async function retryNativeTextRequests(firstAttemptsOnly = false) {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
-    const session=uiStateLoadGeneration;nativeRetryGeneration=session;
-    let attempts = 0, saved: SavedCreateAtView | undefined;
+    const session = uiStateLoadGeneration, retryView = viewGeneration;
+    nativeRetryGeneration = session;
+    const saved: SavedCreateAtView[] = [];
+    let refreshHistory = false;
+    const changedOwnActions = new Set<string>();
     try {
       for(const intent of Object.values(nativeTextIntents)) {
         if(locked || session!==uiStateLoadGeneration || windowCloseInFlight || chatBackend!=="text-v2")return;
@@ -7814,9 +7820,16 @@
         if (firstAttemptsOnly && !freshNativeCreateReady(intent)) continue;
         // The prompt wake pays for one first attempt. Even a failed seal or
         // ambiguous invoke must fall back to the ordinary bounded retry timer.
-        nativeComposer.takeAttempt(intent.token);
-        attempts++;
+        const alreadySealed = nativeComposer.takeAttempt(intent.token);
         const view = viewGeneration;
+        if (intent.kind === "edit" || intent.kind === "delete") {
+          if (view === retryView && activeServerId === intent.server
+            && cur?.active === intent.channel && cur.context === intent.expectedContext) {
+            changedOwnActions.add(intent.messageId);
+          }
+        } else {
+          refreshHistory = true;
+        }
         try {
           if(intent.kind==="found") {
             // Only open a recovered first group while this original empty-view
@@ -7829,10 +7842,12 @@
           else {
             // Only the original press can retire its captured draft. An older
             // v4 vault may legitimately hold an independent draft with identical text.
-            const result = await nativeTextDriver(session, undefined, firstAttemptsOnly).retry(intent);
-            if (firstAttemptsOnly && intent.kind === "create" && result?.disposition === "saved-local") {
-              saved = { view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
-                action: result.action, ordinal: result.ordinal };
+            const driver = nativeTextDriver(session, undefined, firstAttemptsOnly);
+            const result = alreadySealed && intent.kind === "create"
+              ? await driver.dispatchSealedCreate(intent) : await driver.retry(intent);
+            if (intent.kind === "create" && result?.disposition === "saved-local") {
+              saved.push({ view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
+                action: result.action, ordinal: result.ordinal });
             }
           }
         }catch { /* Keep exact custody; a later scheduled retry reuses it. */ }
@@ -7840,15 +7855,21 @@
     }finally{
       if(nativeRetryGeneration===session){
         nativeRetryGeneration=null;
-        // Navigation during a write selects immediately but defers its read.
-        // Once this owner retires, read the CURRENT view, including on refusal.
-        if(!locked && session===uiStateLoadGeneration && cur?.backend==="text-v2")
-          await refreshNativeHistory(false, true, false, attempts === 1 ? saved : undefined);
+        if (!locked && session === uiStateLoadGeneration && cur?.backend === "text-v2") {
+          // Navigation defers its initial read while this writer is active.
+          // Mutation-only retries keep an open window and recheck its affected Creates.
+          if (refreshHistory || retryView !== viewGeneration || !nativeHistoryLoaded) {
+            await refreshNativeHistory(false, true, false, saved, retryView === viewGeneration ? changedOwnActions : undefined);
+          } else {
+            await refreshNativeOwnMessages(changedOwnActions, true);
+          }
+        }
       }
     }
   }
   type SavedCreateAtView = NativeHistoryTarget & { view: number; action: string; ordinal: string };
-  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false, saved: SavedCreateAtView | undefined = undefined) {
+  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false, saved: readonly SavedCreateAtView[] = [],
+    changedOwnActions: ReadonlySet<string> | undefined = undefined) {
     const selected=cur,server=activeServerId;
     if(selected?.backend!=="text-v2" || !selected.context || server===null || locked || !uiStateReady || nativeConversationRemoved(server, selected.context))return;
     // Reads and writes share native admission. The write owner always refreshes
@@ -7857,52 +7878,62 @@
     if(sending || busy || nativeRetryGeneration!==null)return;
     if(nativeHistoryLoading || nativeOwnLoading)return;
     const session=uiStateLoadGeneration,viewToken=viewGeneration,channel=selected.active,context=selected.context;
-    const tail = saved && saved.view === viewToken && saved.server === server && saved.channel === channel && saved.context === context
-      && nativeHistoryLoaded && !nativeHistoryError && nativeCursor?.next === saved.ordinal && nativeCursor.end === saved.ordinal
+    const receipts = saved.filter(item => item.view === viewToken && item.server === server && item.channel === channel && item.context === context);
+    const tail = receipts.length && nativeHistoryLoaded && !nativeHistoryError && nativeCursor && nativeCursor.next === nativeCursor.end
       ? { ...nativeCursor, items: nativeOriginals } : null;
-    // A single append preserves ownership of receipt reads on the previous rows.
+    // A verified append preserves ownership of receipt reads on the previous rows.
     // A replacement snapshot (including a failed append proof) supersedes them.
     let revision = tail ? nativeHistoryRevision : ++nativeHistoryRevision;
     const current=()=>!locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration && viewToken===viewGeneration && revision===nativeHistoryRevision && activeServerId===server && cur?.active===channel && cur?.context===context && !nativeConversationRemoved(server, context);
     nativeHistoryLoading=true;nativeHistoryError=null;
     const start = BigInt(nativeCursor?.start ?? "0");
     const cursor = earlier && nativeCursor
-      ? {next: String(start > 128n ? start - 128n : 0n), end: nativeCursor.end}
+      ? {next: String(start > NATIVE_ORIGINAL_PAGE_SIZE ? start - NATIVE_ORIGINAL_PAGE_SIZE : 0n), end: nativeCursor.end}
       : append ? nativeCursor : null;
     try {
+      // A multi-page refresh shares the same Busy budget as one ordinary read.
+      let busyRetries = retryBusy ? 9 : 0;
       const readPage = async (_command: string, args: Record<string, unknown>) => {
-        for (let attempt=0; current(); attempt++) {
+        while (current()) {
           try { return await invoke<unknown>("get_message_page",args); }
           catch (failure) {
-            const message = failure instanceof Error ? failure.message : failure;
-            if (!retryBusy || attempt >= 9 || message !== "Chat history is busy. Try again.") throw failure;
+            if (busyRetries === 0 || !isNativeHistoryBusy(failure)) throw failure;
+            busyRetries--;
             await new Promise<void>(resolve => setTimeout(resolve, 100));
           }
         }
         return null;
       };
       const target = {server,channel,context};
-      if (tail && saved) {
-        const delta = await readNativeOriginalPage(readPage, target, current, {next: tail.end, end: null});
-        if (!delta || !current()) return;
-        const window = extendNativeCreateWindow(tail, delta, saved);
-        if (window) {
-          installWindow(window, true, true);
-          await selectNativeOwnMessage(target, saved.action, current);
+      if (changedOwnActions?.size) invalidateNativeOwnMessages(target, changedOwnActions);
+      if (tail) {
+        const extension = await readNativeCreateExtension(readPage, target, current, tail, receipts, mutations => {
+          // Keep exact current selections readable. An older selection loses
+          // its text and edit controls before the next native read.
+          const invalidated = [...mutations].filter(([action, revision]) => nativeOwnMessages[action]?.item?.revision !== revision)
+            .map(([action]) => action);
+          if (invalidated.length) invalidateNativeOwnMessages(target, invalidated);
+        });
+        if (!current()) return;
+        if (extension) {
+          installWindow(extension.window, true, true);
+          await selectNativeOwnMessage(target, extension.latest, current);
           return;
         }
         revision = ++nativeHistoryRevision;
       }
-      const result = await readNativeOriginals(readPage, target, current, cursor, !cursor);
+      const result = await readNativeOriginals(readPage, target, current, cursor);
       if(!result || !current())return;
       const previous = (append || earlier) && nativeCursor ? {...nativeCursor, items: nativeOriginals} : null;
       installWindow(mergeNativeOriginalWindow(previous, result, earlier), previous !== null);
-      const recent = result.items.filter(row => row.body.kind === "create").slice(-8).reverse();
-      for (const row of recent) {
-        if (!current() || Object.values(nativeTextIntents).some(freshNativeCreateReady)) break;
-        await selectNativeOwnMessage(target, row.action, current);
+      // The viewport selects the other originals as they become visible.
+      // A pending first send gets the next turn after the page.
+      const newest = result.items.findLast(row => row.body.kind === "create");
+      if (newest && !cursor && !Object.values(nativeTextIntents).some(freshNativeCreateReady)) {
+        await selectNativeOwnMessage(target, newest.action, current);
       }
     }catch(failure){if(current()){
+      if (!retryBusy && isNativeHistoryBusy(failure)) return;
       nativeFailedDirection = earlier ? "earlier" : append ? "forward" : "latest";
       if (!isNativeHistoryBusy(failure)) nativeChatPane?.reconcileEchoWindow([]);
       nativeHistoryError="Saved messages could not be loaded. Try again.";nativeChatDiagnostic=errorText(failure).slice(0,512);
@@ -7929,8 +7960,21 @@
     }
   }
 
+  function nativeOwnSelectionKey(target: NativeHistoryTarget, action: string) {
+    return JSON.stringify([target.server, target.channel, target.context, action]);
+  }
+
+  function invalidateNativeOwnMessages(target: NativeHistoryTarget, actions: Iterable<string>) {
+    const next = { ...nativeOwnMessages };
+    for (const action of actions) {
+      delete next[action];
+      nativeOwnSelections.delete(nativeOwnSelectionKey(target, action));
+    }
+    nativeOwnMessages = next;
+  }
+
   async function selectNativeOwnMessage(target: NativeHistoryTarget, action: string, current: () => boolean, refreshTick = false) {
-    const key = JSON.stringify([target.server, target.channel, target.context, action]);
+    const key = nativeOwnSelectionKey(target, action);
     // A receipt or page read already selecting this action has priority over a
     // speculative viewport poll. A retired generation must never block its replacement.
     if (refreshTick && nativeOwnSelections.get(key)?.current()) return;
@@ -7960,19 +8004,36 @@
     return refreshNativeHistory(nativeFailedDirection === "forward", true, nativeFailedDirection === "earlier");
   }
 
-  async function refreshNativeOwnMessage(action: string) {
+  function refreshNativeOwnMessage(action: string) {
+    return refreshNativeOwnMessages(new Set([action]));
+  }
+
+  async function refreshNativeOwnMessages(actions: ReadonlySet<string>, afterMutation = false) {
     const selected = cur, server = activeServerId;
     if (server === null || selected?.backend !== "text-v2" || !selected.context || locked || !uiStateReady
       || uiSessionRetired || windowCloseInFlight || busy || sending || nativeHistoryLoading
-      || nativeOwnLoading || nativeRetryGeneration !== null || !nativeOriginals.some(row => row.action === action && row.body.kind === "create")) return;
+      || nativeOwnLoading || nativeRetryGeneration !== null || nativeConversationRemoved(server, selected.context)) return;
+    const loadedActions = nativeOriginals.filter(row => row.body.kind === "create" && actions.has(row.action))
+      .map(row => row.action);
+    if (!loadedActions.length) return;
     const { active: channel, context } = selected;
+    const target = { server, channel, context };
     const session = uiStateLoadGeneration, view = viewGeneration, revision = nativeHistoryRevision;
     const current = () => !locked && !uiSessionRetired && !windowCloseInFlight && uiStateReady
       && session === uiStateLoadGeneration && view === viewGeneration && revision === nativeHistoryRevision
-      && activeServerId === server && cur?.active === channel && cur.context === context;
+      && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel && cur.context === context
+      && !nativeConversationRemoved(server, context);
     nativeOwnLoading = true;
     try {
-      await selectNativeOwnMessage({ server, channel, context }, action, current, true);
+      if (afterMutation) {
+        // Keep every Create as a row anchor. Retire all projections and older
+        // reads before awaiting any selection, even after an uncertain reply.
+        invalidateNativeOwnMessages(target, loadedActions);
+      }
+      for (const action of loadedActions) {
+        if (!current()) break;
+        await selectNativeOwnMessage(target, action, current, !afterMutation);
+      }
     } finally {
       if (revision === nativeHistoryRevision) nativeOwnLoading = false;
     }
@@ -7983,7 +8044,7 @@
     if (server === null || selected?.backend !== "text-v2" || !selected.context || locked || !uiStateReady
       || uiSessionRetired || windowCloseInFlight || busy || sending || nativeHistoryLoading || nativeOwnLoading
       || nativeConversationRemoved(server, selected.context) || nativeRetryGeneration !== null || nativeOwnMessages[action]?.item?.revision !== revision) return;
-    const session = uiStateLoadGeneration, view = viewGeneration, operation = ++pendingSendNonce;
+    const session = uiStateLoadGeneration, view = viewGeneration, history = nativeHistoryRevision, operation = ++pendingSendNonce;
     const target = { server, channel: selected.active, expectedContext: selected.context, messageId: action, expectedRevision: revision };
     const data = text === null ? { ...target, kind: "delete" as const } : { ...target, kind: "edit" as const, text };
     sending = true;
@@ -8000,7 +8061,13 @@
     } finally {
       if (pendingSendNonce === operation) {
         sending = false;
-        if (!locked && session === uiStateLoadGeneration) await refreshNativeHistory();
+        if (!locked && session === uiStateLoadGeneration) {
+          if (view !== viewGeneration || activeServerId !== server || cur?.active !== target.channel || cur.context !== target.expectedContext) {
+            await refreshNativeHistory();
+          } else if (history === nativeHistoryRevision) {
+            await refreshNativeOwnMessages(new Set([action]), true);
+          }
+        }
       }
     }
   }
@@ -8184,7 +8251,22 @@
       };
       const target = { server, channel, context };
       const page = !base || previous.more
-        ? await readNativeReceivedArchive(invokePage, target, current, previous.after)
+        ? await readNativeReceivedArchive(invokePage, target, current, previous.after, (action, item) => {
+          const visible = nativeArchive;
+          if (!current() || !visible || changed.has(action)) return;
+          // Each body has cleared its native publication guard. Publish it
+          // now and retire any older live result for the same action. The
+          // page cursor advances only after the full bounded page settles.
+          nativeReceivedReads.delete(action);
+          if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
+            nativeReceived = updateNativeReceived(nativeReceived, action, null);
+          }
+          nativeArchive = {
+            ...visible,
+            items: updateNativeReceived(visible.items, action, item),
+            reviewed: updateNativeReceived(visible.reviewed, action, null),
+          };
+        })
         : null;
       if (!current()) return;
       let reviewed: Awaited<ReturnType<typeof readNativeReviewedArchive>> = null;
@@ -8277,7 +8359,7 @@
         // write will finish this view. A newly selected view still needs its read.
         const sameView = view === viewGeneration && server === activeServerId && channel === cur?.active && context === cur?.context;
         if (!locked && session === uiStateLoadGeneration && (!queued || !sameView))
-          await refreshNativeHistory(false, true, false, saved);
+          await refreshNativeHistory(false, true, false, saved ? [saved] : []);
       }
     }
   }
@@ -30703,8 +30785,9 @@
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
               pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
-              readEarlier={async () => {
-                if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, true, true);
+              documentVisible={documentVisible}
+              readEarlier={async (background = false) => {
+                if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, !background, true);
                 else if (archive?.truncated) requestNativeArchive();
               }}
               retryFailed={retryFailedNativeHistory}
@@ -30713,7 +30796,7 @@
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
               {archive} readArchive={refreshNativeArchive}
-              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
+              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal!==null || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />
           {/key}

@@ -18,7 +18,7 @@ export class NativeComposer {
     this.firstAttempts.clear();
   }
   deferFirst(token: string) { this.firstAttempts.add(token); }
-  takeAttempt(token: string) { this.firstAttempts.delete(token); }
+  takeAttempt(token: string) { return this.firstAttempts.delete(token); }
   readyFirst(intent: NativeTextCreateIntent, intents: NativeTextIntents) {
     return this.firstAttempts.has(intent.token) && !earlierCreatePending(intents, intent);
   }

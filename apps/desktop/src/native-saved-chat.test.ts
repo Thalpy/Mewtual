@@ -1,9 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mount,unmount,flushSync } from "svelte";
+import { mount,unmount,flushSync,tick } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import type { NativeOriginal, NativeOwnMessage } from "./native-text-history.ts";
+import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history.ts";
 const w=window as Window & typeof globalThis;
 Object.assign(globalThis,{HTMLMediaElement:w.HTMLMediaElement,HTMLInputElement:w.HTMLInputElement,HTMLTextAreaElement:w.HTMLTextAreaElement,Event:w.Event});
 test("native local history renders absence only after a complete successful empty read",async()=>{
@@ -15,6 +15,46 @@ test("native local history renders absence only after a complete successful empt
   if(state.failure)assert.match(target.textContent??"",/Couldn’t load your messages/);
   await unmount(app);target.remove();
  }
+});
+
+test("an edit-only tail searches more than sixteen earlier pages without hiding the Create", async () => {
+  const target = document.createElement("div");
+  const create: NativeOriginal = {
+    ordinal: "0", action: "10".repeat(32), signer: "20".repeat(32), channel: "1",
+    presented_ms: "1", status: "submitted", body: { kind: "create", text: "Original", reply_to: null },
+  };
+  const rows = [{ ...create, ordinal: "145", action: "30".repeat(32),
+    body: { kind: "edit", create: create.action, text: "Edited" } } satisfies NativeOriginal];
+  const cursor = writable(144);
+  const start = fromStore(cursor);
+  const requested: number[] = [];
+  let found!: () => void;
+  const reachedCreate = new Promise<void>(resolve => { found = resolve; });
+  const app = mount(NativeSavedChat, { target, props: {
+    get rows() { return start.current === 0 ? [create, ...rows] : rows; },
+    get ownStart() { return String(start.current); },
+    ownEnd: "152",
+    own: { [create.action]: { scanning: false, item: { revision: rows[0].action, text: "Selected earlier message", status: "submitted" } } },
+    loading: false, loaded: true, failure: null, more: false, earlier: true, text: "", busy: false,
+    send() {}, refresh() {}, loadMore() {}, change() {},
+    readEarlier() {
+      requested.push(start.current);
+      const next = start.current - 8;
+      cursor.set(next);
+      if (next === 0) found();
+    },
+  } });
+  const timeout = AbortSignal.timeout(5000);
+  try {
+    await Promise.race([reachedCreate, new Promise<void>((_, reject) => {
+      timeout.addEventListener("abort", () => reject(timeout.reason), { once: true });
+    })]);
+    flushSync();
+    assert.equal(requested.length, 18);
+    assert.match(target.textContent ?? "", /Selected earlier message/);
+  } finally {
+    await unmount(app);
+  }
 });
 
 test("native chat displays an authenticated live projection with provisional status", async () => {
@@ -331,9 +371,16 @@ test("a queued scroll from the detached timeline cannot start a history read", a
 test("an upward scroll at the history edge loads the preceding window once per gesture", async t => {
   t.mock.timers.enable({apis:["setTimeout"]});
   const target = document.createElement("div");
+  const own: NativeOriginal = {
+    ordinal: "120", action: "74".repeat(32), signer: "75".repeat(32), channel: "1", presented_ms: "1",
+    status: "submitted", body: { kind: "create", text: "Local message", reply_to: null },
+  };
+  const peerAction = "73".repeat(32);
   let reads = 0;
   const app = mount(NativeSavedChat, {target, props: {
-    rows: [], received: [{action:"73".repeat(32), text:"Here", certainty:"proven"}],
+    // An already anchored local message isolates explicit scroll paging from sparse recovery.
+    rows: [own], own: { [own.action]: { scanning: false, item: { revision: own.action, text: "Local message", status: "submitted" } } },
+    received: [{action:peerAction, text:"Here", certainty:"proven"}],
     earlier:true, ownStart:"120", ownEnd:"240", loaded:true, loading:false, failure:null,
     more:false, busy:false, text:"", readEarlier(){reads++;}, refresh(){}, change(){}, send(){}, loadMore(){}, reply(){},
   }});
@@ -341,7 +388,7 @@ test("an upward scroll at the history edge loads the preceding window once per g
   const list = target.querySelector("ul")!;
   list.scrollTop = 150;
   list.dispatchEvent(new Event("scroll"));
-  target.querySelector('button[aria-label="Reply"]')!.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles:true}));
+  target.querySelector(`#native-message-${peerAction} button[aria-label="Reply"]`)!.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles:true}));
   list.scrollTop = 0;
   list.dispatchEvent(new Event("scroll"));
   flushSync();
@@ -424,6 +471,121 @@ test("an edit-only tail searches backward automatically without cycling forward"
   flushSync(); t.mock.timers.tick(160); await Promise.resolve(); flushSync();
   assert.equal(forwards,1);
   await unmount(app);
+});
+
+for (const peerTiming of ["is already visible", "appears from archive during the sparse timer"] as const) {
+  test(`an edit-only own tail recovers its selected message when a peer row ${peerTiming}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const target = document.createElement("div");
+    const create: NativeOriginal = {
+      ordinal: "0", action: "81".repeat(32), signer: "82".repeat(32), channel: "1", presented_ms: "1",
+      status: "submitted", body: { kind: "create", text: "Unselected original", reply_to: null },
+    };
+    const edits: NativeOriginal[] = Array.from({ length: 8 }, (_, index) => ({
+      ...create, action: (90 + index).toString(16).repeat(32), ordinal: String(index + 1),
+      body: { kind: "edit", create: create.action, text: "Unselected edit" },
+    }));
+    const peer: NativeReceived = { action: "b0".repeat(32), text: "Verified peer message", certainty: "proven" };
+    const start = writable("1"), projection = writable<Record<string, NativeOwnMessage>>({});
+    const archive = writable<NativeReceived[]>([]);
+    const cursor = fromStore(start), own = fromStore(projection), archived = fromStore(archive);
+    const reads: boolean[] = [], selections: string[] = [];
+    const app = mount(NativeSavedChat, { target, props: {
+      get rows() { return cursor.current === "0" ? [create, ...edits] : edits; },
+      get ownStart() { return cursor.current; }, ownEnd: "9",
+      get earlier() { return cursor.current !== "0"; },
+      get own() { return own.current; },
+      received: peerTiming === "is already visible" ? [peer] : [],
+      get archive() { return { items: archived.current, note: null, loading: false, more: false }; },
+      loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+      send() {}, refresh() {}, loadMore() {}, change() {},
+      readEarlier(background = false) { reads.push(background); start.set("0"); },
+      readOwn(action) { selections.push(action); },
+    } });
+    const advance = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      await tick(); await tick(); flushSync();
+    };
+    try {
+      flushSync();
+      await advance(15);
+      assert.deepEqual(reads, []);
+      if (peerTiming !== "is already visible") {
+        assert.doesNotMatch(target.textContent ?? "", /Verified peer message/);
+        archive.set([peer]); flushSync();
+      }
+      assert.match(target.textContent ?? "", /Verified peer message/);
+      await advance(peerTiming === "is already visible" ? 1 : 16);
+      assert.deepEqual(reads, [true]);
+      assert.match(target.textContent ?? "", /Loading message…/);
+      assert.doesNotMatch(target.textContent ?? "", /Unselected (original|edit)/);
+      await advance(160);
+      assert.deepEqual(selections, [create.action]);
+      projection.set({ [create.action]: { scanning: false, item: {
+        revision: edits[7].action, text: "Selected edited message", status: "submitted",
+      } } });
+      flushSync();
+      assert.equal(target.querySelector(".own-message .text")?.textContent, "Selected edited message");
+      assert.match(target.textContent ?? "", /Verified peer message/);
+      assert.doesNotMatch(target.textContent ?? "", /Unselected (original|edit)/);
+      await advance(120_000);
+      assert.deepEqual(reads, [true], "ordinal zero ends automatic earlier reads");
+    } finally { await unmount(app); }
+  });
+}
+
+test("a 2,048-operation sparse search yields to interactive work and stops at its snapshot budget", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const state = writable({ start: 4096, visible: true, busy: false });
+  const selected = fromStore(state);
+  const reads: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get ownStart() { return String(selected.current.start); }, ownEnd: "4104",
+    get documentVisible() { return selected.current.visible; }, get busy() { return selected.current.busy; },
+    earlier: true, loaded: true, loading: false, failure: null, more: false, text: "",
+    send() {}, change() {}, refresh() {}, loadMore() {},
+    readEarlier(background = false) {
+      reads.push(background);
+      state.update(view => ({ ...view, start: view.start - 8 }));
+    },
+  } });
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await tick(); await tick(); flushSync();
+  };
+  try {
+    flushSync();
+    await advance(15);
+    assert.deepEqual(reads, [], "a sparse page never schedules at zero delay");
+    await advance(1);
+    assert.deepEqual(reads, [true]);
+    state.update(view => ({ ...view, visible: false })); flushSync();
+    await advance(60_000);
+    assert.deepEqual(reads, [true], "a hidden window pauses the already scheduled scan");
+    state.update(view => ({ ...view, visible: true, busy: true })); flushSync();
+    await advance(1_000);
+    assert.deepEqual(reads, [true], "a foreground operation has the next turn");
+    state.update(view => ({ ...view, busy: false })); flushSync();
+    [...target.querySelectorAll("button")].find(button => button.textContent === "Earlier messages")!.click();
+    flushSync();
+    await advance(159);
+    assert.deepEqual(reads, [true]);
+    await advance(1);
+    assert.deepEqual(reads, [true, false], "an explicit earlier request replaces the scheduled background turn");
+
+    for (let turn = 0; turn < 3; turn++) await advance(16);
+    assert.equal(reads.length, 5);
+    await advance(49);
+    assert.equal(reads.length, 5, "a long traversal backs off across advancing pages");
+    await advance(1);
+    for (let turn = 5; turn < 256; turn++) await advance(200);
+    assert.equal(reads.filter(Boolean).length, 256);
+    assert.equal(selected.current.start, 2040);
+    window.dispatchEvent(new Event("focus")); flushSync();
+    await advance(120_000);
+    assert.equal(reads.length, 257, "focus and quiet retries cannot replenish the same snapshot");
+  } finally { await unmount(app); }
 });
 
 test("own message controls use the selected revision and hide original and deleted bodies", async () => {
@@ -511,11 +673,15 @@ test("a mounted press shows an immediate provisional echo, preserves spoilers an
   const echoRows=()=>[...target.querySelectorAll(".outgoing-echo")];
   assert.equal(echoRows().length,2);
   assert.equal(echoRows()[0].querySelector(".dtick")?.textContent,"~");
+  assert.equal(echoRows()[0].querySelector(".dtick")?.getAttribute("aria-label"), "Saving on this device…");
   assert.match(echoRows()[0].textContent??"",/Hidden text/);
   assert.doesNotMatch(echoRows()[0].textContent??"",/hidden words/);
   assert.equal(echoRows()[0].querySelector("img,button,a,[data-native-file]"),null);
   assert.doesNotMatch(target.textContent??"",/No messages on this device/);
   app.finishEcho(tokens[0],action); data.set({rows:[first],own:{}}); flushSync();
+  assert.equal(echoRows()[0].querySelector(".dtick")?.textContent, "✓");
+  assert.equal(echoRows()[0].querySelector(".dtick")?.getAttribute("aria-label"), "Saved on this device. Loading the message.");
+  assert.equal(echoRows()[1].querySelector(".dtick")?.textContent, "~");
   assert.equal(target.querySelectorAll(".own-message").length,2,"an unresolved selected row never duplicates its echo");
   app.reconcileEchoWindow([first]);
   data.set({rows:[first],own:{[action]:{scanning:true,item:null}}}); flushSync();

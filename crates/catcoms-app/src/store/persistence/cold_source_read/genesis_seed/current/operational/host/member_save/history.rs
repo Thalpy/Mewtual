@@ -89,6 +89,10 @@ fn prepare_history(
             return Err(V2MemberSaveRefusal::Stale);
         }
     }
+    if matches!(read, MemberHistoryRead::Latest { maximum } if !(1..=MEMBER_HISTORY_MAX_ITEMS).contains(&maximum))
+    {
+        return Err(V2MemberSaveRefusal::Stale);
+    }
     let store = layout
         .checked_store()
         .map_err(|_| V2MemberSaveRefusal::Unavailable)?;
@@ -166,6 +170,7 @@ fn prepare_history(
             end,
             maximum,
         } => owner.history_page(&key, start, end, maximum, payment),
+        MemberHistoryRead::Latest { maximum } => owner.history_tail(&key, maximum, payment),
         MemberHistoryRead::OwnRevision { channel, target } => {
             owner.own_revision_page(&key, channel, target, payment, || !negative.is_cancelled())
         }

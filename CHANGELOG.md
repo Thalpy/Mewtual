@@ -4,6 +4,12 @@ All notable changes to Mewtual are documented here.
 
 ## [Unreleased]
 
+## [0.3.0-alpha.24] - 2026-12-10
+
+- Opening Chat V2 loads the newest local page first. Scroll back for older messages. Saved incoming messages appear as they finish verification.
+- Enter shows a provisional message immediately. A checked local receipt confirms it while retry cleanup finishes. Messages queued behind a read reuse their sealed retry request on the first dispatch.
+- Updated the bundled Rust JSON parser to the patched version.
+
 ## [0.3.0-alpha.23] - 2026-12-07
 
 - **Founder went AFK?** Group members can find each other on the same LAN and reconnect after a restart. Online, a connected member can introduce a peer with a verified, reachable public address.

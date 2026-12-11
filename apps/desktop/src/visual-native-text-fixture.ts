@@ -414,7 +414,8 @@ export function createVisualNativeTextFixture(empty = false, joined = false, dep
           return result({ backend: "text-v2", scope: "received-archive", item: item && presentation && (args.presentation === true || args.presentation === "signed-reply")
             ? { ...item, presentation } : item });
         }
-        const start = Number(args.start), end = args.endExclusive === null ? rows.length : Number(args.endExclusive);
+        const end = args.latest === true || args.endExclusive === null ? rows.length : Number(args.endExclusive);
+        const start = args.latest === true ? Math.max(0, end - Number(args.limit)) : Number(args.start);
         const next = Math.min(end, start + Number(args.limit));
         return result(structuredClone({ backend: "text-v2", scope: "own-saved-originals", next: String(next), end_exclusive: String(end), items: rows.slice(start, next) }));
       }

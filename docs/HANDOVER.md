@@ -19,6 +19,20 @@ to display the new records. A damaged media bank does not hold up other profiles
 A verified peer copy can repair it, and a solo member can save a replacement
 using the previous revision number retained in the authenticated directory.
 
+## Alpha 24 Chat V2 conversation responsiveness
+
+The preview opens recent local history with one bounded tail request and
+selects older revisions as the reader scrolls. Received archive bodies appear
+one by one as their existing native publication checks complete. Ordered
+sending reuses the first successful continuity seal for a queued press and
+shows its exact local save receipt while retry cleanup completes. Durable
+history and retry recovery use the existing vault. The change reduces serial
+UI work. Device and disk latency still depend on the vault and workload.
+After an edit or a batch of saves, the app retains the loaded history when
+bounded native pages verify the intervening ordinals and exact Create receipts.
+Long sparse searches yield between pages and pause while the window is hidden.
+The provisional row shows a single local check mark after the saved receipt.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange

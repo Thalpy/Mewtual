@@ -490,6 +490,11 @@ the format never grants signing authority. Paired validation is in progress.
 Native `get_message_page` now has a distinct own-saved-originals response. Its
 u64 cursors are decimal strings; channel filtering never changes the underlying
 context-wide continuation. Actual installed-object checks gate final replies.
+The `latest: true` request carries only server, channel, expectedContext and
+limit alongside that flag. It serves the final 1–8 ordinals at the selected
+end through the same response contract. Range reads carry the existing
+exclusive end to page backward or forward. Own-original bodies still need a
+selected-revision read for display.
 [Contract and pending validation](communication-recovery/CHAT-V2-NATIVE-HISTORY.md).
 
 The disabled native founder route takes a stable 32-byte request ID; plain send

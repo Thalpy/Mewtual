@@ -77,6 +77,9 @@ enum OwnRead {
         end: Option<u64>,
         maximum: usize,
     },
+    Latest {
+        maximum: usize,
+    },
     Revision(ActionId),
 }
 #[derive(Clone, Copy)]
@@ -120,6 +123,7 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
                     | "expectedContext"
                     | "start"
                     | "endExclusive"
+                    | "latest"
                     | "limit"
                     | "ownAction"
                     | "receivedAction"
@@ -220,6 +224,21 @@ fn parse(payload: &InvokeBody) -> Result<Read, &'static str> {
             .map(|n| n as usize)
             .ok_or("Invalid history page size.")
     };
+    if let Some(latest) = object.get("latest") {
+        // Tail and range are disjoint. The ordinary page output keeps the
+        // selected end so callers can use it for exact backward navigation.
+        if latest.as_bool() != Some(true) || object.len() != 5 || presentation != Presentation::None
+        {
+            return Err("Invalid latest history request.");
+        }
+        return Ok(Read {
+            server,
+            channel,
+            context,
+            request: ReadRequest::Own(OwnRead::Latest { maximum: limit()? }),
+            presentation,
+        });
+    }
     if let Some(after) = object.get("heldAfter") {
         if object.len() != 5 {
             return Err("Invalid held-post request.");
@@ -1038,6 +1057,13 @@ impl Work {
                 &self.scope,
                 &mut OsCryptoRng,
             ),
+            (Preparation::Founder(original), OwnRead::Latest { maximum }) => original
+                .finish()
+                .map_err(|_| STALE)?
+                .prepare_member_history_tail(maximum, &self.scope),
+            (Preparation::Joined(original, row), OwnRead::Latest { maximum }) => {
+                original.prepare_member_history_tail(&row, maximum, &self.scope, &mut OsCryptoRng)
+            }
             (Preparation::Founder(original), OwnRead::Revision(target)) => original
                 .finish()
                 .map_err(|_| STALE)?
@@ -1053,8 +1079,11 @@ impl Work {
         };
         // Consuming the Root job restores its runtime before any native await.
         let (page, body, local) = match self.read {
-            OwnRead::Originals { .. } => {
-                let page = page.map_err(|_| "Chat history could not be read. Try again.")?;
+            OwnRead::Originals { .. } | OwnRead::Latest { .. } => {
+                let page = page.map_err(|failure| match failure {
+                    V2MemberSaveRefusal::Busy => BUSY,
+                    _ => "Chat history could not be read. Try again.",
+                })?;
                 let body = serialize_page(&page, self.channel, SERIALIZED_LIMIT)?;
                 (Some(page), body, None)
             }
@@ -1425,6 +1454,28 @@ const _: () =
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn latest_history_request_is_bounded_and_disjoint_from_cursor_reads() {
+        let exact = serde_json::json!({
+            "server": 7, "channel": "9", "expectedContext": "03".repeat(32),
+            "latest": true, "limit": 8
+        });
+        assert!(matches!(
+            parse(&InvokeBody::Json(exact.clone())).unwrap().request,
+            ReadRequest::Own(OwnRead::Latest { maximum: 8 })
+        ));
+        for (field, value) in [
+            ("limit", serde_json::json!(9)),
+            ("latest", serde_json::json!(false)),
+            ("start", serde_json::json!("0")),
+            ("presentation", serde_json::json!(true)),
+        ] {
+            let mut ambiguous = exact.clone();
+            ambiguous[field] = value;
+            assert!(parse(&InvokeBody::Json(ambiguous)).is_err());
+        }
+    }
     #[test]
     fn presentation_is_opt_in_and_only_leaves_a_visible_projection() {
         let id = ActionId::from_bytes([7; 32]);

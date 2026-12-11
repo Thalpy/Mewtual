@@ -1580,6 +1580,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         )
     }
 
+    /// Read the latest bounded page from the same mounted history as a range read.
+    pub fn prepare_member_history_tail(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        maximum: usize,
+        negative: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<NativeTextMemberHistoryPage, V2MemberSaveRefusal> {
+        self.prepare_history(
+            selection,
+            MemberHistoryRead::Latest { maximum },
+            negative,
+            rng,
+        )
+    }
+
     pub fn prepare_own_message_revision(
         self,
         selection: &NativeTextJoinedRowSelection,
