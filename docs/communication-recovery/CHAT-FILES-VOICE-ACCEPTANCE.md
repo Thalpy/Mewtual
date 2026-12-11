@@ -14,13 +14,15 @@ the original deadlines. It measures catalogue work across build profiles.
 · [Recorded measurement](https://github.com/Thalpy/Mewtual/commit/0dcbe9238400c22bb9fc2b286e52e673f4ddc67a).
 
 At `ac9b6a52`, the optimized 50-member job passed on Linux and failed on
-Windows. The separate Linux catch-up cost test reported 505.41 seconds.
-It restored a provider with 10,000 operations, transferred and admitted
-one missing operation, and checked matching dependency frontiers. That
-run measures exact catch-up against the provider's saved history. The
-received-archive quota needs its own workload.
+Windows. The separate Linux `EncryptedDoc`/Automerge catch-up test took
+505.41 seconds end to end, including creation of 10,000 operations and
+ingestion of 9,999 at the requester. After restoring the provider snapshot,
+the test transferred and admitted one missing operation and verified matching
+dependency frontiers. Native Chat V2/RangesV2 latency and archive capacity
+need their own measurements, with setup, reopen and transfer timed separately.
 [Optimized 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46734380984)
-· [Catch-up cost run](https://github.com/Thalpy/Mewtual/actions/runs/46735037562).
+· [Catch-up fixture](https://github.com/Thalpy/Mewtual/blob/ac9b6a52c52047792400cfae7fb79358aa577cff/crates/catcoms-replication/tests/catchup_cost.rs#L33-L81)
+· [Catch-up cost job](https://github.com/Thalpy/Mewtual/actions/runs/46735037562/job/142956488225).
 
 At `fccbb2df`, Windows and Linux passed the focused default rollback and
 mixed-version TCP checks and the fresh RangesV2 predecessor check. Reuse

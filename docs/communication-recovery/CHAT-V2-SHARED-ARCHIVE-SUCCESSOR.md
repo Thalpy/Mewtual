@@ -26,16 +26,14 @@ it. The shipping desktop still selects ID8. Keep the current 2,048-record and
 256 MiB limits through the first RangesV2 rollout so storage selection and
 capacity changes can be verified independently.
 
-1. **Wire the fresh native path.** Connect desktop bootstrap and cold reopen to
-   the existing `retry_with_indexed_ranges` declaration and
-   `open_for_ranges_native_startup` profile. Select the format from authenticated
-   vault state and admit the row only after the declaration or recovery finishes.
-   Keep the shared ID8 descriptor and marker that the current review and JOIN
-   proofs bind. Verify founder operation, first and later Join, review receipt
-   readback, member removal and same-device rejoin on the chosen default before
-   exposing it to users. The explicit registered first-admission path has
-   coverage today. Installed A2 needs matching RangesV2 admission and recovery
-   before this is the general default.
+1. **Wire the fresh native path.** Use `retry_with_indexed_ranges` for a fresh
+   declaration and `open_for_ranges_native_startup` for supported plain range
+   recovery. Use `open_for_ranges_review_native_startup` for registered A1
+   ordinary ID12 enrollment and recovery. Dispatch from authenticated vault
+   state and admit the row only after its declaration or recovery finishes.
+   Retain the shared ID8 descriptor and marker that the review and JOIN proofs
+   bind. Complete founder review and installed A2 admission and recovery before
+   selecting RangesV2 as the general default.
 
 2. **Design an explicit alpha chat reset.** Show the user which test groups and
    local chat history the reset will discard, including drafts and retries for
@@ -57,15 +55,10 @@ capacity changes can be verified independently.
    new conversation. Test a peer that reconnects with the old archive, pending
    sends and cached offers, and verify the new conversation remains independent.
 
-4. **Prove ordinary use and restart recovery.** Exercise the new default on
-   Windows and Linux, including a packaged desktop smoke test. Verify signed
-   send and receive, history and paging after cold reopen, Edit and Delete
-   selection, offline sync, membership, rejoin and authorized archive reads.
-   Exercise interruption at the declaration and reset boundaries and use the
-   existing archive WAL crash and predecessor refusal checks. Check that unrelated
-   vault data survives and that an older reader refuses the new storage before
-   writes. Reuse the `archive-ranges`, `ranges-archive-predecessor`,
-   `linked-rejoin-predecessor` and native membership lanes for these boundaries.
+4. **Prove ordinary use and restart recovery.** Follow the
+   [fresh default checklist](#fresh-default-at-current-limits) on Windows and
+   Linux. Reuse the `archive-ranges`, `ranges-archive-predecessor`,
+   `linked-rejoin-predecessor` and native membership lanes.
 
 5. **Raise capacity in a separate increment.** Set candidate record and byte
    budgets from measurements. Rework the explicit tree-height, paid workspace,
@@ -74,7 +67,8 @@ capacity changes can be verified independently.
    reopen, and target and Admission queries. Measure disk, memory, lookup and
    catch-up costs with concurrent sends on Windows and Linux. Reuse the 20- and
    50-member TCP fixtures and the deferred catch-up test as complementary
-   workloads. Treat their historical measurements as baselines for comparison.
+   workloads. Report setup, reopen and transfer timings separately. Use the
+   historical observations as context for choosing and comparing workloads.
    See the [acceptance evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#historical-scale-and-recovery-observations).
 
 Keep the shipping and new archive paths explicit until the fresh profile passes
@@ -208,7 +202,7 @@ indexed engine and seed cases. These include real mounted Store pages and
 unit tests for two-offer lifetime and cancellation. Focused append and
 delayed-reply cases now exercise the relay cursor over the real archive
 engine. Target and Admission indexes and native multi-peer acceptance remain
-necessary before raising the archive limit or selecting this backing by default.
+requirements for the fresh default at the current limits.
 
 A three-vault TCP fixture passed on Windows in 185 seconds. It selects ID13
 on the third vault
@@ -337,9 +331,10 @@ ID8 and ActionV1 controls. Both predecessor openers must refuse the
 RangesV2 claim, synced declaration Stage, selected archive, and ordinary
 JOIN Stage without changing any fixture names, bytes, or file identities.
 The current reader must then recover each original fixture, including the
-same selected Stage files and the exact saved original. Hosted results for
-this lane, long-target replay, removed-review paging, and higher-quota
-acceptance remain required before default selection.
+same selected Stage files and the exact saved original. The fresh default
+requires hosted predecessor acceptance, long-target replay and removed-review
+paging at the current limits. Higher-quota acceptance belongs to the later
+capacity increment.
 
 Ordinary exact lookup, selection and audit must use the same verified
 custody after the migration. Preserve the strict read and the narrower
@@ -367,25 +362,40 @@ or reopened review bodies remain in the founder's local journal.
 
 ## Required evidence
 
-- Write and cold-reopen more than 2,048 small signed operations across
-  authors. Verify every exact original, including superseded edits and
-  deleted Creates, remains available to the authorized audit. Compare
-  ordinary results against Core across deep chains and concurrent edits.
-- Exercise quota and payment refusal before the first write, every
-  irreversible migration and index cut, exact retry, forged or missing
-  locator and bundle, vault/channel separation, stale target publication
-  and an unrelated WAL. Retain old evidence on every failure.
-- Use a real predecessor executable against fixtures with and without the
-  successor. Reopen applicable fixtures with staged and installed rejoin
-  evidence to prove the first migration leaves the original frame intact.
+### Fresh default at current limits
+
+- Exercise the actual Windows and Linux desktop startup dispatcher, including
+  packaged smoke tests. Verify signed send and receive, paging, offline sync,
+  Edit and Delete selection, authorized audit and removed-review paging.
+- Exercise founder operation, first and later Join, member removal and
+  installed A2 rejoin. Cold-reopen registered A1 through ordinary ID12 review
+  claim, Stage and selected-catalog cuts. Verify the exact selected originals
+  and review receiver after recovery.
+- Exercise interruption at each durable declaration, reset and WAL boundary.
+  Verify exact retry, quota and payment refusal before writes, forged or
+  missing locators and bundles, vault/channel separation, stale publication and
+  unrelated WAL handling. Retain the original evidence on failure.
+- Use a real predecessor against ordinary controls and new format fixtures.
+  Verify refusal before writes and reopen supported rejoin states with the
+  current reader while preserving their exact bindings.
+- Hold delayed old deliveries and writes across the reset and exercise a
+  returning peer with old outboxes and cached offers. Reopen a saved Studio
+  project and representative other workspace data afterwards. Check that only
+  the intended chat scope changes.
 - Exercise 20–50-member partitions and restarts over the live protocol.
   Compare the exact signed operation union and current projections and
   report per-turn work, paid memory and eligible unrelated progress.
   Confirm original history is recoverable when peers leave and return.
 
-The current 2,048-record quota, compatibility projection and removed-review
-catalogues remain release constraints until selected storage, projection and
-live relay are verified together.
+### Later capacity increase
+
+- Write and cold-reopen workloads beyond the 2,048-record and 256 MiB limits.
+  Verify exact originals across authors, superseded edits and deleted Creates.
+  Compare ordinary results against Core across deep chains and concurrent edits.
+- Validate the deeper-tree geometry and its paid workspace, WAL and physical
+  file bounds at the new limits. Repeat the quota, retry and crash checks and
+  measure selected storage, projection and live relay together while sends
+  continue. Report setup, reopen and transfer timings separately.
 
 ### Admission-range provider draft (28 November; new tests pending)
 
