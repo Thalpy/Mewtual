@@ -7869,7 +7869,7 @@
   }
   type SavedCreateAtView = NativeHistoryTarget & { view: number; action: string; ordinal: string };
   async function refreshNativeHistory(append=false, retryBusy=true, earlier=false, saved: readonly SavedCreateAtView[] = [],
-    changedOwnActions?: ReadonlySet<string>) {
+    changedOwnActions: ReadonlySet<string> | undefined = undefined) {
     const selected=cur,server=activeServerId;
     if(selected?.backend!=="text-v2" || !selected.context || server===null || locked || !uiStateReady || nativeConversationRemoved(server, selected.context))return;
     // Reads and writes share native admission. The write owner always refreshes
