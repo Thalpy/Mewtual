@@ -1,5 +1,34 @@
 # Chat, files and voice implementation evidence
 
+## Historical scale and recovery observations
+
+At `459450a1`, the Linux `opt-level=1` build passed the 50-member TCP
+scenario in 265.63 seconds, including exact signed reconciliation and solo
+reopen. The standard Linux job at the same revision stopped after 22
+successful joins. Across the first 21 joins, the branch recorded median
+review catalogue cover of 5,488 ms in the standard build and 47 ms in the
+optimized build. The comparison kept debug assertions, overflow checks and
+the original deadlines. It measures catalogue work across build profiles.
+[Optimized Linux job](https://github.com/Thalpy/Mewtual/actions/runs/46714331554/job/142882144894)
+· [Standard Linux job](https://github.com/Thalpy/Mewtual/actions/runs/46705963094/job/142852058911)
+· [Recorded measurement](https://github.com/Thalpy/Mewtual/commit/0dcbe9238400c22bb9fc2b286e52e673f4ddc67a).
+
+At `ac9b6a52`, the optimized 50-member job passed on Linux and failed on
+Windows. The separate Linux catch-up cost test reported 505.41 seconds.
+It restored a provider with 10,000 operations, transferred and admitted
+one missing operation, and checked matching dependency frontiers. That
+run measures exact catch-up against the provider's saved history. The
+received-archive quota needs its own workload.
+[Optimized 50-member run](https://github.com/Thalpy/Mewtual/actions/runs/46734380984)
+· [Catch-up cost run](https://github.com/Thalpy/Mewtual/actions/runs/46735037562).
+
+At `fccbb2df`, Windows and Linux passed the focused default rollback and
+mixed-version TCP checks and the fresh RangesV2 predecessor check. Reuse
+these cases against the eventual fresh RangesV2 desktop candidate. These
+results apply to the pinned test revision.
+[Rollback and mixed-version TCP run](https://github.com/Thalpy/Mewtual/actions/runs/46745556247)
+· [RangesV2 predecessor run](https://github.com/Thalpy/Mewtual/actions/runs/46746198903).
+
 ## Native Text Chat V2 membership and history integration
 
 The 50-member TCP case passed with the standard profile on local Windows

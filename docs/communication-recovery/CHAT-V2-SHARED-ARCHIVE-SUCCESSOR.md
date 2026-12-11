@@ -17,6 +17,73 @@ that receipt to supply the display.
 
 ## Storage and compatibility
 
+### Fresh RangesV2 rollout
+
+The next alpha storage increment targets fresh RangesV2 archives. Pre-release
+Chat V2 history is disposable under the current product decision. Populated
+ID8 conversion is parked and can be reconsidered if a supported upgrade needs
+it. The shipping desktop still selects ID8. Keep the current 2,048-record and
+256 MiB limits through the first RangesV2 rollout so storage selection and
+capacity changes can be verified independently.
+
+1. **Wire the fresh native path.** Connect desktop bootstrap and cold reopen to
+   the existing `retry_with_indexed_ranges` declaration and
+   `open_for_ranges_native_startup` profile. Select the format from authenticated
+   vault state and admit the row only after the declaration or recovery finishes.
+   Keep the shared ID8 descriptor and marker that the current review and JOIN
+   proofs bind. Verify founder operation, first and later Join, review receipt
+   readback, member removal and same-device rejoin on the chosen default before
+   exposing it to users. The explicit registered first-admission path has
+   coverage today. Installed A2 needs matching RangesV2 admission and recovery
+   before this is the general default.
+
+2. **Design an explicit alpha chat reset.** Show the user which test groups and
+   local chat history the reset will discard, including drafts and retries for
+   those groups. Require confirmation before changing the vault. Record which
+   identity, settings, Studio projects and other data share the selected group
+   and preserve them through supported storage boundaries. Where those boundaries
+   are unavailable, start a separate preview vault and keep the existing vault
+   available for its other data. Retire the old native row, transport and queued
+   writers before switching. Use an authenticated transition that can resume after
+   interruption and expose a complete old or new state. Write new governance
+   records through the existing authenticated paths and preserve the original
+   vault through the transition.
+
+3. **Start a fresh authenticated group for reset chat.** Have peers join through
+   a fresh invitation and start independent outboxes, pending sends and dependency
+   frontiers for the new group. A local archive clear within the old group can be
+   repopulated by its outboxes or by peers through gossip, exact history fetch and
+   catch-up. A fresh group identity separates those signed operations from the
+   new conversation. Test a peer that reconnects with the old archive, pending
+   sends and cached offers, and verify the new conversation remains independent.
+
+4. **Prove ordinary use and restart recovery.** Exercise the new default on
+   Windows and Linux, including a packaged desktop smoke test. Verify signed
+   send and receive, history and paging after cold reopen, Edit and Delete
+   selection, offline sync, membership, rejoin and authorized archive reads.
+   Exercise interruption at the declaration and reset boundaries and use the
+   existing archive WAL crash and predecessor refusal checks. Check that unrelated
+   vault data survives and that an older reader refuses the new storage before
+   writes. Reuse the `archive-ranges`, `ranges-archive-predecessor`,
+   `linked-rejoin-predecessor` and native membership lanes for these boundaries.
+
+5. **Raise capacity in a separate increment.** Set candidate record and byte
+   budgets from measurements. Rework the explicit tree-height, paid workspace,
+   WAL and physical-file bounds before raising the limits. Exercise writes beyond
+   2,048 records and 256 MiB, deeper trees, quota exhaustion, saved retry, cold
+   reopen, and target and Admission queries. Measure disk, memory, lookup and
+   catch-up costs with concurrent sends on Windows and Linux. Reuse the 20- and
+   50-member TCP fixtures and the deferred catch-up test as complementary
+   workloads. Treat their historical measurements as baselines for comparison.
+   See the [acceptance evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#historical-scale-and-recovery-observations).
+
+Keep the shipping and new archive paths explicit until the fresh profile passes
+desktop acceptance. Once RangesV2 is the supported baseline, audit remaining
+experimental entry points and remove unused compatibility code after verifying
+that supported vaults and refusal-before-write checks still pass.
+
+### Existing storage invariants
+
 An explicit opened profile can add the ordinary ID12 receiver to a
 registered first admission with an empty RangesV2 archive. Its distinct
 claim covers both encrypted catalogs, the exact indexed marker and keyed
@@ -67,8 +134,12 @@ through later declarations. A later fresh A2 can bind the resulting Current as i
 original frame.
 
 New binaries must explicitly recognize the new descriptor. Prove the
-predecessor refuses it before any archive cleanup or mutation. A migration
-from the first layout scans its at-most-2,048 entries in paid, restartable
+predecessor refuses it before any archive cleanup or mutation.
+
+### Deferred populated archive conversion
+
+If populated conversion is needed later, a migration from the first layout
+scans its at-most-2,048 entries in paid, restartable
 batches, under an immobile original scope. It checks the exact selected
 selector to bundle relationship and copies each corresponding original
 or retains an exact link to that original. Keep the existing format and
