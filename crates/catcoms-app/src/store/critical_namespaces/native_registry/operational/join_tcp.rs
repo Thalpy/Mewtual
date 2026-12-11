@@ -2,8 +2,8 @@
 use super::sources::NativeTextSourceRetirementRefusal;
 use super::*;
 use catcoms_net::{
-    MeshConnectionDial, MeshService, NativeChatJoinIngress, NativeChatMemberDependencies,
-    NativeChatMemberIngress, NativeTcpPreparation,
+    MeshConnectionDial, MeshService, NativeChatDiscovery, NativeChatJoinIngress,
+    NativeChatMemberDependencies, NativeChatMemberIngress, NativeTcpPreparation,
 };
 use catcoms_rt::{MeshTransport, PeerId};
 use std::sync::{Mutex, TryLockError};
@@ -18,9 +18,11 @@ pub(super) struct Transport {
 struct Attempt {
     original: NativeTcpPreparation,
     state: State,
+    workspace: Option<catcoms_net::NativeWorkspaceIngress>,
     members: Option<NativeChatMemberIngress>,
     dependencies: Option<NativeChatMemberDependencies>,
     governing: Option<NativeChatJoinIngress>,
+    discovery: Option<NativeChatDiscovery>,
     dial: Option<MeshConnectionDial>,
     listener: Option<([u8; 38], u16)>,
     #[cfg(test)]
@@ -101,9 +103,11 @@ impl Transport {
             *slot = Some(Attempt {
                 original,
                 state: State::Starting,
+                workspace: None,
                 members: None,
                 dependencies: None,
                 governing: None,
+                discovery: None,
                 dial: None,
                 listener: None,
                 #[cfg(test)]
@@ -120,9 +124,11 @@ impl Transport {
                     {
                         attempt.peer_name = Some(public_peer.to_string());
                     }
+                    attempt.workspace = service.native_workspace_ingress();
                     attempt.members = service.native_chat_member_ingress();
                     attempt.dependencies = service.native_chat_member_dependencies();
                     attempt.governing = service.native_chat_governing_ingress();
+                    attempt.discovery = service.native_chat_discovery();
                     attempt.dial = Some(service.capture_connection_dial());
                     attempt.state = State::Idle(Box::new(service));
                 }
@@ -160,6 +166,17 @@ impl Transport {
             .as_ref()
             .filter(|attempt| matches!(attempt.state, State::Attached | State::Loaned))
             .and_then(|attempt| attempt.members.clone())
+            .ok_or_else(refused)
+    }
+    pub(super) fn capture_workspace_ingress(
+        &self,
+    ) -> Result<catcoms_net::NativeWorkspaceIngress, AppError> {
+        self.attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Attached | State::Loaned))
+            .and_then(|attempt| attempt.workspace.clone())
             .ok_or_else(refused)
     }
 
@@ -204,6 +221,18 @@ impl Transport {
             .as_ref()
             .filter(|attempt| matches!(attempt.state, State::Attached))
             .and_then(|attempt| attempt.governing.clone())
+            .ok_or_else(refused)
+    }
+
+    /// Discovery is available only after the original native actor belongs
+    /// to an attached row, never while the invitation loan owns it.
+    pub(super) fn capture_attached_discovery(&self) -> Result<NativeChatDiscovery, AppError> {
+        self.attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Attached))
+            .and_then(|attempt| attempt.discovery.clone())
             .ok_or_else(refused)
     }
 
@@ -260,8 +289,24 @@ impl Transport {
 }
 
 impl Loan {
+    pub(super) fn is_for_original(&self, original: &Arc<Transport>) -> bool {
+        Arc::ptr_eq(&self.original, original)
+    }
+
     pub(super) fn borrow(&self) -> Result<&MeshService, AppError> {
         self.transport.as_deref().ok_or_else(refused)
+    }
+
+    pub(super) fn listener_data(&self) -> Result<([u8; 38], u16), AppError> {
+        self.borrow()?;
+        self.original
+            .attempt
+            .try_lock()
+            .map_err(|_| refused())?
+            .as_ref()
+            .filter(|attempt| matches!(attempt.state, State::Loaned))
+            .and_then(|attempt| attempt.listener)
+            .ok_or_else(refused)
     }
 
     pub(super) fn take(&mut self) -> Result<MeshService, AppError> {

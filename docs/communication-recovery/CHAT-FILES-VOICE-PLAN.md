@@ -1,8 +1,9 @@
 # Chat file sharing and voice reliability plan
 
-Updated 26 November 2026 against `main` at `95763d15`, which includes
-the invitation and joined-member stack from PR #143. Chat V2 remains **disabled
-pending acceptance**. The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
+The main baseline is `95763d15` from 26 November 2026, which includes the
+invitation and joined-member stack from PR #143. The latest branch evidence
+below is from 1 December. Chat V2 remains **disabled pending acceptance**.
+The [merged inventory](PR-BACKLOG-INTEGRATION.md) records
 the earlier integration backlog. See
 [the source-pinned evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md).
 
@@ -11,6 +12,52 @@ communication design and its exit criteria. Dated test results in feature
 documents apply to their named source, not automatically to current `main`.
 
 ## Chat V2 completion status
+
+### Text Chat V2 integration branch
+
+The branch `feat/chat-v2-combined-text-validation` adds cold founder
+authoring, invite and Join retry, and fresh Remove from a reopened founder.
+Authenticated startup can finish a complete staged Add or Remove, rebuild
+a Join response after its original Welcome signature is covered, and
+complete Remove outputs from the original covered pair. It can retire an
+exact Add reservation or Remove Intent before SDK Entry. It preserves
+possible entries that lack a covered signed outcome.
+The default joined archive can recover signed history through another
+member. A solo same-device rejoin can display a selected reply whose
+parent is still in its retired membership's outbox. The founder's Chat
+history view includes original messages, revisions, deletions and held
+posts under its existing authorization checks. Its Held posts view
+lets the founder check a connected holder for posts from a selected
+removed admission. The founder still needs automatic discovery for
+ordinary originals it missed while offline. The joined-member recovery
+worker can already discover those originals through another holder.
+
+The five-client bridge and offline rejoin have passed on Linux and Windows.
+The Linux 20- and 50-member tests passed at `5312d98c`, with the signed
+history union verified through the remaining TCP bridge and after solo
+reopen. The Windows 20-member test passed at `5a0101e7`. A later Windows
+20-member run missed an isolated reply while preparing its exact request.
+The focused history tests with the resulting fix passed on both platforms
+at `c93ef780`. The Windows 50-member result remains open. At `a0432530`
+the oldest peer verified epoch 23 and the next joiner observed its Welcome
+50 ms after the connected receive deadline.
+The populated default archive passed the pinned-main rollback check on
+Linux and Windows. The test preserved the complete vault through refusal
+and verified the signed history on candidate reopen.
+See [the evidence ledger](CHAT-FILES-VOICE-ACCEPTANCE.md) and
+[Handover](../HANDOVER.md) for the pinned runs and the remaining failures.
+
+The candidate's native Leave durably closes the original local admission.
+Its focused TCP case checked lock ordering, a lost reply and the retained
+eviction and founder audit. The pinned mixed-version TCP run passed on
+Linux and Windows. Current cross-platform scale and whole-suite validation
+remain open.
+The independent two-device run needs a second desktop. An ambiguous SDK
+entry before a covered signed outcome still holds the original journal
+for recovery. The opt-in RangesV2 archive and populated archive migration
+remain open for broader rollout.
+
+### Status on main after PR #143
 
 | Area | Implementation and evidence | Still required |
 | --- | --- | --- |
@@ -24,31 +71,29 @@ The native text switch is still `ENABLED = false`. The existing received archive
 covers a single registered channel with a 2,048-record and 256 MiB limit. Voice
 activation still returns `UNAVAILABLE`.
 
+The isolated `release/chat-v2-alpha.23` branch prepares a patched
+preview for early testing in its own vault. The original integration
+and rollout gates still apply.
+
 ### Remaining work in dependency order
 
-1. Resolve the mounted joined-source failures and validate the original Welcome,
-   founder restart and exact debt checkpoint through both hosted platforms.
-   Preserve current authority checks and deadlines.
-2. Extend automatic received-history recovery across restarts, independent
-   activity in both directions, cross-author ancestry and relay. The
-   focused Windows desktop test selected a missed reply and deletion with
-   live gossip parked. The regular view reads a guarded first page and the
-   mounted App test resumes a nested reply across bounded local turns.
-   Require exact ancestry across archive restart and larger partitions,
-   and keep original records available to the authorized admin audit.
-   The stacked archive work now supports exact relay and unknown-ID discovery
-   through another approved joined member. Focused Windows App coverage includes
-   an offline original author, a holder and a distinct recipient on real TCP.
-   Targeted missing-parent fetches, cold approval reconnect and native offline
-   revision acceptance remain open.
-   [Missed-history evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#recovery-of-missed-own-outbox-originals-26-november-2026).
-3. Complete cold governing work and Leave/rejoin. Preserve verified history and
-   keep unproven late actions from removed members out of the ordinary view
-   while retaining them for authorized review.
-4. Run the 20–50-member, epoch/removal, partition, restart, load, compatibility
+1. Recheck the original Welcome, cold governing, Leave/rejoin and exact
+   debt paths on the integrated candidate. Keep ambiguous entries for
+   recovery and unproven late actions from removed members in authorized
+   review until the applicable decision is covered.
+2. Verify the automatic history path on both hosted platforms under
+   concurrent partitions. It already supports exact missing-parent fetches,
+   unknown-ID discovery through another approved member, cold contact
+   reconnect, and guarded archive reads. The authorized founder audit
+   retains the selected originals, edits, deletions and held posts.
+   At `54bcd2b6`, the hosted Linux and Windows native cases selected all
+   four expected signed originals with live gossip parked. Require the
+   same exact signed coverage after archive restart at scale.
+   [Native history evidence](CHAT-FILES-VOICE-ACCEPTANCE.md#native-text-chat-v2-membership-and-history-integration).
+3. Run the 20–50-member, epoch/removal, partition, restart, load, compatibility
    and missing/corrupt-archive matrix. Run the deferred 10,000-operation catch-up
    cost case at final acceptance. Record exact source and test scope for each run.
-5. Complete voice's separate admission/round, audio/lifecycle and member-relay
+4. Complete voice's separate admission/round, audio/lifecycle and member-relay
    work, then combined and physical multi-device acceptance. Controlled RTC
    fixtures do not prove audible WebView/ICE behavior. Use
    [the multi-peer requirements](VOICE-MULTIPEER-ADMISSION-NEXT.md) and

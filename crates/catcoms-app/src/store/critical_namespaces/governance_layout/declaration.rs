@@ -2,6 +2,21 @@
 //! only an already settled Current3 parent or its exact seeded Current4 successor.
 use super::*;
 
+pub(in crate::store) struct JoinedCatalogDescriptors<'a> {
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(in crate::store) archive: Option<super::archive_bootstrap::Descriptor>,
+    pub(in crate::store) layout: archive_current_namespace_codec::CurrentLayoutData,
+    pub(in crate::store) governance:
+        governance_namespace_codec::capability::GovernanceCapabilityData,
+    pub(in crate::store) shared_history: Option<&'a [u8]>,
+    pub(in crate::store) indexed_history: Option<&'a [u8]>,
+    pub(in crate::store) indexed_history_version: Option<u32>,
+    pub(in crate::store) review_hold: Option<&'a [u8]>,
+    pub(in crate::store) review_decision: Option<&'a [u8]>,
+    pub(in crate::store) review_receive: Option<&'a [u8]>,
+    pub(in crate::store) rejoin_declared: bool,
+}
+
 fn summary(
     store: &ServerStore,
     key: &[u8; 32],
@@ -24,31 +39,150 @@ fn summary(
 }
 
 impl ServerStore {
+    /// Authenticate the exact ID5 leaf held by the combined pre-gate owner.
+    /// Parsing DATA here grants no catalog transition or native authority.
+    pub(in crate::store) fn require_ranges_review_member_marker(
+        &self,
+        catalog: &[u8],
+        marker: &[u8],
+    ) -> Result<(), AppError> {
+        let key = Zeroizing::new(self.keys.db_key()?);
+        let plain = Zeroizing::new(unseal(&key, &unframe(catalog)?)?);
+        let parsed = pending_join_codec::parse_ranges_review_family(
+            &plain,
+            &self.chat_vault_domain()?,
+            true,
+        )?;
+        crate::store::critical_namespaces::member_outbox_layout::codec::require_marker(
+            &key,
+            parsed.member_outbox.ok_or_else(refused)?,
+            marker,
+        )
+    }
+    /// Negative format fence for the explicit indexed opener, before it
+    /// reaches unrelated repair gates. Raw Parsed/summary types stay private
+    /// to the namespace module; this check grants no mount or write receipt.
+    pub(in crate::store) fn require_indexed_catalog_format(
+        &self,
+        format: crate::store::critical_namespaces::indexed_shared_history_namespace::IndexedArchiveFormat,
+        current: &[u8],
+    ) -> Result<(), AppError> {
+        let configured = self
+            .current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|handler| handler.lifecycle())
+            .and_then(|handler| handler.indexed_history_format());
+        if configured != Some(format) {
+            return Err(refused());
+        }
+        let key = Zeroizing::new(self.keys.db_key()?);
+        let plain = Zeroizing::new(unseal(&key, &unframe(current)?)?);
+        if self.uses_ranges_review() {
+            pending_join_codec::parse_ranges_review_family(
+                &plain,
+                &self.chat_vault_domain()?,
+                true,
+            )?;
+            return Ok(());
+        }
+        pending_join_codec::parse_indexed_shared_history_format(
+            &plain,
+            &self.chat_vault_domain()?,
+            true,
+            format,
+        )?;
+        Ok(())
+    }
+    /// Classify the bound warm catalog without adopting any physical object.
+    pub(in crate::store) fn founder_review_catalog_step(
+        &self,
+        kind: super::review_hold_namespace::declaration::ReviewDeclarationKind,
+    ) -> Result<Option<([u8; 32], bool)>, AppError> {
+        use super::review_hold_namespace::declaration::ReviewDeclarationKind;
+        let slot = self
+            .pending_join_catalog
+            .try_lock()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => AppError::ChatV2RegistryBusy,
+                std::sync::TryLockError::Poisoned(_) => refused(),
+            })?;
+        let mounted = slot.as_ref().ok_or_else(refused)?;
+        let current = &mounted.current;
+        if mounted.pending.is_some()
+            || mounted.networks.iter().any(Option::is_some)
+            || current.rejoin_payload_digest.is_some()
+            || current.review_receive_payload_digest.is_some()
+        {
+            return Err(refused());
+        }
+        if current.shared_history_payload_digest.is_none() {
+            return Ok(None);
+        }
+        let hold = current.review_hold_payload_digest.is_some();
+        let decision = current.review_decision_payload_digest.is_some();
+        if (decision || kind == ReviewDeclarationKind::Decision) && !hold {
+            return Err(refused());
+        }
+        Ok(Some((
+            current.framed,
+            match kind {
+                ReviewDeclarationKind::Hold => hold,
+                ReviewDeclarationKind::Decision => decision,
+            },
+        )))
+    }
+
+    /// Parse the original declaration's exact bounded candidate under this
+    /// mount's configured grammar. The caller owns the read invoice and
+    /// must still prove same-inode selection before adopting the summary.
+    pub(in crate::store) fn prepare_warm_review_catalog_summary(
+        &self,
+        key: &[u8; 32],
+        candidate: &[u8],
+    ) -> Result<pending_join_codec::Summary, AppError> {
+        summary(self, key, candidate)
+    }
+
+    /// The authenticated original Current already declares the journal.
+    /// A damaged optional mount may not acquire a new declaration.
+    pub(in crate::store) fn has_declared_review_decision(&self) -> Result<bool, AppError> {
+        let catalog = self
+            .pending_join_catalog
+            .try_lock()
+            .map_err(|_| refused())?;
+        let selected = catalog.as_ref().ok_or_else(refused)?;
+        Ok(selected.current.review_decision_payload_digest.is_some())
+    }
+
     pub(in crate::store) fn parse_joined_pin_catalog(
         &self,
         plain: &[u8],
     ) -> Result<archive_current_namespace_codec::CurrentLayoutData, AppError> {
-        Ok(self.parse_joined_catalog_descriptors(plain)?.0)
+        Ok(self.parse_joined_catalog_descriptors(plain)?.layout)
     }
 
     pub(in crate::store) fn parse_joined_catalog_descriptors<'a>(
         &self,
         plain: &'a [u8],
-    ) -> Result<
-        (
-            archive_current_namespace_codec::CurrentLayoutData,
-            Option<&'a [u8]>,
-        ),
-        AppError,
-    > {
+    ) -> Result<JoinedCatalogDescriptors<'a>, AppError> {
         if !self.uses_joined_pin_layout() {
             return Err(refused());
         }
         let parsed = self.parse_configured_join_catalog(plain)?;
-        Ok((
-            parsed.current_layout.ok_or_else(refused)?,
-            parsed.shared_history_payload,
-        ))
+        Ok(JoinedCatalogDescriptors {
+            #[cfg(any(windows, target_os = "linux"))]
+            archive: parsed.archive,
+            layout: parsed.current_layout.ok_or_else(refused)?,
+            governance: parsed.governance.ok_or_else(refused)?,
+            shared_history: parsed.shared_history_payload,
+            indexed_history: parsed.indexed_history_payload,
+            indexed_history_version: parsed.indexed_history_version,
+            review_hold: parsed.review_hold_payload,
+            review_decision: parsed.review_decision_payload,
+            review_receive: parsed.review_receive_payload,
+            rejoin_declared: parsed.rejoin_payload.is_some(),
+        })
     }
 
     pub(in crate::store) fn prepare_governance_layout_declaration(
@@ -196,7 +330,18 @@ impl ServerStore {
         if actual != VaultFormat::CriticalNamespaces {
             return Err(refused());
         }
-        let joined = if self.uses_joined_pin_layout() {
+        #[cfg(any(windows, target_os = "linux"))]
+        if self
+            .current_layout_policy
+            .as_ref()
+            .and_then(|policy| policy.native_registry.as_ref())
+            .and_then(|native| native.lifecycle())
+            .is_some_and(|handler| handler.accepts_local_departure_startup())
+            && self.select_local_departure_on_open()?
+        {
+            return Err(AppError::ChatV2LocalDeparture);
+        }
+        let mut joined = if self.uses_joined_pin_layout() {
             Some(self.select_joined_pin_catalog()?)
         } else {
             None
@@ -209,6 +354,9 @@ impl ServerStore {
         // governance seed (a predecessor's governance write during the claim window) is
         // abandoned without touching the stage, which is governance's own.
         if self.member_outbox_policy().is_some() && self.member_outbox_seed_present()? {
+            if self.uses_linked_review_replay() {
+                return Err(refused());
+            }
             drop(self.inspect_and_repair_member_outbox_declaration()?);
         }
         // The large4 transient/repair fee is gone before the old3/2 gates reserve
@@ -226,6 +374,14 @@ impl ServerStore {
             // catalog and leaves through the COMMON Current/JOIN opener; its
             // one observation is consumed only by open_native afterward.
             self.inspect_and_repair_native_registry_with_joined(joined.as_ref())?;
+        }
+        if joined
+            .as_ref()
+            .is_some_and(|selected| selected.has_indexed_join_stage())
+        {
+            // The common JOIN settler borrows this SAME typed pair. Keep it
+            // before entering COMMON, not by recapturing files after rename.
+            self.retain_joined_pin_selection(joined.take().ok_or_else(refused)?)?;
         }
         self.open_current_layout_catalog_gate(actual, passphrase, rng)?;
         if let Some(captured) = captured {
@@ -249,6 +405,11 @@ impl ServerStore {
             .pool
             .try_reserve(codec::DECLARATION_FEE)?;
         let inventory = self.read_governance_inventory(&fee)?;
+        if self.uses_linked_review_replay()
+            && (inventory.seed.is_some() || inventory.stage.is_some())
+        {
+            return Err(refused());
+        }
         let (_current_file, current_raw) = inventory.current.as_ref().ok_or_else(refused)?;
         let key = Zeroizing::new(self.keys.db_key()?);
         let current = summary(self, &key, current_raw)?;

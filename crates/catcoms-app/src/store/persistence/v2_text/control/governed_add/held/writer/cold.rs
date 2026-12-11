@@ -14,8 +14,8 @@ use catcoms_replication::chat::{join_bindings::WelcomeBindingSpecData, V2General
 use catcoms_rt::RequestCancellation;
 use catcoms_sync::owner_v2::{PreparedV2RecoveredAddInstall, FOUNDER_GOVERNANCE_DATA_BYTES};
 use catcoms_sync::{
-    V2GoverningJoinDeliveryData, V2GoverningJoinStepData, V2JoinResponseData,
-    MAX_V2_GOVERNING_JOIN_PREFIX_BYTES,
+    V2AdmissionStepData, V2FirstAddProofData, V2FirstJoinDeliveryData, V2GoverningJoinDeliveryData,
+    V2GoverningJoinStepData, V2JoinResponseData, MAX_V2_GOVERNING_JOIN_PREFIX_BYTES,
 };
 
 /// The issuing runtime retains every frozen frame and its held file.
@@ -31,6 +31,7 @@ pub(in crate::store) struct PreparedColdGovernedAdd {
     welcome_signature: Option<[u8; 64]>,
     packet: Zeroizing<Vec<u8>>,
     parent: (TextContextIdData, TextHeadIdData),
+    stage_parent: Option<TextHeadIdData>,
     parent_header: OwnerHeaderId,
     original: OriginalBootstrapReadObservation,
     response_fee: Option<CatalogReadReservation>,
@@ -88,13 +89,16 @@ impl PreparedColdGovernedAdd {
     pub(in crate::store) fn prepare(
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         packet: &V2JoinRequestPacketData<'_>,
-        fetch_verifier: [u8; 32],
+        fetch_verifier: Option<[u8; 32]>,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<Self, AppError> {
         let (_, epoch) = archive.require_current(store, source)?;
         selected_head::next_supported_epoch(epoch)?;
+        if (epoch == 0) != fetch_verifier.is_none() {
+            return Err(refused());
+        }
         let (context, head, _, parent_header, _) = archive.writer_parent_data();
         let bytes = packet.packet_bytes_data();
         let pool = &store
@@ -114,8 +118,7 @@ impl PreparedColdGovernedAdd {
         let key = Zeroizing::new(store.keys.db_key()?);
         let fence =
             GovernedAddFenceData::for_request(context, head, packet).seal_data(&key, rng)?;
-        let request =
-            request::seal_with_fetch_verifier(&key, &fence, packet, Some(fetch_verifier), rng)?;
+        let request = request::seal_with_fetch_verifier(&key, &fence, packet, fetch_verifier, rng)?;
         archive.require_current(store, source)?;
         let mut controls = std::array::from_fn(|_| None);
         controls[Stage::Fence as usize] = Some(PreparedSmallControl::new(fence));
@@ -130,6 +133,7 @@ impl PreparedColdGovernedAdd {
             welcome_signature: None,
             packet: Zeroizing::new(bytes.to_vec()),
             parent: (context, head),
+            stage_parent: (epoch != 0).then_some(head),
             parent_header,
             original: source.observe_original(),
             _lease: lease,
@@ -155,7 +159,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::Request, caller)
@@ -183,7 +187,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::Entry, caller)
@@ -220,7 +224,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.outcome
@@ -253,7 +257,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
         (authorize, sign): (
             impl FnMut() -> Result<(), AppError>,
@@ -309,7 +313,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::RawHeader, caller)
@@ -353,7 +357,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::Governing, caller)
@@ -407,7 +411,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::WelcomeIntent, caller)
@@ -434,7 +438,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
         (authorize, sign): (
             impl FnMut() -> Result<(), AppError>,
@@ -486,7 +490,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::RawWelcome, caller)
@@ -497,7 +501,7 @@ impl PreparedColdGovernedAdd {
         (store, source, archive): (
             &ServerStore,
             &RetainedBootstrapSourceData,
-            &HeldColdFounderAdd,
+            &ColdAddParent<'_>,
         ),
         (preimage, outcome, header, response): (
             &[u8],
@@ -537,22 +541,42 @@ impl PreparedColdGovernedAdd {
             fee.validate(pool, bytes)?;
             original.require_packet(response)?;
             let genesis = source.data().genesis_public_data();
-            let proof = archive.encode_successor_proof(
-                &GenesisPublicData {
-                    profile: genesis.profile_data(),
-                    admission: genesis.admission_data(),
-                    header: genesis.header_data(),
-                    image: genesis.image_data(),
-                },
-                V2GoverningJoinStepData {
-                    header,
-                    image: outcome.unsigned_data().image_data(),
-                    body: ReplayBody::Admission(outcome.admission_data()),
-                },
-            )?;
             let wire = Zeroizing::new(response.encode_packet_data()?);
             // Refuse a delivery that will not fit before selecting its Head.
-            drop(V2GoverningJoinDeliveryData::encode(&wire, &proof)?);
+            match archive {
+                ColdAddParent::First(_) => {
+                    let proof = V2FirstAddProofData::encode(
+                        genesis.profile_data(),
+                        V2AdmissionStepData {
+                            admission: genesis.admission_data(),
+                            header: genesis.header_data(),
+                            image: genesis.image_data(),
+                        },
+                        V2AdmissionStepData {
+                            admission: outcome.admission_data(),
+                            header,
+                            image: outcome.unsigned_data().image_data(),
+                        },
+                    )?;
+                    drop(V2FirstJoinDeliveryData::encode(&wire, &proof)?);
+                }
+                ColdAddParent::Governed(archive) => {
+                    let proof = archive.encode_successor_proof(
+                        &GenesisPublicData {
+                            profile: genesis.profile_data(),
+                            admission: genesis.admission_data(),
+                            header: genesis.header_data(),
+                            image: genesis.image_data(),
+                        },
+                        V2GoverningJoinStepData {
+                            header,
+                            image: outcome.unsigned_data().image_data(),
+                            body: ReplayBody::Admission(outcome.admission_data()),
+                        },
+                    )?;
+                    drop(V2GoverningJoinDeliveryData::encode(&wire, &proof)?);
+                }
+            }
             let key = Zeroizing::new(store.keys.db_key()?);
             let frame = response::seal_data(&key, self.frame(Stage::RawWelcome)?, &wire, rng)?;
             self.controls[Stage::Response as usize] = Some(PreparedSmallControl::new(frame));
@@ -567,7 +591,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
         self.cover_through(store, source, archive, Stage::Response, caller)
@@ -580,7 +604,7 @@ impl PreparedColdGovernedAdd {
         (store, source, parent): (
             &ServerStore,
             &RetainedBootstrapSourceData,
-            &HeldColdFounderAdd,
+            &ColdAddParent<'_>,
         ),
         outcome: &V2FounderAddOutcomeData<'_>,
         rng: &mut dyn CryptoRngCore,
@@ -589,9 +613,11 @@ impl PreparedColdGovernedAdd {
         source.require_original_negative(store)?;
         let (context, before_head, before_archive, parent_header, parent_frame) =
             parent.writer_parent_data();
+        let first = parent.first_archive_data();
         let intent = outcome.unsigned_data();
         if self.parent != (context, before_head)
             || self.parent_header != parent_header
+            || self.stage_parent.is_none() != first.is_some()
             || self.header_intent != Some(intent.intent_commitment_data())
             || intent.header_spec_data().parent != parent_header
         {
@@ -613,7 +639,7 @@ impl PreparedColdGovernedAdd {
         } else {
             let frames = GovernedArchiveFrames {
                 parent_head: parent_frame,
-                parent_archive: &[],
+                parent_archive: first.map_or(&[][..], |(frame, _)| frame),
                 fence: self.frame(Stage::Fence)?,
                 request: self.frame(Stage::Request)?,
                 entry: self.frame(Stage::Entry)?,
@@ -626,7 +652,12 @@ impl PreparedColdGovernedAdd {
                 raw_welcome: self.frame(Stage::RawWelcome)?,
                 response: self.frame(Stage::Response)?,
             };
-            let bytes = 5 * archive::later_frame_bytes(&frames)?
+            let frame_bytes = if first.is_some() {
+                frames.frame_bytes()?
+            } else {
+                archive::later_frame_bytes(&frames)?
+            };
+            let bytes = 5 * frame_bytes
                 + MAX_TEXT_PATH
                 + 6 * selected_head::FRAME_LEN
                 + 4 * crate::store::persistence::v2_text::head::MAX_TEXT_HEAD_FRAME
@@ -641,14 +672,24 @@ impl PreparedColdGovernedAdd {
             let fee = pool.try_reserve(bytes)?;
             fee.validate(pool, bytes)?;
             let key = Zeroizing::new(store.keys.db_key()?);
-            let output = archive::seal_later_data(&key, labels, &frames, rng)?;
-            let id = archive::later_id(&output.archive);
+            let (archive_frame, head_frame, id) = if let Some((_, generation)) = first {
+                let archive_frame = archive::seal_data(&key, labels, &frames, rng)?;
+                let id = archive::id_data(&archive_frame);
+                let head =
+                    selected_head::GovernedHeadData::after_first_archive(labels, id, generation)?
+                        .seal_data(&key, rng)?;
+                (archive_frame, head, id)
+            } else {
+                let output = archive::seal_later_data(&key, labels, &frames, rng)?;
+                let id = archive::later_id(&output.archive);
+                (output.archive, output.head, id)
+            };
             let path = archive_child(source.original_target_data().0, id.as_bytes())?;
-            let head = TextHeadIdData::of_data(&output.head);
-            self.controls[Stage::Head as usize] = Some(PreparedSmallControl::new(output.head));
+            let head = TextHeadIdData::of_data(&head_frame);
+            self.controls[Stage::Head as usize] = Some(PreparedSmallControl::new(head_frame));
             self.archive = Some(PreparedColdArchive {
                 labels,
-                record: PreparedSmallControl::new(output.archive),
+                record: PreparedSmallControl::new(archive_frame),
                 path,
                 head,
                 selection_entered: false,
@@ -667,7 +708,7 @@ impl PreparedColdGovernedAdd {
         (store, source, parent): (
             &ServerStore,
             &RetainedBootstrapSourceData,
-            &mut HeldColdFounderAdd,
+            &mut ColdAddParent<'_>,
         ),
         (install, candidate): (
             PreparedV2RecoveredAddInstall<'_>,
@@ -677,7 +718,7 @@ impl PreparedColdGovernedAdd {
         mut require_native: impl FnMut() -> Result<(), AppError>,
     ) -> Result<TextHeadIdData, AppError> {
         self.original.require_same_original(source)?;
-        parent.with_cold_governed_selection(
+        parent.with_selection(
             store,
             source,
             caller,
@@ -686,7 +727,7 @@ impl PreparedColdGovernedAdd {
                 install
                     .check_host_selection_data(verifier, candidate.as_ref().ok_or_else(refused)?)?;
                 let (target, _, _) = scope.directory_data();
-                let stage = add_stage_path(target, selected_head::NAME, Some(self.parent.1))?;
+                let stage = add_stage_path(target, selected_head::NAME, self.stage_parent)?;
                 let head_path = fixed_child(target, "head.bin")?;
                 let prepared = self.archive.as_ref().ok_or_else(refused)?;
                 let expected = install.expected_data();
@@ -716,7 +757,27 @@ impl PreparedColdGovernedAdd {
                         &head_path,
                         original,
                         &mut prepared.selection_entered,
-                        || scope.require_live_cached(self.parent),
+                        || {
+                            if self.stage_parent.is_none() {
+                                require_archive()?;
+                                require_native()?;
+                                for (index, name) in
+                                    ADD_STAGES[..Stage::Head as usize].iter().enumerate()
+                                {
+                                    let path = add_stage_path(target, name, None)?;
+                                    self.controls[index]
+                                        .as_mut()
+                                        .ok_or_else(refused)?
+                                        .require_covered(&path)?;
+                                }
+                            }
+                            prepared.record.require_covered(&prepared.path)?;
+                            self.controls[Stage::Head as usize]
+                                .as_mut()
+                                .ok_or_else(refused)?
+                                .require_covered(&stage)?;
+                            scope.require_live_cached(self.parent)
+                        },
                     )?;
                 }
                 require_absent(&stage)?;
@@ -757,6 +818,12 @@ impl PreparedColdGovernedAdd {
             .is_some_and(|archive| archive.selection_entered)
     }
 
+    pub(in crate::store) fn has_entered_reservation(&self) -> bool {
+        self.controls[Stage::Fence as usize]
+            .as_ref()
+            .is_some_and(|fence| fence.entered_create)
+    }
+
     fn frame(&self, stage: Stage) -> Result<&[u8], AppError> {
         self.control(stage)?.covered_frame()
     }
@@ -769,11 +836,11 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         through: Stage,
         caller: &RequestCancellation,
     ) -> Result<(), AppError> {
-        archive.with_cold_governed_writer(store, source, caller, |scope, require_parent| {
+        archive.with_writer(store, source, caller, |scope, require_parent| {
             self.original.require_same_original(source)?;
             self.cover_prefix(scope, through)?;
             require_parent()?;
@@ -785,7 +852,7 @@ impl PreparedColdGovernedAdd {
         &mut self,
         store: &ServerStore,
         source: &RetainedBootstrapSourceData,
-        archive: &mut HeldColdFounderAdd,
+        archive: &mut ColdAddParent<'_>,
         through: Stage,
         caller: &RequestCancellation,
         (mut authorize, after): (
@@ -794,7 +861,7 @@ impl PreparedColdGovernedAdd {
         ),
     ) -> Result<(), AppError> {
         self.original.require_same_original(source)?;
-        archive.with_cold_governed_writer(store, source, caller, |scope, require_parent| {
+        archive.with_writer(store, source, caller, |scope, require_parent| {
             self.cover_prefix(scope, through)?;
             require_parent()?;
             authorize()?;
@@ -815,17 +882,22 @@ impl PreparedColdGovernedAdd {
         self.require_stage_inventory(scope, through)?;
         let directory = scope.directory_data();
         for (index, name) in ADD_STAGES[..=through as usize].iter().enumerate() {
+            let path = add_stage_path(directory.0, name, self.stage_parent)?;
+            let record = self.controls[index].as_mut().ok_or_else(refused)?;
+            record.cover_named(&path, CAPS[index], directory)?;
             if index == Stage::Head as usize {
+                // The covered unselected Head locates the signed archive,
+                // but startup and the rename still require both exact files.
+                #[cfg(feature = "native-chat-test-hooks")]
+                refuse_staged_add_for_test(AddStageCut::StageOnly)?;
                 let archive = self.archive.as_mut().ok_or_else(refused)?;
                 archive
                     .record
                     .cover_named(&archive.path, archive::MAX_BYTES, directory)?;
+                record.require_covered(&path)?;
+                #[cfg(feature = "native-chat-test-hooks")]
+                refuse_staged_add_for_test(AddStageCut::CompleteStage)?;
             }
-            let path = add_stage_path(directory.0, name, Some(self.parent.1))?;
-            self.controls[index]
-                .as_mut()
-                .ok_or_else(refused)?
-                .cover_named(&path, CAPS[index], directory)?;
         }
         scope.require_live_cached(self.parent)
     }
@@ -839,7 +911,7 @@ impl PreparedColdGovernedAdd {
         self.require_stage_inventory(scope, through)?;
         let target = scope.directory_data().0;
         for (index, name) in ADD_STAGES[..=through as usize].iter().enumerate() {
-            let path = add_stage_path(target, name, Some(self.parent.1))?;
+            let path = add_stage_path(target, name, self.stage_parent)?;
             self.controls[index]
                 .as_mut()
                 .ok_or_else(refused)?
@@ -854,6 +926,13 @@ impl PreparedColdGovernedAdd {
         through: Stage,
     ) -> Result<(), AppError> {
         let target = scope.directory_data().0;
+        if let Some(parent) = self.stage_parent {
+            require_absent(&governed_add_successor_child(
+                target,
+                ADD_OUTPUT_PAIR,
+                parent.as_bytes(),
+            )?)?;
+        }
         for name in REMOVE_STAGES {
             require_absent(&governed_add_successor_child(
                 target,
@@ -861,9 +940,14 @@ impl PreparedColdGovernedAdd {
                 self.parent.1.as_bytes(),
             )?)?;
         }
+        require_absent(&governed_add_successor_child(
+            target,
+            REMOVE_OUTPUT_PAIR,
+            self.parent.1.as_bytes(),
+        )?)?;
         for (index, name) in ADD_STAGES.iter().enumerate() {
             let record = self.controls[index].as_mut();
-            let path = add_stage_path(target, name, Some(self.parent.1))?;
+            let path = add_stage_path(target, name, self.stage_parent)?;
             if !record.as_ref().is_some_and(|record| record.entered_create) {
                 require_absent(&path)?;
             } else if index > through as usize && index != Stage::Head as usize {

@@ -58,6 +58,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
         packet: &V2JoinRequestPacketData<'_>,
         cuts: [catcoms_rt::NativeChatPreparedKeyCut; 3],
         negative: &RequestCancellation,
+        retained_request: &mut bool,
     ) -> Result<crate::store::NativeTextSavedJoinResponse, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Error;
         if negative.is_cancelled() {
@@ -83,6 +84,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
             body.rng.as_mut().ok_or(Error::Unavailable)?,
             negative,
         );
+        *retained_request = driver.has_retained_join_request(packet);
         inner.loan.recorded = true;
         if negative.is_cancelled() {
             return Err(Error::Cancelled);
@@ -222,6 +224,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
                 (
                     body.clock.as_deref().ok_or(Error::Unavailable)?,
                     body.rng.as_mut().ok_or(Error::Unavailable)?,
+                    body.founder_policy.genesis_seed_budget(),
                 ),
                 negative,
             );
@@ -235,7 +238,7 @@ impl<T: MeshTransport, R: CryptoRngCore> member::NativeTextMemberJob<T, R> {
                 .map_err(|error| match error {
                     // Keep the same original invite token and journal. The
                     // contention can be at a reproof after a covered save.
-                    AppError::ChatV2RegistryBusy => Error::Busy,
+                    AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy => Error::Busy,
                     _ => Error::Failed,
                 });
         }

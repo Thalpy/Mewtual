@@ -706,6 +706,56 @@ impl V2CurrentLayoutStore {
             .native_registry = Some(handler);
         self.store.install_warm_shared_history(declaration)
     }
+    pub(in crate::store::critical_namespaces) fn advance_native_indexed_history(
+        &mut self,
+        previous: &mut Option<crate::store::persistence::governance_layout::joined::shared_history::SharedHistoryDeclaration>,
+        declaration: &mut Option<Box<crate::store::persistence::governance_layout::joined::indexed_history_declaration::IndexedHistoryDeclaration>>,
+        handler: super::native_registry::preparation::NativeRegistryHandler,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<(), AppError> {
+        let format = handler
+            .lifecycle()
+            .and_then(|owner| owner.indexed_history_format())
+            .ok_or_else(refused)?;
+        if self.governance.as_ref().is_none_or(|g| !g.is_live_cached()) {
+            return Err(refused());
+        }
+        if declaration.is_none() {
+            let store = self.checked_store()?;
+            if let Some(previous) = previous.as_ref() {
+                previous.require_promoted(store)?;
+            }
+            // Only one paid native inventory can be live. The new owner
+            // independently acquires the same Current, archive and witnesses.
+            drop(previous.take());
+            *declaration = Some(Box::new(match format {
+                super::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1 => {
+                    store.prepare_empty_indexed_history_declaration(rng)?
+                }
+                super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2 => {
+                    store.prepare_empty_indexed_history_declaration_for(format, rng)?
+                }
+            }));
+        }
+        let declaration = declaration.as_mut().ok_or_else(refused)?;
+        if declaration.format() != format {
+            return Err(refused());
+        }
+        declaration.promote(&self.store)?;
+        self.store
+            .current_layout_policy
+            .as_mut()
+            .ok_or_else(refused)?
+            .native_registry = Some(handler.clone());
+        self.store
+            .governance_layout_policy
+            .as_mut()
+            .ok_or_else(refused)?
+            .current
+            .native_registry = Some(handler);
+        self.store.install_warm_indexed_history(declaration)
+    }
+
     pub(in crate::store::critical_namespaces) fn attach_recovered_joined_node<
         T: catcoms_rt::MeshTransport,
         R: catcoms_rt::CryptoRngCore,
@@ -815,7 +865,9 @@ impl V2CurrentLayoutStore {
     /// Cached negatives ONLY, for a final edge that must perform no IO (the member-save
     /// admission under the native commit guard): the physical chat mount is not revoked. Work
     /// that may do IO uses [`Self::checked_store`], which re-proves the marker files; the edge's
-    /// own consumers check their cached mount identities separately.
+    /// own consumers check their cached mount identities separately. The typed latest
+    /// governing Add and current Welcome readers validate these files under their
+    /// final held Root.
     pub(in crate::store) fn cached_store(&self) -> Result<&ServerStore, AppError> {
         if !self.physical_mount_is_live_cached() {
             return Err(refused());

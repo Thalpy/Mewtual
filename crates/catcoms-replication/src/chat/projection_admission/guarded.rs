@@ -12,6 +12,11 @@ pub enum GuardedProjection {
         author: [u8; 32],
         presented_ms: u64,
         reply_to: Option<ActionId>,
+        /// A verified ordinary reply is a signed causal child of its exact parent Create.
+        /// Its admission distinguishes a later rejoin by the very same device.
+        reply_admission: Option<owner_facts::OwnerFactId>,
+        /// Original verified admission for resolving this author’s server profile.
+        author_admission: Option<owner_facts::OwnerFactId>,
         selected: ActionId,
         text: String,
         certainty: ProjectionCertainty,
@@ -207,8 +212,22 @@ impl ChatLedger {
             let Body::Create { reply_to, .. } = original.action.spec().body else {
                 return Err(ChatError::Dependency);
             };
+            let author_admission =
+                original
+                    .authority
+                    .as_ref()
+                    .and_then(|basis| match &basis.constraint {
+                        authority::SemanticConstraint::V2OrdinaryAction {
+                            action,
+                            admission,
+                            ..
+                        } if *action == create && !original.reviewed_only => Some(*admission),
+                        _ => None,
+                    });
             GuardedProjection::Visible {
                 create,
+                author_admission,
+                reply_admission: reply_to.and(author_admission),
                 author: *original.action.signer(),
                 presented_ms: original.action.spec().presented_ms,
                 reply_to,

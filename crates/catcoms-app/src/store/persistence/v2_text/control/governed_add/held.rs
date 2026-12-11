@@ -31,6 +31,8 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 pub(super) const STAGE: &str = "text.wal.stage.v1";
+pub(super) const ADD_OUTPUT_PAIR: &str = "text.add.output-pair.v1";
+pub(super) const REMOVE_OUTPUT_PAIR: &str = "text.remove.output-pair.v1";
 const FILE_COMPARE_BYTES: usize = 8192;
 pub(super) const ADD_STAGES: [&str; 12] = [
     STAGE,
@@ -82,6 +84,13 @@ pub(super) fn require_successor_stages_absent(
             selected.as_bytes(),
         )?)?;
     }
+    for name in [ADD_OUTPUT_PAIR, REMOVE_OUTPUT_PAIR] {
+        require_absent(&governed_add_successor_child(
+            target,
+            name,
+            selected.as_bytes(),
+        )?)?;
+    }
     Ok(())
 }
 
@@ -97,8 +106,11 @@ pub(in crate::store) use header_read::{
 };
 mod writer;
 pub(super) use writer::select_named_head;
-pub(in crate::store) use writer::PreparedGovernedRemoveFence;
-pub(in crate::store) use writer::{PreparedColdGovernedAdd, PreparedGovernedAddFence};
+pub(super) use writer::{open_remove_intent, read_removal_record, REMOVE_INTENT_MAX};
+pub(in crate::store) use writer::{
+    PreparedColdGovernedAdd, PreparedColdGovernedRemove, PreparedGovernedAddFence,
+    PreparedGovernedRemoveFence,
+};
 
 /// An actual bounded, read-only File capture, tied to the exact selected
 /// parent through its read-resource association. All file and path custody
@@ -446,6 +458,11 @@ impl HeldGovernedAddFence {
             {
                 return Err(refused());
             }
+            require_absent(&governed_add_successor_child(
+                target,
+                REMOVE_OUTPUT_PAIR,
+                head.as_bytes(),
+            )?)?;
             return later.require_writer_parent_current(guard);
         }
         if self.parent
@@ -479,10 +496,73 @@ pub(super) fn require_exact_held(
     require_named(path, original)
 }
 
-fn read_matching_prefix(file: &mut std::fs::File, expected: &[u8]) -> Result<usize, AppError> {
-    if expected.is_empty() {
+pub(super) fn retire_named_control(
+    directory: &Path,
+    path: &Path,
+    held: OpenedTextControl,
+) -> Result<(), AppError> {
+    use crate::store::persistence::v2_member_outbox::fs::{remove_listed, Removal};
+
+    if remove_listed(path)? != Removal::Removed {
         return Err(refused());
     }
+    // Windows can keep an unlinked name pending until our handle drops.
+    drop(held);
+    crate::store::persistence::sync_directory(directory).map_err(io)?;
+    require_absent(path)
+}
+
+/// Optional cleanup after canonical Remove selection is durable. Preserve
+/// an unrecognized replacement even if its name matches the recovery copy.
+pub(super) fn retire_remove_copy(
+    directory: &Path,
+    path: &Path,
+    mut held: OpenedTextControl,
+    require_live: impl FnOnce() -> Result<(), AppError>,
+) {
+    if require_exact_held(path, &mut held).is_ok()
+        && require_live().is_ok()
+        && require_named(path, &held).is_ok()
+    {
+        let _ = retire_named_control(directory, path, held);
+    }
+}
+
+/// Cover a fixed output from its authenticated recovery copy. Adoption
+/// requires the exact observed inode and a prefix of the approved bytes.
+pub(super) fn cover_recovery_control(
+    path: &Path,
+    frame: Zeroizing<Vec<u8>>,
+    mut prefix: Option<OpenedTextControl>,
+) -> Result<OpenedTextControl, AppError> {
+    use crate::store::persistence::v2_member_outbox::fs::{open_exact_write, WriteMode};
+
+    if frame.is_empty() {
+        return Err(refused());
+    }
+    if let Some(original) = prefix.as_mut() {
+        if !frame.starts_with(&original.frame) {
+            return Err(refused());
+        }
+        require_exact_held(path, original)?;
+    } else {
+        require_absent(path)?;
+    }
+    let mode = if prefix.is_some() {
+        WriteMode::Existing
+    } else {
+        WriteMode::Create
+    };
+    let (file, id) = open_exact_write(path, mode)?;
+    if prefix.as_ref().is_some_and(|original| original.id != id) {
+        return Err(refused());
+    }
+    let mut original = OpenedTextControl { file, id, frame };
+    writer::fill_original(path, &mut original)?;
+    Ok(original)
+}
+
+fn read_matching_prefix(file: &mut std::fs::File, expected: &[u8]) -> Result<usize, AppError> {
     let metadata = file.metadata().map_err(io)?;
     if !metadata.is_file() || metadata.len() > expected.len() as u64 {
         return Err(refused());

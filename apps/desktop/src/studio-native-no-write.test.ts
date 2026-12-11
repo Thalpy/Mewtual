@@ -70,10 +70,14 @@ test("the storage-busy refusal comes from authorize, which the renderer path cal
 const crate = (file: string) => readFileSync(join(root, "crates/catcoms-app/src", file), "utf8");
 test("the retired-epoch refusal is raised before the intent barrier, with exactly the text the renderer matches", () => {
   const epochStudio = crate("store/epoch_studio.rs");
-  const refusal = epochStudio.indexOf('return Err(invalid("edit belongs to a retired epoch"));');
-  const barrier = epochStudio.indexOf("self.prepare_epoch_intent_with_io(", refusal);
-  assert.ok(refusal > 0 && barrier > refusal, "the refusal precedes the intent barrier");
-  assert.equal(epochStudio.slice(epochStudio.lastIndexOf("fn ", refusal), refusal).includes("prepare_epoch_intent_with_io"), false, "nothing is journalled before it in that function");
+  for (const [guard, barrier] of [
+    ["require_edit_epoch(unit.doc_id(), expected_doc_id)?;", "self.prepare_epoch_intent_with_io("],
+    ["require_edit_epoch(unit.doc_id(), expected)?;", "self.prepare_verified_member_intent("],
+  ]) {
+    const refusal = epochStudio.indexOf(guard), method = epochStudio.lastIndexOf("fn ",refusal);
+    assert.ok(refusal > 0 && epochStudio.indexOf(barrier,method) > refusal, "both writers check the exact epoch before their intent barrier");
+  }
+  assert.match(epochStudio, /if actual != expected\s*\{\s*return Err\(invalid\("edit belongs to a retired epoch"\)\)/);
   assert.match(epochStudio, /fn invalid\(error: impl std::fmt::Display\) -> AppError \{\s*AppError::Invalid\(format!\("epoch studio: \{error\}"\)\)/, "its prefix");
   assert.match(crate("lib.rs"), /#\[error\("\{0\}"\)\]\s*Invalid\(String\)/, "AppError::Invalid displays its text unchanged");
   assert.equal(sourcesOf('"edit belongs to a retired epoch"').reduce((n, s) => n + s.count, 0), 1, "one producer");

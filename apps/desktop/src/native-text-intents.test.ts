@@ -61,6 +61,10 @@ test("native queues require sticky version4 and never truncate capacity", () => 
   }));
   assert.throws(() => decodeNativeTextIntents(queue, 4));
   assert.equal(Object.keys(queue).length, MAX_NATIVE_TEXT_INTENTS + 1);
+  const intents = Object.values(queue);
+  const full = Object.fromEntries(intents.slice(0,-1).map(intent => [intent.token,intent]));
+  assert.throws(() => retainNativeTextIntent(full, intents.at(-1)!), /16 chat changes waiting/);
+  assert.equal(Object.keys(full).length, MAX_NATIVE_TEXT_INTENTS);
 });
 test("native founder settings stay exact and obey native byte limits", () => {
   const found = { kind: "found", token, displayName: "Catte", serverName: "Group", advertise: "", relay: "relay", rendezvous: "", isDm: false };
@@ -68,4 +72,19 @@ test("native founder settings stay exact and obey native byte limits", () => {
   for (const patch of [{ displayName: "" }, { serverName: "💜".repeat(65) }, { advertise: "a".repeat(4097) }, { isDm: 1 }]) {
     assert.throws(() => decodeNativeTextIntents({ [token]: { ...found, ...patch } }, 4));
   }
+});
+
+test("critical continuity preserves one exact held-post decision and a distinct predecessor", () => {
+  const review = { kind: "review", token, server: 2, channel: "9", expectedContext: "02".repeat(32),
+    caseId: "03".repeat(32), action: "04".repeat(32), originalDigest: "05".repeat(32),
+    removalHeader: "06".repeat(32), removalEpoch: "7", previousDecision: "07".repeat(32), choice: "reopen" } as const;
+  const prior = retainNativeTextIntent({}, review);
+  assert.deepEqual(decodeNativeTextIntents(JSON.parse(JSON.stringify(prior)), 4), prior);
+  assert.throws(() => retainNativeTextIntent(prior, { ...review, previousDecision: "08".repeat(32) }));
+  assert.throws(() => retainNativeTextIntent(prior, { ...review, token: "09".repeat(32) }));
+  for (const patch of [{ previousDecision: null }, { removalEpoch: "0" }, { server: 0 }, { choice: "delete" }]) {
+    assert.throws(() => decodeNativeTextIntents({ [token]: { ...review, ...patch } }, 4));
+  }
+  const nonceZero = "01".repeat(16) + "00".repeat(16);
+  assert.throws(() => decodeNativeTextIntents({ [nonceZero]: { ...review, token: nonceZero } }, 4));
 });

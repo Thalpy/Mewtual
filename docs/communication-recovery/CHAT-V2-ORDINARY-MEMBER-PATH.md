@@ -248,6 +248,12 @@ Removal changes active view, never deletes the audit. Unproven late removed acti
 Held pending the separately authorized moderation path; ordinary concurrent edits resolve
 automatically without a user repair prompt.
 
+In **Chat history → Held posts**, the founder can select a removal and
+paste the current contact code from an already connected member. The app
+checks that member for eligible posts from the removed admission and
+refreshes the held list. Checking a device leaves any moderation
+decision for the founder to make separately.
+
 ## Discovering missed originals from a joined member
 
 An explicitly approved joined contact can answer a connected request for one
@@ -296,9 +302,12 @@ wire reservation and native invocation. Disk work holds the
 original row permit, which is released before waiting on the network.
 
 Each staged original keeps its verified ledger and exact unfinished ancestor
-traversal across local batches. One row parks at most one paid original,
-including its original reply and staging charges, and gives it up to fifteen
-seconds to start each remaining cut. Work already admitted can finish.
+traversal across local batches. One row parks at most one active paid original
+with its original reply and staging charges. Preparing and receiving an
+exact original has one 15-second entry deadline. After timely receipt,
+local replay has a separate fixed 15-second window from receipt. An active
+ancestor walk caps both windows at its original deadline. Work already
+admitted can finish.
 Other peer sweeps resume when that original settles or expires. The worker
 releases the row permit between batches and
 rechecks the original connection, approval and governing selection whenever
@@ -311,9 +320,9 @@ write postpones that target while the local row rechecks its exact selector,
 including after the original connection ends. A staged live mutation supplies
 dependency knowledge without publishing a new body before archive selection.
 On authenticated absence the attempted write releases its slot. An approved
-author's next history sweep can retry it. On mounted rows, joined message
-reads use the guarded archive. Older layouts without an archive can use
-their live ledger. IPC output retains the row permit until publication, and the renderer
+author's next history sweep can retry it. Joined message reads use the
+guarded archive when mounted. Only unmounted layouts can read from the
+hot ledger. IPC output retains the row permit until publication, and the renderer
 invalidates older in-flight bodies. Normal conversation navigation and full
 invalidation request one guarded received-history page after active chat work
 finishes. One physical page read remains in flight across view changes.

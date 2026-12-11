@@ -42,14 +42,16 @@ pub use projection_admission::{
     ProjectionCloseCompletion, ProjectionGroup, ProjectionGroupCloseCompletion,
     ProjectionGroupView, ProjectionGroupViewRevoker, ProjectionOpenAdmission, ProjectionView,
     ProjectionViewRevoker, V2AdmissionCloseCompletion, V2ArchivedHeaderRefusal,
-    V2AuthenticatedAdmission, V2FounderExpectation, V2FounderPrefixVerifier, V2FounderReplayCursor,
-    V2FrozenAdmission, V2GeneralAcceptanceSource, V2GeneralCandidate, V2GeneralExpectation,
-    V2GeneralPrefixVerifier, V2GeneralRetiredData, V2HostSelectionExpectation,
-    V2KnownGoverningParent, V2LiveMemberObservation, V2LocalArchiveOriginal, V2OrdinaryDependency,
-    V2OrdinaryKeyCall, V2OrdinaryReceiveStatus, V2OrdinarySigningGuard, V2OrdinarySigningPlan,
-    V2OriginNegative, V2PreparedSelectedHistoryData, V2ProjectionOrigin, V2RetiredAppendData,
-    V2SelectedHistoryHashData, V2SelectedHistoryNodeData, V2SelectedHistoryTipData,
-    V2SelectedParentProof, V2VerifiedAppendCandidate, MAX_SELECTED_HISTORY_PROOF_HASHES,
+    V2AuthenticatedAdmission, V2CheckedReviewedCreate, V2FounderExpectation,
+    V2FounderPrefixVerifier, V2FounderReplayCursor, V2FrozenAdmission, V2GeneralAcceptanceSource,
+    V2GeneralCandidate, V2GeneralExpectation, V2GeneralPrefixVerifier, V2GeneralRetiredData,
+    V2HostSelectionExpectation, V2KnownGoverningParent, V2LiveMemberObservation,
+    V2LocalArchiveOriginal, V2OrdinaryDependency, V2OrdinaryKeyCall, V2OrdinaryReceiveStatus,
+    V2OrdinarySigningGuard, V2OrdinarySigningPlan, V2OriginNegative, V2PreparedSelectedHistoryData,
+    V2ProjectionOrigin, V2RemovedCreateEvidence, V2RemovedCreateRecord, V2RetiredAppendData,
+    V2ReviewedCreateCheck, V2SelectedHistoryHashData, V2SelectedHistoryNodeData,
+    V2SelectedHistoryTipData, V2SelectedParentProof, V2VerifiedAppendCandidate,
+    MAX_REMOVED_CREATE_RECORD_BYTES, MAX_SELECTED_HISTORY_PROOF_HASHES,
 };
 pub use storage::{ChatSnapshot, Page, PageCursor, MAX_PAGE_BYTES, MAX_PAGE_RECORDS};
 
@@ -110,6 +112,9 @@ pub enum ChatError {
     AuthorityConflict,
     #[error("typed chat retained capacity is full")]
     Capacity,
+    /// An ordinary action or its ancestor could not fit in this ledger.
+    #[error("the ordinary chat receive ledger is full")]
+    LedgerCapacity,
     #[error("typed chat dependency or target is invalid")]
     Dependency,
     #[error("typed chat action is not authorized")]

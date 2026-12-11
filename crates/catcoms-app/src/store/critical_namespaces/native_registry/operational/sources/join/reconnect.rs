@@ -41,7 +41,7 @@ pub struct NativeTextJoinedContactApprovalProof {
 }
 
 impl NativeTextJoinedReconnect {
-    pub(super) fn as_restored(mut self) -> Self {
+    pub(super) fn into_restored(mut self) -> Self {
         if let Some(candidate) = self.member.as_mut() {
             candidate.restored = true;
         }

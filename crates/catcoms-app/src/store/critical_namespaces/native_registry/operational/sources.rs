@@ -19,26 +19,41 @@ mod invite;
 pub use invite::NativeTextInvitePublication;
 mod join;
 pub use join::{
+    NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
     NativeTextJoinedArchiveDependency, NativeTextJoinedArchiveReplay,
     NativeTextJoinedArchivedActions, NativeTextJoinedContactApprovalProof,
     NativeTextJoinedContactConsent, NativeTextJoinedDelivery,
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyExchange,
     NativeTextJoinedDependencyProvider, NativeTextJoinedDependencyResponse,
     NativeTextJoinedExchange, NativeTextJoinedGoverningExchange, NativeTextJoinedGoverningIncoming,
-    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
-    NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
-    NativeTextJoinedInstallation, NativeTextJoinedMemberFinalPreparation,
-    NativeTextJoinedMemberIngressPreparation, NativeTextJoinedMemberLedger,
-    NativeTextJoinedMemberProjection, NativeTextJoinedMemberPublication,
-    NativeTextJoinedMemberPublicationReceipt, NativeTextJoinedMemberReceiver,
-    NativeTextJoinedMemberSaveJob, NativeTextJoinedReceivedOriginal, NativeTextJoinedReconnect,
-    NativeTextJoinedRequestPreparation, NativeTextJoinedRowSelection,
-    NativeTextJoinedSavedContactApprovals, NativeTextJoinedSelectionPreparation,
+    NativeTextJoinedGoverningPollObservation, NativeTextJoinedGoverningProvider,
+    NativeTextJoinedGoverningResponse, NativeTextJoinedHistoryExchange,
+    NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse, NativeTextJoinedInstallation,
+    NativeTextJoinedMemberFinalPreparation, NativeTextJoinedMemberIngressPreparation,
+    NativeTextJoinedMemberLedger, NativeTextJoinedMemberProjection,
+    NativeTextJoinedMemberPublication, NativeTextJoinedMemberPublicationReceipt,
+    NativeTextJoinedMemberReceiver, NativeTextJoinedMemberSaveJob,
+    NativeTextJoinedReceivedOriginal, NativeTextJoinedReconnect,
+    NativeTextJoinedRequestPreparation, NativeTextJoinedReviewExchange,
+    NativeTextJoinedReviewResponse, NativeTextJoinedReviewedActions, NativeTextJoinedReviewedPage,
+    NativeTextJoinedRowSelection, NativeTextJoinedSavedContactApprovals,
+    NativeTextJoinedSelectionPreparation,
 };
+pub use join::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+    MAX_NATIVE_HISTORY_PEERS, NATIVE_HISTORY_EXACT_TURN_BYTES, NATIVE_HISTORY_SWEEP_METADATA_BYTES,
+};
+#[cfg(any(windows, target_os = "linux"))]
+mod local_departure;
 mod member;
+#[cfg(any(windows, target_os = "linux"))]
+pub use local_departure::{
+    NativeTextAdmittedLocalDeparture, NativeTextLocalDepartureCapture,
+    NativeTextLocalDepartureReceipt, NativeTextPreparedLocalDeparture,
+};
 mod network;
 mod recovered_founder;
-pub use member::NativeTextFounderDependencyProvider;
+pub use member::{NativeTextFounderDependencyProvider, NativeWorkspaceFileProvider};
 pub use member::{
     NativeTextFounderMemberIngressPreparation, NativeTextFounderMemberPublication,
     NativeTextFounderMemberPublicationReceipt, NativeTextFounderMemberReceiver,
@@ -58,7 +73,9 @@ pub use retirement::{
 pub use ui_add_retirement::NativeTextUiAddRetirement;
 
 const MAX_SOURCES: usize = 64;
-const CONTROL_BYTES: usize = 64 * 1024;
+// The collection owns a single joined row. Pay its discovery grants and
+// native sweep state here, alongside the original mounted-join invoice.
+const CONTROL_BYTES: usize = 192 * 1024 + join::ARCHIVE_RELAY_SWEEP_BYTES;
 const ENTRY_BYTES: usize = 512 * 1024;
 
 /// Original affine-entry book. Captures keep only Weak; any temporary strong
@@ -291,6 +308,10 @@ impl<R> NativeTextCreationInputs<R> {
             clock,
         }
     }
+
+    pub(super) fn recovery_control_rng(&mut self) -> &mut R {
+        &mut self.rng
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -299,9 +320,14 @@ pub enum NativeTextCreationRefusal {
     Busy,
     Conflict,
     ExistingRequiresRestore,
+    /// The selected index already holds this layout's one founder slot.
+    FounderAlreadyExists,
     Storage,
     DeviceOutcomeUnknown,
     NetworkOutcomeUnknown,
+    /// The original founder's optional review declaration may have moved
+    /// Current. Only cold authenticated recovery may finish it now.
+    ReviewCatalogReopen,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NativeTextCreationProgress {
@@ -345,20 +371,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextCreationJob<T, R> {
     pub fn prepare_device(
         mut self,
     ) -> Result<NativeTextCreationProgress, NativeTextCreationRefusal> {
-        self.keys
-            .require_device()
-            .map_err(|_| NativeTextCreationRefusal::Unavailable)?;
-        if !self.command.scope.is_open() || !self.command.ui.is_current_cached() {
-            return Err(NativeTextCreationRefusal::Unavailable);
-        }
+        self.require_current()?;
         let body = self
             .loan
             .body
             .as_mut()
             .ok_or(NativeTextCreationRefusal::Unavailable)?;
-        if !body.work.is_live_cached() {
-            return Err(NativeTextCreationRefusal::Unavailable);
-        }
         // The concrete whole driver owns the SAME device after the input
         // handoff. Its presence cannot authorize another generation, nor may
         // an exact retry mistake that owned handoff for a lost Device result.
@@ -379,15 +397,7 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextCreationJob<T, R> {
             #[cfg(test)]
             tests::after_device_cache();
         }
-        if !self.command.scope.is_open()
-            || !self.command.ui.is_current_cached()
-            || !body.work.is_live_cached()
-        {
-            return Err(NativeTextCreationRefusal::Unavailable);
-        }
-        self.keys
-            .require_device()
-            .map_err(|_| NativeTextCreationRefusal::Unavailable)?;
+        self.require_current()?;
         self.loan.recorded = true;
         Ok(NativeTextCreationProgress::DevicePrepared)
     }

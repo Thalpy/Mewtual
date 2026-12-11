@@ -9,6 +9,7 @@ use catcoms_app::store::{
     NativeUiInvocationMetadata,
 };
 use catcoms_replication::chat::ActionId;
+use catcoms_rt::RequestAuthority;
 use tokio::sync::OwnedMutexGuard;
 
 pub(super) const NATIVE_ROWS: usize = 2;
@@ -94,12 +95,82 @@ pub(super) struct NativeRowData {
 
 /// Serialize the original native row's local reads and writes. A waiter holds
 /// no UI guard or Core loan, and network effects never retain this permit.
+pub(super) struct StudioPixelVisit {
+    pub(super) row: std::sync::Weak<NativeMemberWork>,
+    pub(super) server: u64,
+    pub(super) context: [u8; 32],
+    pub(super) token: [u8; 16],
+    pub(super) target: catcoms_replication::studio::StudioTarget,
+    pub(super) ended: tokio::sync::watch::Sender<bool>,
+}
 pub(super) struct NativeMemberWork {
+    pub(super) copies: crate::native_text::copy_receipts::Copies,
+    // Monotonic for this registration. A newly admitted membership gets a fresh owner.
+    pub(super) files_retired: AtomicBool,
+    /// A fresh IPC file selection and the original background receiver share the
+    /// same paid Discovery observer. It cannot outlive this installed row.
+    pub(super) founder_workspace_contacts:
+        Arc<std::sync::Mutex<Option<catcoms_app::store::NativeTextFounderArchivePeers>>>,
+    pub(super) workspace_wake: tokio::sync::Notify,
+    /// One bit per durable profile slot. Every edit to the same slot coalesces.
+    pub(super) profile_changes: std::sync::atomic::AtomicU64,
+    /// Coalesced first mutual confirmations on this row. A local save only
+    /// wakes its journal tail. A new reader can also need earlier revisions.
+    pub(super) workspace_peer_replay: AtomicBool,
+    /// Share one wake permit while keeping local edits and peer arrivals
+    /// independently pending. An empty room needs no second wait queue.
+    pub(super) workspace_mutation: AtomicBool,
+    /// Watching starts with a real Studio visit. An automatic Index refresh
+    /// keeps the selected object so two readers continue to pull its edits.
+    pub(super) studio_watch: std::sync::Mutex<Option<catcoms_replication::studio::StudioTarget>>,
+    pub(super) studio_wake: tokio::sync::Notify,
     pub(super) publication_wake: tokio::sync::Notify,
-    pub(super) joined_worker_generation: AtomicU64,
+    pub(super) worker_generation: AtomicU64,
+    #[cfg(test)]
+    pub(super) last_governing_selection: tokio::sync::watch::Sender<Option<GoverningSelection>>,
+    #[cfg(test)]
+    pub(super) governing_readback: StdMutex<Option<GoverningReadback>>,
+    #[cfg(test)]
+    archive_observations: StdMutex<Box<ArchiveSelectionObservations>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
     local: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GoverningSelection {
+    pub(super) generation: u64,
+    pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    pub(super) selected_at: u64,
+}
+
+#[cfg(test)]
+pub(super) struct GoverningReadback {
+    pub(super) generation: u64,
+    pub(super) epoch: u64,
+    pub(super) answer: tokio::sync::oneshot::Sender<GoverningReadbackProof>,
+}
+
+#[cfg(test)]
+pub(super) struct GoverningReadbackProof {
+    pub(super) generation: u64,
+    pub(super) position: (catcoms_replication::chat::owner_header::OwnerHeaderId, u64),
+    pub(super) checked_at: u64,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct ArchiveSelectionObservations {
+    times: std::collections::VecDeque<(ActionId, u64)>,
+    overlap: Option<ArchiveOverlapProbe>,
+}
+
+#[cfg(test)]
+struct ArchiveOverlapProbe {
+    action: ActionId,
+    held: Arc<dyn RequestAuthority>,
+    selected: tokio::sync::oneshot::Sender<bool>,
 }
 
 const MAX_UNSETTLED_ARCHIVE_CHANGES: usize = 8;
@@ -118,14 +189,101 @@ pub(super) struct ArchiveChange {
 }
 
 impl NativeMemberWork {
-    fn new() -> Self {
+    pub(super) fn request_workspace_replay(&self) {
+        self.workspace_peer_replay
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.workspace_wake.notify_one();
+    }
+
+    pub(super) fn wake_profile(&self, slot: u8) {
+        if let Some(bit) = 1u64.checked_shl(u32::from(slot)) {
+            self.profile_changes
+                .fetch_or(bit, std::sync::atomic::Ordering::Release);
+            self.workspace_wake.notify_one();
+        }
+    }
+    pub(super) fn wake_workspace_tail(&self) {
+        self.workspace_mutation
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.workspace_wake.notify_one();
+    }
+
+    pub(super) fn new() -> Self {
         Self {
+            copies: Default::default(),
+            files_retired: AtomicBool::new(false),
+            founder_workspace_contacts: Default::default(),
+            workspace_wake: tokio::sync::Notify::new(),
+            workspace_peer_replay: AtomicBool::new(false),
+            profile_changes: std::sync::atomic::AtomicU64::new(0),
+            workspace_mutation: AtomicBool::new(false),
+            studio_watch: Default::default(),
+            studio_wake: tokio::sync::Notify::new(),
             publication_wake: tokio::sync::Notify::new(),
-            joined_worker_generation: AtomicU64::new(0),
+            worker_generation: AtomicU64::new(0),
+            #[cfg(test)]
+            last_governing_selection: tokio::sync::watch::Sender::new(None),
+            #[cfg(test)]
+            governing_readback: StdMutex::new(None),
+            #[cfg(test)]
+            archive_observations: Default::default(),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
             local: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    /// Record a successful archive write or checked durable reconciliation.
+    /// A staged projection or an attempted reservation cannot prove it.
+    #[cfg(test)]
+    pub(super) fn record_archive_selection(&self, action: ActionId, selected_at: u64) {
+        const RETAINED_OBSERVATIONS: usize = 64;
+        let mut observations = self.archive_observations.lock().unwrap();
+        let times = &mut observations.times;
+        if times.iter().any(|(original, _)| *original == action) {
+            return;
+        }
+        if times.len() == RETAINED_OBSERVATIONS {
+            times.pop_front();
+        }
+        times.push_back((action, selected_at));
+        // Capture the original request's status at durable selection. A test
+        // waiting for the signal may resume after the request lifetime ends.
+        if observations
+            .overlap
+            .as_ref()
+            .is_some_and(|probe| probe.action == action)
+        {
+            let probe = observations.overlap.take().unwrap();
+            let _ = probe.selected.send(probe.held.authorized());
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn observe_archive_overlap(
+        &self,
+        action: ActionId,
+        held: Arc<dyn RequestAuthority>,
+    ) -> tokio::sync::oneshot::Receiver<bool> {
+        let (selected, observation) = tokio::sync::oneshot::channel();
+        let mut observations = self.archive_observations.lock().unwrap();
+        assert!(observations.overlap.is_none());
+        observations.overlap = Some(ArchiveOverlapProbe {
+            action,
+            held,
+            selected,
+        });
+        observation
+    }
+
+    #[cfg(test)]
+    pub(super) fn archive_selection_time(&self, action: ActionId) -> Option<u64> {
+        self.archive_observations
+            .lock()
+            .unwrap()
+            .times
+            .iter()
+            .find_map(|(original, time)| (*original == action).then_some(*time))
     }
 
     pub(super) async fn foreground(
@@ -136,6 +294,20 @@ impl NativeMemberWork {
             biased;
             _ = scope.cancelled() => None,
             guard = self.local.clone().lock_owned() => Some(guard),
+        }
+    }
+
+    /// An already admitted request may keep its place while the row is
+    /// busy. Either original retirement wins before it can borrow the row.
+    pub(super) async fn foreground_for_request(
+        &self,
+        row: RequestCancellation,
+        request: &dyn RequestAuthority,
+    ) -> Option<OwnedMutexGuard<()>> {
+        tokio::select! {
+            biased;
+            _ = request.revoked() => None,
+            permit = self.foreground(row) => permit,
         }
     }
 
@@ -412,7 +584,6 @@ impl ServerTable {
     pub(super) fn len(&self) -> usize {
         self.rows.len()
     }
-    #[cfg(test)]
     pub(super) fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -444,6 +615,40 @@ impl ServerTable {
         match self.rows.get(id) {
             Some(Row::TextV2(row)) => Some(row),
             _ => None,
+        }
+    }
+
+    /// Called in the same short exact-row guard as admitted departure.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn fence_native_departure(&mut self, id: u64) {
+        match self.rows.get_mut(&id) {
+            Some(Row::TextV2(row)) => row.fence(),
+            _ => unreachable!("checked original native row"),
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn matches_native_departure(
+        &self,
+        id: u64,
+        selection: &NativeSelection,
+        instance: u64,
+        target: &NativeTextVaultAuthenticationCheck,
+    ) -> bool {
+        self.native(&id).is_some_and(|row| {
+            row.data.retiring
+                && row.data.instance == instance
+                && row.data.selection.same_original(selection)
+                && row.data.target.same_original(target)
+        })
+    }
+
+    /// Extract the already checked original after a physical durability receipt.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn take_native_departure(&mut self, id: u64) -> NativeRow {
+        match self.rows.remove(&id) {
+            Some(Row::TextV2(row)) => row,
+            _ => unreachable!("the same table guard retained the retiring row"),
         }
     }
     pub(super) fn native_iter(&self) -> impl Iterator<Item = (&u64, &NativeRow)> {
@@ -618,6 +823,90 @@ impl ServerTable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Debug)]
+    struct AdmittedRequest(RequestCancellation);
+
+    #[async_trait::async_trait]
+    impl RequestAuthority for AdmittedRequest {
+        fn authorized(&self) -> bool {
+            !self.0.is_cancelled()
+        }
+
+        async fn revoked(&self) {
+            self.0.clone().cancelled().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn joined_governing_request_keeps_its_queue_position_or_retires() {
+        let work = NativeMemberWork::new();
+        let (row_live, row_signal) = watch::channel(false);
+        let row = RequestCancellation::new(row_signal, None);
+        let (request_live, request_signal) = watch::channel(false);
+        let request = AdmittedRequest(RequestCancellation::new(request_signal, None));
+
+        let held = work.try_background().unwrap();
+        let mut admitted = Box::pin(work.foreground_for_request(row.clone(), &request));
+        let mut later = Box::pin(work.foreground(row.clone()));
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(admitted.as_mut(), ctx).is_pending());
+            assert!(std::future::Future::poll(later.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(held);
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(later.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(admitted.await.unwrap());
+        drop(later.await.unwrap());
+
+        let held = work.try_background().unwrap();
+        let mut admitted = Box::pin(work.foreground_for_request(row.clone(), &request));
+        std::future::poll_fn(|ctx| {
+            assert!(std::future::Future::poll(admitted.as_mut(), ctx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        request_live.send_replace(true);
+        drop(held);
+        assert!(
+            admitted.await.is_none(),
+            "revocation wins over a ready permit"
+        );
+        assert!(work.try_background().is_some());
+
+        let (_fresh_live, fresh_signal) = watch::channel(false);
+        let fresh = AdmittedRequest(RequestCancellation::new(fresh_signal, None));
+        row_live.send_replace(true);
+        assert!(work.foreground_for_request(row, &fresh).await.is_none());
+    }
+
+    #[test]
+    fn archive_readback_observes_first_exact_selection_only_on_its_row() {
+        let work = NativeMemberWork::new();
+        let original = ActionId::from_bytes([1; 32]);
+        let target = ActionId::from_bytes([2; 32]);
+        assert_eq!(work.reserve_archive_change(original, target), Some(true));
+        work.settle_archive_change(original, target);
+        assert_eq!(work.archive_selection_time(original), None);
+        work.record_archive_selection(original, 7);
+        work.record_archive_selection(original, 11);
+        assert_eq!(work.archive_selection_time(original), Some(7));
+        assert_eq!(work.archive_selection_time(target), None);
+        assert_eq!(
+            NativeMemberWork::new().archive_selection_time(original),
+            None
+        );
+        for byte in 2..=65 {
+            work.record_archive_selection(ActionId::from_bytes([byte; 32]), 15);
+        }
+        assert_eq!(work.archive_selection_time(original), None);
+        assert_eq!(work.archive_selection_time(target), Some(15));
+    }
 
     #[test]
     fn joined_archive_debt_stays_targeted_and_recovers_exactly() {

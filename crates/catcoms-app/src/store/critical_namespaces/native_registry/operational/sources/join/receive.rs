@@ -9,12 +9,18 @@ catcoms_rt::redacted_debug! {
 }
 
 use super::*;
+use crate::store::persistence::governance_layout::joined::review_receive::{
+    pinned_founder, SelectedReceivedApproval,
+};
 use crate::store::persistence::v2_member_outbox::{member_outbox_key, MemberSavedOriginal};
-use crate::store::persistence::v2_member_transport::replay_local_member_dependencies;
+use crate::store::persistence::v2_member_transport::{
+    receive_ledger_refusal, replay_local_member_dependencies,
+};
 use crate::store::persistence::v2_shared_history::{
     PreparedSharedHistoryRecord, SharedHistoryActionPage, SharedHistoryActionQuery,
-    SharedHistoryMessageSelection, SharedHistoryProjectionLease, SharedHistoryReplay,
-    SharedHistoryScope, ARCHIVED_PROJECTION_WORK, SHARED_HISTORY_RECORD_FEE,
+    SharedHistoryProjectionLease, SharedHistoryReplay, SharedHistoryReplayCredit,
+    SharedHistoryScope, SharedHistoryTargetSelection, ARCHIVED_LEDGER_LIMITS,
+    ARCHIVED_PROJECTION_WORK, SHARED_HISTORY_RECORD_FEE,
 };
 use crate::store::ServerStore;
 use catcoms_net::{
@@ -22,9 +28,10 @@ use catcoms_net::{
     NativeChatMemberGossipError, NativeChatMemberGossipEvent, NativeChatMemberIngress,
 };
 use catcoms_replication::chat::{
-    ActionId, ChatLedger, GuardedMessageProjection, GuardedProjection, LedgerLimits,
-    ProjectionGroupView, ProjectionView, Realm, V2GeneralPrefixVerifier, V2OrdinaryReceiveStatus,
-    MAX_ACTION_BYTES, MAX_PARENTS,
+    owner_bodies::ReviewStreamRecord, ActionId, ActionState, Body, ChatLedger,
+    GuardedMessageProjection, GuardedProjection, LedgerLimits, ProjectionGroupView, ProjectionView,
+    Realm, SignedAction, V2GeneralPrefixVerifier, V2OrdinaryReceiveStatus, MAX_ACTION_BYTES,
+    MAX_PARENTS,
 };
 use catcoms_rt::Topic;
 use catcoms_sync::owner_v2::{SelectedV2MemberEnvelope, MAX_V2_MEMBER_TRANSPORT_BYTES};
@@ -34,8 +41,13 @@ mod archive_discovery;
 mod contact;
 mod contact_recovery;
 mod dependencies;
+mod discovery;
+mod founder_consent;
 mod governing;
 mod history_discovery;
+mod removed_review;
+mod review_delivery;
+mod workspace_wiki;
 pub(super) use archive_discovery::ArchiveRelayState;
 pub use contact_recovery::NativeTextJoinedSavedContactApprovals;
 pub use dependencies::{
@@ -43,12 +55,25 @@ pub use dependencies::{
     NativeTextJoinedDependencyAttachRefusal, NativeTextJoinedDependencyExchange,
     NativeTextJoinedDependencyProvider, NativeTextJoinedDependencyResponse,
 };
+pub use discovery::{
+    NativeTextJoinedDiscovery, NativeTextJoinedDiscoveryExchange, NativeTextJoinedDiscoveryReply,
+};
+pub(super) use discovery::{PassiveHistoryPeers, PASSIVE_DISCOVERY_PEERS};
+pub(super) use founder_consent::FounderRouteConsentState;
+pub use founder_consent::{
+    NativeTextFounderRouteApproval, NativeTextFounderRouteAttempt, NativeTextFounderRouteGesture,
+};
 pub use governing::{
     NativeTextJoinedGoverningExchange, NativeTextJoinedGoverningIncoming,
-    NativeTextJoinedGoverningProvider, NativeTextJoinedGoverningResponse,
+    NativeTextJoinedGoverningPollObservation, NativeTextJoinedGoverningProvider,
+    NativeTextJoinedGoverningResponse,
 };
 pub use history_discovery::{
     NativeTextJoinedHistoryExchange, NativeTextJoinedHistoryPage, NativeTextJoinedHistoryResponse,
+};
+pub use review_delivery::{
+    NativeTextJoinedReviewExchange, NativeTextJoinedReviewResponse,
+    NativeTextJoinedReviewedActions, NativeTextJoinedReviewedPage,
 };
 
 const INGRESS_FEE: usize = 8 * 1024;
@@ -133,6 +158,16 @@ impl ReceiveOrigin {
 }
 
 impl NativeTextJoinedReceivedOriginal {
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    pub(in crate::store::critical_namespaces::native_registry) fn signing_dependency_for_test(
+        &self,
+    ) -> crate::store::V2MemberDependency<'_> {
+        crate::store::V2MemberDependency {
+            action: self.opened.action_data(),
+            admission: self.opened.admission_data(),
+        }
+    }
+
     pub fn is_for_original_row_cached(&self, selection: &NativeTextJoinedRowSelection) -> bool {
         self.selection.same_original(selection)
             && selection.is_current_cached()
@@ -179,7 +214,17 @@ struct ReceiverSource<'a, R: CryptoRngCore> {
     store: &'a ServerStore,
     warm: Option<&'a JoinedPendingIo>,
     registration: NativeTextJoinedRegistrationData,
+    rejoin_predecessor: Option<catcoms_sync::SelectedRejoinRemoval>,
     founder: Option<PeerId>,
+    founder_hint: &'a Arc<OnceLock<PeerId>>,
+}
+
+struct PaidReceiverLedger {
+    view: ProjectionView,
+    ledger: ChatLedger,
+    // Receipt checks can fail after replay. Drop all paid state before
+    // making its memory available to another caller on either path.
+    fee: CatalogReadReservation,
 }
 
 pub(in crate::store::critical_namespaces::native_registry) struct NativeTextJoinedSharedHistoryRecord
@@ -256,6 +301,14 @@ impl NativeTextJoinedArchivedActions {
 }
 
 impl NativeTextJoinedMemberProjection {
+    /// A detached reviewed copy can be read but cannot supply a new
+    /// ordinary reply parent. A selected ordinary original takes priority.
+    pub fn is_reviewed_only(&self) -> bool {
+        self.archive
+            .as_ref()
+            .is_some_and(|archive| archive.review.is_some())
+    }
+
     /// Exact member of the replayed target's selected archive action set.
     /// Historical dependencies and local outbox entries cannot satisfy it.
     pub fn archived_includes(&self, action: ActionId) -> bool {
@@ -339,7 +392,13 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             }
             let own =
                 catcoms_replication::chat::owner_header::OwnerBodyId::from_bytes(*own.as_bytes());
+            let original_a1 =
+                crate::store::critical_namespaces::joined_pin::require_a1_founder_route_profile(
+                    source.store,
+                )
+                .is_ok();
             crate::store::NativeTextRoster::from_selected(source.store, replay, own)
+                .map(|roster| roster.with_founder_route_option(original_a1))
                 .map_err(|_| V2MemberSaveRefusal::Failed)
         })
     }
@@ -391,27 +450,44 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<(bool, Option<NativeTextJoinedMemberProjection>), V2MemberSaveRefusal> {
+        let mut replay = SharedHistoryReplayCredit::default();
         let (ledger, (mounted, selected)) = self
             .prepare_member_ledger_with(
                 selection,
                 channel,
-                (caller.clone(), ReceiverView::LocalArchive),
+                (
+                    caller.clone(),
+                    ReceiverView::LocalArchive,
+                    LedgerRegistryProof::Full,
+                ),
                 |_| Ok(Some(())),
-                |source, ledger, view, ()| {
-                    let mounted = source
-                        .store
-                        .has_mounted_shared_history()
-                        .map_err(|_| V2MemberSaveRefusal::Busy)?;
-                    if !mounted {
-                        return Ok((false, None));
+                |source, ledger, view, (), _| match source.replay_archived_target(
+                    ledger,
+                    view,
+                    create,
+                    &caller,
+                    &mut replay,
+                    rng,
+                )? {
+                    SharedHistoryTargetSelection::Unmounted => Ok((false, None)),
+                    SharedHistoryTargetSelection::Replayed(selected) => {
+                        Ok((true, Some((selected, None))))
                     }
-                    source
-                        .replay_archived_message(ledger, view, create, &caller, rng)
-                        .map(|selected| (true, selected))
+                    SharedHistoryTargetSelection::Empty(ordinary) => {
+                        let receipt = source.replay_reviewed_target(
+                            ledger,
+                            view,
+                            create,
+                            &caller,
+                            &mut replay,
+                            rng,
+                        )?;
+                        Ok((true, receipt.map(|receipt| (ordinary, Some(receipt)))))
+                    }
                 },
             )?
             .ok_or(V2MemberSaveRefusal::Unavailable)?;
-        let Some(selected) = selected else {
+        let Some((selected, review)) = selected else {
             return Ok((mounted, None));
         };
         use V2MemberSaveRefusal as Refusal;
@@ -436,8 +512,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     selected,
                     _view: ledger.view,
                     _ledger: ledger.ledger,
+                    review,
                     _invocation: Some(ledger._invocation),
                     _fee: ledger._fee,
+                    _replay: replay,
                 }),
             )),
         ))
@@ -501,6 +579,85 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         })
     }
 
+    pub fn prepare_workspace_subscription(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        caller: RequestCancellation,
+    ) -> Result<crate::store::NativeWorkspaceSubscription, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let ingress = self
+            .original
+            .tcp
+            .upgrade()
+            .ok_or(Refusal::Unavailable)?
+            .capture_workspace_ingress()
+            .map_err(|_| Refusal::Unavailable)?;
+        let (issuer, _) = self.workspace_keys(selection, &caller)?;
+        let row = Arc::downgrade(&selection.original);
+        let contacts: catcoms_net::WorkspaceContactLookup = Arc::new(move |peer, connection| {
+            let row = row.upgrade()?;
+            let table = row.passive_history_peers.try_lock().ok()?;
+            table.workspace_contact(peer, connection)
+        });
+        let (topic, observed, authentication, fee, publisher) =
+            self.with_member_receiver(selection, &caller, |source| {
+                let ReceiverSource {
+                    metadata,
+                    node,
+                    prefix,
+                    ..
+                } = source;
+                let fee = metadata
+                    .reserve_join_node(INGRESS_FEE + catcoms_net::MEMBER_DISCOVERY_RESERVATION)
+                    .map_err(|_| Refusal::Busy)?;
+                let topic = node
+                    .selected_workspace_route(prefix, channel)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let observed = node
+                    .observe_member_publication(prefix)
+                    .map_err(|_| Refusal::Unavailable)?;
+                let authentication = metadata
+                    .authentication_negative()
+                    .map_err(|_| Refusal::Unavailable)?;
+                Ok((
+                    topic,
+                    observed,
+                    authentication,
+                    fee,
+                    // A cold member can know its selected MLS head before any
+                    // founder route is present. Ordinary publishers still need
+                    // their own signed Discovery grants on their actual carriers.
+                    source
+                        .founder
+                        .or_else(|| source.founder_hint.get().copied()),
+                ))
+            })?;
+        let (invocation, live) = watch::channel(false);
+        let authority = Arc::new(JoinEffect {
+            scope: self.original.scope,
+            ui: self.original.command.ui.into_effect_negative(),
+            authentication,
+            invocation: live,
+            caller: caller.clone(),
+            row: Some(selection.clone()),
+        });
+        let signal = caller
+            .with_authority(authority)
+            .retain_custody(Arc::new(JoinFramePayment { _fee: fee }));
+        let signal = observed.constrain(signal);
+        Ok(crate::store::NativeWorkspaceSubscription {
+            publisher,
+            issuer,
+            contacts,
+            ingress,
+            discovery: topic.discovery,
+            topic: topic.topic,
+            scope: signal,
+            owner: invocation,
+        })
+    }
+
     pub fn open_member_frame(
         &self,
         selection: &NativeTextJoinedRowSelection,
@@ -523,7 +680,10 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         if !ingress.owns_frame(frame) {
             return Err(Refusal::Stale);
         }
-        self.with_member_receiver(selection, caller, |source| {
+        // Opening does not select a history record or mutate the ledger.
+        // Keep the same authenticated A1 registry held through decryption;
+        // its physical names and link are checked before the original leaves.
+        self.with_held_registry_receiver(selection, caller, |source| {
             let ReceiverSource {
                 metadata,
                 node,
@@ -558,9 +718,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self.prepare_member_ledger_with(
             selection,
             channel,
-            (caller, ReceiverView::Live),
+            (caller, ReceiverView::Live, LedgerRegistryProof::Full),
             |_| Ok(Some(())),
-            |_, _, _, ()| Ok(()),
+            |_, _, _, (), _| Ok(()),
         )?
         .map(|(ledger, ())| ledger)
         .ok_or(V2MemberSaveRefusal::Unavailable)
@@ -570,66 +730,61 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self,
         selection: &NativeTextJoinedRowSelection,
         channel: u128,
-        (caller, mode): (RequestCancellation, ReceiverView),
+        (caller, mode, proof): (RequestCancellation, ReceiverView, LedgerRegistryProof),
         prepare: impl FnOnce(&ReceiverSource<'_, R>) -> Result<Option<T>, V2MemberSaveRefusal>,
         populate: impl FnOnce(
             &ReceiverSource<'_, R>,
             &mut ChatLedger,
             &ProjectionView,
             T,
+            &dyn Fn() -> Result<(), V2MemberSaveRefusal>,
         ) -> Result<U, V2MemberSaveRefusal>,
     ) -> Result<Option<(NativeTextJoinedMemberLedger, U)>, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        let hold_registry = matches!(proof, LedgerRegistryProof::Held);
         let Some((view, ledger, observed, authentication, result, fee)) = self
-            .with_member_receiver(selection, &caller, |source| {
+            .try_member_receiver_with_registry(selection, &caller, hold_registry, |source| {
                 // Authenticate the wire reply before allocating a ledger.
                 // Both phases use this same checked physical receiver and
                 // its selected prefix, including after a cold reopen.
                 let Some(original) = prepare(&source)? else {
                     return Ok(None);
                 };
-                let ReceiverSource {
-                    metadata,
-                    node,
-                    prefix,
-                    view: group,
-                    ..
-                } = source;
-                let fee = metadata
-                    .reserve_join_node(LEDGER_FEE)
-                    .map_err(|_| Refusal::Busy)?;
-                let verifier = prefix
-                    .selected_member_verifier()
+                let mut paid = source.fresh_ledger(channel, mode)?;
+                let observed = source
+                    .node
+                    .observe_member_publication(source.prefix)
                     .map_err(|_| Refusal::Unavailable)?;
-                let group_data = &verifier.replay_data().profile().spec().group;
-                let realm = Realm::new(group_data, channel).map_err(|_| Refusal::Failed)?;
-                let mut ledger = ChatLedger::new(
-                    realm,
-                    LedgerLimits {
-                        max_actions: MAX_RECEIVED_ACTIONS,
-                        max_action_bytes: MAX_RECEIVED_BYTES,
-                    },
-                )
-                .map_err(|_| Refusal::Failed)?;
-                let mut view = match mode {
-                    ReceiverView::Live => ledger.begin_projection_view_in(group),
-                    ReceiverView::LocalArchive => {
-                        ledger.begin_local_archive_projection_view_in(group)
-                    }
-                }
-                .map_err(|_| Refusal::Unavailable)?;
-                if !view.try_ready() {
-                    return Err(Refusal::Busy);
-                }
-                let observed = node
-                    .observe_member_publication(prefix)
-                    .map_err(|_| Refusal::Unavailable)?;
-                let authentication = metadata
+                let authentication = source
+                    .metadata
                     .authentication_negative()
                     .map_err(|_| Refusal::Unavailable)?;
-                let result = populate(&source, &mut ledger, &view, original)?;
+                // The publication invocation has no external owner until
+                // this held read succeeds. Inside it, check the same live
+                // command, authentication and MLS/row negatives directly.
+                let require_current = || {
+                    self.original
+                        .require_current(&caller)
+                        .map_err(|_| Refusal::Cancelled)?;
+                    if !selection.is_current_cached()
+                        || !authentication.is_live_cached()
+                        || !observed.is_current_cached()
+                    {
+                        return Err(Refusal::Stale);
+                    }
+                    Ok(())
+                };
+                let result = populate(
+                    &source,
+                    &mut paid.ledger,
+                    &paid.view,
+                    original,
+                    &require_current,
+                )?;
+                let PaidReceiverLedger { view, ledger, fee } = paid;
                 Ok(Some((view, ledger, observed, authentication, result, fee)))
-            })?
+            })
+            .map_err(MemberReceiverRefusal::into_member)?
         else {
             return Ok(None);
         };
@@ -664,7 +819,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
     ) -> Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal> {
-        self.apply_received_member(ledger, original, caller, true)
+        self.apply_received_member(ledger, original, caller, (true, None))
     }
 
     /// Validate a live mutation and retain it as causal evidence without
@@ -675,7 +830,27 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
     ) -> Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal> {
-        self.apply_received_member(ledger, original, caller, false)
+        self.apply_received_member(ledger, original, caller, (false, None))
+    }
+
+    /// Stage an original and replay every currently missing local ancestor.
+    /// A prior cache rotation can make formerly Valid parents missing too.
+    pub fn stage_received_member_with_history(
+        &self,
+        ledger: &mut NativeTextJoinedMemberLedger,
+        original: &NativeTextJoinedReceivedOriginal,
+        caller: &RequestCancellation,
+        rng: &mut R,
+    ) -> Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal> {
+        let status = self.stage_received_member(ledger, original, caller)?;
+        if matches!(&status, V2OrdinaryReceiveStatus::WaitingForDependencies(_)) {
+            // Waiting does not import the child. Ancestor recovery can
+            // reconcile an already admitted own-outbox WAL, so use the full
+            // registry path before invoking any persistent recovery.
+            self.apply_received_member(ledger, original, caller, (false, Some(rng)))
+        } else {
+            Ok(status)
+        }
     }
 
     /// Apply one exact frame on the same paid mounted row. Waiting children
@@ -702,13 +877,16 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         ledger: &mut NativeTextJoinedMemberLedger,
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
-        publish: bool,
+        (publish, replay): (bool, Option<&mut R>),
     ) -> Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         if ledger.signal.is_cancelled() || !original.is_for_original_row_cached(&ledger.selection) {
             return Err(Refusal::Stale);
         }
-        self.with_member_receiver(&ledger.selection, caller, |source| {
+        // Only private in-memory staging can reuse this held read proof.
+        // Projection and ancestor recovery keep the full registry checks.
+        let held = !publish && replay.is_none();
+        self.try_member_receiver_with_registry(&ledger.selection, caller, held, |source| {
             let verifier = source
                 .prefix
                 .selected_member_verifier()
@@ -723,22 +901,67 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 .retired_history_data()
                 .iter()
                 .collect::<Vec<_>>();
-            original
-                .opened
-                .apply_with_local_ancestry(
-                    (verifier, &retired),
-                    (&mut ledger.ledger, &ledger.view),
-                    RECEIVE_WORK,
-                    publish,
-                )
-                .map_err(|_| Refusal::Failed)
+            let view = &ledger.view;
+            let apply = |working: &mut ChatLedger| {
+                original
+                    .opened
+                    .apply_with_local_ancestry(
+                        (verifier, &retired),
+                        (working, view),
+                        RECEIVE_WORK,
+                        publish,
+                    )
+                    .map_err(receive_ledger_refusal)
+            };
+            let status = apply(&mut ledger.ledger)?;
+            let (Some(rng), V2OrdinaryReceiveStatus::WaitingForDependencies(missing)) =
+                (replay, &status)
+            else {
+                return Ok(status);
+            };
+            let channel = ledger.ledger.realm().channel();
+            let require = || {
+                if caller.is_cancelled()
+                    || ledger.signal.is_cancelled()
+                    || !original.is_for_original_row_cached(&ledger.selection)
+                {
+                    return Err(Refusal::Cancelled);
+                }
+                Ok(())
+            };
+            replay_local_member_dependencies(
+                missing,
+                (verifier, &retired, &mut ledger.ledger, view),
+                RECEIVE_WORK,
+                (source.store, source.history_scope(channel)),
+                |id| source.read_dependency(channel, id, rng),
+                require,
+            )?;
+            require()?;
+            apply(&mut ledger.ledger)
+        })
+        .map_err(MemberReceiverRefusal::into_member)
+    }
+
+    /// Prove the original row will still read bodies from its selected archive
+    /// after the local receive ledger is discarded.
+    pub fn mounted_receive_archive(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+    ) -> Result<bool, V2MemberSaveRefusal> {
+        self.with_member_receiver(selection, caller, |source| {
+            source
+                .store
+                .has_mounted_shared_history()
+                .map_err(|_| V2MemberSaveRefusal::Unavailable)
         })
     }
 
     /// Restore a bounded causal slice from the original row's local receipts
     /// and selected archive. Replay supplies historical dependencies only.
     pub fn replay_saved_member_dependency(
-        self,
+        &self,
         ledger: &mut NativeTextJoinedMemberLedger,
         action: ActionId,
         caller: &RequestCancellation,
@@ -773,6 +996,48 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     Ok(())
                 },
             )
+        })
+    }
+
+    /// Exercise normal local ancestry against this physical archive with an
+    /// empty test outbox. Count the times a real miss reaches that outbox.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn check_local_archive_ancestry_for_test(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<(Option<V2OrdinaryReceiveStatus>, usize), V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        self.with_member_receiver(selection, caller, |source| {
+            let mut paid = source.fresh_ledger(channel, ReceiverView::Live)?;
+            let verifier = source
+                .prefix
+                .selected_member_verifier()
+                .map_err(|_| Refusal::Unavailable)?;
+            let retired = source
+                .prefix
+                .retired_history_data()
+                .iter()
+                .collect::<Vec<_>>();
+            let mut outbox_reads = 0;
+            let status = replay_local_member_dependencies(
+                std::slice::from_ref(&action),
+                (verifier, &retired, &mut paid.ledger, &paid.view),
+                RECEIVE_WORK,
+                (source.store, source.history_scope(channel)),
+                |_| {
+                    outbox_reads += 1;
+                    Ok(None)
+                },
+                || {
+                    self.original
+                        .require_current(caller)
+                        .map_err(|_| Refusal::Cancelled)
+                },
+            )?;
+            Ok((status, outbox_reads))
         })
     }
 
@@ -819,6 +1084,18 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         rng: &mut impl CryptoRngCore,
     ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
     {
+        self.archive_received_member_with_admission(ledger, original, caller, rng, || true)
+    }
+
+    fn archive_received_member_with_admission(
+        &self,
+        ledger: &NativeTextJoinedMemberLedger,
+        original: &NativeTextJoinedReceivedOriginal,
+        caller: &RequestCancellation,
+        rng: &mut impl CryptoRngCore,
+        admit_write: impl FnOnce() -> bool,
+    ) -> Result<Option<catcoms_storage::private_chat_page::PrivateChatPageId>, V2MemberSaveRefusal>
+    {
         use V2MemberSaveRefusal as Refusal;
         require_archivable(ledger, original)?;
         self.with_member_receiver(&ledger.selection, caller, |source| {
@@ -831,7 +1108,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             }
             source.require_durable_archive_dependencies(ledger, original, caller, rng)?;
             source
-                .select_history_original(ledger, original, caller, rng)
+                .select_history_original(ledger, original, caller, rng, admit_write)
                 .map(Some)
         })
     }
@@ -847,7 +1124,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     ) -> Result<catcoms_storage::private_chat_page::PrivateChatPageId, V2MemberSaveRefusal> {
         require_archivable(ledger, original)?;
         self.with_member_receiver(&ledger.selection, caller, |source| {
-            source.select_history_original(ledger, original, caller, rng)
+            source.select_history_original(ledger, original, caller, rng, || true)
         })
     }
 
@@ -868,6 +1145,70 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 .store
                 .selected_shared_history_target(source.history_scope(channel), action)
                 .map_err(|_| Refusal::Failed)
+        })
+    }
+
+    /// Native acceptance evidence for the exact bytes already selected on
+    /// this row. It supplies neither a transport query nor projection data.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn selected_archive_original_for_test(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<Option<(OwnerFactId, [u8; 32])>, V2MemberSaveRefusal> {
+        self.map_selected_archive_original_for_test(
+            selection,
+            channel,
+            action,
+            caller,
+            |admission, original| {
+                (
+                    admission,
+                    *blake3::hash(original.original_bytes()).as_bytes(),
+                )
+            },
+        )
+    }
+
+    /// Read the Admission and signature-bearing digest used by the audit
+    /// from the same checked archive original.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn selected_archive_audit_original_for_test(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+    ) -> Result<Option<(OwnerFactId, [u8; 32])>, V2MemberSaveRefusal> {
+        self.map_selected_archive_original_for_test(
+            selection,
+            channel,
+            action,
+            caller,
+            |admission, original| (admission, *original.original_digest().as_bytes()),
+        )
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    fn map_selected_archive_original_for_test<T>(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+        channel: u128,
+        action: ActionId,
+        caller: &RequestCancellation,
+        inspect: impl FnOnce(
+            OwnerFactId,
+            &catcoms_replication::chat::cold_actions::AssembledActionOriginal,
+        ) -> T,
+    ) -> Result<Option<T>, V2MemberSaveRefusal> {
+        self.with_member_receiver(selection, caller, |source| {
+            source
+                .store
+                .read_selected_shared_history_record(source.history_scope(channel), action)
+                .map(|record| record.map(|record| inspect(record.admission, &record.original)))
+                .map_err(|_| V2MemberSaveRefusal::Failed)
         })
     }
 
@@ -895,18 +1236,72 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         })
     }
 
+    /// Recheck the actual governing selection in the native acceptance
+    /// fixture using the same paid physical proof as a governing exchange.
+    /// The worker's wake or cached result is never the read's authority.
+    #[cfg(feature = "native-chat-test-hooks")]
+    pub fn checked_governing_position_for_test(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+    ) -> Result<(OwnerHeaderId, u64), V2MemberSaveRefusal> {
+        self.with_held_registry_receiver(selection, caller, |source| {
+            source
+                .node
+                .member_add_request_data(source.prefix)
+                .map(|request| request.parent_data())
+                .map_err(|_| V2MemberSaveRefusal::Unavailable)
+        })
+    }
+
     fn with_member_receiver<T>(
         &self,
         selection: &NativeTextJoinedRowSelection,
         caller: &RequestCancellation,
         read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
     ) -> Result<T, V2MemberSaveRefusal> {
+        self.try_member_receiver(selection, caller, read)
+            .map_err(MemberReceiverRefusal::into_member)
+    }
+
+    fn try_member_receiver<T>(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
+    ) -> Result<T, MemberReceiverRefusal> {
+        self.try_member_receiver_with_registry(selection, caller, false, read)
+    }
+
+    fn with_held_registry_receiver<T>(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
+    ) -> Result<T, V2MemberSaveRefusal> {
+        self.try_member_receiver_with_registry(selection, caller, true, read)
+            .map_err(MemberReceiverRefusal::into_member)
+    }
+
+    fn try_member_receiver_with_registry<T>(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        hold_registry_for_read: bool,
+        read: impl FnOnce(ReceiverSource<'_, R>) -> Result<T, V2MemberSaveRefusal>,
+    ) -> Result<T, MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        // A captured UI command can be waiting for one of the two physical
+        // preparation slots. Its next paid turn can retry. A revoked caller
+        // still fails the original cancellation check.
+        if !caller.is_cancelled() && self.original.is_capture_busy_cached() {
+            return Err(Refusal::Busy.into());
+        }
         self.original
             .require_current(caller)
             .map_err(|_| Refusal::Cancelled)?;
         if !selection.is_current_cached() {
-            return Err(Refusal::Stale);
+            return Err(Refusal::Stale.into());
         }
         let metadata = self.original.work.as_ref().ok_or(Refusal::Unavailable)?;
         let pending = self
@@ -916,19 +1311,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .ok_or(Refusal::Unavailable)?;
         let mounted = self.mounted.upgrade().ok_or(Refusal::Unavailable)?;
         let result = {
-            let pending = pending.state.try_lock().map_err(|_| Refusal::Busy)?;
-            let slot = mounted.try_lock().map_err(|_| Refusal::Busy)?;
+            let pending = pending
+                .state
+                .try_lock()
+                .map_err(MemberReceiverRefusal::before_read)?;
+            let slot = mounted
+                .try_lock()
+                .map_err(MemberReceiverRefusal::before_read)?;
             let runtime = slot
                 .as_ref()
                 .filter(|runtime| runtime.matches_selection(selection))
                 .ok_or(Refusal::Stale)?;
             let data = runtime.registration_data().ok_or(Refusal::Unavailable)?;
             let node = runtime.node.as_ref().ok_or(Refusal::Unavailable)?;
-            metadata.with_registered_joined_member(
-                data,
-                runtime.registration.as_deref(),
-                selection.original.row,
-                |_, store| {
+            let use_receiver =
+                |_: &crate::store::critical_namespaces::current_layout::V2CurrentLayoutStore,
+                 store: &ServerStore| {
                     node.selected_join_data()
                         .map_err(|_| Refusal::Unavailable)?;
                     if node.original_join_data() != data.selected_data() {
@@ -956,18 +1354,76 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         store,
                         warm: pending.io.as_ref().filter(|_| runtime.recovered.is_none()),
                         registration: data,
+                        rejoin_predecessor: recovered
+                            .as_ref()
+                            .and_then(|prefix| prefix.rejoin_predecessor()),
                         founder: runtime.founder_contact.get().copied(),
+                        founder_hint: &runtime.founder_contact,
                     })
-                },
-            )?
+                };
+            let registration = runtime.registration.as_deref();
+            let row = selection.original.row;
+            if hold_registry_for_read {
+                metadata.with_registered_joined_read(data, registration, row, use_receiver)?
+            } else {
+                metadata.with_registered_joined_member(data, registration, row, use_receiver)?
+            }
         };
         self.original
             .require_current(caller)
             .map_err(|_| Refusal::Cancelled)?;
         if !selection.is_current_cached() {
-            return Err(Refusal::Stale);
+            return Err(Refusal::Stale.into());
         }
         Ok(result)
+    }
+}
+
+#[cfg(feature = "native-chat-test-hooks")]
+impl NativeTextJoinedRowSelection {
+    pub fn removed_review_catalogue_prepared_for_test(
+        &self,
+        head: catcoms_replication::chat::owner_header::OwnerHeaderId,
+        epoch: u64,
+        channel: u128,
+    ) -> bool {
+        self.is_current_cached()
+            && self.original.archive_relay.try_lock().is_ok_and(|relay| {
+                relay
+                    .review
+                    .has_catalogue_for_test(archive_discovery::RelayScope {
+                        head,
+                        epoch,
+                        channel,
+                    })
+            })
+    }
+}
+
+enum MemberReceiverRefusal {
+    ContendedBeforeRead,
+    Member(V2MemberSaveRefusal),
+}
+
+impl MemberReceiverRefusal {
+    fn before_read<T>(error: std::sync::TryLockError<T>) -> Self {
+        match error {
+            std::sync::TryLockError::WouldBlock => Self::ContendedBeforeRead,
+            std::sync::TryLockError::Poisoned(_) => Self::Member(V2MemberSaveRefusal::Busy),
+        }
+    }
+
+    fn into_member(self) -> V2MemberSaveRefusal {
+        match self {
+            Self::ContendedBeforeRead => V2MemberSaveRefusal::Busy,
+            Self::Member(refusal) => refusal,
+        }
+    }
+}
+
+impl From<V2MemberSaveRefusal> for MemberReceiverRefusal {
+    fn from(refusal: V2MemberSaveRefusal) -> Self {
+        Self::Member(refusal)
     }
 }
 
@@ -976,7 +1432,49 @@ enum ReceiverView {
     LocalArchive,
 }
 
+enum LedgerRegistryProof {
+    Full,
+    /// A paid exact reply is staged only into private memory. A1 can
+    /// reuse its held registry read while this proof owns the original.
+    Held,
+}
+
 impl<R: CryptoRngCore> ReceiverSource<'_, R> {
+    fn fresh_ledger(
+        &self,
+        channel: u128,
+        mode: ReceiverView,
+    ) -> Result<PaidReceiverLedger, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        let fee = self
+            .metadata
+            .reserve_join_node(LEDGER_FEE)
+            .map_err(|_| Refusal::Busy)?;
+        let verifier = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| Refusal::Unavailable)?;
+        let group_data = &verifier.replay_data().profile().spec().group;
+        let realm = Realm::new(group_data, channel).map_err(|_| Refusal::Failed)?;
+        let limits = match mode {
+            ReceiverView::Live => LedgerLimits {
+                max_actions: MAX_RECEIVED_ACTIONS,
+                max_action_bytes: MAX_RECEIVED_BYTES,
+            },
+            ReceiverView::LocalArchive => ARCHIVED_LEDGER_LIMITS,
+        };
+        let mut ledger = ChatLedger::new(realm, limits).map_err(|_| Refusal::Failed)?;
+        let mut view = match mode {
+            ReceiverView::Live => ledger.begin_projection_view_in(self.view),
+            ReceiverView::LocalArchive => ledger.begin_local_archive_projection_view_in(self.view),
+        }
+        .map_err(|_| Refusal::Unavailable)?;
+        if !view.try_ready() {
+            return Err(Refusal::Busy);
+        }
+        Ok(PaidReceiverLedger { view, ledger, fee })
+    }
+
     fn archived_actions(
         &self,
         channel: u128,
@@ -996,14 +1494,15 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .map_err(|_| Refusal::Failed)
     }
 
-    fn replay_archived_message(
+    fn replay_archived_target(
         &self,
         ledger: &mut ChatLedger,
         view: &ProjectionView,
         create: ActionId,
         caller: &RequestCancellation,
+        credit: &mut SharedHistoryReplayCredit,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<Option<SharedHistoryMessageSelection>, V2MemberSaveRefusal> {
+    ) -> Result<SharedHistoryTargetSelection, V2MemberSaveRefusal> {
         let channel = ledger.realm().channel();
         SharedHistoryReplay {
             store: self.store,
@@ -1014,13 +1513,70 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 .map_err(|_| V2MemberSaveRefusal::Unavailable)?,
             caller,
         }
-        .replay_message(
+        .replay_target(
             ledger,
             view,
             create,
             self.prefix.retired_history_data(),
-            |action| self.read_dependency(channel, action, rng),
+            credit,
+            |action| self.read_display_dependency(channel, action, rng),
         )
+    }
+
+    /// Only the dependency walk for a target already selected on disk may
+    /// borrow the original retired device's local outbox. The signed action
+    /// is replayed as ancestry without authority to publish or display it.
+    fn read_display_dependency(
+        &self,
+        channel: u128,
+        action: ActionId,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<MemberSavedOriginal>, V2MemberSaveRefusal> {
+        use crate::store::persistence::v2_member_outbox::MemberOutboxRefusal;
+        use V2MemberSaveRefusal as Refusal;
+        let Some(predecessor) = self.rejoin_predecessor else {
+            return self.read_dependency(channel, action, rng);
+        };
+        // Install the read-only in-memory parent on this checked mount if
+        // needed. A cold reader cannot depend on a publication turn.
+        let mount = self
+            .store
+            .member_outbox_mount()
+            .map_err(|_| Refusal::Unavailable)?;
+        let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
+        let context = self
+            .registration
+            .member_outbox_context_data()
+            .map_err(|_| Refusal::Failed)?;
+        let saved = mount
+            .read_clean_history_action(self.store, context, &key, action)
+            .map_err(|error| match error.refusal() {
+                Some(
+                    MemberOutboxRefusal::Busy
+                    | MemberOutboxRefusal::Payment
+                    | MemberOutboxRefusal::NeedsRecovery,
+                ) => Refusal::Busy,
+                Some(MemberOutboxRefusal::Stale) => Refusal::Stale,
+                _ => Refusal::Failed,
+            })?;
+        if saved.as_ref().is_some_and(|saved| {
+            let admission = saved.receipt().admission;
+            saved.action().spec().realm.channel() != channel
+                || (admission != self.registration.selected_data().1
+                    && !(admission == predecessor.1
+                        && self
+                            .prefix
+                            .retired_history_data()
+                            .iter()
+                            .any(|cut| cut.matches_removal_data(predecessor))))
+        }) || !self
+            .node
+            .observe_member_publication(self.prefix)
+            .is_ok_and(|original| original.is_current_cached())
+        {
+            return Err(Refusal::Stale);
+        }
+        Ok(saved)
     }
 
     fn history_scope(&self, channel: u128) -> SharedHistoryScope {
@@ -1033,6 +1589,124 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             creation: data.selected.profile_creation,
             channel,
         }
+    }
+
+    /// Replay a reviewed Create only after the caller retained an empty
+    /// ordinary target snapshot. Both receipts remain live for publication.
+    fn replay_reviewed_target(
+        &self,
+        ledger: &mut ChatLedger,
+        view: &ProjectionView,
+        create: ActionId,
+        caller: &RequestCancellation,
+        credit: &mut SharedHistoryReplayCredit,
+        rng: &mut impl CryptoRngCore,
+    ) -> Result<Option<SelectedReceivedApproval>, V2MemberSaveRefusal> {
+        use V2MemberSaveRefusal as Refusal;
+        if !self
+            .store
+            .has_mounted_review_receiver()
+            .map_err(|_| Refusal::Busy)?
+        {
+            return Ok(None);
+        }
+        let verifier = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| Refusal::Unavailable)?;
+        let current = verifier.replay_data();
+        let binding = self
+            .node
+            .require_review_membership_anchor(
+                self.prefix,
+                (current.header().id(), current.mls_epoch_data()),
+            )
+            .map_err(|_| Refusal::Stale)?;
+        let Some(receipt) = self
+            .store
+            .read_received_review_approval(binding, (ledger.realm().channel(), create))
+            .map_err(|error| match error {
+                AppError::ChatV2ArchiveBusy => Refusal::Busy,
+                _ => Refusal::Failed,
+            })?
+        else {
+            return Ok(None);
+        };
+        let pin = pinned_founder(binding);
+        let record = ReviewStreamRecord::decode(&pin, &receipt.raw).map_err(|_| Refusal::Failed)?;
+        let selected = record.entry_data();
+        let position = selected.position_data();
+        let membership = (position.membership_header, position.membership_epoch);
+        for anchor in [membership, record.held_data().removal_data()] {
+            if self
+                .node
+                .require_review_membership_anchor(self.prefix, anchor)
+                .map_err(|_| Refusal::Stale)?
+                != binding
+            {
+                return Err(Refusal::Stale);
+            }
+        }
+        let action = SignedAction::decode(record.held_data().original_bytes_data())
+            .map_err(|_| Refusal::Failed)?;
+        let Body::Create { reply_to, .. } = action.spec().body else {
+            return Err(Refusal::Failed);
+        };
+        if let Some(parent) = reply_to {
+            let channel = ledger.realm().channel();
+            let replay = SharedHistoryReplay {
+                store: self.store,
+                scope: self.history_scope(channel),
+                verifier,
+                caller,
+            };
+            match replay.replay_required_parent(
+                (ledger, view),
+                parent,
+                self.prefix.retired_history_data(),
+                credit,
+                |action| self.read_dependency(channel, action, rng),
+            ) {
+                Ok(()) => {}
+                Err(Refusal::Unavailable) => return Ok(None),
+                Err(other) => return Err(other),
+            };
+        }
+        let retired = self
+            .prefix
+            .retired_history_data()
+            .iter()
+            .collect::<Vec<_>>();
+        let retired_id = record.held_data().target_data().spec().context.admission;
+        let author = retired
+            .iter()
+            .copied()
+            .find(|author| author.admission_id_data() == retired_id)
+            .ok_or(Refusal::Unavailable)?;
+        let result = verifier
+            .project_selected_reviewed_create(
+                (ledger, view),
+                (&pin, membership),
+                (selected, &record),
+                author,
+                &retired,
+                ARCHIVED_PROJECTION_WORK,
+            )
+            .map_err(|_| Refusal::Failed)?;
+        if !matches!(
+            result,
+            V2OrdinaryReceiveStatus::Retained(ActionState::Valid)
+        ) {
+            return Ok(None);
+        }
+        if caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        receipt
+            .observation
+            .with_publication(|| ())
+            .map_err(|_| Refusal::Stale)?;
+        Ok(Some(receipt))
     }
 
     fn prepare_history_original(
@@ -1072,12 +1746,20 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         original: &NativeTextJoinedReceivedOriginal,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
+        admit_write: impl FnOnce() -> bool,
     ) -> Result<catcoms_storage::private_chat_page::PrivateChatPageId, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let record = self.prepare_history_original(ledger, original, rng)?;
         if caller.is_cancelled() {
             return Err(Refusal::Cancelled);
         }
+        if !admit_write() {
+            return Err(Refusal::Busy);
+        }
+        if caller.is_cancelled() {
+            return Err(Refusal::Cancelled);
+        }
+        require_archivable(ledger, original)?;
         let selected = self
             .store
             .save_shared_history_record(

@@ -21,8 +21,8 @@ use super::frames::{
     CHUNK_PLAIN_CAP, ENTRY_PLAIN_CAP, HEAD_FILE_CAP, PAGE_FRAME_OVERHEAD, WAL_FILE_CAP,
 };
 use super::fs::{
-    bounded_entries, create_namespace, observe, observe_directory, read_bounded, remove_listed,
-    rename_fixed, HeldDirectory, Presence,
+    bounded_entries, create_namespace, observe, observe_directory, read_bounded, read_bounded_held,
+    remove_listed, rename_fixed, require_same_name, HeldDirectory, Presence,
 };
 use super::transaction::{commit, retire, CleanupProof, PreparedTransition, Resume};
 use super::trie::{
@@ -697,6 +697,84 @@ impl MemberOutbox {
         }))
     }
 
+    /// Read one existing clean namespace under the same exclusive context
+    /// claim as a writer. This temporary owner never escapes, creates names,
+    /// syncs, repairs a journal, or enters signing. The selected file must
+    /// remain the same object and bytes through the exact three-index lookup.
+    pub(super) fn lookup_cold_selected_action(
+        (registry, parent, context): (
+            &MemberOutboxRegistry,
+            &MemberOutboxParentDirectory,
+            MemberOutboxContextData,
+        ),
+        (pool, metadata, lookup): (
+            &CriticalCatalogReadPool,
+            CatalogReadReservation,
+            CatalogReadReservation,
+        ),
+        (key, action): (&[u8; 32], ActionId),
+    ) -> Result<Option<MemberSavedOriginal>, MemberOutboxError> {
+        require_payment(&metadata, pool, MEMBER_OUTBOX_OWNER_FEE)?;
+        require_payment(&lookup, pool, MEMBER_OUTBOX_LOOKUP_FEE)?;
+        let claim = registry.claim(context.id())?;
+        parent.held.require()?;
+        let path = parent.held.child(&context.namespace_leaf());
+        if observe_directory(&path)? == Presence::Absent {
+            parent.held.require()?;
+            return Ok(None);
+        }
+        let ns = Namespace {
+            dir: HeldDirectory::open(path)?,
+        };
+        require_clean_names(&ns)?;
+        let head_path = ns.head();
+        let (held, identity, bytes) = read_bounded_held(&head_path, HEAD_FILE_CAP, false)?;
+        let head = SelectedHead::open(key, context.id(), bytes).map_err(preserved)?;
+        let owner = Self {
+            ns,
+            context,
+            quota: MEMBER_OUTBOX_DEFAULT_QUOTA,
+            limits: PRODUCTION_LIMITS,
+            pool: pool.clone(),
+            state: OwnerState::Clean(head),
+            revision: None,
+            _metadata: metadata,
+            _claim: claim,
+        };
+        let original = owner.lookup_action_original(key, action, lookup)?;
+        parent.held.require()?;
+        require_clean_names(&owner.ns)?;
+        let (_, named, current) = read_bounded_held(&head_path, HEAD_FILE_CAP, false)?;
+        if named != identity || current.as_slice() != owner.clean()?.file.as_slice() {
+            return Err(MemberOutboxRefusal::Stale.into());
+        }
+        require_same_name(&head_path, &held, identity)?;
+        Ok(original)
+    }
+
+    pub(super) fn lookup_clean_selected_action(
+        &self,
+        key: &[u8; 32],
+        action: ActionId,
+        payment: CatalogReadReservation,
+    ) -> Result<Option<MemberSavedOriginal>, MemberOutboxError> {
+        require_payment(&payment, &self.pool, MEMBER_OUTBOX_LOOKUP_FEE)?;
+        require_clean_names(&self.ns)?;
+        let head_path = self.ns.head();
+        let (held, identity, bytes) = read_bounded_held(&head_path, HEAD_FILE_CAP, false)?;
+        if bytes.as_slice() != self.clean()?.file.as_slice() {
+            return Err(MemberOutboxRefusal::Stale.into());
+        }
+        let original = self.lookup_action_original(key, action, payment)?;
+        require_clean_names(&self.ns)?;
+        let (_, named, current) = read_bounded_held(&head_path, HEAD_FILE_CAP, false)?;
+        if named != identity || current.as_slice() != bytes.as_slice() {
+            return Err(MemberOutboxRefusal::Stale.into());
+        }
+        require_same_name(&head_path, &held, identity)?;
+        Ok(original)
+    }
+
     fn read_action_original(
         &self,
         key: &[u8; 32],
@@ -856,6 +934,17 @@ impl MemberOutbox {
             _payment: payment,
         })
     }
+}
+
+fn require_clean_names(ns: &Namespace) -> Result<(), MemberOutboxError> {
+    ns.dir.require()?;
+    for path in [ns.head_stage(), ns.wal(), ns.wal_stage()] {
+        if observe(&path)? != Presence::Absent {
+            return Err(MemberOutboxRefusal::NeedsRecovery.into());
+        }
+    }
+    ns.dir.require()?;
+    Ok(())
 }
 
 pub(super) fn receipt_of(

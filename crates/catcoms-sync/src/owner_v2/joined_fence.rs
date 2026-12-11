@@ -331,6 +331,16 @@ pub(crate) struct V2JoinedPublicationFence {
 }
 
 impl V2JoinedPublicationFence {
+    pub(crate) fn with_publication<T>(
+        &self,
+        publish: impl FnOnce() -> T,
+    ) -> Result<T, V2JoinedFenceRefusal> {
+        let _state = self.inner.try_lock()?;
+        if !self.is_current_cached() {
+            return Err(V2JoinedFenceRefusal::Closed);
+        }
+        Ok(publish())
+    }
     pub(crate) fn is_current_cached(&self) -> bool {
         self.inner.publication_generation.load(Ordering::Acquire) == self.generation
             && !self.inner.closed.load(Ordering::Acquire)

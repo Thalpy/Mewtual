@@ -541,10 +541,15 @@ async fn run_a_to_b_to_a_case() {
 #[tokio::test]
 async fn studio_actor_b_to_a_to_b_issues_the_returning_keys_receipt_under_its_new_tenure_and_the_newcomer_learns_it_by_observation(
 ) {
-    Box::pin(run_b_to_a_to_b_case()).await;
+    // Finish the common prefix before creating the second transfer's
+    // scenario future. Both phases retain whole MLS peers.
+    let returned = tokio::spawn(async { Box::new(a_returns_at_the_witness().await) })
+        .await
+        .expect("the original witness setup must complete");
+    Box::pin(run_b_to_a_to_b_case(returned)).await;
 }
 
-async fn run_b_to_a_to_b_case() {
+async fn run_b_to_a_to_b_case(returned: Box<Returned>) {
     let Returned {
         mut witness,
         mut newcomer,
@@ -557,7 +562,7 @@ async fn run_b_to_a_to_b_case() {
         t2,
         a_id,
         ..
-    } = a_returns_at_the_witness().await;
+    } = *returned;
 
     // --- A -> B again. B removes A, and is then the lowest occupied leaf, so it owns a second time.
     witness.sync.set_config(contested());

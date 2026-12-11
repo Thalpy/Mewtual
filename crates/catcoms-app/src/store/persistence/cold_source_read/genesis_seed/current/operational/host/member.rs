@@ -58,6 +58,7 @@ use crate::store::persistence::v2_shared_history::disk::SavedSharedOriginal;
 use crate::store::persistence::v2_text::{PreparedV2TextParentCapture, V2TextFounderAnchorData};
 use crate::store::{NativeTextJoinedRowSelection, ServerStore};
 use catcoms_replication::chat::owner_facts::OwnerFactId;
+use catcoms_replication::chat::owner_header::OwnerHeaderId;
 use catcoms_replication::chat::owner_state::transition::REPLAY_MATH_PRIVATE_INVOICE;
 use catcoms_replication::chat::{
     ActionDraft, ActionId, ActionSpec, Body, ChatError, ChatLedger, LedgerLimits,
@@ -75,7 +76,7 @@ use catcoms_sync::{ClosedV2JoinedNode, PreparedV2JoinedPrefix};
 use std::collections::VecDeque;
 mod receive;
 mod recovered;
-use receive::FounderReceivedLedger;
+use crate::store::persistence::v2_member_transport::FounderReceiveLedger;
 pub(in crate::store) use recovered::{RecoveredMemberLane, RecoveredMemberSource};
 
 /// Bounded live channel views per lane. Refuse beyond it; a view with a live Plan is never
@@ -92,6 +93,17 @@ const MAX_UNSAVED_RETIREMENTS: usize = 64;
 const FOUNDER_TRANSPORT_FEE: usize = 5 * MAX_V2_MEMBER_TRANSPORT_BYTES + 4096;
 
 impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
+    /// An unbound member lane in the original warm host has never admitted a
+    /// save. Even a detached save job needs the lane's bound context before
+    /// it can write. A bound lane still needs the full outbox proof.
+    pub(in crate::store) fn founder_publication_is_idle(&self) -> bool {
+        self.lacks_installed_governing_head()
+            || self
+                .member
+                .as_deref()
+                .is_some_and(|lane| lane.outbox_context().is_none())
+    }
+
     pub(in crate::store) fn run_founder_member_debt(
         &mut self,
         layout: &V2CurrentLayoutStore,
@@ -196,12 +208,28 @@ fn check_governed_member<T: MeshTransport, R: CryptoRngCore>(
     verifier: &V2GeneralPrefixVerifier,
     store: &ServerStore,
 ) -> Result<(), AppError> {
+    check_governed_member_at(owner, governed, domain, verifier, store, None)
+}
+
+fn check_governed_member_at<T: MeshTransport, R: CryptoRngCore>(
+    owner: &V2TextOwnedCurrent<T, R>,
+    governed: &mut super::governed_add::PendingGovernedAdd,
+    domain: &V2TextProjectionDomain,
+    verifier: &V2GeneralPrefixVerifier,
+    store: &ServerStore,
+    anchor: Option<(OwnerHeaderId, u64)>,
+) -> Result<(), AppError> {
     let original = owner.borrow_current()?;
     let resources = governed.parent.resources().clone();
     store.with_v2_text_current(&original, |admission| {
         let guard = store.lock_v2_text_current_group(admission, &resources)?;
         domain.require_current_source(admission)?;
-        governed.require_selected_member_head(&guard, verifier.replay_data())
+        match anchor {
+            Some(anchor) => {
+                governed.require_selected_review_anchor(&guard, verifier.replay_data(), anchor)
+            }
+            None => governed.require_selected_member_head(&guard, verifier.replay_data()),
+        }
     })
 }
 
@@ -584,7 +612,7 @@ struct MemberChannel {
 pub(super) struct V2MemberLane {
     requests: MemberRequests,
     channels: Vec<MemberChannel>,
-    received: Option<FounderReceivedLedger>,
+    received: Option<FounderReceiveLedger>,
     pub(super) retired_history: Vec<catcoms_replication::chat::V2FrozenAdmission>,
     verifier: Option<V2GeneralPrefixVerifier>,
     bound: Option<BoundV2TextFounderAnchor>,

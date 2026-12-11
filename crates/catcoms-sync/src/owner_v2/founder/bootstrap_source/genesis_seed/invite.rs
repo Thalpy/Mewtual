@@ -140,6 +140,20 @@ impl PreparedV2FounderInviteData {
             _ => Err(unavailable()),
         }
     }
+
+    pub(super) fn require_first_genesis(
+        &self,
+        seed: &UnboundV2GenesisSeed,
+        native: &NativeChatSourceObservation,
+    ) -> Result<(), SyncError> {
+        if self.installed_parent.is_some() || !self.native.same_original(native) {
+            return Err(unavailable());
+        }
+        match &self.original {
+            InviteOrigin::Genesis(original) => original.require_same_seed_data(seed),
+            InviteOrigin::Recovered(_) => Err(unavailable()),
+        }
+    }
     /// The exact Root-local request, not the random invite nonce or wire ID.
     pub fn request_data(&self) -> V2FounderInviteRequestData {
         self.request
@@ -384,25 +398,7 @@ impl<T: MeshTransport, R: CryptoRngCore> UnboundV2GenesisNode<T, R> {
         p.draw_and_encode(
             &*self._parts.body._clock,
             &mut self._parts.body._rng,
-            || {
-                let genesis = &seed.genesis;
-                let policy = seed
-                    .metadata
-                    .policy
-                    .as_ref()
-                    .ok_or_else(unavailable)?
-                    .encode();
-                let anchor = GenesisAnchorBindingData {
-                    group: genesis.profile.spec().group.clone(),
-                    founder: genesis.profile.spec().founder,
-                    profile: *genesis.profile.id().as_bytes(),
-                    admission: *genesis.admission.admission_id().as_bytes(),
-                    tenure: *genesis.profile.tenure().as_bytes(),
-                    header: *genesis.header.id().as_bytes(),
-                    state: *genesis.header.spec().state.as_bytes(),
-                };
-                Ok((anchor, policy))
-            },
+            || seed.invite_metadata(),
         )?;
         if installed_parent.is_none() {
             self.require_invite_source()?;
@@ -410,6 +406,30 @@ impl<T: MeshTransport, R: CryptoRngCore> UnboundV2GenesisNode<T, R> {
             self.require_invite_stable_negative()?;
         }
         Ok(())
+    }
+}
+
+impl SeedBody {
+    pub(super) fn invite_metadata(&self) -> Result<(GenesisAnchorBindingData, Vec<u8>), SyncError> {
+        let genesis = &self.genesis;
+        let policy = self
+            .metadata
+            .policy
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .encode();
+        Ok((
+            GenesisAnchorBindingData {
+                group: genesis.profile.spec().group.clone(),
+                founder: genesis.profile.spec().founder,
+                profile: *genesis.profile.id().as_bytes(),
+                admission: *genesis.admission.admission_id().as_bytes(),
+                tenure: *genesis.profile.tenure().as_bytes(),
+                header: *genesis.header.id().as_bytes(),
+                state: *genesis.header.spec().state.as_bytes(),
+            },
+            policy,
+        ))
     }
 }
 

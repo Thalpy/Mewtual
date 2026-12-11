@@ -23,6 +23,36 @@ fn incoming_names(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn a_retired_file_fetch_can_finish_staging_without_publishing_a_held_name() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path();
+    let mut store = primary(dir);
+    let bytes = b"complete encrypted file chunk";
+    let cid = Cid::of(bytes);
+    // Pause after sync, before the held-name commit. Revocation here must
+    // remove only this writer's temporary and leave the held namespace empty.
+    let (staged, observe) = std::sync::mpsc::sync_channel(0);
+    let (release, retired) = std::sync::mpsc::sync_channel(0);
+    std::thread::scope(|scope| {
+        let write = scope.spawn(move || {
+            store.put_guarded(bytes, &mut |_commit| {
+                staged.send(()).unwrap();
+                retired.recv().unwrap();
+                Err(crate::StorageError::Malformed)
+            })
+        });
+        observe.recv().unwrap();
+        assert_eq!(incoming_names(dir).len(), 1);
+        assert!(!dir.join(cid.to_hex()).exists());
+        release.send(()).unwrap();
+        assert!(write.join().unwrap().is_err());
+    });
+    assert!(!dir.join(cid.to_hex()).exists());
+    assert!(incoming_names(dir).is_empty());
+    assert_eq!(primary(dir).put(bytes).unwrap(), cid);
+}
+
+#[test]
 fn temp_names_round_trip_and_reject_foreign_shapes() {
     let cid = Cid::of(b"chunk");
     let name = temp_name(&cid, 9, 3);

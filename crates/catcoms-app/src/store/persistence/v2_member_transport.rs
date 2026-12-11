@@ -13,6 +13,9 @@ use super::v2_shared_history::{
     SharedHistoryActionQuery, SharedHistoryProjectionLease, SharedHistoryScope,
     SHARED_HISTORY_RECORD_FEE,
 };
+use crate::store::critical_namespaces::native_registry::founder_review_intake::{
+    FounderReviewCommand, FounderReviewOutcome,
+};
 use crate::store::critical_namespaces::read_pool::CatalogReadReservation;
 use crate::store::critical_namespaces::refused;
 use crate::store::{NativeTextJoinedMemberProjection, ServerStore, V2MemberSaveRefusal as Refusal};
@@ -24,16 +27,25 @@ use catcoms_net::{
 };
 use catcoms_replication::chat::{
     cold_actions::AssembledActionOriginal, owner_facts::OwnerFactId, ActionId, ActionState,
-    ChatLedger, GuardedMessageProjection, ProjectionView, SignedAction, V2FrozenAdmission,
-    V2GeneralPrefixVerifier, V2LocalArchiveOriginal, V2OrdinaryReceiveStatus, MAX_PARENTS,
+    ChatLedger, GuardedMessageProjection, LedgerLimits, ProjectionView, Realm, SignedAction,
+    V2FrozenAdmission, V2GeneralPrefixVerifier, V2LocalArchiveOriginal, V2OrdinaryReceiveStatus,
+    MAX_PARENTS,
 };
-use catcoms_rt::{CryptoRngCore, RequestCancellation, Topic, TransportError};
+use catcoms_rt::{Clock, CryptoRngCore, PeerId, RequestCancellation, SystemClock, TransportError};
 use catcoms_sync::owner_v2::{
     PreparedV2MemberDependencyRequest, PreparedV2MemberSubmission, SelectedV2MemberEnvelope,
     V2FounderMemberDependencyAccess, V2MemberDependencyRoute, V2MemberPublicationObservation,
     MAX_V2_DEPENDENCY_REPLY_BYTES, MAX_V2_MEMBER_TRANSPORT_BYTES,
 };
 use std::{collections::BTreeSet, sync::Arc};
+
+pub(in crate::store) mod founder_history;
+use founder_history::recovery::{
+    FounderArchiveOperation, NativeTextFounderArchiveInventory, NativeTextFounderArchivePage,
+    NativeTextFounderArchivePeer,
+};
+mod review;
+pub(in crate::store) use review::{original_review_anchor, prepare_founder_review_delivery_reply};
 
 pub(in crate::store) const FOUNDER_RECEIVE_ACTIONS: usize = 64;
 pub(in crate::store) const FOUNDER_RECEIVE_BYTES: usize = 1024 * 1024;
@@ -43,7 +55,7 @@ pub(in crate::store) const FOUNDER_RECEIVE_LEDGER_FEE: usize = 2 * FOUNDER_RECEI
     + V2GeneralPrefixVerifier::ordinary_authorization_temporary_layout_bytes()
     + 16 * 1024;
 const LOCAL_DEPENDENCY_READS: usize = 8;
-const HISTORY_DEPENDENCY_READS: usize = 128;
+pub(in crate::store) const HISTORY_DEPENDENCY_READS: usize = 128;
 const HISTORY_PENDING_IDS: usize = HISTORY_DEPENDENCY_READS + MAX_PARENTS;
 pub(in crate::store) const HISTORY_REPLAY_FEE: usize = HISTORY_PENDING_IDS
     * std::mem::size_of::<(ActionId, bool)>()
@@ -53,10 +65,13 @@ const MAX_FOUNDER_DEPENDENCY_DEPTH: u8 = 4;
 const FOUNDER_RECOVERY_BREADTH: usize = 4;
 pub(in crate::store) const FOUNDER_DEPENDENCY_REPLY_FEE: usize =
     4 * MAX_V2_MEMBER_TRANSPORT_BYTES + 5 * MAX_V2_DEPENDENCY_REPLY_BYTES + 16 * 1024;
+const FOUNDER_ARCHIVE_LOCAL_MS: u64 = 15_000;
 
 pub(in crate::store) struct FounderDependencyReply {
     pub(in crate::store) wire: bytes::Bytes,
     pub(in crate::store) observation: V2MemberPublicationObservation,
+    pub(in crate::store) requester: Option<catcoms_replication::chat::V2LiveMemberObservation>,
+    pub(in crate::store) approval: Option<Arc<dyn catcoms_rt::RequestAuthority>>,
     pub(in crate::store) fee: CatalogReadReservation,
 }
 
@@ -67,6 +82,7 @@ pub struct NativeTextFounderDependencyExchange {
     session: Arc<()>,
     depth: u8,
     signal: RequestCancellation,
+    archive_holder: Option<NativeTextFounderArchivePeer>,
 }
 
 pub struct NativeTextFounderDependencyResponse {
@@ -77,6 +93,8 @@ pub struct NativeTextFounderDependencyResponse {
     carrier: NativeChatMemberDependencyObservation,
     signal: RequestCancellation,
     wire: bytes::Bytes,
+    archive_holder: Option<NativeTextFounderArchivePeer>,
+    archive_reply_deadline: Option<u64>,
 }
 
 struct DependencyPayment {
@@ -99,6 +117,11 @@ impl NativeTextFounderDependencyExchange {
         if self.signal.is_cancelled() || !carrier.is_current_cached() {
             return Err(TransportError::Cancelled);
         }
+        let archive_reply_deadline = self.archive_holder.as_ref().map(|_| {
+            SystemClock
+                .monotonic_ms()
+                .saturating_add(FOUNDER_ARCHIVE_LOCAL_MS)
+        });
         Ok(NativeTextFounderDependencyResponse {
             route: self.route,
             request: self.request,
@@ -107,17 +130,53 @@ impl NativeTextFounderDependencyExchange {
             carrier,
             signal: self.signal,
             wire,
+            archive_holder: self.archive_holder,
+            archive_reply_deadline,
         })
     }
 }
 
 impl NativeTextFounderDependencyResponse {
+    /// Local expiry of an exact archive reply, set on receipt and only ever
+    /// shortened by the original ancestry walk. Live dependencies have none.
+    pub fn archive_deadline_ms(&self) -> Option<u64> {
+        self.archive_reply_deadline
+    }
+
+    /// The native worker may further shorten an archive ancestry window.
+    pub fn limit_archive_window(&mut self, deadline: u64) {
+        if let Some(original) = &mut self.archive_reply_deadline {
+            *original = (*original).min(deadline);
+        }
+    }
+
+    /// Whether the checked local processing window on this wire reply
+    /// is still available. A delayed worker never renews that window.
+    pub fn is_current_cached(&self) -> bool {
+        !self.signal.is_cancelled()
+            && self.carrier.is_current_cached()
+            && self
+                .archive_reply_deadline
+                .is_none_or(|until| SystemClock.monotonic_ms() < until)
+    }
+
+    pub(in crate::store) fn is_archive_recovery(&self) -> bool {
+        self.archive_holder.is_some()
+    }
+
     pub(in crate::store) fn capture_followup(
         &self,
         lane: &NativeChatMemberDependencies,
     ) -> Option<NativeChatMemberDependencyExchange> {
-        if self.depth >= MAX_FOUNDER_DEPENDENCY_DEPTH || self.signal.is_cancelled() {
+        if self.depth >= MAX_FOUNDER_DEPENDENCY_DEPTH || !self.is_current_cached() {
             return None;
+        }
+        if let Some(holder) = &self.archive_holder {
+            let exchange = lane.capture_archive_recovery(holder.peer())?;
+            holder
+                .require_connection(&exchange.observe_connection())
+                .ok()?;
+            return Some(exchange);
         }
         lane.capture_frame_followup(&self.carrier)
     }
@@ -127,9 +186,8 @@ impl NativeTextFounderDependencyResponse {
         session: &FounderReceiveSession,
     ) -> Result<(), Refusal> {
         if !Arc::ptr_eq(&self.session, &session.identity)
-            || self.signal.is_cancelled()
             || session.signal.is_cancelled()
-            || !self.carrier.is_current_cached()
+            || !self.is_current_cached()
         {
             return Err(Refusal::Stale);
         }
@@ -139,19 +197,26 @@ impl NativeTextFounderDependencyResponse {
     pub(in crate::store) fn open(
         &self,
         access: V2FounderMemberDependencyAccess<'_>,
+        verifier: &V2GeneralPrefixVerifier,
         session: &FounderReceiveSession,
     ) -> Result<Option<SelectedV2MemberEnvelope>, Refusal> {
         self.require_current(session)?;
-        let opened = access
-            .open_reply(self.route, &self.request, &self.wire)
-            .map_err(|_| Refusal::Failed)?;
+        let opened = if let Some(holder) = &self.archive_holder {
+            access.open_archive_original(verifier, holder.remote(), &self.request, &self.wire)
+        } else {
+            access.open_reply(self.route, &self.request, &self.wire)
+        }
+        .map_err(|_| Refusal::Failed)?;
         self.require_current(session)?;
         Ok(opened)
     }
 }
 
 pub(in crate::store) fn prepare_founder_dependency_exchange(
-    access: V2FounderMemberDependencyAccess<'_>,
+    (access, verifier): (
+        V2FounderMemberDependencyAccess<'_>,
+        &V2GeneralPrefixVerifier,
+    ),
     exchange: NativeChatMemberDependencyExchange,
     (session, parent): (
         &FounderReceiveSession,
@@ -185,9 +250,20 @@ pub(in crate::store) fn prepare_founder_dependency_exchange(
     if parent.is_some_and(|parent| parent.route != route) {
         return Err(Refusal::Stale);
     }
-    let request = access
-        .prepare_request(original, route, action, rng)
-        .map_err(|_| Refusal::Failed)?;
+    let archive_holder = parent
+        .and_then(|parent| parent.archive_holder.as_ref())
+        .cloned();
+    let request = if let Some(holder) = &archive_holder {
+        holder.require_connection(&exchange.observe_connection())?;
+        let spec = original.action_data().spec();
+        if spec.parents.binary_search(&action).is_err() && spec.body.create() != Some(action) {
+            return Err(Refusal::Stale);
+        }
+        access.prepare_archive_original(verifier, holder.remote(), action, rng)
+    } else {
+        access.prepare_request(original, route, action, rng)
+    }
+    .map_err(|_| Refusal::Failed)?;
     let signal = access
         .into_observation()
         .constrain(caller)
@@ -202,6 +278,7 @@ pub(in crate::store) fn prepare_founder_dependency_exchange(
         session: session.identity.clone(),
         depth,
         signal,
+        archive_holder,
     })
 }
 
@@ -241,8 +318,20 @@ pub(in crate::store) fn prepare_founder_dependency_reply<R: CryptoRngCore>(
     Ok(FounderDependencyReply {
         wire: bytes::Bytes::from(wire),
         observation: provider.into_observation(),
+        requester: None,
+        approval: None,
         fee,
     })
+}
+
+/// Distinguish a replaceable receive ledger from view or storage refusals.
+pub(in crate::store) fn receive_ledger_refusal(
+    error: catcoms_replication::chat::ChatError,
+) -> Refusal {
+    match error {
+        catcoms_replication::chat::ChatError::LedgerCapacity => Refusal::ReceiveCapacity,
+        _ => Refusal::Failed,
+    }
 }
 
 /// Reserve exact archive debt before staging in a mounted archive. A
@@ -281,7 +370,7 @@ pub(in crate::store) fn project_founder_member(
                     FOUNDER_RECEIVE_WORK,
                     !mounted,
                 )
-                .map_err(|_| Refusal::Failed)?;
+                .map_err(receive_ledger_refusal)?;
             observe(&status);
             Ok(status)
         };
@@ -299,6 +388,13 @@ pub(in crate::store) fn project_founder_member(
         }
         require_current()?;
         Ok(status)
+    })
+    .map_err(|error| {
+        if !mounted && error == Refusal::ReceiveCapacity {
+            Refusal::Failed
+        } else {
+            error
+        }
     })
 }
 
@@ -550,20 +646,29 @@ pub(in crate::store) fn replay_local_member_dependencies(
 
 /// A depth-first stack holds at most one visit or retry per ActionId. Move a
 /// queued visit ahead of the child that needs it without duplicating dense DAGs.
-struct LocalDependencyStack(Vec<(ActionId, bool)>);
+pub(super) struct LocalDependencyStack(pub(super) Vec<(ActionId, bool)>, usize);
 
 impl LocalDependencyStack {
-    fn new(roots: &[ActionId]) -> Self {
+    pub(super) fn new(roots: &[ActionId]) -> Self {
         let mut pending = Vec::with_capacity(HISTORY_PENDING_IDS);
         for &root in roots.iter().rev() {
             if !pending.contains(&(root, false)) {
                 pending.push((root, false));
             }
         }
-        Self(pending)
+        Self(pending, HISTORY_PENDING_IDS)
     }
 
-    fn descend(
+    pub(super) fn exact_sorted(roots: &[ActionId], limit: usize) -> Result<Self, Refusal> {
+        if roots.len() > limit || roots.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err(Refusal::Failed);
+        }
+        let mut pending = Vec::with_capacity(limit);
+        pending.extend(roots.iter().rev().map(|&id| (id, false)));
+        Ok(Self(pending, limit))
+    }
+
+    pub(super) fn descend(
         &mut self,
         child: ActionId,
         missing: &[ActionId],
@@ -583,7 +688,7 @@ impl LocalDependencyStack {
                     && !self.0.iter().any(|(id, _)| id == parent)
             })
             .count();
-        if self.0.len() + 1 + new_visits > HISTORY_PENDING_IDS {
+        if self.0.len() + 1 + new_visits > self.1 {
             return Err(Refusal::Unavailable);
         }
         self.0.push((child, true));
@@ -648,56 +753,58 @@ fn replay_local_member_original(
     saved_dependency: &mut impl FnMut(ActionId) -> Result<Option<MemberSavedOriginal>, Refusal>,
     require_current: &mut impl FnMut() -> Result<(), Refusal>,
 ) -> Result<Option<V2OrdinaryReceiveStatus>, Refusal> {
-    let own = saved_dependency(id)?;
     require_current()?;
-    if let Some(saved) = own
-        .as_ref()
-        .filter(|saved| verifier.admission(saved.receipt().admission).is_ok())
-    {
-        let action = saved.action();
-        if action.id() != id || &action.spec().realm != ledger.realm() {
-            return Err(Refusal::Stale);
-        }
-        return verifier
-            .replay_current_outbox_ancestor(
-                ledger,
-                view,
-                (action, saved.receipt().admission),
-                retired,
-                work,
-            )
-            .map(Some)
-            .map_err(|_| Refusal::Failed);
-    }
-    if !store
+    // A selected archive record already supplies this ancestor's exact
+    // original. It is also the only source for a removed author's history.
+    // An archive error cannot establish a miss or recover a pending writer.
+    if store
         .has_mounted_shared_history()
         .map_err(|_| Refusal::Busy)?
     {
-        return Ok(None);
+        let archived = store
+            .read_selected_shared_history_ancestor(scope, id)
+            .map_err(local_archive_read_refusal)?;
+        require_current()?;
+        if let Some(archived) = archived {
+            let action = archived.original.action();
+            if action.id() != id || &action.spec().realm != ledger.realm() {
+                return Err(Refusal::Stale);
+            }
+            let selected = V2LocalArchiveOriginal::from_trusted_local_selection(
+                action,
+                archived.admission,
+                archived.original.original_bytes(),
+            )
+            .map_err(|_| Refusal::Failed)?;
+            return verifier
+                .replay_locally_selected_ancestor(ledger, view, selected, retired, work)
+                .map(Some)
+                .map_err(receive_ledger_refusal);
+        }
     }
-    // Only a selected record can supply a removed author's original.
-    // This lookup cannot recover a pending writer or select a WAL.
-    let archived = store
-        .read_selected_shared_history_ancestor(scope, id)
-        .map_err(|_| Refusal::Failed)?;
+
+    let own = saved_dependency(id)?;
     require_current()?;
-    let Some(archived) = archived else {
+    let Some(saved) = own
+        .as_ref()
+        .filter(|saved| verifier.admission(saved.receipt().admission).is_ok())
+    else {
         return Ok(None);
     };
-    let action = archived.original.action();
+    let action = saved.action();
     if action.id() != id || &action.spec().realm != ledger.realm() {
         return Err(Refusal::Stale);
     }
-    let selected = V2LocalArchiveOriginal::from_trusted_local_selection(
-        action,
-        archived.admission,
-        archived.original.original_bytes(),
-    )
-    .map_err(|_| Refusal::Failed)?;
     verifier
-        .replay_locally_selected_ancestor(ledger, view, selected, retired, work)
+        .replay_current_outbox_ancestor(
+            ledger,
+            view,
+            (action, saved.receipt().admission),
+            retired,
+            work,
+        )
         .map(Some)
-        .map_err(|_| Refusal::Failed)
+        .map_err(receive_ledger_refusal)
 }
 
 /// Exact unfinished local ancestor traversal for a single paid staging ledger.
@@ -740,7 +847,9 @@ impl LocalHistoryDependencyReplay {
         ),
         work: usize,
         archive: (&ServerStore, SharedHistoryScope),
-        mut saved_dependency: impl FnMut(ActionId) -> Result<Option<MemberSavedOriginal>, Refusal>,
+        mut saved_dependency: Option<
+            impl FnMut(ActionId) -> Result<Option<MemberSavedOriginal>, Refusal>,
+        >,
         mut require_current: impl FnMut() -> Result<(), Refusal>,
     ) -> Result<bool, Refusal> {
         let mut reads = 0;
@@ -758,15 +867,29 @@ impl LocalHistoryDependencyReplay {
             }
             reads += 1;
             self.reads += 1;
-            let Some(status) = replay_local_member_original(
+            let mut needs_outbox = false;
+            let status = replay_local_member_original(
                 id,
                 (verifier, retired, ledger, view),
                 work,
                 archive,
-                &mut saved_dependency,
+                &mut |dependency| {
+                    if let Some(read) = saved_dependency.as_mut() {
+                        return read(dependency);
+                    }
+                    needs_outbox = true;
+                    Ok(None)
+                },
                 &mut require_current,
-            )?
-            else {
+            )?;
+            if needs_outbox {
+                // The initial held stage cannot reconcile outbox WALs.
+                // Leave this exact ancestor on the stack for the normal
+                // checked slice. No outbox read or replay was attempted.
+                self.reads -= 1;
+                return Ok(false);
+            }
+            let Some(status) = status else {
                 require_current()?;
                 self.exact_miss = Some(id);
                 return Err(Refusal::Unavailable);
@@ -792,6 +915,13 @@ impl LocalHistoryDependencyReplay {
 
 pub(in crate::store) const fn archive_ancestry_fee(limit: usize) -> usize {
     limit * 256 + (MAX_PARENTS + 1) * 32
+}
+
+fn local_archive_read_refusal(error: AppError) -> Refusal {
+    match error {
+        AppError::ChatV2ArchiveBusy => Refusal::Busy,
+        _ => Refusal::Failed,
+    }
 }
 
 /// Verify the complete bounded closure against the exact originals already
@@ -828,7 +958,7 @@ pub(in crate::store) fn require_durable_archive_dependencies(
         require_current()?;
         let archived = store
             .read_selected_shared_history_ancestor(scope, dependency)
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(local_archive_read_refusal)?;
         let own = if archived.is_none() && dependency != target {
             read_own(dependency)?
                 .filter(|record| verifier.admission(record.receipt().admission).is_ok())
@@ -930,8 +1060,67 @@ pub trait FounderArchiveAdmission {
     fn release_unstarted(&self, action: ActionId, target: ActionId);
 }
 
+/// One reusable cache, bound to its original subscription and channel.
+/// Open a replacement only after the stopped or full cache is dropped.
+pub(in crate::store) struct FounderReceiveLedger {
+    pub(in crate::store) view: ProjectionView,
+    pub(in crate::store) ledger: ChatLedger,
+    pub(in crate::store) session: FounderReceiveSession,
+    _fee: CatalogReadReservation,
+}
+
+impl FounderReceiveLedger {
+    pub(in crate::store) fn capture<'a>(
+        slot: &'a mut Option<Self>,
+        session: &FounderReceiveSession,
+        (group, channel): (&[u8], u128),
+        reserve: impl FnOnce() -> Result<CatalogReadReservation, Refusal>,
+        begin: impl FnOnce(&mut ChatLedger) -> Result<ProjectionView, Refusal>,
+    ) -> Result<&'a mut Self, Refusal> {
+        if session.signal.is_cancelled() {
+            return Err(Refusal::Stale);
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|cache| cache.session.signal.is_cancelled())
+        {
+            *slot = None;
+        }
+        if slot.is_none() {
+            let fee = reserve()?;
+            let realm = Realm::new(group, channel).map_err(|_| Refusal::Failed)?;
+            let mut ledger = ChatLedger::new(
+                realm,
+                LedgerLimits {
+                    max_actions: FOUNDER_RECEIVE_ACTIONS,
+                    max_action_bytes: FOUNDER_RECEIVE_BYTES,
+                },
+            )
+            .map_err(|_| Refusal::Failed)?;
+            let mut view = begin(&mut ledger)?;
+            if !view.try_ready() {
+                return Err(Refusal::Busy);
+            }
+            *slot = Some(Self {
+                view,
+                ledger,
+                session: session.clone(),
+                _fee: fee,
+            });
+        }
+        slot.as_mut()
+            .filter(|cache| {
+                Arc::ptr_eq(&cache.session.identity, &session.identity)
+                    && cache.ledger.realm().channel() == channel
+            })
+            .ok_or(Refusal::Stale)
+    }
+}
+
 pub(in crate::store) enum FounderReceiveOperation<'a> {
-    Subscription,
+    Subscription {
+        workspace: bool,
+    },
     Frame(
         &'a NativeChatMemberFrame,
         &'a FounderReceiveSession,
@@ -945,12 +1134,41 @@ pub(in crate::store) enum FounderReceiveOperation<'a> {
         &'a dyn FounderArchiveAdmission,
     ),
     Dependency(&'a NativeChatMemberDependencyIncoming),
+    Discovery(
+        &'a NativeChatMemberDependencyIncoming,
+        &'a founder_history::FounderHistoryProvider,
+        founder_history::MemberContactKeys<'a>,
+    ),
+    ShareContact((&'a [u8; 38], u16), founder_history::MemberContactKeys<'a>),
+    ArchiveRecovery(
+        FounderArchiveOperation<'a>,
+        &'a FounderReceiveSession,
+        &'a NativeChatMemberDependencies,
+    ),
+    WorkspacePull(
+        founder_history::workspace_pull::PullTurn<'a>,
+        &'a NativeChatMemberDependencies,
+    ),
+    StudioPage(
+        founder_history::workspace_studio::StudioTurn<'a>,
+        &'a founder_history::FounderHistoryProvider,
+    ),
+    FilePage(founder_history::workspace_files::PageTurn<'a>),
+    OwnHistory(
+        &'a NativeChatMemberDependencyIncoming,
+        &'a founder_history::FounderHistoryProvider,
+    ),
     Read(ActionId),
     ArchivePage(SharedHistoryActionQuery),
     ArchiveMessage(ActionId),
     TargetMessage(ActionId),
     SelectedTarget(ActionId),
     Audit(SharedHistoryActionQuery),
+    HeldAudit(
+        Option<&'a crate::store::NativeTextHeldReviewContinuation>,
+        usize,
+    ),
+    RemovedReview(FounderReviewCommand<'a>, &'a NativeChatMemberDependencies),
 }
 
 /// A founder's paid page of checked local archive records. The scope is a
@@ -972,8 +1190,9 @@ impl NativeTextFounderAudit {
         !self.signal.is_cancelled()
     }
 
-    /// Permit inspection only while the original founder source and
-    /// covered membership remain live. None means the archive was unavailable.
+    /// Permit inspection under the original founder source and membership,
+    /// or the authenticated viewer of its departed archive. None means the
+    /// archive was unavailable.
     pub fn with_records<T>(
         &self,
         read: impl FnOnce(Option<&[(OwnerFactId, AssembledActionOriginal)]>, Option<ActionId>) -> T,
@@ -1041,10 +1260,94 @@ pub(in crate::store) struct FounderArchivedMessage {
     pub(in crate::store) fee: CatalogReadReservation,
 }
 
+/// A scheduling hint for one connected admission. The weak generation token
+/// distinguishes reconnection without keeping the previous grant or transport alive.
+#[derive(Clone, Debug)]
+pub struct NativeTextCopyHolder {
+    pub peer: PeerId,
+    pub admission: [u8; 32],
+    /// Weak identity token only. An idle receipt cannot retain a retired grant allocation.
+    pub generation: std::sync::Weak<()>,
+}
+
+impl NativeTextCopyHolder {
+    /// A PeerId can acquire a new admission or establish a new Noise connection.
+    /// Either requires selecting a fresh query; a queued ID stays with its original peer.
+    pub fn same_grant(&self, other: &Self) -> bool {
+        self.peer == other.peer
+            && self.admission == other.admission
+            && self.generation.ptr_eq(&other.generation)
+    }
+
+    pub(in crate::store) fn current(
+        peer: PeerId,
+        admission: [u8; 32],
+        generation: &Arc<()>,
+    ) -> Self {
+        Self {
+            peer,
+            admission,
+            generation: Arc::downgrade(generation),
+        }
+    }
+}
+
+/// A current, authenticated archive holder supplied these complete signed bytes
+/// over its original connection. Its admission is independent of the signer.
+pub struct NativeTextArchiveCopy {
+    holder: [u8; 32],
+    revision: ActionId,
+    digest: [u8; 32],
+}
+catcoms_rt::redacted_debug! { NativeTextArchiveCopy; }
+impl NativeTextArchiveCopy {
+    /// Compare all three values without exposing a constructor for unchecked evidence.
+    pub fn matches(&self, holder: [u8; 32], revision: ActionId, signed_digest: [u8; 32]) -> bool {
+        self.holder == holder && self.revision == revision && self.digest == signed_digest
+    }
+
+    pub(in crate::store) fn checked(holder: [u8; 32], original: &SelectedV2MemberEnvelope) -> Self {
+        Self {
+            holder,
+            revision: original.action_data().id(),
+            digest: *blake3::hash(original.original_data()).as_bytes(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod archive_copy_tests {
+    use super::*;
+    #[test]
+    fn copy_confirmation_binds_the_holder_revision_and_complete_signed_bytes() {
+        let revision = ActionId::from_bytes([4; 32]);
+        let copy = NativeTextArchiveCopy {
+            holder: [3; 32],
+            revision,
+            digest: [5; 32],
+        };
+        assert!(copy.matches([3; 32], revision, [5; 32]));
+        assert!(!copy.matches([6; 32], revision, [5; 32]));
+        assert!(!copy.matches([3; 32], ActionId::from_bytes([7; 32]), [5; 32]));
+        assert!(!copy.matches([3; 32], revision, [8; 32]));
+    }
+}
+
 pub(in crate::store) enum FounderReceiveOutcome {
     Dependency(FounderDependencyReply),
+    WorkspaceExchange(Box<founder_history::workspace_pull::NativeFounderWorkspaceExchange>),
+    WorkspacePage(founder_history::workspace_pull::NativeWorkspacePage),
+    StudioOpened(Box<super::workspace_wiki::StudioQueryGrant>),
+    StudioSealed(Vec<u8>),
+    FileRead(founder_history::workspace_files::NativeWorkspaceSourceTask),
+    ReleaseFileRead,
+    Contact([u8; catcoms_sync::V2_MEMBER_CONTACT_BYTES]),
+    ArchiveInventoryRequest(NativeTextFounderArchiveInventory),
+    ArchiveInventoryPage(NativeTextFounderArchivePage),
+    ArchiveOriginalRequest(Option<NativeTextFounderDependencyExchange>, bool),
+    ArchiveCopy(Option<NativeTextArchiveCopy>),
     Subscription(
-        Topic,
+        catcoms_sync::owner_v2::SubscriptionRoute,
         V2MemberPublicationObservation,
         CatalogReadReservation,
     ),
@@ -1061,5 +1364,7 @@ pub(in crate::store) enum FounderReceiveOutcome {
     ArchiveMessage(Option<FounderArchivedMessage>),
     SelectedTarget(Option<ActionId>),
     Audit(NativeTextFounderAudit),
+    HeldAudit(Box<crate::store::NativeTextHeldReviewPage>),
+    RemovedReview(FounderReviewOutcome),
     RecoveredProjection(Option<NativeTextJoinedMemberProjection>),
 }

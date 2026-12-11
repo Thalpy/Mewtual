@@ -13,6 +13,8 @@ use catcoms_replication::chat::{ActionId, ActionState, V2OrdinaryReceiveStatus};
 use catcoms_rt::RequestCancellation;
 use std::time::Duration;
 
+mod founder_archive;
+
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
 const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEPENDENCIES_PER_FRAME: usize = 4;
@@ -57,6 +59,7 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
     let mut receiver: Option<FounderReceiver> = None;
     let mut next_archive_check = SystemClock.monotonic_ms();
     let mut archive_cursor = 0;
+    let mut archive_recovery = founder_archive::Recovery::default();
     loop {
         let state = app.state::<AppState>();
         let now = SystemClock.monotonic_ms();
@@ -69,14 +72,18 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
             }
         }
         let Some(mut original) = receiver.take() else {
+            // Any pending archive item belongs to the retired receiver.
+            archive_recovery = founder_archive::Recovery::default();
             tokio::select! {
                 biased;
                 _ = scope.cancelled() => return,
                 _ = SystemClock.sleep(REOPEN_DELAY) => {},
             }
             let local = source.member_work();
-            let Some(permit) = local.try_background() else {
-                continue;
+            // This registration has no receiver yet. Taking a FIFO turn lets it
+            // subscribe even when another periodic worker always wins the timer.
+            let Some(permit) = local.foreground(scope.clone()).await else {
+                return;
             };
             let Some(preparation) = source.capture(&state).await else {
                 continue;
@@ -97,16 +104,31 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
             }
             continue;
         };
-        let event = tokio::select! {
-            biased;
-            _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(Duration::from_millis(
-                next_archive_check.saturating_sub(SystemClock.monotonic_ms()),
-            )) => {
-                receiver = Some(original);
+        // A warm founder is an ordinary history requester too. Discovery only
+        // nominates live members. The holder still enforces its own approval
+        // on this connection. An empty candidate set schedules no request.
+        if archive_recovery.is_due(now) {
+            let Some(advanced) = archive_recovery.turn(app, &state, source, original).await else {
+                source.notify_received(app, &state, None).await;
+                archive_recovery = founder_archive::Recovery::default();
                 continue;
+            };
+            original = advanced;
+        }
+        let event = if let Some(event) = archive_recovery.take_live() {
+            Some(event)
+        } else {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                event = original.next() => event,
+                _ = SystemClock.sleep(Duration::from_millis(
+                    next_archive_check.saturating_sub(SystemClock.monotonic_ms()),
+                )) => {
+                    receiver = Some(original);
+                    continue;
+                }
             }
-            event = original.next() => event,
         };
         match event {
             Some(NativeChatMemberGossipEvent::Frame(frame)) => {
@@ -114,14 +136,20 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                     receive_founder_frame(app, &state, source, original, frame).await
                 {
                     receiver = Some(original);
-                    if let Some(action) = action {
-                        source.notify_received(app, &state, Some(action)).await;
+                    if let Some((action, live_create)) = action {
+                        source
+                            .notify_chat_change(app, &state, Some(action), live_create)
+                            .await;
                     }
                 }
             }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded) => receiver = Some(original),
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
+                archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
+                receiver = Some(original);
+            }
             None => {
                 drop(original);
+                archive_recovery = founder_archive::Recovery::default();
                 source.notify_received(app, &state, None).await;
             }
         }
@@ -179,6 +207,7 @@ async fn run_founder_receive<I: Send + 'static>(
         .monotonic_ms()
         .saturating_add(FOUNDER_RECEIVE_RETRY_MS);
     let mut scope = source.negative();
+    let mut rotated = false;
     loop {
         let Some((permit, preparation)) = capture_founder_frame(state, source).await else {
             return Some((receiver, input, Err(V2MemberSaveRefusal::Busy)));
@@ -196,6 +225,15 @@ async fn run_founder_receive<I: Send + 'static>(
         .ok()?;
         receiver = next_receiver;
         input = next_input;
+        // App retires only a mounted cache at exact import capacity. The
+        // original frame or response and its carrier stay with this task.
+        if matches!(result, Err(V2MemberSaveRefusal::ReceiveCapacity))
+            && !rotated
+            && !scope.is_cancelled()
+        {
+            rotated = true;
+            continue;
+        }
         if !matches!(result, Err(V2MemberSaveRefusal::Busy))
             || SystemClock.monotonic_ms() >= deadline
         {
@@ -223,7 +261,7 @@ async fn receive_founder_frame<R: tauri::Runtime>(
     source: &Arc<Source>,
     mut receiver: FounderReceiver,
     mut frame: NativeChatMemberFrame,
-) -> Option<(FounderReceiver, Option<ActionId>)> {
+) -> Option<(FounderReceiver, Option<(ActionId, bool)>)> {
     let mut remaining = DEPENDENCIES_PER_FRAME;
     loop {
         let (original, original_frame, next) = run_founder_receive(
@@ -254,7 +292,12 @@ async fn receive_founder_frame<R: tauri::Runtime>(
             Ok(NativeTextFounderFrameOutcome::Retained(receipt)) => {
                 // The notice invalidates cached text. A fresh read still
                 // requires the exact archive selection for mounted rows.
-                return Some((receiver, Some(receipt.projection_target)));
+                let create = live_create_notice(
+                    receipt.action,
+                    receipt.projection_target,
+                    receipt.archived != Some(false),
+                );
+                return Some((receiver, Some((receipt.projection_target, create))));
             }
             Ok(NativeTextFounderFrameOutcome::NeedsDependency(exchange)) => exchange,
             _ => break,
@@ -328,6 +371,10 @@ fn note_founder_archive_change(
     local: &server_table::NativeMemberWork,
     receipt: &NativeTextFounderReceived,
 ) {
+    #[cfg(test)]
+    if receipt.archived == Some(true) {
+        local.record_archive_selection(receipt.action, SystemClock.monotonic_ms());
+    }
     if receipt.archived != Some(false) {
         local.settle_archive_change(receipt.action, receipt.projection_target);
     }
@@ -339,6 +386,10 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
 ) {
     let mut scope = source.negative();
     let channel = source.channel();
+    // If one Discovery yields, a later live request keeps its ordinary
+    // place until Discovery can finish. Expiry or reattachment keeps this
+    // obligation on the same original worker.
+    let mut owes_discovery = false;
     loop {
         tokio::select! {
             biased;
@@ -354,32 +405,127 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
             continue;
         };
         let caller = scope.clone();
+        #[cfg(test)]
+        let started = SystemClock.monotonic_ms();
         let opened = tauri::async_runtime::spawn_blocking(move || {
             let _permit = permit;
             preparation.attach_founder_dependency_provider(channel, caller)
         })
         .await;
+        #[cfg(test)]
+        super::connected::governing_trace(
+            source,
+            "founder dependency attachment",
+            started,
+            matches!(&opened, Ok(Ok(_))),
+        );
         let Ok(Ok(mut provider)) = opened else {
             continue;
         };
-        while let Some(request) = provider.next().await {
-            let Some(permit) = local.foreground(scope.clone()).await else {
-                return;
-            };
-            let Some(preparation) = source.capture(&state).await else {
-                continue;
-            };
-            let processed = tauri::async_runtime::spawn_blocking(move || {
-                let _permit = permit;
-                let _ = preparation.serve_founder_dependency_request(&provider, request);
-                provider
-            })
-            .await;
-            let Ok(next) = processed else {
+        loop {
+            if let Some((requests, file_provider)) = provider.take_file_requests() {
+                let app = app.clone();
+                let source = source.clone();
+                tauri::async_runtime::spawn(async move {
+                    super::files::remote::serve(&app, &source, requests, Some(file_provider)).await;
+                });
+            }
+            if let Some((requests, studio_provider)) = provider.take_studio_requests() {
+                let app = app.clone();
+                let source = source.clone();
+                tauri::async_runtime::spawn(async move {
+                    super::studio_peers::serve(&app, &source, requests, Some(studio_provider))
+                        .await;
+                });
+            }
+            let Some(request) = provider.next().await else {
                 break;
             };
+            let discovery = provider.owns_discovery_request(&request);
+            let carrier = request
+                .current_data()
+                .map(|(peer, _)| peer)
+                .zip(request.observe_connection());
+            #[cfg(test)]
+            let wire_class = request.current_data().map(|(_, wire)| {
+                use catcoms_sync::owner_v2::OpenedV2MemberHistoryRequest;
+                if discovery {
+                    "discovery"
+                } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
+                    "history inventory"
+                } else {
+                    "other"
+                }
+            });
+            let waiting = request.cancellation_authority();
+            #[cfg(test)]
+            if wire_class == Some("other") {
+                let barrier = state
+                    .native_text
+                    .founder_exact_history_request
+                    .lock()
+                    .unwrap()
+                    .take();
+                if let Some(barrier) = barrier {
+                    tokio::select! {
+                        biased;
+                        _ = waiting.revoked() => continue,
+                        _ = scope.cancelled() => return,
+                        _ = barrier.wait_once() => {},
+                    }
+                }
+            }
+            let permit = source
+                .take_founder_dependency_turn(waiting.as_ref(), discovery, &mut owes_discovery)
+                .await;
+            let Some(permit) = permit else {
+                if scope.is_cancelled() {
+                    return;
+                }
+                continue;
+            };
+            let captured = tokio::select! {
+                biased;
+                _ = waiting.revoked() => continue,
+                captured = source.capture(&state) => captured,
+            };
+            let Some(preparation) = captured else {
+                continue;
+            };
+            #[cfg(test)]
+            let started = SystemClock.monotonic_ms();
+            let processed = tauri::async_runtime::spawn_blocking(move || {
+                let _permit = permit;
+                let outcome = preparation.serve_founder_dependency_request(&provider, request);
+                (provider, outcome)
+            })
+            .await;
+            #[cfg(test)]
+            super::connected::governing_trace(
+                source,
+                "founder dependency task completion",
+                started,
+                (wire_class, processed.as_ref().map(|(_, outcome)| outcome)),
+            );
+            let Ok((next, result)) = processed else {
+                break;
+            };
+            if result.is_ok()
+                && carrier.is_some_and(|(peer, lease)| {
+                    next.take_workspace_replay(peer, &lease, discovery)
+                })
+            {
+                source.member_work().request_workspace_replay();
+            }
+            if discovery && result.is_ok() {
+                owes_discovery = false;
+                // Files and Studio use the same live, signed Discovery grant.
+                // An empty local workspace can receive another peer's first edit.
+                source.remember_archive_peers(next.archive_peers());
+            }
             provider = next;
         }
+        source.remember_archive_peers(None);
     }
 }
 
@@ -428,11 +574,22 @@ pub(super) async fn run<R: tauri::Runtime>(
                     _ = scope.cancelled() => break,
                     action = receive(app, &state, source, frame) => action,
                 };
-                if let Some(action) = action {
-                    source.notify_received(app, &state, Some(action)).await;
+                if let Some((action, live_create)) = action {
+                    source
+                        .notify_chat_change(app, &state, Some(action), live_create)
+                        .await;
                 }
             }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded) => {}
+            Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
+                if let Some(publisher) = publisher {
+                    source.note_history_loss(publisher);
+                }
+                #[cfg(test)]
+                eprintln!(
+                    "chat live receiver row {:p} needs recovery (publisher {publisher:?})",
+                    Arc::as_ptr(local),
+                );
+            }
             None => {
                 receiver = None;
                 let retired = local
@@ -458,18 +615,41 @@ async fn receive<R: tauri::Runtime>(
     state: &AppState,
     source: &Arc<Source>,
     frame: NativeChatMemberFrame,
-) -> Option<ActionId> {
+) -> Option<(ActionId, bool)> {
+    #[cfg(test)]
+    let incoming = frame.current_data().map(|(_, origin, _)| origin);
     if !prepare_ledger(state, source).await {
+        #[cfg(test)]
+        eprintln!(
+            "chat live receiver row {:p} could not prepare ledger for {incoming:?}",
+            Arc::as_ptr(source.member_work())
+        );
         return None;
     }
     let channel = source.channel();
     let Some((original, status)) = with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
-        let ledger = slot.as_deref_mut()?;
-        let original = selected
-            .open_member_frame(&row, channel, &frame, &scope)
-            .ok()?;
-        let status = apply_original(&selected, ledger, &original, local, &scope)?;
+        #[cfg(test)]
+        let open_started = SystemClock.monotonic_ms();
+        let opened = selected.open_member_frame(&row, channel, &frame, &scope);
+        #[cfg(test)]
+        if let Err(error) = &opened {
+            eprintln!(
+                "chat live receiver row {local:p} refused frame from {incoming:?}: {error:?}"
+            );
+        }
+        let original = opened.ok()?;
+        #[cfg(test)]
+        {
+            let elapsed = SystemClock.monotonic_ms().saturating_sub(open_started);
+            if elapsed >= 100 {
+                eprintln!(
+                    "chat live receiver row {local:p} authenticated {:?} in {elapsed} ms",
+                    original.action_id_data(),
+                );
+            }
+        }
+        let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true)?;
         Some((original, status))
     })
     .await
@@ -477,16 +657,29 @@ async fn receive<R: tauri::Runtime>(
         return None;
     };
     let original = Arc::new(original);
-    match status {
+    let status = retry_after_rollover(state, source, &original, status).await?;
+    let target = original.projection_target_data();
+    let id = original.action_id_data();
+    let status = match status {
         JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(missing)) => {
             recover_dependencies(app, state, source, &original, missing).await;
-            let target = original.projection_target_data();
-            apply_and_archive(state, source, original)
-                .await?
-                .invalidation(target)
+            apply_and_archive(state, source, original).await?
         }
-        status => status.invalidation(original.projection_target_data()),
-    }
+        status => status,
+    };
+    let selected = matches!(
+        status,
+        JoinedApply::Ordinary(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+    );
+    status
+        .invalidation(target)
+        .map(|target| (target, live_create_notice(id, target, selected)))
+}
+
+/// Only a Create projects onto its own action ID. Edits, deletions and joins name
+/// the original Create. A pending archive write may invalidate a view but cannot ring.
+fn live_create_notice(action: ActionId, target: ActionId, selected: bool) -> bool {
+    selected && action == target
 }
 
 enum DependencyWork {
@@ -586,16 +779,9 @@ async fn recover_dependency(
     child: &Arc<NativeTextJoinedReceivedOriginal>,
     action: ActionId,
 ) -> Option<Arc<NativeTextJoinedReceivedOriginal>> {
-    let local_result = with_row(state, source, move |selected, _, local, scope| {
-        let mut slot = local.received.lock().ok()?;
-        selected
-            .replay_saved_member_dependency(slot.as_deref_mut()?, action, &scope, &mut OsCryptoRng)
-            .ok()
-    })
-    .await;
-    // Consult the carrier when this exact original is absent from selected
-    // local storage. A local refusal leaves the child waiting.
-    if !matches!(local_result, Some(None)) {
+    // Consult the carrier only after an exact miss. The same trusted child
+    // stays held through any local cache rotation and replay.
+    if replay_local_dependency(state, source, child, action).await != Some(false) {
         return None;
     }
     let original = child.clone();
@@ -619,9 +805,52 @@ async fn recover_dependency(
     .map(Arc::new)
 }
 
+async fn replay_local_dependency(
+    state: &AppState,
+    source: &Arc<Source>,
+    child: &Arc<NativeTextJoinedReceivedOriginal>,
+    action: ActionId,
+) -> Option<bool> {
+    for may_rotate in [true, false] {
+        let child = child.clone();
+        let outcome = with_row(state, source, move |selected, row, local, scope| {
+            let mut slot = local.received.lock().ok()?;
+            if !child.is_for_original_row_cached(&row) {
+                return None;
+            }
+            let result = selected.replay_saved_member_dependency(
+                slot.as_deref_mut()?,
+                action,
+                &scope,
+                &mut OsCryptoRng,
+            );
+            if result == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
+                if !selected.mounted_receive_archive(&row, &scope).ok()?
+                    || !child.is_for_original_row_cached(&row)
+                    || scope.is_cancelled()
+                {
+                    return None;
+                }
+                *slot = None;
+            }
+            Some(result)
+        })
+        .await?;
+        if outcome == Err(V2MemberSaveRefusal::ReceiveCapacity) && may_rotate {
+            if !prepare_ledger(state, source).await {
+                return None;
+            }
+            continue;
+        }
+        return outcome.ok().map(|original| original.is_some());
+    }
+    None
+}
+
 enum JoinedApply {
     Ordinary(V2OrdinaryReceiveStatus),
     ArchiveUnconfirmed,
+    RetryAfterRollover,
 }
 
 impl JoinedApply {
@@ -642,32 +871,87 @@ async fn apply_and_archive(
     source: &Arc<Source>,
     original: Arc<NativeTextJoinedReceivedOriginal>,
 ) -> Option<JoinedApply> {
-    with_row(state, source, move |selected, _, local, scope| {
+    let status = apply_to_current_ledger(state, source, original.clone(), true).await?;
+    retry_after_rollover(state, source, &original, status).await
+}
+
+async fn retry_after_rollover(
+    state: &AppState,
+    source: &Arc<Source>,
+    original: &Arc<NativeTextJoinedReceivedOriginal>,
+    status: JoinedApply,
+) -> Option<JoinedApply> {
+    if !matches!(status, JoinedApply::RetryAfterRollover) {
+        return Some(status);
+    }
+    if !prepare_ledger(state, source).await {
+        return None;
+    }
+    apply_to_current_ledger(state, source, original.clone(), false).await
+}
+
+async fn apply_to_current_ledger(
+    state: &AppState,
+    source: &Arc<Source>,
+    original: Arc<NativeTextJoinedReceivedOriginal>,
+    may_rotate: bool,
+) -> Option<JoinedApply> {
+    with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
-        let ledger = slot.as_deref_mut()?;
-        apply_original(&selected, ledger, &original, local, &scope)
+        apply_original(
+            &selected, &row, &mut slot, &original, local, &scope, may_rotate,
+        )
     })
     .await
 }
 
 fn apply_original(
     selected: &NativeTextJoinedSelectionPreparation<OsCryptoRng>,
-    ledger: &mut NativeTextJoinedMemberLedger,
+    row: &NativeTextJoinedRowSelection,
+    slot: &mut Option<Box<NativeTextJoinedMemberLedger>>,
     original: &NativeTextJoinedReceivedOriginal,
     local: &server_table::NativeMemberWork,
     scope: &RequestCancellation,
+    may_rotate: bool,
 ) -> Option<JoinedApply> {
+    let ledger = slot.as_deref_mut()?;
     let action = original.action_id_data();
     let target = original.projection_target_data();
     let newly_reserved = local.reserve_archive_change(action, target)?;
-    let status = selected.stage_received_member(ledger, original, scope).ok();
-    if status != Some(V2OrdinaryReceiveStatus::Retained(ActionState::Valid)) {
+    let status =
+        selected.stage_received_member_with_history(ledger, original, scope, &mut OsCryptoRng);
+    #[cfg(test)]
+    let action_hex = hex::encode(action.as_bytes());
+    #[cfg(test)]
+    eprintln!("chat live receiver row {local:p} staged {action_hex}: {status:?}");
+    if status != Ok(V2OrdinaryReceiveStatus::Retained(ActionState::Valid)) {
         if newly_reserved {
             local.settle_archive_change(action, target);
         }
-        return status.map(JoinedApply::Ordinary);
+        if status == Err(V2MemberSaveRefusal::ReceiveCapacity)
+            && may_rotate
+            && selected.mounted_receive_archive(row, scope).ok()?
+            && original.is_for_original_row_cached(row)
+            && !scope.is_cancelled()
+        {
+            *slot = None;
+            return Some(JoinedApply::RetryAfterRollover);
+        }
+        return status.ok().map(JoinedApply::Ordinary);
     }
-    match selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng) {
+    let archived = selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng);
+    #[cfg(test)]
+    let selected_at = SystemClock.monotonic_ms();
+    #[cfg(test)]
+    if archived.as_ref().is_ok_and(Option::is_some) {
+        local.record_archive_selection(action, selected_at);
+    }
+    #[cfg(test)]
+    eprintln!(
+        "chat live receiver row {local:p} archive result for {action_hex} at {selected_at} ms: {:?}",
+        archived.as_ref().map(Option::is_some)
+    );
+    match archived {
         Ok(None) => {
             // Only a layout with no archive can publish from its live ledger.
             local.settle_archive_change(action, target);
@@ -678,7 +962,7 @@ fn apply_original(
         }
         Ok(Some(_)) => {
             local.settle_archive_change(action, target);
-            status.map(JoinedApply::Ordinary)
+            status.ok().map(JoinedApply::Ordinary)
         }
         Err(_) => Some(JoinedApply::ArchiveUnconfirmed),
     }
@@ -710,4 +994,18 @@ async fn with_row<T: Send + 'static>(
     .await
     .ok()
     .flatten()
+}
+
+#[cfg(test)]
+mod live_alert_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_selected_live_create_can_request_a_sound() {
+        let create = ActionId::from_bytes([1; 32]);
+        let mutation = ActionId::from_bytes([2; 32]);
+        assert!(live_create_notice(create, create, true));
+        assert!(!live_create_notice(mutation, create, true));
+        assert!(!live_create_notice(create, create, false));
+    }
 }

@@ -236,6 +236,15 @@ pub(super) fn archive_snapshot<'a>(entry: &[u8], plain: &'a [u8]) -> Result<&'a 
     Ok(decode_outcome_fields(plain, entry_digest(entry)?)?.bodies[7])
 }
 
+/// The caller must authenticate the original Outcome before reading labels.
+pub(super) fn archive_transition_data(
+    entry: &[u8],
+    plain: &[u8],
+) -> Result<(u64, [u8; 32]), AppError> {
+    let fields = decode_outcome_fields(plain, entry_digest(entry)?)?;
+    Ok((fields.after, *fields.authenticator))
+}
+
 pub(super) fn archive_commit<'a>(entry: &[u8], plain: &'a [u8]) -> Result<&'a [u8], AppError> {
     Ok(decode_outcome_fields(plain, entry_digest(entry)?)?.bodies[0])
 }

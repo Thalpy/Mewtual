@@ -448,6 +448,9 @@ impl ServerStore {
         let current = current.summary(*blake3::hash(&current_raw).as_bytes());
 
         if let Some((seed_file, raw)) = self.read_archive_declaration_seed(&fee)? {
+            if self.uses_linked_review_replay() {
+                return Err(refused());
+            }
             let plain = open_seed_data(&key, &raw)?;
             let saved = seed::parse_seed_data(&plain, &self.chat_vault_domain()?)?;
             let candidate_plain = Zeroizing::new(unseal(&key, &unframe(saved.candidate)?)?);

@@ -460,6 +460,57 @@ impl MemberOutboxMount {
         Ok(selected)
     }
 
+    /// Read a clean selected original without depending on a publication
+    /// worker to open the context first. Never repairs, creates, or retains
+    /// a cold owner. An exact save or repair keeps its ordinary exclusion.
+    pub(in crate::store) fn read_clean_history_action(
+        &self,
+        store: &ServerStore,
+        context: MemberOutboxContextData,
+        key: &[u8; 32],
+        action: ActionId,
+    ) -> Result<Option<MemberSavedOriginal>, MemberOutboxError> {
+        self.require_live(store)?;
+        let id = context.id();
+        let cell = self.existing_cell(id)?;
+        let state = cell
+            .as_ref()
+            .map(|cell| {
+                cell.try_lock()?
+                    .ok_or(MemberOutboxError::from(MemberOutboxRefusal::Busy))
+            })
+            .transpose()?;
+        if state.as_ref().is_some_and(|state| {
+            matches!(state.custody, Some(MemberOriginalCustody::Running { .. }))
+        }) {
+            return Err(MemberOutboxRefusal::Busy.into());
+        }
+        let lookup = self
+            .pay(MEMBER_OUTBOX_LOOKUP_FEE)
+            .map_err(|_| MemberOutboxRefusal::Payment)?;
+        let _lease = store._session.retain_for_physical_work();
+        let result = if let Some(owner) = state.as_ref().and_then(|state| state.owner.as_ref()) {
+            if owner.context_id() != id {
+                return Err(MemberOutboxRefusal::Foreign.into());
+            }
+            owner.lookup_clean_selected_action(key, action, lookup)?
+        } else {
+            if state.as_ref().is_some_and(|state| state.custody.is_some()) {
+                return Err(MemberOutboxRefusal::Busy.into());
+            }
+            let metadata = self
+                .pay(MEMBER_OUTBOX_OWNER_FEE)
+                .map_err(|_| MemberOutboxRefusal::Payment)?;
+            MemberOutbox::lookup_cold_selected_action(
+                (&self.registry, &self.parent, context),
+                (&self.pool, metadata, lookup),
+                (key, action),
+            )?
+        };
+        self.require_live(store)?;
+        Ok(result)
+    }
+
     pub(in crate::store) fn read_publication_debt(
         &self,
         store: &ServerStore,

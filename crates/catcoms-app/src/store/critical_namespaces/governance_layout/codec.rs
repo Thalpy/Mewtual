@@ -7,6 +7,7 @@ use catcoms_crypto::keystore::{seal, unseal};
 use catcoms_wire::{Decoder, Encoder};
 const NATIVE_SEED_TAG: &[u8] = b"catcoms/private-chat-v2-native-governance-declaration/v2\0";
 const NATIVE_SEED_KEY: &str = "catcoms/private-chat-v2-native-governance-declaration-key/v2";
+const LINKED_REVIEW_CARRIER: &[u8] = b"catcoms/private-chat-v2-linked-review-carrier/v1\0";
 
 pub(in crate::store) const MAX_MARKER_PLAIN: usize = 1024;
 pub(in crate::store) const MAX_MARKER_FRAME: usize = MAX_MARKER_PLAIN + 40;
@@ -14,11 +15,19 @@ pub(in crate::store) const MAX_CATALOG_FRAME: usize =
     super::super::pending_join_codec::MAX_CATALOG_FRAMED;
 pub(in crate::store) const MAX_SEED_PLAIN: usize = 2 * MAX_CATALOG_FRAME + MAX_MARKER_FRAME + 1024;
 pub(in crate::store) const MAX_SEED_FRAME: usize = MAX_SEED_PLAIN + 40;
+const LINKED_REVIEW_INNER_MAX: usize =
+    super::super::review_receive_namespace::bootstrap::linked::MAX_INNER_FRAME;
+const LINKED_REVIEW_CARRIER_MAX: usize =
+    4 + LINKED_REVIEW_CARRIER.len() + 4 + LINKED_REVIEW_INNER_MAX;
+pub(in crate::store) const LINKED_REVIEW_CLAIM_FRAME: usize = LINKED_REVIEW_CARRIER_MAX + 40;
+const _: () = assert!(LINKED_REVIEW_CLAIM_FRAME <= MAX_SEED_FRAME);
 // Independent logical class, not the old Current3 allowance. It includes complete two-frame
 // seed/raw/unframe/plain/copy/seal overlap. Wrapper/marker metadata is separately funded.
 pub(in crate::store) const DECLARATION_FEE: usize = 12 * MAX_SEED_FRAME + 512 * 1024;
 pub(in crate::store) const PERSISTENT_MINIMUM: usize =
     2 * MAX_CATALOG_FRAME + MAX_SEED_FRAME + MAX_MARKER_FRAME;
+pub(in crate::store) const LOCAL_DEPARTURE_PERSISTENT_MINIMUM: usize =
+    PERSISTENT_MINIMUM + MAX_CATALOG_FRAME;
 const MARKER_TAG: &[u8] = b"catcoms/private-chat-v2-governance-marker/v1\0";
 const SEED_TAG: &[u8] = b"catcoms/private-chat-v2-governance-declaration/v1\0";
 const MARKER_KEY: &str = "catcoms/private-chat-v2-governance-marker-key/v1";
@@ -341,6 +350,59 @@ pub(in crate::store) fn open_native_seed(
     let plain =
         unseal(&derived, &blob).map_err(|e| NativeSeedReadError::Unauthenticated(e.into()))?;
     Ok(Zeroizing::new(plain))
+}
+
+/// The shared first-claim filename must authenticate to pre-Leave native
+/// openers. Use the exact old carrier key with a distinct authenticated
+/// kind so those openers preserve the claim instead of treating it as a
+/// torn first declaration. The Leave parser checks the entire inner pair.
+#[cfg(any(windows, target_os = "linux"))]
+pub(in crate::store::critical_namespaces) fn seal_local_departure_carrier(
+    key: &[u8; 32],
+    plain: &[u8],
+    rng: &mut impl CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    seal_data(key, NATIVE_SEED_KEY, plain, MAX_SEED_PLAIN, rng)
+}
+
+/// Put a complete linked receiver seed in an authenticated native envelope.
+/// A prior reader must classify the shared claim as authenticated with an
+/// unknown kind, so it cannot clean it up as a torn first governance write.
+pub(in crate::store::critical_namespaces) fn seal_linked_review_carrier(
+    key: &[u8; 32],
+    seed: &[u8],
+    rng: &mut impl CryptoRngCore,
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    if !(41..=LINKED_REVIEW_INNER_MAX).contains(&seed.len()) {
+        return Err(refused());
+    }
+    let mut carrier = Encoder::with_capacity(4 + LINKED_REVIEW_CARRIER.len() + 4 + seed.len());
+    put(&mut carrier, LINKED_REVIEW_CARRIER)?;
+    put(&mut carrier, seed)?;
+    let plain = Zeroizing::new(carrier.finish());
+    seal_data(key, NATIVE_SEED_KEY, &plain, LINKED_REVIEW_CARRIER_MAX, rng)
+}
+
+/// Authenticate the same predecessor-visible claim and return only its new,
+/// separately authenticated recipient kind. Older kinds grant no authority.
+pub(in crate::store::critical_namespaces) fn open_linked_review_carrier(
+    key: &[u8; 32],
+    raw: &[u8],
+) -> Result<Zeroizing<Vec<u8>>, AppError> {
+    if raw.len() > LINKED_REVIEW_CLAIM_FRAME {
+        return Err(refused());
+    }
+    let carrier = open_native_seed(key, raw).map_err(NativeSeedReadError::into_error)?;
+    let mut reader = Decoder::new(&carrier);
+    if field(&mut reader, LINKED_REVIEW_CARRIER.len())? != LINKED_REVIEW_CARRIER {
+        return Err(refused());
+    }
+    let seed = field(&mut reader, LINKED_REVIEW_INNER_MAX)?;
+    if seed.len() < 41 {
+        return Err(refused());
+    }
+    reader.finish().map_err(|_| refused())?;
+    Ok(Zeroizing::new(seed.to_vec()))
 }
 pub(in crate::store) fn parse_native_seed<'a>(
     key: &[u8; 32],

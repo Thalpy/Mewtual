@@ -22,14 +22,20 @@ use catcoms_wire::{Decoder, Encoder, WireError};
 use zeroize::Zeroizing;
 
 pub(in crate::store::persistence) mod disk;
+pub(in crate::store) use disk::indexed::{
+    prepare_empty_indexed_history_head, verify_empty_indexed_history_head,
+    IndexedActionPage as SelectedSharedHistoryRelayPage,
+    IndexedActionPageError as SharedHistoryRelayPageError, INDEXED_HEAD_CAP, INDEXED_HEAD_NAME,
+    INDEXED_RANGES_HEAD_CAP,
+};
 mod replay;
 pub(in crate::store) use disk::{
     ArchiveRelayEntry, SelectedSharedHistoryAuditPage, SharedHistoryActionPage,
-    SharedHistoryActionQuery,
+    SharedHistoryActionQuery, SharedHistoryTargetSnapshot,
 };
 pub(in crate::store) use replay::{
-    SharedHistoryMessageSelection, SharedHistoryProjectionLease, SharedHistoryReplay,
-    ARCHIVED_PROJECTION_WORK,
+    SharedHistoryProjectionLease, SharedHistoryReplay, SharedHistoryReplayCredit,
+    SharedHistoryTargetSelection, ARCHIVED_LEDGER_LIMITS, ARCHIVED_PROJECTION_WORK,
 };
 
 const TAG: &[u8] = b"catcoms/private-chat-v2-shared-history-record/v1\0";
@@ -70,7 +76,7 @@ pub(in crate::store) struct SharedHistoryScope {
 }
 
 impl SharedHistoryScope {
-    fn id(&self) -> [u8; 32] {
+    pub(in crate::store::persistence) fn id(&self) -> [u8; 32] {
         let mut hash = blake3::Hasher::new_derive_key(SCOPE_DOMAIN);
         hash.update(&self.vault);
         hash.update(&self.group);

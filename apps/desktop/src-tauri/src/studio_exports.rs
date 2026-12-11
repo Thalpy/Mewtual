@@ -57,11 +57,45 @@ pub(crate) async fn export_studio_gif(
     state: State<'_, AppState>,
     server: u64,
     bytes_b64: String,
+    expected_context: Option<String>,
+    channel: Option<String>,
 ) -> Result<SavedFileResult, String> {
-    let generation = unlocked_ui_session_generation(&state).await?;
-    let (lease, signal) = claim_internal_inline_download(&state)?;
+    let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
+    export_to(
+        &state,
+        server,
+        expected_context.as_deref(),
+        channel.as_deref(),
+        bytes_b64,
+        downloads,
+        reveal_path,
+    )
+    .await
+}
+
+/// The OS chooses Downloads. Test the same membership, encoder and exclusive
+/// publication against a private temporary directory without opening Explorer.
+pub(crate) async fn export_to(
+    state: &AppState,
+    server: u64,
+    expected_context: Option<&str>,
+    channel: Option<&str>,
+    bytes_b64: String,
+    downloads: PathBuf,
+    reveal: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<SavedFileResult, String> {
+    let generation = unlocked_ui_session_generation(state).await?;
+    let (lease, signal) = claim_internal_inline_download(state)?;
     let cancellation = RequestCancellation::new(signal, Some(lease.request_keepalive()));
-    let (_, instance) = actor_instance_of(&state, server).await?;
+    let authority = if let Some(context) = expected_context {
+        let owner = native_text::files::Selection::capture(state, server, context).await?;
+        let gate = owner
+            .export_authority(state, channel.ok_or("Missing Studio channel")?, generation)
+            .await?;
+        GifAuthority::Native(owner, Box::new(gate))
+    } else {
+        GifAuthority::Legacy(actor_instance_of(state, server).await?.1)
+    };
     let bytes = decode_animation_input(&bytes_b64)?;
     let owned = cancellation.clone();
     let gif = tokio::task::spawn_blocking(move || {
@@ -69,18 +103,17 @@ pub(crate) async fn export_studio_gif(
     })
     .await
     .map_err(|_| "GIF encoding worker failed".to_string())??;
-    let downloads = app.path().download_dir().map_err(|e| e.to_string())?;
     save_gif(
-        &state,
+        state,
         server,
-        instance,
+        authority,
         generation,
         downloads,
         gif,
         &cancellation,
         || {},
         std::future::ready(()),
-        reveal_path,
+        reveal,
     )
     .await
 }
@@ -179,6 +212,36 @@ fn encode_gif(bytes: &[u8], limit: usize, cancelled: impl Fn() -> bool) -> Resul
     Ok(output.bytes)
 }
 
+/// Keep the native membership through both the no-replace link and the OS reveal.
+enum GifAuthority {
+    Legacy(u64),
+    Native(
+        Arc<native_text::files::Selection>,
+        Box<catcoms_app::store::NativeWikiReply>,
+    ),
+}
+impl From<u64> for GifAuthority {
+    fn from(instance: u64) -> Self {
+        Self::Legacy(instance)
+    }
+}
+impl GifAuthority {
+    async fn publish<T>(
+        &self,
+        state: &AppState,
+        server: u64,
+        generation: u64,
+        effect: impl FnOnce() -> T,
+    ) -> Result<T, String> {
+        match self {
+            Self::Legacy(instance) => {
+                creative_blobs::finish_response(state, server, *instance, generation, effect).await
+            }
+            Self::Native(owner, gate) => owner.publish_current(state, gate, effect).await,
+        }
+    }
+}
+
 /// Stage, publish, then reveal. Only publication makes plaintext visible under the final name, so
 /// only it runs under the UI-session guard and server-registry lock. Creating, writing and syncing
 /// the `.part` on a slow Downloads volume holds neither, and runs off the async workers. Every
@@ -188,7 +251,7 @@ fn encode_gif(bytes: &[u8], limit: usize, cancelled: impl Fn() -> bool) -> Resul
 async fn save_gif<W, F, R>(
     state: &AppState,
     server: u64,
-    instance: u64,
+    authority: impl Into<GifAuthority>,
     generation: u64,
     downloads: PathBuf,
     gif: Vec<u8>,
@@ -205,6 +268,7 @@ where
     if gif.len() > GIF_MAX_BYTES || !gif.starts_with(b"GIF89a") {
         return Err("invalid generated flipnote GIF".into());
     }
+    let authority = authority.into();
     let owned = cancellation.clone();
     // A worker that outlives this future still drops its unpublished result, which cleans up.
     let mut staged = tokio::task::spawn_blocking(move || {
@@ -213,14 +277,15 @@ where
     .await
     .map_err(|_| "GIF save worker failed".to_string())??;
     before_commit.await;
-    let published = creative_blobs::finish_response(state, server, instance, generation, || {
-        if cancellation.is_cancelled() {
-            return Err("request cancelled".to_string());
-        }
-        staged.publish()
-    })
-    .await
-    .and_then(|published| published);
+    let published = authority
+        .publish(state, server, generation, || {
+            if cancellation.is_cancelled() {
+                return Err("request cancelled".to_string());
+            }
+            staged.publish()
+        })
+        .await
+        .and_then(|published| published);
     // Review L-1/M-5: settle the staging name on the blocking pool, outside the session guard and
     // the registry lock, published or not. The note says when a name had to stay.
     let path = staged.path.clone();
@@ -238,11 +303,17 @@ where
     if let Err(error) = published {
         return Err(format!("{error}{note}"));
     }
-    // Revealing opens a system window, so it waits for no lock. It still belongs to the session
-    // that started the export: a lock that won after the rename leaves the GIF in Downloads but
-    // neither reveals it nor reports success behind the lock screen.
-    drop(require_ui_session_generation(state, generation).await?);
-    let mut saved = revealed(&path, reveal);
+    let mut saved = match &authority {
+        GifAuthority::Legacy(_) => {
+            drop(require_ui_session_generation(state, generation).await?);
+            revealed(&path, reveal)
+        }
+        GifAuthority::Native(owner, gate) => {
+            owner
+                .publish_current(state, gate, || revealed(&path, reveal))
+                .await?
+        }
+    };
     if !note.is_empty() {
         private_downloads::append_warning(&mut saved, note.trim_start());
     }

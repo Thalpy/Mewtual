@@ -10,9 +10,9 @@ use super::dependencies::{ReplyPayment, ScopeAuthority};
 use super::history_discovery::HistoryContactScope;
 use super::*;
 use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
-use catcoms_net::{NativeChatMemberDependencyExchange, NativeChatMemberDependencyObservation};
+use catcoms_net::{NativeChatGoverningExchange, NativeChatMemberDependencyObservation};
 use catcoms_rt::{
-    Responder, TransportError, TransportEvent, CHAT_V2_GOVERNING_KIND,
+    RequestAuthority, Responder, TransportError, TransportEvent, CHAT_V2_GOVERNING_KIND,
     CHAT_V2_GOVERNING_REQUEST_MAX_BYTES, CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES,
 };
 use catcoms_sync::V2MemberAddRequestData;
@@ -21,12 +21,72 @@ const FRAME_FEE: usize =
     4 * (CHAT_V2_GOVERNING_REQUEST_MAX_BYTES + CHAT_V2_GOVERNING_RESPONSE_MAX_BYTES) + 4096;
 
 pub struct NativeTextJoinedGoverningExchange {
-    exchange: NativeChatMemberDependencyExchange,
+    only_founder_route: bool,
+    exchange: NativeChatGoverningExchange,
     proof: catcoms_sync::V2MemberAddRequestData,
     selection: NativeTextJoinedRowSelection,
     signal: RequestCancellation,
     invocation: watch::Sender<bool>,
     end: retirement::PreparationEnd,
+}
+
+/// Nonwaiting route observation for one original joined row. It cannot keep
+/// a row, node or mesh alive and never establishes authority to send.
+pub struct NativeTextJoinedGoverningPollObservation<R: CryptoRngCore> {
+    row: Weak<JoinedRowSelection>,
+    mounted: Weak<MountedJoin<R>>,
+    tcp: Weak<join_tcp::Transport>,
+}
+
+impl<R: CryptoRngCore> std::fmt::Debug for NativeTextJoinedGoverningPollObservation<R> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeTextJoinedGoverningPollObservation")
+            .finish_non_exhaustive()
+    }
+}
+
+impl<R: CryptoRngCore> NativeTextJoinedGoverningPollObservation<R> {
+    /// Defer one autonomous poll when there is no approved helper and the
+    /// original founder route is absent. Supply the original installed
+    /// worker's cancellation. A busy or replaced owner is unknown.
+    pub fn can_defer(&self, caller: &RequestCancellation) -> bool {
+        let Some(original) = self.row.upgrade() else {
+            return false;
+        };
+        let row = NativeTextJoinedRowSelection { original };
+        let current = || !caller.is_cancelled() && row.is_current_cached();
+        if !current() {
+            return false;
+        }
+        let absent = match cached_founder_contact(&self.mounted, &row) {
+            Some(None) => true,
+            Some(Some(peer)) => self
+                .tcp
+                .upgrade()
+                .and_then(|tcp| tcp.capture_member_dependencies().ok())
+                .is_some_and(|lane| lane.knows_peer_disconnected(peer)),
+            None => false,
+        };
+        absent
+            && row
+                .original
+                .governing_peers
+                .try_lock()
+                .is_ok_and(|peers| peers.iter().all(Option::is_none))
+            && current()
+    }
+}
+
+fn cached_founder_contact<R: CryptoRngCore>(
+    mounted: &Weak<MountedJoin<R>>,
+    selection: &NativeTextJoinedRowSelection,
+) -> Option<Option<PeerId>> {
+    let mounted = mounted.upgrade()?;
+    let slot = mounted.try_lock().ok()?;
+    let runtime = slot
+        .as_ref()
+        .filter(|runtime| runtime.matches_selection(selection))?;
+    Some(runtime.founder_contact.get().copied())
 }
 
 pub struct NativeTextJoinedGoverningResponse {
@@ -51,6 +111,14 @@ pub struct NativeTextJoinedGoverningIncoming {
     responder: Responder,
     row: NativeTextJoinedRowSelection,
     actor: Weak<join_tcp::Transport>,
+}
+
+impl NativeTextJoinedGoverningIncoming {
+    /// Wait for local admission only while the original responder can
+    /// still reply. The returned observer grants no reply authority.
+    pub fn cancellation_authority(&self) -> Arc<dyn RequestAuthority> {
+        self.responder.cancellation_authority()
+    }
 }
 
 impl NativeTextJoinedGoverningProvider {
@@ -95,6 +163,19 @@ impl NativeTextJoinedGoverningResponse {
 }
 
 impl NativeTextJoinedGoverningExchange {
+    /// The pinned founder was the only configured route when checked.
+    /// This snapshot is for scheduling. Each poll still checks authority
+    /// and keeps ordinary rotation when a helper is available.
+    pub fn only_founder_route(&self) -> bool {
+        self.only_founder_route
+    }
+
+    /// Observe the original connected route to pace later autonomous polls.
+    /// The observation owns no request bytes or outbound slot.
+    pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
+        self.exchange.observe_route()
+    }
+
     #[cfg(all(test, any(windows, target_os = "linux")))]
     pub(in crate::store::critical_namespaces::native_registry) fn connected_peer_for_test(
         &self,
@@ -111,9 +192,7 @@ impl NativeTextJoinedGoverningExchange {
             .encode()
             .map_err(|_| TransportError::NoResponse)?;
         *proof.last_mut().ok_or(TransportError::NoResponse)? ^= 1;
-        self.exchange
-            .request_governing(&proof, self.signal.clone())
-            .await
+        self.exchange.request(&proof, self.signal.clone()).await
     }
 
     pub async fn receive(self) -> Result<NativeTextJoinedGoverningResponse, TransportError> {
@@ -122,10 +201,7 @@ impl NativeTextJoinedGoverningExchange {
             .proof
             .encode()
             .map_err(|_| TransportError::NoResponse)?;
-        let frame = self
-            .exchange
-            .request_governing(&bytes, self.signal.clone())
-            .await?;
+        let frame = self.exchange.request(&bytes, self.signal.clone()).await?;
         if self.signal.is_cancelled() || !original.is_current_cached() {
             return Err(TransportError::Cancelled);
         }
@@ -231,6 +307,41 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             .map_err(|_| Refusal::Cancelled)
     }
 
+    /// Skip one autonomous poll when the exact mounted row has no approved
+    /// governing helper and no original founder connection. Passive history
+    /// grants are independent. Unknown state takes the usual checked path.
+    pub fn observe_governing_poll(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+    ) -> NativeTextJoinedGoverningPollObservation<R> {
+        NativeTextJoinedGoverningPollObservation {
+            row: Arc::downgrade(&selection.original),
+            mounted: self.mounted.clone(),
+            tcp: self.original.tcp.clone(),
+        }
+    }
+
+    /// Negative-only observation for work that can only use the original
+    /// founder's connection. The caller still prepares all positive work
+    /// through the fully checked receiver. An unknown connection proceeds.
+    pub(super) fn knows_founder_route_is_absent(
+        &self,
+        selection: &NativeTextJoinedRowSelection,
+        caller: &RequestCancellation,
+        lane: Option<&catcoms_net::NativeChatMemberDependencies>,
+    ) -> bool {
+        let live =
+            || self.original.require_current(caller).is_ok() && selection.is_current_cached();
+        if !live() {
+            return false;
+        }
+        let Some(founder) = cached_founder_contact(&self.mounted, selection) else {
+            return false;
+        };
+        founder.is_none_or(|peer| lane.is_some_and(|lane| lane.knows_peer_disconnected(peer)))
+            && live()
+    }
+
     pub fn prepare_governing_exchange(
         self,
         selection: &NativeTextJoinedRowSelection,
@@ -238,14 +349,14 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     ) -> Result<NativeTextJoinedGoverningExchange, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
         let lane = self.dependency_lane()?;
-        let (exchange, approval, proof, observed, authentication, fee) = self
-            .with_member_receiver(selection, &caller, |source| {
+        let (exchange, approval, only_founder_route, proof, observed, authentication, fee) =
+            self.with_held_registry_receiver(selection, &caller, |source| {
                 let replay = source
                     .prefix
                     .selected_member_verifier()
                     .map_err(|_| Refusal::Unavailable)?
                     .replay_data();
-                let (exchange, approval) = selection
+                let (exchange, approval, only_founder_route) = selection
                     .governing_connection(&lane, source.founder, replay)
                     .ok_or(Refusal::Unavailable)?;
                 let fee = source
@@ -264,7 +375,15 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .metadata
                     .authentication_negative()
                     .map_err(|_| Refusal::Unavailable)?;
-                Ok((exchange, approval, proof, observed, authentication, fee))
+                Ok((
+                    exchange,
+                    approval,
+                    only_founder_route,
+                    proof,
+                    observed,
+                    authentication,
+                    fee,
+                ))
             })?;
         let caller = match approval {
             Some(approval) => HistoryContactScope::constrain(approval, caller),
@@ -286,6 +405,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             return Err(Refusal::Cancelled);
         }
         Ok(NativeTextJoinedGoverningExchange {
+            only_founder_route,
             exchange,
             proof,
             selection: selection.clone(),
@@ -382,20 +502,23 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                         original: response.original.clone(),
                     }));
                     let result = if runtime.recovered.is_some() {
-                        store.cover_recovered_member_add(node, &response.frame, &signal, rng)
+                        store.observe_recovered_member_add(node, &response.frame, &signal, rng)
                     } else {
                         pending
                             .io
                             .as_mut()
                             .ok_or(Refusal::Unavailable)?
                             .cover_member_add(store, node, &response.frame, &signal, rng)
+                            .map(|transition| (transition, Ok(())))
                     };
-                    let transition = result.map_err(|error| match error {
+                    let classify = |error| match error {
                         AppError::Io(_) => Refusal::Busy,
                         _ => Refusal::Failed,
-                    })?;
+                    };
+                    let (transition, verified) = result.map_err(classify)?;
                     let terminal = transition.terminal_data();
                     retired = Some(transition);
+                    verified.map_err(classify)?;
                     mount.require_live(store).map_err(|_| Refusal::Cancelled)?;
                     if let Some(terminal) = terminal {
                         return Ok(terminal);

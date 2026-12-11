@@ -1,12 +1,13 @@
 //! Public membership data from one checked native selected prefix.
 catcoms_rt::redacted_debug! {
     NativeTextRoster;
+    NativeTextReviewRemoval;
 }
 
 use super::*;
 use catcoms_replication::chat::{
-    owner_header::OwnerBodyId, owner_profile::MAX_CURRENT_MEMBERS,
-    owner_state::transition::ReplayMath,
+    owner_facts::OwnerFactId, owner_header::OwnerBodyId, owner_profile::MAX_CURRENT_MEMBERS,
+    owner_state::transition::ReplayMath, V2FrozenAdmission, V2GeneralPrefixVerifier,
 };
 use critical_namespaces::{read_pool::CatalogReadReservation, refused};
 
@@ -26,8 +27,19 @@ impl NativeTextRosterMember {
 
 pub struct NativeTextRoster {
     members: Vec<NativeTextRosterMember>,
+    review_removals: Vec<NativeTextReviewRemoval>,
     can_remove: bool,
+    can_remember_founder_route: bool,
+    pending_removal: Option<OwnerBodyId>,
     _payment: CatalogReadReservation,
+}
+
+/// Display data for an exact removed incarnation. The founder's review
+/// operation must still verify the selected Remove and the holder's contact.
+pub struct NativeTextReviewRemoval {
+    pub admission: OwnerFactId,
+    pub epoch: u64,
+    pub device: catcoms_crypto::DeviceId,
 }
 
 impl NativeTextRoster {
@@ -37,6 +49,42 @@ impl NativeTextRoster {
 
     pub fn can_remove(&self) -> bool {
         self.can_remove
+    }
+
+    /// Only the checked founder roster carries removal choices.
+    pub fn review_removals(&self) -> &[NativeTextReviewRemoval] {
+        &self.review_removals
+    }
+
+    /// One original Remove awaiting the current founder's explicit retry.
+    /// A response carrying this field does not assert a selected roster.
+    pub fn pending_removal(&self) -> Option<OwnerBodyId> {
+        self.pending_removal
+    }
+
+    pub(super) fn for_pending_removal(
+        store: &ServerStore,
+        target: OwnerBodyId,
+    ) -> Result<Self, AppError> {
+        Ok(Self {
+            members: Vec::new(),
+            review_removals: Vec::new(),
+            can_remove: false,
+            can_remember_founder_route: false,
+            pending_removal: Some(target),
+            _payment: Self::pay(store, 0, 0)?,
+        })
+    }
+
+    /// Whether this is an eligible original A1 row. The actual consent
+    /// command still proves the selected invite and exact outbound route.
+    pub fn can_remember_founder_route(&self) -> bool {
+        self.can_remember_founder_route
+    }
+
+    pub(super) fn with_founder_route_option(mut self, available: bool) -> Self {
+        self.can_remember_founder_route = available;
+        self
     }
 
     pub(super) fn with_founder_removal(mut self) -> Self {
@@ -49,9 +97,48 @@ impl NativeTextRoster {
         replay: &ReplayMath,
         own: OwnerBodyId,
     ) -> Result<Self, AppError> {
+        Self::from_selected_with_removals(store, replay, own, std::iter::empty())
+    }
+
+    pub(super) fn from_selected_founder(
+        store: &ServerStore,
+        verifier: &V2GeneralPrefixVerifier,
+        own: OwnerBodyId,
+        retired: &[V2FrozenAdmission],
+    ) -> Result<Self, AppError> {
+        let replay = verifier.replay_data();
+        if replay
+            .slot(own)
+            .is_none_or(|slot| slot.image.subject != replay.profile().spec().founder)
+        {
+            return Err(refused());
+        }
+        Self::from_selected_with_removals(
+            store,
+            replay,
+            own,
+            retired.iter().rev().map(|frozen| {
+                let (_, epoch) = verifier
+                    .removed_review_coordinates(frozen)
+                    .map_err(|_| refused())?;
+                Ok(NativeTextReviewRemoval {
+                    admission: frozen.admission_id_data(),
+                    epoch,
+                    device: catcoms_crypto::DeviceId::from_public_key_bytes(&frozen.subject_data()),
+                })
+            }),
+        )
+    }
+
+    fn from_selected_with_removals(
+        store: &ServerStore,
+        replay: &ReplayMath,
+        own: OwnerBodyId,
+        removals: impl ExactSizeIterator<Item = Result<NativeTextReviewRemoval, AppError>>,
+    ) -> Result<Self, AppError> {
         replay.slot(own).ok_or_else(refused)?;
         let founder = replay.profile().spec().founder;
-        Self::prepare(
+        Self::prepare_with_removals(
             store,
             replay.slots().map(|slot| NativeTextRosterMember {
                 admission: slot.image.admission,
@@ -59,6 +146,7 @@ impl NativeTextRoster {
                 founder: slot.image.subject == founder,
                 you: slot.image.admission == own,
             }),
+            removals,
         )
     }
 
@@ -66,10 +154,42 @@ impl NativeTextRoster {
         store: &ServerStore,
         members: impl ExactSizeIterator<Item = NativeTextRosterMember>,
     ) -> Result<Self, AppError> {
+        Self::prepare_with_removals(store, members, std::iter::empty())
+    }
+
+    fn prepare_with_removals(
+        store: &ServerStore,
+        members: impl ExactSizeIterator<Item = NativeTextRosterMember>,
+        removals: impl ExactSizeIterator<Item = Result<NativeTextReviewRemoval, AppError>>,
+    ) -> Result<Self, AppError> {
         let count = members.len();
-        if !(1..=usize::from(MAX_CURRENT_MEMBERS)).contains(&count) {
+        let removal_count = removals.len();
+        if !(1..=usize::from(MAX_CURRENT_MEMBERS)).contains(&count)
+            || removal_count > catcoms_sync::MAX_V2_GOVERNING_JOIN_STEPS
+        {
             return Err(refused());
         }
+        let payment = Self::pay(store, count, removal_count)?;
+        let members: Vec<_> = members.collect();
+        let review_removals = removals.collect::<Result<Vec<_>, _>>()?;
+        if members.len() != count || review_removals.len() != removal_count {
+            return Err(refused());
+        }
+        Ok(Self {
+            members,
+            review_removals,
+            can_remove: false,
+            can_remember_founder_route: false,
+            pending_removal: None,
+            _payment: payment,
+        })
+    }
+
+    fn pay(
+        store: &ServerStore,
+        count: usize,
+        removal_count: usize,
+    ) -> Result<CatalogReadReservation, AppError> {
         let pool = &store
             .governance_layout_policy
             .as_ref()
@@ -80,17 +200,12 @@ impl NativeTextRoster {
             .pool;
         let bytes = 4
             * (count * std::mem::size_of::<NativeTextRosterMember>() + std::mem::size_of::<Self>())
+            // Each removed choice has a typed row, decimal/hex strings
+            // and their JSON map and reply buffers at the same time.
+            + removal_count * 1024
             + 1024;
-        let payment = pool.try_reserve(bytes)?;
-        let members: Vec<_> = members.collect();
-        if members.len() != count {
-            return Err(refused());
-        }
+        let payment = pool.try_reserve_classified(bytes, || AppError::ChatV2ArchiveBusy)?;
         payment.validate(pool, bytes)?;
-        Ok(Self {
-            members,
-            can_remove: false,
-            _payment: payment,
-        })
+        Ok(payment)
     }
 }

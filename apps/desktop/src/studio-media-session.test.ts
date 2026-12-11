@@ -7,7 +7,7 @@ import { flipnotePixaFromNative } from "./studio-resolved-export.ts";
 import { CHANNEL, ME, SERVER, b64, deferred, fakeIpc, flipnoteContent, id32, id64, indexContent, ordinaryView, pixBytes, previewView, settle } from "./studio-testkit.ts";
 
 const object = id32(1), frame = id32(2), cid = id64(3);
-async function harness() {
+async function harness(expectedContext?: string) {
   const ipc = fakeIpc(), timers: (() => void)[] = []; let id = 100;
   const session = new StudioSession({ ipc, me: ME, newId: () => id32(++id), schedule: (fn) => { timers.push(fn); return () => {}; } });
   const content = flipnoteContent({ frames: [{ id: frame, cid, bytes: pixBytes().length }] });
@@ -15,9 +15,43 @@ async function harness() {
   ipc.on("studio_list", () => ordinaryView(indexContent())); ipc.on("studio_read", view);
   ipc.on("request_blob_bounded", () => ({ bytes: pixBytes().length, bytes_b64: b64(pixBytes()) }));
   const sync = async () => { for (let i = 0; i < 4; i++) { for (const fn of timers.splice(0)) fn(); await settle(4); } };
-  await session.attach(); session.setScope({ server: SERVER, channel: CHANNEL }); session.open(object); await sync();
+  await session.attach(); session.setScope({ server: SERVER, channel: CHANNEL, expectedContext }); session.open(object); await sync();
   return { session, ipc, sync, content, view, calls: (cmd: string) => ipc.calls.filter((call) => call.cmd === cmd) };
 }
+
+test("opening an existing V2 drawing exports its frames without waiting for a legacy recovery read", async () => {
+  const expectedContext = id64(8);
+  const h = await harness(expectedContext);
+  const decoded = decodePixa(await h.session.prepareFlipnotePixa(object));
+  assert.equal(decoded.frames.length, 1);
+  assert.equal(decoded.take.group, "deadbeef");
+  assert.equal(h.calls("studio_overlay_read").length, 0);
+  assert.equal(h.calls("request_blob_bounded")[0].args.expectedContext, expectedContext);
+});
+
+test("V2 media waits for the replacement membership's own document at the same server and channel", async () => {
+  const first = id64(8), second = id64(9);
+  const h = await harness(first);
+  const heldPixel = deferred<unknown>(), fetching = deferred<void>();
+  h.ipc.on("request_blob_bounded", () => { fetching.resolve(); return heldPixel.promise; });
+  const previous = h.session.prepareFlipnotePixa(object);
+  await fetching.promise;
+
+  const heldDocument = deferred<unknown>();
+  h.ipc.on("studio_read", () => heldDocument.promise);
+  h.session.setScope({ server: SERVER, channel: CHANNEL, expectedContext: second });
+  h.session.open(object);
+  heldPixel.resolve({ bytes: pixBytes().length, bytes_b64: b64(pixBytes()) });
+  await assert.rejects(previous, /source changed|scope changed/);
+  await assert.rejects(h.session.prepareFlipnotePixa(object), /finish loading/);
+  assert.equal(h.calls("request_blob_bounded").length, 1);
+
+  h.ipc.on("request_blob_bounded", () => ({ bytes: pixBytes().length, bytes_b64: b64(pixBytes()) }));
+  heldDocument.resolve({ ...h.view(), group: "aabb" });
+  await h.sync();
+  assert.equal(decodePixa(await h.session.prepareFlipnotePixa(object)).take.group, "aabb");
+  assert.equal(h.calls("request_blob_bounded").at(-1)?.args.expectedContext, second);
+});
 
 test("session prepares every exact native frame and publishes blob separately from an exact reference Save", async () => {
   const h = await harness();

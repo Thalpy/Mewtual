@@ -90,10 +90,10 @@ pub use prepared_direct_join::{
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use prepared_direct_join::{
-    ClosedV2JoinedNode, CompletedV2JoinCandidate, NativeV2JoinKeyEntry, NativeV2RejoinInputs,
-    PreparedV2JoinRequest, PreparedV2JoinedAdd, PreparedV2JoinedEviction,
+    ClosedV2JoinedNode, CompletedV2JoinCandidate, NativeV2JoinKeyEntry, NativeV2RejoinFailure,
+    NativeV2RejoinInputs, PreparedV2JoinRequest, PreparedV2JoinedAdd, PreparedV2JoinedEviction,
     PreparedV2JoinedMembership, PreparedV2JoinedPrefix, RecoveredV2JoinedOutcome,
-    RecoveredV2PendingJoinSource, RetiredV2JoinedAdd, RetiredV2JoinedEviction,
+    RecoveredV2PendingJoinSource, RetiredV2JoinedAdd, RetiredV2JoinedEviction, RouteContactRoster,
     SealedV2JoinedOutcome, SealedV2PendingJoinSource, SelectedRejoinRemoval, V2AdmissionStepData,
     V2FirstAddProofData, V2FirstJoinDeliveryData, V2JoinRequestPacketData, V2JoinResponseData,
     V2JoinResponsePacketData, V2JoinedRuntimeInputs, V2MemberAddFrameData, V2MemberAddRequestData,
@@ -115,6 +115,8 @@ pub mod owner_v2;
 mod voice_endpoint;
 mod voice_runtime;
 mod voice_schedule;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod workspace_wiki;
 pub use voice_endpoint::VoiceWatchGrant;
 pub use voice_schedule::VoiceRouting;
 pub mod voice_v2;

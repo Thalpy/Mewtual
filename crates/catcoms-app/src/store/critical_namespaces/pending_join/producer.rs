@@ -881,20 +881,39 @@ fn archive_suffix_length(current: &codec::Parsed<'_>) -> Result<usize, AppError>
         (Some(1..=3), Some(payload)) => 12usize.checked_add(payload.len()).ok_or_else(refused)?,
         _ => return Err(refused()),
     };
-    let history_and_rejoin = [current.shared_history_payload, current.rejoin_payload]
-        .into_iter()
-        .flatten()
-        .try_fold(0usize, |total, bytes| {
-            total.checked_add(12)?.checked_add(bytes.len())
-        })
-        .ok_or_else(refused)?;
+    match (
+        current.indexed_history_version,
+        current.indexed_history_payload,
+    ) {
+        (None, None) => (),
+        (Some(version), Some(_)) => {
+            super::super::indexed_shared_history_namespace::IndexedArchiveFormat::from_version(
+                version,
+            )?;
+        }
+        _ => return Err(refused()),
+    }
+    let history_extensions = [
+        current.shared_history_payload,
+        current.rejoin_payload,
+        current.review_hold_payload,
+        current.review_decision_payload,
+        current.review_receive_payload,
+        current.indexed_history_payload,
+    ]
+    .into_iter()
+    .flatten()
+    .try_fold(0usize, |total, bytes| {
+        total.checked_add(12)?.checked_add(bytes.len())
+    })
+    .ok_or_else(refused)?;
     archive
         .checked_add(current_layout)
         .and_then(|n| n.checked_add(governance))
         .and_then(|n| n.checked_add(member_outbox))
         .and_then(|n| n.checked_add(joined_pin))
         .and_then(|n| n.checked_add(native_registry))
-        .and_then(|n| n.checked_add(history_and_rejoin))
+        .and_then(|n| n.checked_add(history_extensions))
         .ok_or_else(refused)
 }
 
@@ -909,6 +928,10 @@ pub(super) fn preserved_entry_count(current: &codec::Parsed<'_>) -> u32 {
         + u32::from(current.native_registry_payload.is_some())
         + u32::from(current.shared_history_payload.is_some())
         + u32::from(current.rejoin_payload.is_some())
+        + u32::from(current.review_hold_payload.is_some())
+        + u32::from(current.review_decision_payload.is_some())
+        + u32::from(current.review_receive_payload.is_some())
+        + u32::from(current.indexed_history_payload.is_some())
 }
 
 /// Outer header only; payload version/tag/rows remain the actual JOIN consumer's contract.
@@ -968,7 +991,10 @@ fn append_original_archive(
             .put_u32(current.native_registry_version.ok_or_else(refused)?);
         output.put_bytes(payload).map_err(|_| refused())?;
     }
-    use super::super::{rejoin_namespace, shared_history_namespace};
+    use super::super::{
+        indexed_shared_history_namespace, rejoin_namespace, review_decision_namespace,
+        review_hold_namespace, review_receive_namespace, shared_history_namespace,
+    };
     for (id, version, payload) in [
         (
             shared_history_namespace::ID,
@@ -979,6 +1005,36 @@ fn append_original_archive(
             rejoin_namespace::ID,
             rejoin_namespace::VERSION,
             current.rejoin_payload,
+        ),
+        (
+            review_hold_namespace::ID,
+            review_hold_namespace::VERSION,
+            current.review_hold_payload,
+        ),
+        (
+            review_decision_namespace::ID,
+            review_decision_namespace::VERSION,
+            current.review_decision_payload,
+        ),
+        (
+            review_receive_namespace::ID,
+            review_receive_namespace::VERSION,
+            current.review_receive_payload,
+        ),
+        (
+            indexed_shared_history_namespace::ID,
+            match (
+                current.indexed_history_version,
+                current.indexed_history_payload,
+            ) {
+                (None, None) => indexed_shared_history_namespace::VERSION,
+                (Some(version), Some(_)) => {
+                    indexed_shared_history_namespace::IndexedArchiveFormat::from_version(version)?;
+                    version
+                }
+                _ => return Err(refused()),
+            },
+            current.indexed_history_payload,
         ),
     ] {
         if let Some(payload) = payload {

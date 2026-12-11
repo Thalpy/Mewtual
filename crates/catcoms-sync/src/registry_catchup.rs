@@ -49,6 +49,36 @@ impl PageScope {
     }
 }
 
+// Native peer pages use this same canonical payload inside their own
+// admission- and connection-bound envelope. The ordinary PageScope stays private.
+pub(crate) struct NativeStudioQuery(wire::OwnedQuery, StudioTarget);
+impl NativeStudioQuery {
+    pub(crate) fn encode(query: &StudioPageQuery<'_>) -> Result<Vec<u8>, SyncError> {
+        wire::encode_scoped_query(
+            PageScope::Studio(query.target),
+            query.doc_id,
+            query.heads,
+            query.seed,
+            query.cursor,
+        )
+    }
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
+        let parsed = wire::decode_scoped_query(KIND_STUDIO_PAGE, bytes)?;
+        let PageScope::Studio(target) = parsed.scope else {
+            return Err(SyncError::Malformed);
+        };
+        Ok(Self(parsed, target))
+    }
+    pub(crate) fn target(&self) -> StudioTarget {
+        self.1
+    }
+    pub(crate) fn request(&self, requester: catcoms_crypto::DeviceId) -> RegistryPageRequest<'_> {
+        self.0.request(requester)
+    }
+}
+pub(crate) use wire::{
+    decode_scoped_answer as decode_studio_answer, encode_scoped_answer as encode_studio_answer,
+};
 mod wire;
 pub use wire::RegistryPageQuery;
 use wire::*;

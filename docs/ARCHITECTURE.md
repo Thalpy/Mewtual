@@ -1,7 +1,86 @@
 # Mewtual; Architecture
 
+## Native server profiles
+
+Per-server appearance travels on the existing workspace mesh. Profiles have a
+dedicated nonzero document ID and a latest signed record per current admission.
+A sealed index selects one complete bank for each slot. Relays re-encrypt the
+original under the current group epoch. A settled save, including an identical
+retry, or an accepted change schedules only its slot. A new subscriber and
+periodic catch-up replay the bounded set of records without a profile-specific
+connection or founder service.
+
+A workspace receiver reserves space in its bounded completion lane before
+writing. A successful receive passes the invalidation, any profile slot and
+the original publication observation to that lane, releasing the frame and
+read reservation. A busy guard delays completion past the receive deadline
+while the original scope remains live. An equal revision on its own has no
+completion to enqueue. If a received profile's index rename becomes visible
+before its directory flush fails, the mounted row remembers that exact signed
+revision in memory. A later authenticated replay of the still-selected revision
+settles the directory before enqueuing its invalidation and slot. Another flush
+failure leaves that work pending.
+
+## V2 membership and peer connections
+
+The native mesh owns member introductions, LAN challenges and bounded dial
+scheduling. The selected workspace subscription lends it a current public
+membership verifier and a separately derived LAN discovery key. Acquisition
+of the original signed listener card and vault cache I/O run alongside document
+delivery. Disk operations and UI events never run inside the swarm poll loop.
+Chat and workspace services share the resulting authenticated connections.
+Their original membership and operation checks still apply to every service.
+
+## Native workspace scheduling
+
+A native workspace uses the selected V2 group's existing device, MLS state and mesh connection.
+The desktop dispatches chat, workspace documents and Studio work through the original membership.
+Viewing a tab instantiates the v0.20 pane and selects its native data source. Stable context tokens
+keep pending work bound to the original vault and admission across asynchronous disk and network turns.
+
+Studio keeps one account-wide encrypted physical store. A blocking worker opens it and steps the
+P1 epoch inventory before borrowing the group signer for a bounded edit. File uploads verify
+bounded spans on successive turns and compare index heads before publishing the final manifest.
+Background workspace publication keeps a separate cursor and retry deadline per document type.
+A missing file chunk uses a dedicated connected request and a bounded physical read worker.
+The member turn covers authorization and sealing. Disk reads and the wait for a reply run
+outside it. File-content IPC has an independent permit so chat and roster operations can
+continue during a preview. The original read reservation funds ciphertext through installation.
+
+Opening a Flipnote also asks the Studio worker for its missing playable frames.
+Each connected holder has a rotating position in the timeline. A pass checks up to
+64 frame references and requests one PIX. Document catch-up and pixel transfer
+have separate progress, so peers with identical document heads can still exchange
+missing pixels. The UI receives the usual Studio change event after the verified
+bytes reach its encrypted cache.
+
+A current member can upload a file or edit a shared Wiki body, and two reachable
+members can exchange Studio document pages with the founder offline. Membership
+changes still require the configured governance authority. Open noticeboards allow direct member publication. Each receiver reconstructs the signed create or edit against its original shareable parents. The founder's first close determines which creations remain visible to the group. File and Studio page
+requests hold a verified Discovery grant, the original physical connection and
+the selected group throughout the exchange. Network waits release the member turn.
+The native row shares its verified contact set with foreground readers so a new
+file preview can reuse the connection already serving background synchronization.
+
+The opt-in ID13 archive draft serves ordinary relay inventory directly from a
+retained selected root, with at most eight raw rows per turn and two exact paid
+offers per approved peer. Local maintenance selects the same mounted disk;
+remote reads never settle its WAL. The original ID8/ID13-v1 removed-review
+compatibility catalogue remains unchanged. The opt-in range profile now has
+a founder-only Admission-range provider draft: at most eight raw rows and
+two exact paid offers, with no compatibility census. Its strict selected-read
+revision can become stale during an unrelated or no-op write; this is a
+bounded checkpoint, not a completion guarantee under sustained writes. An
+ordinary indexed sweep retains its first upper locator and its last scanned
+locator. It can continue on a newer Head of the same owner after verifying both.
+Both ordinary relay modes reserve a sweep slot for each of the 16
+explicit and 64 temporary history peers. Removed-review and governing
+sweeps keep their own limits.
+The indexed default switch and larger quotas remain future work.
+[Storage draft](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
+
 The disabled Chat V2 joined source can discover missed IDs one bounded page
-at a time on an approved member's existing native connection. Discovery uses
+ at a time on an approved member's existing native connection. Discovery uses
 the peer's selected outbox and leaves fetching and admission to the existing
 exact-original path. The native recovery worker rotates through approved
 members, stages verified originals separately from the hot ledger, and
@@ -11,10 +90,34 @@ while the author is offline and still has an open Admission.
 The desktop also sweeps a holder's archive inventory. Each holder builds its
 bounded index locally and offers eligible IDs from a snapshot over the
 original approved connection.
+An attached native Chat V2 row can also verify both sides of an already open
+connection and retain a temporary ordinary-history grant. The native worker
+uses its own probe cadence and shares one signed card and authenticated
+session per row. It binds each grant to the actual Noise peer lifetime and
+the selected governing head. The archive, governing, and moderation
+authorities retain their existing checks.
+The original warm or recovered founder can answer that signed exchange on
+its attached actor. It keeps up to 64 live requester Admissions for its own
+outbox inventory. The joined row retains the verified founder in a separate
+outbound slot and schedules only an own-outbox sweep for it. This slot needs
+the original invite's transport peer and the selected original Founder
+Admission. It adds no authority to inspect either side's archive.
+An original founder can learn missed IDs from an approved holder's
+ordinary archive. The holder independently authorizes the founder's
+contact on their current connection. Page and exact fetches alternate
+on one existing outbound slot. The original founder receiver shares
+the selected archive and durable dependency checks with live receive.
 A separate founder-only read opens exact selected originals from this
 archive without recovering an in-flight archive write. It returns a paid
 page with the original runtime already restored. [Audit interface](INTERFACES.md).
 [Ordinary member path](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
+
+The recovered epoch-zero founder uses the original retained genesis
+graph for member actions, the first invite and the first Join. The first
+Add preserves the original archive and selector formats. Once that
+selector is durable, the same advanced Core and MLS graph move into the
+governed role. The resulting row serves the existing native history and
+governing requests.
 
 16 November Score/voice integration candidate: this branch combines the reviewed
 Score and voice admission history with the newer Chat/security and Studio save
@@ -114,6 +217,10 @@ Chat V2 remain unfinished and disabled.
 [Contract and pending checks](communication-recovery/CHAT-V2-NATIVE-SOURCE-RETIREMENT.md).
 
 Native text transport now retains actual TCP key-task custody through teardown.
+The joined desktop restores one optional A1 founder route in a separately
+paced background turn. Exact registration and local and founder membership
+are checked under a short row permit. The resulting paid dial observes the
+original source, session, membership and consent generations after release.
 The affected networking package passed 208 tests and strict Clippy; the Root
 source/admission cohort passed 37 cases. Native commands, canonical
 retirement, joined sources and Chat V2 acceptance remain unfinished and disabled.
@@ -349,6 +456,14 @@ failure never selects absence. Seed cleanup has the newer source checkpoint abov
 repair and later-head recovery remain open. The
 current [handover](HANDOVER.md#focused-execution-checkpoint-6-november-chat-v2-still-incomplete)
 supersedes the earlier authored/UNRUN checkpoints below.
+
+A governed founder reopened from its selected archive uses the same
+Remove SDK and signed records as a warm founder. One owning native
+command retains the exact target, records, and Core candidate. The cold
+writer verifies the held predecessor and selects the prepared child.
+The same live Core and closed SDK move together after durable selection.
+The founder retains the retired Admission and waits for its publication
+readers during Source retirement.
 
 ## Private physical Current layout (5 November; authored, UNRUN)
 

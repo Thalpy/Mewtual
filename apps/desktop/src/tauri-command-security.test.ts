@@ -92,9 +92,18 @@ function manualCommands(sources: Map<string, string>): string[] {
     "the reviewed manual router must wrap the actual normal handler");
   assert.match(sources.get("native_text.rs") ?? "", /if enabled && membership::handles\(invoke\.message\.command\(\)\) \{\s*return membership::route\(invoke, &spawn\);/,
     "the native membership inventory must dispatch through the production router");
+  assert.match(sources.get("native_text.rs") ?? "", /if enabled && rejoin::handles\(invoke\.message\.command\(\)\) \{\s*return rejoin::route\(invoke, &spawn\);/,
+    "the retired rejoin inventory must dispatch through the production router");
+  assert.match(sources.get("native_text.rs") ?? "", /if enabled && invoke\.message\.command\(\) == departure::COMMAND \{\s*return departure::route\(invoke, &spawn\);/,
+    "the native Leave inventory must dispatch through the production router");
+  assert.match(sources.get("native_text.rs") ?? "", /if enabled && archive::handles\(invoke\.message\.command\(\)\) \{\s*return archive::route\(invoke, &spawn\);/,
+    "the departed history inventory must dispatch through the production router");
   return [
     ...inventory("admin_chat_ledger/mod.rs", ["get_admin_chat_ledger", "get_admin_chat_ledger_detail"]),
-    ...inventory("native_text/membership.rs", ["get_native_chat_members", "remove_native_chat_member", "share_native_chat_contact", "connect_native_chat_contact", "forget_native_chat_contacts"]),
+    ...inventory("native_text/membership.rs", ["get_native_chat_members", "remove_native_chat_member", "share_native_chat_contact", "connect_native_chat_contact", "forget_native_chat_contacts", "check_native_chat_removed_posts", "decide_native_chat_held_post", "remember_native_chat_founder_route", "forget_native_chat_founder_route", "get_native_workspace_wiki", "save_native_workspace_wiki", "get_native_workspace_events", "create_native_workspace_event", "delete_native_workspace_event", "get_native_workspace_announcements", "apply_native_workspace_announcement", "get_native_workspace_files", "get_native_workspace_transfers", "read_native_workspace_file", "apply_native_workspace_wiki", "watch_native_studio_pixels", "get_native_server_profile", "set_native_server_profile"]),
+    ...inventory("native_text/rejoin.rs", ["rejoin_server"]),
+    ...inventory("native_text/departure.rs", ["leave_native_chat_server"]),
+    ...inventory("native_text/archive.rs", ["open_departed_chat_archive", "get_departed_chat_history"]),
   ];
 }
 
@@ -529,24 +538,25 @@ test("save_group_file's signature cannot carry a path from the renderer", () => 
   // replaces only a copy its sealed saved-files list names and proves is its own and unchanged.
   assert.deepEqual(params, [
     "app", "state", "server", "cid", "name", "resume", "expected_intent", "operation", "fresh_copy", "save_as",
-    "replace_older",
+    "replace_older", "expected_context", "manifest_version",
   ]);
   for (const param of params) {
     assert.doesNotMatch(param, /path|folder|dir|destination|location|target/i, param);
   }
   const saveAs = source.slice(start, close);
+  assert.match(saveAs, /expected_context:\s*Option<String>/, "V2 saves bind the original admission");
   assert.match(saveAs, /save_as:\s*Option<bool>/, "Save as is a flag, never a value");
   assert.match(saveAs, /replace_older:\s*Option<bool>/, "replace older is a flag, never a value");
 });
 
-test("saved-files list commands take only a server and an entry ID", () => {
+test("saved-files list commands accept identifiers and bounded settings", () => {
   // PR #56: no path, folder or name can reach native through them.
   const source = readFileSync(new URL("../src-tauri/src/saved_files.rs", import.meta.url), "utf8");
   for (const [command, expected] of [
     ["get_saved_files", ["app", "state", "server"]],
     ["check_saved_files", ["state", "server"]],
     ["reveal_saved_file", ["state", "server", "entry"]],
-    ["forget_saved_file", ["state", "server", "entry"]],
+    ["forget_saved_file", ["state", "server", "entry", "expected_context"]],
     ["reset_saved_files", ["state", "server"]],
     ["get_saved_files_limit", ["state", "server"]],
     ["set_saved_files_limit", ["state", "server", "limit", "apply", "expected_forgets"]],

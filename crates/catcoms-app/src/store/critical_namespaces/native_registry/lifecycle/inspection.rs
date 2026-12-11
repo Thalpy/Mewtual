@@ -41,6 +41,28 @@ enum Evidence {
 }
 
 impl Handler {
+    /// The explicit indexed cold opener is about to let COMMON select its
+    /// authenticated ordinary JOIN Stage. Borrow the SAME native observation
+    /// before that write; a final post-rename refusal alone would be too late
+    /// to preserve the original Current when an input changed during opening.
+    fn require_before_indexed_join_selection(&self, store: &ServerStore) -> Result<(), AppError> {
+        self.require()?;
+        let slot = self.cold.try_lock().map_err(|_| refused())?;
+        let observed = slot.as_ref().ok_or_else(refused)?;
+        let Evidence::Selected { inventory, catalog } = &observed.evidence else {
+            return Err(refused());
+        };
+        catalog.require_inventory(inventory)?;
+        inventory.require(store)?;
+        for network in &observed.networks {
+            network.require(store)?;
+        }
+        if let Some(joined) = &observed.joined {
+            joined.require(store)?;
+        }
+        inventory.require(store)
+    }
+
     pub(in crate::store) fn inspect_storage(
         &self,
         store: &ServerStore,
@@ -53,21 +75,25 @@ impl Handler {
             layout,
             &layout.encode_data()?,
         )?;
-        if self.accepts_rejoin_startup() {
+        let rejoin = if self.accepts_linked_review_replay() {
+            true
+        } else if self.accepts_rejoin_startup() {
             let key = Zeroizing::new(store.keys.db_key()?);
-            let rejoin = super::super::super::rejoin_namespace::has_rejoin_descriptor(
+            super::super::super::rejoin_namespace::has_rejoin_descriptor(
                 &key,
                 inventory.catalog(),
                 &expected.vault,
-            )?;
-            if rejoin
-                && (inventory.seed().is_some()
-                    || inventory.catalog_stage().is_some()
-                    || inventory.index_stage().is_some()
-                    || inventory.has_upgrade_outputs())
-            {
-                return Err(refused());
-            }
+            )?
+        } else {
+            false
+        };
+        if rejoin
+            && (inventory.seed().is_some()
+                || inventory.catalog_stage().is_some()
+                || inventory.index_stage().is_some()
+                || inventory.has_upgrade_outputs())
+        {
+            return Err(refused());
         }
         if let Some(raw) = inventory.seed() {
             let key = Zeroizing::new(store.keys.db_key()?);
@@ -185,7 +211,7 @@ impl Handler {
                 network.require(store)?;
             }
             if let Some(joined) = &observation.joined {
-                joined.require(store)?;
+                joined.require_finished_cold(store)?;
             }
             match &observation.evidence {
                 Evidence::Selected { inventory, catalog } => {
@@ -199,6 +225,22 @@ impl Handler {
         let networks = std::mem::take(&mut observation.networks);
         drop(observation); // No cell/catalog/Current guard; files then session.
         Ok(networks)
+    }
+}
+
+impl ServerStore {
+    pub(in crate::store) fn require_original_indexed_join_native(&self) -> Result<(), AppError> {
+        let Some(super::super::preparation::NativeRegistryHandler::GovernanceOpening(handler)) =
+            self.current_layout_policy
+                .as_ref()
+                .and_then(|policy| policy.native_registry.as_ref())
+        else {
+            return Err(refused());
+        };
+        if handler.indexed_history_format().is_none() {
+            return Err(refused());
+        }
+        handler.require_before_indexed_join_selection(self)
     }
 }
 

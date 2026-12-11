@@ -110,9 +110,10 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> UnexposedV2Gene
         store: &crate::store::ServerStore,
         verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
         channel: u128,
+        workspace: bool,
     ) -> Result<
         (
-            catcoms_rt::Topic,
+            catcoms_sync::owner_v2::SubscriptionRoute,
             catcoms_sync::owner_v2::V2MemberPublicationObservation,
         ),
         crate::AppError,
@@ -120,10 +121,13 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> UnexposedV2Gene
         use crate::store::critical_namespaces::refused;
         self.require_text_original_data(store)
             .map_err(|_| refused())?;
-        Ok(self
-            .governed_text_node()
-            .ok_or_else(refused)?
-            .prepare_member_subscription(verifier, channel)?)
+        let node = self.governed_text_node().ok_or_else(refused)?;
+        Ok(if workspace {
+            node.prepare_workspace_route(verifier, channel)?
+        } else {
+            let (topic, observation) = node.prepare_member_subscription(verifier, channel)?;
+            (topic.into(), observation)
+        })
     }
 
     pub(in crate::store::persistence::cold_source_read::genesis_seed::current) fn open_governed_member_frame(
@@ -476,6 +480,21 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> UnexposedV2Gene
         .map_err(crate::AppError::from)
     }
 
+    pub(in crate::store::persistence::cold_source_read::genesis_seed::current) fn sign_text_review(
+        &self,
+        store: &crate::store::ServerStore,
+        verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
+        input: crate::store::critical_namespaces::native_registry::founder_review_intake::FounderReviewSign<'_>,
+    ) -> Result<catcoms_sync::owner_v2::V2FounderReviewSignOutcome, crate::AppError> {
+        use crate::store::critical_namespaces::refused;
+        self.require_text_original_data(store)
+            .map_err(|_| refused())?;
+        self.governed_text_node()
+            .ok_or_else(refused)?
+            .sign_selected_review_native(verifier, input.decision, input.preimage, input.key)
+            .map_err(crate::AppError::from)
+    }
+
     pub(in crate::store::persistence::cold_source_read::genesis_seed::current) fn sign_text_invite(
         &self,
         store: &crate::store::ServerStore,
@@ -527,6 +546,21 @@ macro_rules! node_call_throughs {
                 &mut self,
             ) -> Option<&mut catcoms_sync::owner_v2::PreparedV2FounderGovernanceNode<T, R>> {
                 node_call_throughs!(@governed_mut self $(, $mode)?)
+            }
+
+            pub(in crate::store::persistence::cold_source_read::genesis_seed::current)
+            fn save_workspace_page(
+                &self, store: &crate::store::ServerStore, verifier: Option<&catcoms_replication::chat::V2GeneralPrefixVerifier>,
+                doc: Option<&mut catcoms_replication::EncryptedDoc>, edit: catcoms_sync::workspace_wiki::WorkspaceEdit<'_>,
+                keys: catcoms_sync::workspace_wiki::WikiKeyEntry<'_>, rng: &mut impl catcoms_rt::CryptoRngCore,
+            ) -> Result<catcoms_sync::workspace_wiki::WikiSaveResult, crate::AppError> {
+                let refused = crate::store::critical_namespaces::refused;
+                self.require_text_original_data(store).map_err(|_| refused())?;
+                match (self.governed_text_node(), verifier) {
+                    (Some(node), Some(prefix)) => Ok(node.save_workspace_wiki(prefix, doc, edit, keys, rng)?),
+                    (None, None) => Ok(self.genesis_text_node().ok_or_else(refused)?.save_workspace_wiki(doc, edit, keys, rng)?),
+                    _ => Err(refused()),
+                }
             }
 
             pub(in crate::store::persistence::cold_source_read::genesis_seed::current) fn require_text_original_data(

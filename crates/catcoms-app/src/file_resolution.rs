@@ -26,6 +26,36 @@ pub(super) fn equivalent(a: &FileManifest, b: &FileManifest) -> bool {
         })
 }
 
+/// A fresh encryption can repair one compatible slot. When another filename
+/// retains its old encryption, that variant still counts towards the same cap.
+pub(super) fn admit_upload_variant(
+    listed: &[FileEntry],
+    manifest: &FileManifest,
+    old: Option<&[u8]>,
+) -> Result<(), AppError> {
+    if !listed
+        .iter()
+        .any(|entry| entry.cid == manifest.plaintext_cid.as_bytes())
+    {
+        return Ok(());
+    }
+    let resolved = resolve(listed, &manifest.plaintext_cid)
+        .ok_or_else(|| AppError::Invalid("conflicting file manifests prevent repair".into()))?;
+    if !equivalent(&resolved.variants[0].1, manifest) {
+        return Err(AppError::Invalid(
+            "repair upload differs from the listed chunk layout or MIME".into(),
+        ));
+    }
+    let replaces_last = old
+        .is_some_and(|previous| listed.iter().filter(|row| row.file_ref == previous).count() == 1);
+    if resolved.variants.len() >= MAX_MANIFEST_VARIANTS && !replaces_last {
+        return Err(AppError::Invalid(
+            "too many encrypted variants to publish a repair".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Reject an index-authored size/chunk plan before any local I/O. Otherwise a peer can claim a
 /// tiny upload's whole CID while referencing the same large held donor chunk hundreds of times,
 /// making a small user action trigger file-sized repeated decryption. MIME inheritance remains
@@ -37,19 +67,36 @@ pub(super) fn reusable_upload_entry(
     chunk_identities: &[(Cid, u64)],
     mut verify: impl FnMut(&FileManifest) -> bool,
 ) -> Option<FileEntry> {
-    resolve(entries, cid)?
-        .variants
+    matching_uploads(entries, cid, total_size, chunk_identities)
         .into_iter()
-        .find_map(|(entry, manifest)| {
-            let matches_upload = manifest.total_size == total_size
-                && manifest.chunks.len() == chunk_identities.len()
-                && manifest
-                    .chunks
-                    .iter()
-                    .zip(chunk_identities)
-                    .all(|(chunk, (cid, size))| chunk.plaintext_cid == *cid && chunk.size == *size);
-            (matches_upload && verify(&manifest)).then_some(entry)
+        .find(|(_, manifest)| verify(manifest))
+        .map(|(entry, _)| entry)
+}
+
+/// Ordered, bounded candidates that agree with the upload's actual chunk identities.
+pub(super) fn matching_uploads(
+    entries: &[FileEntry],
+    cid: &Cid,
+    total_size: u64,
+    chunk_identities: &[(Cid, u64)],
+) -> Vec<(FileEntry, FileManifest)> {
+    resolve(entries, cid)
+        .map(|selected| {
+            selected
+                .variants
+                .into_iter()
+                .filter(|(_, manifest)| {
+                    manifest.total_size == total_size
+                        && manifest.chunks.len() == chunk_identities.len()
+                        && manifest.chunks.iter().zip(chunk_identities).all(
+                            |(chunk, (cid, size))| {
+                                chunk.plaintext_cid == *cid && chunk.size == *size
+                            },
+                        )
+                })
+                .collect()
         })
+        .unwrap_or_default()
 }
 
 /// Stable identity of an already validated, nonempty, strictly ordered manifest set. Saved V4
@@ -68,6 +115,47 @@ pub(super) fn manifest_set_version(versions: impl ExactSizeIterator<Item = [u8; 
     *hash.finalize().as_bytes()
 }
 
+/// A V2 page request already names one exact, group-attested manifest. Inspect
+/// only that variant. Other listings of the same plaintext can have different
+/// MIME claims, randomized keys or chunk layouts, and confer no authority here.
+/// The caller obtained these rows from the selected group's bounded projection.
+pub(super) fn attested_variant(
+    entries: &[FileEntry],
+    cid: &Cid,
+    version: &[u8; 32],
+) -> Option<FileManifest> {
+    let entry = entries.iter().find(|entry| {
+        entry.author_verified
+            && entry.cid == cid.as_bytes()
+            && &file_manifest_version(&entry.file_ref) == version
+    })?;
+    let manifest = FileManifest::decode_or_legacy(&entry.file_ref).ok()?;
+    (manifest.plaintext_cid == *cid && manifest.total_size <= MAX_FILE_BYTES as u64)
+        .then_some(manifest)
+}
+
+/// A Files pane row selects its attested manifest independently of other rows
+/// advertising the same plaintext CID. Older links that name only a CID still
+/// require the entire candidate set to agree on MIME and chunk layout.
+pub(super) fn resolve_selection(
+    entries: &[FileEntry],
+    cid: &Cid,
+    manifest: Option<[u8; 32]>,
+) -> Option<ResolvedFile> {
+    let Some(version) = manifest else {
+        return resolve(entries, cid);
+    };
+    let checked = attested_variant(entries, cid, &version)?;
+    let row = entries.iter().find(|row| {
+        row.author_verified
+            && row.cid == cid.as_bytes()
+            && file_manifest_version(&row.file_ref) == version
+    })?;
+    Some(ResolvedFile {
+        variants: vec![(row.clone(), checked)],
+        version,
+    })
+}
 /// Metadata-only, fail-closed resolution shared by uploads, downloads, previews and inventory.
 /// Legacy chunk layouts and differing MIME claims remain conflicts unless they agree exactly.
 pub(super) fn resolve(entries: &[FileEntry], cid: &Cid) -> Option<ResolvedFile> {

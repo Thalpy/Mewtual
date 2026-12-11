@@ -8,18 +8,23 @@ on:
       - 'apps/desktop/src-tauri/src/native_text.rs'
       - 'apps/desktop/src-tauri/src/native_text/**'
       - 'apps/desktop/src/App.svelte'
+      - 'apps/desktop/src/NativeTextFounderRoute.svelte'
       - 'apps/desktop/src/native-text-*.ts'
       - 'apps/desktop/src/native-saved-chat.test.ts'
       - 'apps/desktop/src/pending-manager-fixture.test.ts'
   workflow_dispatch:
     inputs:
       scope:
-        description: Select a focused lane or request the complete workspace tests.
+        description: Select a focused lane or request the complete workspace tests. Use root-final-catchup for the deferred test after the other gates pass.
         type: choice
-        options: [all, root, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-membership, native-review]
+        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, native-scale-50-app-sync-replication-opt1, indexed-archive-predecessor, ranges-archive-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
+        type: boolean
+        default: false
+      scale_linux_only:
+        description: Run the selected native scale lane on Linux only, using the same scenario and profile.
         type: boolean
         default: false
 
@@ -27,7 +32,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: chat-v2-validation-${{ github.ref }}-${{ inputs.scope || 'native-membership' }}
+  group: chat-v2-validation-${{ github.ref }}-${{ inputs.scope || 'native-membership' }}${{ (inputs.scale_linux_only && startsWith(inputs.scope, 'native-scale')) && '-linux' || '' }}
   cancel-in-progress: true
 
 env:
@@ -38,15 +43,59 @@ env:
   RUST_TEST_THREADS: 2
 
 jobs:
-  root:
-    name: Root tests, slow case deferred (${{ matrix.os }})
-    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'all' || inputs.scope == 'root')
+  indexed-archive-predecessor:
+    name: Indexed archive predecessor (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'indexed-archive-predecessor'
     runs-on: ${{ matrix.os }}
-    # Both OSes have reached the old aggregate120-minute CI bound while
-    # individual tests still reported progress (Linux run43547127334 included).
-    # Keep every test/protocol deadline and the one explicit deferral unchanged;
-    # this is an outer job allowance for the growing complete workspace.
-    timeout-minutes: 240
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify the existing ID8 reader against exact ID13 cuts
+        run: python .github/scripts/check-chat-v2-indexed-archive-predecessor.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: indexed-archive-predecessor-${{ matrix.os }}
+          path: logs/chat-v2-indexed-archive-predecessor
+
+  ranges-archive-predecessor:
+    name: RangesV2 archive predecessor (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'ranges-archive-predecessor'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check fixture inventory and count assertions
+        run: python .github/scripts/check-chat-v2-ranges-archive-predecessor.py --self-test
+      - name: Check ActionV1 refusal and RangesV2 recovery at each durable cut
+        run: python .github/scripts/check-chat-v2-ranges-archive-predecessor.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ranges-archive-predecessor-${{ matrix.os }}
+          path: logs/chat-v2-ranges-archive-predecessor
+
+  archive-ranges:
+    name: Chat V2 archive range and relay tests (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && inputs.scope == 'archive-ranges'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -55,7 +104,112 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify exact range selection, compatibility, and live TCP relay
+        shell: bash
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import runpy
+
+          guard = runpy.run_path('.github/scripts/check-chat-v2-member-save.py')
+          directory = Path('logs/chat-v2-archive-ranges')
+          directory.mkdir(parents=True, exist_ok=True)
+          command = [
+              'cargo', 'test', '--locked', '-p', 'catcoms-app', '--lib', '--',
+              '--test-threads=1', 'indexed_ranges_v2_', 'ranges_history_physical_',
+              'indexed_archive_pair_encoder_',
+              'indexed_join_stage_',
+              'mounted_indexed_archive_relays_exact_tcp_pages_and_reopens_the_same_selected_root',
+              'mounted_ranges_history_relays_exact_tcp_pages_and_preserves_joined_catalog',
+              'mounted_passive_discovery_can_fetch_an_exact_original_from_the_ranges_holder',
+              'mounted_history_discovers_disconnected_originals_and_covers_their_archive',
+              'removed_admission_ranges_',
+              'shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticated_wal',
+          ]
+          code, summaries, timed_out, _ = guard['run_logged'](
+              'range-and-relay', command, directory, limit=75 * 60,
+          )
+          if timed_out:
+              raise RuntimeError('archive range and relay checks exceeded their deadline')
+          guard['validate'](''.join(summaries), code, 28)
+          PY
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chat-v2-archive-ranges-${{ matrix.os }}
+          path: logs/chat-v2-archive-ranges
+
+  root:
+    name: ${{ inputs.scope == 'root-final-catchup' && 'Final Chat V2 catch-up cost test' || inputs.scope == 'root-chat-gates' && 'Focused App Chat V2 gates' || 'Root tests, slow case deferred' }} (${{ matrix.os }})
+    if: github.event_name == 'workflow_dispatch' && (inputs.scope == 'all' || inputs.scope == 'root' || inputs.scope == 'root-chat-gates' || inputs.scope == 'root-final-catchup')
+    runs-on: ${{ matrix.os }}
+    # The successful Windows run 46419949801 finished with under half a
+    # minute left of the previous 240-minute job allowance. This leaves
+    # enough outer job time for the full suite and its result, with the
+    # original test deadlines and the same explicit deferral.
+    timeout-minutes: 270
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.scope == 'root-final-catchup' && '["ubuntu-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - name: Check Chat V2 budget and governed Add
+        if: inputs.scope == 'root-chat-gates'
+        shell: bash
+        run: |
+          cargo test --locked -p catcoms-app --all-features --lib -- --exact --color never --test-threads=1 \
+            store::critical_namespaces::native_registry::operational::native_ui::tests::every_transient_candidate_has_its_own_charge_and_exhaustion_precedes_construction \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_join_request_requires_the_actual_signed_journal \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_governed_add_resumes_install_after_a_lost_head_save_reply \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response_into_one_joined_runtime \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_returns_only_the_original_installed_join_response_to_reopened_pending \
+            store::critical_namespaces::native_registry::operational::sources::selection::tests::native_runtime_selection_close_fences_only_the_original_row_with_its_whole_runtime_borrowed \
+            studio_exchange::tests::scheduling::studio_actor_owner_return_installs_both_classes_with_cancelled_preview_parser \
+            | tee root-chat-gates.log
+          grep -F 'test result: ok. 8 passed; 0 failed; 0 ignored;' root-chat-gates.log
+      - name: Check native departure and review recovery against the original App vault
+        if: inputs.scope == 'root-chat-gates'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p catcoms-app --all-features --lib -- --color never --test-threads=1 \
+            local_departure mounted_join_review_selected_cut_reopens_same_original_without_a_live_row \
+            mounted_join_review_selects_before_first_row_publication_after_pending_reopen \
+            mounted_ranges_review_enrolls_before_publishing_the_original_joined_row \
+            | tee root-local-departure.log
+          grep -F 'test result: ok. 19 passed; 0 failed; 0 ignored;' root-local-departure.log
+      - name: Check joined history and the original invite file
+        if: inputs.scope == 'root-chat-gates'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p catcoms-app --all-features --lib -- --exact --test-threads=1 \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_join_request_uses_the_original_native_command_and_retains_its_pending \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_join_request_applies_the_next_governing_add_under_its_original_row \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_joined_replacement_ledger_restores_both_selected_parents \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_history_discovers_disconnected_originals_and_covers_their_archive \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::mounted_passive_discovery_grants_only_ordinary_history_on_the_original_tcp \
+            store::critical_namespaces::native_registry::operational::sources::member::tests::invite::native_runtime_invite_recovery_rechecks_file_identity_after_authentication \
+            | tee root-live-private-stage.log
+          grep -F 'test result: ok. 6 passed; 0 failed; 0 ignored;' root-live-private-stage.log
+      - name: Check the Studio succession fixture on the default test stack
+        if: inputs.scope == 'root-chat-gates'
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p catcoms-app --all-features --lib studio_exchange::tests::succession -- \
+            --test-threads=1 \
+            | tee root-studio-succession-stack.log
+          grep -F 'test result: ok. 21 passed; 0 failed; 0 ignored;' root-studio-succession-stack.log
       - name: Check original route custody and collection regressions
+        if: inputs.scope == 'all' || inputs.scope == 'root'
         run: >-
           cargo test --locked -p catcoms-sync --all-features --lib -- --exact --test-threads=1
           voice_endpoint::ingress::tests::protected::protected_root_hello_returns_signed_admission_and_exact_lost_ack_without_new_work
@@ -70,16 +224,19 @@ jobs:
       # acceptance. Keep the test intact and make the execution exception visible. This
       # intermediate run cannot claim complete root sign-off until that case also passes.
       - name: Run root workspace except the explicitly deferred cost case
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && (inputs.scope == 'all' || inputs.scope == 'root') }}
         run: >-
           cargo test --locked --all --all-features --no-fail-fast --
           --exact --skip cold_provider_transfers_only_one_missing_change_after_ten_thousand_operations
       - uses: actions/setup-python@v5
-        if: github.event_name == 'workflow_dispatch' && inputs.run_deferred_catchup && runner.os == 'Linux'
+        if: runner.os == 'Linux' && (inputs.scope == 'root-final-catchup' || (inputs.scope != 'root-chat-gates' && inputs.run_deferred_catchup))
         with:
           python-version: '3.12'
+      - name: Build the exact deferred catch-up test binary
+        if: inputs.scope == 'root-final-catchup'
+        run: cargo test --locked -p catcoms-replication --all-features --test catchup_cost --no-run
       - name: Run exactly one deferred cost case at final acceptance
-        if: github.event_name == 'workflow_dispatch' && inputs.run_deferred_catchup && runner.os == 'Linux'
+        if: runner.os == 'Linux' && (inputs.scope == 'root-final-catchup' || (inputs.scope != 'root-chat-gates' && inputs.run_deferred_catchup))
         shell: bash
         run: |
           python - <<'PY'
@@ -125,17 +282,22 @@ jobs:
           --import ./scripts/test-svelte.mjs --test
           src/native-text-history.test.ts src/native-text-app.test.ts src/native-saved-chat.test.ts
           src/native-text-driver.test.ts src/native-text-intents.test.ts src/native-text-session.test.ts
+          src/native-text-audit-component.test.ts src/native-text-founder-route.test.ts
+          src/visual-native-text-fixture.test.ts
           src/tauri-command-security.test.ts src/studio-exit-routes.test.ts
 
   native:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
-    if: github.event_name != 'workflow_dispatch' || inputs.scope != 'root'
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'root-final-catchup' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'archive-ranges')
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 120
+    # Full native runs start many real TCP and browser fixtures. Reserve
+    # enough runner time for the isolated suite and its failure summary.
+    # Scale jobs reserve separate bounded build and test windows plus setup/check time.
+    timeout-minutes: ${{ (inputs.scope == 'all' || inputs.scope == 'native') && 300 || inputs.scope == 'native-scale' && 205 || startsWith(inputs.scope, 'native-scale') && 160 || 120 }}
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: ${{ fromJSON((inputs.scale_linux_only && startsWith(inputs.scope, 'native-scale')) && '["ubuntu-latest"]' || (inputs.scope == 'native-scale-50-crypto' || inputs.scope == 'native-scale-50-app-sync-replication-opt1' || endsWith(inputs.scope, '-app-opt1')) && '["windows-latest"]' || '["ubuntu-latest", "windows-latest"]') }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
@@ -180,6 +342,10 @@ jobs:
           voice_handoff::commands::tests::ready_and_closed_share_one_guard_and_delayed_closed_body_remains_paid_after_collection
       - name: Run the complete native workspace
         if: ${{ !cancelled() && (inputs.scope == 'all' || inputs.scope == 'native') }}
+        env:
+          # Keep one fixture at a time. The scale cases still run all
+          # their actual actors and enforce the original scenario limits.
+          RUST_TEST_THREADS: 1
         run: cargo test --locked --manifest-path apps/desktop/src-tauri/Cargo.toml --no-fail-fast
       - uses: actions/setup-python@v5
         if: github.event_name == 'pull_request' || (inputs.scope != 'all' && inputs.scope != 'native')
@@ -188,6 +354,9 @@ jobs:
       - name: Run exact native gate regressions (focused, not complete acceptance)
         if: github.event_name == 'workflow_dispatch' && inputs.scope == 'native-focused'
         run: python .github/scripts/check-chat-v2-native-gates.py
+      - name: Check populated Chat V2 rollback against pinned main
+        if: github.event_name == 'workflow_dispatch' && inputs.scope == 'native-default-rollback'
+        run: python .github/scripts/check-chat-v2-default-rollback.py
       - name: Check native UI retirement and original lock worker lifetimes
         if: github.event_name == 'workflow_dispatch' && inputs.scope == 'native-lock'
         shell: bash
@@ -210,13 +379,14 @@ jobs:
           guard['validate'](''.join(summaries), code, 4)
           PY
       - name: Check focused native chat dispatch and restart
-        if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-founder-restart' || inputs.scope == 'native-membership' || inputs.scope == 'native-review'
+        if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-founder-restart' || inputs.scope == 'native-first-add' || inputs.scope == 'native-later-add' || inputs.scope == 'native-remove-recovery' || inputs.scope == 'native-membership' || inputs.scope == 'native-rejoin' || inputs.scope == 'native-governing' || inputs.scope == 'native-review' || inputs.scope == 'native-bubbles' || startsWith(inputs.scope, 'native-scale')
         shell: bash
         env:
           RUST_BACKTRACE: '1'
           CHAT_V2_NATIVE_SCOPE: ${{ inputs.scope || 'native-membership' }}
         run: |
           python - <<'PY'
+          import json
           import os
           from pathlib import Path
           import runpy
@@ -228,60 +398,252 @@ jobs:
               ('native-membership-parser', 'native_text::membership::tests::native_membership_requires_the_exact_admission', 1),
               ('native-membership-dispatch', 'native_text::tests::native_text_membership_dispatch_uses_the_original_founder_row', 1),
           ]
-          two_row_founders = [
-              ('native-found-two-rows', 'native_text::tests::native_text_found_router_installs_two_original_rows_retries_and_releases_real_files', 1),
-              ('native-listing-two-rows', 'native_text::tests::native_listing_empty_unlock_and_two_real_rows_resume_with_exact_contexts', 1),
+          later_add_recovery = [
+              ('native-complete-staged-add', 'native_text::tests::native_text_cold_founder_finishes_a_complete_staged_add', 1),
+              ('native-later-add-response', 'native_text::tests::native_text_cold_founder_recovers_later_add_from_signed_response', 1),
+              ('native-later-add-raw-welcome', 'native_text::tests::native_text_cold_founder_rebuilds_later_response_from_the_original_signature', 1),
+              ('native-later-add-response-prefix', 'native_text::tests::native_text_cold_founder_completes_later_response_from_the_exact_pair', 1),
+              ('native-later-add-outputs', 'native_text::tests::native_text_cold_founder_completes_exact_later_add_output_prefixes', 1),
+              ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
+          ]
+          remove_recovery = [
+              ('native-founder-complete-remove', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_a_complete_staged_remove', 1),
+              ('native-founder-remove-stage-only', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_preserves_remove_stage_without_its_archive', 1),
+              ('native-founder-remove-pair-only', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_finishes_remove_from_its_original_pair', 1),
+              ('native-founder-remove-stage-pair', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_completes_remove_stage_from_its_original_pair', 1),
+              ('native-founder-remove-archive-prefix', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_completes_remove_archive_prefix_from_its_original_pair', 1),
+              ('native-founder-remove-reservation', 'native_text::tests::chat_bubbles::governing::native_text_cold_founder_recovers_an_unentered_remove_reservation', 1),
+          ]
+          held_review = [
+              ('native-held-audit-parser', 'native_text::history::tests::held_posts_accept_only_their_own_small_page_and_cursor', 1),
+              ('native-held-audit-size', 'native_text::history::held_posts::tests::two_maximum_escaped_posts_fit_the_held_response_limit', 1),
+              ('native-held-review-lock', 'native_text::tests::held_review_does_not_adopt_an_unlock_after_router_admission', 1),
+              ('native-held-review-deadline', 'native_text::membership::review::tests::review_deadline_starts_before_task_poll_and_preserves_the_original_cancellation', 1),
+              ('native-held-review-authority', 'native_text::membership::review::tests::a_new_limit_preserves_an_earlier_request_authority', 1),
+          ]
+          native_row_roles = [
+              ('native-founder-new-group-refusal', 'native_text::tests::native_text_found_router_preserves_original_row_when_another_group_is_refused', 1),
+              ('native-listing-founder-and-member', 'native_text::tests::native_listing_empty_unlock_and_each_native_role_resumes_with_exact_context', 1),
           ]
           cases = [
               ('native-send-parser', 'native_text_send_parser_', 1),
               ('native-mutation-dispatch', 'native_text_mutations_', 1),
-              ('native-retry-continuity', 'native_text::continuity::tests::', 3),
+              ('native-retry-continuity', 'native_text::continuity::tests::', 4),
           ] + membership
           scope = os.environ['CHAT_V2_NATIVE_SCOPE']
+          scale_scope = scope.startswith('native-scale')
+          full_opt = scope in ('native-scale-20-opt1', 'native-scale-50-opt1')
+          crypto_opt = scope == 'native-scale-50-crypto'
+          opt_sync_and_replication = scope == 'native-scale-50-app-sync-replication-opt1'
+          app_opt = scope.endswith('-app-opt1') or opt_sync_and_replication
+          config = []
+          if crypto_opt or app_opt:
+              # Keep the default profile's existing crypto overrides. App
+              # proof work can be optimized without rebuilding the entire
+              # native test harness with optimization on Windows.
+              packages = [
+                  'curve25519-dalek:5.1.0', 'ed25519-dalek:2.2.0', 'ed25519-dalek:3.0.0',
+                  'openmls:0.9.2', 'openmls_rust_crypto:0.6.0',
+                  'catcoms-crypto:0.0.0', 'catcoms-mls:0.0.0',
+              ]
+              if app_opt:
+                  packages.append('catcoms-app:0.0.0')
+              if opt_sync_and_replication:
+                  packages.extend(('catcoms-sync:0.0.0', 'catcoms-replication:0.0.0'))
+              for package in packages:
+                  config.extend(['--config', f'profile.test.package."{package}".opt-level=1'])
+              print(f'{scope}: opt-level=1 for {", ".join(packages)}', flush=True)
+              profile_artifact = scope.removeprefix('native-scale-50-') if opt_sync_and_replication else (
+                  'app-opt1' if app_opt else 'crypto'
+              )
+              (directory / f'native-scale-{profile_artifact}-profile.txt').write_text(
+                  'opt-level=1\nDebug assertions and overflow checks enabled\n'
+                  + '\n'.join(packages) + '\n',
+                  encoding='utf-8',
+              )
+          base_command = ['cargo', 'test', '--locked', *config, '--manifest-path',
+                          'apps/desktop/src-tauri/Cargo.toml', '--lib']
+          test_env = None
+          if full_opt or crypto_opt or app_opt:
+              # Compare the same deadlines and assertions with optimized
+              # test code. This optional lane leaves default runs alone.
+              test_env = dict(os.environ, CARGO_PROFILE_TEST_DEBUG_ASSERTIONS='true',
+                              CARGO_PROFILE_TEST_OVERFLOW_CHECKS='true')
+              if full_opt:
+                  test_env['CARGO_PROFILE_TEST_OPT_LEVEL'] = '1'
+                  print(f'{scope}: opt-level=1 with debug assertions and overflow checks', flush=True)
+          native_dir = Path('apps/desktop/src-tauri').resolve()
+          scale_executable = None
+          if scale_scope:
+              # Time the test independently of Cargo's build and fingerprint checks.
+              # Use Cargo's exact artifact for this profile, even on a warm cache.
+              build_name = f'{scope}-build'
+              code, _, timed_out, _ = guard['run_logged'](
+                  build_name, base_command + ['--no-run', '--message-format=json-render-diagnostics'],
+                  directory, env=test_env, limit=70 * 60,
+              )
+              if timed_out or code:
+                  raise RuntimeError(f'{scope}: native scale test build did not complete')
+              executables = []
+              with (directory / f'{build_name}.log').open(encoding='utf-8') as build_log:
+                  for line in build_log:
+                      if not line.startswith('{'):
+                          continue
+                      event = json.loads(line)
+                      if (event.get('reason') == 'compiler-artifact'
+                              and event['target']['name'] == 'mewtual_desktop_lib'
+                              and event['profile']['test']
+                              and event['executable']):
+                          executables.append(Path(event['executable']))
+              if len(executables) != 1 or not executables[0].is_absolute() or not executables[0].is_file():
+                  raise RuntimeError(f'{scope}: expected one usable native lib test artifact, got {executables}')
+              scale_executable = executables[0]
           if scope == 'native-membership':
-              cases = membership + two_row_founders + [
+              cases = membership + held_review + native_row_roles + [
+                  ('native-profile-publication-recovery', 'native_text::tests::chat_bubbles::native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave', 1),
                   ('native-archive-debt', 'server_table::tests::joined_archive_debt_stays_targeted_and_recovers_exactly', 1),
                   ('native-join-history-startup', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                   ('native-dependency-after-add', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
                   ('native-idle-reopen', 'native_text::tests::native_text_connected_join_cold_idle_unlock_requires_the_existing_vault', 1),
                   ('native-eviction-notice', 'native_text::tests::native_text_membership_selected_eviction_notifies_the_original_joined_row', 1),
+                  ('native-rejoin-registry', 'native_text::tests::native_text_rejoin_index_recovers_saved_invite_and_preserves_original_membership', 1),
+                  ('native-rejoin-command', 'native_text::tests::native_text_routes_same_vault_rejoin_and_drains_the_original_file_loan', 1),
+                  ('native-founder-route-parser', 'native_text::membership::tests::native_founder_route_consent_requires_an_explicit_exact_operation', 1),
+                  ('native-founder-route-consent', 'native_text::tests::native_text_original_founder_address_reconnects_only_after_explicit_consent', 1),
+                  ('native-rejoin-startup', 'native_text::tests::native_text_rejoin_activates_the_replacement_row_on_startup', 1),
+                  ('native-rejoin-local-ancestry', 'native_text::tests::native_text_direct_rejoin_replays_a_selected_reply_offline', 1),
+                  ('native-linked-review-rejoin', 'native_text::tests::native_text_linked_review_rejoin_restores_the_exact_replacement', 1),
+                  ('native-linked-review-resume', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
+                  ('native-linked-review-later-add', 'native_text::tests::native_text_linked_review_rejoin_preserves_an_intervening_replacement_add', 1),
+                  ('native-unconfirmed-delete', 'native_text::tests::native_text_unconfirmed_delete_invalidates_the_visible_founder_message', 1),
                   ('native-recovered-add', 'native_text::tests::native_text_recovered_founder_admits_a_fresh_join_after_selected_remove', 1),
-                  ('native-complete-staged-add', 'native_text::tests::native_text_cold_founder_finishes_a_complete_staged_add', 1),
+              ] + later_add_recovery + [
                   ('native-frame-capture', 'native_text::tests::native_text_founder_frame_capture_survives_transient_row_contention', 1),
                   ('native-invite-context', 'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock', 1),
                   ('native-invite-expiry', 'native_text::tests::native_text_expired_preview_reproves_the_original_pending_after_restart', 1),
               ]
+          elif scope == 'native-later-add':
+              cases = later_add_recovery
+          elif scope == 'native-remove-recovery':
+              cases = remove_recovery
+          elif scope == 'native-rejoin':
+              cases = [
+                  ('native-rejoin-startup', 'native_text::tests::native_text_rejoin_activates_the_replacement_row_on_startup', 1),
+                  ('native-rejoin-local-ancestry', 'native_text::tests::native_text_direct_rejoin_replays_a_selected_reply_offline', 1),
+                  ('native-rejoin-rename-custody', 'native_text::tests::native_text_rejoin_index_recovers_saved_invite_and_preserves_original_membership', 1),
+              ]
+          elif scope == 'native-governing':
+              cases = [
+                  ('native-governing-order', 'server_table::tests::joined_governing_request_keeps_its_queue_position_or_retires', 1),
+                  ('native-governing-omission-pacing', 'native_text::connected::governing_poll_schedule_tests::governing_poll_omissions_back_off_only_the_original_row', 1),
+                  ('native-governing-follow-up', 'native_text::connected::governing_poll_schedule_tests::governing_progress_allows_one_follow_up_between_ordinary_polls', 1),
+                  ('native-discovery-silent-peer-pacing', 'native_text::connected::discovery::tests::omitted_discovery_defers_only_the_original_peer_until_its_request_window_ends', 1),
+                  ('native-original-founder-restore-consent', 'native_text::tests::native_text_original_founder_address_reconnects_only_after_explicit_consent', 1),
+                  ('native-founder-listener-retry', 'native_text::tests::chat_bubbles::governing::native_text_founder_retries_both_request_listeners_after_table_contention', 1),
+                  ('native-founder-invite-fifo', 'native_text::tests::chat_bubbles::governing::native_text_invite_mint_keeps_its_place_in_the_original_founder_queue', 1),
+                  ('native-governing-reply-lifetime', 'native_text::tests::chat_bubbles::governing::native_text_governing_accepts_the_original_reply_after_a_short_queue_delay', 1),
+                  ('native-governing-paid-batch', 'native_text::tests::chat_bubbles::governing::native_text_governing_exact_batch_survives_the_first_connection_closing', 1),
+                  ('native-governing-survivor', 'native_text::tests::chat_bubbles::governing::native_text_joined_governing_bridge_keeps_the_original_request_through_contention', 1),
+                  ('native-discovery-fifo', 'native_text::tests::chat_bubbles::governing::native_text_discovery_yields_before_preparing_the_tcp_probe', 1),
+                  ('native-share-contact-preparation', 'native_text::tests::chat_bubbles::governing::native_text_contact_share_retries_original_capture_and_retires_on_lock', 1),
+                  ('native-share-contact-reply', 'native_text::tests::chat_bubbles::governing::native_text_contact_share_keeps_its_signed_reply_until_publication', 1),
+              ]
           elif scope == 'native-join':
               cases.insert(0, ('native-join-dispatch', 'native_text_connected_join_', 5))
-          elif scope == 'native-founder-restart':
-              cases = [(
-                  'native-founder-restart',
-                  'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row',
-                  1,
-              ), (
-                  'native-founder-welcome-retry',
-                  'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock',
-                  1,
-              )] + membership
+              cases.insert(1, ('native-join-buffered-retry', 'native_text::tests::native_text_buffered_exact_join_continues_before_an_older_row_waiter', 1))
+              cases.insert(2, ('native-join-buffered-before-cover', 'native_text::tests::native_text_buffered_exact_join_keeps_its_turn_before_covering_the_request', 1))
+          elif scope in ('native-founder-restart', 'native-first-add'):
+              cases = [
+                  ('native-join-buffered-retry', 'native_text::tests::native_text_buffered_exact_join_continues_before_an_older_row_waiter', 1),
+                  ('native-join-buffered-before-cover', 'native_text::tests::native_text_buffered_exact_join_keeps_its_turn_before_covering_the_request', 1),
+                  ('native-founder-first-add-repair', 'native_text::tests::native_text_cold_founder_finishes_a_complete_first_add', 1),
+                  ('native-founder-first-add-response-only', 'native_text::tests::native_text_cold_founder_finishes_first_add_from_the_signed_response', 1),
+                  ('native-founder-first-add-raw-welcome', 'native_text::tests::native_text_cold_founder_rebuilds_first_response_from_the_original_signature', 1),
+                  ('native-founder-first-add-response-prefix', 'native_text::tests::native_text_cold_founder_completes_first_response_from_the_exact_pair', 1),
+                  ('native-founder-first-add-torn-copy', 'native_text::tests::native_text_cold_founder_restarts_after_torn_first_output_copy', 1),
+                  ('native-founder-first-add-prefixes', 'native_text::tests::native_text_cold_founder_completes_exact_first_output_prefixes', 1),
+                  ('native-founder-first-add-stage-only', 'native_text::tests::native_text_cold_founder_preserves_first_add_stage_without_its_archive', 1),
+                  ('native-founder-reservation-recovery', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_first_add_reservation', 1),
+                  ('native-founder-first-join-transfer', 'native_text::tests::native_text_cold_first_join_retries_after_unentered_fence_and_interrupted_transfer', 1),
+              ]
+              if scope == 'native-founder-restart':
+                  cases += [
+                      ('native-founder-single-slot', 'native_text::tests::native_text_found_refuses_second_birth_without_stranding_the_first_on_disk', 1),
+                      ('native-founder-restart', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
+                      ('native-founder-welcome-retry', 'native_text::tests::native_text_connected_join_retries_original_welcome_after_authenticated_unlock', 1),
+                      ('native-founder-join-capture-busy', 'native_text::tests::native_text_founder_keeps_original_join_during_table_contention', 1),
+                      ('native-founder-join-app-busy', 'native_text::tests::native_text_founder_keeps_original_join_during_app_preparation_contention', 1),
+                      ('native-founder-first-invite-replay', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_returns_its_warm_invite_and_accepts_first_join', 1),
+                      ('native-founder-first-invite-mint', 'native_text::tests::chat_bubbles::governing::native_text_reopened_genesis_mints_and_accepts_its_first_join', 1),
+                  ] + remove_recovery + [
+                      ('native-founder-live-remove', 'native_text::tests::chat_bubbles::governing::native_text_reopened_founder_removes_the_exact_live_admission', 1),
+                      ('native-later-add-reservation', 'native_text::tests::native_text_cold_founder_recovers_an_unentered_later_add_reservation', 1),
+                  ] + membership
+          elif scope == 'native-bubbles':
+              cases = [
+                  ('native-five-node-bubbles', 'native_text::tests::chat_bubbles::native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge', 1),
+                  ('native-founder-holder-archive', 'native_text::tests::chat_bubbles::founder_archive::native_text_cold_founder_recovers_unseen_history_from_an_approved_holder', 1),
+                  ('native-founder-holder-cursor', 'native_text::receiving::founder_archive::founder_archive_continues_each_holder_before_its_cursor_expires', 1),
+                  ('native-founder-holder-cursor-expiry', 'native_text::receiving::founder_archive::founder_archive_leaves_room_for_a_due_continuation_and_discards_expired_claims', 1),
+                  ('native-paid-history-row', 'native_text::tests::chat_bubbles::native_text_paid_history_stage_selects_before_the_next_row_waiter', 1),
+                  ('native-linked-stage-profile', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
+                  ('native-founder-outbox', 'native_text::tests::chat_bubbles::native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_parked', 1),
+                  ('native-nested-history', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
+              ]
+          elif scale_scope:
+              cases = [
+                  ('native-20-member-bubbles', 'native_text::tests::chat_bubbles::scale::native_text_twenty_members_converge_through_one_remaining_bridge', 1),
+                  ('native-50-member-bubbles', 'native_text::tests::chat_bubbles::scale::native_text_fifty_members_converge_through_one_remaining_bridge', 1),
+              ]
+              if scope != 'native-scale':
+                  size = scope.removeprefix('native-scale-').split('-', 1)[0]
+                  cases = [case for case in cases if case[0] == f'native-{size}-member-bubbles']
+                  assert len(cases) == 1, scope
           elif scope == 'native-review':
-              cases = two_row_founders + [
+              cases = held_review + native_row_roles + [
+                  ('native-review-connected-holder', 'native_text::tests::chat_bubbles::governing::native_text_founder_checks_a_connected_holder_for_the_selected_removal', 1),
+                  ('native-review-join-welcome-recovery', 'native_text::tests::chat_bubbles::governing::native_text_first_join_recovers_its_saved_welcome_after_both_requests_expire', 1),
+                  ('native-leave-refusal', 'native_text::tests::chat_bubbles::legacy_leave_refuses_a_live_native_text_row', 1),
+                  ('native-leave-lock-and-restart', 'native_text::tests::native_text_local_departure_orders_lock_admission_and_keeps_a_lost_receipt', 1),
+                  ('native-leave-retained-signed-history', 'native_text::tests::native_text_membership_selected_eviction_notifies_the_original_joined_row', 1),
+                  ('native-review-exact-scheduling', 'native_text::connected::history::tests::due_maintenance_waits_for_the_active_exact_turn_and_its_paid_replay', 1),
+                  ('native-review-paid-resume-priority', 'native_text::connected::history::tests::ready_paid_history_resume_overtakes_only_one_exact_turn', 1),
+                  ('native-review-retained-ancestor', 'native_text::connected::history::tests::history_retains_a_later_ancestor_stage_only_on_its_original_walk', 1),
+                  ('native-gossip-loss-discovery', 'native_text::connected::history::tests::one_loss_hint_advances_an_approved_outbox_without_resetting_fairness', 1),
+                  ('native-distinct-gossip-loss', 'native_text::connected::history::tests::distinct_loss_hints_get_their_own_turns_with_an_ordinary_turn_between', 1),
+                  ('native-aged-gossip-loss', 'native_text::connected::history::tests::a_fresh_loss_cannot_overtake_an_aged_eligible_loss_before_maintenance', 1),
+                  ('native-gossip-loss-cap', 'native_text::connected::history::tests::history_loss_queue_preserves_pending_hints_at_capacity', 1),
                   ('native-join-history-startup', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                   ('native-dependency-after-add', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
                   ('native-snapshot-ack', 'native_text::tests::native_snapshot_foreign_origin_loss_can_be_acknowledged_without_writing_either_vault', 1),
                   ('native-history-custody', 'native_text::tests::native_text_history_real_resolver_unwind_and_lost_observers_release_original_work_and_credits', 1),
+                  ('native-contact-share-reply', 'native_text::tests::chat_bubbles::governing::native_text_contact_share_keeps_its_signed_reply_until_publication', 1),
               ]
+          # Keep scale diagnostics in the artifact without piping them through
+          # the hosted console during the fixture's monotonic deadlines.
+          scale_runner = runpy.run_path('.github/scripts/security_test_guard.py')['run_logged'] if scale_scope else None
           failures = []
           for name, pattern, count in cases:
-              command = ['cargo', 'test', '--locked', '--manifest-path',
-                         'apps/desktop/src-tauri/Cargo.toml', '--lib', pattern,
-                         '--', '--test-threads=1']
-              if scope in ('native-founder-restart', 'native-membership', 'native-review'):
-                  command.append('--exact')
-              if scope == 'native-review':
-                  command.append('--nocapture')
-              code, summaries, timed_out, _ = guard['run_logged'](
-                  name, command, directory, limit=45 * 60,
-              )
+              if scale_executable is not None:
+                  command = [str(scale_executable), pattern, '--test-threads=1',
+                             '--exact', '--nocapture', '--ignored']
+                  cwd = native_dir
+              else:
+                  command = base_command + [pattern, '--', '--test-threads=1']
+                  if scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-remove-recovery', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
+                      command.append('--exact')
+                  if scope in ('native-first-add', 'native-later-add', 'native-remove-recovery', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
+                      command.append('--nocapture')
+                  cwd = Path.cwd()
+              if scale_runner is not None:
+                  code, summaries, timed_out, _ = scale_runner(
+                      name, command, directory, cwd=cwd, env=test_env, limit=45 * 60,
+                      artifact_only=True,
+                  )
+              else:
+                  code, summaries, timed_out, _ = guard['run_logged'](
+                      name, command, directory, cwd=cwd, env=test_env, limit=45 * 60,
+                  )
               if timed_out:
                   failures.append(f'{name} exceeded its deadline')
                   continue

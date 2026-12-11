@@ -3,7 +3,7 @@
 use super::*;
 use catcoms_app::store::{
     ArchiveFounderPolicy, CriticalCatalogReadPool, FreshV2TextFounderPolicy, GenesisSeedBudget,
-    NativeTextSourcePolicy, NativeTextSourceRetirementPreparation,
+    NativeTextRemovedJoinedVault, NativeTextSourcePolicy, NativeTextSourceRetirementPreparation,
     NativeTextSourceRetirementStatus, NativeTextSources, NativeTextUiAddRetirement,
     NativeTextVault, NativeTextWorkRetirementPreparation, NativeUiInvocationMetadata,
     V2TextHostPolicy,
@@ -13,7 +13,11 @@ use catcoms_sync::owner_v2::FounderSnapshotLimits;
 type Sources = NativeTextSources<catcoms_net::MeshService, OsCryptoRng>;
 pub(super) type UiAddRetirement = NativeTextUiAddRetirement<catcoms_net::MeshService, OsCryptoRng>;
 type Retirement = NativeTextSourceRetirementPreparation<catcoms_net::MeshService, OsCryptoRng>;
-type RemovedPair = (Option<Sources>, Option<MountedVault>);
+type RemovedPair = (
+    Option<Sources>,
+    Option<Arc<NativeTextVaultAuthenticationCheck>>,
+    Option<MountedVault>,
+);
 
 /// Only this private constructor pairs a facade with the Sources issued by
 /// that SAME value. Neither field can come from renderer DATA or a raw Store.
@@ -21,6 +25,31 @@ pub(super) struct ReadyBundle {
     row: Option<server_table::PreparedNativeRow>,
     sources: Sources,
     vault: NativeTextVault,
+}
+
+/// One authenticated retired mount with no active ordinary Source.
+pub(super) struct ReadyRetired {
+    vault: Box<NativeTextRemovedJoinedVault>,
+    authentication: Arc<NativeTextVaultAuthenticationCheck>,
+}
+
+impl ReadyRetired {
+    pub(super) fn new(
+        vault: NativeTextRemovedJoinedVault,
+        secret: &[u8],
+        budget: &NativeUiInvocationBudget,
+    ) -> Result<Self, String> {
+        const FAILED: &str = "Could not unlock the removed membership.";
+        let credit = budget.prepare().map_err(|_| FAILED)?;
+        let authentication = vault
+            .prepare_native_authentication(credit)
+            .verify(secret)
+            .map_err(|_| FAILED)?;
+        Ok(Self {
+            vault: Box::new(vault),
+            authentication: Arc::new(authentication),
+        })
+    }
 }
 impl ReadyBundle {
     pub(super) fn recovered_founder(
@@ -125,6 +154,8 @@ impl ReadyBundle {
 enum Phase {
     Booting,
     Live,
+    #[cfg(any(windows, target_os = "linux"))]
+    LocallyDeparted,
     Closing,
     Disposing,
     Disposed,
@@ -132,6 +163,7 @@ enum Phase {
 struct Record {
     phase: Phase,
     sources: Option<Sources>,
+    retired: Option<Arc<NativeTextVaultAuthenticationCheck>>,
     ever_installed: bool,
 }
 pub(super) struct Controller {
@@ -141,6 +173,27 @@ pub(super) struct Controller {
     pub(super) boot: Arc<boot_lifetime::Control>,
 }
 impl Controller {
+    /// Leave has drained its sources and selected the terminal catalog. Keep
+    /// the original physical pair for UI lock and the ordinary vault close.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn finish_local_departure(
+        &self,
+        store: &Option<MountedVault>,
+        target: &NativeTextVaultAuthenticationCheck,
+    ) -> Result<(), &'static str> {
+        let mut record = self.record.lock().map_err(|_| listing::STALE)?;
+        record.require_pair(store)?;
+        if record.phase != Phase::Live
+            || !store
+                .as_ref()
+                .and_then(MountedVault::as_text_v2)
+                .is_some_and(|vault| target.is_for_original_vault(vault))
+        {
+            return Err(listing::STALE);
+        }
+        record.phase = Phase::LocallyDeparted;
+        Ok(())
+    }
     pub(super) fn capture_joined_member(
         &self,
         store: &Option<MountedVault>,
@@ -151,13 +204,16 @@ impl Controller {
         if output.is_some() {
             return Err(listing::STALE);
         }
-        self.capture_join(store, |sources, vault| {
+        self.capture_join(store, membership::BUSY, |sources, vault| {
             if !selection.is_current_cached() || !selection.is_from_original_vault_cached(vault) {
                 return Err(listing::STALE);
             }
             let command = vault
                 .bind_native_source_command(ui)
-                .map_err(|_| listing::STALE)?;
+                .map_err(|error| match error {
+                    catcoms_app::AppError::ChatV2RegistryBusy => membership::BUSY,
+                    _ => listing::STALE,
+                })?;
             *output = Some(sources.capture_joined_selection(command));
             Ok(())
         })
@@ -166,9 +222,13 @@ impl Controller {
     pub(super) fn capture_join(
         &self,
         store: &Option<MountedVault>,
+        busy: &'static str,
         capture: impl FnOnce(&Sources, &NativeTextVault) -> Result<(), &'static str>,
     ) -> Result<(), &'static str> {
-        let record = self.record.try_lock().map_err(|_| listing::STALE)?;
+        let record = self.record.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => busy,
+            std::sync::TryLockError::Poisoned(_) => listing::STALE,
+        })?;
         if record.phase != Phase::Live || self.boot.is_closed_cached() {
             return Err(listing::STALE);
         }
@@ -179,6 +239,12 @@ impl Controller {
             .and_then(MountedVault::as_text_v2)
             .ok_or(listing::STALE)?;
         capture(sources, vault)
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_record_held_for_test(&self, hold: impl FnOnce()) {
+        let _record = self.record.lock().unwrap();
+        hold();
     }
 
     pub(super) fn capture_ui_add_retirement(
@@ -341,6 +407,7 @@ impl Controller {
             record: StdMutex::new(Record {
                 phase: Phase::Booting,
                 sources: None,
+                retired: None,
                 ever_installed: false,
             }),
             boot: boot_lifetime::Control::new(metadata),
@@ -374,6 +441,7 @@ impl Controller {
             || self.boot.is_closed_cached()
             || record.phase != Phase::Booting
             || record.sources.is_some()
+            || record.retired.is_some()
             || store.is_some()
             || ready.is_none()
         {
@@ -392,6 +460,43 @@ impl Controller {
             ready.take().expect("validated original ready pair");
         record.sources = Some(sources);
         *store = Some(MountedVault::TextV2(vault));
+        record.ever_installed = true;
+        record.phase = Phase::Live;
+        Ok(())
+    }
+
+    pub(super) fn install_retired(
+        &self,
+        store: &mut Option<MountedVault>,
+        table: &server_table::ServerTable,
+        ready: &mut Option<ReadyRetired>,
+        original: &Arc<boot_lifetime::Control>,
+    ) -> Result<(), &'static str> {
+        let mut record = self
+            .record
+            .try_lock()
+            .map_err(|_| "Chat setup is busy. Try again.")?;
+        if !self.boot.same_original(original)
+            || self.boot.is_closed_cached()
+            || record.phase != Phase::Booting
+            || record.sources.is_some()
+            || record.retired.is_some()
+            || store.is_some()
+            || !table.is_empty()
+            || ready.as_ref().is_none_or(|original| {
+                !original
+                    .vault
+                    .matches_native_authentication_cached(&original.authentication)
+            })
+        {
+            return Err("Vault startup was superseded.");
+        }
+        let ReadyRetired {
+            vault,
+            authentication,
+        } = ready.take().expect("validated retired mount");
+        record.retired = Some(authentication);
+        *store = Some(MountedVault::TextV2Retired(vault));
         record.ever_installed = true;
         record.phase = Phase::Live;
         Ok(())
@@ -426,7 +531,7 @@ impl Controller {
         record.require_pair(store)?;
         match &record.sources {
             Some(original) => Ok(Some(original.capture_retirement())),
-            None if !record.ever_installed => Ok(None), // typed never-installed original
+            None if !record.ever_installed || record.retired.is_some() => Ok(None),
             None => Err("The original chat owner is unavailable."),
         }
     }
@@ -446,10 +551,15 @@ impl Controller {
         if record.phase != Phase::Closing {
             return Err("Chat is not ready to finish closing.");
         }
-        Ok(store
-            .as_ref()
-            .and_then(MountedVault::as_text_v2)
-            .map(|vault| vault.capture_work_retirement(credit.take().expect("paid outside guard"))))
+        Ok(match store.as_ref() {
+            Some(MountedVault::TextV2(vault)) => {
+                Some(vault.capture_work_retirement(credit.take().expect("paid outside guard")))
+            }
+            Some(MountedVault::TextV2Retired(vault)) => {
+                Some(vault.capture_work_retirement(credit.take().expect("paid outside guard")))
+            }
+            _ => None,
+        })
     }
     /// After original Root source/work proofs, caller moves this actual owner
     /// out alongside the SAME Store facade, then drops both outside guards.
@@ -463,12 +573,13 @@ impl Controller {
         }
         record.require_pair(store)?;
         record.phase = Phase::Disposing;
-        Ok((record.sources.take(), store.take()))
+        Ok((record.sources.take(), record.retired.take(), store.take()))
     }
     /// Actual outside-guard destructors must have returned before this call.
     pub(super) fn disposed(&self) {
         let mut record = self.record.lock().unwrap_or_else(|e| e.into_inner());
-        if record.phase == Phase::Disposing && record.sources.is_none() {
+        if record.phase == Phase::Disposing && record.sources.is_none() && record.retired.is_none()
+        {
             record.phase = Phase::Disposed;
         }
     }
@@ -478,7 +589,7 @@ impl Controller {
             .try_lock()
             .map_err(|_| "Chat is still closing. Try again.")?;
         if record.phase == Phase::Disposed {
-            if record.sources.is_some() || store.is_some() {
+            if record.sources.is_some() || record.retired.is_some() || store.is_some() {
                 return Err("The original vault changed while closing.");
             }
             return Ok(true);
@@ -491,13 +602,19 @@ impl Record {
     /// Check before any capture or owner move, under Store -> controller.
     /// A foreign or missing facade never clears an earlier owner's obligation.
     fn require_pair(&self, store: &Option<MountedVault>) -> Result<(), &'static str> {
-        match (&self.sources, store) {
-            (Some(sources), Some(MountedVault::TextV2(vault)))
+        match (&self.sources, &self.retired, store) {
+            (Some(sources), None, Some(MountedVault::TextV2(vault)))
                 if self.ever_installed && sources.is_from_original_vault_cached(vault) =>
             {
                 Ok(())
             }
-            (None, None) if !self.ever_installed => Ok(()),
+            (None, Some(authentication), Some(MountedVault::TextV2Retired(vault)))
+                if self.ever_installed
+                    && vault.matches_native_original_mount_cached(authentication) =>
+            {
+                Ok(())
+            }
+            (None, None, None) if !self.ever_installed => Ok(()),
             _ => Err("The original vault changed while closing."),
         }
     }
@@ -514,6 +631,8 @@ pub(crate) async fn close_server_rows(
     state: &AppState,
     clock: &dyn catcoms_rt::Clock,
 ) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.departure.shut_down().await?;
     {
         let mut table = state.servers.lock().await;
         if table.legacy_iter().next().is_some() {
@@ -542,10 +661,15 @@ pub(crate) async fn close_server_rows(
 }
 
 pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Result<(), String> {
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.departure.shut_down().await?;
     let controller = &state.native_text.sources;
     // All callers of this function have admitted irreversible whole-close.
     // Even the first fallible cached lookup must leave that fence published.
     controller.boot.close();
+    #[cfg(any(windows, target_os = "linux"))]
+    state.native_text.archive.retire_before(None).await;
+    state.native_text.rejoin_operation.close();
     {
         let store = state.store.lock().await;
         if controller.is_disposed(&store)? {
@@ -556,6 +680,12 @@ pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Re
     // Do NOT join vault_mount or unlock's finalizer: the caller retains the
     // close prelude which that finalizer may await. Only actual file work ends.
     controller.boot.wait().await;
+    state.native_text.rejoin_operation.wait().await;
+    state
+        .native_text
+        .rejoin_files
+        .wait_before(state, None)
+        .await?;
     let bootstrap = {
         let mut slot = state
             .native_text
@@ -597,6 +727,28 @@ pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Re
         // Every actual cell/key pin must leave before final paired removal.
         drop(worker);
     }
+    let retired_tcp = {
+        let store = state.store.lock().await;
+        match store.as_ref() {
+            Some(MountedVault::TextV2Retired(vault)) => vault.capture_rejoin_transport_retirement(),
+            _ => None,
+        }
+    };
+    if let Some(mut owner) = retired_tcp {
+        loop {
+            let (original, result) = tauri::async_runtime::spawn_blocking(move || {
+                let result = owner.try_retire();
+                (owner, result)
+            })
+            .await
+            .map_err(|_| "Rejoin shutdown was interrupted. Try closing again.")?;
+            owner = original;
+            if result.map_err(|_| "Rejoin transport could not finish closing.")? {
+                break;
+            }
+            clock.sleep(Duration::from_millis(20)).await;
+        }
+    }
     let mut credit = Some(
         state
             .native_text
@@ -637,7 +789,7 @@ pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Re
         #[cfg(not(test))]
         drain.wait().await;
     }
-    let (sources, vault) = {
+    let (sources, retired, vault) = {
         let mut store = state.store.lock().await;
         controller.take_pair(&mut store)?
     };
@@ -645,6 +797,7 @@ pub(crate) async fn close(state: &AppState, clock: &dyn catcoms_rt::Clock) -> Re
     // whole owner under Store/controller/UI/prelude's internal mutexes.
     drop(sources);
     drop(vault);
+    drop(retired);
     controller.disposed(); // actual destructors have returned
     Ok(())
 }

@@ -13,6 +13,27 @@ use catcoms_sync::SelectedRejoinRemoval;
 // no A2 output may be created until Current itself carries the ID9 fence.
 const REJOIN_STAGE: &str = "chat-critical-namespaces.rejoin.stage";
 
+mod pending;
+pub(super) use pending::{InstalledCatalogWitness, LINKED_A2_ROLES, REVIEW_PREDECESSOR};
+
+pub(super) fn require_no_rejoin_catalog_stage(store: &ServerStore) -> Result<(), AppError> {
+    absent(&fixed(store, false, REJOIN_STAGE)?)
+}
+
+pub(super) fn require_no_rejoin_journals(store: &ServerStore) -> Result<(), AppError> {
+    pending::require_unstarted(store)
+}
+pub(in crate::store) use pending::{
+    InstalledRejoin, PreparedRejoinTransport, RejoinIndexInputs, RejoinIndexOwner,
+    RejoinIndexRecovery, RejoinKeyEntry, RejoinPendingOwner, RejoinPrefixInputs, RejoinPrefixOwner,
+    RejoinReceivedInput, RejoinReceivedOwner, RejoinWelcomeKeyEntry, RejoinWelcomeOwner,
+    RejoinWelcomeOwners,
+};
+pub use pending::{
+    NativeTextRejoinIndexReceipt, NativeTextRejoinOutcomeReceipt, NativeTextRejoinPendingReceipt,
+    NativeTextRejoinPrefixReceipt, NativeTextRejoinReceivedReceipt, NativeTextRejoinWelcomeStatus,
+};
+
 /// The exact native inventory can outlive the handler scratch that checked
 /// A1. Its buffers and files always retire before its dedicated invoice.
 pub(in crate::store) struct RetainedNativeRejoinInventory {
@@ -92,6 +113,10 @@ impl SelectedRejoinCatalog<'_> {
 }
 
 impl RejoinCatalogPreparation {
+    pub(in crate::store) fn selection_started_cached(&self) -> bool {
+        self.selection_started
+    }
+
     fn require_catalog_base(&self, store: &ServerStore) -> Result<(), AppError> {
         if !std::sync::Arc::ptr_eq(&self.mount, &store.registry_mount()) {
             return Err(denied());
@@ -103,7 +128,9 @@ impl RejoinCatalogPreparation {
             false,
             critical_namespaces::Slot::Stage.name(),
         )?)?;
-        Ok(())
+        // All later records bind the selected encrypted catalog. An older
+        // Current cannot authorize replacing a lost ID9 with different bytes.
+        require_no_rejoin_journals(store)
     }
 
     fn require_catalog_files(&self, store: &ServerStore) -> Result<(), AppError> {
@@ -132,9 +159,14 @@ impl RejoinCatalogPreparation {
     /// Sync the private, non-selecting rejoin Stage. Continued writes keep
     /// the original create_new handle. A cold retry has already checked a
     /// complete authenticated Stage before opening it for this role.
-    pub(in crate::store) fn stage_catalog(&mut self, store: &ServerStore) -> Result<(), AppError> {
+    pub(in crate::store) fn stage_catalog(
+        &mut self,
+        store: &ServerStore,
+        admit: &impl Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
         self.require_original(store)?;
         let stage_path = fixed(store, false, REJOIN_STAGE)?;
+        admit()?;
         ensure_native_claim(&stage_path, &mut self.stage)?;
         sync_directory(&store.dir).map_err(io)?;
         ensure(
@@ -183,21 +215,32 @@ impl RejoinCatalogPreparation {
     /// The only writer for the fully authenticated candidate. After a
     /// rename the retired A1 cache stays closed. A retry covers the same
     /// held file and original parent directory before returning success.
-    pub(in crate::store) fn select_catalog(&mut self, store: &ServerStore) -> Result<(), AppError> {
+    pub(in crate::store) fn select_catalog(
+        &mut self,
+        store: &ServerStore,
+        admit: &impl Fn() -> Result<(), AppError>,
+    ) -> Result<(), AppError> {
+        // A cold open can reauthenticate complete bytes from a Stage
+        // which was never flushed. Cover that exact file before rename.
         if !self.selection_started {
-            self.stage_catalog(store)?;
+            self.stage_catalog(store, admit)?;
         }
         match self.require_original(store) {
             Ok(()) => {
                 let stage = fixed(store, false, REJOIN_STAGE)?;
                 let current = fixed(store, false, critical_namespaces::Slot::Current.name())?;
+                admit()?;
+                // Admission keeps the native file loan through selection.
+                // Recheck the held files after admission so a Stage replaced
+                // during that callback is refused before the path-based rename.
+                self.require_original(store)?;
                 // Record the possible handoff before the syscall. A refused
                 // or ambiguous return keeps both exact original file loans.
                 self.selection_started = true;
                 install_catalog_stage(&stage, &current).map_err(io)?;
             }
             Err(error) if !self.selection_started => return Err(error),
-            Err(_) => {}
+            Err(_) => admit()?,
         }
         self.require_selected(store)?;
         sync_selected_catalog(&self.stage.as_ref().ok_or_else(denied)?.file).map_err(io)?;
@@ -222,6 +265,86 @@ impl RejoinCatalogPreparation {
 }
 
 impl ServerStore {
+    /// Reprove and cover the catalog in a fresh retired mount. This fingerprint
+    /// is historical data for the A2 journal, never admission to the key.
+    pub(in crate::store) fn cover_selected_rejoin_catalog(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removal: SelectedRejoinRemoval,
+        inventory: &UpgradeInventory,
+    ) -> Result<[u8; 32], AppError> {
+        self.with_selected_rejoin_catalog(
+            registration,
+            removal,
+            inventory,
+            |key, frame, domain, linked| {
+                if linked.is_some() {
+                    return Err(denied());
+                }
+                rejoin_namespace::selected_frame_digest(key, frame, domain)
+            },
+        )
+    }
+
+    // The selected Current File stays held on both sides of an installed
+    // historical read. The callback does not stand in for that File or the
+    // original retired A1. Only the installed replay holder uses a witness.
+    fn with_selected_rejoin_catalog<T>(
+        &self,
+        registration: NativeTextJoinedRegistrationData,
+        removal: SelectedRejoinRemoval,
+        inventory: &UpgradeInventory,
+        authenticate: impl FnOnce(
+            &[u8; 32],
+            &[u8],
+            &[u8; 32],
+            Option<&InstalledCatalogWitness>,
+        ) -> Result<T, AppError>,
+    ) -> Result<T, AppError> {
+        inventory.require(self)?;
+        self.require_recovered_joined_removal(registration, removal)?;
+        absent(&fixed(self, false, REJOIN_STAGE)?)?;
+        let auth = {
+            let slot = self.joined_pin_index.try_lock().map_err(|_| denied())?;
+            let index = slot.as_ref().ok_or_else(denied)?;
+            index.require(self)?;
+            let catalog = index.cold_catalog.as_ref().ok_or_else(denied)?;
+            let (file, recorded) = &catalog.current;
+            let identity = session_id(file).map_err(io)?;
+            if inventory.catalog_identity() != identity
+                || inventory.catalog() != recorded.as_slice()
+            {
+                return Err(denied());
+            }
+            let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
+            let _fee = policy.current.archive.pending.pool.try_reserve(
+                3 * critical_namespaces::pending_join_codec::MAX_CATALOG_FRAMED + 16 * 1024,
+            )?;
+            let key = Zeroizing::new(self.keys.db_key()?);
+            let auth = authenticate(
+                &key,
+                recorded,
+                &self.chat_vault_domain()?,
+                catalog.linked_catalog.as_ref(),
+            )?;
+            let selected = fixed(self, false, critical_namespaces::Slot::Current.name())?;
+            let (writable, opened) = open_exact_write(&selected, WriteMode::Existing)?;
+            if opened != identity {
+                return Err(denied());
+            }
+            exact_held(&selected, &writable, identity, recorded)?;
+            sync_selected_catalog(&writable).map_err(io)?;
+            inventory.sync_rejoin_catalog_parent(self)?;
+            exact_held(&selected, &writable, identity, recorded)?;
+            index.require(self)?;
+            auth
+        };
+        self.require_recovered_joined_removal(registration, removal)?;
+        absent(&fixed(self, false, REJOIN_STAGE)?)?;
+        inventory.require(self)?;
+        Ok(auth)
+    }
+
     pub(in crate::store) fn prepare_retired_rejoin_catalog(
         &self,
         registration: NativeTextJoinedRegistrationData,
@@ -229,6 +352,7 @@ impl ServerStore {
         native: RetainedNativeRejoinInventory,
         rng: &mut dyn CryptoRngCore,
     ) -> Result<RejoinCatalogPreparation, AppError> {
+        require_no_rejoin_journals(self)?;
         self.require_recovered_joined_removal(registration, removal)?;
         let policy = self.governance_layout_policy.as_ref().ok_or_else(denied)?;
         policy.require_persistent_capacity()?;

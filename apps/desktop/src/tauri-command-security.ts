@@ -24,6 +24,7 @@ export const TAURI_COMMAND_GROUPS = {
     boundary: "Local vault/session state; secrets and filesystem paths must remain native-side.",
     commands: [
       "vault_exists", "resume_session", "lock_session", "close_vault_window", "unlock", "get_ui_state", "save_ui_state",
+      "open_departed_chat_archive",
       // Called from the OS close handler even when the vault gate is already visible. It does not
       // bypass the session boundary: native code unconditionally closes that boundary under the
       // commit mutex before it may destroy the sole main webview. A first continuity error defers
@@ -108,12 +109,13 @@ export const TAURI_COMMAND_GROUPS = {
   server_lifecycle_and_membership: {
     boundary: "Signed invites, bounded pre-join reply dialing, group membership and role-changing operations; protocol checks are authoritative.",
     commands: [
-      "found_server", "preview_invite", "join_server", "apply_join_reply", "leave_server", "get_invite", "mint_invite_fresh",
+      "found_server", "preview_invite", "join_server", "rejoin_server", "apply_join_reply", "leave_server", "leave_native_chat_server", "get_invite", "mint_invite_fresh",
       "set_admin", "remove_member", "revoke_device",
       // Native removal binds the exact current admission. Direct contact uses a
       // member-signed offer and the numeric host explicitly approved in the UI.
       "get_native_chat_members", "remove_native_chat_member", "share_native_chat_contact", "connect_native_chat_contact",
-      "forget_native_chat_contacts",
+      "forget_native_chat_contacts", "check_native_chat_removed_posts", "decide_native_chat_held_post",
+      "remember_native_chat_founder_route", "forget_native_chat_founder_route",
     ],
   },
   authenticated_server_reads: {
@@ -134,7 +136,8 @@ export const TAURI_COMMAND_GROUPS = {
       // The list's "Remember saved files" setting and how many entries it holds: numbers only.
       "get_saved_files_limit",
       "get_file_usage", "get_wiki_pinned_cids", "get_statuses",
-      "get_events", "get_wiki_pages", "get_wiki_map", "get_wiki_page", "get_wiki_meta",
+      "get_native_server_profile", "get_events", "get_wiki_pages", "get_native_workspace_wiki", "get_native_workspace_events", "get_native_workspace_announcements", "get_native_workspace_files", "get_native_workspace_transfers", "read_native_workspace_file", "get_wiki_map", "get_wiki_page", "get_wiki_meta",
+      "watch_native_studio_pixels",
       "get_wiki_history", "get_wiki_pending", "get_wiki_review_days", "get_roles", "get_moderation",
       // The server's upload cap, off the file index document every member already reads. The
       // webview uses it to refuse an over-large file with a useful sentence; the native side
@@ -161,6 +164,7 @@ export const TAURI_COMMAND_GROUPS = {
       // A bounded, contiguous slice of one channel around an anchor (tail / message id / index),
       // with per-row reply context: the paged replacement for reading the whole log.
       "get_message_page",
+      "get_departed_chat_history",
       // The pinned rows of one channel by name, so a paged client need not scan for the flag.
       "get_pinned_messages",
       // Counts and timestamps only, no message text: the projection unread badges are rebuilt
@@ -214,7 +218,7 @@ export const TAURI_COMMAND_GROUPS = {
   authenticated_content_writes: {
     boundary: "Member/content mutations through the actor; validate sizes, ids and wire-safe fields natively.",
     commands: [
-      "open_channel", "set_profile", "repair_storage", "send_dm_invite",
+      "open_channel", "set_native_server_profile", "set_profile", "repair_storage", "send_dm_invite",
       // The streamed upload replaces the old single-shot add_file: begin reserves a slot, each
       // push seals exactly one chunk into the vault, finish publishes the index entry, cancel
       // releases the reservation and collects whatever was sealed. Same authority as add_file
@@ -224,7 +228,7 @@ export const TAURI_COMMAND_GROUPS = {
       // callable while locking because it only destroys bounded operation authority and work.
       "begin_inline_download", "download_file",
       "send_call_signal", "dismiss_dm_request", "create_event",
-      "save_wiki_page", "send_message", "edit_message", "delete_message", "toggle_reaction",
+      "apply_native_workspace_wiki", "save_native_workspace_wiki", "create_native_workspace_event", "apply_native_workspace_announcement", "delete_native_workspace_event", "save_wiki_page", "send_message", "edit_message", "delete_message", "toggle_reaction",
       // Saves the exact original chat token's negative terminal; never accepts a new mutation.
       "stop_durable_chat",
       // `jukebox_add_link` queues a video id rather than a content address. It has the same

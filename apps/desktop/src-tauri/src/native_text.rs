@@ -1,5 +1,4 @@
-//! Native text factory entry. Production selection stays OFF until authoring,
-//! cold operational restore, joined sources and transport acceptance exist.
+//! Native text factory entry for the isolated Chat V2 preview.
 //! The warm fixture uses this SAME synchronous router and authentication flow;
 //! its trusted Rust policy selects implementation, never grants authority.
 use super::*;
@@ -9,10 +8,16 @@ use catcoms_app::store::{
 use tauri::ipc::{Invoke, InvokeBody};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
+#[cfg(any(windows, target_os = "linux"))]
+mod archive;
 mod boot;
 mod boot_lifetime;
 mod connected;
 pub(super) mod continuity;
+pub(super) mod copy_receipts;
+#[cfg(any(windows, target_os = "linux"))]
+mod departure;
+pub(super) mod files;
 mod founding;
 mod history;
 mod invite_mint;
@@ -21,23 +26,90 @@ mod joining;
 mod listing;
 mod membership;
 mod receiving;
+mod rejoin;
 pub(super) mod retirement;
 mod sending;
 pub(super) mod sources;
+mod studio_peers;
 #[cfg(test)]
 mod tests;
 pub(super) mod ui_state;
+mod workspace_delivery;
+mod workspace_peer;
 
-const ENABLED: bool = false;
+// This branch has its own installer and vault identifier for live testing.
+const ENABLED: bool = true;
 const MAX_SECRET: usize = 4096;
 type Task = std::pin::Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum ReviewLayoutFixture {
+    #[default]
+    Normal,
+    BeforeReceiver,
+    LinkedRejoin,
+}
 
 pub(super) struct Registry {
     pub(super) selected: bool,
     inflight: Arc<Semaphore>,
+    removed_post_checks: Arc<Semaphore>,
+    founder_route_requests: Arc<Semaphore>,
+    studio_requests: Arc<Semaphore>,
+    pixel_visit: StdMutex<Option<server_table::StudioPixelVisit>>,
+    // A remote preview can wait for several network windows after releasing its member turn.
+    file_reads: Arc<Semaphore>,
+    #[cfg(test)]
+    founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    share_prepare_busy: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    interrupt_pixel_receipt: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    studio_read_preparations: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    pixel_disk_probe: StdMutex<Option<Arc<tests::BlockingIoBarrier>>>,
+    #[cfg(test)]
+    share_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    connect_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    remove_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    list_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    review_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    profile_save_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
+    profile_save_wakes: AtomicU64,
+    #[cfg(test)]
+    profile_receive_probe: StdMutex<Option<Arc<tests::ProfileReceiveProbe>>>,
     bootstrap: Arc<StdMutex<Option<boot::Bootstrap>>>,
+    retired_authorized: Arc<AtomicU64>,
+    retired_lock_requested: Arc<AtomicBool>,
+    rejoin_files: rejoin::files::Lane,
+    #[cfg(any(windows, target_os = "linux"))]
+    departure: departure::Lane,
+    #[cfg(any(windows, target_os = "linux"))]
+    archive: archive::Slot,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    archive_before_install: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    archive_before_reply: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    departure_before_admission: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(all(test, any(windows, target_os = "linux")))]
+    departure_after_admission: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    rejoin_operation: Arc<boot_lifetime::Control>,
+    #[cfg(test)]
+    rejoin_file_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    rejoin_network_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     ui_budget: NativeUiInvocationBudget,
     history_budget: NativeTextHistoryResponseBudget,
+    held_review_cursor: StdMutex<Option<history::held_posts::Cursor>>,
     listing: listing::Policy,
     #[cfg(test)]
     listing_reply_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
@@ -50,9 +122,15 @@ pub(super) struct Registry {
     #[cfg(test)]
     join_startup_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
+    review_layout_fixture: StdMutex<ReviewLayoutFixture>,
+    #[cfg(test)]
     join_history_receive_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     join_history_reply_probe: StdMutex<Option<Arc<tests::HistoryReplyProbe>>>,
+    #[cfg(test)]
+    copy_reply_probe: StdMutex<Option<Arc<copy_receipts::OpenProbe>>>,
+    #[cfg(test)]
+    founder_exact_history_request: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     join_history_staging_wait: tokio::sync::Notify,
     #[cfg(test)]
@@ -66,7 +144,35 @@ pub(super) struct Registry {
     #[cfg(test)]
     join_dependency_reopen_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
+    founder_archive_probe: StdMutex<Option<Arc<tests::FounderArchiveProbe>>>,
+    #[cfg(test)]
     join_dependency_pending: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    join_dependency_table_busy: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    join_governing_start: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    join_discovery_turn_probe: StdMutex<Option<Arc<tests::DiscoveryTurnProbe>>>,
+    #[cfg(test)]
+    first_join_refusal: StdMutex<Option<Arc<tests::FirstJoinRefusalProbe>>>,
+    #[cfg(test)]
+    founder_join_capture_probe: StdMutex<Option<Arc<tests::FounderJoinCaptureProbe>>>,
+    #[cfg(test)]
+    founder_join_continuation_probe: StdMutex<Option<Arc<tests::FounderJoinContinuationProbe>>>,
+    #[cfg(test)]
+    founder_join_recovery_probe: StdMutex<Option<Arc<tests::FounderJoinRecoveryProbe>>>,
+    #[cfg(test)]
+    join_governing_apply_probe: StdMutex<Option<Arc<tests::GoverningApplyProbe>>>,
+    #[cfg(test)]
+    join_governing_pending: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    join_governing_table_busy: StdMutex<Option<tokio::sync::oneshot::Sender<()>>>,
+    #[cfg(test)]
+    publication_turn_probe: StdMutex<Option<Arc<tests::PublicationTurnProbe>>>,
+    #[cfg(test)]
+    join_publication_idle_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    founder_publication_idle_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     pub(super) ui_state: ui_state::Controller,
     retirement: retirement::Coalescer,
     pub(super) preludes: Arc<retirement::Prelude>,
@@ -87,6 +193,10 @@ pub(super) struct Registry {
     found_setup_busy: StdMutex<Option<Arc<tokio::sync::Notify>>>,
     #[cfg(test)]
     founder_workers_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
+    #[cfg(test)]
+    founder_startup_probe: StdMutex<Option<Arc<tests::FounderStartupProbe>>>,
+    #[cfg(test)]
+    founder_governing_reply_probe: StdMutex<Option<Arc<tests::FounderGoverningReplyProbe>>>,
     #[cfg(test)]
     founder_ingress_ready: tokio::sync::Notify,
     #[cfg(test)]
@@ -142,12 +252,69 @@ impl Default for Registry {
                 .expect("fixed history response policy"),
         )
         .expect("fixed history response capacity");
+        let rejoin_operation = boot_lifetime::Control::new(
+            ui_budget
+                .prepare()
+                .expect("rejoin operation control payment"),
+        );
         Self {
             selected: false,
             inflight: Arc::new(Semaphore::new(1)),
+            removed_post_checks: Arc::new(Semaphore::new(1)),
+            founder_route_requests: Arc::new(Semaphore::new(1)),
+            studio_requests: Arc::new(Semaphore::new(1)),
+            pixel_visit: Default::default(),
+            file_reads: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            founder_route_edge: StdMutex::new(None),
+            #[cfg(test)]
+            share_prepare_busy: StdMutex::new(None),
+            #[cfg(test)]
+            interrupt_pixel_receipt: Default::default(),
+            #[cfg(test)]
+            studio_read_preparations: Default::default(),
+            #[cfg(test)]
+            pixel_disk_probe: StdMutex::new(None),
+            #[cfg(test)]
+            share_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            connect_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            remove_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            list_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            review_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            profile_save_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            profile_save_wakes: AtomicU64::new(0),
+            #[cfg(test)]
+            profile_receive_probe: StdMutex::new(None),
             bootstrap: Arc::new(StdMutex::new(Some(boot::Bootstrap::Fresh))),
+            retired_authorized: Arc::new(AtomicU64::new(0)),
+            retired_lock_requested: Arc::new(AtomicBool::new(true)),
+            rejoin_files: rejoin::files::Lane::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            departure: departure::Lane::default(),
+            #[cfg(any(windows, target_os = "linux"))]
+            archive: archive::Slot::default(),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            archive_before_install: StdMutex::new(None),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            archive_before_reply: StdMutex::new(None),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            departure_before_admission: StdMutex::new(None),
+            #[cfg(all(test, any(windows, target_os = "linux")))]
+            departure_after_admission: StdMutex::new(None),
+            rejoin_operation,
+            #[cfg(test)]
+            rejoin_file_edge: StdMutex::new(None),
+            #[cfg(test)]
+            rejoin_network_edge: StdMutex::new(None),
             ui_budget,
             history_budget,
+            held_review_cursor: StdMutex::new(None),
             listing: listing::Policy::default(),
             #[cfg(test)]
             listing_reply_edge: StdMutex::new(None),
@@ -160,9 +327,15 @@ impl Default for Registry {
             #[cfg(test)]
             join_startup_edge: StdMutex::new(None),
             #[cfg(test)]
+            review_layout_fixture: StdMutex::new(ReviewLayoutFixture::default()),
+            #[cfg(test)]
             join_history_receive_edge: StdMutex::new(None),
             #[cfg(test)]
             join_history_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            copy_reply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            founder_exact_history_request: StdMutex::new(None),
             #[cfg(test)]
             join_history_staging_wait: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -176,7 +349,35 @@ impl Default for Registry {
             #[cfg(test)]
             join_dependency_reopen_edge: StdMutex::new(None),
             #[cfg(test)]
+            founder_archive_probe: StdMutex::new(None),
+            #[cfg(test)]
             join_dependency_pending: StdMutex::new(None),
+            #[cfg(test)]
+            join_dependency_table_busy: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_start: StdMutex::new(None),
+            #[cfg(test)]
+            join_discovery_turn_probe: StdMutex::new(None),
+            #[cfg(test)]
+            first_join_refusal: StdMutex::new(None),
+            #[cfg(test)]
+            founder_join_capture_probe: StdMutex::new(None),
+            #[cfg(test)]
+            founder_join_continuation_probe: StdMutex::new(None),
+            #[cfg(test)]
+            founder_join_recovery_probe: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_apply_probe: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_pending: StdMutex::new(None),
+            #[cfg(test)]
+            join_governing_table_busy: StdMutex::new(None),
+            #[cfg(test)]
+            publication_turn_probe: StdMutex::new(None),
+            #[cfg(test)]
+            join_publication_idle_edge: StdMutex::new(None),
+            #[cfg(test)]
+            founder_publication_idle_edge: StdMutex::new(None),
             ui_state,
             retirement,
             preludes,
@@ -197,6 +398,10 @@ impl Default for Registry {
             found_setup_busy: StdMutex::new(None),
             #[cfg(test)]
             founder_workers_edge: StdMutex::new(None),
+            #[cfg(test)]
+            founder_startup_probe: StdMutex::new(None),
+            #[cfg(test)]
+            founder_governing_reply_probe: StdMutex::new(None),
             #[cfg(test)]
             founder_ingress_ready: tokio::sync::Notify::new(),
             #[cfg(test)]
@@ -231,6 +436,36 @@ impl Default for Registry {
             ticket_edge: StdMutex::new(None),
         }
     }
+}
+
+impl Registry {
+    pub(super) fn lock_retired_ui(&self) {
+        self.retired_lock_requested.store(true, Ordering::SeqCst);
+    }
+}
+
+pub(super) fn retired_ui_current(state: &AppState, generation: u64) -> bool {
+    !state
+        .native_text
+        .retired_lock_requested
+        .load(Ordering::SeqCst)
+        && state.native_text.retired_authorized.load(Ordering::SeqCst) == generation
+        && state.ui_session_generation.load(Ordering::SeqCst) == generation
+        && !state.native_text.sources.is_closing_cached()
+}
+
+fn startup_atoms(state: &AppState) -> boot::Atoms {
+    (
+        (
+            state.ui_session_generation.clone(),
+            state.ui_authorized_generation.clone(),
+            state.session_lock_requested.clone(),
+        ),
+        (
+            state.native_text.retired_authorized.clone(),
+            state.native_text.retired_lock_requested.clone(),
+        ),
+    )
 }
 
 struct Captured {
@@ -326,8 +561,23 @@ fn router<R: tauri::Runtime>(
         if enabled && invoke.message.command() == "join_server" {
             return joining::route(invoke, &spawn);
         }
+        if enabled && rejoin::handles(invoke.message.command()) {
+            return rejoin::route(invoke, &spawn);
+        }
         if enabled && invoke.message.command() == "mint_invite_fresh" {
             return invite_mint::route(invoke, &spawn);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if enabled && invoke.message.command() == departure::COMMAND {
+            return departure::route(invoke, &spawn);
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        if enabled && archive::handles(invoke.message.command()) {
+            return archive::route(invoke, &spawn);
+        }
+        if enabled && membership::handles_studio(invoke.message.command(), invoke.message.payload())
+        {
+            return membership::route(invoke, &spawn);
         }
         if enabled && membership::handles(invoke.message.command()) {
             return membership::route(invoke, &spawn);
@@ -425,8 +675,15 @@ fn router<R: tauri::Runtime>(
             let mut original_error = false;
             let mut result = match execute(&state, &captured, directory, &mut notice).await {
                 Ok(authentication) => {
-                    connected::start_current(&app, &state, captured.generation, &authentication)
+                    if !authentication.is_retired_mount_data() {
+                        connected::start_current(
+                            &app,
+                            &state,
+                            captured.generation,
+                            &authentication,
+                        )
                         .await;
+                    }
                     match state
                         .native_text
                         .listing
@@ -513,8 +770,14 @@ async fn authenticate_mounted(
         let work = {
             let guard = state.store.lock().await;
             match guard.as_ref() {
+                None if state.native_text.rejoin_files.has_loan()? => {
+                    return Err("Rejoin is still saving its work. Try again.".into());
+                }
                 None => return Ok(None),
                 Some(MountedVault::TextV2(vault)) => vault.prepare_native_authentication(credit),
+                Some(MountedVault::TextV2Retired(vault)) => {
+                    vault.prepare_native_authentication(credit)
+                }
                 Some(MountedVault::Legacy(_)) => {
                     return Err("This vault is using the existing chat backend.".into());
                 }
@@ -587,11 +850,7 @@ async fn execute(
             slot.take().ok_or("Vault startup is already running.")?
         };
         let secret = captured.secret.clone();
-        let atoms = (
-            state.ui_session_generation.clone(),
-            state.ui_authorized_generation.clone(),
-            state.session_lock_requested.clone(),
-        );
+        let atoms = startup_atoms(state);
         let budget = state.native_text.ui_budget.clone();
         let source_policy = state.native_text.sources.policy();
         let row = boot::NativeRowBudget::capture(state).await;
@@ -636,7 +895,11 @@ async fn execute(
         }
         let mut install_error = None;
         // Own a losing whole pair OUTSIDE Store/controller even on unwind.
-        let mut ready = output.plan.as_mut().unwrap().take_ready();
+        let (mut ready, mut retired) = match output.plan.as_mut().unwrap().take_ready() {
+            Some(boot::StartupReady::Active(ready)) => (Some(ready), None),
+            Some(boot::StartupReady::Retired(retired)) => (None, Some(retired)),
+            None => (None, None),
+        };
         {
             let mut store = state.store.lock().await;
             // Pair-install admission linearizes at these final checks while
@@ -656,6 +919,16 @@ async fn execute(
                     ) {
                         install_error = Some(error.to_string());
                     }
+                } else if retired.is_some() {
+                    let table = state.servers.lock().await;
+                    if let Err(error) = state.native_text.sources.install_retired(
+                        &mut store,
+                        &table,
+                        &mut retired,
+                        &captured.lifetime,
+                    ) {
+                        install_error = Some(error.to_string());
+                    }
                 }
             } else {
                 install_error = Some("Unlock was superseded. Try again.".into());
@@ -663,7 +936,10 @@ async fn execute(
         }
         // Retain an uninstalled pair in the original canonical plan. This move
         // and any destructor are outside Store/controller, including failure.
-        if let Some(ready) = ready {
+        if let Some(ready) = ready
+            .map(boot::StartupReady::Active)
+            .or_else(|| retired.map(boot::StartupReady::Retired))
+        {
             *output.plan.as_mut().unwrap() = boot::Bootstrap::Ready(ready);
         }
         {
@@ -693,19 +969,66 @@ async fn execute(
     if let Some(edge) = &state.native_text.final_edge {
         edge.wait_once().await;
     }
-    finalize_unlock_session_with_voice_checked(
-        state,
-        captured.generation,
-        false,
-        &ticket,
-        || !state.native_text.sources.is_closing_cached() && authentication.is_live_cached(),
-        Some(authentication.clone()),
-        Some(notice),
-    )
-    .await?;
+    if authentication.is_retired_mount_data() {
+        authorize_retired(state, captured.generation, &authentication).await?;
+    } else {
+        finalize_unlock_session_with_voice_checked(
+            state,
+            captured.generation,
+            false,
+            &ticket,
+            || !state.native_text.sources.is_closing_cached() && authentication.is_live_cached(),
+            Some(authentication.clone()),
+            Some(notice),
+        )
+        .await?;
+    }
     // Preserve THIS actual authenticated association through listing/reply.
     // Looking up a later canonical target could adopt a replacement mount.
     Ok(authentication)
+}
+
+async fn authorize_retired(
+    state: &AppState,
+    generation: u64,
+    authentication: &Arc<NativeTextVaultAuthenticationCheck>,
+) -> Result<(), String> {
+    state.native_text.preludes.wait_idle().await;
+    retirement::older_than(state, generation).await?;
+    let target = state.native_text.ui_state.canonical_target(authentication);
+    let _retired_target;
+    let _commit = state.ui_session_commit.lock().await;
+    let store = state.store.lock().await;
+    let current = || {
+        state.native_text.preludes.is_idle_cached()
+            && !state.native_text.sources.is_closing_cached()
+            && state.ui_session_generation.load(Ordering::SeqCst) == generation
+            && matches!(
+                store.as_ref(),
+                Some(MountedVault::TextV2Retired(vault))
+                    if vault.matches_native_authentication_cached(authentication)
+            )
+    };
+    if !current() {
+        return Err(listing::STALE.into());
+    }
+    _retired_target = state.native_text.ui_state.install_target(target);
+    // The recovery permit has a separate authorizer. General chat,
+    // preferences, media and legacy commands keep the ordinary UI fence.
+    state.session_lock_requested.store(true, Ordering::SeqCst);
+    state
+        .native_text
+        .retired_authorized
+        .store(generation, Ordering::SeqCst);
+    state
+        .native_text
+        .retired_lock_requested
+        .store(false, Ordering::SeqCst);
+    if !current() || !retired_ui_current(state, generation) {
+        state.native_text.lock_retired_ui();
+        return Err(listing::STALE.into());
+    }
+    Ok(())
 }
 
 /// Actual returned bootstrap ownership precedes its file-work End, including

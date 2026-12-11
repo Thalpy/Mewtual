@@ -33,6 +33,9 @@ pattern='fs::(write|rename|remove_file|remove_dir|remove_dir_all|copy|hard_link|
 # a hit in an initializer after a function's body is charged to that function: never to an
 # allowance, unless its text is also exactly a reviewed line of that function.
 declare -A allowed=(
+  # Read-only Windows journal pin. FILE_SHARE_DELETE permits the original writer's
+  # atomic rename; denying FILE_SHARE_WRITE keeps checked bytes immutable.
+  ['crates/catcoms-app/src/store/persistence/workspace_wiki.rs|pin|let mut opts = std::fs::OpenOptions::new();']=1
   # Private namespace7 declaration, not epoch-family mutation. Only the original startup
   # mount and cached authenticated exact catalog/index/marker/seed can reach these fixed
   # destinations. Claim -> durable old-reader fence -> complete seed -> covering outputs ->
@@ -405,7 +408,7 @@ declare -A allowed=(
   # never truncate, never adopt other content.
   ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|open_exact_write|OpenOptions::new()']=2
   ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|open_exact_write|.create_new(true)']=1
-  ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|finish_exact_write|file.sync_all().map_err(io)?;']=1
+  ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|finish_exact_write_on|file.sync_all().map_err(io)?;']=1
   # rename_fixed: WAL stage -> WAL MAIN, and head stage -> head.bin (the selector CAS), each
   # after re-verifying the source's exact bytes and the parent still selected.
   ['crates/catcoms-app/src/store/persistence/v2_member_outbox/fs.rs|rename_fixed|fs::rename(from, to).map_err(io)']=1

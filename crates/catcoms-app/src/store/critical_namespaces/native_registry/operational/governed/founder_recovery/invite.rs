@@ -14,13 +14,24 @@ impl NativeTextColdFounderSource {
         token: [u8; 32],
         lifetime_ms: u64,
         keys: &mut NativeFounderKeys,
-        runtime: (&dyn Clock, &mut impl CryptoRngCore),
+        (clock, rng, budget): (
+            &dyn Clock,
+            &mut impl CryptoRngCore,
+            crate::store::GenesisSeedBudget,
+        ),
         caller: &RequestCancellation,
     ) -> Result<NativeTextSavedInvite, AppError> {
-        self.restore_first_add(caller)?;
+        let first = self.genesis.is_some();
+        if first {
+            self.discard_unentered_first_add();
+            if self.add.is_some() {
+                return Err(AppError::ChatV2RegistryBusy);
+            }
+            self.restore_promoted_genesis_sdk(budget, caller)?;
+        } else {
+            self.restore_first_add(caller)?;
+        }
         let actor = self.actor.as_ref().ok_or_else(refused)?;
-        let sdk = self.sdk.as_mut().ok_or_else(refused)?;
-        let governed = self.governed.as_deref_mut().ok_or_else(refused)?;
         let pending = &mut self.invite;
         let (_, _route_fee) = self.work.recovered_founder_resources(32 * 1024)?;
         let saved =
@@ -35,15 +46,38 @@ impl NativeTextColdFounderSource {
                             .commitment_data(&route)
                             .map_err(|_| refused())?,
                     };
-                    pending.save(
-                        (store, &self.source, governed, sdk),
-                        (request, &route),
-                        keys,
-                        runtime,
-                        caller,
-                    )
+                    if first {
+                        RecoveredFounderInvite::save_first(
+                            (pending, store, &self.source),
+                            (
+                                self.genesis.as_deref_mut().ok_or_else(refused)?,
+                                self.genesis_sdk.as_deref_mut().ok_or_else(refused)?,
+                            ),
+                            (request, &route),
+                            keys,
+                            (clock, rng),
+                            caller,
+                        )
+                    } else {
+                        pending.save(
+                            (
+                                store,
+                                &self.source,
+                                self.governed.as_deref_mut().ok_or_else(refused)?,
+                                self.sdk.as_mut().ok_or_else(refused)?,
+                            ),
+                            (request, &route),
+                            keys,
+                            (clock, rng),
+                            caller,
+                        )
+                    }
                 })?;
-        self.restore_first_add(caller)?;
+        if first {
+            self.prove_promoted_genesis(caller)?;
+        } else {
+            self.restore_first_add(caller)?;
+        }
         Ok(saved)
     }
 

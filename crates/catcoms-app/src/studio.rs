@@ -309,7 +309,7 @@ fn initial_header(target: StudioTarget, title: &str) -> Result<Vec<u8>, AppError
             .map_err(invalid),
     }
 }
-fn domain(target: StudioTarget, nonce: [u8; 16], body: Vec<u8>) -> DomainOp {
+pub(crate) fn domain(target: StudioTarget, nonce: [u8; 16], body: Vec<u8>) -> DomainOp {
     let (doc_type, key) = match target {
         StudioTarget::Index { channel } => (catcoms_wire::DocType::StudioIndex, channel),
         StudioTarget::Flipnote { object, .. } | StudioTarget::Score { object, .. } => {
@@ -871,6 +871,228 @@ impl<T: MeshTransport, R: CryptoRngCore> Server<T, R> {
             packets,
             observed,
         })
+    }
+}
+/// Runs only after the desktop releases its chat turn for the P1 inventory. Exact
+/// object/index envelopes make a lost create acknowledgement safely retryable.
+pub(crate) fn native_document(
+    store: &mut ServerStore,
+    server: u64,
+    request: &StudioRequest,
+    inventory: Option<&crate::store::EpochStorageInventory>,
+    access: &mut catcoms_sync::workspace_wiki::studio::StudioAccess<'_>,
+    now: u64,
+    media_held: bool,
+) -> Result<Option<StudioView>, AppError> {
+    request.validate()?;
+    let target = request.target();
+    let load = |store: &ServerStore,
+                access: &catcoms_sync::workspace_wiki::studio::StudioAccess<'_>,
+                target| {
+        store.load_studio_epoch_for(server, access.group(), target, |bytes| {
+            Ok(access.restore(target, Some(bytes))?)
+        })
+    };
+    let mut written = None;
+    if request.changes_state() {
+        let inv = inventory.ok_or_else(|| invalid("Studio inventory unavailable"))?;
+        let mut budget =
+            store.studio_storage_budget_for_group(server, access.group(), inv, true)?;
+        let mut index_epoch = None;
+        if let StudioRequest::Create {
+            channel,
+            object,
+            nonce,
+            title,
+            ts,
+        }
+        | StudioRequest::CreateScore {
+            channel,
+            object,
+            nonce,
+            title,
+            ts,
+        } = request
+        {
+            let initial = domain(target, *nonce, initial_header(target, title)?);
+            if let Some(held) = load(store, access, target)? {
+                if !held.contains_exact_operation(access.device_id(), &initial)? {
+                    return Err(invalid("object already exists"));
+                }
+            }
+            let index = StudioTarget::Index { channel: *channel };
+            if let Some(held) = load(store, access, index)? {
+                index_epoch = Some(held.doc_id());
+                let StudioProjection::Index(p) = held.projection()? else {
+                    return Err(invalid("invalid Studio index"));
+                };
+                if p.objects.contains_key(object)
+                    || p.overflow.contains_key(object)
+                    || p.deleted_objects.contains_key(object)
+                    || p.tombstones.contains_key(object)
+                {
+                    let row = IndexOp::PutObject {
+                        object: *object,
+                        kind: creation_kind(target)?,
+                        title: title.clone(),
+                        created_by: access.device_id(),
+                        ts: *ts,
+                        expiry: StudioExpiry::Unrecorded,
+                    }
+                    .encode()
+                    .map_err(invalid)?;
+                    if !held
+                        .contains_exact_operation(access.device_id(), &domain(index, *nonce, row))?
+                    {
+                        return Err(invalid("object already indexed"));
+                    }
+                }
+            }
+        }
+        // Only retained, authenticated creative content may be newly referenced from
+        // a signed frame or export. An exact signed replay is allowed after lost media.
+        if let StudioRequest::Apply {
+            target: StudioTarget::Flipnote { .. },
+            epoch_id,
+            nonce,
+            body,
+        } = request
+        {
+            let exact = load(store, access, target)?.is_some_and(|held| {
+                held.doc_id() == *epoch_id
+                    && held
+                        .contains_exact_operation(
+                            access.device_id(),
+                            &domain(target, *nonce, body.clone()),
+                        )
+                        .unwrap_or(false)
+            });
+            if !exact {
+                match FlipnoteOp::decode(body).map_err(invalid)? {
+                    FlipnoteOp::InsertFrame { .. }
+                    | FlipnoteOp::ReplaceFrame { .. }
+                    | FlipnoteOp::SetExport { .. }
+                        if !media_held =>
+                    {
+                        return Err(invalid("publish the Studio media before referencing it"))
+                    }
+                    FlipnoteOp::SetHeader(FlipnoteHeader::Score(Some(object))) => {
+                        let score = StudioTarget::Score {
+                            channel: target.channel(),
+                            object,
+                        };
+                        if load(store, access, score)?.is_none() {
+                            return Err(invalid("linked Score is not installed"));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let actor = access.device_id();
+        let mut apply = |target, epoch, nonce, body| {
+            store.edit_native_studio_epoch(
+                server,
+                access,
+                target,
+                epoch,
+                domain(target, nonce, body),
+                now,
+                &mut budget,
+            )
+        };
+        match request {
+            StudioRequest::Read { .. } => unreachable!(),
+            StudioRequest::Apply {
+                target,
+                epoch_id,
+                nonce,
+                body,
+            } => written = Some(apply(*target, *epoch_id, *nonce, body.clone())?),
+            StudioRequest::ApplyBatch {
+                target,
+                epoch_id,
+                operations,
+            } => {
+                for (i, op) in operations.iter().enumerate() {
+                    let state =
+                        apply(*target, *epoch_id, op.nonce, op.body.clone()).map_err(|e| {
+                            invalid(format!(
+                                "batched Apply item {} of {} was refused ({e})",
+                                i + 1,
+                                operations.len()
+                            ))
+                        })?;
+                    if i + 1 == operations.len() {
+                        written = Some(state);
+                    }
+                }
+            }
+            StudioRequest::Create {
+                channel,
+                object,
+                nonce,
+                title,
+                ts,
+            }
+            | StudioRequest::CreateScore {
+                channel,
+                object,
+                nonce,
+                title,
+                ts,
+            } => {
+                apply(
+                    target,
+                    epoch_zero_id(catcoms_wire::DocType::StudioObject, object),
+                    *nonce,
+                    initial_header(target, title)?,
+                )?;
+                let put = IndexOp::PutObject {
+                    object: *object,
+                    kind: creation_kind(target)?,
+                    title: title.clone(),
+                    created_by: actor,
+                    ts: *ts,
+                    expiry: StudioExpiry::Unrecorded,
+                }
+                .encode()
+                .map_err(invalid)?;
+                apply(
+                    StudioTarget::Index { channel: *channel },
+                    index_epoch.unwrap_or_else(|| {
+                        epoch_zero_id(catcoms_wire::DocType::StudioIndex, channel)
+                    }),
+                    *nonce,
+                    put,
+                )?;
+            }
+        }
+    }
+    // Apply already returns the exact signed state after its durable write or
+    // duplicate flush. Reopening and replaying it again adds a full document
+    // load to every Save. Create also writes the Index, so reread its object.
+    let state = match written {
+        Some(state) => Some(state),
+        None => load(store, access, target)?,
+    };
+    if let Some(state) = state {
+        Ok(Some(StudioView {
+            epoch_id: state.doc_id(),
+            epoch: state.epoch(),
+            phase: state.phase(),
+            projection: state.projection()?,
+        }))
+    } else if matches!(target, StudioTarget::Index { .. }) {
+        let unit = access.restore(target, None)?;
+        Ok(Some(StudioView {
+            epoch_id: unit.doc_id(),
+            epoch: 0,
+            phase: EpochPhase::Open,
+            projection: unit.projection().map_err(invalid)?,
+        }))
+    } else {
+        Ok(None)
     }
 }
 fn invalid(error: impl std::fmt::Display) -> AppError {

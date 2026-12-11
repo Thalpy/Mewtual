@@ -35,19 +35,12 @@ async fn studio_actor_join_born_owner_starts_fresh_and_receiver_preserves_the_ol
     newcomer(true, true, true).await;
 }
 
-fn newcomer(
-    closing: bool,
-    require_preview: bool,
-    supersede: bool,
-) -> impl std::future::Future<Output = ()> {
-    // Every legacy variant keeps several real peers, actors and retained previews across
-    // phases. Box that one original scenario before a registered test embeds its future.
-    // The body remains lazy and its transfer/shutdown/reopen ordering stays unchanged.
-    Box::pin(run_newcomer(closing, require_preview, supersede))
+async fn newcomer(closing: bool, require_preview: bool, supersede: bool) {
+    let pair = prepare_legacy_pair().await;
+    Box::pin(run_newcomer(pair, closing, require_preview, supersede)).await;
 }
 
-async fn run_newcomer(closing: bool, require_preview: bool, supersede: bool) {
-    let mut p = Box::pin(Pair::new_legacy()).await;
+async fn run_newcomer(mut p: Box<Pair>, closing: bool, require_preview: bool, supersede: bool) {
     assert_eq!(p.alice.group_mode(), crate::GroupMode::LegacyUnverified);
     assert_eq!(p.bob.group_mode(), crate::GroupMode::LegacyUnverified);
     let logical = target().document(&p.bob.group_id()).unwrap();
@@ -153,7 +146,7 @@ async fn run_newcomer(closing: bool, require_preview: bool, supersede: bool) {
         alice,
         bob,
         ..
-    } = p;
+    } = *p;
     drop(alice);
     drop(bob);
     drop(b_store);

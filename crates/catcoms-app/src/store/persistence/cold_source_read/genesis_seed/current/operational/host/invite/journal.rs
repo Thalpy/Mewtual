@@ -273,7 +273,7 @@ impl InviteIntentJournal {
         guard: &crate::store::persistence::v2_text::ColdInviteParent<'_>,
     ) -> Result<(), AppError> {
         let (parent, base) = guard.context_data();
-        if self.parent != Some(parent) {
+        if self.parent != parent {
             return Err(refused());
         }
         self.bind_selected(

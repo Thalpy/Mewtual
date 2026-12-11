@@ -1,3 +1,4 @@
+import type { StudioShareRead } from "./pixa-media.ts";
 import type { JamPatch } from "./jam-contract.ts";
 import { JAM_PATCH_FILE_MAX_BYTES } from "./jam-contract.ts";
 import { decodeJamPatchBase64, jamPatchFileName, parseJamPatchJson } from "./jam-patch.ts";
@@ -27,12 +28,13 @@ export class StudioSharedPatches {
   private sequence = 0;
   private active = true;
   private readonly invoke: Invoke;
+  private readonly readFile?: StudioShareRead;
   private readonly nonce: string;
   private readonly changed: (values: ReadonlyMap<string, { name: string; patch: JamPatch }>) => void;
   private readonly allowed: (server: number, file: SharedPatchCandidate, scope: string | null) => boolean;
   constructor(invoke: Invoke, nonce: string, changed: (values: ReadonlyMap<string, { name: string; patch: JamPatch }>) => void,
-    allowed: (server: number, file: SharedPatchCandidate, scope: string | null) => boolean = () => true) {
-    this.invoke = invoke; this.nonce = nonce; this.changed = changed;
+    allowed: (server: number, file: SharedPatchCandidate, scope: string | null) => boolean = () => true, readFile?: StudioShareRead) {
+    this.invoke = invoke; this.nonce = nonce; this.readFile = readFile; this.changed = changed;
     this.allowed = allowed;
   }
 
@@ -94,7 +96,7 @@ export class StudioSharedPatches {
           try { await this.invoke("begin_inline_download", { cancellation: read.cancellation }); read.registered = true; }
           finally { ready(); }
           if (!currentFile()) return;
-          const base64 = await this.invoke<string>("download_file", { server, cid: file.cid, cancellation: read.cancellation, maxBytes: JAM_PATCH_FILE_MAX_BYTES });
+          const base64 = await (this.readFile?.(server, file.cid, JAM_PATCH_FILE_MAX_BYTES, read.cancellation, currentFile) ?? this.invoke<string>("download_file", { server, cid: file.cid, cancellation: read.cancellation, maxBytes: JAM_PATCH_FILE_MAX_BYTES }));
           if (!currentFile()) return;
           const text = decodeJamPatchBase64(base64), checked = text === null ? null : parseJamPatchJson(text);
           if (checked?.ok) {

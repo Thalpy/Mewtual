@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { JAM_DOCUMENT_HELD_MAX, JAM_DRUM_DIGESTS_GLOBAL, JAM_DRUM_DIGESTS_PER_LANE, JAM_DRUM_PENDING_GLOBAL, JAM_DRUM_PENDING_PER_SOURCE, JAM_HELD_PER_PEER, JAM_LEGACY_SESSION_NONCE, JAM_REMOTE_HOLD_MAX_MS, JAM_SESSION_NONCE_HEX_CHARS, JAM_VOICE_DECLICK_SECONDS, JAM_VOICES_GLOBAL, type JamPatch, type JamTake } from "./jam-contract.ts";
+import { JAM_VOICE_PEAK_GAIN, JAM_FILTER_ENV_MAX_OCTAVES, JAM_DOCUMENT_HELD_MAX, JAM_DRUM_DIGESTS_GLOBAL, JAM_DRUM_DIGESTS_PER_LANE, JAM_DRUM_PENDING_GLOBAL, JAM_DRUM_PENDING_PER_SOURCE, JAM_HELD_PER_PEER, JAM_LEGACY_SESSION_NONCE, JAM_REMOTE_HOLD_MAX_MS, JAM_SESSION_NONCE_HEX_CHARS, JAM_VOICE_DECLICK_SECONDS, JAM_VOICES_GLOBAL, type JamPatch, type JamTake } from "./jam-contract.ts";
 import { drumSeed, JamEngine, type JamDrumSeedInput, type JamPlaybackPatchSet } from "./jam-engine.ts";
 import { StudioAudioSession } from "./studio-audio.ts";
 import { jamPatchId } from "./jam-patch.ts";
@@ -11,9 +11,14 @@ import { JamFrameDecoder } from "./jam-wire.ts";
 class FakeParam {
   value = 0;
   events: [string, number, number][] = [];
-  setValueAtTime(value: number, time: number) { this.value = value; this.events.push(["set", value, time]); }
-  linearRampToValueAtTime(value: number, time: number) { this.value = value; this.events.push(["linear", value, time]); }
-  exponentialRampToValueAtTime(value: number, time: number) { this.value = value; this.events.push(["exponential", value, time]); }
+  // Native Web Audio refuses negative automation times, including on a freshly resumed context.
+  private schedule(kind: string, value: number, time: number) {
+    if (!Number.isFinite(time) || time < 0) throw new RangeError("invalid AudioParam time");
+    this.value = value; this.events.push([kind, value, time]);
+  }
+  setValueAtTime(value: number, time: number) { this.schedule("set", value, time); }
+  linearRampToValueAtTime(value: number, time: number) { this.schedule("linear", value, time); }
+  exponentialRampToValueAtTime(value: number, time: number) { this.schedule("exponential", value, time); }
   cancelScheduledValues(time: number) { this.events.push(["cancel", this.value, time]); }
   cancelAndHoldAtTime(time: number) { this.events.push(["hold", this.value, time]); }
 }
@@ -280,6 +285,25 @@ test("short authored hold ends inside attack without jumping to the sustain shel
   assert.ok(ending);
   assert.ok(Math.abs(ending[1] - 0.11 * 0.01 / 0.85) < 1e-12);
   assert.ok(!output.gain.events.some(([kind, , time]) => kind === "linear" && time === 0.85));
+});
+
+test("building a pitched voice cannot extend its authored audio-clock deadline", async () => {
+  const { fake, engine } = contextAndEngine();
+  const take = archiveTake();
+  take.events[1].ms = 10;
+  take.patches[0].e.r = 100;
+  const capability = await engine.prepareArchivalPlayback(take, undefined);
+  assert.ok(capability);
+  const before = fake.sources.length;
+  const createOscillator = fake.createOscillator.bind(fake);
+  fake.createOscillator = () => { fake.currentTime += 0.003; return createOscillator(); };
+  assert.ok((await engine.playArchivalEvent(capability, 0)).ok);
+  const sources = fake.sources.slice(before);
+  assert.ok(sources.length > 0 && fake.currentTime > 0.010);
+  for (const source of sources) {
+    assert.equal(source.starts[0], 0);
+    assert.ok(Math.abs(source.stops[0] - 0.115) < 1e-10, "10 ms hold + 100 ms release + 5 ms cleanup");
+  }
 });
 
 test("SFX shares the score performer's held-note allowance rather than adding another sixteen", async () => {
@@ -1387,10 +1411,6 @@ test("room construction failure stops the already-started chorus source and disc
 });
 
 test("a voice a seek revives starts part-way through its envelope, not at the start of its attack", async () => {
-  // Take playback joined mid-track has to open voices for notes whose attack already happened. The
-  // envelope automation is scheduled from a back-dated origin so the AudioParam timeline evaluates
-  // to the level the voice has reached; scheduling it from now would re-attack a note that has been
-  // sounding for seconds, which is a different (and louder) sound than the take contains.
   const { fake, engine } = contextAndEngine();
   fake.currentTime = 40;
   const alice = engine.openSource("alice");
@@ -1403,19 +1423,14 @@ test("a voice a seek revives starts part-way through its envelope, not at the st
     true,
   );
   const voiceGains = fake.nodes.filter((node) => node instanceof FakeGain).slice(gainsBefore) as FakeGain[];
-  const starts = voiceGains.flatMap((g) => g.gain.events.filter(([kind, value]) => kind === "set" && value === 0));
-  assert.ok(starts.length > 0, "the voice still has an envelope origin");
-  assert.ok(starts.every(([, , time]) => time === 37),
-    "three seconds of a four-second attack are already behind the seek point");
-  // Attack plus decay is five seconds, so a three-second-old note is still climbing: its peak is
-  // scheduled ahead of now and the ramp is what carries it there.
+  const starts = voiceGains.flatMap(g => g.gain.events.filter(([kind, value]) =>
+    kind === "set" && Math.abs(value - JAM_VOICE_PEAK_GAIN * 0.75) < 1e-12));
+  assert.ok(starts.some(([, , time]) => time === 40), "the note begins three quarters of the way through the attack");
   const peaks = voiceGains.flatMap((g) => g.gain.events.filter(([kind, , time]) => kind === "linear" && time === 41));
   assert.ok(peaks.length > 0, "the rest of the attack is still to come");
 });
 
 test("a revived voice older than its own envelope is clamped to the sustain shelf", async () => {
-  // Past attack plus decay every envelope holds at sustain, so backdating further is audibly
-  // identical and only pushes automation further into the past. The clamp keeps it near the now.
   const { fake, engine } = contextAndEngine();
   fake.currentTime = 100;
   const alice = engine.openSource("alice");
@@ -1428,10 +1443,31 @@ test("a revived voice older than its own envelope is clamped to the sustain shel
     true,
   );
   const voiceGains = fake.nodes.filter((node) => node instanceof FakeGain).slice(gainsBefore) as FakeGain[];
-  const starts = voiceGains.flatMap((g) => g.gain.events.filter(([kind, value]) => kind === "set" && value === 0));
-  assert.ok(starts.length > 0);
-  assert.ok(starts.every(([, , time]) => Math.abs(time - 99.95) < 1e-9),
-    "an eight-minute-old note backdates by its own fifty-millisecond envelope, not by eight minutes");
+  const output = voiceGains.find(g => g.gain.events.some(([kind, value, time]) =>
+    kind === "set" && Math.abs(value - JAM_VOICE_PEAK_GAIN * 0.8) < 1e-12 && time === 100));
+  assert.ok(output, "an eight-minute-old note starts on its sustain shelf now");
+  assert.ok(!output.gain.events.some(([kind, value]) => kind === "linear" && value > 0), "its attack never replays");
+});
+
+test("a cold audio clock resumes a delayed first note at its current gain and filter cutoff", async () => {
+  for (const [ageMs, level, sweep] of [[5, 0.5, 0.5], [20, 0.75, 0.5], [40, 0.5, 0]]) {
+    const { fake, engine } = contextAndEngine();
+    const take = archiveTake();
+    take.patches[0].e = { a: 10, d: 20, s: 50, r: 100 };
+    const capability = await engine.prepareArchivalPlayback(take, undefined);
+    assert.ok(capability);
+    const before = fake.nodes.length;
+    assert.ok((await engine.playArchivalEvent(capability, 0, ageMs)).ok, "first audio tick at time zero");
+    const nodes = fake.nodes.slice(before);
+    const output = nodes.find(n => n instanceof FakeGain && n.gain.events.some(([kind, value, time]) =>
+      kind === "set" && time === 0 && Math.abs(value - JAM_VOICE_PEAK_GAIN * level) < 1e-12));
+    assert.ok(output, "the initial level matches the elapsed attack, decay or sustain");
+    const filter = nodes.find(n => n instanceof FakeFilter);
+    assert.ok(filter instanceof FakeFilter);
+    const expected = patch.f.c * 2 ** (patch.f.e / 100 * JAM_FILTER_ENV_MAX_OCTAVES * sweep);
+    assert.ok(Math.abs(filter.frequency.events[0][1] - expected) < 1e-9);
+    assert.equal(filter.frequency.events[0][2], 0);
+  }
 });
 
 test("live playing carries no age, and a nonsense age is refused rather than rendered", () => {

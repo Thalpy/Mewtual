@@ -5,8 +5,8 @@ use catcoms_app::store::{
     ArchiveBootstrapCatalogPolicy, CanonicalFilenameInventoryPolicy, CriticalCatalogReadPool,
     NativeIndexPolicy, NativeIndexStore, NativeIndexUpgrade, NativeRegistryInstallation,
     NativeRegistryPolicy, NativeRegistryStore, NativeTextGovernanceUpgrade,
-    NativeTextJoinedStorage, NativeTextJoinedVaultUpgrade, NativeTextVaultUpgrade,
-    V2CurrentLayoutPolicy, V2MemberOutboxPolicy,
+    NativeTextJoinedRecovery, NativeTextJoinedStorage, NativeTextJoinedVaultUpgrade,
+    NativeTextVaultUpgrade, V2CurrentLayoutPolicy, V2MemberOutboxPolicy,
 };
 
 pub(super) enum Bootstrap {
@@ -19,22 +19,34 @@ pub(super) enum Bootstrap {
     Upgrading3(Box<NativeTextVaultUpgrade>),
     Governing(Box<NativeTextGovernanceUpgrade>),
     Joining(Box<NativeTextJoinedVaultUpgrade>),
-    Ready(super::sources::ReadyBundle),
+    Ready(StartupReady),
     Mounted,
     /// This process lost its original warm continuation during preparation.
     Failed,
 }
 
-type Atoms = (Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>);
+pub(super) enum StartupReady {
+    Active(super::sources::ReadyBundle),
+    Retired(super::sources::ReadyRetired),
+}
+
+pub(super) type Atoms = (
+    (Arc<AtomicU64>, Arc<AtomicU64>, Arc<AtomicBool>),
+    (Arc<AtomicU64>, Arc<AtomicBool>),
+);
 pub(super) struct NativeRowBudget {
     budget: NativeUiInvocationBudget,
     instance: u64,
+    #[cfg(test)]
+    review_layout_fixture: ReviewLayoutFixture,
 }
 impl NativeRowBudget {
     pub(super) async fn capture(state: &AppState) -> Self {
         Self {
             budget: state.servers.lock().await.native_budget(),
             instance: state.next_server_instance.fetch_add(1, Ordering::Relaxed),
+            #[cfg(test)]
+            review_layout_fixture: *state.native_text.review_layout_fixture.lock().unwrap(),
         }
     }
 }
@@ -69,7 +81,7 @@ impl Bootstrap {
         &mut self,
         directory: &Path,
         secret: &[u8],
-        atoms: Atoms,
+        (atoms, retired_atoms): Atoms,
         budget: NativeUiInvocationBudget,
         source_policy: catcoms_app::store::NativeTextSourcePolicy,
         row: NativeRowBudget,
@@ -113,18 +125,54 @@ impl Bootstrap {
                 }
                 Self::Existing => {
                     let result = (|| {
-                        let current = current_policy().map_err(|_| FAILED)?;
                         const EXISTING: &str = "Could not unlock the existing Chat V2 vault.";
-                        let storage = NativeTextJoinedStorage::open_for_native_startup(
-                            directory, secret, &mut rng, current,
-                        )
-                        .map_err(|_| EXISTING)?;
+                        let open = |rng: &mut OsCryptoRng| {
+                            let current = current_policy().map_err(|_| FAILED)?;
+                            #[cfg(test)]
+                            if row.review_layout_fixture == ReviewLayoutFixture::LinkedRejoin {
+                                return NativeTextJoinedStorage::open_for_linked_rejoin_review(
+                                    directory, secret, rng, current,
+                                )
+                                .map_err(|_| EXISTING);
+                            }
+                            NativeTextJoinedStorage::open_for_native_startup(
+                                directory, secret, rng, current,
+                            )
+                            .map_err(|error| match error {
+                                catcoms_app::AppError::ChatV2LocalDeparture =>
+                                    "You left this conversation on this device. Its saved chat history is still here.",
+                                _ => EXISTING,
+                            })
+                        };
+                        let mut storage = open(&mut rng)?;
+                        // A founder can need two successive declarations.
+                        // A joined vault needs at most its recipient journal.
+                        for _ in 0..2 {
+                            #[cfg(test)]
+                            if row.review_layout_fixture != ReviewLayoutFixture::Normal {
+                                break;
+                            }
+                            let changed = storage
+                                .select_review_storage_before_founder_startup(&mut rng)
+                                .map_err(|_| EXISTING)?
+                                || storage
+                                    .select_review_storage_before_joined_startup(&mut rng)
+                                    .map_err(|_| EXISTING)?;
+                            if !changed {
+                                break;
+                            }
+                            // The write used the original exclusive vault
+                            // mount. Transfer no source when replacing it.
+                            drop(storage);
+                            storage = open(&mut rng)?;
+                        }
                         match storage.row_count_data().map_err(|_| EXISTING)? {
                             0 => {
                                 let vault = storage
                                     .into_native_vault_without_registered_row(atoms, budget)
                                     .map_err(|_| EXISTING)?;
                                 super::sources::ReadyBundle::new(vault, &source_policy)
+                                    .map(StartupReady::Active)
                             }
                             1 => {
                                 let (_owner, signal) = tokio::sync::watch::channel(false);
@@ -163,21 +211,17 @@ impl Bootstrap {
                                         &display,
                                         &row.budget,
                                         row.instance,
-                                    );
-                                }
-                                let runtime = storage
-                                    .bind_recovered_native_runtime(
-                                        rng,
-                                        Box::new(SystemClock),
-                                        &negative,
                                     )
-                                    .map_err(|_| EXISTING)?;
-                                let (vault, sources) = runtime
-                                    .into_recovered_native_sources(
-                                        atoms,
+                                    .map(StartupReady::Active);
+                                }
+                                let recovered = storage
+                                    .into_native_startup_membership(
+                                        (atoms, Some(retired_atoms)),
                                         budget.clone(),
                                         &source_policy,
                                         &negative,
+                                        (rng, Box::new(SystemClock)),
+                                        (OsCryptoRng, Box::new(SystemClock)),
                                     )
                                     .map_err(|error| match error {
                                         catcoms_app::AppError::ChatV2MembershipRemoved => {
@@ -185,14 +229,23 @@ impl Bootstrap {
                                         }
                                         _ => EXISTING,
                                     })?;
-                                super::sources::ReadyBundle::recovered(
-                                    vault,
-                                    sources,
-                                    secret,
-                                    &budget,
-                                    &row.budget,
-                                    row.instance,
-                                )
+                                match recovered {
+                                    NativeTextJoinedRecovery::Active(vault, sources) => {
+                                        super::sources::ReadyBundle::recovered(
+                                            vault,
+                                            sources,
+                                            secret,
+                                            &budget,
+                                            &row.budget,
+                                            row.instance,
+                                        )
+                                        .map(StartupReady::Active)
+                                    }
+                                    NativeTextJoinedRecovery::Removed(vault) => {
+                                        super::sources::ReadyRetired::new(vault, secret, &budget)
+                                            .map(StartupReady::Retired)
+                                    }
+                                }
                             }
                             _ => Err(EXISTING.into()),
                         }
@@ -302,10 +355,9 @@ impl Bootstrap {
                     }
                     match (*original).into_vault() {
                         Ok(owner) => {
-                            *self = Self::Ready(super::sources::ReadyBundle::new(
-                                owner,
-                                &source_policy,
-                            )?)
+                            *self = Self::Ready(StartupReady::Active(
+                                super::sources::ReadyBundle::new(owner, &source_policy)?,
+                            ))
                         }
                         Err(original) => {
                             #[cfg(test)]
@@ -328,7 +380,7 @@ impl Bootstrap {
         }
     }
 
-    pub(super) fn take_ready(&mut self) -> Option<super::sources::ReadyBundle> {
+    pub(super) fn take_ready(&mut self) -> Option<StartupReady> {
         match std::mem::replace(self, Self::Mounted) {
             Self::Ready(owner) => Some(owner),
             other => {

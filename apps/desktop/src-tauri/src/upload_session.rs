@@ -4,6 +4,45 @@
 use super::*;
 use tokio::sync::OwnedMutexGuard;
 
+/// A declared file reserves its complete rounded size. The reservation follows
+/// in-flight sealing and detached publication even after the token leaves the map.
+pub(super) struct Capacity {
+    slots: Arc<tokio::sync::Semaphore>,
+    chunks: Arc<tokio::sync::Semaphore>,
+}
+impl Default for Capacity {
+    fn default() -> Self {
+        Self {
+            slots: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_UPLOADS)),
+            chunks: Arc::new(tokio::sync::Semaphore::new(
+                (MAX_STAGED_UPLOAD_BYTES / CHUNK_BYTES as u64) as usize,
+            )),
+        }
+    }
+}
+pub(super) struct Reservation {
+    _slot: tokio::sync::OwnedSemaphorePermit,
+    _chunks: tokio::sync::OwnedSemaphorePermit,
+}
+impl Capacity {
+    fn reserve(&self, chunks: usize) -> Result<Arc<Reservation>, String> {
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "too many uploads are already in flight")?;
+        let chunks = self
+            .chunks
+            .clone()
+            .try_acquire_many_owned(chunks.try_into().map_err(|_| "invalid upload size")?)
+            .map_err(|_| "too much upload data is already waiting to be published")?;
+        Ok(Arc::new(Reservation {
+            _slot: slot,
+            _chunks: chunks,
+        }))
+    }
+}
+
 /// Opaque ownership transfer. Callers can inspect the original actor but cannot detach the
 /// upload from its commit guard. Consume synchronously in `spawn_publication`, before awaiting.
 pub(super) struct AdmittedUpload {
@@ -16,7 +55,7 @@ impl std::fmt::Debug for AdmittedUpload {
     }
 }
 impl AdmittedUpload {
-    pub(super) fn origin(&self) -> (ServerActor, u64) {
+    pub(super) fn origin(&self) -> (UploadBackend, u64) {
         (self.upload.actor.clone(), self.upload.instance)
     }
 }
@@ -30,56 +69,47 @@ fn current(state: &AppState, generation: u64) -> bool {
 pub(super) async fn register(
     state: &AppState,
     token: String,
-    upload: RegisteredUpload,
+    mut upload: RegisteredUpload,
     now: u64,
 ) -> Result<usize, String> {
     let _commit = require_ui_session_generation(state, upload.generation).await?;
     let servers = state.servers.lock().await;
-    if servers.legacy(&upload.server).is_none_or(|entry| {
-        entry.instance != upload.instance || !entry.actor.same_instance(&upload.actor)
-    }) {
+    if !upload
+        .actor
+        .installed(&servers, upload.server, upload.instance)
+    {
         return Err("the server changed while the upload was starting".into());
     }
     // Registry removal also needs commit. Release its guard before waiting for the map, then
     // repeat the synchronous session gate: a lock request can arrive during that map wait.
     drop(servers);
-    let (retired, result) = {
+    let retired = {
         let mut uploads = state.uploads.lock().await;
-        if !current(state, upload.generation) {
-            return Err("the UI session changed while the upload was starting".into());
-        }
-        let retired: Vec<_> = uploads
+        let keys = uploads
             .iter()
             .filter(|(key, old)| {
                 (key.0 == upload.server && old.upload_id == upload.upload_id)
                     || old.idle_since(now.saturating_sub(UPLOAD_IDLE_TIMEOUT_MS))
             })
             .map(|(key, _)| key.clone())
-            .collect();
-        let retired: Vec<_> = retired
-            .iter()
+            .collect::<Vec<_>>();
+        keys.iter()
             .filter_map(|key| uploads.remove(key))
-            .collect();
-        let staged: u64 = uploads.values().map(|up| up.staged_bytes()).sum();
-        let result = if uploads.len() >= MAX_PENDING_UPLOADS {
-            Err("too many uploads are already in flight".into())
-        } else if staged.saturating_add(upload.chunk_total as u64 * CHUNK_BYTES as u64)
-            > MAX_STAGED_UPLOAD_BYTES
-        {
-            Err("too much upload data is already waiting to be published".into())
-        } else {
-            uploads.insert((upload.server, token), upload);
-            Ok(())
-        };
-        (retired, result)
+            .collect::<Vec<_>>()
     };
     let count = retired.len();
-    // Keep commit through actual cleanup: lock must not finish while a removed reservation's
-    // chunks are still waiting for their original actor to discard them.
     for old in retired {
         discard_pending_upload(old).await;
     }
-    result.map(|()| count)
+    upload.reservation = Some(state.upload_capacity.reserve(upload.chunk_total)?);
+    let mut uploads = state.uploads.lock().await;
+    if !current(state, upload.generation)
+        || matches!(&upload.actor, UploadBackend::Native(actor) if actor.source.retired())
+    {
+        return Err("the UI session changed while the upload was starting".into());
+    }
+    uploads.insert((upload.server, token), upload);
+    Ok(count)
 }
 
 /// The original UI generation is read from native custody, never supplied by the WebView.
@@ -96,12 +126,10 @@ pub(super) async fn take(state: &AppState, key: &UploadKey) -> Result<AdmittedUp
     // publication, rather than borrow the invoke future. Preserve that helper's full gates.
     let commit = state.ui_session_commit.clone().lock_owned().await;
     let mut refusal = require_unlocked_session(state).await.err();
-    let same_actor = state
-        .servers
-        .lock()
-        .await
-        .legacy(&key.0)
-        .is_some_and(|entry| entry.instance == instance && entry.actor.same_instance(&actor));
+    let same_actor = {
+        let table = state.servers.lock().await;
+        actor.installed(&table, key.0, instance)
+    };
     let upload = state
         .uploads
         .lock()
@@ -143,11 +171,52 @@ where
 {
     tokio::spawn(async move {
         let AdmittedUpload { upload, commit } = admitted;
+        // Native publication enters its own original UI/key drain. It must be
+        // free to acquire the commit mutex while recapturing that same source.
+        let legacy_commit = matches!(upload.actor, UploadBackend::Legacy(_)).then_some(commit);
         let outcome = publish(upload).await;
-        drop(commit);
+        drop(legacy_commit);
         settled(outcome).await
     })
 }
 
 #[cfg(test)]
 mod tests;
+
+/// Called for a confirmed departure or removal. Detach and clean only tokens
+/// from the incarnation that was retired; a new registration can already exist.
+pub(super) async fn retire_native(state: &AppState, server: u64, instance: u64) {
+    let retired = {
+        let mut uploads = state.uploads.lock().await;
+        let keys = uploads
+            .iter()
+            .filter(|((id, _), up)| {
+                *id == server
+                    && up.instance == instance
+                    && matches!(up.actor, UploadBackend::Native(_))
+            })
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        keys.iter()
+            .filter_map(|key| uploads.remove(key))
+            .collect::<Vec<_>>()
+    };
+    for old in retired {
+        discard_pending_upload(old).await;
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn reserved_declared_chunks_and_detached_workers_share_one_budget() {
+    let capacity = Capacity::default();
+    let half = (MAX_STAGED_UPLOAD_BYTES / CHUNK_BYTES as u64 / 2) as usize;
+    let a = capacity.reserve(half).unwrap();
+    let b = capacity.reserve(half).unwrap();
+    let detached = a.clone();
+    drop(a);
+    assert!(capacity.reserve(1).is_err());
+    drop(detached);
+    assert!(capacity.reserve(half).is_ok());
+    drop(b);
+}

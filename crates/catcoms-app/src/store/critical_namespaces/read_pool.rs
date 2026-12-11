@@ -105,30 +105,37 @@ impl CriticalCatalogReadPool {
         &self,
         bytes: usize,
     ) -> Result<CatalogReadReservation, AppError> {
+        self.try_reserve_classified(bytes, refused)
+    }
+
+    /// Distinguish an otherwise healthy account's current pressure from an
+    /// invalid quote or unavailable account. Only the former is retryable.
+    pub(in crate::store) fn try_reserve_classified(
+        &self,
+        bytes: usize,
+        busy: impl FnOnce() -> AppError,
+    ) -> Result<CatalogReadReservation, AppError> {
         if bytes == 0 {
             return Err(refused());
         }
         let accepted = match self.inner.state.lock() {
-            Ok(mut state) => {
+            Ok(mut state) if !state.unavailable && bytes <= state.capacity => {
                 let used = state
                     .used
                     .checked_add(bytes)
-                    .filter(|used| !state.unavailable && *used <= state.capacity);
+                    .filter(|used| *used <= state.capacity);
                 if let Some(used) = used {
                     state.used = used;
-                    true
+                    Ok(())
                 } else {
-                    false
+                    Err(true)
                 }
             }
-            Err(error) => {
-                drop(error);
-                false
-            }
+            _ => Err(false),
         };
         // Even the diagnostic String allocation occurs OUTSIDE the account lock.
-        if !accepted {
-            return Err(refused());
+        if let Err(pressure) = accepted {
+            return Err(if pressure { busy() } else { refused() });
         }
         // No fee may be dropped while this mutex is held. Construct it AFTER unlocking; it
         // retains a strong reference, so closing a Store/caller cannot discard its account.
@@ -149,7 +156,33 @@ pub(in crate::store) struct CatalogReadReservation {
     #[cfg(test)]
     drop_notice: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
+// The transport keeps this exact debit through reply installation. Debugging a
+// transport keepalive must never take the catalog account lock.
+impl std::fmt::Debug for CatalogReadReservation {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CatalogReadReservation")
+            .field("bytes", &self.bytes)
+            .finish_non_exhaustive()
+    }
+}
 impl CatalogReadReservation {
+    /// Transfer a smaller part of this exact debit to a continuation. The
+    /// retained bytes never become available to another competing reader.
+    pub(in crate::store) fn retain_bytes(mut self, bytes: usize) -> Result<Self, AppError> {
+        if bytes == 0 || bytes > self.bytes {
+            return Err(refused());
+        }
+        {
+            let mut state = self.original.state.lock().map_err(|_| refused())?;
+            if state.unavailable || state.used < self.bytes {
+                return Err(refused());
+            }
+            state.used -= self.bytes - bytes;
+            self.bytes = bytes;
+        }
+        Ok(self)
+    }
+
     pub(in crate::store) fn reserve_more(&self, bytes: usize) -> Result<Self, AppError> {
         CriticalCatalogReadPool {
             inner: self.original.clone(),

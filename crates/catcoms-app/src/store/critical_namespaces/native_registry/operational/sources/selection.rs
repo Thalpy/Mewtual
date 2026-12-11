@@ -4,6 +4,8 @@
 use super::*;
 use std::sync::Weak;
 
+pub(super) type FounderDiscoveryListener = (catcoms_net::NativeChatDiscovery, ([u8; 38], u16));
+
 /// Association issued only by the actual retained, durably activated runtime.
 /// Clone copies a paid metadata handle; native must separately bound/fund its
 /// invocation wrappers. Selection alone authorizes no SDK, read, sign or save.
@@ -19,8 +21,10 @@ pub(super) struct Selection<T: MeshTransport, R: CryptoRngCore> {
     pub(super) request: [u8; 32],
     pub(super) join_ingress: Option<catcoms_net::NativeChatJoinIngress>,
     pub(super) governing_ingress: Option<catcoms_net::NativeChatJoinIngress>,
+    pub(super) workspace_ingress: Option<catcoms_net::NativeWorkspaceIngress>,
     pub(super) member_ingress: Option<catcoms_net::NativeChatMemberIngress>,
     pub(super) dependency_lane: Option<catcoms_net::NativeChatMemberDependencies>,
+    pub(super) member_discovery: Option<FounderDiscoveryListener>,
     pub(super) source_close: catcoms_rt::NativeChatSourceClose,
     pub(super) recovered_founder: bool,
     // LAST: actual weak RuntimeCell allocation and all copied metadata must
@@ -64,6 +68,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
                     .network
                     .as_ref()
                     .and_then(|network| network.governing_ingress.clone()),
+                workspace_ingress: body
+                    .network
+                    .as_ref()
+                    .and_then(|network| network.workspace_ingress.clone()),
                 member_ingress: body
                     .network
                     .as_ref()
@@ -72,6 +80,10 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
                     .network
                     .as_ref()
                     .and_then(|network| network.dependency_lane.clone()),
+                member_discovery: body
+                    .network
+                    .as_ref()
+                    .and_then(|network| network.member_discovery.clone()),
                 source_close: body.source_close.clone(),
                 recovered_founder: false,
                 _metadata: body._metadata.clone(),
@@ -91,6 +103,76 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextRuntimeSelection<T, R> {
     /// The original creation invocation identifies the same desktop context after restart.
     pub fn context_data(&self) -> [u8; 32] {
         self.original.invocation
+    }
+
+    /// Cheap refusal for a poll at the same tip of this idle warm founder.
+    /// A mismatch or unavailable observation must use the checked response
+    /// path. The in-memory proof comparison can only omit a reply.
+    pub fn is_at_cached_governing_tip(&self, proto: catcoms_rt::ProtocolId, wire: &[u8]) -> bool {
+        use crate::store::critical_namespaces::native_registry::operational::governed::JOIN_PROTOCOL;
+        use catcoms_rt::{CHAT_V2_GOVERNING_KIND, CHAT_V2_GOVERNING_REQUEST_MAX_BYTES};
+
+        if proto != JOIN_PROTOCOL
+            || wire.len() > CHAT_V2_GOVERNING_REQUEST_MAX_BYTES
+            || !self.governing_observation_is_live()
+        {
+            return false;
+        }
+        let Some(payload) = wire.strip_prefix(&[CHAT_V2_GOVERNING_KIND]) else {
+            return false;
+        };
+        let Ok(request) = catcoms_sync::V2MemberAddRequestData::decode(payload) else {
+            return false;
+        };
+        self.observe_idle_warm(|driver| driver.is_at_cached_governing_tip(&request))
+    }
+
+    /// Use only after admitting the original row turn, for an operation that
+    /// needs an installed Head. Work at ingress could still be answered after
+    /// a concurrent Add installs.
+    pub(super) fn lacks_installed_governing_head(&self) -> bool {
+        !self.original.recovered_founder
+            && self.observe_idle_warm(|driver| driver.lacks_installed_governing_head())
+    }
+
+    /// Only the original warm host knows whether it ever admitted a save.
+    /// Observe it under the admitted row turn, after any earlier save.
+    pub(super) fn founder_publication_is_idle(&self) -> bool {
+        !self.original.recovered_founder
+            && self.observe_idle_warm(|driver| driver.founder_publication_is_idle())
+    }
+
+    /// A recovered founder may have durable holder approvals from an earlier
+    /// native session. Outgoing requests still use the current holder proof.
+    pub fn is_recovered_founder_data(&self) -> bool {
+        self.original.recovered_founder
+    }
+
+    fn observe_idle_warm(
+        &self,
+        inspect: impl FnOnce(&crate::store::PreparedFreshV2TextFounder<T, R>) -> bool,
+    ) -> bool {
+        if !self.governing_observation_is_live() {
+            return false;
+        }
+        let Some(runtime) = self.original.runtime.upgrade() else {
+            return false;
+        };
+        let Ok(slot) = runtime.state.try_lock() else {
+            return false;
+        };
+        if slot.running || slot.retiring || slot.poisoned || slot.interrupted {
+            return false;
+        }
+        slot.body
+            .as_ref()
+            .and_then(|body| body.driver.as_ref())
+            .is_some_and(inspect)
+            && self.governing_observation_is_live()
+    }
+
+    fn governing_observation_is_live(&self) -> bool {
+        self.original.scope.is_open() && self.original.source_close.is_open()
     }
 
     /// Check whether a frozen retry names the original invocation and settings.

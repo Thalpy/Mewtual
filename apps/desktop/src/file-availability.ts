@@ -32,9 +32,10 @@ export function keptTransferRows(view: KeptFiles): KeptTransfer[] {
   return view.transfers.filter(copy => !completed.has(copy.cid));
 }
 
-export function fileAvailability(held: number, total: number, hasPeers: boolean) {
+export function fileAvailability(held: number, total: number, hasPeers: boolean | null) {
   if (total > 0 && held >= total) return { cls: "local", icon: "●", label: "Cached here" };
   if (held > 0) return { cls: "partial", icon: "◐", label: `Partial ${held}/${total}` };
+  if (hasPeers === null) return { cls: "remote", icon: "?", label: "Not cached here" };
   if (hasPeers) return { cls: "remote", icon: "○", label: "Remote copy unconfirmed" };
   return { cls: "offline", icon: "○", label: "No connected provider" };
 }

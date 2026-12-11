@@ -4,6 +4,7 @@ import test from "node:test";
 import ts from "typescript";
 import { NativeVaultLockCoordinator } from "./window-close.ts";
 import {decodeRestoredChatSession} from "./native-text-session.ts";
+import { openNativeDepartedArchive } from "./native-text-history.ts";
 
 const source = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
 function production(start: string, end: string) {
@@ -25,10 +26,14 @@ function entry(initialNativeGeneration = 6n) {
   const closeEnd = source.indexOf("      // Capture is a native setting,", closeStart);
   assert.ok(closeStart >= 0 && closeEnd > closeStart);
   const close = ts.transpile("[" + source.slice(closeStart, closeEnd) + "];", { target: ts.ScriptTarget.ES2022 });
-  return new Function("NativeVaultLockCoordinator", "rows", "initialNativeGeneration", "decodeRestoredChatSession", `
+  return new Function("NativeVaultLockCoordinator", "rows", "initialNativeGeneration", "decodeRestoredChatSession", "openNativeDepartedArchive", `
     let locked = true, unlocking = false, unlockAttempt = 0, windowCloseInFlight = false;
+    let departedArchiveOffered = false, departedArchive = null;
     let uiStateLoadGeneration = 0, uiStateReady = false, vaultExists = true, error = "",uiSessionRetired=false;
-    let chatBackend=null,startTab="join",nativeOriginals=[],nativeCursor=null,nativeHistoryLoading=false,nativeHistoryLoaded=false,nativeHistoryError=null,nativeHistoryRevision=0,nativeRetryGeneration=null;
+    let chatBackend=null,nativeRejoinRequired=false,startTab="join",nativeOriginals=[],nativeCursor=null,nativeHistoryLoading=false,nativeHistoryLoaded=false,nativeHistoryError=null,nativeHistoryRevision=0,nativeRetryGeneration=null;
+    let rejoinInvite="",rejoinHost="",rejoinNotice="",rejoinBusy=false,rejoinRestart=false;
+    // This fixture mounts the vault gate without the invite form.
+    const clearJoinForm = () => {};
     const studioExit={begin:()=>({current:()=>true})};
     let passphrase = "first secret", revealPassphrase = true, unlockMethod = "sigil";
     let sigilStrokes = [1], sigilDrawing = [2], sigilColors = [], sigilEmojis = [3], sigilWord = "private", melodySeq = [4];
@@ -38,7 +43,7 @@ function entry(initialNativeGeneration = 6n) {
     let nativeGeneration = initialNativeGeneration;
     const registerNativeLock = () => { nativeGeneration = (nativeGeneration + 1n) & ((1n << 64n) - 1n); return nativeGeneration.toString(); };
     const saveNativePending = () => { if (nativePending !== null) nativeDurable = nativePending; nativePending = null; };
-    const unlockGates = [], lockGates = [], resumeGates = [], existsGates = [], closeGates = [], unlockPromises = [];
+    const unlockGates = [], archiveGates = [], lockGates = [], resumeGates = [], existsGates = [], closeGates = [], unlockPromises = [];
     const explicit = new Map();
     const sessionStorage = { getItem: key => explicit.get(key) ?? null, setItem: (key,value) => explicit.set(key,value), removeItem: key => explicit.delete(key) };
     const unlockSecret = () => passphrase;
@@ -66,6 +71,10 @@ function entry(initialNativeGeneration = 6n) {
       events.push({ command, args });
       if (command === "resume_session") return await (resumeGates.shift()?.promise ?? Promise.resolve(null));
       if (command === "vault_exists") return await (existsGates.shift()?.promise ?? Promise.resolve(true));
+      if (command === "open_departed_chat_archive") {
+        if (args.expectedUiGeneration !== nativeGeneration.toString()) throw new Error("native generation was superseded");
+        return await (archiveGates.shift()?.promise ?? Promise.resolve({ generation: args.expectedUiGeneration, canAudit: true }));
+      }
       if (command === "close_vault_window") {
         registerNativeLock();
         if (args.uiStateJson !== null && args.uiStateJson !== undefined) nativePending = args.uiStateJson;
@@ -117,6 +126,7 @@ function entry(initialNativeGeneration = 6n) {
       close: () => closeHandler({ preventDefault() {} }),
       beginLock: snapshot => nativeVaultLock.begin(snapshot), snapshot: () => nativeVaultLock.snapshot(),
       holdUnlock: gate => unlockGates.push(gate), holdLock: gate => lockGates.push(gate),
+      holdArchive: gate => archiveGates.push(gate),
       holdResume: gate => resumeGates.push(gate), holdExists: gate => existsGates.push(gate), holdClose: gate => closeGates.push(gate),
       secret(value) { passphrase = value; }, gateUnknown() { vaultExists = null; },
       explicitLock() { explicit.set("catcoms.explicit-lock", "1"); },
@@ -125,12 +135,58 @@ function entry(initialNativeGeneration = 6n) {
       openStudio(value = "retained unsaved strokes") { if (!locked && uiStateReady) studio = value; else throw new Error("Studio not ready"); },
       finish: () => Promise.all([...unlockPromises]),
       state() { return { locked, unlocking, unlockAttempt, uiStateLoadGeneration, uiStateReady, vaultExists, passphrase, error,
+        departedArchive, departedArchiveOffered,
         restores, loads, resets, pairs, summons, aborts, studio, unmounts, setupFirst, syncIntent, events: [...events], nativePending, nativeDurable,
         nativeGeneration: nativeGeneration.toString(),
         windowCloseInFlight, explicit: explicit.get("catcoms.explicit-lock") }; }
     };
-  `)(NativeVaultLockCoordinator, rows, initialNativeGeneration,decodeRestoredChatSession);
+  `)(NativeVaultLockCoordinator, rows, initialNativeGeneration, decodeRestoredChatSession, openNativeDepartedArchive);
 }
+
+test("the departed archive reauthenticates behind Lock and drops a stale open", async () => {
+  const app = entry();
+  const terminal = deferred();
+  app.holdUnlock(terminal);
+  app.gateSubmit();
+  await settle();
+  terminal.reject("You left this conversation on this device. Its saved chat history is still here.");
+  await app.finish();
+  assert.equal(app.state().departedArchiveOffered, true);
+  assert.equal(app.state().locked, true);
+
+  const lost = deferred();
+  app.holdArchive(lost);
+  app.gateSubmit();
+  await settle();
+  const first = app.state().nativeGeneration;
+  lost.reject(new Error("lost reply"));
+  await app.finish();
+  assert.equal(app.state().departedArchive, null);
+
+  const delayed = deferred();
+  app.holdArchive(delayed);
+  app.gateSubmit();
+  await settle();
+  const old = app.state().nativeGeneration;
+  assert.notEqual(first, old);
+  app.lock();
+  delayed.resolve({ generation: old, canAudit: true });
+  await app.finish();
+  assert.equal(app.state().departedArchive, null);
+  assert.equal(app.state().passphrase, "");
+
+  app.secret("second try");
+  app.gateSubmit();
+  await app.finish();
+  const { locked, restores, loads, nativeGeneration, departedArchive, passphrase } = app.state();
+  assert.equal(locked, true);
+  assert.equal(restores, 0);
+  assert.equal(loads, 0);
+  assert.equal(passphrase, "");
+  assert.deepEqual(departedArchive, { generation: nativeGeneration, canAudit: true });
+  app.lock();
+  assert.equal(app.state().departedArchive, null);
+});
 
 test("actual double Enter sends one unlock and restores once; another Enter cannot unmount live Studio", async () => {
   const app = entry(), reply = deferred(); app.holdUnlock(reply);

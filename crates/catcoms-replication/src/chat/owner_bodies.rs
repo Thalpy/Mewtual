@@ -11,9 +11,19 @@ use super::owner_header::{HeaderKind, OwnerBodyId, OwnerHeaderId, SignedOwnerHea
 use super::{ActionId, BasisId, ChatError, GrantId, SignedAction, MAX_GROUP_ID_BYTES};
 use catcoms_wire::{Decoder, Encoder};
 
+mod exact_review;
 mod review;
+mod review_stream;
+pub use exact_review::{ExactReviewDecisionBody, ExactReviewOriginal, MAX_EXACT_REVIEW_BODY_BYTES};
 pub use review::{
     ReviewCaseId, ReviewDecision, ReviewDecisionBody, ReviewSpec, MAX_REVIEW_BODY_BYTES,
+};
+pub use review_stream::{
+    ReviewCaseStep, ReviewStreamEntry, ReviewStreamEntryId, ReviewStreamPosition,
+    ReviewStreamQuery, ReviewStreamRecord, UnsignedReviewStreamEntry,
+    MAX_REVIEW_STREAM_ENTRY_BYTES, MAX_REVIEW_STREAM_RECORD_BYTES,
+    MAX_UNSIGNED_REVIEW_STREAM_ENTRY_BYTES, REVIEW_STREAM_ENTRY_BYTES,
+    UNSIGNED_REVIEW_STREAM_ENTRY_BYTES,
 };
 
 const RECORD_DOMAIN: &[u8] = b"mewtual/chat/acceptance-record/v2\0";

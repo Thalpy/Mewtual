@@ -6,6 +6,7 @@ use super::*;
 mod admission_prepare;
 mod read_accessors;
 mod review_regressions;
+mod reviewed_create;
 mod selected_history;
 mod signing;
 use crate::chat::owner_bodies::{AcceptanceSpec, AppendBody, AppendSpec};
@@ -388,6 +389,63 @@ fn install(
 }
 
 #[test]
+fn ordinary_receive_reports_only_the_exact_ledger_admission_limit() {
+    let mut fixture = Fixture::new();
+    let signer = DeviceKeypair::from_seed(&[90; 32]);
+    let admission = fixture.add(&signer, 20);
+    let first = create(&signer, &admission, 1);
+    let next = create(&signer, &admission, 2);
+    let cache = || {
+        let mut ledger = ChatLedger::new(
+            Realm::new(GROUP, 42).unwrap(),
+            LedgerLimits {
+                max_actions: 1,
+                max_action_bytes: MAX_ACTION_BYTES,
+            },
+        )
+        .unwrap();
+        let mut view = ledger
+            .begin_projection_view_in(&fixture.group_view)
+            .unwrap();
+        assert!(view.try_ready());
+        (ledger, view)
+    };
+    let stage = |ledger: &mut ChatLedger, view: &ProjectionView, action: &SignedAction| {
+        fixture
+            .verifier
+            .stage_provisional_from_ledger(ledger, view, action, &admission, 64)
+    };
+    let (mut ledger, view) = cache();
+    assert_eq!(
+        stage(&mut ledger, &view, &first),
+        Ok(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+    );
+    assert_eq!(
+        stage(&mut ledger, &view, &next),
+        Err(ChatError::LedgerCapacity)
+    );
+    assert_eq!(ledger.action(first.id()), Some(&first));
+    assert!(ledger.action(next.id()).is_none());
+    drop((view, ledger));
+
+    let (mut replacement, view) = cache();
+    assert_eq!(
+        stage(&mut replacement, &view, &next),
+        Ok(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+    );
+    drop(view);
+    let (mut foreign, foreign_view) = cache();
+    assert_eq!(
+        stage(&mut foreign, &foreign_view, &first),
+        Ok(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
+    );
+    // A view cannot substitute for the underlying ledger or its scope.
+    let (other, view) = cache();
+    assert_eq!(stage(&mut foreign, &view, &next), Err(ChatError::Scope));
+    drop(other);
+}
+
+#[test]
 fn ordinary_receiver_waits_for_exact_valid_dependencies_then_projects() {
     let mut f = Fixture::new();
     let original = DeviceKeypair::from_seed(&[90; 32]);
@@ -435,8 +493,8 @@ fn ordinary_receiver_waits_for_exact_valid_dependencies_then_projects() {
     );
     assert!(
         matches!(ledger.guarded_projection(reply.id(), 64).unwrap().with_publication(Clone::clone).unwrap(),
-        GuardedProjection::Visible { text, reply_to: Some(id), certainty: ProjectionCertainty::Provisional, .. }
-        if text == "ordered reply" && id == target.id())
+        GuardedProjection::Visible { text, reply_to: Some(id), reply_admission: Some(admission), certainty: ProjectionCertainty::Provisional, .. }
+        if text == "ordered reply" && id == target.id() && admission == second.core.body.admission_id())
     );
     assert_eq!(ledger.action(reply.id()), Some(&reply));
     assert!(ledger.matches_valid_ordinary_original(&reply, second.core.body.admission_id()));
@@ -1764,4 +1822,402 @@ fn actual_concurrent_ordinary_forks_merge_additively_without_governing_conflict_
     assert!(f.verifier.current_contradiction_data().is_none());
     assert!(f.verifier.fork_close_completion_mut().is_none());
     assert_eq!(f.owner.calls.get(), owner_calls);
+}
+
+#[test]
+fn removed_create_evidence_names_the_selected_remove_and_keeps_signature_bytes() {
+    use crate::chat::cold_actions::OriginalActionDigest;
+    let mut f = Fixture::new();
+    let key = DeviceKeypair::from_seed(&[109; 32]);
+    let first = f.add(&key, 20);
+    let old = create(&key, &first, 1);
+    let mut removed = f.remove(&first);
+    assert!(removed.take_close_completion().unwrap().try_complete());
+    let frozen = removed.take_frozen_data().unwrap();
+    drop(removed);
+    let selected = f.verifier.replay_data();
+    let (ledger, view) = f.ledger();
+    assert_eq!(
+        frozen.admission_id_data(),
+        first.admission_data().admission_id()
+    );
+    let original = old.encode();
+    let proof = f
+        .verifier
+        .verify_removed_create_for_review(&original, &frozen, &ledger, &view, &[])
+        .unwrap();
+    assert_eq!(
+        proof.removal_data(),
+        (selected.header().id(), selected.mls_epoch_data())
+    );
+    assert_ne!(proof.removal_data().0, frozen.cut.tip_header);
+    assert_eq!(
+        proof.target_data().spec().context.admission,
+        first.admission_data().admission_id()
+    );
+    assert_eq!(proof.target_data().spec().action, old.id());
+    assert_eq!(
+        proof.original_digest_data(),
+        OriginalActionDigest::for_original_bytes(&original)
+    );
+    assert!(ledger.action(old.id()).is_none());
+    assert!(f.verifier.require_current_removed_create(&proof).is_ok());
+    let frame = proof.encode_record_data(&original).unwrap();
+    let record = V2RemovedCreateRecord::decode(&frame).unwrap();
+    assert_eq!(record.original_bytes_data(), original);
+    assert_eq!(record.target_data(), proof.target_data());
+    assert_eq!(record.removal_data(), proof.removal_data());
+    assert!(record.require_evidence(&proof).is_ok());
+    for end in 0..frame.len() {
+        assert!(V2RemovedCreateRecord::decode(&frame[..end]).is_err());
+    }
+    let mut trailing = frame.to_vec();
+    trailing.push(0);
+    assert!(V2RemovedCreateRecord::decode(&trailing).is_err());
+    let oversize = vec![0; MAX_REMOVED_CREATE_RECORD_BYTES + 1];
+    assert!(matches!(
+        V2RemovedCreateRecord::decode(&oversize),
+        Err(ChatError::Bound)
+    ));
+    let mut changed_remove = frame.to_vec();
+    let mut fields = catcoms_wire::Decoder::new(&frame);
+    for _ in 0..3 {
+        fields.get_bytes().unwrap();
+    }
+    let epoch_at = frame.len() - fields.remaining();
+    changed_remove[epoch_at + 7] ^= 1;
+    let foreign = V2RemovedCreateRecord::decode(&changed_remove).unwrap();
+    assert!(matches!(
+        foreign.require_evidence(&proof),
+        Err(ChatError::Scope)
+    ));
+
+    let mut corrupt = original.clone();
+    *corrupt.last_mut().unwrap() ^= 1;
+    assert!(proof.require_original_data(&original).is_ok());
+    assert!(proof.require_original_data(&[]).is_err());
+    assert!(proof.require_original_data(&corrupt).is_err());
+    assert!(proof.encode_record_data(&corrupt).is_err());
+    let mut corrupt_frame = frame.to_vec();
+    *corrupt_frame.last_mut().unwrap() ^= 1;
+    assert!(V2RemovedCreateRecord::decode(&corrupt_frame).is_err());
+    fields.get_u64().unwrap();
+    let digest_at = frame.len() - fields.remaining() + 4;
+    corrupt_frame[digest_at..digest_at + 32]
+        .copy_from_slice(OriginalActionDigest::for_original_bytes(&corrupt).as_bytes());
+    assert!(matches!(
+        V2RemovedCreateRecord::decode(&corrupt_frame),
+        Err(ChatError::Signature)
+    ));
+    assert!(matches!(
+        f.verifier
+            .verify_removed_create_for_review(&corrupt, &frozen, &ledger, &view, &[]),
+        Err(ChatError::Signature)
+    ));
+    let other = Fixture::new();
+    let (other_ledger, other_view) = other.ledger();
+    assert!(matches!(
+        other.verifier.verify_removed_create_for_review(
+            &original,
+            &frozen,
+            &other_ledger,
+            &other_view,
+            &[]
+        ),
+        Err(ChatError::Scope)
+    ));
+
+    let replacement = f.add(&key, 21);
+    let changed = create(&key, &replacement, 2).encode();
+    assert!(f.verifier.require_current_removed_create(&proof).is_err());
+    let (ledger, view) = f.ledger();
+    assert!(matches!(
+        f.verifier
+            .verify_removed_create_for_review(&changed, &frozen, &ledger, &view, &[]),
+        Err(ChatError::Authority)
+    ));
+    let fresh = f
+        .verifier
+        .verify_removed_create_for_review(&original, &frozen, &ledger, &view, &[])
+        .unwrap();
+    assert_eq!(fresh.case_data(), proof.case_data());
+    assert_eq!(fresh.removal_data(), proof.removal_data());
+}
+
+#[test]
+fn removed_reply_requires_verified_dependencies_and_never_admits_a_delete() {
+    use crate::chat::owner_bodies::{
+        ExactReviewDecisionBody, ExactReviewOriginal, ReviewDecision, ReviewDecisionBody,
+        ReviewSpec, ReviewStreamEntry, ReviewStreamPosition, ReviewStreamRecord,
+        UnsignedReviewStreamEntry,
+    };
+    use crate::chat::owner_facts::OwnerFactId;
+    let mut f = Fixture::new();
+    let key = DeviceKeypair::from_seed(&[109; 32]);
+    let other = DeviceKeypair::from_seed(&[110; 32]);
+    let first = f.add(&key, 20);
+    let parent_author = f.add(&other, 22);
+    let parent = create(&other, &parent_author, 1);
+    let reply = action(
+        &key,
+        &first,
+        2,
+        Body::Create {
+            text: "A withheld reply".into(),
+            reply_to: Some(parent.id()),
+        },
+        vec![parent.id()],
+    );
+    let delete = action(
+        &key,
+        &first,
+        3,
+        Body::Delete {
+            create: parent.id(),
+        },
+        vec![parent.id()],
+    );
+    let mut removed = f.remove(&first);
+    assert!(removed.take_close_completion().unwrap().try_complete());
+    let frozen = removed.take_frozen_data().unwrap();
+    drop(removed);
+    let (mut ledger, view) = f.ledger();
+    let original = reply.encode();
+    let mut forged = original.clone();
+    *forged.last_mut().unwrap() ^= 1;
+    assert!(matches!(
+        f.verifier
+            .verify_removed_create_for_review(&forged, &frozen, &ledger, &view, &[]),
+        Err(ChatError::Signature)
+    ));
+    let waiting = f
+        .verifier
+        .verify_removed_create_for_review(&original, &frozen, &ledger, &view, &[])
+        .unwrap();
+    assert_eq!(waiting.waiting_for_reply_parent_data(), Some(parent.id()));
+    let held_bytes = waiting.encode_record_data(&original).unwrap();
+    let held = V2RemovedCreateRecord::decode(&held_bytes).unwrap();
+    assert_eq!(
+        f.verifier
+            .verify_removed_create_record_for_audit(&held, &frozen)
+            .unwrap(),
+        reply
+    );
+    let incorrect_remove = held.removal_data().0;
+    let mut wrong_held = held_bytes.to_vec();
+    let offset = wrong_held
+        .windows(incorrect_remove.as_bytes().len())
+        .position(|window| window == incorrect_remove.as_bytes())
+        .unwrap();
+    wrong_held[offset] ^= 1;
+    let wrong_held = V2RemovedCreateRecord::decode(&wrong_held).unwrap();
+    assert!(matches!(
+        f.verifier
+            .verify_removed_create_record_for_audit(&wrong_held, &frozen),
+        Err(ChatError::Scope)
+    ));
+    let (remove_header, remove_epoch) = waiting.removal_data();
+    let exact = ExactReviewOriginal {
+        digest: waiting.original_digest_data(),
+        remove_header,
+        remove_epoch,
+    };
+    let decide = |decision| {
+        ExactReviewDecisionBody::new(
+            ReviewDecisionBody::new(ReviewSpec {
+                target: waiting.target_data().clone(),
+                intent: [76; 16],
+                decision,
+                previous: None,
+            })
+            .unwrap(),
+            exact,
+        )
+        .unwrap()
+    };
+    let approve = decide(ReviewDecision::Approve);
+    let reject = decide(ReviewDecision::Reject);
+    assert_eq!(
+        approve.require_evidence_data(&waiting),
+        Err(ChatError::Dependency)
+    );
+    reject.require_evidence_data(&waiting).unwrap();
+    ledger.import(parent.clone()).unwrap();
+    let unverified = f
+        .verifier
+        .verify_removed_create_for_review(&original, &frozen, &ledger, &view, &[])
+        .unwrap();
+    assert_eq!(unverified.case_data(), waiting.case_data());
+    assert_eq!(
+        unverified.waiting_for_reply_parent_data(),
+        Some(parent.id())
+    );
+    assert_eq!(
+        approve.require_evidence_data(&unverified),
+        Err(ChatError::Dependency)
+    );
+    retain(&f, &mut ledger, &parent, &parent_author, &[]);
+    let ready = f
+        .verifier
+        .verify_removed_create_for_review(&original, &frozen, &ledger, &view, &[])
+        .unwrap();
+    assert_eq!(ready.waiting_for_reply_parent_data(), None);
+    approve.require_evidence_data(&ready).unwrap();
+    let record = ready.encode_record_data(&original).unwrap();
+    approve
+        .require_record_data(&V2RemovedCreateRecord::decode(&record).unwrap())
+        .unwrap();
+    let alternate_action = reviewed_create::alternate_withheld_reply(&reply);
+    let alternate = alternate_action.encode();
+    let alternate_evidence = f
+        .verifier
+        .verify_removed_create_for_review(&alternate, &frozen, &ledger, &view, &[])
+        .unwrap();
+    assert_eq!(alternate_evidence.case_data(), ready.case_data());
+    assert_eq!(alternate_evidence.waiting_for_reply_parent_data(), None);
+    assert_eq!(
+        approve.require_evidence_data(&alternate_evidence),
+        Err(ChatError::Scope)
+    );
+    let other_record = alternate_evidence.encode_record_data(&alternate).unwrap();
+    assert_eq!(
+        approve.require_record_data(&V2RemovedCreateRecord::decode(&other_record).unwrap()),
+        Err(ChatError::Scope)
+    );
+    // The journal frame pins the same exact representation. The actual
+    // founder/selection custody is separate from this data format test.
+    let profile = f.verifier.replay_data().profile();
+    let trusted = FounderGenesisAnchorData {
+        group: profile.spec().group.clone(),
+        founder: profile.spec().founder,
+        profile: profile.id(),
+        admission: OwnerFactId::from_bytes([43; 32]),
+        tenure: profile.tenure(),
+        header: OwnerHeaderId::from_bytes([44; 32]),
+        state: f.verifier.replay_data().header().spec().state,
+    };
+    let entry = ReviewStreamEntry::sign_using(
+        &trusted,
+        ReviewStreamPosition {
+            sequence: 1,
+            previous: None,
+            membership_header: f.verifier.replay_data().header().id(),
+            membership_epoch: remove_epoch,
+        },
+        &approve,
+        |bytes| Ok(f.owner.key.sign(bytes)),
+    )
+    .unwrap();
+    let packed = ReviewStreamRecord::encode(&trusted, &entry, &approve, &record).unwrap();
+    let reopened = ReviewStreamRecord::decode(&trusted, &packed).unwrap();
+    assert_eq!(reopened.entry_data(), &entry);
+    assert_eq!(reopened.decision_data(), &approve);
+    assert_eq!(reopened.held_data().original_bytes_data(), &original);
+    assert!(matches!(
+        ReviewStreamRecord::decode_public_approval(&trusted, entry.id(), &packed),
+        Err(ChatError::Dependency)
+    ));
+    let position = entry.position_data();
+    let public_signed = |body| {
+        let prepared = UnsignedReviewStreamEntry::prepare_public(&trusted, position, body).unwrap();
+        let signature = f.owner.key.sign(prepared.signing_bytes());
+        prepared.attach_signature(&trusted, signature).unwrap()
+    };
+    let public_approval = public_signed(&approve);
+    let public_frame =
+        ReviewStreamRecord::encode(&trusted, &public_approval, &approve, &record).unwrap();
+    let public =
+        ReviewStreamRecord::decode_public_approval(&trusted, public_approval.id(), &public_frame)
+            .unwrap();
+    assert_eq!(public.held_data().original_bytes_data(), &original);
+    assert!(matches!(
+        ReviewStreamRecord::decode_public_approval(&trusted, entry.id(), &public_frame),
+        Err(ChatError::Scope)
+    ));
+    let public_rejection = public_signed(&reject);
+    let rejected_frame =
+        ReviewStreamRecord::encode(&trusted, &public_rejection, &reject, &record).unwrap();
+    assert!(matches!(
+        ReviewStreamRecord::decode_public_approval(
+            &trusted,
+            public_rejection.id(),
+            &rejected_frame
+        ),
+        Err(ChatError::Scope)
+    ));
+    assert!(matches!(
+        ReviewStreamRecord::encode(&trusted, &entry, &approve, &other_record),
+        Err(ChatError::Scope)
+    ));
+    // Splice an alternate genuine record on the storage boundary. Do not
+    // use the checked encoder to construct the cold reader's bad input.
+    let prefix = packed.len() - record.len() - 4;
+    let mut crossed = packed[..prefix].to_vec();
+    crossed.extend_from_slice(&(other_record.len() as u32).to_be_bytes());
+    crossed.extend_from_slice(&other_record);
+    assert!(matches!(
+        ReviewStreamRecord::decode(&trusted, &crossed),
+        Err(ChatError::Scope)
+    ));
+    let wrong_pin = FounderGenesisAnchorData {
+        group: trusted.group.clone(),
+        header: OwnerHeaderId::from_bytes([45; 32]),
+        ..trusted
+    };
+    assert!(ReviewStreamRecord::decode(&wrong_pin, &packed).is_err());
+    let mut extra = packed.to_vec();
+    extra.push(0);
+    assert!(ReviewStreamRecord::decode(&trusted, &extra).is_err());
+    assert_eq!(ready.case_data(), waiting.case_data());
+    assert_eq!(ready.original_digest_data(), waiting.original_digest_data());
+    assert_eq!(
+        *ready.encode_record_data(&original).unwrap(),
+        *waiting.encode_record_data(&original).unwrap(),
+        "input order must not alter the stored frame"
+    );
+    assert!(matches!(
+        f.verifier
+            .verify_removed_create_for_review(&delete.encode(), &frozen, &ledger, &view, &[]),
+        Err(ChatError::Permission)
+    ));
+    assert_eq!(ledger.action_ids().collect::<Vec<_>>(), vec![parent.id()]);
+
+    let edit = action(
+        &other,
+        &parent_author,
+        4,
+        Body::Edit {
+            create: parent.id(),
+            text: "a valid edit, never a reply parent".into(),
+        },
+        vec![parent.id()],
+    );
+    let reply_to_edit = action(
+        &key,
+        &first,
+        5,
+        Body::Create {
+            text: "a reply to the wrong action kind".into(),
+            reply_to: Some(edit.id()),
+        },
+        vec![edit.id()],
+    );
+    retain(
+        &f,
+        &mut ledger,
+        &edit,
+        &parent_author,
+        &[V2OrdinaryDependency::new(&parent, &parent_author)],
+    );
+    assert!(matches!(
+        f.verifier.verify_removed_create_for_review(
+            &reply_to_edit.encode(),
+            &frozen,
+            &ledger,
+            &view,
+            &[]
+        ),
+        Err(ChatError::Dependency)
+    ));
+    assert!(ledger.action(reply_to_edit.id()).is_none());
 }

@@ -92,10 +92,11 @@ impl Fixture {
         );
         assert!(pending.is_complete());
         RegisteredUpload {
+            reservation: None,
             pending,
             generation: self.state.ui_session_generation.load(Ordering::SeqCst),
             instance: 70,
-            actor: self.actor.clone(),
+            actor: UploadBackend::Legacy(self.actor.clone()),
         }
     }
     /// Produce a genuine Studio event before saturating the sink. Match native Ready custody;
@@ -147,8 +148,10 @@ impl Fixture {
 async fn publish(upload: RegisteredUpload) -> Result<String, String> {
     let pending = upload.pending;
     let sealed = pending.chunks.clone();
-    let result = upload
-        .actor
+    let UploadBackend::Legacy(actor) = &upload.actor else {
+        panic!("legacy actor fixture")
+    };
+    let result = actor
         .publish_upload(
             pending.upload_id,
             pending.mime,
@@ -572,6 +575,9 @@ async fn quota_refusal_cleans_retired_chunks_and_publish_failure_keeps_no_orphan
         upload.pending.chunk_total = count;
         upload.pending.declared_size = count as u64 * CHUNK_BYTES as u64;
         upload.pending.touched_at = u64::MAX;
+        // These synthetic occupants bypass begin. Charge the same declaration as a real upload,
+        // so the replacement competes with both mapped and detached workers for the same permits.
+        upload.reservation = Some(f.state.upload_capacity.reserve(count).unwrap());
         f.state
             .uploads
             .lock()

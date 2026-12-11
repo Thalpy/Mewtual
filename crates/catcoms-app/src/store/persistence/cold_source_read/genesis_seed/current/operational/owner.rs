@@ -119,6 +119,23 @@ impl<T, R> V2TextOwnedCurrent<T, R> {
 }
 
 impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> V2TextOwnedCurrent<T, R> {
+    pub(super) fn save_workspace_page(
+        &self,
+        store: &ServerStore,
+        verifier: Option<&catcoms_replication::chat::V2GeneralPrefixVerifier>,
+        doc: Option<&mut catcoms_replication::EncryptedDoc>,
+        edit: catcoms_sync::workspace_wiki::WorkspaceEdit<'_>,
+        keys: catcoms_sync::workspace_wiki::WikiKeyEntry<'_>,
+        rng: &mut impl catcoms_rt::CryptoRngCore,
+    ) -> Result<catcoms_sync::workspace_wiki::WikiSaveResult, AppError> {
+        match &self.core {
+            OwnedCurrent::Warm(c) => c.save_workspace_page(store, verifier, doc, edit, keys, rng),
+            OwnedCurrent::Cold(c) => c.save_workspace_page(store, verifier, doc, edit, keys, rng),
+            OwnedCurrent::Repaired(c) => {
+                c.save_workspace_page(store, verifier, doc, edit, keys, rng)
+            }
+        }
+    }
     pub(super) fn select_governed_dependency_access(
         &self,
         store: &ServerStore,
@@ -138,16 +155,17 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> V2TextOwnedCurr
         store: &ServerStore,
         verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
         channel: u128,
+        workspace: bool,
     ) -> Result<
         (
-            catcoms_rt::Topic,
+            catcoms_sync::owner_v2::SubscriptionRoute,
             catcoms_sync::owner_v2::V2MemberPublicationObservation,
         ),
         AppError,
     > {
         match &self.core {
             OwnedCurrent::Warm(current) => {
-                current.prepare_governed_member_subscription(store, verifier, channel)
+                current.prepare_governed_member_subscription(store, verifier, channel, workspace)
             }
             OwnedCurrent::Cold(_) | OwnedCurrent::Repaired(_) => Err(refused()),
         }
@@ -419,6 +437,18 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> V2TextOwnedCurr
             OwnedCurrent::Warm(current) => {
                 current.preflight_text_invite_signing(store, original, selected)
             }
+            OwnedCurrent::Cold(_) | OwnedCurrent::Repaired(_) => Err(refused()),
+        }
+    }
+
+    pub(super) fn sign_governed_review(
+        &self,
+        store: &ServerStore,
+        verifier: &catcoms_replication::chat::V2GeneralPrefixVerifier,
+        input: crate::store::critical_namespaces::native_registry::founder_review_intake::FounderReviewSign<'_>,
+    ) -> Result<catcoms_sync::owner_v2::V2FounderReviewSignOutcome, AppError> {
+        match &self.core {
+            OwnedCurrent::Warm(current) => current.sign_text_review(store, verifier, input),
             OwnedCurrent::Cold(_) | OwnedCurrent::Repaired(_) => Err(refused()),
         }
     }

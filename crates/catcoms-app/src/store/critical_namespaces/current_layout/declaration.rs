@@ -151,6 +151,9 @@ impl ServerStore {
         // A partial stage is repairable ONLY from that complete authenticated original seed.
         let stage = self.open_pending_join_catalog_slot(Slot::Stage, &fee)?;
         let seed = self.read_current_declaration_seed(&fee)?;
+        if self.uses_linked_review_replay() && (stage.is_some() || seed.is_some()) {
+            return Err(refused());
+        }
         if let Some((seed_file, seed_raw)) = seed {
             self.require_no_archive_declaration_seed()?;
             if !self.has_owner_operations_intent()? {

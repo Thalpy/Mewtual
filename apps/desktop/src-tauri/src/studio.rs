@@ -73,7 +73,7 @@ fn id(s: &str) -> Result<[u8; 16], String> {
         .try_into()
         .map_err(|_| "invalid Studio id".into())
 }
-fn channel_id(s: &str) -> Result<[u8; 16], String> {
+pub(crate) fn channel_id(s: &str) -> Result<[u8; 16], String> {
     let value: u128 = s.parse().map_err(|_| "invalid channel".to_string())?;
     if value.to_string() != s {
         return Err("channel must be canonical decimal".into());
@@ -106,6 +106,118 @@ fn apply_request_with_kind(
         epoch_id: u128::from_be_bytes(id(epoch_id)?),
         nonce: id(nonce)?,
         body: body.into_bytes(),
+    };
+    request.validate().map_err(|e| e.to_string())?;
+    Ok(request)
+}
+
+/// Decode the original Studio commands on the V2 dispatcher before a membership
+/// turn. The caller separately binds server, channel, session and admission.
+pub(crate) fn native_document_request(
+    command: &str,
+    fields: &serde_json::Map<String, Value>,
+) -> Result<StudioRequest, String> {
+    let text = |key: &str| {
+        fields
+            .get(key)
+            .and_then(Value::as_str)
+            .ok_or_else(|| "Invalid Studio field".to_owned())
+    };
+    let channel = text("channel")?;
+    let object = || text("object");
+    let kind = fields
+        .get("objectKind")
+        .map(|v| v.as_str().ok_or_else(|| "Invalid Studio family".to_owned()))
+        .transpose()?;
+    let request = match command {
+        "studio_list" => StudioRequest::Read {
+            target: StudioTarget::Index {
+                channel: channel_id(channel)?,
+            },
+        },
+        "studio_read" => StudioRequest::Read {
+            target: recovery::target_with_kind(channel, Some(object()?), kind)?,
+        },
+        "studio_create" => {
+            let target = recovery::target_with_kind(channel, Some(object()?), kind)?;
+            let title = text("title")?;
+            if title.len() > 65536 {
+                return Err("Studio title exceeds its bound".into());
+            }
+            let ts = fields
+                .get("createdAtMs")
+                .and_then(Value::as_u64)
+                .ok_or("Invalid creation time")?;
+            let nonce = id(text("nonce")?)?;
+            match target {
+                StudioTarget::Score { channel, object } => StudioRequest::CreateScore {
+                    channel,
+                    object,
+                    nonce,
+                    title: title.into(),
+                    ts,
+                },
+                StudioTarget::Flipnote { channel, object } => StudioRequest::Create {
+                    channel,
+                    object,
+                    nonce,
+                    title: title.into(),
+                    ts,
+                },
+                StudioTarget::Index { .. } => return Err("Invalid Studio object".into()),
+            }
+        }
+        "studio_apply" | "studio_apply_index" => {
+            let body = text("body")?;
+            if body.len() > 65536 {
+                return Err("Studio body exceeds 64 KiB".into());
+            }
+            let object = if command == "studio_apply" {
+                Some(object()?)
+            } else {
+                None
+            };
+            apply_request_with_kind(
+                channel,
+                object,
+                kind,
+                text("epochId")?,
+                text("nonce")?,
+                body.to_owned(),
+            )?
+        }
+        "studio_apply_batch" => {
+            let rows = fields
+                .get("operations")
+                .and_then(Value::as_array)
+                .ok_or("Invalid Studio batch")?;
+            if rows.len() > catcoms_app::studio::STUDIO_BATCH_MAX_OPERATIONS {
+                return Err("Studio batch exceeds its bound".into());
+            }
+            let mut bytes = 0usize;
+            let mut operations = Vec::new();
+            for row in rows {
+                let body = row
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .ok_or("Invalid Studio operation")?;
+                let nonce = row
+                    .get("nonce")
+                    .and_then(Value::as_str)
+                    .ok_or("Invalid Studio nonce")?;
+                bytes = bytes.saturating_add(body.len());
+                if body.len() > 65536 || bytes > catcoms_app::studio::STUDIO_BATCH_MAX_BYTES {
+                    return Err("Studio batch exceeds its bound".into());
+                }
+                id(nonce)?;
+                operations.push(StudioBatchOperationArgs {
+                    nonce: nonce.into(),
+                    body: body.into(),
+                });
+            }
+            apply_batch_request(channel, object()?, kind, text("epochId")?, operations)?
+        }
+        _ => return Err("Invalid Studio command".into()),
     };
     request.validate().map_err(|e| e.to_string())?;
     Ok(request)
@@ -816,7 +928,7 @@ fn read_view(read: StudioRead) -> Result<Value, String> {
     }
 }
 
-fn view(v: StudioView) -> Result<Value, String> {
+pub(crate) fn view(v: StudioView) -> Result<Value, String> {
     let content = projection_content(&v.projection)?;
     let value = json!({"v":1,"epochId":format!("{:032x}",v.epoch_id),"epoch":v.epoch.to_string(),
         "channel":u128::from_be_bytes(v.projection.channel()).to_string(),"group":hex::encode(&v.projection.document().server_id),"publication":"local", "provisional":true,

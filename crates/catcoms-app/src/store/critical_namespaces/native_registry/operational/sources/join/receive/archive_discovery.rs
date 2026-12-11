@@ -3,6 +3,7 @@
 
 use super::dependencies::{ReplyPayment, ScopeAuthority, REPLY_FEE};
 use super::history_discovery::HistoryContactScope;
+use super::removed_review::ReviewRelayState;
 use super::*;
 use crate::store::persistence::v2_shared_history::{ArchiveRelayEntry, MAX_SHARED_HISTORY_RECORDS};
 use catcoms_net::NativeChatMemberDependencyIncoming;
@@ -15,13 +16,14 @@ use zeroize::Zeroizing;
 
 const CATALOGUE_FEE: usize = MAX_SHARED_HISTORY_RECORDS * size_of::<ArchiveRelayEntry>() + 8192;
 const CATALOGUE_REFRESH_MS: u64 = 20_000;
-const CURSOR_IDLE_MS: u64 = 300_000;
+pub(super) const CURSOR_IDLE_MS: u64 = 300_000;
+mod indexed;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct RelayScope {
-    head: OwnerHeaderId,
-    epoch: u64,
-    channel: u128,
+pub(super) struct RelayScope {
+    pub(super) head: OwnerHeaderId,
+    pub(super) epoch: u64,
+    pub(super) channel: u128,
 }
 
 struct ArchiveCatalogue {
@@ -59,11 +61,43 @@ impl RelaySweep {
     }
 }
 
-#[derive(Default)]
 pub(in crate::store::critical_namespaces::native_registry::operational::sources::join) struct ArchiveRelayState
 {
     catalogue: Option<Arc<ArchiveCatalogue>>,
-    sweeps: [Option<RelaySweep>; MAX_APPROVED_MEMBER_PEERS],
+    sweeps: Box<[Option<RelaySweep>]>,
+    // Mode DATA comes only from local selected-mount maintenance. Every remote
+    // page independently rechecks that mount; this flag grants no authority.
+    indexed_scope: Option<RelayScope>,
+    indexed_sweeps: Box<[Option<indexed::IndexedSweep>]>,
+    pub(super) review: ReviewRelayState,
+}
+
+impl Default for ArchiveRelayState {
+    fn default() -> Self {
+        // Allocate all paid slots at selection, off the native worker stack.
+        // A remote request can reuse a slot, but cannot grow either slab.
+        Self {
+            catalogue: None,
+            sweeps: (0..MAX_NATIVE_HISTORY_PEERS).map(|_| None).collect(),
+            indexed_scope: None,
+            indexed_sweeps: (0..MAX_NATIVE_HISTORY_PEERS).map(|_| None).collect(),
+            review: ReviewRelayState::default(),
+        }
+    }
+}
+
+impl ArchiveRelayState {
+    pub(in crate::store::critical_namespaces::native_registry::operational::sources::join)
+    const SWEEP_BYTES: usize = MAX_NATIVE_HISTORY_PEERS
+        * (size_of::<Option<RelaySweep>>() + size_of::<Option<indexed::IndexedSweep>>());
+}
+
+/// Prefer the requesting peer's slot, even if an earlier slot is free.
+fn ordinary_sweep_slot<T>(slots: &[Option<T>], same_peer: impl Fn(&T) -> bool) -> Option<usize> {
+    slots
+        .iter()
+        .position(|slot| slot.as_ref().is_some_and(&same_peer))
+        .or_else(|| slots.iter().position(Option::is_none))
 }
 
 struct RelayRequest {
@@ -79,12 +113,50 @@ struct RelayRequest {
 struct PreparedRelayPage {
     sweep: usize,
     catalogue: Arc<ArchiveCatalogue>,
+    approval: RequestCancellation,
     entries: std::ops::Range<usize>,
     next: Option<V2ArchiveHistoryCursor>,
 }
 
+impl PreparedRelayPage {
+    fn reply_approval(&self, current: RequestCancellation) -> RequestCancellation {
+        // An equal current grant can coexist with the one that made this
+        // cursor. Hold both until the original responder admits the reply.
+        HistoryContactScope::constrain(self.approval.clone(), current)
+    }
+}
+
+/// Readiness of the ordinary indexed lane is installed separately. Healthy
+/// compatibility work still asks the native scheduler for its immediate next
+/// bounded turn; only optional failure leaves ordinary readiness undisturbed.
+#[derive(Debug, PartialEq, Eq)]
+enum CompatibilityTurn {
+    Complete,
+    More,
+    Deferred,
+}
+fn compatibility_turn(
+    result: Result<bool, AppError>,
+    indexed: bool,
+) -> Result<CompatibilityTurn, V2MemberSaveRefusal> {
+    match result {
+        Ok(true) => Ok(CompatibilityTurn::Complete),
+        Ok(false) => Ok(CompatibilityTurn::More),
+        Err(_) if indexed => Ok(CompatibilityTurn::Deferred),
+        Err(_) => Err(V2MemberSaveRefusal::Failed),
+    }
+}
+
 impl ArchiveRelayState {
     fn expire(&mut self, current: RelayScope, now: u64) {
+        for slot in &mut self.indexed_sweeps {
+            if slot
+                .as_ref()
+                .is_some_and(|sweep| sweep.expired(current, now))
+            {
+                *slot = None;
+            }
+        }
         for slot in &mut self.sweeps {
             if slot.as_ref().is_some_and(|sweep| {
                 sweep.due <= now
@@ -107,14 +179,7 @@ impl ArchiveRelayState {
             return Err(Refusal::Cancelled);
         }
         self.expire(request.scope, request.now);
-        let index = self
-            .sweeps
-            .iter()
-            .position(|slot| {
-                slot.as_ref()
-                    .is_some_and(|sweep| sweep.peer == request.peer)
-            })
-            .or_else(|| self.sweeps.iter().position(Option::is_none))
+        let index = ordinary_sweep_slot(&self.sweeps, |sweep| sweep.peer == request.peer)
             .ok_or(Refusal::Busy)?;
         let slot = &mut self.sweeps[index];
         let catalogue = self
@@ -153,6 +218,7 @@ impl ArchiveRelayState {
         Ok(PreparedRelayPage {
             sweep: index,
             catalogue: sweep.catalogue.clone(),
+            approval: sweep.approval.clone(),
             entries: start..end,
             next,
         })
@@ -195,17 +261,19 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         self,
         selection: &NativeTextJoinedRowSelection,
         channel: u128,
-        request: NativeChatMemberDependencyIncoming,
+        retained: &mut Option<NativeChatMemberDependencyIncoming>,
         caller: RequestCancellation,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<(), V2MemberSaveRefusal> {
+    ) -> Result<(), MemberReceiverRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        let request = retained.as_ref().ok_or(Refusal::Cancelled)?;
         let waiting = request.cancellation_authority();
         let (reply, approval, observed, auth, fee) =
-            self.with_member_receiver(selection, &caller, |source| {
+            self.try_member_receiver(selection, &caller, |source| {
                 let (peer, wire) = request.current_data().ok_or(Refusal::Cancelled)?;
                 let connection = request.observe_connection().ok_or(Refusal::Cancelled)?;
-                let (admission, approval) = source.require_history_peer(selection, peer)?;
+                let (admission, approval) =
+                    source.require_history_peer(selection, peer, &connection)?;
                 let fee = source
                     .metadata
                     .reserve_join_node(REPLY_FEE)
@@ -219,6 +287,50 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .map_err(|_| Refusal::Failed)?;
                 let scope = source.relay_scope(channel)?;
                 let now = source.node.member_history_time_ms();
+                let still_authorized =
+                    || waiting.authorized() && !caller.is_cancelled() && !approval.is_cancelled();
+                let indexed = selection
+                    .original
+                    .archive_relay
+                    .try_lock()
+                    .map_err(|_| Refusal::Busy)?
+                    .indexed_scope
+                    == Some(scope);
+                if indexed {
+                    let plan = source.prepare_indexed_relay_page(
+                        selection,
+                        RelayRequest {
+                            peer,
+                            admission,
+                            connection,
+                            approval: approval.clone(),
+                            scope,
+                            cursor: query.cursor(),
+                            now,
+                        },
+                        rng,
+                        still_authorized,
+                    )?;
+                    // prepare has released its relay mutex before exporter,
+                    // AEAD, effect observation or native response work.
+                    let page = plan.wire_page()?;
+                    let reply = access
+                        .seal_archive_page(peer, &query, &page, rng)
+                        .map_err(|_| Refusal::Failed)?;
+                    let (observed, auth) = source.effect_data()?;
+                    if !still_authorized() {
+                        return Err(Refusal::Cancelled);
+                    }
+                    plan.require_current(source.store, source.history_scope(channel))?;
+                    selection
+                        .original
+                        .archive_relay
+                        .try_lock()
+                        .map_err(|_| Refusal::Busy)?
+                        .finish_indexed_page(&plan, source.node.member_history_time_ms())?;
+                    let approval = HistoryContactScope::constrain(plan.approval, approval);
+                    return Ok((reply, approval, observed, auth, fee));
+                }
                 let prepared = selection
                     .original
                     .archive_relay
@@ -242,8 +354,6 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .prefix
                     .selected_member_verifier()
                     .map_err(|_| Refusal::Stale)?;
-                let still_authorized =
-                    || waiting.authorized() && !caller.is_cancelled() && !approval.is_cancelled();
                 if !still_authorized() {
                     return Err(Refusal::Cancelled);
                 }
@@ -291,14 +401,22 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     .try_lock()
                     .map_err(|_| Refusal::Busy)?
                     .finish_page(&prepared, source.node.member_history_time_ms())?;
-                Ok((reply, approval, observed, auth, fee))
+                Ok((
+                    reply,
+                    prepared.reply_approval(approval),
+                    observed,
+                    auth,
+                    fee,
+                ))
             })?;
         if !waiting.authorized() {
-            return Err(Refusal::Cancelled);
+            return Err(Refusal::Cancelled.into());
         }
         let caller = HistoryContactScope::constrain(approval, caller);
         let (signal, invocation) = self.dependency_signal(selection, caller, auth, observed);
-        request
+        retained
+            .take()
+            .ok_or(Refusal::Cancelled)?
             .respond(
                 bytes::Bytes::from(reply),
                 Arc::new(ScopeAuthority(signal)),
@@ -307,12 +425,12 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                     _fee: fee,
                 }),
             )
-            .map_err(|_| Refusal::Cancelled)
+            .map_err(|_| Refusal::Cancelled.into())
     }
 }
 
 impl<R: CryptoRngCore> ReceiverSource<'_, R> {
-    fn relay_scope(&self, channel: u128) -> Result<RelayScope, V2MemberSaveRefusal> {
+    pub(super) fn relay_scope(&self, channel: u128) -> Result<RelayScope, V2MemberSaveRefusal> {
         let (head, _, epoch) = self
             .node
             .selected_join_data()
@@ -340,6 +458,25 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         }
         let scope = self.relay_scope(channel)?;
         let now = self.node.member_history_time_ms();
+        let archive = self.history_scope(channel);
+        let indexed = self
+            .store
+            .prepare_shared_history_relay(archive)
+            .map_err(|_| Refusal::Failed)?;
+        let ranges = indexed
+            && self
+                .store
+                .selected_shared_history_is_ranges()
+                .map_err(|_| Refusal::Failed)?;
+        let verifier = self
+            .prefix
+            .selected_member_verifier()
+            .map_err(|_| Refusal::Stale)?;
+        let review_needed = self
+            .prefix
+            .retired_history_data()
+            .iter()
+            .any(|author| verifier.removed_review_coordinates(author).is_ok());
         {
             let mut relay = selection
                 .original
@@ -347,39 +484,100 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 .try_lock()
                 .map_err(|_| Refusal::Busy)?;
             relay.expire(scope, now);
-            if relay.catalogue.as_ref().is_some_and(|value| {
+            relay.review.expire(scope, now);
+            if indexed {
+                // Establish ordinary readiness before any optional removed-only
+                // compatibility work. That separately paid, still-capped cache
+                // neither gates readiness nor supplies ordinary page DATA. Its
+                // old one-turn locator census can still occupy this same row.
+                relay.indexed_scope = Some(scope);
+                relay.catalogue = None;
+                for slot in &mut relay.sweeps {
+                    *slot = None;
+                }
+                if ranges {
+                    // Local mount readiness is enough. Remote removed-review
+                    // reads its strict Admission bucket; never build the old
+                    // whole-archive compatibility census for this profile.
+                    let retired = relay.review.enable_indexed_ranges(scope, now);
+                    drop(relay);
+                    drop(retired);
+                    return Ok(true);
+                }
+                if !review_needed
+                    || relay
+                        .review
+                        .catalogue_fresh(scope, now, CATALOGUE_REFRESH_MS)
+                {
+                    return Ok(true);
+                }
+            } else if relay.catalogue.as_ref().is_some_and(|value| {
                 value.scope == scope && now.saturating_sub(value.created_ms) < CATALOGUE_REFRESH_MS
             }) {
                 return Ok(true);
             }
         }
-        let archive = self.history_scope(channel);
-        if !self
-            .store
-            .advance_shared_history_relay_index(archive)
-            .map_err(|_| Refusal::Failed)?
-        {
-            return Ok(false);
+        match compatibility_turn(
+            self.store.advance_shared_history_relay_index(archive),
+            indexed,
+        )? {
+            CompatibilityTurn::Complete => {}
+            CompatibilityTurn::More => return Ok(false),
+            CompatibilityTurn::Deferred => return Ok(true),
         }
-        let verifier = self
-            .prefix
-            .selected_member_verifier()
-            .map_err(|_| Refusal::Stale)?;
-        let fee = self
-            .metadata
-            .reserve_join_node(CATALOGUE_FEE)
-            .map_err(|_| Refusal::Busy)?;
-        let mut entries = Vec::with_capacity(MAX_SHARED_HISTORY_RECORDS);
-        if !self
+        let fee = if indexed {
+            None
+        } else {
+            Some(
+                self.metadata
+                    .reserve_join_node(CATALOGUE_FEE)
+                    .map_err(|_| Refusal::Busy)?,
+            )
+        };
+        let mut review = review_needed
+            .then(|| {
+                self.metadata
+                    .reserve_join_node(CATALOGUE_FEE)
+                    .ok()
+                    .map(|fee| (Vec::with_capacity(MAX_SHARED_HISTORY_RECORDS), fee))
+            })
+            .flatten();
+        if indexed && review.is_none() {
+            return Ok(true);
+        }
+        let mut retired_admissions = Vec::new();
+        if review.is_some() {
+            retired_admissions.extend(
+                self.prefix
+                    .retired_history_data()
+                    .iter()
+                    .filter(|author| verifier.removed_review_coordinates(author).is_ok())
+                    .map(|author| author.admission_id_data()),
+            );
+            retired_admissions.sort_unstable();
+        }
+        let mut entries = if indexed {
+            Vec::new()
+        } else {
+            Vec::with_capacity(MAX_SHARED_HISTORY_RECORDS)
+        };
+        let inspected = self
             .store
             .inspect_shared_history_relay_index(archive, |entry| {
                 if verifier.observe_live_member(entry.admission).is_ok() {
-                    entries.push(entry);
+                    if !indexed {
+                        entries.push(entry);
+                    }
+                } else if let Some((retired, _)) = &mut review {
+                    if retired_admissions.binary_search(&entry.admission).is_ok() {
+                        retired.push(entry);
+                    }
                 }
-            })
-            .map_err(|_| Refusal::Failed)?
-        {
-            return Ok(false);
+            });
+        match compatibility_turn(inspected, indexed)? {
+            CompatibilityTurn::Complete => {}
+            CompatibilityTurn::More => return Ok(false),
+            CompatibilityTurn::Deferred => return Ok(true),
         }
         if caller.is_cancelled() {
             return Err(Refusal::Cancelled);
@@ -389,12 +587,17 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
             .archive_relay
             .try_lock()
             .map_err(|_| Refusal::Busy)?;
-        relay.catalogue = Some(Arc::new(ArchiveCatalogue {
-            entries,
-            scope,
-            created_ms: now,
-            _fee: fee,
-        }));
+        if let Some(fee) = fee {
+            relay.catalogue = Some(Arc::new(ArchiveCatalogue {
+                entries,
+                scope,
+                created_ms: now,
+                _fee: fee,
+            }));
+        }
+        if let Some((entries, fee)) = review {
+            relay.review.replace_catalogue(entries, scope, now, fee);
+        }
         Ok(true)
     }
 }
@@ -434,6 +637,7 @@ mod tests {
             ..ArchiveRelayState::default()
         };
         let (approval, live) = watch::channel(false);
+        let (new_approval, current) = watch::channel(false);
         let connection = ConnectionLease::default();
         let request = |cursor, connection: &ConnectionLease| RelayRequest {
             peer: PeerId::from_u64(5),
@@ -481,9 +685,98 @@ mod tests {
         assert!(state
             .prepare_page(request(new_cursor, &replacement), &mut rng)
             .is_err());
+        let continuation = RelayRequest {
+            approval: RequestCancellation::new(current.clone(), None),
+            ..request(new_cursor, &connection)
+        };
+        let prepared = state.prepare_page(continuation, &mut rng).unwrap();
+        state.finish_page(&prepared, 7).unwrap();
+        let current = RequestCancellation::new(current, None);
+        let transport_signal = prepared.reply_approval(current.clone());
+        assert!(!transport_signal.is_cancelled());
+
+        // The reply is ready to cross the lower edge. Revoking the original
+        // grant still cancels it even though the equal replacement is live.
         approval.send_replace(true);
+        assert!(transport_signal.is_cancelled());
+        assert!(!current.is_cancelled());
+        assert!(connection.is_live());
         assert!(state
-            .prepare_page(request(new_cursor, &connection), &mut rng)
+            .prepare_page(
+                RelayRequest {
+                    approval: current.clone(),
+                    ..request(new_cursor, &connection)
+                },
+                &mut rng,
+            )
             .is_err());
+        assert!(state
+            .prepare_page(
+                RelayRequest {
+                    approval: current,
+                    ..request(None, &connection)
+                },
+                &mut rng,
+            )
+            .is_ok());
+        drop(new_approval);
+    }
+
+    #[test]
+    fn ordinary_archive_history_relay_can_serve_every_approved_peer_without_evicting_cursors() {
+        let scope = RelayScope {
+            head: OwnerHeaderId::from_bytes([1; 32]),
+            epoch: 2,
+            channel: 3,
+        };
+        let pool = CriticalCatalogReadPool::new(CATALOGUE_FEE).unwrap();
+        let mut state = ArchiveRelayState {
+            catalogue: Some(Arc::new(ArchiveCatalogue {
+                entries: (1..=9)
+                    .map(|i| ArchiveRelayEntry {
+                        action: ActionId::from_bytes([i; 32]),
+                        admission: catcoms_replication::chat::owner_facts::OwnerFactId::from_bytes(
+                            [4; 32],
+                        ),
+                    })
+                    .collect(),
+                scope,
+                created_ms: 0,
+                _fee: pool.try_reserve(CATALOGUE_FEE).unwrap(),
+            })),
+            ..ArchiveRelayState::default()
+        };
+        let (_approval, live) = watch::channel(false);
+        let origins: Vec<_> = (0..=MAX_NATIVE_HISTORY_PEERS)
+            .map(|i| (PeerId::from_u64(i as u64 + 1), ConnectionLease::default()))
+            .collect();
+        let request = |i: usize, cursor| RelayRequest {
+            peer: origins[i].0,
+            admission: OwnerBodyId::from_bytes([i as u8; 32]),
+            connection: origins[i].1.clone(),
+            approval: RequestCancellation::new(live.clone(), None),
+            scope,
+            cursor,
+            now: 7,
+        };
+        let mut rng = ChaCha20Rng::seed_from_u64(9);
+        let cursors: Vec<_> = (0..MAX_NATIVE_HISTORY_PEERS)
+            .map(|i| {
+                let page = state.prepare_page(request(i, None), &mut rng).unwrap();
+                state.finish_page(&page, 7).unwrap();
+                page.next.unwrap()
+            })
+            .collect();
+
+        assert!(matches!(
+            state.prepare_page(request(MAX_NATIVE_HISTORY_PEERS, None), &mut rng),
+            Err(V2MemberSaveRefusal::Busy)
+        ));
+        for (i, cursor) in cursors.into_iter().enumerate() {
+            let page = state
+                .prepare_page(request(i, Some(cursor)), &mut rng)
+                .unwrap();
+            assert_eq!(page.entries, 8..9);
+        }
     }
 }

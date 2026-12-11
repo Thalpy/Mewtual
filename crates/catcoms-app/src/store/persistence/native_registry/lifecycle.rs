@@ -3,6 +3,7 @@
 //! limits, recovery classifications or writing roles.
 use super::*;
 pub(in crate::store) mod governed;
+pub(in crate::store) mod review_declaration;
 pub(in crate::store) mod upgrade;
 
 // Closed version3 physical bounds, checked against the semantic codec by Root.
@@ -110,6 +111,17 @@ impl ExpectedCurrentInputs {
         store: &ServerStore,
     ) -> Result<critical::archive_current_namespace_codec::CurrentLayoutData, AppError> {
         self.require(store)?;
+        let layout = self.authenticate_held_bytes(store)?;
+        self.require(store)?;
+        Ok(layout)
+    }
+
+    // A semantic read of the continuously held marker copies. Its caller
+    // must reprove the exact files before using the returned data.
+    fn authenticate_held_bytes(
+        &self,
+        store: &ServerStore,
+    ) -> Result<critical::archive_current_namespace_codec::CurrentLayoutData, AppError> {
         let key = zeroize::Zeroizing::new(store.keys.db_key()?);
         let archive = critical::archive_bootstrap::read_marker_descriptor_data(
             &key,
@@ -125,7 +137,6 @@ impl ExpectedCurrentInputs {
             layout,
             self.current.raw(),
         )?;
-        self.require(store)?;
         Ok(layout)
     }
     pub(in crate::store) fn require(&self, store: &ServerStore) -> Result<(), AppError> {

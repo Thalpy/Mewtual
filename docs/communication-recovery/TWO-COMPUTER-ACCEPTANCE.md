@@ -8,7 +8,8 @@ behavior. This checklist is a test plan, not a release or activation approval.
 
 Use disposable accounts and a test server. Record the exact commit and binary hash on each
 computer, OS/WebView versions, network type, enabled protocol mode, and UTC start/end times.
-Keep the same binary on both computers for the initial run. Retain diagnostics locally;
+Use builds from the same commit and with the same protocol settings for the initial run.
+Use the same binary on hosts with matching platforms. Retain diagnostics locally;
 review them for private addresses, identities and message content before sharing them.
 
 Two computers can establish an endpoint-to-endpoint baseline across separate networks. They
@@ -21,7 +22,7 @@ diagram, a failed direct dial, or a selected candidate label alone.
 
 - The chosen head has matching complete root, native and frontend results, static/build
   checks and adversarial review. Record failures and dependency advisories without waivers.
-- For V2 cases, production App setup/cleanup, native-authorized SDP/ICE, actual RTC adoption,
+- For voice V2 cases, production App setup/cleanup, native-authorized SDP/ICE, actual RTC adoption,
   microphone tracks and immutable legacy exclusion must exist. A test-only broker script or
   the contract call driver does not satisfy this condition. Do not manually turn on the
   production switch to bypass missing implementation.
@@ -30,6 +31,69 @@ diagram, a failed direct dial, or a selected candidate label alone.
   experiment is useful feasibility evidence, not this implementation.
 - Have a rollback build and a fresh test profile available. Preserve the original profiles
   when testing upgrades; never substitute a fresh profile for a claimed migration result.
+
+## Text Chat V2
+
+Use a reviewed Chat V2 acceptance build after the text gates pass. Start
+with a founder and one member on separate networks and independent vaults.
+Keep the voice and media entry conditions for their own cases.
+
+Install **Mewtual Chat V2 Preview** on each test computer. Close any previous
+preview before upgrading. Existing preview vaults keep the same application
+identifier, `com.catcoms.desktop.chat-v2-preview`. On a first install, create
+a test vault and group. Install updates by hand and record the exact version.
+
+For the founder-offline check, use three separate vaults. Give each joining
+member only the founder's invitation and address. Wait for both to reach the same
+membership epoch and for a direct, authenticated connection between the two ordinary
+members. Record whether it formed automatically before anyone shared a member
+contact or entered another address. If a contact was supplied, that run verifies
+delivery over an established connection. The native three-vault regression supplies
+a member address explicitly. With the founder offline, it interrupts the author's
+app after a signed Flipnote edit, reopens it, and verifies that the other member
+automatically fetches the exact frame and keeps it across its own restart.
+The automatic discovery regression also restarts both ordinary members and verifies
+Wiki delivery with the founder offline. Across the internet, record whether a
+reachable member or a previously verified public address was available.
+
+With the direct connection established, close the founder process. Send a new
+chat message and publish an announcement on a board the founder had already opened.
+Edit the announcement and delete it. Check each change on the other member before
+starting the founder again. Upload a previously unseen file and download it from
+the other peer. Create a Wiki page or a Studio score, edit it from the second
+member and reopen both vaults. Capture whether the member connection and missed
+changes recover by themselves after restart.
+
+1. Create the group on the founder and join from the member using the
+   approved founder address. On the member, use **Connect and remember**
+   to retain that route. Save a message and a reply in each direction.
+   Confirm that the receiver sees the other device's message and author.
+2. Disconnect the member. On both devices, reply to a previously shared
+   message, edit an existing message you authored and delete another.
+   Close and reopen the member while disconnected. Restore the network
+   and check that both devices converge without resending. Check the
+   visible replies, edits and deletions after closing and reopening both
+   applications again.
+3. In the founder's server settings, enable **Chat debug details**.
+   Open **Chat history** in the member list and check the originals, edits and
+   deletions. On the member, confirm the founder's audit controls and
+   records are unavailable. Record whether retained originals match
+   the actions originally authored.
+4. With the member connected, reopen the founder and remove the member.
+   Check that the member sees the removal and loses its composer. Use
+   a fresh invitation to rejoin the same device. Verify the new
+   membership can send and that selected historical replies still
+   display after a solo reopen.
+
+5. At the end, locally leave the conversation on the founder. Close and
+   reopen the app, unlock the departed vault and choose **Open saved
+   history**. Compare the original, edit and deletion to the earlier
+   founder audit. Lock the view, confirm the records clear and reopen
+   it using the passphrase again.
+
+Record which passes used a restored route and which required an explicit
+connection, along with disconnect and recovery times. Use additional
+isolated peers for the alternate-helper and 20- and 50-member scenarios.
 
 ## Cases and evidence
 

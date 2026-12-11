@@ -19,13 +19,21 @@ mod history;
 mod invite;
 mod publication;
 mod receiving;
+mod removal;
 mod replies;
+pub(in crate::store) mod review;
+mod review_decision;
+mod review_delivery;
 #[cfg(test)]
 mod tests;
 pub use publication::{NativeTextColdFounderPublication, NativeTextColdFounderPublicationReceipt};
 pub use receiving::{NativeTextColdFounderMemberIngress, NativeTextColdFounderMemberReceiver};
 pub use replies::{NativeTextColdFounderGoverningRequest, NativeTextColdFounderGoverningRequests};
 pub use replies::{NativeTextColdFounderJoinRequest, NativeTextColdFounderJoinRequests};
+pub use review::{
+    NativeTextFounderReviewExchange, NativeTextFounderReviewPage, NativeTextFounderReviewReply,
+    NativeTextFounderReviewResult, NativeTextFounderReviewSweep,
+};
 
 #[derive(Debug)]
 struct IngressScope {
@@ -64,7 +72,7 @@ impl RequestAuthority for IngressScope {
 pub struct NativeTextColdFounderSource {
     ingress: Option<replies::Owner>,
     governing_ingress: Option<replies::Owner>,
-    received: Option<receiving::Ledger>,
+    received: Option<crate::store::persistence::v2_member_transport::FounderReceiveLedger>,
     member: Option<Box<crate::store::persistence::RecoveredMemberLane>>,
     invite: crate::store::persistence::RecoveredFounderInvite,
     actor: Option<super::super::join_tcp::Loan>,
@@ -72,6 +80,7 @@ pub struct NativeTextColdFounderSource {
     sdk: Option<PreparedV2FounderRecoveredAdd>,
     // The cold writer pays for the Sync pending scaffold until it drains.
     add: Option<Box<crate::store::persistence::v2_text::PreparedColdGovernedAdd>>,
+    removal: Option<Box<removal::PendingRecoveredRemoval>>,
     governed: Option<Box<HeldColdFounderAdd>>,
     genesis_sdk: Option<Box<crate::store::persistence::RetainedPromotedGenesisSdk>>,
     genesis: Option<Box<HeldColdFounderGenesis>>,
@@ -114,6 +123,7 @@ impl NativeTextJoinedStorage {
                     member: None,
                     invite: Default::default(),
                     add: None,
+                    removal: None,
                     actor: None,
                     tcp: None,
                     sdk: None,
@@ -144,6 +154,13 @@ impl NativeTextColdFounderSource {
             // writer. End retirement can safely wake the waiting UI lock.
             drop(sdk.retire_recovered_add_for_closed_ui(closed, rng)?);
         }
+        if let Some(sdk) = self
+            .genesis_sdk
+            .as_mut()
+            .and_then(|role| role.member_bound_mut())
+        {
+            drop(sdk.retire_first_add_for_closed_ui(closed, rng)?);
+        }
         Ok(())
     }
 
@@ -153,6 +170,13 @@ impl NativeTextColdFounderSource {
     ) -> Result<(), AppError> {
         if let Some(sdk) = self.sdk.as_mut() {
             sdk.discard_recovered_add_for_closed_source(closed)?;
+        }
+        if let Some(sdk) = self
+            .genesis_sdk
+            .as_mut()
+            .and_then(|role| role.member_bound_mut())
+        {
+            sdk.discard_first_add_for_closed_source(closed)?;
         }
         Ok(())
     }
@@ -278,7 +302,7 @@ impl NativeTextColdFounderSource {
         ui_budget: crate::store::NativeUiInvocationBudget,
         policy: &crate::store::NativeTextSourcePolicy,
         secret: &[u8],
-        inputs: crate::store::NativeTextCreationInputs<R>,
+        mut inputs: crate::store::NativeTextCreationInputs<R>,
         caller: &RequestCancellation,
     ) -> Result<RecoveredFounderNativeSources<R>, AppError> {
         let vault = self.take_original_native_vault(atoms, ui_budget.clone(), caller)?;
@@ -286,16 +310,33 @@ impl NativeTextColdFounderSource {
             .prepare_native_authentication(ui_budget.prepare()?)
             .verify(secret)?;
         if let Err(original) = self.require_recovered_checkpoint(caller) {
-            // Only this fresh authenticated startup path can settle a
-            // wholly stored successor. An installed runtime always keeps
-            // the strict reader, including while its own writer is active.
+            // Only fresh authenticated startup can settle a stored
+            // successor or retire a reservation from before SDK Entry.
+            // Installed runtimes always keep the strict reader.
             if self.governed.is_some() || self.sdk.is_some() || self.genesis.is_some() {
                 return Err(original);
             }
             let found =
                 self.work
                     .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                        HeldColdFounderAdd::complete_staged_add(
+                        if HeldColdFounderAdd::complete_staged_membership(
+                            store,
+                            &self.source,
+                            self.selection.binding.pin,
+                            caller,
+                            inputs.recovery_control_rng(),
+                        )? {
+                            return Ok(true);
+                        }
+                        if HeldColdFounderAdd::retire_later_membership_reservation_startup(
+                            store,
+                            &self.source,
+                            self.selection.binding.pin,
+                            caller,
+                        )? {
+                            return Ok(true);
+                        }
+                        HeldColdFounderGenesis::retire_first_add_reservation_startup(
                             store,
                             &self.source,
                             self.selection.binding.pin,
@@ -310,7 +351,12 @@ impl NativeTextColdFounderSource {
         if let Some(governed) = self.governed.as_deref_mut() {
             self.work
                 .with_recovered_founder_store(&self.selection, &self.source, |store| {
-                    governed.cover_selected_add_startup(store, &self.source, caller)
+                    governed.cover_selected_membership_startup(store, &self.source, caller)
+                })?;
+        } else if let Some(genesis) = self.genesis.as_deref_mut() {
+            self.work
+                .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                    genesis.cover_promoted_genesis_startup(store, &self.source, caller)
                 })?;
         }
         self.bind_original_tcp(caller)?;
@@ -356,6 +402,7 @@ impl NativeTextColdFounderSource {
         (
             catcoms_net::NativeChatJoinIngress,
             catcoms_net::NativeChatMemberIngress,
+            catcoms_net::NativeWorkspaceIngress,
         ),
         AppError,
     > {
@@ -363,6 +410,7 @@ impl NativeTextColdFounderSource {
         Ok((
             mesh.native_chat_join_ingress().ok_or_else(refused)?,
             mesh.native_chat_member_ingress().ok_or_else(refused)?,
+            mesh.native_workspace_ingress().ok_or_else(refused)?,
         ))
     }
 
@@ -371,6 +419,17 @@ impl NativeTextColdFounderSource {
     ) -> Result<catcoms_net::NativeChatMemberDependencies, AppError> {
         let mesh = self.actor.as_ref().ok_or_else(refused)?.borrow()?;
         mesh.native_chat_member_dependencies().ok_or_else(refused)
+    }
+
+    pub(in crate::store::critical_namespaces::native_registry) fn runtime_member_discovery(
+        &self,
+    ) -> Result<(catcoms_net::NativeChatDiscovery, ([u8; 38], u16)), AppError> {
+        let actor = self.actor.as_ref().ok_or_else(refused)?;
+        let lane = actor
+            .borrow()?
+            .native_chat_discovery()
+            .ok_or_else(refused)?;
+        Ok((lane, actor.listener_data()?))
     }
 
     #[cfg(test)]
@@ -402,10 +461,21 @@ impl NativeTextColdFounderSource {
         drop(self.governing_ingress.take());
         drop(self.received.take());
         drop(self.actor.take());
-        match self.tcp.as_ref() {
+        let tcp_drained = match self.tcp.as_ref() {
             Some(original) => original.try_retire(),
             None => Ok(true),
+        }?;
+        // Stop the TCP jobs before probing the admission publication gate.
+        // A former reader must drain on the same Core before Source retires.
+        if !tcp_drained {
+            return Ok(false);
         }
+        self.retain_selected_removal_for_close()
+            .map_err(|_| crate::store::NativeTextSourceRetirementRefusal::Unknown)?;
+        Ok(self
+            .governed
+            .as_deref_mut()
+            .is_none_or(HeldColdFounderAdd::drain_removed_admission))
     }
 
     /// Check the exact selected first Add, restore its closed MLS graph and
@@ -416,6 +486,20 @@ impl NativeTextColdFounderSource {
     ) -> Result<(OwnerHeaderId, u64), AppError> {
         if negative.is_cancelled() {
             return Err(refused());
+        }
+        if self.removal.is_some() {
+            // Only its original command may cross the owned Remove writer
+            // while disk selection and live Core/SDK are being reconciled.
+            return Err(AppError::ChatV2RegistryBusy);
+        }
+        if self.genesis.is_some() {
+            // A live first Join can have selected Head while its original
+            // SDK and Core are still in the genesis owner.
+            return Err(if self.add.is_some() {
+                AppError::ChatV2RegistryBusy
+            } else {
+                refused()
+            });
         }
         let selected = self.work.restore_recovered_founder_add(
             &self.selection,

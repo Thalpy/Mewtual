@@ -27,12 +27,12 @@ use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use catcoms_app::store::{MountedVault, MAX_UI_STATE_BYTES};
 use catcoms_app::{
-    channel_id, spawn, AppEvent, Cid, CidHasher, DeviceId, FileListing, FileRef, InviteJoinPlan,
-    Livery, PairingLedger, PairingSecrets, PerServerGrant, Profile, ReconnectPolicy,
-    ReconnectRoute, Server, ServerActor, ServerNet, ServerRecord, ServerStore, StorageHealth,
-    StorageSnapshot, CHUNK_BYTES, MAX_AVATAR_BYTES, MAX_BANNER_BYTES, MAX_FILE_BYTES,
-    MAX_RECONNECT_ROUTES, MAX_RECONNECT_ROUTE_BYTES, MAX_SERVER_BANNER_BYTES,
-    MAX_SERVER_CURSOR_BYTES, MAX_SERVER_ICON_BYTES,
+    channel_id, spawn, AppEvent, Cid, CidHasher, DeviceId, FileRef, InviteJoinPlan, Livery,
+    PairingLedger, PairingSecrets, PerServerGrant, Profile, ReconnectPolicy, ReconnectRoute,
+    Server, ServerActor, ServerNet, ServerRecord, ServerStore, StorageHealth, StorageSnapshot,
+    CHUNK_BYTES, MAX_AVATAR_BYTES, MAX_BANNER_BYTES, MAX_FILE_BYTES, MAX_RECONNECT_ROUTES,
+    MAX_RECONNECT_ROUTE_BYTES, MAX_SERVER_BANNER_BYTES, MAX_SERVER_CURSOR_BYTES,
+    MAX_SERVER_ICON_BYTES,
 };
 use catcoms_discovery::{
     parse_peer_dial_route, Candidate, DialEndpoint, DiscoveryPolicy, EndpointDialScheduler,
@@ -612,6 +612,7 @@ struct AppState {
     network_changes: NetworkChangeSignal,
     /// Streamed uploads in flight, keyed by `(server, native token)`. See [`RegisteredUpload`].
     uploads: Mutex<HashMap<UploadKey, RegisteredUpload>>,
+    upload_capacity: upload_session::Capacity,
     /// Cache housekeeping shared across servers: leave-cleanup claims and the Studio reference
     /// service's pacing. See [`cache_housekeeping`].
     cache: cache_housekeeping::CacheBridge,
@@ -684,14 +685,71 @@ struct PendingUpload {
     touched_at: u64,
 }
 
+#[derive(Clone)]
+enum UploadBackend {
+    Legacy(ServerActor),
+    Native(Arc<native_text::files::Upload>),
+}
+impl UploadBackend {
+    fn same_instance(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Legacy(a), Self::Legacy(b)) => a.same_instance(b),
+            (Self::Native(a), Self::Native(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+    fn installed(&self, servers: &server_table::ServerTable, server: u64, instance: u64) -> bool {
+        match self {
+            Self::Legacy(actor) => servers
+                .legacy(&server)
+                .is_some_and(|row| row.instance == instance && row.actor.same_instance(actor)),
+            Self::Native(owner) => owner.source.matches(servers),
+        }
+    }
+    async fn discard_upload(&self, chunks: Vec<FileRef>) {
+        match self {
+            Self::Legacy(actor) => actor.discard_upload(chunks).await,
+            Self::Native(owner) => owner.discard(chunks).await,
+        }
+    }
+    async fn seal(
+        &self,
+        state: &AppState,
+        bytes: Vec<u8>,
+        mime: String,
+    ) -> Result<FileRef, String> {
+        match self {
+            Self::Legacy(actor) => actor.seal_upload_chunk(bytes, mime).await,
+            Self::Native(owner) => owner.seal(state, bytes, mime).await,
+        }
+    }
+}
+
+async fn upload_backend_for(state: &AppState, key: &UploadKey) -> Result<UploadBackend, String> {
+    let (backend, instance) = state
+        .uploads
+        .lock()
+        .await
+        .get(key)
+        .map(|up| (up.actor.clone(), up.instance))
+        .ok_or("no such upload")?;
+    let table = state.servers.lock().await;
+    if backend.installed(&table, key.0, instance) {
+        Ok(backend)
+    } else {
+        Err("the server changed while uploading".into())
+    }
+}
+
 /// Native custody of a streamed upload, separate from its pure slice/parser state. Numeric
 /// server IDs and a later unlock cannot replace the actor/session that began this transfer.
 /// Keeping the original actor also makes cancellation cleanup independent of registry lookup.
 struct RegisteredUpload {
+    reservation: Option<Arc<upload_session::Reservation>>,
     pending: PendingUpload,
     generation: u64,
     instance: u64,
-    actor: ServerActor,
+    actor: UploadBackend,
 }
 impl std::ops::Deref for RegisteredUpload {
     type Target = PendingUpload;
@@ -804,6 +862,7 @@ impl PendingUpload {
     /// Sealed vault bytes this upload is holding but has not published. What a quota on staged
     /// data has to count: an entry cap alone bounds nothing, because one entry can stage a whole
     /// 256 MiB file.
+    #[cfg(test)]
     fn staged_bytes(&self) -> u64 {
         self.chunks.len() as u64 * CHUNK_BYTES as u64
     }
@@ -1155,7 +1214,15 @@ impl UiSessionGate<'_> {
         }
         // Preserve the existing resumable -> actual store lock order and repeat the atomic
         // fence AFTER both awaits. A lock request can arrive while either mutex is busy.
-        if *self.resumable.lock().await && self.store.lock().await.is_some() && !self.is_closed() {
+        if *self.resumable.lock().await
+            && self
+                .store
+                .lock()
+                .await
+                .as_ref()
+                .is_some_and(|vault| !matches!(vault, MountedVault::TextV2Retired(_)))
+            && !self.is_closed()
+        {
             Ok(())
         } else {
             Err("the vault is locked".into())
@@ -1509,36 +1576,7 @@ struct UiJukeEntry {
     link: String,
 }
 
-/// A shared file as serialized to the frontend. `cid` is the hex content address used to
-/// download it.
-#[derive(Serialize, Clone)]
-struct UiFile {
-    name: String,
-    size: u64,
-    mime: String,
-    cid: String,
-    author: String,
-    /// Full attested signer identity. Empty for unsigned/invalid legacy listings.
-    author_identity: String,
-    /// Cryptographic group-bound proof for the uploader label; legacy listings are false.
-    author_verified: bool,
-    path: String,
-    /// Chunks of this file already held locally (availability indicator).
-    held: u32,
-    /// Total chunks the file is split into.
-    total: u32,
-    /// Internal join key for the exact actor snapshot. The webview neither needs nor gets this
-    /// digest; it only sees whether the native verified-inventory policy admitted the row.
-    #[serde(skip_serializing)]
-    manifest_version: [u8; 32],
-    /// When this listing drops out of circulation, ms epoch. `null` means either "keep forever"
-    /// or "never recorded"; `expires_known` tells those apart. Recorded metadata only: nothing
-    /// enforces it yet (see `catcoms_app::FileExpiry`).
-    expires: Option<u64>,
-    /// Whether an expiry was ever recorded for this listing. `false` = a legacy share from before
-    /// expiry existed ("not recorded"); `true` + `expires == null` = an explicit keep-forever.
-    expires_known: bool,
-}
+use catcoms_app::{ui_file, UiFile};
 
 /// Where a file is referenced across the server; the Properties pane's "Used in" row.
 #[derive(Serialize, Clone)]
@@ -1626,24 +1664,6 @@ struct UiStorageRepair {
     attempted_chunks: usize,
     recovered_chunks: usize,
     health: UiStorageHealth,
-}
-
-fn ui_file(listing: FileListing) -> UiFile {
-    UiFile {
-        name: listing.entry.name,
-        size: listing.entry.size,
-        mime: listing.entry.mime,
-        cid: hex::encode(&listing.entry.cid),
-        author: listing.entry.author,
-        author_identity: listing.entry.author_identity,
-        author_verified: listing.entry.author_verified,
-        path: listing.entry.path,
-        held: listing.held_chunks,
-        total: listing.total_chunks,
-        manifest_version: listing.manifest_version,
-        expires: listing.entry.expires.deadline_ms(),
-        expires_known: listing.entry.expires.is_recorded(),
-    }
 }
 
 fn storage_category(mime: &str) -> &'static str {
@@ -3328,7 +3348,7 @@ fn collides_with_envelope(value: &serde_json::Value) -> bool {
 /// a fact the caller knows and nothing else can recover, and a wrong answer here asserts a causal
 /// link that never existed.
 fn emit_tracked<S: Serialize + Clone>(
-    app: &AppHandle,
+    app: &AppHandle<impl tauri::Runtime>,
     name: &'static str,
     payload: S,
     trace: catcoms_diagnostics::TraceId,
@@ -8288,6 +8308,7 @@ async fn get_badges(
 async fn begin_file_upload(
     state: State<'_, AppState>,
     server: u64,
+    expected_context: Option<String>,
     upload_id: String,
     mime: String,
     size: u64,
@@ -8309,10 +8330,6 @@ async fn begin_file_upload(
     let generation = keep_session::invocation_generation(&state)
         .await
         .map_err(|e| op.fail(codes::SESSION_LOCKED, e))?;
-    let (actor, instance) = actor_instance_of(&state, server)
-        .await
-        .map_err(|e| op.fail(e.code(), e.message()))?;
-    let actor = op.bind_actor(actor);
     if upload_id.is_empty()
         || upload_id.len() > MAX_UPLOAD_ID_BYTES
         || !upload_id
@@ -8324,13 +8341,32 @@ async fn begin_file_upload(
     // This server's own limit, which the owner sets and which can never exceed the protocol
     // ceiling. Checked here rather than only at publish so an over-large file is refused before
     // a single slice is staged, instead of after the whole thing has been sealed into the vault.
-    let limit = actor.file_size_limit().await;
-    if size > limit {
-        return Err(op.fail(
-            codes::FILE_UPLOAD_REFUSED,
-            format!("file is larger than this server's {limit}-byte limit"),
-        ));
-    }
+    let (actor, instance) = if let Some(context) = expected_context {
+        if mime.len() > catcoms_replication::file_index::MAX_FILE_MIME_BYTES {
+            return Err(op.fail(codes::FILE_UPLOAD_REFUSED, "file MIME is too long"));
+        }
+        let selected = native_text::files::Selection::capture(&state, server, &context)
+            .await
+            .map_err(|e| op.fail(codes::FILE_UPLOAD_REFUSED, e))?;
+        let (owner, instance) = selected
+            .begin(&state, size)
+            .await
+            .map_err(|e| op.fail(codes::FILE_UPLOAD_REFUSED, e))?;
+        (UploadBackend::Native(owner), instance)
+    } else {
+        let (actor, instance) = actor_instance_of(&state, server)
+            .await
+            .map_err(|e| op.fail(e.code(), e.message()))?;
+        let actor = op.bind_actor(actor);
+        let limit = actor.file_size_limit().await;
+        if size > limit {
+            return Err(op.fail(
+                codes::FILE_UPLOAD_REFUSED,
+                format!("file is larger than this server's {limit}-byte limit"),
+            ));
+        }
+        (UploadBackend::Legacy(actor), instance)
+    };
     let chunk_total = upload_chunk_count(size);
     let token = mint_upload_token();
     let now = SystemClock.now_ms();
@@ -8338,6 +8374,7 @@ async fn begin_file_upload(
         &state,
         token.clone(),
         RegisteredUpload {
+            reservation: None,
             generation,
             instance,
             actor,
@@ -8391,8 +8428,8 @@ async fn begin_file_upload(
 /// not line up. A rejected slice fails the whole upload rather than being skipped, because the
 /// running whole-file address has already absorbed what came before it.
 #[tauri::command]
-async fn push_file_chunk(
-    app: AppHandle,
+async fn push_file_chunk<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     server: u64,
     token: String,
@@ -8406,19 +8443,14 @@ async fn push_file_chunk(
     // difference.
     trace: Option<String>,
 ) -> Result<(), String> {
-    let actor = actor_of(&state, server).await?;
     // Bound the decode before doing it: base64 expands by 4/3, so this cannot be a legal slice
     // however it decodes. The decoded length is then held to the exact bound below.
     if data.len() > UPLOAD_SLICE_BYTES * 2 {
         return Err("upload slice is larger than one slice".into());
     }
-    let bytes = B64
-        .decode(data.as_bytes())
-        .map_err(|e| format!("bad slice data: {e}"))?;
-    if bytes.len() > UPLOAD_SLICE_BYTES {
-        return Err("upload slice is larger than one slice".into());
-    }
     let key = (server, token);
+    require_unlocked_session(&state).await?;
+    let actor = upload_backend_for(&state, &key).await?;
     // Validate and buffer under the lock, then seal outside it: an actor round-trip must never
     // happen while holding a lock every other upload needs.
     let (full_chunk, mime, chunk_total, upload_id, generation) = {
@@ -8431,6 +8463,14 @@ async fn push_file_chunk(
             || !up.actor.same_instance(&actor)
         {
             return Err("this upload is no longer active".into());
+        }
+        // Decode only after token/session validation. The map serializes this bounded CPU step,
+        // so concurrent IPC cannot accumulate decoded slices while waiting for their upload.
+        let bytes = B64
+            .decode(data.as_bytes())
+            .map_err(|e| format!("bad slice data: {e}"))?;
+        if bytes.len() > UPLOAD_SLICE_BYTES {
+            return Err("upload slice is larger than one slice".into());
         }
         (
             up.admit_slice(offset, &bytes)?,
@@ -8472,19 +8512,19 @@ async fn push_file_chunk(
 /// the only safe thing to do with it is collect it.
 async fn seal_pending_chunk(
     state: &AppState,
-    actor: &ServerActor,
+    actor: &UploadBackend,
     key: &UploadKey,
     chunk: Vec<u8>,
     mime: String,
 ) -> Result<usize, String> {
-    let index = {
+    let (index, _reservation) = {
         let uploads = state.uploads.lock().await;
         uploads
             .get(key)
-            .and_then(|up| up.sealing)
+            .and_then(|up| up.sealing.zip(up.reservation.clone()))
             .ok_or_else(|| "no such upload".to_string())?
     };
-    let sealed = actor.seal_upload_chunk(chunk, mime).await;
+    let sealed = actor.seal(state, chunk, mime).await;
     let mut uploads = state.uploads.lock().await;
     match sealed {
         Ok(file_ref) => {
@@ -8526,8 +8566,8 @@ async fn seal_pending_chunk(
 /// matches what the chunks were actually sealed with.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-async fn finish_file_upload(
-    app: AppHandle,
+async fn finish_file_upload<R: tauri::Runtime>(
+    app: AppHandle<R>,
     state: State<'_, AppState>,
     server: u64,
     token: String,
@@ -8544,8 +8584,13 @@ async fn finish_file_upload(
         server,
         None,
     );
-    let actor = op.actor(&state, server).await?;
     let key = (server, token);
+    require_unlocked_session(&state)
+        .await
+        .map_err(|e| op.fail(codes::FILE_UPLOAD_FAILED, e))?;
+    let actor = upload_backend_for(&state, &key)
+        .await
+        .map_err(|e| op.fail(codes::FILE_UPLOAD_FAILED, e))?;
     // Seal whatever the last slices left buffered: a file whose size is not a whole number of
     // chunks ends with a short one, and an empty file is still one (empty) chunk.
     let tail = {
@@ -8572,7 +8617,10 @@ async fn finish_file_upload(
         .await
         .map_err(|e| op.fail(codes::FILE_UPLOAD_FAILED, e))?;
     let (actor, instance) = admitted.origin();
-    let actor = op.bind_actor(actor);
+    let actor = match actor {
+        UploadBackend::Legacy(a) => UploadBackend::Legacy(op.bind_actor(a)),
+        native => native,
+    };
     let persist_actor = actor.clone();
     let op = Arc::new(op);
     let settled_op = op.clone();
@@ -8586,18 +8634,27 @@ async fn finish_file_upload(
             let pending = upload.pending;
             let cid = pending.address.cid();
             let chunk_total = pending.chunk_total;
-            let upload_id = pending.upload_id;
+            let upload_id = pending.upload_id.clone();
             let sealed = pending.chunks.clone();
-            let published = actor
-                .publish_upload(
-                    name,
-                    pending.mime,
-                    path,
-                    *cid.as_bytes(),
-                    pending.declared_size,
-                    pending.chunks,
-                )
-                .await;
+            let published = match &actor {
+                UploadBackend::Legacy(actor) => {
+                    actor
+                        .publish_upload(
+                            name,
+                            pending.mime,
+                            path,
+                            *cid.as_bytes(),
+                            pending.declared_size,
+                            pending.chunks,
+                        )
+                        .await
+                }
+                UploadBackend::Native(owner) => {
+                    owner
+                        .publish(&app.state::<AppState>(), name, path, pending)
+                        .await
+                }
+            };
             let hex = match published {
                 Ok(hex) => hex,
                 Err(error) => {
@@ -8623,7 +8680,9 @@ async fn finish_file_upload(
             // Publication has settled before commit releases. Persistence is background-safe and
             // exact-instance bound; it must run AFTER release to preserve leave's persist?commit
             // lock order. A lock may complete during persistence, but never ahead of publication.
-            let _ = persist_server_instance(&state, server, instance, persist_actor).await;
+            if let UploadBackend::Legacy(actor) = persist_actor {
+                let _ = persist_server_instance(&state, server, instance, actor).await;
+            }
             match outcome {
                 Ok(hex) => {
                     settled_op.succeeded("FILE.UPLOAD.PUBLISHED");
@@ -9613,7 +9672,21 @@ async fn file_available(
 
 /// Remove a shared file from the index by content-address hex (owner/admin only).
 #[tauri::command]
-async fn delete_file(state: State<'_, AppState>, server: u64, cid: String) -> Result<(), String> {
+async fn delete_file(
+    state: State<'_, AppState>,
+    server: u64,
+    cid: String,
+    expected_context: Option<String>,
+    manifest_version: Option<[u8; 32]>,
+) -> Result<(), String> {
+    if let Some(context) = expected_context {
+        let owner = native_text::files::Selection::capture(&state, server, &context).await?;
+        let job = catcoms_app::store::NativeFileRequest::remove_listing(
+            Cid::from_hex(&cid).ok_or("Invalid file address.")?,
+            manifest_version.ok_or("The file selection changed.")?,
+        );
+        return owner.change_listing(&state, job).await;
+    }
     let raw = hex::decode(cid.trim()).map_err(|e| format!("bad cid: {e}"))?;
     let actor = actor_of(&state, server).await?;
     actor.delete_file(raw).await?;
@@ -9634,7 +9707,21 @@ async fn set_file_expiry(
     cid: String,
     path: String,
     expires: Option<u64>,
+    expected_context: Option<String>,
+    manifest_version: Option<[u8; 32]>,
+    listing_id: Option<[u8; 32]>,
 ) -> Result<(), String> {
+    if let Some(context) = expected_context {
+        let owner = native_text::files::Selection::capture(&state, server, &context).await?;
+        let job = catcoms_app::store::NativeFileRequest::change_expiry(
+            Cid::from_hex(&cid).ok_or("Invalid file address.")?,
+            manifest_version.ok_or("The file selection changed.")?,
+            &path,
+            expires,
+            listing_id.ok_or("The file listing changed.")?,
+        );
+        return owner.change_listing(&state, job).await;
+    }
     let raw = hex::decode(cid.trim()).map_err(|e| format!("bad cid: {e}"))?;
     let actor = actor_of(&state, server).await?;
     actor.set_file_expiry(raw, path, expires).await?;
@@ -15692,6 +15779,8 @@ async fn save_group_file(
     fresh_copy: Option<bool>,
     save_as: Option<bool>,
     replace_older: Option<bool>,
+    expected_context: Option<String>,
+    manifest_version: Option<[u8; 32]>,
 ) -> Result<SavedFileResult, String> {
     let generation = keep_session::invocation_generation(&state).await?;
     if operation.as_ref().is_some_and(|id| {
@@ -15707,6 +15796,25 @@ async fn save_group_file(
         .try_into()
         .map_err(|_| "bad cid length".to_string())?;
     let resume = resume.as_deref().map(private_downloads::id).transpose()?;
+    if let Some(context) = expected_context {
+        if resume.is_some() || expected_intent.is_some() || fresh_copy.is_some() {
+            return Err("This transfer has no resumable download record.".into());
+        }
+        let selected = native_text::files::Selection::capture(&state, server, &context).await?;
+        return native_text::files::save::save(
+            &app,
+            &state,
+            selected,
+            generation,
+            Cid::from_bytes(target),
+            manifest_version,
+            &name,
+            operation,
+            save_as.unwrap_or(false),
+            replace_older.unwrap_or(false),
+        )
+        .await;
+    }
     let (actor, instance) = actor_instance_of(&state, server).await?;
     let origin = keep_session::for_actor(&state, server, &actor, generation)
         .await
@@ -16203,9 +16311,9 @@ async fn authenticate_mounted_store(
         // mounted native owner must remain intact until its checked cold and
         // authenticated re-entry paths exist. It is never permission to try an
         // old opener against the same mount or restore its old flat registry.
-        Some(MountedVault::TextV2(_)) => Err(catcoms_app::AppError::Invalid(
-            "Chat V2 vault opening is not enabled yet.".into(),
-        )),
+        Some(MountedVault::TextV2(_) | MountedVault::TextV2Retired(_)) => Err(
+            catcoms_app::AppError::Invalid("Chat V2 vault opening is not enabled yet.".into()),
+        ),
     }
 }
 
@@ -17163,6 +17271,7 @@ fn register_ui_lock_request(state: &AppState) -> u64 {
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1);
     state.session_lock_requested.store(true, Ordering::SeqCst);
+    state.native_text.lock_retired_ui();
     keep_session::revoke(state);
     state.admin_chat_ledger.retire();
     generation
@@ -19480,6 +19589,17 @@ pub fn run() {
                 .load(Ordering::SeqCst);
             tauri::async_runtime::spawn(async move {
                 let state = handle.state::<AppState>();
+                if path.starts_with("/v2/") {
+                    native_text::files::media::serve(
+                        &state,
+                        &path,
+                        range,
+                        expected_generation,
+                        |response| responder.respond(response),
+                    )
+                    .await;
+                    return;
+                }
                 // Capture authorization before any actor/disk await, then hold its native commit
                 // boundary through the synchronous responder publication. A stale response is
                 // replaced by a bodyless denial rather than escaping after explicit lock.

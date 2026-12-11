@@ -8,7 +8,18 @@ use catcoms_rt::NativeChatKeyDrain;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Weak;
 const PREPARATIONS_CLOSED: usize = 1 << (usize::BITS - 1);
+// Local admission and a single paid joined-chat publication have different
+// lifetimes. They share this word with closure so the retiree sees one
+// atomic accounting boundary across the handoff to the transport.
+const PUBLICATION: usize = PREPARATIONS_CLOSED >> 1;
+const PREPARATION_COUNT: usize = PUBLICATION - 1;
 const MAX_PREPARATIONS: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PreparationRefusal {
+    Busy,
+    Closed,
+}
 
 /// Fee-only collection control. Neither capture acknowledgements nor a future
 /// negative observer may retain the collection, an issuer or Physical here.
@@ -33,13 +44,24 @@ impl Control {
             .ok()
             .map(|_| UiAddPass(&self.ui_add_pass))
     }
-    pub(super) fn enter_preparation(self: &Arc<Self>) -> Option<PreparationEnd> {
+    pub(super) fn enter_preparation(
+        self: &Arc<Self>,
+    ) -> Result<PreparationEnd, PreparationRefusal> {
         self.preparations
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |value| {
-                (value & PREPARATIONS_CLOSED == 0 && value < MAX_PREPARATIONS).then_some(value + 1)
+                (value & PREPARATIONS_CLOSED == 0 && (value & PREPARATION_COUNT) < MAX_PREPARATIONS)
+                    .then_some(value + 1)
             })
-            .ok()?;
-        Some(PreparationEnd(self.clone()))
+            .map_err(|observed| {
+                // Classify the exact refused admission. A later load could
+                // see a slot released or a different retirement state.
+                if observed & PREPARATIONS_CLOSED != 0 {
+                    PreparationRefusal::Closed
+                } else {
+                    PreparationRefusal::Busy
+                }
+            })?;
+        Ok(PreparationEnd(self.clone()))
     }
     pub(super) fn close_preparations(&self) {
         self.preparations
@@ -60,11 +82,120 @@ impl Drop for UiAddPass<'_> {
 /// Admission and closure share one packed atomic: no delayed increment can
 /// arrive behind CLOSED+zero. LAST after actual preparation custody leaves.
 pub(super) struct PreparationEnd(Arc<Control>);
+impl PreparationEnd {
+    /// Only an admitted preparation can reserve the one publication. Keep both
+    /// guards during signing and setup. On success the mesh retains publication
+    /// custody while returning the local preparation to contacts and catch-up.
+    pub(super) fn reserve_publication(&self) -> Result<PublicationEnd, PreparationRefusal> {
+        self.0
+            .preparations
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |state| {
+                (state & (PREPARATIONS_CLOSED | PUBLICATION) == 0).then_some(state | PUBLICATION)
+            })
+            .map_err(|state| {
+                if state & PREPARATIONS_CLOSED != 0 {
+                    PreparationRefusal::Closed
+                } else {
+                    PreparationRefusal::Busy
+                }
+            })?;
+        Ok(PublicationEnd(self.0.clone()))
+    }
+}
+
+/// Kept alongside the frame reservation and original physical SourceWork through
+/// the actual publish. A retired collection cannot drain with this bit set.
+pub(super) struct PublicationEnd(Arc<Control>);
+#[cfg(test)]
+impl std::fmt::Debug for PublicationEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PublicationEnd")
+    }
+}
+impl Drop for PublicationEnd {
+    fn drop(&mut self) {
+        let previous = self
+            .0
+            .preparations
+            .fetch_and(!PUBLICATION, Ordering::SeqCst);
+        debug_assert_ne!(previous & PUBLICATION, 0);
+    }
+}
+
 impl Drop for PreparationEnd {
     fn drop(&mut self) {
         let previous = self.0.preparations.fetch_sub(1, Ordering::SeqCst);
-        debug_assert!(previous & !PREPARATIONS_CLOSED != 0);
+        debug_assert!(previous & PREPARATION_COUNT != 0);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn parked_publication_leaves_two_local_turns_and_still_blocks_source_retirement() {
+    let pool = crate::store::CriticalCatalogReadPool::new(4096).unwrap();
+    let control = Arc::new(Control::new(pool.try_reserve(4096).unwrap()));
+    let preparing = control.enter_preparation().unwrap();
+    let poll = control.enter_preparation().unwrap();
+    let wire = preparing.reserve_publication().unwrap();
+    assert!(matches!(
+        poll.reserve_publication(),
+        Err(PreparationRefusal::Busy)
+    ));
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Busy)
+    ));
+    drop(preparing);
+    // The governing response still owns its turn. A fresh checked operation
+    // can apply it or prepare a member contact without waiting for this send.
+    let contact = control.enter_preparation().unwrap();
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Busy)
+    ));
+    control.close_preparations();
+    assert!(matches!(
+        contact.reserve_publication(),
+        Err(PreparationRefusal::Closed)
+    ));
+    drop((poll, contact));
+    let (_owner, signal) = tokio::sync::watch::channel(false);
+    let submitted =
+        catcoms_rt::RequestCancellation::new(signal, None).retain_custody(Arc::new(wire));
+    // The transport can serialize the frame and retain just its keepalive.
+    // Cancelling or dropping the submitter cannot return this reservation.
+    let driver = submitted.keepalive().unwrap();
+    drop(submitted);
+    assert!(!control.preparations_drained());
+    drop(driver);
+    assert!(control.preparations_drained());
+}
+
+#[cfg(test)]
+#[test]
+fn preparation_admission_distinguishes_full_from_closed() {
+    let pool = crate::store::CriticalCatalogReadPool::new(4096).unwrap();
+    let control = Arc::new(Control::new(pool.try_reserve(4096).unwrap()));
+    let first = control.enter_preparation().unwrap();
+    let second = control.enter_preparation().unwrap();
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Busy)
+    ));
+    drop(first);
+    let replacement = control.enter_preparation().unwrap();
+    control.close_preparations();
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Closed)
+    ));
+    assert!(!control.preparations_drained());
+    drop((replacement, second));
+    assert!(control.preparations_drained());
+    assert!(matches!(
+        control.enter_preparation(),
+        Err(PreparationRefusal::Closed)
+    ));
 }
 
 pub(super) fn invoice<T: MeshTransport, R: CryptoRngCore>() -> usize {
@@ -222,15 +353,55 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSources<T, R> {
     /// Its caller has already fenced the actual UI generation. No entries lock,
     /// RT owner/issuer lookup, payment release, SDK call or IO occurs here.
     pub fn capture_retirement(&self) -> NativeTextSourceRetirementPreparation<T, R> {
+        self.close_for_retirement();
+        self.retirement_capture(self.claim_retirement())
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn capture_departure_retirement(
+        &self,
+        command: &NativeTextSourceCommand,
+        row_is_live: impl FnOnce() -> bool,
+    ) -> Result<NativeTextSourceRetirementPreparation<T, R>, AppError> {
+        let ack = self
+            .claim_retirement()
+            .ok_or(AppError::ChatV2RegistryBusy)?;
+        // A concurrent whole retirement or UI generation change must refuse
+        // before this invocation fences a live source. Native separately
+        // arbitrates its detached job against whole-vault shutdown.
+        self.require_command(command)?;
+        if !row_is_live() {
+            return Err(refused());
+        }
+        self.close_for_retirement();
+        Ok(self.retirement_capture(Some(ack)))
+    }
+
+    fn close_for_retirement(&self) {
         self.scope.close_first();
         self.retirement.close_preparations();
         self.pending_join.close_keys();
-        let ack = self
-            .retirement
+    }
+
+    fn claim_retirement(&self) -> Option<CaptureAck> {
+        self.retirement
             .captured
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .ok()
-            .map(|_| CaptureAck(self.retirement.clone()));
+            .map(|_| CaptureAck(self.retirement.clone()))
+    }
+
+    #[cfg(feature = "native-chat-test-hooks")]
+    #[doc(hidden)]
+    pub fn hold_local_departure_claim_for_test(&self) -> Option<impl FnOnce() + 'static> {
+        let claim = self.claim_retirement()?;
+        Some(move || drop(claim))
+    }
+
+    fn retirement_capture(
+        &self,
+        ack: Option<CaptureAck>,
+    ) -> NativeTextSourceRetirementPreparation<T, R> {
         NativeTextSourceRetirementPreparation {
             book: Arc::downgrade(&self.entries),
             #[cfg(test)]
@@ -249,6 +420,12 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSourceRetirementPreparation<T
     /// directly to the worker; lost finish/reply cannot briefly admit a second.
     pub fn finish(
         mut self,
+    ) -> Result<NativeTextSourceRetirement<T, R>, NativeTextSourceRetirementRefusal> {
+        self.finish_retained()
+    }
+
+    pub(super) fn finish_retained(
+        &mut self,
     ) -> Result<NativeTextSourceRetirement<T, R>, NativeTextSourceRetirementRefusal> {
         use NativeTextSourceRetirementRefusal as Error;
         if self.ack.is_none() {
@@ -284,6 +461,46 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextSourceRetirementPreparation<T
 }
 
 impl<T: MeshTransport, R: CryptoRngCore> NativeTextSourceRetirement<T, R> {
+    /// Advance the original drain and commit one prepared local departure.
+    /// None keeps the same preparation and retirement for a later pass. Once
+    /// the commit cut is entered the plan is spent, even on error. Any files
+    /// after an ambiguous write are reconciled only by the original cold opener.
+    #[cfg(any(windows, target_os = "linux"))]
+    pub(super) fn try_commit_local_departure(
+        &mut self,
+        prepared: &mut Option<NativeTextPreparedLocalDeparture>,
+    ) -> Result<Option<NativeTextLocalDepartureReceipt>, AppError> {
+        let original = prepared.as_ref().ok_or_else(refused)?;
+        if !original.is_for(&self._ack.0) {
+            return Err(refused());
+        }
+        if self.try_retire().map_err(|_| refused())? == NativeTextSourceRetirementStatus::Pending {
+            return Ok(None);
+        }
+        let Some(metadata) = original.work().metadata() else {
+            return if original.work().is_live_cached() {
+                Ok(None)
+            } else {
+                Err(refused())
+            };
+        };
+        let mut entered = false;
+        let result = metadata.local_departure(|store| {
+            entered = true;
+            original.commit(store)?;
+            Ok(NativeTextLocalDepartureReceipt::new(original.row_data()))
+        });
+        drop(metadata);
+        if entered {
+            // Drop the independently paid proof and physical handle outside
+            // the metadata/cell and catalog writer guards.
+            drop(prepared.take());
+        } else if matches!(&result, Err(AppError::ChatV2RegistryBusy)) {
+            return Ok(None);
+        }
+        result.map(Some)
+    }
+
     /// Make one bounded pass over original rows. SDK/transport destruction and
     /// any admitted finite SDK close work execute outside every control writer.
     /// Pending preserves the same partial SDK state for another pass; there is

@@ -319,6 +319,214 @@ fn same_vault_rejoin_catalog_adds_only_its_critical_capability() {
 }
 
 #[test]
+fn installed_rejoin_catalog_binding_requires_the_exact_encrypted_birth_frame() {
+    use crate::store::critical_namespaces::{
+        rejoin_namespace as rejoin, review_receive_namespace as review,
+        shared_history_namespace as history,
+    };
+    use rand_core::SeedableRng;
+
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let initial_review = review::prepare_declaration(&shared, &VAULT).unwrap();
+    let receipt = grammar::parse_review_receive_family(&initial_review, &VAULT, true).unwrap();
+    let descriptor = receipt.review_receive_payload.unwrap();
+    let born = rejoin::prepare_declaration(&shared, &VAULT).unwrap();
+    let pre_review = rejoin::prepare_declaration(&initial_review, &VAULT).unwrap();
+    let generation = outer::parse(&born, &VAULT, outer::MAX_ENVELOPE_PLAIN)
+        .unwrap()
+        .generation;
+    let key = [0x91; 32];
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x921);
+    let mut seal =
+        |plain: &[u8]| crate::store::frame(&catcoms_crypto::seal(&key, plain, &mut rng).unwrap());
+    let original = seal(&born);
+    let resealed = seal(&born);
+    let old_review = seal(&pre_review);
+    for direct in [&original, &old_review] {
+        let exact = *blake3::hash(direct).as_bytes();
+        assert!(matches!(
+            rejoin::inspect_installed_catalog_binding(&key, direct, &VAULT).unwrap(),
+            rejoin::InstalledCatalogBindingData::Direct
+        ));
+        assert_eq!(
+            rejoin::selected_frame_digest(&key, direct, &VAULT).unwrap(),
+            exact
+        );
+    }
+    let child = |generation, descriptor: &[u8]| {
+        let mut data = Encoder::with_capacity(200);
+        data.put_bytes(b"catcoms/chat-v2/review-receiver-rejoin-parent/v1\0")
+            .unwrap();
+        data.put_bytes(descriptor).unwrap();
+        data.put_u64(generation);
+        data.put_bytes(blake3::hash(&original).as_bytes()).unwrap();
+        catalog_declaration::insert_entry_data(&born, &VAULT, review::ID, 2, &data.finish())
+            .unwrap()
+    };
+    let plain = child(generation, descriptor);
+    let linked = grammar::parse_linked_review_receive_family(&plain, &VAULT).unwrap();
+    let linked_descriptor = linked.review_receive_payload.unwrap();
+    assert!(linked.rejoin_payload.is_some());
+    assert_eq!(linked.count, 0);
+    assert!(linked.join_version.is_none());
+    assert_ne!(
+        review::marker_data(&key, linked_descriptor).unwrap(),
+        review::marker_data(&key, descriptor).unwrap(),
+    );
+    assert!(review::marker_data(&key, &linked_descriptor[1..]).is_err());
+    assert!(grammar::parse_linked_review_receive_family(&born, &VAULT).is_err());
+    assert!(grammar::parse_linked_review_receive_family(&pre_review, &VAULT).is_err());
+    assert!(grammar::parse_review_receive_family(&pre_review, &VAULT, true).is_ok());
+    assert!(grammar::parse_linked_review_receive_family(&plain, &[0xee; 32]).is_err());
+    assert!(grammar::parse_linked_review_receive_family(
+        &child(generation - 1, descriptor),
+        &VAULT
+    )
+    .is_err());
+    assert!(
+        grammar::parse_linked_review_receive_family(&child(generation, &[0x44; 32]), &VAULT)
+            .is_err()
+    );
+    let extended = seal(&plain);
+    let rejoin::InstalledCatalogBindingData::ReviewSuccessor(parent) =
+        rejoin::inspect_installed_catalog_binding(&key, &extended, &VAULT).unwrap()
+    else {
+        panic!("linked ID12 must be recognized only by installed replay");
+    };
+    assert_eq!(
+        parent
+            .verify_installed_parent(&key, &original, &extended, &VAULT)
+            .unwrap(),
+        *blake3::hash(&original).as_bytes()
+    );
+    assert!(rejoin::selected_frame_digest(&key, &extended, &VAULT).is_err());
+    assert!(grammar::parse_review_receive_family(&plain, &VAULT, true).is_err());
+    assert!(parent
+        .verify_installed_parent(&key, &resealed, &extended, &VAULT)
+        .is_err());
+    assert!(parent
+        .verify_installed_parent(&key, &old_review, &extended, &VAULT)
+        .is_err());
+    assert!(parent
+        .verify_installed_parent(&key, &original, &extended, &[0xee; 32])
+        .is_err());
+    assert!(parent
+        .verify_installed_parent(&key, &original[..original.len() - 1], &extended, &VAULT)
+        .is_err());
+    let wrong_generation = seal(&child(generation - 1, descriptor));
+    assert!(rejoin::inspect_installed_catalog_binding(&key, &wrong_generation, &VAULT).is_err());
+    let invalid_descriptor = seal(&child(generation, &[0x44; 32]));
+    let rejoin::InstalledCatalogBindingData::ReviewSuccessor(invalid) =
+        rejoin::inspect_installed_catalog_binding(&key, &invalid_descriptor, &VAULT).unwrap()
+    else {
+        panic!("descriptor validation is separate from link parsing");
+    };
+    assert!(invalid
+        .verify_installed_parent(&key, &original, &invalid_descriptor, &VAULT)
+        .is_err());
+}
+
+#[test]
+fn linked_a2_review_claim_authenticates_to_the_old_cleaner_and_refuses_its_grammar() {
+    use crate::store::critical_namespaces::{
+        governance_layout::codec,
+        rejoin_namespace as rejoin,
+        review_receive_namespace::bootstrap::linked::{
+            ChainCut, LinkedReviewSeed, ParentFootprint,
+        },
+        shared_history_namespace as history,
+    };
+    use rand_core::SeedableRng;
+
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let born = rejoin::prepare_declaration(&shared, &VAULT).unwrap();
+    let layout = grammar::parse_rejoin_native_registry_layout(&born, &VAULT, true)
+        .unwrap()
+        .current_layout
+        .unwrap();
+    let key = [0xd2; 32];
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x9921);
+    let original = crate::store::frame(&catcoms_crypto::seal(&key, &born, &mut rng).unwrap());
+    let footprint = ParentFootprint {
+        layout,
+        fixed_roles: [0x91; 32],
+        a1: ChainCut {
+            original_pending: [0x92; 32],
+            birth_epoch: 1,
+            selected_epoch: 3,
+            transcript: [0x94; 32],
+        },
+        a2: ChainCut {
+            original_pending: [0x93; 32],
+            birth_epoch: 4,
+            selected_epoch: 6,
+            transcript: [0x95; 32],
+        },
+    };
+    let initial = [0x96; 80];
+    let seed = LinkedReviewSeed::prepare(
+        &key,
+        footprint,
+        &original,
+        |_, _| Ok(Zeroizing::new(initial.to_vec())),
+        &mut rng,
+    )
+    .unwrap();
+    // Simulate the released native governance classifier's two decisions.
+    // An authenticated unsupported kind cannot become disposable first debt.
+    let prior_plain = codec::open_native_seed(&key, &seed).unwrap();
+    assert!(codec::parse_native_seed(&key, &VAULT, &prior_plain).is_err());
+    let opened = LinkedReviewSeed::open(&key, &seed).unwrap();
+    let data = opened.data(&key, &VAULT).unwrap();
+    assert!(data.footprint == footprint);
+    assert_eq!(data.original, original);
+    assert_eq!(data.initial, initial);
+    assert_ne!(data.candidate, original);
+    assert_ne!(data.marker, [0; 32]);
+    assert!(opened.data(&key, &[0xe7; 32]).is_err());
+    assert!(LinkedReviewSeed::open(&[0xd3; 32], &seed).is_err());
+    assert!(LinkedReviewSeed::open(&key, &seed[..seed.len() - 1]).is_err());
+    let mut tampered = seed.to_vec();
+    *tampered.last_mut().unwrap() ^= 1;
+    assert!(LinkedReviewSeed::open(&key, &tampered).is_err());
+    for invalid in [
+        ParentFootprint {
+            a2: footprint.a1,
+            ..footprint
+        },
+        ParentFootprint {
+            a2: ChainCut {
+                birth_epoch: 2,
+                ..footprint.a2
+            },
+            ..footprint
+        },
+        ParentFootprint {
+            layout: CurrentLayoutData {
+                root: [0xd4; 32],
+                ..layout
+            },
+            ..footprint
+        },
+    ] {
+        assert!(LinkedReviewSeed::prepare(
+            &key,
+            invalid,
+            &original,
+            |_, _| panic!("invalid parent cannot prepare a receiver"),
+            &mut rng,
+        )
+        .is_err());
+    }
+
+    crate::store::persistence::governance_layout::joined::review_receive::check_linked_outputs_at_each_cut_for_test(
+        &key, footprint, &original, &mut rng,
+    );
+}
+
+#[test]
 fn same_vault_rejoin_framed_stage_requires_its_authenticated_selected_parent() {
     use crate::store::critical_namespaces::{rejoin_namespace as rejoin, shared_history_namespace};
     use rand_core::SeedableRng;
@@ -395,4 +603,400 @@ fn shared_history_seed_retains_exact_catalogs_marker_and_pin_index() {
     )
     .is_err());
     assert!(history::validate_marker(&key, layout, b"foreign descriptor", opened.marker).is_err());
+}
+
+#[test]
+fn review_hold_namespace_preserves_the_exact_base_and_refuses_id9() {
+    use crate::store::critical_namespaces::{
+        rejoin_namespace as rejoin, review_hold_namespace as review,
+        shared_history_namespace as history,
+    };
+    let (joined, _) = joined_catalog();
+    assert!(review::prepare_declaration(&joined, &VAULT).is_err());
+    let prior = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let candidate = review::prepare_declaration(&prior, &VAULT).unwrap();
+    review::verify_declaration(&prior, &candidate, &VAULT).unwrap();
+    assert!(grammar::parse_native_rejoin_startup(&candidate, &VAULT, true).is_err());
+    assert!(review::prepare_declaration(&candidate, &VAULT).is_err());
+    assert!(review::verify_declaration(&prior, &candidate, &[0x93; 32]).is_err());
+    assert!(review::verify_declaration(&joined, &candidate, &VAULT).is_err());
+
+    let parsed = grammar::parse_review_hold_family(&candidate, &VAULT, true).unwrap();
+    let descriptor = parsed.review_hold_payload.unwrap();
+    let marker = review::marker_data(&[1; 32], descriptor).unwrap();
+    assert_ne!(marker, review::marker_data(&[2; 32], descriptor).unwrap());
+    assert!(review::marker_data(&[1; 32], &descriptor[..31]).is_err());
+    let a2 = rejoin::prepare_declaration(&prior, &VAULT).unwrap();
+    assert!(review::prepare_declaration(&a2, &VAULT).is_err());
+    let mixed = catalog_declaration::insert_entry_data(
+        &a2,
+        &VAULT,
+        review::ID,
+        review::VERSION,
+        descriptor,
+    )
+    .unwrap();
+    assert!(grammar::parse_review_hold_family(&mixed, &VAULT, true).is_err());
+
+    let mut changed = descriptor.to_vec();
+    changed[0] ^= 1;
+    for (version, bytes) in [(2, descriptor), (review::VERSION, changed.as_slice())] {
+        let malformed =
+            catalog_declaration::insert_entry_data(&prior, &VAULT, review::ID, version, bytes)
+                .unwrap();
+        assert!(review::verify_declaration(&prior, &malformed, &VAULT).is_err());
+    }
+}
+
+#[test]
+fn decision_namespace_is_an_explicit_successor_of_the_original_hold_catalog() {
+    use crate::store::critical_namespaces::{
+        review_decision_namespace as decisions, review_hold_namespace as holds,
+        shared_history_namespace as history,
+    };
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    assert!(decisions::prepare_declaration(&shared, &VAULT).is_err());
+    let held = holds::prepare_declaration(&shared, &VAULT).unwrap();
+    let selected = decisions::prepare_declaration(&held, &VAULT).unwrap();
+    decisions::verify_declaration(&held, &selected, &VAULT).unwrap();
+    assert!(grammar::parse_review_hold_family(&selected, &VAULT, true).is_err());
+    assert!(grammar::parse_native_rejoin_startup(&selected, &VAULT, true).is_err());
+    assert!(grammar::parse_review_decision_family(&held, &VAULT, true).is_err());
+    assert!(decisions::prepare_declaration(&selected, &VAULT).is_err());
+
+    let parsed = grammar::parse_review_decision_family(&selected, &VAULT, true).unwrap();
+    let descriptor = parsed.review_decision_payload.unwrap();
+    assert_eq!(
+        parsed.review_hold_payload,
+        grammar::parse_review_hold_family(&held, &VAULT, true)
+            .unwrap()
+            .review_hold_payload,
+    );
+    let key = [11; 32];
+    assert_ne!(
+        decisions::marker_data(&key, descriptor).unwrap(),
+        holds::marker_data(&key, descriptor).unwrap(),
+    );
+    assert!(decisions::verify_declaration(&held, &selected, &[1; 32]).is_err());
+    let mut altered = descriptor.to_vec();
+    altered[0] ^= 1;
+    for (version, payload) in [(2, descriptor), (decisions::VERSION, altered.as_slice())] {
+        let malformed =
+            catalog_declaration::insert_entry_data(&held, &VAULT, decisions::ID, version, payload)
+                .unwrap();
+        assert!(grammar::parse_review_decision_family(&malformed, &VAULT, true).is_err());
+    }
+}
+
+#[test]
+fn received_review_namespace_precedes_rejoin_and_keeps_the_legacy_grammar_closed() {
+    use crate::store::critical_namespaces::{
+        rejoin_namespace as rejoin, review_receive_namespace as review,
+        shared_history_namespace as history,
+    };
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let recipient = review::prepare_declaration(&shared, &VAULT).unwrap();
+    review::verify_declaration(&shared, &recipient, &VAULT).unwrap();
+    assert!(grammar::parse_native_review_startup(&recipient, &VAULT, true).is_err());
+    assert!(grammar::parse_review_receive_family(&shared, &VAULT, true).is_err());
+    assert!(review::prepare_declaration(&recipient, &VAULT).is_err());
+    let parsed = grammar::parse_review_receive_family(&recipient, &VAULT, true).unwrap();
+    let review_descriptor = parsed.review_receive_payload.unwrap();
+    assert_ne!(
+        review::marker_data(&[1; 32], review_descriptor).unwrap(),
+        review::marker_data(&[2; 32], review_descriptor).unwrap()
+    );
+    let mut altered = review_descriptor.to_vec();
+    altered[0] ^= 1;
+    let forged = catalog_declaration::insert_entry_data(
+        &shared,
+        &VAULT,
+        review::ID,
+        review::VERSION,
+        &altered,
+    )
+    .unwrap();
+    assert!(grammar::parse_review_receive_family(&forged, &VAULT, true).is_err());
+
+    let prior_rejoin = rejoin::prepare_declaration(&shared, &VAULT).unwrap();
+    assert!(review::prepare_declaration(&prior_rejoin, &VAULT).is_err());
+    let prior = grammar::parse_rejoin_native_registry_layout(&prior_rejoin, &VAULT, true).unwrap();
+    let rejoin_descriptor = prior.rejoin_payload.unwrap();
+    // ID9's descriptor independently binds the same original base.
+    let combined = rejoin::prepare_declaration(&recipient, &VAULT).unwrap();
+    rejoin::verify_declaration(&recipient, &combined, &VAULT).unwrap();
+    let next = grammar::parse_review_receive_family(&combined, &VAULT, true).unwrap();
+    assert_eq!(next.review_receive_payload, Some(review_descriptor));
+    assert_eq!(next.rejoin_payload, Some(rejoin_descriptor));
+    assert!(rejoin::prepare_declaration(&combined, &VAULT).is_err());
+    assert!(rejoin::verify_declaration(&recipient, &prior_rejoin, &VAULT).is_err());
+    assert!(grammar::parse_rejoin_native_registry_layout(&combined, &VAULT, true).is_err());
+
+    use catcoms_crypto::seal;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+    let mut rng = ChaCha20Rng::seed_from_u64(4912);
+    let key = [97; 32];
+    let original = crate::store::frame(&seal(&key, &recipient, &mut rng).unwrap());
+    let successor = rejoin::prepare_framed_declaration(&key, &original, &VAULT, &mut rng).unwrap();
+    rejoin::verify_framed_declaration(&key, &original, &successor, &VAULT).unwrap();
+    assert_eq!(
+        rejoin::selected_frame_digest(&key, &successor, &VAULT).unwrap(),
+        *blake3::hash(&successor).as_bytes()
+    );
+    assert!(rejoin::selected_frame_digest(&key, &original, &VAULT).is_err());
+}
+
+#[test]
+fn fresh_native_review_layout_accepts_exact_review_successors_without_cold_authority() {
+    use crate::store::critical_namespaces::{
+        native_registry::{
+            lifecycle::{admission::Handler, preparation::Policy},
+            preparation::NativeRegistryHandler,
+        },
+        rejoin_namespace as rejoin, review_decision_namespace as decisions,
+        review_hold_namespace as holds, review_receive_namespace as recipients,
+        shared_history_namespace::{self as history, Opening},
+    };
+    use crate::store::CriticalCatalogReadPool;
+
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let hold = holds::prepare_declaration(&shared, &VAULT).unwrap();
+    let decision = decisions::prepare_declaration(&hold, &VAULT).unwrap();
+    let recipient = recipients::prepare_declaration(&shared, &VAULT).unwrap();
+    let rejoined = rejoin::prepare_declaration(&recipient, &VAULT).unwrap();
+    let policy = Policy::new(
+        CriticalCatalogReadPool::new(
+            crate::store::critical_namespaces::native_registry::lifecycle::preparation::PREPARATION_FEE,
+        ).unwrap(),
+        Policy::required_persistent_capacity(),
+    ).unwrap();
+    let original = Handler::from_reserved(&policy, policy.reserve().unwrap()).unwrap();
+    let before = NativeRegistryHandler::GovernedLifecycle(
+        original
+            .clone()
+            .with_shared_history_layout(Opening::Required),
+    );
+    let warm = NativeRegistryHandler::GovernedLifecycle(original.with_warm_review_layout());
+    assert!(!warm.accepts_review_recovery());
+    assert!(before.parse_layout(&shared, &VAULT, true).is_ok());
+    assert!(warm.parse_layout(&shared, &VAULT, true).is_ok());
+    for review in [&hold, &decision, &recipient] {
+        assert!(before.parse_layout(review, &VAULT, true).is_err());
+        assert!(warm.parse_layout(review, &VAULT, true).is_ok());
+        assert!(warm.parse_layout(review, &[33; 32], true).is_err());
+    }
+    assert!(warm.parse_layout(&rejoined, &VAULT, true).is_err());
+}
+
+#[test]
+fn founder_review_seed_replays_the_exact_predecessor_and_requires_each_leaf() {
+    use crate::store::critical_namespaces::{
+        archive_current_namespace_codec::CurrentLayoutData,
+        rejoin_namespace,
+        review_hold_namespace::declaration::{
+            AuthenticatedSeed, FounderLeaves, PreparedDeclaration, ReviewDeclarationKind,
+        },
+        shared_history_namespace,
+    };
+    use crate::store::frame;
+    use catcoms_crypto::seal;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+    let mut rng = ChaCha20Rng::seed_from_u64(4901);
+    let key = [91; 32];
+    let (joined, _) = joined_catalog();
+    let old = shared_history_namespace::prepare_declaration(&joined, &VAULT).unwrap();
+    let layout = grammar::parse_shared_history_native_registry_layout(&old, &VAULT, true)
+        .unwrap()
+        .current_layout
+        .unwrap();
+    let original = frame(&seal(&key, &old, &mut rng).unwrap());
+    let leaves = FounderLeaves {
+        row: [1; 32],
+        index: [2; 32],
+        pins: [3; 32],
+        history: [4; 32],
+    };
+    let kind = ReviewDeclarationKind::Hold;
+    let prepared =
+        PreparedDeclaration::prepare(kind, &key, &original, layout, leaves, &mut rng).unwrap();
+    for end in 0..prepared.seed.len() {
+        assert!(AuthenticatedSeed::is_incomplete_scratch(
+            kind,
+            &prepared.seed[..end]
+        ));
+    }
+    assert!(!AuthenticatedSeed::is_incomplete_scratch(
+        kind,
+        &prepared.seed
+    ));
+    assert!(!AuthenticatedSeed::is_incomplete_scratch(kind, b"unknown"));
+    let seed = AuthenticatedSeed::open(kind, &key, &prepared.seed).unwrap();
+    let recovered = seed.validate(&key, layout, leaves).unwrap();
+    assert_eq!(recovered.original, original);
+    assert_eq!(recovered.candidate, prepared.candidate.as_slice());
+    assert_eq!(recovered.marker, prepared.marker);
+    for changed in [
+        FounderLeaves {
+            row: [101; 32],
+            ..leaves
+        },
+        FounderLeaves {
+            index: [102; 32],
+            ..leaves
+        },
+        FounderLeaves {
+            pins: [103; 32],
+            ..leaves
+        },
+        FounderLeaves {
+            history: [104; 32],
+            ..leaves
+        },
+    ] {
+        assert!(seed.validate(&key, layout, changed).is_err());
+    }
+    let wrong = CurrentLayoutData {
+        root: [14; 32],
+        ..layout
+    };
+    assert!(seed.validate(&key, wrong, leaves).is_err());
+    assert!(AuthenticatedSeed::open(kind, &[90; 32], &prepared.seed).is_err());
+    let decision_kind = ReviewDeclarationKind::Decision;
+    assert!(AuthenticatedSeed::open(decision_kind, &key, &prepared.seed).is_err());
+    assert!(
+        PreparedDeclaration::prepare(decision_kind, &key, &original, layout, leaves, &mut rng)
+            .is_err()
+    );
+    let decision = PreparedDeclaration::prepare(
+        decision_kind,
+        &key,
+        &prepared.candidate,
+        layout,
+        leaves,
+        &mut rng,
+    )
+    .unwrap();
+    assert!(AuthenticatedSeed::open(kind, &key, &decision.seed).is_err());
+    let decision_seed = AuthenticatedSeed::open(decision_kind, &key, &decision.seed).unwrap();
+    let next = decision_seed.validate(&key, layout, leaves).unwrap();
+    assert_eq!(next.original, recovered.candidate);
+    assert_eq!(next.candidate, decision.candidate.as_slice());
+    assert_ne!(next.marker, recovered.marker);
+    let mut tainted = prepared.seed;
+    *tainted.last_mut().unwrap() ^= 1;
+    assert!(!AuthenticatedSeed::is_incomplete_scratch(kind, &tainted));
+    assert!(AuthenticatedSeed::open(kind, &key, &tainted).is_err());
+
+    let a2 = rejoin_namespace::prepare_declaration(&old, &VAULT).unwrap();
+    let frame = frame(&seal(&key, &a2, &mut rng).unwrap());
+    assert!(PreparedDeclaration::prepare(kind, &key, &frame, layout, leaves, &mut rng).is_err());
+}
+
+#[test]
+fn indexed_shared_history_requires_its_exact_original_descriptor_and_private_reader() {
+    use crate::store::critical_namespaces::{
+        indexed_shared_history_namespace as indexed, shared_history_namespace as history,
+    };
+    let (joined, _) = joined_catalog();
+    let original = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let candidate = indexed::prepare_declaration(&original, &VAULT).unwrap();
+    indexed::verify_declaration(&original, &candidate, &VAULT).unwrap();
+    assert!(indexed::prepare_declaration(&candidate, &VAULT).is_err());
+    assert!(
+        grammar::parse_shared_history_native_registry_layout(&candidate, &VAULT, true).is_err()
+    );
+    assert!(grammar::parse_native_review_startup(&candidate, &VAULT, true).is_err());
+    assert!(grammar::parse_indexed_shared_history_base(&candidate, &[40; 32], true).is_err());
+    let existing =
+        grammar::parse_shared_history_native_registry_layout(&original, &VAULT, true).unwrap();
+    let selected = grammar::parse_indexed_shared_history_base(&candidate, &VAULT, true).unwrap();
+    assert_eq!(
+        selected.shared_history_payload,
+        existing.shared_history_payload
+    );
+    let descriptor = selected.indexed_history_payload.unwrap();
+    assert_ne!(
+        indexed::marker_data(&[1; 32], descriptor).unwrap(),
+        indexed::marker_data(&[2; 32], descriptor).unwrap(),
+    );
+    assert!(grammar::successor(&existing.summary([1; 32]), &selected.summary([2; 32])).is_err());
+    let mut altered = descriptor.to_vec();
+    altered[0] ^= 1;
+    for (version, payload) in [(indexed::VERSION, altered.as_slice()), (2, descriptor)] {
+        let forged = catalog_declaration::insert_entry_data(
+            &original,
+            &VAULT,
+            indexed::ID,
+            version,
+            payload,
+        )
+        .unwrap();
+        assert!(indexed::verify_declaration(&original, &forged, &VAULT).is_err());
+    }
+}
+
+#[test]
+fn indexed_shared_history_seed_revalidates_bound_empty_head_and_original_native_leaves() {
+    use crate::store::{
+        critical_namespaces::{
+            indexed_shared_history_namespace::bootstrap::{
+                AuthenticatedArchiveSeed, IndexedArchiveParent, PreparedArchiveDeclaration,
+            },
+            shared_history_namespace as history,
+        },
+        frame,
+        persistence::v2_shared_history::{
+            prepare_empty_indexed_history_head, verify_empty_indexed_history_head,
+        },
+    };
+    use catcoms_crypto::seal;
+    use rand_chacha::ChaCha20Rng;
+    use rand_core::SeedableRng;
+
+    let (joined, _) = joined_catalog();
+    let shared = history::prepare_declaration(&joined, &VAULT).unwrap();
+    let parsed =
+        grammar::parse_shared_history_native_registry_layout(&shared, &VAULT, true).unwrap();
+    let parent = IndexedArchiveParent {
+        layout: parsed.current_layout.unwrap(),
+        native_registry: [21; 32],
+        joined_pins: [22; 32],
+        original_archive: [23; 32],
+    };
+    let mut rng = ChaCha20Rng::seed_from_u64(1413);
+    let catalog_key = [24; 32];
+    let archive_key = [25; 32];
+    let original = frame(&seal(&catalog_key, &shared, &mut rng).unwrap());
+    let prepared = PreparedArchiveDeclaration::prepare(
+        &catalog_key,
+        parent,
+        &original,
+        |scope, rng| prepare_empty_indexed_history_head(&archive_key, *scope, rng),
+        &mut rng,
+    )
+    .unwrap();
+    let seed = AuthenticatedArchiveSeed::open(&catalog_key, &prepared.seed).unwrap();
+    let check = |scope: &[u8; 32], head: &[u8]| {
+        verify_empty_indexed_history_head(&archive_key, *scope, head)
+    };
+    let selected = seed.validate(&catalog_key, parent, check).unwrap();
+    assert_eq!(selected.original, original);
+    assert_ne!(selected.candidate, original);
+    assert!(!selected.initial_head.is_empty());
+    assert_ne!(selected.marker, [0; 32]);
+    let foreign = IndexedArchiveParent {
+        joined_pins: [26; 32],
+        ..parent
+    };
+    assert!(seed.validate(&catalog_key, foreign, check).is_err());
+    assert!(seed
+        .validate(&catalog_key, parent, |scope, head| {
+            verify_empty_indexed_history_head(&[27; 32], *scope, head)
+        },)
+        .is_err());
 }

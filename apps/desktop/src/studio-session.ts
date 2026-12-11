@@ -135,7 +135,7 @@ import {
   layerShownAlternative,
 } from "./studio-native.ts";
 
-export type StudioScope = { server: number; channel: Decimal };
+export type StudioScope = { server: number; channel: Decimal; expectedContext?: string };
 export type StudioPixaPublished = { publication: PixPublication; referenceSaveId: number | null; warning: string | null };
 
 export type SaveStatus = "queued" | "inflight" | "blocked" | "uncertain";
@@ -330,6 +330,7 @@ type BlobJob = {
   priority: number;
   generation: number;
   started: boolean;
+  reconsiderMiss: boolean;
   waiters: { resolve: (bytes: Uint8Array | null) => void; reject: (e: unknown) => void }[];
 };
 
@@ -697,7 +698,7 @@ export class StudioSession {
   /// replacement. Lock uses snapshot + reset instead. The
   /// immediate test seam retains its original reset behavior for scope-fencing regressions.
   setScope(scope: StudioScope | null): void {
-    if (this.scope && scope && this.scope.server === scope.server && this.scope.channel === scope.channel) return;
+    if (this.scope && scope && this.scope.server === scope.server && this.scope.channel === scope.channel && this.scope.expectedContext === scope.expectedContext) return;
     if (!this.scope && !scope) return;
     if (this.closeHeld) throw new StudioNativeError("The window is closing. Wait for saving to finish.");
     // Production callers check `retainsWork` first and defer the switch (studio-state), so this is
@@ -1021,7 +1022,7 @@ export class StudioSession {
     } finally {
       if (this.current(gen) && req === this.indexReq) { this.indexLoading = false; this.notify(); }
     }
-    if (this.current(gen) && req === this.indexReq) await this.refreshIndexOverlay();
+    if (!target.expectedContext && this.current(gen) && req === this.indexReq) await this.refreshIndexOverlay();
   }
 
   private async refreshIndexOverlay(): Promise<void> {
@@ -1093,7 +1094,9 @@ export class StudioSession {
         this.pointer = { status: "idle", error: "", result: null };
       }
       this.doc = { object, objectKind, view: null, model: null, score: null, loading: opts.read === false, absent: false, error: "" };
-      this.overlay = { object, inspection: null, lifecycle: null, archive: null, exported: null, copy: this.overlayCopyFor(object), loading: opts.read !== false, error: "" };
+      // Only the legacy document read schedules a follow-up recovery overlay.
+      // A pending overlay blocks media preparation until that read returns.
+      this.overlay = { object, inspection: null, lifecycle: null, archive: null, exported: null, copy: this.overlayCopyFor(object), loading: opts.read !== false && !this.scope?.expectedContext, error: "" };
       this.notify();
     }
     // A just-created object is filled by its Create result; reading it first would only
@@ -1129,7 +1132,7 @@ export class StudioSession {
     // `studio_read` and `studio_overlay_read` share the native latest-view fence. Awaiting this
     // second read, rather than starting both from the surface, ensures neither legitimate result
     // suppresses the other merely because the renderer raced them.
-    if (this.current(gen) && req === this.docReq.get(object) && this.doc?.object === object) {
+    if (!this.scope?.expectedContext && this.current(gen) && req === this.docReq.get(object) && this.doc?.object === object) {
       await this.refreshOverlay(object);
     }
   }
@@ -1358,7 +1361,7 @@ export class StudioSession {
       }
       if (choice.kind === "soundRecord") {
         if (inspection?.kind !== "local-draft" || !inspection.content) throw new StudioNativeError("the local sound draft cannot be rebuilt");
-        await this.holdRecoveryExport(inspection.content, choice, preview.body, source.server, inspection.group,
+        await this.holdRecoveryExport(inspection.content, choice, preview.body, source, inspection.group,
           () => this.current(gen) && this.overlayCopyFor(object) === run && this.overlayFor(object)?.inspection === inspection);
         if (!this.current(gen) || this.overlayCopyFor(object) !== run) return;
       }
@@ -1666,7 +1669,7 @@ export class StudioSession {
    * projection, which includes every edit still on the queue), so whether those edits have saved
    * yet, or failed to, is not its concern and never refuses it. An export or publication hands the
    * content to someone else and still refuses while any of this document's saves has failed. */
-  private mediaSource(object: Hex32, kind: StudioObjectKind, playback = false): { view: StudioObjectView; server: number; assertCurrent: () => void } {
+  private mediaSource(object: Hex32, kind: StudioObjectKind, playback = false): { view: StudioObjectView; server: number; scope: StudioScope; assertCurrent: () => void } {
     const doc = this.doc, scope = this.target(), gen = this.generation, epoch = this.mediaEpoch, editor = this.editorEpoch;
     const draft = this.hasDocumentDraft(object);
     const failedSave = () => !playback && this.pendingFor(object).some(s => s.status === "blocked" || s.status === "uncertain" || s.mayHaveCommitted);
@@ -1689,7 +1692,7 @@ export class StudioSession {
       }
     };
     assertCurrent();
-    return { view, server: scope.server, assertCurrent };
+    return { view, server: scope.server, scope, assertCurrent };
   }
 
   private oneMedia<T>(run: () => Promise<T>): Promise<T> {
@@ -1703,7 +1706,7 @@ export class StudioSession {
   /** Recovery declarations do not prove blob availability. Hold the exact historical PIXA through
    * the existing native validator/publication before Apply; never put packages in the PIX cache.
    * Navigation may leave an idempotently published historical blob, but can never redirect Save. */
-  private async holdRecoveryExport(content: StudioContent, choice: RecoveryChoice, body: string, server: number, group: string | undefined, live: () => boolean): Promise<void> {
+  private async holdRecoveryExport(content: StudioContent, choice: RecoveryChoice, body: string, target: StudioScope, group: string | undefined, live: () => boolean): Promise<void> {
     const op = historicalSoundOperation(content, choice);
     if (choice.kind === "soundRecord" && !op) throw new StudioNativeError("the historical sound operation is not in this version");
     if (op?.op !== "set_export") return;
@@ -1716,12 +1719,12 @@ export class StudioSession {
     try {
       await this.oneMedia(async () => {
         assertLive();
-        const bytes = await requestBlobBounded(this.ipc, server, op.cid, op.bytes);
+        const bytes = await requestBlobBounded(this.ipc, target, op.cid, op.bytes);
         assertLive();
         if (!bytes) throw new StudioNativeError("historical PIXA unavailable; reference not applied");
         const value = decodePixa(bytes);
         if (value.take.group !== group) throw new StudioNativeError("historical PIXA belongs to another group; reference not applied");
-        const publication = await publishStudioPixa(this.ipc, server, bytes);
+        const publication = await publishStudioPixa(this.ipc, target, bytes);
         assertLive();
         if (publication.cid !== op.cid || publication.bytes !== op.bytes) throw new StudioNativeError("held PIXA does not name the historical CID and length; reference not applied");
       });
@@ -1749,7 +1752,7 @@ export class StudioSession {
 
   /** `playback` as in mediaSource: Play builds from what is on screen whatever its save status,
    * including a linked Score's edits that have not saved yet. */
-  private async preparePixa(object: Hex32, playback = false): Promise<{ bytes: Uint8Array; server: number; assertCurrent: () => void }> {
+  private async preparePixa(object: Hex32, playback = false): Promise<{ bytes: Uint8Array; server: number; scope: StudioScope; assertCurrent: () => void }> {
     const source = this.mediaSource(object, "flipnote", playback), view = source.view as FlipnoteView;
     let draft = this.hasDocumentDraft(object);
     const model = draft ? this.workingModel! : flipnoteModel(view.content);
@@ -1795,7 +1798,7 @@ export class StudioSession {
       sfx: model.sound.sfx.map(s => ({ id: s.id, frame: s.frame, patch: s.patch, note: s.note, durationMs: s.durationMs })) }, this.mediaContext(view))
       : await flipnotePixaFromNative(object, view, held, this.me, linked);
     source.assertCurrent();
-    return { bytes, server: source.server, assertCurrent: source.assertCurrent };
+    return { bytes, server: source.server, scope: source.scope, assertCurrent: source.assertCurrent };
   }
 
   private mediaContext(view: StudioObjectView): { group: string; exporter: string } {
@@ -1822,7 +1825,7 @@ export class StudioSession {
       if (!record) throw new StudioNativeError("the published animation reference is no longer active");
       // The one-preparation slot is the bound for this larger media request. Do not feed PIXA
       // through the thumbnail scheduler: that cache deliberately accepts PIX1 frames only.
-      const bytes = await requestBlobBounded(this.ipc, source.server, record.cid, record.bytes);
+      const bytes = await requestBlobBounded(this.ipc, source.scope, record.cid, record.bytes);
       source.assertCurrent();
       if (!bytes) throw new StudioNativeError("the exact published animation package is unavailable");
       const packageValue = decodePixa(bytes);
@@ -1842,7 +1845,7 @@ export class StudioSession {
     try {
       const source = await this.oneMedia(() => this.preparePixa(object));
       source.assertCurrent();
-      const publication = await publishStudioPixa(this.ipc, source.server, source.bytes);
+      const publication = await publishStudioPixa(this.ipc, source.scope, source.bytes);
       try {
         source.assertCurrent();
         const save = this.applyOp(object, { op: "set_export", export: this.newId(), cid: publication.cid, bytes: publication.bytes }, "published animation reference");
@@ -1861,7 +1864,7 @@ export class StudioSession {
       source.assertCurrent();
       // Native owns server-incarnation and worker fences; a successful file remains a saved file
       // even if the surface navigates away while the operating system reveals it.
-      return await exportStudioGif(this.ipc, source.server, source.bytes);
+      return await exportStudioGif(this.ipc, source.scope, source.bytes);
     } finally { this.mediaWrite = false; }
   }
 
@@ -1994,7 +1997,7 @@ export class StudioSession {
 
   private installRestoredDraft(): void {
     const draft = this.restoredDraft;
-    if (!draft || this.scope?.server !== draft.scope.server || this.scope.channel !== draft.scope.channel) return;
+    if (!draft || this.scope?.server !== draft.scope.server || this.scope.channel !== draft.scope.channel || this.scope.expectedContext !== draft.scope.expectedContext) return;
     this.restoredDraft = null; this.draftGroup = draft.group;
     for (const record of draft.records) {
       // An interrupted delivery may have committed. Never automatically turn it into a new edit.
@@ -2498,7 +2501,7 @@ export class StudioSession {
         this.invalidate({ index: true });
       } else if (s.kind === "frame") {
         if (!s.published) {
-          const p = await publishPix(this.ipc, target.server, s.pix);
+          const p = await publishPix(this.ipc, target, s.pix);
           if (!this.current(gen)) return;
           s.published = p;
           this.remember(p.cid, s.pix);
@@ -3081,7 +3084,7 @@ export class StudioSession {
       if (!job.started && priority < job.priority) job.priority = priority;
       return job;
     }
-    job = { key, cid, bytes, priority, generation: this.generation, started: false, waiters: [] };
+    job = { key, cid, bytes, priority, generation: this.generation, started: false, reconsiderMiss: false, waiters: [] };
     this.jobs.set(key, job);
     this.pumpFetches();
     return job;
@@ -3107,7 +3110,7 @@ export class StudioSession {
     let result: Uint8Array | null = null;
     let failure: unknown = null;
     try {
-      const got = await requestBlobBounded(this.ipc, target.server, job.cid, job.bytes);
+      const got = await requestBlobBounded(this.ipc, target, job.cid, job.bytes);
       if (this.current(job.generation)) {
         if (!got) this.unavailable.add(job.cid);
         else {
@@ -3127,10 +3130,20 @@ export class StudioSession {
     } finally {
       // Release exactly this job's slot and marker; a same-cid job of a newer scope is its own.
       this.inflight--;
-      if (this.jobs.get(job.key) === job) this.jobs.delete(job.key);
-      for (const w of job.waiters) {
-        if (failure && this.current(job.generation)) w.reject(failure);
-        else w.resolve(result);
+      if (job.reconsiderMiss && this.current(job.generation) && !result
+        && !this.invalid.has(contentKey(job.cid, job.bytes)) && this.jobs.get(job.key) === job) {
+        // A peer installed the frame while this older IPC read was still pending.
+        // Keep its waiters and retry through the same bounded fetch scheduler.
+        job.started = false;
+        job.reconsiderMiss = false;
+        this.unavailable.delete(job.cid);
+        this.failed.delete(job.cid);
+      } else {
+        if (this.jobs.get(job.key) === job) this.jobs.delete(job.key);
+        for (const w of job.waiters) {
+          if (failure && this.current(job.generation)) w.reject(failure);
+          else w.resolve(result);
+        }
       }
       this.notify();
       this.pumpFetches();
@@ -3169,7 +3182,11 @@ export class StudioSession {
   private releaseTransientFor(object: Hex32): void {
     this.failed.clear();
     if (this.doc?.object !== object || !this.doc.model) { this.unavailable.clear(); return; }
-    for (const f of this.doc.model.frames) this.unavailable.delete(f.cid);
+    const cids = new Set(this.doc.model.frames.map(frame => frame.cid));
+    for (const cid of cids) this.unavailable.delete(cid);
+    for (const job of this.jobs.values()) {
+      if (job.started && this.current(job.generation) && cids.has(job.cid)) job.reconsiderMiss = true;
+    }
   }
 
   // --- Recovery ------------------------------------------------------------------------------
@@ -3310,7 +3327,7 @@ export class StudioSession {
         if (item.choice.kind === "soundRecord") {
           item.state = "fetching";
           publish();
-          await this.holdRecoveryExport(version.content, item.choice, preview.body, target.server, version.group, live);
+          await this.holdRecoveryExport(version.content, item.choice, preview.body, target, version.group, live);
           if (!live()) return;
         }
         if (item.choice.kind === "frame") {
@@ -3323,7 +3340,7 @@ export class StudioSession {
           const bytes = await this.fetchNow(held.cid, held.bytes);
           if (!live()) return;
           if (!bytes) { item.state = "error"; item.error = "pixels unavailable; not applied"; publish(); continue; }
-          const p = await publishPix(this.ipc, target.server, bytes);
+          const p = await publishPix(this.ipc, target, bytes);
           if (!live()) return;
           if (p.cid !== held.cid) { item.state = "error"; item.error = "held pixels do not name the historical cid"; publish(); continue; }
         }

@@ -59,6 +59,13 @@ impl NativeRegistryHandler {
             | Self::GovernanceOpening(handler) => handler.require(),
         }
     }
+    /// Only the actual native startup handler may settle a founder
+    /// review claim. The passive parser alone cannot enter a writer.
+    pub(in crate::store) fn accepts_review_recovery(&self) -> bool {
+        self.lifecycle()
+            .is_some_and(|handler| handler.accepts_rejoin_startup())
+    }
+
     pub(in crate::store) fn namespace_version(&self) -> u32 {
         match self {
             Self::Migration(_) => 1,
@@ -75,18 +82,73 @@ impl NativeRegistryHandler {
         use super::super::{pending_join_codec as grammar, shared_history_namespace::Opening};
         if self
             .lifecycle()
+            .is_some_and(|handler| handler.accepts_ranges_review())
+        {
+            return grammar::parse_ranges_review_family(plain, domain, executing);
+        }
+        if let Some(format) = self
+            .lifecycle()
+            .and_then(|handler| handler.indexed_history_format())
+        {
+            let parsed = if format
+                == super::super::indexed_shared_history_namespace::IndexedArchiveFormat::ActionV1
+            {
+                grammar::parse_indexed_shared_history_base(plain, domain, executing)
+            } else {
+                grammar::parse_indexed_shared_history_format(plain, domain, executing, format)
+            };
+            if let Ok(indexed) = parsed {
+                return Ok(indexed);
+            }
+            if format
+                == super::super::indexed_shared_history_namespace::IndexedArchiveFormat::RangesV2
+            {
+                // The authenticated fresh declaration may still name its
+                // original ID8 parent. Never fall through to ID9/review
+                // recovery under an explicit range-opening policy.
+                return grammar::parse_shared_history_native_registry_layout(
+                    plain, domain, executing,
+                );
+            }
+        }
+        if self
+            .lifecycle()
+            .is_some_and(|handler| handler.accepts_linked_review_replay())
+        {
+            return grammar::parse_linked_review_receive_family(plain, domain);
+        }
+        if self
+            .lifecycle()
             .is_some_and(|handler| handler.accepts_rejoin_startup())
         {
-            return grammar::parse_native_rejoin_startup(plain, domain, executing);
+            return grammar::parse_native_review_startup(plain, domain, executing)
+                .or_else(|_| grammar::parse_review_decision_family(plain, domain, executing))
+                .or_else(|_| grammar::parse_review_receive_family(plain, domain, executing));
         }
         match self.shared_history_opening() {
             Opening::Optional => {
                 return grammar::parse_joined_history_family(plain, domain, executing)
             }
             Opening::Required => {
-                return grammar::parse_shared_history_native_registry_layout(
-                    plain, domain, executing,
-                )
+                let registry =
+                    grammar::parse_shared_history_native_registry_layout(plain, domain, executing);
+                if !self
+                    .lifecycle()
+                    .is_some_and(|handler| handler.accepts_warm_review_layout())
+                {
+                    return registry;
+                }
+                return registry.or_else(|_| {
+                    let review = grammar::parse_review_decision_family(plain, domain, executing)
+                        .or_else(|_| grammar::parse_review_hold_family(plain, domain, executing))
+                        .or_else(|_| {
+                            grammar::parse_review_receive_family(plain, domain, executing)
+                        })?;
+                    if review.rejoin_payload.is_some() || review.shared_history_payload.is_none() {
+                        return Err(refused());
+                    }
+                    Ok(review)
+                });
             }
             Opening::Disabled => {}
         }

@@ -1,9 +1,289 @@
 # Mewtual; Interfaces & Hooks Schema
 
+## Native server profiles
+
+The main window opens the selected server’s profile editor from its sidebar avatar.
+Both commands take the mounted server and expected context. `get_native_server_profile`
+returns an admission-to-version map, or the current signed profile for one admission.
+`set_native_server_profile` takes only presentation fields and returns the durable
+local record. The selected device supplies the author. A received ordinary chat
+projection may include `author_admission` alongside its full signer. Reviewed
+history and older projections can omit it.
+
+## Desktop V2 settings and notification hints
+
+The unlocked native roster includes `ownSigner`, the local admission's public
+Ed25519 key. Its derived device ID remains the roster identity. A direct
+accepted Create can emit `chat-v2-live-create` to the main window with the
+same server, channel, context and action fields as a cache invalidation.
+The UI queues a bounded set of live hints and re-reads the guarded projection
+before choosing a local notification tone. An enabled mention or reply takes
+priority over ordinary traffic in the same sound window. This event carries
+no plaintext and records no delivery acknowledgement.
+
+## Native V2 member introductions
+
+The native desktop negotiates `/mewtual/member-introductions/1` on an existing
+Noise connection to the founder or another verified group member. One bounded
+request offers the sender's own public TCP endpoint and asks for one more
+member's endpoint. Each end checks the exact membership head, MLS epoch, signed
+member contact and Noise identity. An active router mapping supplies its actual
+external port. Upgrading one client leaves older clients' document and chat
+protocols usable.
+
+IPv4 local discovery uses encrypted fixed-size datagrams on administratively
+scoped multicast group `239.255.77.86`, UDP port `45986`, TTL 1. Group members
+with a private or loopback TCP listener can discover each other at the same
+membership head even after a cold start. Two fresh unicast challenges bind the
+source socket before a TCP attempt. Neither discovery path exposes a renderer
+command. The native debug log records connection attempts.
+
+## V2 direct Join
+
+A verified `preview_invite` response carries the native vault's decimal
+`join_generation`. The desktop echoes it as `expectedJoinGeneration` on
+`join_server`. An invocation for a different generation is refused before
+work is scheduled. Older six-field callers keep their original contract.
+
+For a generation-bound call, `Chat is busy preparing to join.` means local
+admission returned before any worker, disk write or dial. The form can retry
+the same confirmed request. Other errors retain their usual meaning, including
+Busy returned after work started.
+
+## V2 message delivery marks
+
+An individual `get_message_page` request with `ownAction` can request
+`presentation: "confirmed-copies"`. When a verified holder returned the selected
+revision, `item.holders` lists its admission as lowercase hex. The field is
+omitted for empty evidence and older request shapes. Ordinary replies independently
+identify their parent and signing admission. The UI counts the union against the
+current roster. A scoped `chat-v2-received` notice makes the UI reselect the
+affected message. Its event payload cannot itself credit a peer.
+
+The author-copy peer request uses the member dependency transport's optional
+inventory slot. Its two wire tags, exporter domains and exact request digest
+are separate from both ancestry fetches and archive relay. The encrypted query
+names only one outgoing ActionId. The authenticated holder can return that
+requester's exact ordinary Create or Edit. Both roles use the original Discovery
+grant and Noise connection. An empty response backs off from 15 seconds and an
+unsupported request from 30 seconds, up to 15 minutes. A fresh revision, a new
+authenticated connection or a specific new archive offer can be checked sooner.
+Unsupported peers simply leave the mark unconfirmed.
+
+## V2 workspace surfaces
+
+The original Files, Announcements, Wiki, Events, Studio and Transfers panes select
+the native group using the server number and its opaque `expectedContext`.
+Document commands accept the original page, announcement, calendar and file-index
+schemas. Writes with request tokens retain the same token across retries. Accepted
+persisted revisions invalidate only the matching workspace and document. The visible
+pane coalesces refreshes during catch-up. Opening another pane reads its current
+durable projection.
+The Events pane accepts a member's create and delete commands on the selected
+group. Two directly connected members can exchange those events while the
+founder is offline. Removing an event applies to the creations visible to its
+author at the time of deletion. A native delete carries the rendered `id` and
+`version`. If that version changed, the pane refreshes and preserves the new
+row. The creating admission can delete its own
+portable events. Older local-only member events keep their local delete action.
+
+The V2 noticeboard returns `postingGrant` for an open board. A member composer captures that grant when typing begins. A member post sends it with its original request token. Edit and delete send `expectedTarget` from the row originally selected. A member's text submitted after its grant or edit target has changed is saved locally as `privateDraft`. A previously shared creation missed by closure returns as `withdrawn` only to its creating admission. Other readers see the shared feed. The returned `mine` flag accounts for the original admission on portable rows.
+
+A V2 announcement row includes its opaque post-object `target`. Reaction writes capture
+that value as `expectedTarget`, together with the post ID, emoji, desired state and original
+request token. If the post was replaced before the click was saved, the feed refreshes.
+Earlier four-field callers keep their local member operation. They cannot supersede a
+conflicting portable reaction or publish an unbound click to other members.
+
+Wiki management requests use `apply_native_workspace_wiki` with the original
+context, edit and retry token. Structural changes name the page and its opaque
+target from the rendered Wiki snapshot. The signed receipt retains the original
+direct-save or review outcome across replays, decisions and expiry.
+A rename can also request `returnRenameTarget: true`. Its reply includes `proposed`
+and the destination Text object's `target` from the signed rename change. Replay
+returns that same target after deletion or replacement. Other callers keep the
+original boolean reply.
+Body saves use the same selection rule. The editor sends a page target or an
+explicit null when creating a page. Its signed receipt returns the original
+proposal disposition and committed page target. Queued edits to that draft
+inherit the identity acknowledged for the first save. A replacement page
+cannot inherit pending edits even if it has the same name and content.
+
+File previews and Downloads can supply the selected row's 32-byte `manifestVersion`.
+Native verifies it against a current group-attested listing with the requested CID.
+Legacy CID-only references continue to require compatible MIME and chunk layouts.
+An offline member Wiki proposal uses the largest safe JavaScript integer as its
+waiting deadline until the selected group founder timestamps the proposal. The
+review pane displays "Awaiting review" during that interval.
+
+Studio accepts the original `studio_list`, `studio_read`, `studio_create`,
+`studio_apply`, `studio_apply_batch` and `studio_apply_index` arguments. Native
+requests add `expectedContext` and must name the selected channel. The original
+`publish_pix`, `publish_pixa` and `request_blob_bounded` commands take that
+same context and channel on V2. A successful local publication returns the
+verified content ID and byte count. A document edit separately saves its signed
+reference. A local save reports local publication.
+
+Connected Studio request kind 36 also carries a separately tagged, one-shot PIX
+query. Its authenticated request binds the group, channel, document incarnation,
+frame, selected operation, CID and exact byte count. A capable holder returns
+the verified PIX bytes or an empty authenticated answer. Ordinary metadata
+pages retain their original format and request and reply keys. Older peers
+continue exchanging metadata. The mounted drawing calls
+`watch_native_studio_pixels(server, expectedContext, channel, object, visit, active)`
+with a fresh 16-byte visit token. Only that visit may clear the current selection.
+Closing the editor cancels its pending media work, including while Studio's storage
+worker is busy. The ordinary bounded blob command reads the installed pixels.
+
+A V2 file upload receives an opaque token at Begin. Chunk requests retain its
+original server, vault, admission and declared size. Finish verifies the full
+plaintext CID and publishes the original attested file manifest. The Files view
+distinguishes a known listing from locally held chunks. Save and Save as verify
+the selected manifest through publication of the completed external file. The
+Transfers pane projects local saved records without grant or filesystem paths.
+Clear accepts the original context and entry ID, rereads the private list, and
+removes only that record. Repeating Clear succeeds and the exported file stays on disk.
+Joined members fetch missing chunks on demand from the founder or a connected member with a current, signed Discovery grant. Each chunk starts on one holder and all of its pages use the same connection and admission. A retry with another holder restarts that chunk at byte zero.
+Connected request kind 35 selects an exact signed manifest, chunk and byte offset. An
+older peer can decline this optional request. A compact request (at most 512 bytes)
+receives up to 256 KiB of ciphertext plus authenticated framing. Only verified local
+chunks count towards the presence shown in Properties. Listing edits include the
+manifest version. Editing an expiry also selects the stable row ID so aliases can
+have independent expiry dates.
+
+The optional literal `resumeOnly: true` on `remove_native_chat_member`
+requests continuation of the reopened founder's already entered removal for
+the exact `expectedAdmission`. A warm row, a different admission or a completed
+operation refuses. Omitting the field preserves the confirmed removal command.
+The desktop re-reads the roster after a lost reply and checks pending work
+even when the members sidebar is closed. The founder also invalidates the
+roster after a verified Join could have changed membership, including when the
+requester disconnects before receiving its Welcome.
+
+An exact native `receivedAction` or `archivedAction` read may request
+`presentation: true`. A visible message then includes the original Create's
+signing key, unsigned decimal millisecond timestamp and nullable reply ID in
+`item.presentation`. A caller can instead request `presentation: "signed-reply"`
+to receive the optional `reply_admission` alongside those fields. Only a
+visible, ordinarily authorized signed Create with a reply parent supplies
+that admission. Archives exposing a review-only projection omit it. The timestamp orders the chat display. Native selection
+and authorization continue to determine which body can be shown. Suppressed
+messages return a null item. Omitting the option preserves the original IPC schema.
+
+The encrypted desktop UI state saves a Create request and removes its original
+draft in the same write if the input revision still matches. Retrying that
+token after restart leaves the currently saved draft intact. Older v4 journals
+can contain a pending request and a draft with identical text. Their history
+does not identify the press that produced the draft, so the client preserves it.
+
+In the selected native Chat V2 mode, the locked main window can open an
+already departed vault using its passphrase and the exact native Lock
+generation. The reply reports whether that vault can show founder audit.
+The founder can page through the selected message originals and revisions.
+An ordinary member can open the closed-conversation view. Their encrypted
+history stays on disk, and the app tells them before leaving that they lose
+in-app access to it. When the roster is unavailable, the confirmation states
+that only founders can reopen messages after leaving.
+
+`leave_native_chat_server` admits up to four IPC observers, including retries
+of the same departure. Additional observers receive Busy. Lock retires the
+original UI observer and waits separately for any already admitted departure.
+The archive uses the same bounded audit-page schema as the active founder
+view, with no server ID or filesystem path supplied by the renderer.
+Opening the archive leaves the ordinary vault session locked. Lock and
+window close release the viewer and wait for its older file work. After
+a lost Open reply, a fresh Lock and passphrase can open a new viewer.
+
+Native Chat V2 Found reports the one-server limit when the selected
+registry has allocated its founder slot to another request. The slot
+can hold an existing founder or a setup in progress. The original
+request keeps its retry path. The check runs before writing a new
+Pending row or network file.
+Native Chat V2 Join reports an existing founder when the authenticated
+registry already contains a native founder birth. It checks the original
+vault and UI generation at reply. This refusal precedes the saved Join
+request and any connection attempt. Both roles still use a single-scope
+archive and moderation layout.
+The first native Join can repeat the same covered request after a lower
+timeout on the original connection. The first two submissions share one
+20-second receive window after connection approval. If the repeat ends
+at or after that cutoff, a lower terminal result can authorize one final
+send of the same signed request. That send and its reply must fit within
+30 seconds of the original receive start. Earlier replies expire with
+their phase. Closing the original UI, vault or connection ends all work.
+Direct Join and same-device Rejoin use one submission.
+
+A completed native Remove keeps its selected result while waiting up to
+two seconds for the original UI to receive it. The row and key guards
+are released before it waits. If the confirmation expires, the original
+UI can refresh the member list to see the saved removal.
+
+The member list and Held posts check use the same two-second reply
+wait. The member list reflects the verified prefix read by that command.
+The Held posts reply reports the completed check. Waiting to show it
+issues no new requests and leaves the check's work deadline in place.
+
+A governing poll can receive no reply when the original warm runtime
+has no installed Head. After admitting the row, the native worker can
+omit blocking response work for that state. An omission provides no
+evidence about the presence of a successor.
+
+An admitted Share contact command retries pre-sign Busy for up to five
+seconds from the first refusal. Each retry joins the ordinary row queue
+with the original UI and selected row. Once signing starts, the command
+uses its result and returns the checked signed snapshot. Lock can retire
+a pending retry or the final reply.
+
+The opt-in RangesV2 removed-review provider uses the existing wire purposes
+and messages. Only the original pinned founder on its current authenticated
+connection can request an exact old Admission/selected Remove. A provider
+offer is mandatory even for an empty page; at most eight raw Admission rows
+are examined per charge. Only exact signed Creates passing the current
+frozen-delegation check are offered. V2 retains the current and previous
+exact offers; older tokens refuse. Lost replies retry the same retained IDs,
+offer and continuation. A changed selected-read revision, including some
+uncertain/no-op writes, refuses the checkpoint and needs a fresh Start.
+The legacy ID8/ID13-v1 catalogue and its older-offer behavior are unchanged.
+This interface grants no ordinary projection or decision authority and is
+under focused validation with Chat V2 still disabled.
+
+Native Chat V2 selected-message reads accept a Create ID and resolve its
+complete current archive snapshot. The body is withheld if the snapshot
+is incomplete, damaged or stale. Temporary resource pressure can be
+retried. Audit and discovery continuations remain paged.
+If selected ordinary history establishes an exact miss, a joined lookup
+can read the same Create ID from a covered approval receipt. The native
+reply uses the same message schema. The approval lookup also requires
+the correct channel and the still-selected receipt and governing history.
+Ordinary archive pages still enumerate their own selected operations.
+
 Chat V2 history discovery uses the existing connected dependency class with
 its own authenticated page format. The joined-source methods prepare a page
 request, open its exact response, and fetch an offered ID on the same lease.
+Governing catch-up captures a separate typed kind-33 exchange with one
+outbound slot per native mesh. The exchange keeps the original peer
+connection generation and cancellation custody through lower retirement.
+The desktop waits for the existing ten-second transport bound. Dropping
+its waiter earlier would leave paid network and responder work outstanding.
+Exact history, history inventory and discovery each keep their own slot.
+For a history inventory page the desktop also waits for the original
+exchange up to the existing ten-second transport bound.
+Passive discovery waits for its original exchange within that same
+transport bound. Its row is available to other work during the wait.
+An exact history request also observes that bound within its entry
+deadline. A timely paid reply keeps one fixed local replay deadline
+from receipt, capped by the existing deadline of any active ancestry walk.
 Pages expose at most eight IDs and keep a fixed provider-local end per sweep.
+The original founder uses these same pages once the requester proves its
+current Admission and actual Noise peer in the signed Discovery exchange.
+The founder answers using its original native MemberContact key cut. The
+original warm host can defer Discovery until its governing Head installs
+and its member lane binds an outbox or shares a contact in that UI
+session. The invite-route grant applies to the founder's clean own
+outbox. The joined row
+needs the pinned founder peer and Admission and keeps the grant separate
+from its archive, governing and review approvals. After all connections
+to the peer are lost, a new authenticated discovery proof is required.
 The existing `chat-v2-received` notice invalidates that target after recovery.
 The joined `receivedAction` read keeps its schema and uses a guarded archive
 projection before falling back to the live ledger.
@@ -28,6 +308,24 @@ Archive pages use separate authenticated request and reply domains. They
 carry sorted ActionIds and an opaque continuation pinned to the original
 approved connection and scope. Page-derived exact requests keep that
 connection and approval. The native worker schedules both sweep types.
+A founder can request ordinary archive pages from a current connected
+holder that it verified through signed Discovery. The holder must
+independently approve the founder's contact. Each request rechecks the
+original grant. The founder uses the same signed-original and durable
+ancestry checks when selecting recovered history. Its optional
+requests use the existing history inventory slot. Each paid reply
+retains its wire-receipt deadline across local turns. The founder
+keeps at most two open sweeps and gives each page bounded local work.
+An aging cursor gets its turn ahead of work that could let it expire.
+Expired cursors release their slots and recovery checks that holder again.
+The opt-in indexed backing drafts the same wire pages directly from its exact
+selected root, retaining only current and previous offers per peer. A sweep
+can advance on a newer Head of the same owner after verifying both of its
+original locator bounds. Records inserted behind the cursor or above the
+original cutoff appear on a later sweep. Retries of a retained continuation
+return the same IDs and token after rechecking the exact locators and author
+delegation. ID8, known-ID fetch and the separate capped removed-review
+catalogue keep their existing contracts.
 An archive stage can issue an opaque missing-parent ticket after an exact
 local miss. Only its original page can use the ticket. The worker drops
 the original stage before requesting the parent and compares the child's
@@ -43,10 +341,59 @@ unavailable. ActionId cursors order each captured page independently of
 device timestamps. Refresh from the first page to include records whose
 IDs precede an earlier cursor.
 
+The same command offers a separate founder-held page using `heldAfter`
+(null for the first window) and a limit of 1 to 2. It returns the exact
+signed Create's display fields and Remove coordinates. `items: null`
+means storage is unavailable, and `unavailable` counts gaps in the
+window. A page may advance beyond a damaged record. A 32-byte
+continuation token expires five minutes after publication and binds
+the original session, row, channel and audit revision. The renderer
+restarts at the first window when a continuation becomes stale.
+
+The original joined source can request a signed review header by group
+sequence, or a covered approval by sequence, signed entry ID and channel.
+This uses the original invite founder's current authenticated connection.
+The founder independently checks the requester's current signed member
+contact. Header reads use the inventory scheduling slot. The approval
+response carries the exact signed post and frozen Remove coordinates.
+An empty reply gives no durable conclusion about the stream. The joined
+worker uses the selected journal's next ordinal and may recheck its tip.
+It uses the already installed original founder route and retains no row
+permit across the network wait. Header coverage sends no renderer notice.
+An approval body still needs a separate exact request.
+
+The founder-only held-post storage entry accepts an exact original,
+the current verifier's removed-Create evidence and its host scope.
+It returns the same retained case for a verified semantic retry.
+An original already selected in ordinary history produces no hold.
+A damaged or unavailable ordinary archive leaves the attempt unresolved.
+The main-window command `check_native_chat_removed_posts` uses the
+exact `server`, `expectedContext`, `expectedAdmission` and signed
+`contact`. The channel comes from the captured native row. It needs
+the original warm or recovered founder with an installed governing Head
+and an already connected signed contact from the current prefix.
+It returns `held`, `alreadyInHistory`,
+`unavailable` and `complete` for this bounded device check. Counts of
+verified outcomes are unique within a check. Completion covers the
+holder's offered pages in the original 60-second invocation. The held
+count can include a case already selected. No post text or history
+receipt is returned. One independent slot bounds these checks without
+occupying the ordinary send or unlock slot during transport waits.
+The founder's selected roster includes up to 64 `reviewRemovals`
+with the exact `admission`, decimal-string removal `epoch` and
+the same short `fingerprint` used in the current member list.
+The Held posts view uses these choices for an explicit check of a
+connected device. It refreshes the local held window after a partial
+or uncertain check. Joined and pending-removal rosters list no choices.
+
 Cold founder invitation issuance can report that the native registry is
-busy. Retrying the same row and invocation at that parent uses the original
-journal and any already covered signature. An incomplete or unreadable
-journal still refuses issuance.
+busy. Retrying the same row at that parent uses the original journal and
+any already covered signature. An epoch-zero founder uses the same
+invite journal as the original warm founder. An incomplete or unreadable
+journal still refuses issuance. The first Join uses the existing signed
+request and first Welcome format over the reserved native connection.
+An interrupted selection can finish with the exact saved request and
+return the original Welcome.
 
 Joined contact consent is optional on the native connect command. The
 original four-field request connects once. An explicit `remember` boolean
@@ -897,6 +1244,21 @@ mounted Store/permit path. The helper alone authenticates no catalog: the constr
 required the supported EMPTY v6 catalog. The selected member fixture binds its actual transport
 once using `bind_direct_transport`, then borrows that same owner for `finish_direct` retries.
 
+Authenticated native founder startup can finish a first Add from its
+complete signed response journal, or reconstruct the exact response
+packet from the preceding signed Welcome record when Stage is absent.
+A bounded private recovery file holds
+the concatenated sealed first-Add selector and archive. Their existing
+authentication binds both frames to the original promoted seed and
+journal, including the exact sealed Response. Startup syncs this copy
+before completing a missing Response or a matching partial Response.
+It then covers the canonical selector and archive.
+The member's original connected request and signed Welcome format stay
+the same. The selected child continues to use the normal cold reader.
+Later Add uses the same recovery ordering, with all files addressed
+under the digest of its original parent and the full bounded governing
+delivery checked before recovery writes.
+
 ## Retained direct client source (5 November; authored, unexecuted)
 
 `OwnerCheckpointJoinAttempt::bind_direct_transport` now consumes into a typed bound attempt;
@@ -927,14 +1289,122 @@ refuses with bytes preserved. V6 is sticky; exact v4 negative/stage exceptions r
 journal/archive namespace or active native issuer is supported. Thirteen App/four Storage tests
 are authored and UNRUN during the compilation pause. [Contract and rollback limits](communication-recovery/CHAT-CRITICAL-NAMESPACE-CATALOG-V6.md).
 
-## Exact v2 review-decision data (5 November; inactive)
+## Chat V2 review-decision data
+
+The original A1 registration can retain its pinned founder identity in a
+separate optional AEAD sidecar. Its fixed stage and record contain only the
+original zero-address reservation and exact registration scope, leaving all
+existing pin, Pending, invitation, Current, ID9 and ID12 formats unchanged.
+Registration attempts to cover it from the same parked outcome before native
+CAS, using create-new final output. Optional IO failure preserves its bytes
+and does not replace the independent Pending/Welcome registration proof or
+block registration. Cancellation still refuses the original publication.
+Cold A1 installs only an inert PeerId, with no host/IP or dial capability.
+The original signed commitment and selected local registration are rechecked;
+an unreadable optional file leaves ordinary startup available without a hint.
+A crash may leave final and Stage together: only byte-identical fully
+authenticated copies can supply the inert hint, and cold read repairs neither.
+An ID9/A2 owner never inherits this file's route interpretation.
+
+`remember_native_chat_founder_route` is a main-window command on the exact
+selected joined A1 row. It takes `server`, `expectedContext`, the original
+accepted `inviteHex`, and a user-approved numeric `approvedHost`. The
+accepted invite can be older than its join expiry because this starts no
+new join. The app saves an encrypted standing address only after observing
+the authenticated outbound socket to that exact signed TCP endpoint.
+If a live connection uses a different route, the app can preserve that
+connection and decline to remember the new endpoint.
+`forget_native_chat_founder_route` takes only `server` and
+`expectedContext`. It revokes pending retries before covering a clear in
+the same optional file. Both commands return JSON null on success.
+`get_native_chat_members` advertises the A1 control with
+`canRememberFounderRoute`; each mutation still checks the original
+registration, current membership, source and UI generation.
+
+`share_native_chat_contact` returns the signed contact snapshot from the
+original joined or founder row. The original founder automatically checks for eligible archive holders while its membership is active. Brief
+contention during reply delivery keeps the
+same signed body within that invocation. A lock request or source
+replacement before the final check revokes the pending reply. The
+recipient checks the contact against its current governing membership.
+
+The same roster command can return `pendingRemoval` for a reopened
+founder whose original Remove still needs to finish. In that case
+`members` is empty and `canRemove` is false. The control retries
+`remove_native_chat_member` with the original `expectedAdmission` on
+the same `server` and `expectedContext`. A current founder command is
+required on every retry. The selected roster returns `pendingRemoval`
+as null. A completed retry returns JSON null.
+
+Cold startup can complete a Remove from the original signed Archive and
+Head Stage in a covered private recovery copy. It checks both outputs
+against the retained journal and membership before restoring the founder
+row. This needs no new Remove command or signature. Conflicting output
+bytes or a missing journal record keep the incomplete selection held.
 
 `owner_bodies::ReviewDecisionBody` binds one complete target, stable case ID, intent nonce, decision
 and exact previous body ID in at most665bytes. It checks data transitions and actual action/header
 signatures, not selected-current case state or owner/root provenance. A later selected Approve can
 support REVIEWED admission without mutating a frozen LOG cut; Reject/Reopen are never positive.
-No opaque approval/admission issuer, native command or journal is added. Nine regressions remain
-unrun during the pause. [Exact contract](communication-recovery/CHAT-OWNER-V2-REVIEW-DECISION.md).
+The distinct `ExactReviewDecisionBody` adds the complete signed original digest and exact selected
+Remove Header and epoch. Its predecessor is the previous exact wrapper body ID. Approval checks
+rederived reply ancestry under the current verifier. `ReviewStreamEntry` supplies the separately
+signed position and exact membership anchor, using the pinned founder key. The audit record
+proof can recheck the signed original and frozen removal without evaluating parent readiness
+or storage durability. The internal ID11 declaration consumes a verified founder's ID10
+catalog and keeps all preceding descriptors exact. Native founder startup covers
+each missing declaration and reopens the selected catalog before exposing a source.
+Once the journal is selected, its separately
+classified transaction files can refuse review without changing the original
+founder history path. The initial review request names the exact expected case, original digest,
+Remove and stable intent. The original recovered member source can cover its first
+signature through a dedicated native key cut. The exact retained signature can be
+recovered after a later membership change if its original Header is still in the
+selected lineage. A separate Rust operation selects the first private decision after
+covering its authenticated write-ahead file, exact record and journal head. The
+head commits separate intent and case indexes. A fresh first review starts at
+the authenticated empty head covered by the declaration. A later request binds
+the exact previous case decision and the original encrypted journal head.
+The held-post audit also returns an independently guarded current status
+of unavailable, proven undecided, or selected with its exact
+decision-body ID, public stream-entry ID and choice. This read uses the
+selected keyed Case index and retains its paid native file evidence through
+the combined hold and decision publication guard. A missing or damaged
+required case proof, legacy status, or an interrupted transaction leaves
+the held original readable with unavailable decision status. The audit
+does no signing or repair.
+After the first selected Add, the same audit and connected public review
+reply routes accept the original mounted warm founder. The warm writer
+rechecks its selected membership and exact retained predecessors before
+serving a historical decision anchor.
+The original mounted founder can also fetch and hold the exact removed
+Create through an approved peer connection. It uses the same protected
+ReviewDecision purpose and private transaction as a recovered founder.
+The native recovered-founder operation supports independent cases and
+Reject, Reopen and Approve transitions. Exact retry looks up the original
+intent before consulting the latest case. The main-window
+`decide_native_chat_held_post` command binds the original row, channel, case,
+action, signed-original digest, Remove, choice, previous decision-body ID
+and a 16-byte intent. Its response describes that exact saved decision.
+The history view can approve or reject an undecided or reopened case and
+reopen a rejected case. It seals the exact request in critical4 before
+invocation. Only a matching saved result or an authenticated no-admission
+response can retire that request.
+Joined callers can select a
+checked public header from the original connected response. The recipient
+journal reports a covered header, duplicate, missing predecessor or frozen
+review lane. An exact approved body is available over the founder route.
+The joined recipient can save the original as an encrypted review receipt
+after the selected header, historical Remove and reply parent agree. Its
+result distinguishes saved, duplicate, waiting for a header, waiting for a
+reply parent and frozen. Exact-ID display requires an independent guarded
+lookup. The joined worker scans approved headers for its attached channel
+and can refresh an active view after a receipt is selected. The separate
+`reviewedAfter` history cursor is opaque, scoped to the original joined row
+and channel, and valid for the selected approval root. Every exact body
+read checks ordinary history first. A stale cursor restarts review history
+while the ordinary cursor continues.
+[Exact contract](communication-recovery/CHAT-OWNER-V2-REVIEW-DECISION.md).
 
 ## Guarded current chat projection core (5 November; authored, unexecuted)
 

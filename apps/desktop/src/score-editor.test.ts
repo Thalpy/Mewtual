@@ -250,8 +250,48 @@ test("compiled composer selects an existing note on click and clears it on right
   } finally { await ui.done(); }
 });
 
-test("compiled composer refuses missing recipes, invalid holds and read-only writes while preserving cleanup", async () => {
+test("blank scores place and audition the first pitched note with a shared Triangle sound", async () => {
+  const { jamPatchId, legacyJamPatch } = await import("./jam-patch.ts");
+  const triangle = legacyJamPatch("triangle"), id = await jamPatchId(triangle);
   const m = model(); m.patches = {}; m.patchSlots = {};
+  const heard: JamPatch[] = [];
+  const ui = surface(m, { apply: true, onaudition: sound => heard.push(sound) });
+  try {
+    assert.deepEqual(ui.ops, [], "viewing an empty score authors nothing");
+    ui.click('[data-score-cell="0:0"]');
+    assert.deepEqual(ui.ops, [{ op: "set_patch", patch: id, descriptor: triangle },
+      { op: "set_note", step: 0, row: 0, value: { k: "n", p: id, len: SCORE_DEFAULT_HOLD } }]);
+    assert.deepEqual(heard, [triangle]);
+    ui.click("[data-score-undo]");
+    assert.deepEqual(ui.ops.at(-1), { op: "clear_note", step: 0, row: 0, layer: id });
+    assert.deepEqual(m.patches[id], triangle, "other notes can still use the starter");
+  } finally { await ui.done(); }
+});
+
+test("an unsaved rack removal stays removed after undoing the first note", async () => {
+  const base = model(); base.patches = {}; base.patchSlots = {};
+  const ops: ScoreOp[] = [{ op: "set_patch", patch: PATCH_ID, descriptor: PATCH },
+    { op: "set_note", step: 0, row: 0, value: { k: "n", p: PATCH_ID } },
+    { op: "clear_note", step: 0, row: 0, layer: PATCH_ID }, { op: "remove_patch", patch: PATCH_ID }];
+  const pending = ops.map(op => ({ kind: "apply", op }) as Parameters<typeof workingScore>[1][number]);
+  const ui = surface(workingScore(base, pending));
+  try {
+    ui.click('[data-score-cell="0:0"]');
+    assert.deepEqual(ui.ops, [], "a click cannot reintroduce the removed instrument");
+  } finally { await ui.done(); }
+});
+
+test("the first note requires room for both the instrument and the note", async () => {
+  const m = model(); m.patches = {}; m.patchSlots = {};
+  const ui = surface(m, { onroom: () => 1 });
+  try {
+    ui.click('[data-score-cell="0:0"]');
+    assert.deepEqual(ui.ops, []); assert.match(ui.notices.join(" "), /too many changes/);
+  } finally { await ui.done(); }
+});
+
+test("compiled composer respects removed recipes, fitted holds and read-only writes", async () => {
+  const m = model(); m.patches = {}; m.patchSlots = { [PATCH_ID]: slot<JamPatch>(null) };
   let ui = surface(m);
   try {
     assert.ok(ui.cell("0:0").classList.contains("off")); ui.click('[data-score-cell="0:0"]'); assert.equal(ui.ops.length, 0);

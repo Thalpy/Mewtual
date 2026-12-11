@@ -1,0 +1,903 @@
+//! Automatic ordinary archive fetches for the original founder receiver.
+//! Inventory and exact archive requests alternate on an existing slot
+//! independent of live ancestry. One local checked turn borrows the
+//! original receiver and then yields to live frames.
+use super::*;
+use catcoms_app::store::{
+    NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventoryReply,
+    NativeTextFounderArchivePage, NativeTextFounderArchivePeer,
+    NativeTextFounderDependencyResponse,
+};
+use std::collections::VecDeque;
+use tokio::task::JoinSet;
+
+const TURN_MS: u64 = 1_000;
+const RETRY_MS: u64 = 5_000;
+const MAX_QUIET_MS: u64 = 60_000;
+const REPLY_LOCAL_MS: u64 = 15_000;
+const WALK_MS: u64 =
+    DEPENDENCIES_PER_FRAME as u64 * catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS;
+// A holder's cursor expires after five idle minutes. A full roster must
+// leave enough turns to advance current cursors before opening new ones.
+const OPEN_SWEEPS: usize = 2;
+const PAGE_MS: u64 = 90_000;
+// Start this clock at checked open. The provider installed the cursor
+// before its ten-second wire window and our 15-second reply window.
+const CURSOR_USE_MS: u64 = 270_000;
+const REFRESH_LEAD_MS: u64 =
+    PAGE_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS + 5 * TURN_MS;
+const MAX_PAGES: usize = 256;
+
+struct Peer {
+    holder: NativeTextFounderArchivePeer,
+    continuation: Option<NativeTextFounderArchiveContinuation>,
+    cursor_due: u64,
+    pages: usize,
+    first_entry: usize,
+    due: u64,
+    quiet_delay: u64,
+}
+
+// Match the per-peer metadata reserved by App's founder Discovery provider.
+const _: () = assert!(
+    std::mem::size_of::<Peer>() + 2 * std::mem::size_of::<NativeTextFounderArchivePeer>() <= 256
+);
+
+// A new connection starts with no penalty. A long-lived holder that declines
+// or offers only known history needs progressively fewer probes.
+fn next_quiet_delay(previous: u64) -> u64 {
+    previous.saturating_mul(2).clamp(RETRY_MS, MAX_QUIET_MS)
+}
+
+impl Peer {
+    fn restart(&mut self) {
+        self.continuation = None;
+        self.cursor_due = 0;
+        self.pages = 0;
+        self.due = SystemClock.monotonic_ms().saturating_add(RETRY_MS);
+    }
+
+    fn wait_after_quiet_sweep(&mut self) {
+        self.restart();
+        self.quiet_delay = next_quiet_delay(self.quiet_delay);
+        self.due = SystemClock.monotonic_ms().saturating_add(self.quiet_delay);
+    }
+
+    fn finish_sweep(&mut self) {
+        // If a page used its local budget, start at a different entry on
+        // the next sweep so the entries it missed can get a turn.
+        self.first_entry =
+            (self.first_entry + 1) % catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE;
+        self.wait_after_quiet_sweep();
+    }
+}
+
+struct Page {
+    peer: Peer,
+    checked: NativeTextFounderArchivePage,
+    next: usize,
+    retry_until: u64,
+    finish_by: u64,
+    cursor_due: u64,
+}
+
+impl Page {
+    fn action(&self) -> Option<ActionId> {
+        let actions = self.checked.actions();
+        (self.next < actions.len())
+            .then(|| actions[(self.peer.first_entry + self.next) % actions.len()])
+    }
+}
+
+struct Reply {
+    peer: Peer,
+    wire: NativeTextFounderArchiveInventoryReply,
+}
+
+struct Walk {
+    copy: Option<crate::native_text::copy_receipts::Probe>,
+    replies: Vec<NativeTextFounderDependencyResponse>,
+    wire: JoinSet<Option<NativeTextFounderDependencyResponse>>,
+    remaining: usize,
+    deadline: u64,
+}
+
+impl Walk {
+    fn new(exchange: NativeTextFounderDependencyExchange, page_deadline: u64) -> Self {
+        let mut walk = Self {
+            copy: None,
+            replies: Vec::with_capacity(DEPENDENCIES_PER_FRAME),
+            wire: JoinSet::new(),
+            remaining: DEPENDENCIES_PER_FRAME,
+            deadline: page_deadline.min(SystemClock.monotonic_ms().saturating_add(WALK_MS)),
+        };
+        walk.request(exchange);
+        walk
+    }
+
+    fn request(&mut self, exchange: NativeTextFounderDependencyExchange) {
+        self.remaining -= 1;
+        let deadline = self.deadline;
+        let wait_ms = deadline
+            .saturating_sub(SystemClock.monotonic_ms())
+            .min(catcoms_rt::REQUEST_TIMEOUT_MS);
+        self.wire.spawn(async move {
+            let mut reply = tokio::select! {
+                result = exchange.receive() => result.ok()?,
+                _ = SystemClock.sleep(Duration::from_millis(wait_ms)) => return None,
+            };
+            reply.limit_archive_window(deadline);
+            Some(reply)
+        });
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    // A live frame can interrupt a queued archive read. The receiver loop drains it
+    // immediately after this turn, before sleeping or starting another operation.
+    pending_live: Option<NativeChatMemberGossipEvent>,
+    yielded_to_live: bool,
+    peers: VecDeque<Peer>,
+    active: Option<Page>,
+    reply: Option<Reply>,
+    walk: Option<Walk>,
+    inventory: JoinSet<(Peer, Option<NativeTextFounderArchiveInventoryReply>)>,
+    due: u64,
+}
+
+impl Recovery {
+    /// A lost live frame justifies a sooner sweep from that holder. Coalesce
+    /// repeated hints behind the ordinary retry delay and retain active pages.
+    pub(super) fn note_loss(&mut self, publisher: Option<catcoms_rt::PeerId>, now: u64) {
+        for peer in &mut self.peers {
+            if publisher == Some(peer.holder.peer()) && peer.continuation.is_none() {
+                peer.quiet_delay = 0;
+                peer.due = peer.due.min(now.saturating_add(RETRY_MS));
+            }
+        }
+    }
+
+    pub(super) fn take_live(&mut self) -> Option<NativeChatMemberGossipEvent> {
+        self.pending_live.take()
+    }
+
+    pub(super) fn is_due(&self, now: u64) -> bool {
+        now >= self.due
+    }
+
+    pub(super) async fn turn<R: tauri::Runtime>(
+        &mut self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        source: &Arc<Source>,
+        receiver: FounderReceiver,
+    ) -> Option<FounderReceiver> {
+        let receiver = self.advance(app, state, source, receiver).await?;
+        self.due = SystemClock.monotonic_ms().saturating_add(TURN_MS);
+        Some(receiver)
+    }
+
+    async fn advance<R: tauri::Runtime>(
+        &mut self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        source: &Arc<Source>,
+        receiver: FounderReceiver,
+    ) -> Option<FounderReceiver> {
+        if let Some(Ok((mut peer, reply))) = self.inventory.try_join_next() {
+            if let Some(wire) = reply {
+                self.reply = Some(Reply { peer, wire });
+            } else {
+                peer.wait_after_quiet_sweep();
+                self.peers.push_back(peer);
+            }
+        }
+        if let Some(reply) = self.reply.take() {
+            return self.open_reply(state, source, receiver, reply).await;
+        }
+        if let Some(page) = self.active.as_mut() {
+            if SystemClock.monotonic_ms() >= page.finish_by {
+                self.walk = None;
+                page.next = page.checked.actions().len();
+            }
+        }
+        if let Some(walk) = self.walk.take() {
+            let advanced = self.advance_walk(app, state, source, receiver, walk).await;
+            if self.walk.is_none() {
+                if let Some(page) = &mut self.active {
+                    page.retry_until = local_deadline();
+                }
+            }
+            return advanced;
+        }
+        if let Some(mut page) = self.active.take() {
+            if page.peer.holder.is_current_cached() {
+                if let Some(action) = page.action() {
+                    return self
+                        .fetch_original(state, source, receiver, (page, action))
+                        .await;
+                }
+                page.peer.continuation = page.checked.into_continuation();
+                page.peer.cursor_due = page.cursor_due;
+                if page.peer.continuation.is_none() || page.peer.pages == MAX_PAGES {
+                    page.peer.finish_sweep();
+                }
+                self.peers.push_back(page.peer);
+            }
+        }
+        self.start_inventory(state, source, receiver).await
+    }
+
+    async fn open_reply(
+        &mut self,
+        state: &AppState,
+        source: &Source,
+        receiver: FounderReceiver,
+        reply: Reply,
+    ) -> Option<FounderReceiver> {
+        if !reply.peer.holder.is_current_cached() {
+            return Some(receiver);
+        }
+        if !reply.wire.is_current_cached() {
+            let mut peer = reply.peer;
+            peer.restart();
+            self.peers.push_back(peer);
+            return Some(receiver);
+        }
+        let (receiver, mut reply, read) = self
+            .on_row(
+                state,
+                source,
+                receiver,
+                reply.wire.local_deadline_ms(),
+                reply,
+                |prepared, receiver, pending, _| {
+                    prepared.open_founder_archive_inventory(receiver, &pending.wire)
+                },
+            )
+            .await?;
+        match read {
+            Ok(checked) => {
+                #[cfg(test)]
+                eprintln!(
+                    "founder archive opened {} offered ids",
+                    checked.actions().len()
+                );
+                reply.peer.pages += 1;
+                let opened = SystemClock.monotonic_ms();
+                self.active = Some(Page {
+                    peer: reply.peer,
+                    checked,
+                    next: 0,
+                    retry_until: local_deadline(),
+                    finish_by: opened.saturating_add(PAGE_MS),
+                    cursor_due: opened.saturating_add(CURSOR_USE_MS),
+                });
+            }
+            Err(V2MemberSaveRefusal::Busy) if reply.wire.is_current_cached() => {
+                self.reply = Some(reply);
+            }
+            Err(_failure) => {
+                #[cfg(test)]
+                eprintln!("founder archive could not open inventory: {_failure:?}");
+                reply.peer.wait_after_quiet_sweep();
+                self.peers.push_back(reply.peer);
+            }
+        }
+        Some(receiver)
+    }
+
+    async fn fetch_original(
+        &mut self,
+        state: &AppState,
+        source: &Source,
+        receiver: FounderReceiver,
+        (page, action): (Page, ActionId),
+    ) -> Option<FounderReceiver> {
+        let channel = source.channel();
+        let (receiver, mut page, received) = self
+            .on_row(
+                state,
+                source,
+                receiver,
+                page.retry_until.min(page.finish_by),
+                page,
+                move |prepared, receiver, data, local| {
+                    let probe = local.copies.probe(
+                        channel,
+                        action,
+                        data.peer.holder.admission(),
+                        SystemClock.monotonic_ms(),
+                    );
+                    if let Some(probe) = probe {
+                        let (request, covered) = prepared.request_founder_archive_copy(
+                            receiver,
+                            &data.checked,
+                            action,
+                        )?;
+                        // Uncovered originals (including our own Edit) still belong to
+                        // ordinary archive recovery if the holder disconnects after answering.
+                        Ok((request, covered.then_some(probe)))
+                    } else {
+                        prepared
+                            .prepare_founder_archive_original(receiver, &data.checked, action)
+                            .map(|request| (request, None))
+                    }
+                },
+            )
+            .await?;
+        match received {
+            Ok((Some(exchange), copy)) => {
+                page.peer.quiet_delay = 0;
+                #[cfg(test)]
+                eprintln!("founder archive requested {action:?}");
+                let mut walk = Walk::new(exchange, page.finish_by);
+                walk.copy = copy;
+                self.walk = Some(walk);
+            }
+            Err(V2MemberSaveRefusal::Busy) => {
+                if SystemClock.monotonic_ms() < page.retry_until {
+                    self.active = Some(page);
+                } else {
+                    // Keep the previous cursor. An unprocessed action is
+                    // visited again on a new, independently checked reply.
+                    page.peer.due = SystemClock.monotonic_ms().saturating_add(RETRY_MS);
+                    page.peer.pages -= 1;
+                    self.peers.push_back(page.peer);
+                }
+                return Some(receiver);
+            }
+            Ok((None, _)) => {}
+            Err(_failure) => {
+                #[cfg(test)]
+                eprintln!("founder archive could not prepare {action:?}: {_failure:?}");
+            }
+        }
+        page.next += 1;
+        page.retry_until = local_deadline();
+        self.active = Some(page);
+        Some(receiver)
+    }
+
+    async fn advance_walk<R: tauri::Runtime>(
+        &mut self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        source: &Arc<Source>,
+        receiver: FounderReceiver,
+        mut walk: Walk,
+    ) -> Option<FounderReceiver> {
+        if SystemClock.monotonic_ms() >= walk.deadline
+            || self
+                .active
+                .as_ref()
+                .is_none_or(|page| !page.peer.holder.is_current_cached())
+        {
+            return Some(receiver);
+        }
+        match walk.wire.try_join_next() {
+            Some(Ok(Some(reply))) => {
+                #[cfg(test)]
+                eprintln!("founder archive received an exact reply");
+                walk.replies.push(reply);
+            }
+            Some(_) => {
+                #[cfg(test)]
+                eprintln!("founder archive exact reply ended without data");
+                return Some(receiver);
+            }
+            None if !walk.wire.is_empty() => {
+                self.walk = Some(walk);
+                return Some(receiver);
+            }
+            None => {}
+        }
+        let Some(response) = walk.replies.pop().filter(|reply| reply.is_current_cached()) else {
+            return Some(receiver);
+        };
+        let Some(reply_deadline) = response.archive_deadline_ms() else {
+            // Only the original holder route stamps a reply for archive selection.
+            return Some(receiver);
+        };
+        if let Some(probe) = walk.copy {
+            let deadline = walk.deadline.min(reply_deadline);
+            let (receiver, response, result) = self
+                .on_row(
+                    state,
+                    source,
+                    receiver,
+                    deadline,
+                    response,
+                    move |prepared, receiver, reply, local| {
+                        let copy = prepared.check_founder_archive_copy(receiver, reply)?;
+                        if SystemClock.monotonic_ms() >= deadline || !reply.is_current_cached() {
+                            return Err(V2MemberSaveRefusal::Stale);
+                        }
+                        Ok(copy.and_then(|copy| local.copies.confirm(probe, &copy)))
+                    },
+                )
+                .await?;
+            match result {
+                Ok(Some(create)) => source.notify_received(app, state, Some(create)).await,
+                Err(V2MemberSaveRefusal::Busy) if response.is_current_cached() => {
+                    walk.replies.push(response);
+                    self.walk = Some(walk);
+                }
+                _ => {}
+            }
+            return Some(receiver);
+        }
+        let may_follow = walk.remaining > 0;
+        let (receiver, response, result) = self
+            .on_row(
+                state,
+                source,
+                receiver,
+                walk.deadline.min(reply_deadline),
+                response,
+                move |prepared, receiver, reply, local| {
+                    let result = prepared.recover_founder_dependency_with_followup(
+                        receiver, reply, may_follow, local,
+                    );
+                    if let Ok(NativeTextFounderFrameOutcome::Retained(receipt)) = &result {
+                        note_founder_archive_change(local, receipt);
+                    }
+                    result
+                },
+            )
+            .await?;
+        match result {
+            Ok(NativeTextFounderFrameOutcome::Retained(receipt)) => {
+                #[cfg(test)]
+                eprintln!(
+                    "founder archive retained {:?}: {:?}",
+                    receipt.action, receipt.archived
+                );
+                if !walk.replies.is_empty() {
+                    self.walk = Some(walk);
+                }
+                source
+                    .notify_received(app, state, Some(receipt.projection_target))
+                    .await;
+            }
+            Ok(NativeTextFounderFrameOutcome::NeedsDependency(exchange)) if may_follow => {
+                #[cfg(test)]
+                eprintln!("founder archive follows one missing dependency");
+                walk.replies.push(response);
+                walk.request(exchange);
+                self.walk = Some(walk);
+            }
+            Err(V2MemberSaveRefusal::Busy | V2MemberSaveRefusal::ReceiveCapacity)
+                if response.is_current_cached() =>
+            {
+                // A single local turn cannot spend the original reply or
+                // restart its window because interactive work has a turn.
+                walk.replies.push(response);
+                self.walk = Some(walk);
+            }
+            _other => {
+                #[cfg(test)]
+                eprintln!("founder archive ended exact recovery: {_other:?}");
+            }
+        }
+        Some(receiver)
+    }
+
+    async fn start_inventory(
+        &mut self,
+        state: &AppState,
+        source: &Source,
+        receiver: FounderReceiver,
+    ) -> Option<FounderReceiver> {
+        if !self.inventory.is_empty() {
+            return Some(receiver);
+        }
+        if let Some(candidates) = source.founder_archive_candidates() {
+            self.peers.retain(|p| {
+                candidates
+                    .iter()
+                    .any(|candidate| candidate.same_original(&p.holder))
+            });
+            for holder in candidates {
+                if !self
+                    .peers
+                    .iter()
+                    .any(|other| holder.same_original(&other.holder))
+                {
+                    self.peers.push_back(Peer {
+                        holder,
+                        continuation: None,
+                        cursor_due: 0,
+                        pages: 0,
+                        first_entry: 0,
+                        due: 0,
+                        quiet_delay: 0,
+                    });
+                }
+            }
+        }
+        self.peers.retain(|peer| peer.holder.is_current_cached());
+        let now = SystemClock.monotonic_ms();
+        for peer in &mut self.peers {
+            if peer.continuation.is_some() && now >= peer.cursor_due {
+                peer.restart();
+            }
+        }
+        let Some(index) = next_inventory(
+            now,
+            self.peers.iter().map(|peer| {
+                (
+                    peer.continuation.as_ref().map(|_| peer.cursor_due),
+                    peer.due <= now,
+                )
+            }),
+        ) else {
+            return Some(receiver);
+        };
+        let peer = self
+            .peers
+            .remove(index)
+            .expect("the scheduled holder is queued");
+        let (receiver, mut peer, request) = self
+            .on_row(
+                state,
+                source,
+                receiver,
+                local_deadline(),
+                peer,
+                |prepared, receiver, peer, _| {
+                    if let Some(continuation) = &peer.continuation {
+                        prepared.continue_founder_archive_inventory(receiver, continuation)
+                    } else {
+                        prepared.prepare_founder_archive_inventory(receiver, &peer.holder)
+                    }
+                },
+            )
+            .await?;
+        match request {
+            Ok(request) => {
+                self.inventory.spawn(async move {
+                    let result = tokio::select! {
+                        result = request.receive() => result.ok(),
+                        _ = SystemClock.sleep(catcoms_rt::REQUEST_TIMEOUT) => None,
+                    };
+                    (peer, result)
+                });
+            }
+            Err(V2MemberSaveRefusal::Busy) => self.peers.push_back(peer),
+            Err(_) => {
+                peer.wait_after_quiet_sweep();
+                self.peers.push_back(peer);
+            }
+        }
+        Some(receiver)
+    }
+}
+
+fn next_inventory(now: u64, sweeps: impl Iterator<Item = (Option<u64>, bool)>) -> Option<usize> {
+    let mut open = 0;
+    let mut first = None;
+    let mut oldest = None;
+    for (index, (cursor_due, due)) in sweeps.enumerate() {
+        if let Some(cursor_due) = cursor_due.filter(|cursor_due| now < *cursor_due) {
+            open += 1;
+            if oldest.is_none_or(|(deadline, _, _)| cursor_due < deadline) {
+                oldest = Some((cursor_due, index, due));
+            }
+        }
+        if due {
+            first.get_or_insert(index);
+        }
+    }
+    if let Some((cursor_due, index, due)) = oldest {
+        if open >= OPEN_SWEEPS || cursor_due.saturating_sub(now) <= REFRESH_LEAD_MS {
+            return due.then_some(index);
+        }
+    }
+    first
+}
+
+#[cfg(test)]
+#[test]
+fn repeated_quiet_archive_sweeps_back_off_without_delaying_a_new_holder() {
+    let mut elapsed = 0;
+    let delays: Vec<_> = (0..7)
+        .map(|_| {
+            elapsed = next_quiet_delay(elapsed);
+            elapsed
+        })
+        .collect();
+    assert_eq!(
+        delays,
+        [5_000, 10_000, 20_000, 40_000, 60_000, 60_000, 60_000]
+    );
+    assert_eq!(
+        next_inventory(0, [(None, false), (None, true)].into_iter()),
+        Some(1)
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn founder_archive_continues_each_holder_before_its_cursor_expires() {
+    let clock = catcoms_rt::ManualClock::new(0);
+    let mut peers: VecDeque<_> = (0..49).map(|peer| (peer, None)).collect();
+    let mut completed = Vec::new();
+    while !peers.is_empty() {
+        let index = next_inventory(
+            clock.monotonic_ms(),
+            peers.iter().map(|(_, expiry)| (*expiry, true)),
+        )
+        .expect("an existing continuation has a turn even with new holders waiting");
+        let (peer, expiry) = peers.remove(index).unwrap();
+        if let Some(expiry) = expiry {
+            assert!(
+                clock.monotonic_ms() < expiry,
+                "holder {peer}'s cursor expired"
+            );
+            completed.push(peer);
+        } else {
+            peers.push_back((peer, Some(clock.monotonic_ms() + CURSOR_USE_MS)));
+        }
+        // Each page can use its full local budget, a wire turn and the
+        // stamped reply's open window. A large roster must still progress.
+        clock.advance_ms(PAGE_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS);
+    }
+    assert_eq!(completed, (0..49).collect::<Vec<_>>());
+}
+
+#[cfg(test)]
+#[test]
+fn founder_archive_leaves_room_for_a_due_continuation_and_discards_expired_claims() {
+    let now = CURSOR_USE_MS;
+    let rows = [
+        (None, true),
+        (Some(now), false),
+        (Some(now + REFRESH_LEAD_MS), false),
+    ];
+    // The urgent valid turn is cooling down. Starting a full new page
+    // would take too long and the expired cursor grants no priority.
+    assert_eq!(next_inventory(now, rows.into_iter()), None);
+    assert_eq!(
+        next_inventory(now + 1, [rows[0], rows[1], (rows[2].0, true)].into_iter()),
+        Some(2)
+    );
+    assert_eq!(
+        next_inventory(now + REFRESH_LEAD_MS, rows.into_iter()),
+        Some(0)
+    );
+}
+
+fn local_deadline() -> u64 {
+    SystemClock.monotonic_ms().saturating_add(REPLY_LOCAL_MS)
+}
+
+/// A queued archive read holds neither a Core loan nor a row permit. Keep its
+/// FIFO position while another worker is busy, but relinquish that position
+/// before handing a live frame back to the consumer of the same row.
+enum ArchiveAdmission {
+    Row(tokio::sync::OwnedMutexGuard<()>),
+    ServeLive,
+    Elapsed,
+    Retired,
+}
+
+impl Recovery {
+    async fn archive_admission(
+        &mut self,
+        work: &server_table::NativeMemberWork,
+        mut scope: RequestCancellation,
+        clock: &impl Clock,
+        deadline: u64,
+        incoming: impl std::future::Future<Output = Option<NativeChatMemberGossipEvent>>,
+    ) -> ArchiveAdmission {
+        let remaining = deadline.saturating_sub(clock.monotonic_ms());
+        if remaining == 0 {
+            return ArchiveAdmission::Elapsed;
+        }
+        let permit = work.foreground(scope.clone());
+        let timeout = clock.sleep(Duration::from_millis(remaining));
+        tokio::pin!(permit, timeout, incoming);
+        loop {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return ArchiveAdmission::Retired,
+                _ = &mut timeout => return ArchiveAdmission::Elapsed,
+                grant = &mut permit => {
+                    self.yielded_to_live = false;
+                    return match grant {
+                        Some(permit) if clock.monotonic_ms() < deadline => ArchiveAdmission::Row(permit),
+                        Some(_) => ArchiveAdmission::Elapsed,
+                        None => ArchiveAdmission::Retired,
+                    };
+                }
+                event = &mut incoming, if self.pending_live.is_none() => {
+                    let Some(event) = event else { return ArchiveAdmission::Retired };
+                    self.pending_live = Some(event);
+                    // A burst can interrupt one wait. On the following attempt keep
+                    // the FIFO position and one original ingress event until the
+                    // granted operation or expiry, then immediately deliver it.
+                    if !std::mem::replace(&mut self.yielded_to_live, true) {
+                        return ArchiveAdmission::ServeLive;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn on_row<I: Send + 'static, T: Send + 'static>(
+        &mut self,
+        state: &AppState,
+        source: &Source,
+        mut receiver: FounderReceiver,
+        deadline: u64,
+        input: I,
+        run: impl FnOnce(
+                FounderPreparation,
+                &FounderReceiver,
+                &I,
+                &server_table::NativeMemberWork,
+            ) -> Result<T, V2MemberSaveRefusal>
+            + Send
+            + 'static,
+    ) -> Option<(FounderReceiver, I, Result<T, V2MemberSaveRefusal>)> {
+        let permit = match self
+            .archive_admission(
+                source.member_work(),
+                source.negative(),
+                &SystemClock,
+                deadline,
+                receiver.next(),
+            )
+            .await
+        {
+            ArchiveAdmission::Row(permit) => permit,
+            ArchiveAdmission::ServeLive => {
+                return Some((receiver, input, Err(V2MemberSaveRefusal::Busy)));
+            }
+            ArchiveAdmission::Retired => return None,
+            ArchiveAdmission::Elapsed => {
+                return Some((receiver, input, Err(V2MemberSaveRefusal::Busy)))
+            }
+        };
+        let mut negative = source.negative();
+        let capture_window =
+            Duration::from_millis(deadline.saturating_sub(SystemClock.monotonic_ms()))
+                .min(FOUNDER_CAPTURE_RETRY_DELAY);
+        let prepared = tokio::select! {
+            biased;
+            _ = negative.cancelled() => return None,
+            _ = SystemClock.sleep(capture_window) => None,
+            prepared = source.capture(state) => prepared,
+        };
+        let Some(prepared) = prepared else {
+            return Some((receiver, input, Err(V2MemberSaveRefusal::Busy)));
+        };
+        let work = source.member_work().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            let result = if SystemClock.monotonic_ms() >= deadline {
+                Err(V2MemberSaveRefusal::Busy)
+            } else {
+                run(prepared, &receiver, &input, &work)
+            };
+            (receiver, input, result)
+        })
+        .await
+        .ok()
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+    use catcoms_rt::ManualClock;
+    use std::future::ready;
+
+    #[tokio::test]
+    async fn checked_archive_turn_keeps_its_place_behind_a_long_local_operation() {
+        let work = server_table::NativeMemberWork::new();
+        let mut recovery = Recovery::default();
+        let clock = ManualClock::new(0);
+        let (_owner, signal) = tokio::sync::watch::channel(false);
+        let registration = RequestCancellation::new(signal, None);
+        let first = work.try_background().unwrap();
+        let notice = || ready(Some(NativeChatMemberGossipEvent::RecoveryNeeded(None)));
+        assert!(matches!(
+            recovery
+                .archive_admission(&work, registration.clone(), &clock, 15_000, notice())
+                .await,
+            ArchiveAdmission::ServeLive
+        ));
+        assert!(recovery.take_live().is_some());
+        let archive =
+            recovery.archive_admission(&work, registration.clone(), &clock, 15_000, notice());
+        tokio::pin!(archive);
+        tokio::select! {
+            biased;
+            _ = &mut archive => panic!("the first writer still owns the row"),
+            _ = ready(()) => {},
+        }
+        let next_writer = work.foreground(registration);
+        tokio::pin!(next_writer);
+        tokio::select! {
+            biased;
+            _ = &mut next_writer => panic!("a later writer cannot bypass the waiting reader"),
+            _ = ready(()) => {},
+        }
+        // A periodic try_lock would still be losing at multiple tick boundaries.
+        clock.advance_ms(2_400);
+        drop(first);
+        tokio::select! {
+            biased;
+            _ = &mut next_writer => panic!("the archive lost its FIFO position"),
+            admitted = archive => {
+                assert!(matches!(admitted, ArchiveAdmission::Row(_)));
+            }
+        }
+        assert!(next_writer.await.is_some());
+    }
+
+    #[tokio::test]
+    async fn live_input_releases_the_archive_waiter_and_original_deadlines_win() {
+        let work = server_table::NativeMemberWork::new();
+        let mut recovery = Recovery::default();
+        let clock = ManualClock::new(0);
+        let (owner, signal) = tokio::sync::watch::channel(false);
+        let registration = RequestCancellation::new(signal, None);
+        let first = work.try_background().unwrap();
+        {
+            let (send, arrive) = tokio::sync::oneshot::channel();
+            let archive =
+                recovery.archive_admission(&work, registration.clone(), &clock, 15_000, async {
+                    arrive.await.unwrap();
+                    Some(NativeChatMemberGossipEvent::RecoveryNeeded(None))
+                });
+            tokio::pin!(archive);
+            tokio::select! {
+                biased;
+                _ = &mut archive => panic!("neither the frame nor the row is ready"),
+                _ = ready(()) => {},
+            }
+            send.send(()).unwrap();
+            assert!(matches!(archive.await, ArchiveAdmission::ServeLive));
+        }
+        assert!(recovery.take_live().is_some());
+        drop(first);
+        let first = work
+            .try_background()
+            .expect("live ingress can take the same row");
+
+        // Only one millisecond remains from receipt when this exact reply
+        // reaches admission. A second notification cannot renew the interval.
+        clock.advance_ms(499);
+        {
+            let expiring = recovery.archive_admission(
+                &work,
+                registration.clone(),
+                &clock,
+                500,
+                ready(Some(NativeChatMemberGossipEvent::RecoveryNeeded(None))),
+            );
+            tokio::pin!(expiring);
+            tokio::select! {
+                biased;
+                _ = &mut expiring => panic!("the next notice cannot take a second archive turn"),
+                _ = ready(()) => {},
+            }
+            clock.advance_ms(1);
+            drop(first);
+            assert!(matches!(expiring.await, ArchiveAdmission::Elapsed));
+        }
+        assert!(recovery.take_live().is_some());
+        owner.send(true).unwrap();
+        assert!(matches!(
+            recovery
+                .archive_admission(&work, registration, &clock, 15_000, ready(None))
+                .await,
+            ArchiveAdmission::Retired
+        ));
+        assert!(work.try_background().is_some());
+    }
+}

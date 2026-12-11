@@ -29,6 +29,9 @@ impl std::fmt::Debug for V2FounderAddRequestData<'_> {
 /// credential, reference, group/nonce and actual admission-time lifetime checks.
 pub const MAX_FOUNDER_ADD_KEY_PACKAGE_BYTES: usize = 32 * 1024;
 
+/// The verified policy and the original L0 and file-wrap keys.
+pub(super) type VerifiedRecoveredAddInputs<'a> = (Vec<u8>, &'a [u8; 32], &'a [u8; 32]);
+
 pub(super) struct FrozenAddRequest {
     invite: Vec<u8>,
     request: Vec<u8>,
@@ -110,10 +113,10 @@ impl V2FounderAddRequestData<'_> {
 
     /// Match a recovered founder request to the original encrypted S0
     /// metadata. Never use the successor MLS exporter for the shared L0 keys.
-    pub(super) fn verify_recovered<'source>(
+    pub(super) fn verify_recovered(
         self,
-        original: &'source OpenedBootstrapSourceData,
-    ) -> Result<(Vec<u8>, &'source [u8; 32], &'source [u8; 32]), SyncError> {
+        original: &OpenedBootstrapSourceData,
+    ) -> Result<VerifiedRecoveredAddInputs<'_>, SyncError> {
         let source = original.view_data();
         let fields = s0::fields(source.snapshot, source.context.spec_data())?;
         let mut route = catcoms_wire::Decoder::new(fields.routing);
