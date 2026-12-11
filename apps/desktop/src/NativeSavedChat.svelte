@@ -143,7 +143,7 @@
   let visible = $state.raw(new Set<string>());
   let attempts = $state.raw(new Map<string, number>());
   let pageBudget = $state(16);
-  // Retain the previous 16 × 128 ordinal search reach for an empty timeline.
+  // Retain the previous 16 × 128 ordinal search reach for sparse own history.
   // Each smaller visit releases the native lane before scheduling another.
   const sparseSearchLimit = Number(2048n / NATIVE_ORIGINAL_PAGE_SIZE);
   let sparseSearchBudget = $state(sparseSearchLimit);
@@ -305,13 +305,13 @@
         jobs.push({ key: row.action, run: () => readOwn?.(row.action) });
       }
     }
-    // An edit-only tail may refer to a Create well before this window. Keep
-    // scanning backward until a renderable row is found or ordinal zero is reached.
+    // An edit-only own tail may refer to a Create well before this window.
+    // Received rows cannot satisfy the search for a local Create candidate.
     if (!failure && edgeRequest === "earlier" && earlier && readEarlier) {
       jobs.push({ key: "reader-earlier:" + ownStart, run: () => readEdge("earlier"), page: true, interactive: true });
     } else if (!failure && edgeRequest === "newer" && more) {
       jobs.push({ key: "reader-newer:" + ownCursor, run: () => readEdge("newer"), page: true, interactive: true });
-    } else if (!failure && !timeline.length && readEarlier && ownStart && ownStart !== "0") {
+    } else if (!failure && !shownOwn.length && readEarlier && ownStart && ownStart !== "0") {
       jobs.push({ key: "earlier:" + ownStart, run: readSparsePage, sparseSearch: true });
     } else if (visible.has("next") && more && !failure && !searchedBack) {
       jobs.push({ key: "originals:" + ownCursor, run: loadMore, page: true });

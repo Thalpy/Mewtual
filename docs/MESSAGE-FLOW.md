@@ -31,9 +31,11 @@ from the authenticated outbox tail. The newest Create gets an immediate
 selected-revision read when the send queue is idle. Other rows resolve their
 current revision as they enter the viewport. Earlier and later pages use the
 fixed end of the selected window and release the read lane between requests.
-When the visible history is sparse, the browser pauses progressively between
-backward pages and stops after 2,048 attempted ordinal slots for the current
-snapshot in the mounted chat view.
+When the loaded own history contains no Create candidate, the browser searches
+backward even if received or archived messages are visible. It pauses
+progressively between pages and stops when it finds a candidate, reaches
+ordinal zero or attempts 2,048 ordinal slots for the current snapshot in the
+mounted chat view. Recovered Creates still need a selected revision for display.
 It pauses while the window is hidden. Explicit navigation, visible selections
 and queued sends can take turns between these background reads.
 A standalone edit or deletion in the open conversation keeps that window and

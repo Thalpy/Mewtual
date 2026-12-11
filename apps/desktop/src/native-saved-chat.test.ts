@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { mount,unmount,flushSync,tick } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import type { NativeOriginal, NativeOwnMessage } from "./native-text-history.ts";
+import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history.ts";
 const w=window as Window & typeof globalThis;
 Object.assign(globalThis,{HTMLMediaElement:w.HTMLMediaElement,HTMLInputElement:w.HTMLInputElement,HTMLTextAreaElement:w.HTMLTextAreaElement,Event:w.Event});
 test("native local history renders absence only after a complete successful empty read",async()=>{
@@ -371,9 +371,16 @@ test("a queued scroll from the detached timeline cannot start a history read", a
 test("an upward scroll at the history edge loads the preceding window once per gesture", async t => {
   t.mock.timers.enable({apis:["setTimeout"]});
   const target = document.createElement("div");
+  const own: NativeOriginal = {
+    ordinal: "120", action: "74".repeat(32), signer: "75".repeat(32), channel: "1", presented_ms: "1",
+    status: "submitted", body: { kind: "create", text: "Local message", reply_to: null },
+  };
+  const peerAction = "73".repeat(32);
   let reads = 0;
   const app = mount(NativeSavedChat, {target, props: {
-    rows: [], received: [{action:"73".repeat(32), text:"Here", certainty:"proven"}],
+    // An already anchored local message isolates explicit scroll paging from sparse recovery.
+    rows: [own], own: { [own.action]: { scanning: false, item: { revision: own.action, text: "Local message", status: "submitted" } } },
+    received: [{action:peerAction, text:"Here", certainty:"proven"}],
     earlier:true, ownStart:"120", ownEnd:"240", loaded:true, loading:false, failure:null,
     more:false, busy:false, text:"", readEarlier(){reads++;}, refresh(){}, change(){}, send(){}, loadMore(){}, reply(){},
   }});
@@ -381,7 +388,7 @@ test("an upward scroll at the history edge loads the preceding window once per g
   const list = target.querySelector("ul")!;
   list.scrollTop = 150;
   list.dispatchEvent(new Event("scroll"));
-  target.querySelector('button[aria-label="Reply"]')!.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles:true}));
+  target.querySelector(`#native-message-${peerAction} button[aria-label="Reply"]`)!.dispatchEvent(new w.MouseEvent("pointerdown", {bubbles:true}));
   list.scrollTop = 0;
   list.dispatchEvent(new Event("scroll"));
   flushSync();
@@ -465,6 +472,67 @@ test("an edit-only tail searches backward automatically without cycling forward"
   assert.equal(forwards,1);
   await unmount(app);
 });
+
+for (const peerTiming of ["is already visible", "appears from archive during the sparse timer"] as const) {
+  test(`an edit-only own tail recovers its selected message when a peer row ${peerTiming}`, async t => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const target = document.createElement("div");
+    const create: NativeOriginal = {
+      ordinal: "0", action: "81".repeat(32), signer: "82".repeat(32), channel: "1", presented_ms: "1",
+      status: "submitted", body: { kind: "create", text: "Unselected original", reply_to: null },
+    };
+    const edits: NativeOriginal[] = Array.from({ length: 8 }, (_, index) => ({
+      ...create, action: (90 + index).toString(16).repeat(32), ordinal: String(index + 1),
+      body: { kind: "edit", create: create.action, text: "Unselected edit" },
+    }));
+    const peer: NativeReceived = { action: "b0".repeat(32), text: "Verified peer message", certainty: "proven" };
+    const start = writable("1"), projection = writable<Record<string, NativeOwnMessage>>({});
+    const archive = writable<NativeReceived[]>([]);
+    const cursor = fromStore(start), own = fromStore(projection), archived = fromStore(archive);
+    const reads: boolean[] = [], selections: string[] = [];
+    const app = mount(NativeSavedChat, { target, props: {
+      get rows() { return cursor.current === "0" ? [create, ...edits] : edits; },
+      get ownStart() { return cursor.current; }, ownEnd: "9",
+      get earlier() { return cursor.current !== "0"; },
+      get own() { return own.current; },
+      received: peerTiming === "is already visible" ? [peer] : [],
+      get archive() { return { items: archived.current, note: null, loading: false, more: false }; },
+      loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+      send() {}, refresh() {}, loadMore() {}, change() {},
+      readEarlier(background = false) { reads.push(background); start.set("0"); },
+      readOwn(action) { selections.push(action); },
+    } });
+    const advance = async (ms: number) => {
+      t.mock.timers.tick(ms);
+      await tick(); await tick(); flushSync();
+    };
+    try {
+      flushSync();
+      await advance(15);
+      assert.deepEqual(reads, []);
+      if (peerTiming !== "is already visible") {
+        assert.doesNotMatch(target.textContent ?? "", /Verified peer message/);
+        archive.set([peer]); flushSync();
+      }
+      assert.match(target.textContent ?? "", /Verified peer message/);
+      await advance(peerTiming === "is already visible" ? 1 : 16);
+      assert.deepEqual(reads, [true]);
+      assert.match(target.textContent ?? "", /Loading message…/);
+      assert.doesNotMatch(target.textContent ?? "", /Unselected (original|edit)/);
+      await advance(160);
+      assert.deepEqual(selections, [create.action]);
+      projection.set({ [create.action]: { scanning: false, item: {
+        revision: edits[7].action, text: "Selected edited message", status: "submitted",
+      } } });
+      flushSync();
+      assert.equal(target.querySelector(".own-message .text")?.textContent, "Selected edited message");
+      assert.match(target.textContent ?? "", /Verified peer message/);
+      assert.doesNotMatch(target.textContent ?? "", /Unselected (original|edit)/);
+      await advance(120_000);
+      assert.deepEqual(reads, [true], "ordinal zero ends automatic earlier reads");
+    } finally { await unmount(app); }
+  });
+}
 
 test("a 2,048-operation sparse search yields to interactive work and stops at its snapshot budget", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
