@@ -3,17 +3,25 @@
 //! Write to the inactive bank, then atomically switch the directory entry. A
 //! crash leaves either the previous complete revision or the new complete one.
 use super::*;
+use crate::store::critical_namespaces::read_pool::CatalogReadReservation;
 use catcoms_replication::{
     member_profile::{ProfileRevision, MAX_RECORD},
     SignedOp,
 };
 use catcoms_storage::kept::SessionId;
 use catcoms_sync::workspace_wiki::{profiles::ProfileTurn, WorkspaceEdit};
-use std::{fs::File, path::PathBuf, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    fs::File,
+    io,
+    path::{Path, PathBuf},
+    sync::{Arc, OnceLock, Weak},
+};
 
 const SLOTS: usize = catcoms_replication::chat::owner_profile::MAX_CURRENT_MEMBERS as usize;
 const _: () = assert!(SLOTS <= u64::BITS as usize); // desktop change notification uses a slot bitset
 const INDEX_BYTES: usize = 32 * 1024;
+const PROFILE_READ_BYTES: usize = 8 * 1024 * 1024;
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
     admission: [u8; 32],
@@ -24,9 +32,39 @@ struct Entry {
     bank: bool,
 }
 type Directory = Vec<Option<Entry>>;
+type RevisionOrder = (u64, [u8; 32]);
+
+/// One unsettled receive per current admission. The weak mount identity
+/// scopes the evidence without keeping the vault or an old carrier alive.
+#[derive(Default)]
+pub(super) struct PendingReceives {
+    scope: Option<(Weak<()>, [u8; 32])>,
+    orders: BTreeMap<[u8; 32], RevisionOrder>,
+}
+
+impl PendingReceives {
+    fn retain_current(&mut self, mount: &Arc<()>, id: [u8; 32], directory: &Directory) {
+        let mount = Arc::downgrade(mount);
+        if !self
+            .scope
+            .as_ref()
+            .is_some_and(|(original, binding)| original.ptr_eq(&mount) && *binding == id)
+        {
+            self.orders.clear();
+            self.scope = Some((mount, id));
+        }
+        // Only the authenticated index after roster pruning counts. A slot
+        // reused by another admission cannot inherit the previous notice.
+        self.orders.retain(|admission, order| {
+            directory.iter().flatten().any(|entry| {
+                entry.admission == *admission && (entry.sequence, entry.digest) == *order
+            })
+        });
+    }
+}
 
 impl Entry {
-    fn accepts_repair(&self, incoming: (u64, [u8; 32])) -> bool {
+    fn accepts_repair(&self, incoming: RevisionOrder) -> bool {
         // A preview index without a sequence can only recover its exact signed revision.
         self.digest == incoming.1 || (self.sequence != 0 && (self.sequence, self.digest) < incoming)
     }
@@ -108,6 +146,7 @@ impl Record {
         bytes: &[u8],
         rng: &mut impl CryptoRngCore,
         require: &mut impl FnMut() -> Result<(), AppError>,
+        sync_parent: impl FnOnce(&Path) -> io::Result<()>,
     ) -> Result<(), AppError> {
         let raw = frame(&seal(key, bytes, rng)?);
         let path = self.path.clone();
@@ -120,7 +159,7 @@ impl Record {
                 self.exact()?;
                 require()
             },
-            sync_directory,
+            sync_parent,
         )?;
         Ok(())
     }
@@ -130,7 +169,7 @@ impl ServerStore {
     pub(super) fn run_profile<R: CryptoRngCore>(
         &self,
         b: &WikiBinding,
-        mut require: impl FnMut() -> Result<(), AppError>,
+        require: impl FnMut() -> Result<(), AppError>,
         request: WikiRequest<'_>,
         rng: &mut R,
         issue: impl FnOnce(
@@ -148,7 +187,26 @@ impl ServerStore {
             .pending
             .pool;
         let payment =
-            pool.try_reserve_classified(8 * 1024 * 1024, || AppError::ChatV2RegistryBusy)?;
+            pool.try_reserve_classified(PROFILE_READ_BYTES, || AppError::ChatV2RegistryBusy)?;
+        self.run_profile_with_sync(b, require, request, rng, issue, (payment, sync_directory))
+    }
+
+    fn run_profile_with_sync<R: CryptoRngCore>(
+        &self,
+        b: &WikiBinding,
+        mut require: impl FnMut() -> Result<(), AppError>,
+        request: WikiRequest<'_>,
+        rng: &mut R,
+        issue: impl FnOnce(
+            Option<&mut EncryptedDoc>,
+            WorkspaceEdit<'_>,
+            &mut R,
+        ) -> Result<catcoms_sync::workspace_wiki::WikiSaveResult, AppError>,
+        (payment, mut sync_index_parent): (
+            CatalogReadReservation,
+            impl FnMut(&Path) -> io::Result<()>,
+        ),
+    ) -> Result<NativeWikiReply, AppError> {
         let _lease = self._session.retain_for_physical_work();
         let _write = self
             .workspace_wiki_writer
@@ -233,6 +291,8 @@ impl ServerStore {
         let mut persist = None;
         let mut profile_slot = None;
         let mut received_change = false;
+        let mut pending = None;
+        let mut settled = None;
         let reply_json = |r: &ProfileRevision| {
             serde_json::json!({
             "admission":hex::encode(r.admission), "signer":hex::encode(&r.original().author_pubkey),
@@ -294,7 +354,7 @@ impl ServerStore {
                     persist = Some(rev);
                 }
             }
-            NativeWikiAction::ReceiveDocument(WorkspaceDocument::Profiles, _, wire) => {
+            NativeWikiAction::ReceiveDocument(WorkspaceDocument::Profiles, journal, wire) => {
                 let mut out = OnceLock::new();
                 issue(
                     None,
@@ -307,20 +367,47 @@ impl ServerStore {
                 {
                     return Err(refused());
                 }
-                let changed = match read(&rev.admission) {
-                    Ok(Some((_, old))) => old.order() < rev.order(),
-                    Ok(None) => directory
+                let order = rev.order();
+                let current = read(&rev.admission)?;
+                // The physical writer serializes this map's index observations and
+                // replacements. A misplaced shared journal cannot block another store.
+                let mut notices = journal
+                    .notices
+                    .0
+                    .profiles
+                    .try_lock()
+                    .map_err(|_| AppError::ChatV2RegistryBusy)?;
+                notices.retain_current(&self.registry_mount(), b.id, &directory);
+                let changed = match current {
+                    Some((slot, old))
+                        if old.order() == order
+                            && notices.orders.get(&rev.admission) == Some(&order) =>
+                    {
+                        // Retry only the index's unsettled directory flush. The
+                        // identical signed revision and its media are already selected.
+                        require()?;
+                        index.exact()?;
+                        sync_index_parent(&self.dir)
+                            .map_err(|e| AppError::CommittedButNotDurable(e.to_string()))?;
+                        index.exact()?;
+                        profile_slot = Some(slot as u8);
+                        settled = Some(rev.admission);
+                        false
+                    }
+                    Some((_, old)) => old.order() < order,
+                    None => directory
                         .iter()
                         .flatten()
                         .find(|e| e.admission == rev.admission)
-                        .is_none_or(|e| e.accepts_repair(rev.order())),
-                    Err(error) => return Err(error),
+                        .is_none_or(|e| e.accepts_repair(order)),
                 };
                 if changed {
+                    settled = Some(rev.admission);
                     persist = Some(rev);
-                    received_change = true;
                 }
-                json = changed.to_string();
+                received_change = settled.is_some();
+                json = received_change.to_string();
+                pending = Some(notices);
             }
             NativeWikiAction::ExportFounderDocument(WorkspaceDocument::Profiles, _, cursor) => {
                 // Stable physical slots let a sender publish one replaced profile.
@@ -351,7 +438,13 @@ impl ServerStore {
                 .and_then(Option::as_ref)
                 .is_some_and(|e| e.bank);
             let (mut record, k) = slot_for(slot, bank)?;
-            record.write(&k, &rev.original().encode(), rng, &mut require)?;
+            record.write(
+                &k,
+                &rev.original().encode(),
+                rng,
+                &mut require,
+                sync_directory,
+            )?;
             let entry = Some(Entry {
                 admission: rev.admission,
                 digest: rev.order().1,
@@ -363,14 +456,26 @@ impl ServerStore {
             } else {
                 directory[slot] = entry
             }
-            index.write(
+            let written = index.write(
                 &key,
                 &serde_json::to_vec(&directory).map_err(|_| refused())?,
                 rng,
                 &mut require,
-            )?;
+                sync_index_parent,
+            );
+            // Only this rename selects the new profile. A bank failure above
+            // leaves both the old index and its outstanding notice intact.
+            if matches!(written, Err(AppError::CommittedButNotDurable(_))) {
+                if let Some(notices) = &mut pending {
+                    notices.orders.insert(rev.admission, rev.order());
+                }
+            }
+            written?;
         }
         require()?;
+        if let (Some(notices), Some(admission)) = (&mut pending, settled) {
+            notices.orders.remove(&admission);
+        }
         Ok(NativeWikiReply {
             profile_slot,
             received_change,
@@ -388,6 +493,163 @@ impl ServerStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use catcoms_mls::MlsDevice;
+    use catcoms_replication::member_profile::ProfileContent;
+    use catcoms_rt::RequestCancellation;
+    use catcoms_sync::workspace_wiki::WikiSaveResult;
+    use rand_chacha::{rand_core::SeedableRng, ChaCha20Rng};
+
+    #[test]
+    fn uncertain_received_profile_index_recovers_one_publication_after_flush() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rng = ChaCha20Rng::seed_from_u64(38);
+        let pool = crate::store::CriticalCatalogReadPool::new(PROFILE_READ_BYTES).unwrap();
+        let store = ServerStore::open_with_catalog_read_pool(
+            dir.path(),
+            b"profile index flush test",
+            &mut rng,
+            pool.clone(),
+        )
+        .unwrap();
+        let device = MlsDevice::generate().unwrap();
+        let signer = device.public_key_bytes().try_into().unwrap();
+        let binding = WikiBinding::new(b"profile recovery group", &[1; 32], &[2; 32], &signer)
+            .unwrap()
+            .for_document(WorkspaceDocument::Profiles);
+        let profile = ProfileContent {
+            name: "First profile".into(),
+            color: "#113355".into(),
+            font: "system".into(),
+            effect: String::new(),
+            description: String::new(),
+            bubble: String::new(),
+            avatar: String::new(),
+            banner: String::new(),
+        };
+        let sign = |sequence, content| {
+            ProfileRevision::sign(
+                &binding.group,
+                &binding.profile,
+                binding.admission,
+                sequence,
+                &content,
+                &device,
+            )
+            .unwrap()
+        };
+        let first = sign(1, profile.clone());
+        let latest = sign(
+            2,
+            ProfileContent {
+                name: "New profile".into(),
+                ..profile
+            },
+        );
+        let first_wire = first.original().encode();
+        let latest_wire = latest.original().encode();
+        let (index, _) = store.wiki_record(&binding).unwrap();
+        let (_stop, caller) = tokio::sync::watch::channel(false);
+        let caller = RequestCancellation::new(caller, None);
+        let notices = NativeWorkspaceNotices::default();
+        let original = NativeWorkspaceJournal::with_notices(notices.clone());
+        let replay = NativeWorkspaceJournal::with_notices(notices);
+        let mut run = |action, flush: &mut dyn FnMut(&Path) -> io::Result<()>| {
+            store.run_profile_with_sync(
+                &binding,
+                || Ok(()),
+                WikiRequest {
+                    action,
+                    now: 0,
+                    caller: &caller,
+                },
+                &mut rng,
+                |_, turn, _| {
+                    // Supply a verified signed original at the storage port's MLS boundary.
+                    let WorkspaceEdit::Profile(ProfileTurn::Open(wire, output)) = turn else {
+                        panic!("unexpected signing or export during receive recovery");
+                    };
+                    output
+                        .set(
+                            ProfileRevision::verify(
+                                &binding.group,
+                                &binding.profile,
+                                SignedOp::decode(wire).unwrap(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    Ok(WikiSaveResult {
+                        body_target: None,
+                        network: None,
+                        proposed: false,
+                        changed: false,
+                    })
+                },
+                (pool.try_reserve(PROFILE_READ_BYTES).unwrap(), flush),
+            )
+        };
+        let receive = |journal, wire| {
+            NativeWikiAction::ReceiveDocument(WorkspaceDocument::Profiles, journal, wire)
+        };
+        let first_change = run(receive(&original, &first_wire), &mut sync_directory)
+            .unwrap()
+            .into_received_change()
+            .unwrap();
+        let first_slot = first_change
+            .with_publication(std::convert::identity)
+            .unwrap();
+        let earlier = std::fs::read(&index).unwrap();
+        let mut visible = Vec::new();
+        assert!(matches!(
+            run(receive(&original, &latest_wire), &mut |path| {
+                assert_eq!(Some(path), index.parent());
+                // The media bank write has already synced. This is the real index
+                // replacement's flush callback, and the selected bytes are visible.
+                visible = std::fs::read(&index).unwrap();
+                assert_ne!(visible, earlier);
+                Err(io::Error::other("interrupted after the index rename"))
+            }),
+            Err(AppError::CommittedButNotDurable(_))
+        ));
+        let mut no_flush = |_: &Path| panic!("an ordinary duplicate or read must not sync");
+        let read = run(NativeWikiAction::Profile(binding.admission), &mut no_flush).unwrap();
+        let read = read
+            .with_publication(|json| serde_json::from_str::<serde_json::Value>(&json).unwrap())
+            .unwrap();
+        assert_eq!(read["version"], hex::encode(latest.order().1));
+        assert_eq!(read["profile"]["name"], "New profile");
+        assert!(run(receive(&replay, &first_wire), &mut no_flush)
+            .unwrap()
+            .into_received_change()
+            .is_none());
+        let mut flushes = 0;
+        assert!(matches!(
+            run(receive(&replay, &latest_wire), &mut |_| {
+                flushes += 1;
+                assert_eq!(std::fs::read(&index).unwrap(), visible);
+                Err(io::Error::other("still unavailable"))
+            }),
+            Err(AppError::CommittedButNotDurable(_))
+        ));
+        let recovered = run(receive(&replay, &latest_wire), &mut |path| {
+            flushes += 1;
+            sync_directory(path)
+        })
+        .unwrap()
+        .into_received_change()
+        .unwrap();
+        assert_eq!(flushes, 2);
+        assert_eq!(first_slot, Some(0));
+        assert_eq!(
+            recovered.with_publication(std::convert::identity),
+            Ok(first_slot)
+        );
+        assert_eq!(std::fs::read(&index).unwrap(), visible);
+        assert!(run(receive(&replay, &latest_wire), &mut no_flush)
+            .unwrap()
+            .into_received_change()
+            .is_none());
+    }
 
     #[test]
     fn an_unreadable_bank_does_not_hide_the_next_profile_or_allow_rollback() {

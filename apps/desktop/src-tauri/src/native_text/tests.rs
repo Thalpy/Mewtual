@@ -689,13 +689,14 @@ async fn native_join_fixture_args(
     queue: &Queue,
     created: &serde_json::Value,
 ) -> serde_json::Value {
-    let invite = invite_command(
+    let code = command_value_after_busy(
         founder,
+        queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({ "server": created["server"], "expectedContext": created["context"] }),
-    );
-    run(queue).await;
-    let code = found_value(invite.await.unwrap());
+    )
+    .await;
     serde_json::json!({"inviteHex":code,"approvedHost":"127.0.0.1","displayName":"Member",
         "serverName":"Other server","isDm":false,"allowSwitchboards":false})
 }

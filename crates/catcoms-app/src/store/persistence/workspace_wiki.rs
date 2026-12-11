@@ -475,7 +475,7 @@ impl NativeWikiReply {
     }
 
     /// Take the effects of a successful `ReceiveDocument` reply and release
-    /// its working-set payment. Equal revisions have no pending effects.
+    /// its working-set payment. An ordinary equal replay has no pending effects.
     pub fn into_received_change(self) -> Option<NativeWorkspaceChange> {
         if !self.received_change || self.network.is_some() || self.read.is_some() {
             return None;
@@ -814,11 +814,14 @@ pub struct NativeWorkspaceJournal {
     index: std::sync::Mutex<Option<JournalIndex>>,
     notices: NativeWorkspaceNotices,
 }
-/// A row-scoped invalidation survives an epoch change; it retains hashes only.
+/// Row-scoped pending invalidations survive an epoch change without retaining originals.
 #[derive(Clone, Default)]
-pub struct NativeWorkspaceNotices(
-    std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>>,
-);
+pub struct NativeWorkspaceNotices(std::sync::Arc<WorkspaceNotices>);
+#[derive(Default)]
+struct WorkspaceNotices {
+    journal: std::sync::Mutex<std::collections::BTreeSet<[u8; 32]>>,
+    profiles: std::sync::Mutex<profiles::PendingReceives>,
+}
 catcoms_rt::redacted_debug! {NativeWorkspaceNotices;}
 impl NativeWorkspaceJournal {
     pub fn with_notices(notices: NativeWorkspaceNotices) -> Self {
@@ -834,7 +837,12 @@ impl NativeWorkspaceJournal {
         hash: [u8; 32],
         result: Result<bool, AppError>,
     ) -> Result<bool, AppError> {
-        let mut pending = self.notices.0.lock().unwrap_or_else(|e| e.into_inner());
+        let mut pending = self
+            .notices
+            .0
+            .journal
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         match result {
             Err(error @ AppError::CommittedButNotDurable(_)) => {
                 if pending.len() < 2048 {

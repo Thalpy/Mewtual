@@ -11,6 +11,11 @@ before display. Up to 64 current admissions have replaceable slots, each
 with two encrypted banks. A relay may withhold an update. Peers converge once a
 holder of the newer record can reach them. Removing a member stops future
 distribution through the app and cannot retract media already seen or copied.
+Recovery after a failed profile index flush is scoped to the mounted row and
+keeps at most one revision digest and sequence per current admission. It needs a
+fresh authenticated replay of the exact still-selected record and uses that
+receive's publication guards. Pending invalidations are kept in memory for the
+life of the row's workspace session.
 
 ## Automatic V2 route discovery
 

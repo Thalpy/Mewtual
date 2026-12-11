@@ -831,6 +831,11 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 if let Some(Retained::Wiki(reply, _)) = &held {
                     if let Some(slot) = reply.profile_publication_slot() {
                         source.member_work().wake_profile(slot);
+                        #[cfg(test)]
+                        state
+                            .native_text
+                            .profile_save_wakes
+                            .fetch_add(1, Ordering::SeqCst);
                     }
                 }
                 if workspace_changed {

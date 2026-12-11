@@ -15,7 +15,11 @@ writing. A successful receive passes the invalidation, any profile slot and
 the original publication observation to that lane, releasing the frame and
 read reservation. A busy guard delays completion past the receive deadline
 while the original scope remains live. An equal revision on its own has no
-completion to enqueue.
+completion to enqueue. If a received profile's index rename becomes visible
+before its directory flush fails, the mounted row remembers that exact signed
+revision in memory. A later authenticated replay of the still-selected revision
+settles the directory before enqueuing its invalidation and slot. Another flush
+failure leaves that work pending.
 
 ## V2 membership and peer connections
 

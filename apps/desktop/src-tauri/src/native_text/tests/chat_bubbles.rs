@@ -1104,9 +1104,11 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
     .await
     .expect("the reader sees the earlier profile before the retry scenario");
 
-    profile["description"] = json!("Latest bio");
+    profile["description"] = json!("Settled bio");
+    let state = member.app.state::<AppState>();
+    let wakes = &state.native_text.profile_save_wakes;
+    let earlier_wakes = wakes.load(Ordering::SeqCst);
     let settled = {
-        let state = member.app.state::<AppState>();
         let probe = MembershipReplyProbe::new();
         *state.native_text.profile_save_reply_probe.lock().unwrap() = Some(probe.clone());
         let mut workers = tokio::task::JoinSet::new();
@@ -1153,13 +1155,29 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
     };
     assert_ne!(settled["version"], first["version"]);
     assert_eq!(settled["profile"], profile);
-    assert_eq!(
-        reader
+    assert_eq!(wakes.load(Ordering::SeqCst), earlier_wakes);
+    let retried = member
+        .member_command(
+            "set_native_server_profile",
+            membership::BUSY,
+            json!({"profile":profile}),
+        )
+        .await;
+    assert_eq!(retried, settled, "the retry reuses the settled revision");
+    assert_eq!(wakes.load(Ordering::SeqCst), earlier_wakes + 1);
+    // Periodic replay is also allowed to deliver the settled revision. Observe
+    // the author's targeted wake directly, then start a distinct receive turn.
+    timeout(Duration::from_secs(60), async {
+        while reader
             .member_command("get_native_server_profile", membership::BUSY, query.clone())
-            .await,
-        first,
-        "the completed operation lost its publication wake"
-    );
+            .await
+            != settled
+        {
+            SystemClock.sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the reader sees the settled revision before the next save");
 
     // Capture an actual joined UI reply before the next receive. It can enter
     // the same publication fence after the foreground permit has been released.
@@ -1214,6 +1232,7 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
             }
         }
     });
+    profile["description"] = json!("Latest bio");
     let latest = member
         .member_command(
             "set_native_server_profile",
@@ -1221,10 +1240,10 @@ async fn native_server_profiles_save_solo_and_relay_the_latest_after_both_author
             json!({"profile":profile}),
         )
         .await;
-    assert_eq!(latest, settled, "the retry reuses the settled revision");
+    assert_ne!(latest["version"], settled["version"]);
     timeout(Duration::from_secs(120), probe.saved.arrived.notified())
         .await
-        .expect("the joined receiver persisted the retry and reached its completion turn");
+        .expect("the joined receiver persisted the new revision and reached its completion turn");
     watch_notice.store(true, Ordering::SeqCst);
     // Cross the original receive deadline after the write. The competing
     // publication fence below is only held for the actual Busy attempt.
