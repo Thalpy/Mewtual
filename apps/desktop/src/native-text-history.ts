@@ -43,19 +43,8 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
   }
   return {start, next, end, items};
 }
-/** A local receipt supplies a candidate ordinal, never message text or delivery
- * evidence. Reuse the old window only if the native page proves the sole new
- * entry is precisely that Create. A concurrent edit, delete or other ordinal
- * requires the normal tail read and fresh selection of the affected messages. */
-export function extendNativeCreateWindow(previous: OriginalWindow, page: NativeOriginalPage,
-  receipt: { action: string; ordinal: string }): OriginalWindow | null {
-  const [row] = page.items;
-  if (previous.next !== previous.end || previous.end !== receipt.ordinal || page.items.length !== 1
-    || page.next !== page.end_exclusive || BigInt(page.next) !== BigInt(previous.end) + 1n
-    || row.ordinal !== receipt.ordinal || row.action !== receipt.action || row.body.kind !== "create") return null;
-  return mergeNativeOriginalWindow({ ...previous, end: page.next },
-    { start: previous.end, next: page.next, end: page.next, items: page.items }, false);
-}
+type CreateReceipt = { action: string; ordinal: string };
+const CREATE_EXTENSION_PAGES = 4;
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
   presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
@@ -559,6 +548,64 @@ export async function readNativeOriginalPage(
     start: cursor.next, endExclusive: cursor.end, limit: Number(NATIVE_ORIGINAL_PAGE_SIZE),
   });
   return current() ? decodeNativeOriginalPage(raw, cursor.next, cursor.end, target.channel) : null;
+}
+
+/** A receipt identifies a candidate Create. The scoped read must cover the
+ * entire interval and find every exact receipt before publishing the window.
+ * Other channels can leave holes in the page's context-wide ordinal range. */
+export async function readNativeCreateExtension(
+  invoke: NativeInvoke, target: NativeHistoryTarget, current: () => boolean,
+  previous: OriginalWindow, receipts: readonly CreateReceipt[],
+  invalidate: (mutations: ReadonlyMap<string, string>) => void,
+): Promise<{ window: OriginalWindow; latest: string } | null> {
+  if (previous.next !== previous.end || !receipts.length) return null;
+  const expected = new Map<string, string>();
+  let latest: CreateReceipt | undefined;
+  for (const receipt of receipts) {
+    if (BigInt(receipt.ordinal) < BigInt(previous.end)) {
+      if (!previous.items.some(row => row.ordinal === receipt.ordinal && row.action === receipt.action && row.body.kind === "create")) return null;
+      continue;
+    }
+    const original = expected.get(receipt.ordinal);
+    if (original !== undefined && original !== receipt.action) return null;
+    expected.set(receipt.ordinal, receipt.action);
+    if (!latest || BigInt(receipt.ordinal) > BigInt(latest.ordinal)) latest = receipt;
+  }
+  const maximum = BigInt(CREATE_EXTENSION_PAGES) * NATIVE_ORIGINAL_PAGE_SIZE;
+  const receiptEnd = latest ? BigInt(latest.ordinal) + 1n : BigInt(previous.end);
+  if (receiptEnd - BigInt(previous.end) > maximum) return null;
+  const items: NativeOriginal[] = [];
+  let next = previous.end, end: string | null = null;
+  for (let turn = 0; turn < CREATE_EXTENSION_PAGES && next !== end; turn++) {
+    const page = await readNativeOriginalPage(invoke, target, current, { next, end });
+    if (!page || !current()) return null;
+    // The native end may also include a trailing operation whose reply was
+    // lost. Pin the first observed end so a later writer cannot extend the scan.
+    end ??= page.end_exclusive;
+    const exclusive = BigInt(end);
+    const step = BigInt(next) + NATIVE_ORIGINAL_PAGE_SIZE;
+    if (page.next !== String(step < exclusive ? step : exclusive)) return null;
+    // An authenticated deletion or edit invalidates an older projection even
+    // if a later page fails and this extension cannot be installed.
+    const mutations = new Map<string, string>();
+    for (const row of page.items) {
+      if (row.body.kind !== "create") mutations.set(row.body.create, row.action);
+    }
+    if (mutations.size) invalidate(mutations);
+    if (exclusive < receiptEnd || exclusive - BigInt(previous.end) > maximum) return null;
+    for (const row of page.items) {
+      const action = expected.get(row.ordinal);
+      if (action !== undefined) {
+        if (row.action !== action || row.body.kind !== "create") return null;
+        expected.delete(row.ordinal);
+      }
+      items.push(row);
+    }
+    next = page.next;
+  }
+  if (next !== end || expected.size) return null;
+  const window = mergeNativeOriginalWindow({ ...previous, end }, { start: previous.end, next, end, items }, false);
+  return { window, latest: latest?.action ?? receipts[receipts.length - 1].action };
 }
 
 /** Acquire one bounded window per turn so another chat operation can run

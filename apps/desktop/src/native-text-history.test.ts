@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { decodeNativeOriginalPage, decodeNativeOwnMessage, decodeNativeReceived, decodeNativeReceivedNotice, readNativeAudit, readNativeHeldPosts, readNativeOriginals, readNativeOwnMessage, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { checkNativeRemovedPosts, decodeNativeReviewRemovals, nativeLeaveHistoryDisclosure, openNativeDepartedArchive, readNativeDepartedArchive } from "./native-text-history.ts";
-import { extendNativeCreateWindow, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
+import { readNativeCreateExtension, mergeNativeOriginalWindow, nativeInboxEntries, type NativeOriginal, type NativeOriginalPage, type NativeReceived } from "./native-text-history.ts";
 
 test("Leave discloses member history access even when the roster is unavailable", () => {
   assert.match(nativeLeaveHistoryDisclosure(true), /reopen saved messages as the founder/);
@@ -290,18 +290,34 @@ test("own message reads bind the Create and keep partial and retired plaintext o
   assert.equal(await readNativeOwnMessage(async () => { current = false; return selected; }, target, item.action, () => current), null);
 });
 
-test("a receipt can extend only a complete tail with exactly its matching native Create", () => {
-  const previous = {start:"0", next:"9", end:"9", items:[]};
-  const receipt = {action: "c0".repeat(32), ordinal: "9"};
-  const create: NativeOriginal = { ...receipt, signer:"ad".repeat(32), channel:"3", presented_ms:"5",
-    body:{kind:"create", text:"new", reply_to:null}, status:"pending" };
-  const page: NativeOriginalPage = {backend:"text-v2", scope:"own-saved-originals", next:"10", end_exclusive:"10", items:[create]};
-  assert.deepEqual(extendNativeCreateWindow(previous,page,receipt), {start:"0",next:"10",end:"10",items:[create]});
-  for (const mismatch of [
-    { ...page, end_exclusive:"11" }, { ...page, next:"11", end_exclusive:"11" }, { ...page, items:[] },
-    { ...page, items:[{...create, action:"ff".repeat(32)}] },
-    { ...page, items:[{...create, body:{ kind:"delete" as const, create:receipt.action }}] },
-  ]) assert.equal(extendNativeCreateWindow(previous,mismatch,receipt), null);
-  assert.equal(extendNativeCreateWindow({...previous,next:"8"},page,receipt), null);
-  assert.equal(extendNativeCreateWindow(previous,page,{...receipt,ordinal:"8"}), null);
+test("a verified extension preserves a complete tail across filtered pages and checks every Create receipt", async () => {
+  const target = { server: 1, channel: "3", context: "10".repeat(32) };
+  const first: NativeOriginal = { ...item, channel: target.channel, status: "pending", body: { kind: "create", text: "original", reply_to: null } };
+  const previous = { start: "0", next: "8", end: "8", items: [first] };
+  const edit: NativeOriginal = { ...first, ordinal: "8", action: "aa".repeat(32), body: { kind: "edit", create: first.action, text: "edited" } };
+  const adds = [9, 17].map(ordinal => ({ ...first, ordinal: String(ordinal), action: ordinal.toString(16).padStart(2, "0").repeat(32) }));
+  const page = (next: string, items: NativeOriginal[]): NativeOriginalPage => ({ backend: "text-v2", scope: "own-saved-originals", next, end_exclusive: "18", items });
+  const pages = [page("16", [edit, adds[0]]), page("18", [adds[1]])];
+  const calls: unknown[] = [], mutations: unknown[] = [];
+  const extend = (second: NativeOriginalPage, receipts = [first, ...adds], window = previous) => readNativeCreateExtension(async (_, args) => {
+    calls.push(args);
+    return args.start === "8" ? pages[0] : second;
+  }, target, () => true, window, receipts, changes => mutations.push([...changes]));
+  const extended = await extend(pages[1]);
+  assert.deepEqual(extended, { window: { start: "0", next: "18", end: "18", items: [first, edit, ...adds] }, latest: adds[1].action });
+  assert.deepEqual(calls, ["8", "16"].map(start => ({ server: 1, channel: "3", expectedContext: target.context, start, endExclusive: start === "8" ? null : "18", limit: 8 })));
+  assert.deepEqual(mutations, [[[first.action, edit.action]]]);
+  assert.equal(await extend(page("18", [])), null, "a receipt cannot be hidden by filtering");
+  assert.equal(await extend(page("18", [{ ...adds[1], action: "ff".repeat(32) }])), null);
+  assert.equal(await extend(page("18", [{ ...adds[1], body: { kind: "delete", create: first.action } }])), null);
+  assert.equal(await extend(pages[1], adds, { ...previous, next: "7" }), null);
+  assert.equal(await extend(pages[1], [{ ...adds[1], ordinal: "40" }]), null);
+  assert.equal(calls.length, 8, "past windows and over-budget extensions do not read native pages");
+  let current = true;
+  assert.equal(await readNativeCreateExtension(async () => { current = false; return pages[0]; }, target,
+    () => current, previous, adds, () => assert.fail("a retired page cannot invalidate selections")), null);
+  const known: unknown[] = [];
+  assert.equal(await readNativeCreateExtension(async () => ({ ...pages[0], end_exclusive: "80" }), target,
+    () => true, previous, adds, changes => known.push([...changes])), null);
+  assert.deepEqual(known, [[[first.action, edit.action]]], "an oversized delta still invalidates the observed mutation");
 });

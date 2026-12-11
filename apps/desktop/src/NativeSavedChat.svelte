@@ -19,7 +19,7 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false }: {
+  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, documentVisible = true }: {
     profileFor?: (own: boolean, admission?: string, signer?: string) => ServerProfile | undefined;
     layers?: Snippet<[ServerProfile | undefined]>;
     frameFor?: (profile:ServerProfile | undefined, own:boolean, arriving:boolean) => {bubble:string; motion:MessageFrameMotion; style:string};
@@ -31,7 +31,8 @@
     debug?: boolean; ownCursor?: string;
     author?: string; channel?: string; formatTime?: (ms: number) => string;
     mentionName?: string | string[]; openLink?: (url: string) => void; openFile?: (cid: string) => void;
-    earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: () => void; retryFailed?: () => void;
+    earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: (background?: boolean) => void; retryFailed?: () => void;
+    documentVisible?: boolean;
     diagnostic?: string; pending?: string[];
     inboxJump?: string | null;
     composerBusy?: boolean;
@@ -146,6 +147,18 @@
   // Each smaller visit releases the native lane before scheduling another.
   const sparseSearchLimit = Number(2048n / NATIVE_ORIGINAL_PAGE_SIZE);
   let sparseSearchBudget = $state(sparseSearchLimit);
+  // Renew the automatic budget only for a new snapshot. A focus event or
+  // repeated retry cannot start another full scan of the same snapshot.
+  $effect(() => {
+    void ownEnd;
+    sparseSearchBudget = sparseSearchLimit;
+  });
+  function sparseDelay() {
+    const visited = sparseSearchLimit - sparseSearchBudget;
+    // A nearby Create appears quickly. Longer searches gradually leave more
+    // time for queued sends, Studio and other work between native turns.
+    return visited < 4 ? 16 : visited < 16 ? 50 : visited < 64 ? 100 : 200;
+  }
   let reading = $state(false);
   let scanning = $state("");
   // Remember which snapshot was searched. Replaying the scanned edits forward
@@ -236,6 +249,12 @@
       viewport.scrollTop += anchor.getBoundingClientRect().top - top;
     }
   }
+
+  async function readSparsePage() {
+    const start = ownStart, end = ownEnd;
+    await readEarlier?.(true);
+    if (!retired && ownEnd === end && ownStart !== start) searchedEnd = end ?? "";
+  }
   $effect.pre(() => {
     // Keep the conversation at its latest message until the reader scrolls away.
     // A historical page arriving must not move someone who is reading upthread.
@@ -279,7 +298,7 @@
   // Keep physical requests serial. An unchanged cursor/revision gets three
   // spaced attempts. A stream of advancing empty pages also has a finite budget.
   const work = $derived.by(() => {
-    const jobs: { key: string; run: () => void; page?: boolean; sparseSearch?: boolean }[] = [];
+    const jobs: { key: string; run: () => void; page?: boolean; sparseSearch?: boolean; interactive?: boolean }[] = [];
     if (failure) jobs.push({ key: "originals:" + (ownCursor ?? ""), run: retryFailed ?? refresh });
     for (const row of shownOwn) {
       if (visible.has(row.action) && readOwn && needsSelection(row.action)) {
@@ -289,11 +308,11 @@
     // An edit-only tail may refer to a Create well before this window. Keep
     // scanning backward until a renderable row is found or ordinal zero is reached.
     if (!failure && edgeRequest === "earlier" && earlier && readEarlier) {
-      jobs.push({ key: "reader-earlier:" + ownStart, run: () => readEdge("earlier"), page: true });
+      jobs.push({ key: "reader-earlier:" + ownStart, run: () => readEdge("earlier"), page: true, interactive: true });
     } else if (!failure && edgeRequest === "newer" && more) {
-      jobs.push({ key: "reader-newer:" + ownCursor, run: () => readEdge("newer"), page: true });
+      jobs.push({ key: "reader-newer:" + ownCursor, run: () => readEdge("newer"), page: true, interactive: true });
     } else if (!failure && !timeline.length && readEarlier && ownStart && ownStart !== "0") {
-      jobs.push({ key: "earlier:" + ownStart, run: () => { searchedEnd = ownEnd ?? ""; return readEarlier?.(); }, sparseSearch: true });
+      jobs.push({ key: "earlier:" + ownStart, run: readSparsePage, sparseSearch: true });
     } else if (visible.has("next") && more && !failure && !searchedBack) {
       jobs.push({ key: "originals:" + ownCursor, run: loadMore, page: true });
     }
@@ -302,21 +321,24 @@
     }
     return jobs;
   });
-  const nextRead = $derived(work.find(job => job.key === scanning && own[job.key]?.scanning)
-    ?? work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0)
-      && (!job.sparseSearch || sparseSearchBudget > 0))
-      .sort((a,b) => (attempts.get(a.key) ?? 0) - (attempts.get(b.key) ?? 0))[0]);
+  const nextRead = $derived.by(() => {
+    const eligible = work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0)
+      && (!job.sparseSearch || sparseSearchBudget > 0));
+    return eligible.find(job => job.interactive)
+      ?? work.find(job => job.key === scanning && own[job.key]?.scanning)
+      ?? eligible.filter(job => !job.sparseSearch).sort((a,b) => (attempts.get(a.key) ?? 0) - (attempts.get(b.key) ?? 0))[0]
+      ?? eligible.find(job => job.sparseSearch);
+  });
   function resume() {
     pageBudget = 16;
-    sparseSearchBudget = sparseSearchLimit;
     attempts = new Map();
   }
   $effect(() => {
     const job = nextRead;
-    if (reading || loading || busy || archive?.loading) return;
+    if (!documentVisible || reading || loading || busy || archive?.loading) return;
     if (!job) {
       // Sustained contention gets a quiet, slow retry; no open dialog owns recovery.
-      if (work.length && !document.hidden) {
+      if (work.some(job => !job.sparseSearch || sparseSearchBudget > 0)) {
         const timer = setTimeout(resume, 60000);
         return () => clearTimeout(timer);
       }
@@ -324,6 +346,7 @@
     }
     const count = attempts.get(job.key) ?? 0;
     const timer = setTimeout(async () => {
+      if (retired || !documentVisible || document.visibilityState === "hidden" || job !== nextRead || busy || loading || archive?.loading) return;
       reading = true;
       // Keep only currently actionable keys. Resolved/deleted rows release their budget.
       const retained = new Map(work.map(task => [task.key, attempts.get(task.key) ?? 0]));
@@ -344,7 +367,7 @@
           }
         }
       } finally { if (!retired) reading = false; }
-    }, [job.sparseSearch ? 0 : 160, 800, 3200][Math.min(2, count)]);
+    }, [job.sparseSearch ? sparseDelay() : 160, 800, 3200][Math.min(2, count)]);
     return () => clearTimeout(timer);
   });
   const replyText = $derived((replyTo && own[replyTo]?.item?.text)
@@ -438,12 +461,12 @@
     {#each visibleEchoes as echo (echo.token)}
       {@const profile = profileFor?.(true)}
       {@const frame = frameFor?.(profile,true,true)}
-      {@const detail = echo.action ? "Saved on this device. Loading the message." : "Sending from this device…"}
+      {@const detail = echo.action ? "Saved on this device. Loading the message." : "Saving on this device…"}
       <li class={"own-message outgoing-echo " + (frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : "")} class:has-bubble={!!frame?.bubble} style={frame?.style} use:observe={echo.action && needsSelection(echo.action) ? echo.action : null}>
         <span class="t t-head"><span class="gutter-avatar">{#if face}{@render face(profile,author)}{:else}<span class="avatar fallback">{author.slice(0,1).toUpperCase()}</span>{/if}</span></span>
         <div class="m-body">
           {#if frame?.bubble && layers}{@render layers(profile)}{/if}
-          <span class="author"><strong>{#if displayAuthor}{@render displayAuthor(profile,author)}{:else}{author}{/if}</strong><span class="dtick d-part" role="img" aria-label={detail} title={detail}>~</span></span>
+          <span class="author"><strong>{#if displayAuthor}{@render displayAuthor(profile,author)}{:else}{author}{/if}</strong><span class={"dtick " + outboxMarks.pending.cls} role="img" aria-label={detail} title={detail}>{echo.action ? outboxMarks.pending.g : "~"}</span></span>
           <span class="text">{nativeMessagePreview(echo.text, echo.text.length)}</span>
         </div>
       </li>

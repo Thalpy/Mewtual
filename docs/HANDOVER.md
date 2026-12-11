@@ -28,6 +28,10 @@ sending reuses the first successful continuity seal for a queued press and
 shows its exact local save receipt while retry cleanup completes. Durable
 history and retry recovery use the existing vault. The change reduces serial
 UI work. Device and disk latency still depend on the vault and workload.
+After an edit or a batch of saves, the app retains the loaded history when
+bounded native pages verify the intervening ordinals and exact Create receipts.
+Long sparse searches yield between pages and pause while the window is hidden.
+The provisional row shows a single local check mark after the saved receipt.
 
 ## Alpha 23 automatic peer discovery
 

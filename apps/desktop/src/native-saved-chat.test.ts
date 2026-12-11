@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mount,unmount,flushSync } from "svelte";
+import { mount,unmount,flushSync,tick } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import NativeSavedChat from "./NativeSavedChat.svelte";
 import type { NativeOriginal, NativeOwnMessage } from "./native-text-history.ts";
@@ -466,6 +466,60 @@ test("an edit-only tail searches backward automatically without cycling forward"
   await unmount(app);
 });
 
+test("a 2,048-operation sparse search yields to interactive work and stops at its snapshot budget", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const state = writable({ start: 4096, visible: true, busy: false });
+  const selected = fromStore(state);
+  const reads: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get ownStart() { return String(selected.current.start); }, ownEnd: "4104",
+    get documentVisible() { return selected.current.visible; }, get busy() { return selected.current.busy; },
+    earlier: true, loaded: true, loading: false, failure: null, more: false, text: "",
+    send() {}, change() {}, refresh() {}, loadMore() {},
+    readEarlier(background = false) {
+      reads.push(background);
+      state.update(view => ({ ...view, start: view.start - 8 }));
+    },
+  } });
+  const advance = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await tick(); await tick(); flushSync();
+  };
+  try {
+    flushSync();
+    await advance(15);
+    assert.deepEqual(reads, [], "a sparse page never schedules at zero delay");
+    await advance(1);
+    assert.deepEqual(reads, [true]);
+    state.update(view => ({ ...view, visible: false })); flushSync();
+    await advance(60_000);
+    assert.deepEqual(reads, [true], "a hidden window pauses the already scheduled scan");
+    state.update(view => ({ ...view, visible: true, busy: true })); flushSync();
+    await advance(1_000);
+    assert.deepEqual(reads, [true], "a foreground operation has the next turn");
+    state.update(view => ({ ...view, busy: false })); flushSync();
+    [...target.querySelectorAll("button")].find(button => button.textContent === "Earlier messages")!.click();
+    flushSync();
+    await advance(159);
+    assert.deepEqual(reads, [true]);
+    await advance(1);
+    assert.deepEqual(reads, [true, false], "an explicit earlier request replaces the scheduled background turn");
+
+    for (let turn = 0; turn < 3; turn++) await advance(16);
+    assert.equal(reads.length, 5);
+    await advance(49);
+    assert.equal(reads.length, 5, "a long traversal backs off across advancing pages");
+    await advance(1);
+    for (let turn = 5; turn < 256; turn++) await advance(200);
+    assert.equal(reads.filter(Boolean).length, 256);
+    assert.equal(selected.current.start, 2040);
+    window.dispatchEvent(new Event("focus")); flushSync();
+    await advance(120_000);
+    assert.equal(reads.length, 257, "focus and quiet retries cannot replenish the same snapshot");
+  } finally { await unmount(app); }
+});
+
 test("own message controls use the selected revision and hide original and deleted bodies", async () => {
   const target = document.createElement("div");
   document.body.append(target);
@@ -551,11 +605,15 @@ test("a mounted press shows an immediate provisional echo, preserves spoilers an
   const echoRows=()=>[...target.querySelectorAll(".outgoing-echo")];
   assert.equal(echoRows().length,2);
   assert.equal(echoRows()[0].querySelector(".dtick")?.textContent,"~");
+  assert.equal(echoRows()[0].querySelector(".dtick")?.getAttribute("aria-label"), "Saving on this device…");
   assert.match(echoRows()[0].textContent??"",/Hidden text/);
   assert.doesNotMatch(echoRows()[0].textContent??"",/hidden words/);
   assert.equal(echoRows()[0].querySelector("img,button,a,[data-native-file]"),null);
   assert.doesNotMatch(target.textContent??"",/No messages on this device/);
   app.finishEcho(tokens[0],action); data.set({rows:[first],own:{}}); flushSync();
+  assert.equal(echoRows()[0].querySelector(".dtick")?.textContent, "✓");
+  assert.equal(echoRows()[0].querySelector(".dtick")?.getAttribute("aria-label"), "Saved on this device. Loading the message.");
+  assert.equal(echoRows()[1].querySelector(".dtick")?.textContent, "~");
   assert.equal(target.querySelectorAll(".own-message").length,2,"an unresolved selected row never duplicates its echo");
   app.reconcileEchoWindow([first]);
   data.set({rows:[first],own:{[action]:{scanning:true,item:null}}}); flushSync();

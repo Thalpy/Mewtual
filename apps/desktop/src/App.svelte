@@ -229,7 +229,7 @@
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
-  import { extendNativeCreateWindow, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, nativeInboxEntries, readNativeOriginalPage } from "./native-text-history";
+  import { mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, nativeInboxEntries, readNativeCreateExtension } from "./native-text-history";
   import {
     captureLockContinuity, closeContinuityAcknowledgement, NativeVaultLockCoordinator, type NativeVaultCloseOutcome, type NativeVaultLockOutcome,
   } from "./window-close";
@@ -7810,7 +7810,7 @@
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
     const session = uiStateLoadGeneration, retryView = viewGeneration;
     nativeRetryGeneration = session;
-    let attempts = 0, saved: SavedCreateAtView | undefined;
+    const saved: SavedCreateAtView[] = [];
     let refreshHistory = false;
     const changedOwnActions = new Set<string>();
     try {
@@ -7821,7 +7821,6 @@
         // The prompt wake pays for one first attempt. Even a failed seal or
         // ambiguous invoke must fall back to the ordinary bounded retry timer.
         const alreadySealed = nativeComposer.takeAttempt(intent.token);
-        attempts++;
         const view = viewGeneration;
         if (intent.kind === "edit" || intent.kind === "delete") {
           if (view === retryView && activeServerId === intent.server
@@ -7846,9 +7845,9 @@
             const driver = nativeTextDriver(session, undefined, firstAttemptsOnly);
             const result = alreadySealed && intent.kind === "create"
               ? await driver.dispatchSealedCreate(intent) : await driver.retry(intent);
-            if (firstAttemptsOnly && intent.kind === "create" && result?.disposition === "saved-local") {
-              saved = { view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
-                action: result.action, ordinal: result.ordinal };
+            if (intent.kind === "create" && result?.disposition === "saved-local") {
+              saved.push({ view, server: intent.server, channel: intent.channel, context: intent.expectedContext,
+                action: result.action, ordinal: result.ordinal });
             }
           }
         }catch { /* Keep exact custody; a later scheduled retry reuses it. */ }
@@ -7860,7 +7859,7 @@
           // Navigation defers its initial read while this writer is active.
           // Mutation-only retries keep an open window and recheck its affected Creates.
           if (refreshHistory || retryView !== viewGeneration || !nativeHistoryLoaded) {
-            await refreshNativeHistory(false, true, false, attempts === 1 ? saved : undefined);
+            await refreshNativeHistory(false, true, false, saved, retryView === viewGeneration ? changedOwnActions : undefined);
           } else {
             await refreshNativeOwnMessages(changedOwnActions, true);
           }
@@ -7869,7 +7868,8 @@
     }
   }
   type SavedCreateAtView = NativeHistoryTarget & { view: number; action: string; ordinal: string };
-  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false, saved: SavedCreateAtView | undefined = undefined) {
+  async function refreshNativeHistory(append=false, retryBusy=true, earlier=false, saved: readonly SavedCreateAtView[] = [],
+    changedOwnActions?: ReadonlySet<string>) {
     const selected=cur,server=activeServerId;
     if(selected?.backend!=="text-v2" || !selected.context || server===null || locked || !uiStateReady || nativeConversationRemoved(server, selected.context))return;
     // Reads and writes share native admission. The write owner always refreshes
@@ -7878,10 +7878,10 @@
     if(sending || busy || nativeRetryGeneration!==null)return;
     if(nativeHistoryLoading || nativeOwnLoading)return;
     const session=uiStateLoadGeneration,viewToken=viewGeneration,channel=selected.active,context=selected.context;
-    const tail = saved && saved.view === viewToken && saved.server === server && saved.channel === channel && saved.context === context
-      && nativeHistoryLoaded && !nativeHistoryError && nativeCursor?.next === saved.ordinal && nativeCursor.end === saved.ordinal
+    const receipts = saved.filter(item => item.view === viewToken && item.server === server && item.channel === channel && item.context === context);
+    const tail = receipts.length && nativeHistoryLoaded && !nativeHistoryError && nativeCursor && nativeCursor.next === nativeCursor.end
       ? { ...nativeCursor, items: nativeOriginals } : null;
-    // A single append preserves ownership of receipt reads on the previous rows.
+    // A verified append preserves ownership of receipt reads on the previous rows.
     // A replacement snapshot (including a failed append proof) supersedes them.
     let revision = tail ? nativeHistoryRevision : ++nativeHistoryRevision;
     const current=()=>!locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight && session===uiStateLoadGeneration && viewToken===viewGeneration && revision===nativeHistoryRevision && activeServerId===server && cur?.active===channel && cur?.context===context && !nativeConversationRemoved(server, context);
@@ -7891,25 +7891,33 @@
       ? {next: String(start > NATIVE_ORIGINAL_PAGE_SIZE ? start - NATIVE_ORIGINAL_PAGE_SIZE : 0n), end: nativeCursor.end}
       : append ? nativeCursor : null;
     try {
+      // A multi-page refresh shares the same Busy budget as one ordinary read.
+      let busyRetries = retryBusy ? 9 : 0;
       const readPage = async (_command: string, args: Record<string, unknown>) => {
-        for (let attempt=0; current(); attempt++) {
+        while (current()) {
           try { return await invoke<unknown>("get_message_page",args); }
           catch (failure) {
-            const message = failure instanceof Error ? failure.message : failure;
-            if (!retryBusy || attempt >= 9 || message !== "Chat history is busy. Try again.") throw failure;
+            if (busyRetries === 0 || !isNativeHistoryBusy(failure)) throw failure;
+            busyRetries--;
             await new Promise<void>(resolve => setTimeout(resolve, 100));
           }
         }
         return null;
       };
       const target = {server,channel,context};
-      if (tail && saved) {
-        const delta = await readNativeOriginalPage(readPage, target, current, {next: tail.end, end: null});
-        if (!delta || !current()) return;
-        const window = extendNativeCreateWindow(tail, delta, saved);
-        if (window) {
-          installWindow(window, true, true);
-          await selectNativeOwnMessage(target, saved.action, current);
+      if (changedOwnActions?.size) invalidateNativeOwnMessages(target, changedOwnActions);
+      if (tail) {
+        const extension = await readNativeCreateExtension(readPage, target, current, tail, receipts, mutations => {
+          // Keep exact current selections readable. An older selection loses
+          // its text and edit controls before the next native read.
+          const invalidated = [...mutations].filter(([action, revision]) => nativeOwnMessages[action]?.item?.revision !== revision)
+            .map(([action]) => action);
+          if (invalidated.length) invalidateNativeOwnMessages(target, invalidated);
+        });
+        if (!current()) return;
+        if (extension) {
+          installWindow(extension.window, true, true);
+          await selectNativeOwnMessage(target, extension.latest, current);
           return;
         }
         revision = ++nativeHistoryRevision;
@@ -7925,6 +7933,7 @@
         await selectNativeOwnMessage(target, newest.action, current);
       }
     }catch(failure){if(current()){
+      if (!retryBusy && isNativeHistoryBusy(failure)) return;
       nativeFailedDirection = earlier ? "earlier" : append ? "forward" : "latest";
       if (!isNativeHistoryBusy(failure)) nativeChatPane?.reconcileEchoWindow([]);
       nativeHistoryError="Saved messages could not be loaded. Try again.";nativeChatDiagnostic=errorText(failure).slice(0,512);
@@ -7953,6 +7962,15 @@
 
   function nativeOwnSelectionKey(target: NativeHistoryTarget, action: string) {
     return JSON.stringify([target.server, target.channel, target.context, action]);
+  }
+
+  function invalidateNativeOwnMessages(target: NativeHistoryTarget, actions: Iterable<string>) {
+    const next = { ...nativeOwnMessages };
+    for (const action of actions) {
+      delete next[action];
+      nativeOwnSelections.delete(nativeOwnSelectionKey(target, action));
+    }
+    nativeOwnMessages = next;
   }
 
   async function selectNativeOwnMessage(target: NativeHistoryTarget, action: string, current: () => boolean, refreshTick = false) {
@@ -8010,12 +8028,7 @@
       if (afterMutation) {
         // Keep every Create as a row anchor. Retire all projections and older
         // reads before awaiting any selection, even after an uncertain reply.
-        const next = { ...nativeOwnMessages };
-        for (const action of loadedActions) {
-          delete next[action];
-          nativeOwnSelections.delete(nativeOwnSelectionKey(target, action));
-        }
-        nativeOwnMessages = next;
+        invalidateNativeOwnMessages(target, loadedActions);
       }
       for (const action of loadedActions) {
         if (!current()) break;
@@ -8346,7 +8359,7 @@
         // write will finish this view. A newly selected view still needs its read.
         const sameView = view === viewGeneration && server === activeServerId && channel === cur?.active && context === cur?.context;
         if (!locked && session === uiStateLoadGeneration && (!queued || !sameView))
-          await refreshNativeHistory(false, true, false, saved);
+          await refreshNativeHistory(false, true, false, saved ? [saved] : []);
       }
     }
   }
@@ -30772,8 +30785,9 @@
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
               pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}
-              readEarlier={async () => {
-                if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, true, true);
+              documentVisible={documentVisible}
+              readEarlier={async (background = false) => {
+                if (nativeCursor && nativeCursor.start !== "0") await refreshNativeHistory(false, !background, true);
                 else if (archive?.truncated) requestNativeArchive();
               }}
               retryFailed={retryFailedNativeHistory}
@@ -30782,7 +30796,7 @@
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
               {archive} readArchive={refreshNativeArchive}
-              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
+              text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal!==null || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />
           {/key}

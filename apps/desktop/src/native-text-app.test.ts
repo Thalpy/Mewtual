@@ -1024,6 +1024,60 @@ test("a send at a loaded tail reads only the appended original and its selected 
   app.done();
 });
 
+test("editing the oldest loaded message and sending a batch keeps its selected revision and earlier rows", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const create = (ordinal: number, text: string) => ({ ...row, ordinal: String(ordinal),
+    action: (ordinal + 1).toString(16).padStart(64, "0"), body: { ...row.body, text } });
+  const originals = Array.from({ length: 8 }, (_, i) => create(i, `Message ${i}`));
+  const [first] = originals;
+  const revision = (create: typeof row, revision = create.action, text = create.body.text) => ({
+    backend: "text-v2", scope: "own-message-revision", action: create.action,
+    scanning: false, item: { revision, text, status: "submitted" },
+  });
+  const page = (end: string, items: unknown[]) => ({ backend: "text-v2", scope: "own-saved-originals", next: end, end_exclusive: end, items });
+  app.nativeHistory(page("8", originals));
+  app.nativeOwnHistory(revision(originals[7]), revision(first));
+  await app.nativeRefresh();
+  await app.nativeReadOwn(first.action);
+  const edit = { ...create(8, "unused"), body: { kind: "edit", create: first.action, text: "Edited first" } };
+  app.answer(async args => ({ ...saved(args), message_id: edit.action, ordinal: edit.ordinal }));
+  app.nativeOwnHistory(revision(first, edit.action, edit.body.text));
+  await app.nativeChange(first.action, first.action, edit.body.text);
+
+  const sent = [create(9, "First send"), create(10, "Queued one"), create(11, "Queued two"), create(12, "Lost reply")];
+  const inFlight = deferred<void>();
+  app.answer(async args => {
+    const exact = sent.find(message => message.body.text === args.text)!;
+    if (exact === sent[0]) await inFlight.promise;
+    if (exact === sent[3]) return { backend: "text-v2", retry_token: args.retryToken, disposition: "uncertain" };
+    return { ...saved(args), message_id: exact.action, ordinal: exact.ordinal };
+  });
+  app.type(sent[0].body.text);
+  const firstSend = app.manualSend();
+  await settle();
+  for (const message of sent.slice(1)) {
+    app.type(message.body.text);
+    assert.equal(await app.manualSend(), "uncertain");
+  }
+  app.nativeHistory(page("10", [edit, sent[0]]), page("13", sent.slice(1)));
+  app.nativeOwnHistory(revision(sent[0]), revision(sent[2]));
+  inFlight.resolve();
+  assert.equal(await firstSend, "sent");
+  await app.nativeRetry();
+  assert.deepEqual(app.state().nativeHistoryCalls.map(({ latest, start, endExclusive, limit }: { latest?: boolean; start?: string; endExclusive?: string; limit: number }) =>
+    [latest ? "latest" : start, endExclusive, limit]), [["latest", undefined, 8], ["8", null, 8], ["10", null, 8]]);
+  assert.deepEqual(app.state().nativeOriginals.map(({ action }: typeof row) => action), [...originals, edit, ...sent].map(message => message.action));
+  assert.equal(app.nativeOwn().messages[first.action].item.text, "Edited first");
+  assert.equal(Object.values(app.state().nativeTextIntents).length, 1, "the native page discovers the existing row while the lost receipt still needs exact retry");
+  app.answer(async args => ({ ...saved(args), message_id: "ba".repeat(32), ordinal: "13" }));
+  app.nativeOwnHistory(revision(first, "ba".repeat(32), "Edited again"));
+  await app.nativeChange(first.action, edit.action, "Edited again");
+  assert.equal(app.state().submissions.at(-1).args.expectedRevision, edit.action);
+  app.done();
+});
+
 test("a first send queued behind a history read extends that tail as soon as the reader retires", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();
