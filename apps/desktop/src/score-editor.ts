@@ -234,7 +234,7 @@ function surfaceSpace({ cells, steps }: Pick<ScoreModel, "steps" | "cells">, lif
     while (run < limit && !occupied[row][step + run]) run++;
     return run;
   }
-  return { mark, freeRun, full: () => count >= SCORE_MAX_CELLS };
+  return { mark, freeRun, full: (reserved = 0) => count + reserved >= SCORE_MAX_CELLS };
 }
 
 /** Snapshot the shown surface for repeated placement queries. The result counts
@@ -490,8 +490,7 @@ export function scoreMoveOperations(model: ScoreModel, from: string, to: { step:
   if (!integer(to.step, 0, SCORE_MAX_STEPS - 1) || !integer(to.row, 0, SCORE_ROWS - 1)) throw new Error("That destination is outside the grid.");
   const len = cell.k === "n" ? (cell.len ?? 1) : 1;
   if (to.step + len > model.steps) throw new Error("It would run past the end of the score.");
-  const space = surfaceSpace(model, new Set([from]));
-  return [{ op: "clear_cell", step: fromStep, row: fromRow }, placeInSpace(model, space, to.step, to.row, cell)];
+  return scoreMoveSelection(model, [from], to.step - fromStep, to.row - fromRow);
 }
 
 /**
@@ -557,6 +556,46 @@ function placeInSpace(model: ScoreModel, space: ReturnType<typeof surfaceSpace>,
 }
 
 /**
+ * Prepare a move against one projected surface. Reuse its read-only destination
+ * check across a drag, never across changes of model or layer visibility.
+ * Invalid sources throw here. A blocked destination returns its reason without
+ * reserving any cells, so a failed preview cannot affect the next one.
+ */
+export function prepareScoreMove(model: ScoreModel, keys: readonly string[]) {
+  const selected = selectionSources(model, keys);
+  const lifted = new Set(keys);
+  // Other selection tools can act on surviving notes. A move must carry the
+  // entire original phrase, even for callers outside the pointer gesture.
+  if (selected.length !== lifted.size) throw new Error("The phrase changed while you were moving it.");
+  const space = surfaceSpace(model, lifted);
+  const steps = model.steps;
+  // Translation preserves every pairwise overlap. Check the step-sorted
+  // sources once, including pad hits under holds. Only stationary notes and
+  // the score boundaries need checking again when the pointer moves.
+  const ends = new Uint16Array(SCORE_ROWS);
+  const sources = selected.map(({ step, row, len, cell }, i) => {
+    if (step < ends[row]) throw new Error("Another note is in the way there.");
+    ends[row] = step + len;
+    if (len > steps) throw new Error("That would push a note past the end of the score.");
+    // Validate at the earliest possible start. Each lifted onset is added
+    // back exactly once, regardless of the eventual write order.
+    const value = checkedCellValue(model, 0, entryOf(cell), space.full(i));
+    return { step, row, len, value };
+  });
+  function problem(dStep: number, dRow: number): string | null {
+    if (dStep === 0 && dRow === 0) return null;
+    for (const source of sources) {
+      const step = source.step + dStep, row = source.row + dRow;
+      if (!integer(step, 0, SCORE_MAX_STEPS - 1) || !integer(row, 0, SCORE_ROWS - 1)) return "That would push a note off the grid.";
+      if (step + source.len > steps) return "That would push a note past the end of the score.";
+      if (space.freeRun(step, row, source.len) !== source.len) return "Another note is in the way there.";
+    }
+    return null;
+  }
+  return { sources, problem };
+}
+
+/**
  * Move every selected onset by the same offset as one gesture: every source is cleared, then
  * every note is set at its destination, so the phrase keeps its shape. Destinations are checked
  * against the projection with the whole selection lifted out (the phrase may slide over its own
@@ -564,8 +603,11 @@ function placeInSpace(model: ScoreModel, space: ReturnType<typeof surfaceSpace>,
  */
 export function scoreMoveSelection(model: ScoreModel, keys: readonly string[], dStep: number, dRow: number): ScoreOp[] {
   if (dStep === 0 && dRow === 0) return [];
-  const sources = selectionSources(model, keys);
-  const space = surfaceSpace(model, new Set(sources.map(source => source.key)));
+  // Release always prepares again against the latest projection. A preview
+  // never grants permission to write into a changed document.
+  const { sources, problem } = prepareScoreMove(model, keys);
+  const reason = problem(dStep, dRow);
+  if (reason) throw new Error(reason);
   const clears: ScoreOp[] = sources.map(({ step, row }) => ({ op: "clear_cell", step, row }));
   const sets: ScoreOp[] = [];
   // Sets run against the direction of travel (the note furthest ahead first). Each destination is
@@ -573,11 +615,8 @@ export function scoreMoveSelection(model: ScoreModel, keys: readonly string[], d
   // the writes keeps every note, even where values repeat (an accent pattern); orderWrites alone
   // cannot tell two equal values apart (re-review M1).
   const ahead = (s: { step: number; row: number }) => s.step * dStep + s.row * dRow;
-  for (const { cell, step, row, len } of [...sources].sort((x, y) => ahead(y) - ahead(x) || x.step - y.step || x.row - y.row)) {
-    const to = { step: step + dStep, row: row + dRow };
-    if (!integer(to.step, 0, SCORE_MAX_STEPS - 1) || !integer(to.row, 0, SCORE_ROWS - 1)) throw new Error("That would push a note off the grid.");
-    if (to.step + len > model.steps) throw new Error("That would push a note past the end of the score.");
-    sets.push(placeInSpace(model, space, to.step, to.row, cell));
+  for (const { value, step, row } of [...sources].sort((x, y) => ahead(y) - ahead(x) || x.step - y.step || x.row - y.row)) {
+    sets.push({ op: "set_cell", step: step + dStep, row: row + dRow, value });
   }
   return [...clears, ...sets];
 }

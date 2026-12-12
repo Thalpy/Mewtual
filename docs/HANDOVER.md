@@ -76,10 +76,12 @@ Triangle instrument. Reopening a flattened PIX frame selects its base layer
 so saved pixels can be erased.
 
 Score placement reuses a 25 × 256 occupancy grid for the shown surface.
-Each move or copy builds a temporary grid, reserves successful destinations
-and leaves the original model intact. Phrase previews project only the visible
-page. The existing layer translation, release checks and native admission
-still govern writes.
+Picking up notes dims them immediately. Drag previews reuse the carried
+notes and stationary grid until the visible score changes. They check the
+whole destination, including off-page holds, and draw only the visible page.
+Release rebuilds the move against the current score before the existing
+layer, conflict and native admission checks. Copies reserve only successful
+destinations and leave the original model intact.
 
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and

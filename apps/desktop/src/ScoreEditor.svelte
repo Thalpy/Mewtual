@@ -43,7 +43,7 @@
   import {
     PAD_CODES, PAD_NAMES, SCORE_ALTERNATIVE_PAGE, SCORE_DEFAULT_HOLD, SCORE_DEFAULT_INTERVAL, SCORE_DIAGNOSTIC_PAGE, SCORE_INTERVALS, SCORE_ISSUE_LABELS, SCORE_PAGE_STEPS,
     SCORE_ROOTS, SCORE_ROW_BASE_NOTE, SCORE_SCALE_KINDS, SCORE_SNAPS, SCORE_STEPS_PER_BEAT, SCORE_WIDE_CARD_PX, SCORE_WIDE_PAGE_STEPS,
-    scoreApplyLocal, scoreAttention, scoreBarBeat, scoreCellOperation, scoreClearSelection, scoreDiagnosticOperation, scoreDuplicateSelection, scoreDurationMs,
+    prepareScoreMove, scoreApplyLocal, scoreAttention, scoreBarBeat, scoreCellOperation, scoreClearSelection, scoreDiagnosticOperation, scoreDuplicateSelection, scoreDurationMs,
     scoreHeaderOperation, scoreHolds, scoreInverse, scoreLastSoundingStep, scoreMoveOperations, scoreMoveSelection, scoreNotesAt, scoreOccupiedSteps, scoreOnsetAt,
     scoreOnsetsIn, scoreOverlappingNotes, scorePadForRow,
     scorePatchOrder, scorePatchUsage, scorePitch, scorePlayheadStep, scoreRepeatBar, scoreReplay, scoreRowIsBlack, scoreScaleRows, scoreSlotDiagnostic, scoreSnapStart,
@@ -180,14 +180,13 @@
     | { kind: "place"; pointerId: number; row: number; start: number; end: number; min: number; origin: number; patch: string; moved: boolean }
     | { kind: "resize"; pointerId: number; onset: string; row: number; from: number; end: number; original: number; patch: string }
     // A note (or pad hit) carried by its body: `offset` is how far into the note the press was, so
-    // the note keeps its position under the pointer; `to` is the candidate onset and `fits`
-    // whether that destination is free of every other note along the hold. `keys` is every onset
+    // the note keeps its position under the pointer. `to` is the candidate onset. `keys` is every onset
     // carried (the picked phrase when the pressed note is part of it, else just this one) and
     // `delta` the offset the phrase has been carried by.
     // `bound` is every carried note as pointer-down saw it: its cell, the document note behind that
     // cell and its value. The grid keeps notes by cell, so a remote edit during the drag could
     // otherwise put another note (another sound's, or a changed value) under a carried cell.
-    | { kind: "move"; pointerId: number; onset: string; cell: ScoreCell; len: number; offset: number; to: { step: number; row: number }; fits: boolean; reason: string; moved: boolean; keys: string[]; bound: { cell: string; key: string; bytes: string }[]; delta: { step: number; row: number } }
+    | { kind: "move"; pointerId: number; onset: string; len: number; offset: number; to: { step: number; row: number }; moved: boolean; keys: string[]; bound: { cell: string; key: string; bytes: string; step: number; row: number; len: number }[]; delta: { step: number; row: number } }
     // Shift+drag: a rectangle whose onsets become the phrase on release.
     | { kind: "marquee"; pointerId: number; from: { step: number; row: number }; to: { step: number; row: number }; moved: boolean };
   let drag = $state<Drag | null>(null);
@@ -339,23 +338,33 @@
     for (let s = fit.start; s < fit.start + fit.len; s++) result.add(`${s}:${row}`);
     return result;
   });
-  // Project the carried phrase once per move. A 64-column page has 1,600
-  // cells, each of which used to parse every carried key on every update.
-  // Include holds that start off-page and invalid drops that clip the edge.
+  // Pickup dims the original holds immediately, even before the first move.
+  // Only the destination fields change in dragMove. A new projected model
+  // rechecks the bound document notes and rebuilds stationary occupancy
+  // even when a collaborator edits the score under a motionless pointer.
+  const lifted = $derived(drag?.kind === "move" ? new Set(drag.keys) : null);
+  const checkMove = $derived.by(() => {
+    if (drag?.kind !== "move" || !model) return null;
+    if (!boundStill(drag.bound)) return () => "the phrase changed while you were moving it";
+    try { return prepareScoreMove(model, drag.keys).problem; }
+    catch (cause) { const reason = message(cause); return () => reason; }
+  });
+  // Project the original shape even when the drop is invalid. Include holds
+  // that start off-page and clip at the visible page edges.
   const movePreview = $derived.by(() => {
-    if (drag?.kind !== "move" || !drag.moved || !model || !columns.length) return null;
+    if (drag?.kind !== "move" || !drag.moved || !checkMove || !columns.length) return null;
     const landing = new Set<string>();
-    const lifted = new Set(drag.keys);
-    for (const key of lifted) {
-      const [step, row] = key.split(":").map(Number), cell = model.cells[key];
+    let problem = checkMove(drag.delta.step, drag.delta.row);
+    for (const { step, row, len } of drag.bound) {
       const start = step + drag.delta.step, pitch = row + drag.delta.row;
       if (pitch < 0 || pitch >= SCORE_ROWS) continue;
-      const end = start + (cell?.k === "n" ? cell.len ?? 1 : 1);
+      if (folded.has(pitch)) problem = "that row is folded away by the scale view";
+      const end = start + len;
       for (let s = Math.max(start, columns[0]); s < end && s <= columns[columns.length - 1]; s++) {
         landing.add(`${s}:${pitch}`);
       }
     }
-    return { landing, lifted };
+    return { landing, problem };
   });
   // Follow the playhead across pages while the document plays.
   $effect(() => {
@@ -493,10 +502,8 @@
     if (selected === key || (selected !== null && held?.onset === selected)) classes.push("sel");
     if (phrase && (groupSet.has(key) || (held !== undefined && groupSet.has(held.onset)))) classes.push("sel", "grp");
     if (drag?.kind === "move") {
-      if (movePreview) {
-        if (movePreview.landing.has(key)) classes.push(drag.fits ? "drag" : "drag bad");
-        if (movePreview.lifted.has(key) || (held && movePreview.lifted.has(held.onset))) classes.push("lifting");
-      }
+      if (lifted?.has(key) || (held && lifted?.has(held.onset))) classes.push("lifting");
+      if (movePreview?.landing.has(key)) classes.push(movePreview.problem ? "drag bad" : "drag");
     } else if (drag?.kind === "marquee") {
       if (drag.moved && step >= Math.min(drag.from.step, drag.to.step) && step <= Math.max(drag.from.step, drag.to.step) && row >= Math.min(drag.from.row, drag.to.row) && row <= Math.max(drag.from.row, drag.to.row)) classes.push("mq");
     } else if (drag && drag.row === row && step >= (drag.kind === "place" ? drag.start : drag.from) && step <= drag.end) classes.push("drag");
@@ -894,8 +901,11 @@
       const onsetStep = Number(onset.split(":")[0]);
       // Pressing a note of the phrase carries the whole phrase; any other note travels alone.
       const keys = phrase && picked.has(onset) ? group : [onset];
-      const bound = keys.map((k) => ({ cell: k, key: realKey(k), bytes: canonicalJson(model!.cells[k]) }));
-      drag = { kind: "move", pointerId: event.pointerId, onset, cell: carried, len: carried.k === "n" ? (carried.len ?? 1) : 1, offset: step - onsetStep, to: { step: onsetStep, row }, fits: true, reason: "", moved: false, keys, bound, delta: { step: 0, row: 0 } };
+      const bound = keys.map((k) => {
+        const [step, row] = k.split(":").map(Number), note = model!.cells[k];
+        return { cell: k, key: realKey(k), bytes: canonicalJson(note), step, row, len: note.k === "n" ? note.len ?? 1 : 1 };
+      });
+      drag = { kind: "move", pointerId: event.pointerId, onset, len: carried.k === "n" ? (carried.len ?? 1) : 1, offset: step - onsetStep, to: { step: onsetStep, row }, moved: false, keys, bound, delta: { step: 0, row: 0 } };
       return;
     }
     if (mode !== "note" || !selectedPatch || !placeable) return;
@@ -922,18 +932,10 @@
       const step = Math.max(0, Math.min(model.steps - drag.len, s - drag.offset));
       if (drag.moved && step === drag.to.step && r === drag.to.row) return;
       const [onsetStep, onsetRow] = drag.onset.split(":").map(Number);
-      const delta = { step: step - onsetStep, row: r - onsetRow };
-      // The preview asks the same question the release will: the very helper that builds the
-      // write decides, so a phrase that overlaps itself or a note whose sound is gone shows red
-      // here instead of being refused on release. Folded rows are the view's own rule.
-      const carried = drag.keys.filter((k) => model!.cells[k]);
-      let fits = carried.length === drag.keys.length && boundStill(drag.bound), reason = fits ? "" : "the phrase changed while you were moving it";
-      if (fits && carried.some((k) => folded.has(Number(k.split(":")[1]) + delta.row))) { fits = false; reason = "that row is folded away by the scale view"; }
-      if (fits) {
-        try { if (carried.length > 1) scoreMoveSelection(model, carried, delta.step, delta.row); else scoreMoveOperations(model, drag.onset, { step, row: r }); }
-        catch (cause) { fits = false; reason = message(cause); }
-      }
-      drag = { ...drag, to: { step, row: r }, delta, fits, reason, moved: true };
+      // Preserve the gesture identity so lifted and checkMove stay cached.
+      drag.to = { step, row: r };
+      drag.delta = { step: step - onsetStep, row: r - onsetRow };
+      drag.moved = true;
       return;
     }
     if (r !== drag.row) return; // a hold runs along one pitch
@@ -967,6 +969,7 @@
   function dragEnd(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.pointerId) return;
     const gesture = drag;
+    const problem = gesture.kind === "move" ? movePreview?.problem : null;
     drag = null;
     if (!model || blocked) return;
     dragged = true;
@@ -986,7 +989,7 @@
       // note must still be the same document note with the same value, or nothing moves (review of
       // e7250d48, MEDIUM 1: a collaborator's note that replaced a carried one used to move instead).
       if (!boundStill(gesture.bound)) { onnotice(gesture.keys.length > 1 ? "the phrase changed while you were moving it" : "that note changed while you were moving it", "info"); return; }
-      if (!gesture.fits) { onnotice(gesture.reason || "that cannot land there", "info"); return; }
+      if (problem) { onnotice(problem, "info"); return; }
       // Exactly the notes the press picked up move, never whatever the phrase is now.
       if (gesture.keys.length > 1) moveGroup(gesture.delta.step, gesture.delta.row, gesture.keys);
       else moveOnset(gesture.onset, gesture.to);

@@ -576,7 +576,9 @@ test("a phrase drag whose carried note a collaborator replaced meanwhile moves n
       cell("0:0").focus(); cell("0:0").dispatchEvent(new w.KeyboardEvent("keydown", { key: "a", ctrlKey: true, bubbles: true, cancelable: true })); flushSync();
       let under: Element | null = null; docRef.elementFromPoint = () => under;
       pointer("pointerdown", cell("0:0")); under = cell("4:0"); pointer("pointermove", window);
+      assert.ok(cell("4:0").classList.contains("drag") && !cell("4:0").classList.contains("bad"));
       (harness as unknown as { update: (next: ScoreModel) => void }).update(doc(second)); flushSync();
+      assert.ok(cell("4:0").classList.contains("bad"), "a changed source invalidates a stationary preview");
       pointer("pointerup", window);
       assert.deepEqual(ops, [], `${name}: nothing was moved`);
       assert.match(notices.at(-1) ?? "", /changed while you were moving it/, name);
@@ -1199,6 +1201,71 @@ test("the right part of a note's last cell is the resize handle and the rest of 
     pointer("pointerup", window);
     assert.deepEqual(ui.ops, [{ op: "set_note", step: 4, row: 7, value: { k: "n", p: PATCH_ID, len: 3 } }, { op: "clear_cell", step: 2, row: 5 }], "grabbed two cells in, so the note lands two cells before the pointer");
   } finally { doc.elementFromPoint = original; await ui.done(); }
+});
+
+test("a held pickup immediately lifts every carried hold and cancellation restores them without a drop", async () => {
+  const m = model();
+  m.cells["1:1"] = { k: "n", p: PATCH_ID, len: 3 };
+  m.cells["10:5"] = { k: "n", p: PATCH_ID, len: 2 };
+  const ui = surface(m, { selection: { selected: "10:5", picked: ["1:1", "10:5"] } });
+  try {
+    ui.cell("10:5").dispatchEvent(new w.PointerEvent("pointerdown", { bubbles: true, pointerId: 1, button: 0 }));
+    flushSync();
+    for (const key of ["1:1", "2:1", "3:1", "10:5", "11:5"]) assert.ok(ui.cell(key).classList.contains("lifting"), key);
+    assert.equal(ui.target.querySelector("[data-score-cell].drag"), null);
+    window.dispatchEvent(new w.PointerEvent("pointercancel", { pointerId: 1 }));
+    flushSync();
+    assert.equal(ui.target.querySelector("[data-score-cell].lifting"), null);
+    assert.deepEqual(ui.ops, []);
+  } finally { await ui.done(); }
+});
+
+test("a drag reuses stationary holds until another edit changes the destination", async () => {
+  const { default: Harness } = await import("../scripts/fixtures/ScoreEditorHarness.svelte");
+  const keys = Array.from({ length: 128 }, (_, i) => `${i ? i + 1 : 0}:0`);
+  let reads = 0;
+  const score = (blocked: boolean) => {
+    const m = model();
+    m.steps = 256;
+    for (const key of keys) m.cells[key] = { k: "n", p: PATCH_ID, len: key === "0:0" ? 2 : 1 };
+    // A stationary off-page hold is read by a grid rebuild, never by the landing projection.
+    m.cells["240:24"] = { k: "n", p: PATCH_ID, get len() { reads++; return 2; } };
+    if (blocked) m.cells["143:1"] = { k: "d", pad: 1 };
+    return m;
+  };
+  const ops: unknown[] = [], target = document.createElement("div");
+  document.body.appendChild(target);
+  const harness = mount(Harness, { target, props: { props: {
+    model: score(false), selection: { selected: "0:0", picked: keys }, readonlyReason: "", loading: false,
+    error: "", patchLibrary: [{ name: "SYNTH", patch: PATCH }], onop: (op: unknown) => { ops.push(op); },
+    onaddpatch: async () => PATCH_ID, onnotice() {},
+  } } });
+  const pointer = (type: string, el: EventTarget) => {
+    el.dispatchEvent(new w.PointerEvent(type, { bubbles: true, pointerId: 1, button: 0 }));
+    flushSync();
+  };
+  const cell = (key: string) => target.querySelector<HTMLButtonElement>(`[data-score-cell="${key}"]`)!;
+  const original = document.elementFromPoint;
+  try {
+    flushSync();
+    pointer("pointerdown", cell("0:0"));
+    const before = reads;
+    let prepared = 0;
+    for (let row = 0; row < 2; row++) for (let step = 1; step <= 15; step++) {
+      const destination = cell(`${step}:${row}`);
+      document.elementFromPoint = () => destination;
+      pointer("pointermove", window);
+      assert.ok(destination.classList.contains("drag") && !destination.classList.contains("bad"));
+      if (row === 0 && step === 1) { prepared = reads; assert.ok(prepared > before); }
+      assert.equal(reads, prepared, "the stationary hold is never scanned again while dragging");
+    }
+    (harness as unknown as { update: (next: ScoreModel) => void }).update(score(true));
+    flushSync();
+    assert.ok(reads > prepared);
+    assert.ok(cell("15:1").classList.contains("bad"), "a collision at the off-page tail blocks the whole phrase");
+    pointer("pointerup", window);
+    assert.deepEqual(ops, []);
+  } finally { document.elementFromPoint = original; await unmount(harness); target.remove(); }
 });
 
 test("hover and clipped phrase previews leave stable cell diagnostics alone", async () => {

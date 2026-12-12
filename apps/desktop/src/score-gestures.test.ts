@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { JamPatch } from "./jam-contract.ts";
 import type { ScoreModel } from "./studio-native.ts";
-import { scoreApplyLocal, scoreClearSelection, scoreDuplicateSelection, scoreFreeRuns, scoreInverse, scoreMoveOperations, scoreMoveSelection, scoreOnsetsIn, scoreRepeatBar, scoreReplay } from "./score-editor.ts";
+import { prepareScoreMove, scoreApplyLocal, scoreClearSelection, scoreDuplicateSelection, scoreFreeRuns, scoreInverse, scoreMoveOperations, scoreMoveSelection, scoreOnsetsIn, scoreRepeatBar, scoreReplay } from "./score-editor.ts";
 
 const PATCH_ID = "a".repeat(64), OTHER_ID = "b".repeat(64);
 const PATCH: JamPatch = { v: 1, o: [{ w: 0, t: 0, c: 0, l: 80 }], e: { a: 10, d: 40, s: 70, r: 120 }, f: { m: 0, c: 18000, q: 0, e: 0 }, l: { r: 1, d: 0, t: 0 }, x: { c: 0, d: 0, r: 0 } };
@@ -69,6 +69,34 @@ test("a phrase scans its surface once and never clones the layered document per 
   assert.equal(layerScans, 0);
   assert.deepEqual(ops[128], { op: "set_cell", step: 128, row: 24, value: { k: "n", p: PATCH_ID, len: 1, vol: 75 } });
   assert.ok(m.cells["0:24"] && !m.cells["128:24"], "planning the move left its input alone");
+});
+
+test("thirty destinations share a single stationary grid and a rejected preview reserves nothing", () => {
+  const m = model(256);
+  const keys = Array.from({ length: 128 }, (_, i) => `${i}:0`);
+  for (const key of keys) m.cells[key] = { k: "n", p: PATCH_ID, len: 1 };
+  m.cells["150:0"] = { k: "d", pad: 2 };
+  let scans = 0;
+  m.cells = new Proxy(m.cells, { ownKeys(target) { scans++; return Reflect.ownKeys(target); } });
+  const preview = prepareScoreMove(m, keys);
+  for (let step = 1; step <= 30; step++) {
+    assert.equal(!!preview.problem(step, 0), step + 127 >= 150);
+  }
+  assert.equal(preview.problem(1, 0), null);
+  assert.equal(scans, 1);
+  m.cells["128:0"] = { k: "d", pad: 3 };
+  assert.match(prepareScoreMove(m, keys).problem(1, 0) ?? "", /in the way/);
+  assert.equal(scans, 2);
+  assert.throws(() => scoreMoveSelection(m, keys, 1, 0), /in the way/, "release uses the current model");
+});
+
+test("losing part of a phrase refuses both preview and release without moving the surviving note", () => {
+  const m = model();
+  m.cells["0:0"] = { k: "d", pad: 3 };
+  const keys = ["0:0", "2:0"];
+  assert.throws(() => prepareScoreMove(m, keys), /phrase changed/);
+  assert.throws(() => scoreMoveSelection(m, keys, 1, 0), /phrase changed/);
+  assert.equal(scoreMoveSelection(m, ["0:0", "0:0"], 1, 0).length, 2, "duplicates still represent one note");
 });
 
 test("lifting a phrase preserves other holds and rejects collisions between moved notes", () => {
