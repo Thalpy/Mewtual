@@ -39,6 +39,15 @@ delay. The timeline sorts on window changes and resolves reply quotes by
 action. Unchanged text and quotes can reuse the mounted row's rendering
 while the selected revision, delivery evidence and controls update.
 
+One selection can still issue up to 16 native requests. The desktop regression
+queues a send during the second request of a three-part scan. The Tauri
+`native_text_history_send_during_a_populated_revision_scan` case also exercises
+overlapping router calls against a temporary vault. It forces one Busy refusal
+while the reader holds admission. With `--nocapture` it reports scan calls,
+Busy retries including that refusal, and time from first attempt to saved reply.
+Comparing the scheduling change still requires an end-to-end desktop trace
+of send latency and CPU use on the same populated workload against main.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange

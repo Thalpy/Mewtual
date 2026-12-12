@@ -653,8 +653,8 @@ test("a 2,048-operation sparse search yields to interactive work and stops at it
     state.update(view => ({ ...view, busy: false })); flushSync();
     [...target.querySelectorAll("button")].find(button => button.textContent === "Earlier messages")!.click();
     flushSync();
-    await advance(159);
-    assert.deepEqual(reads, [true]);
+    await advance(15);
+    assert.deepEqual(reads, [true], "the explicit page still yields before its 16 ms turn");
     await advance(1);
     assert.deepEqual(reads, [true, false], "an explicit earlier request replaces the scheduled background turn");
 

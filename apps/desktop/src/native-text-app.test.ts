@@ -1107,6 +1107,57 @@ test("a first send queued behind a history read extends that tail as soon as the
   app.done();
 });
 
+test("a send sealed during a multi-request selection gets the first turn when that reader retires", async () => {
+  const app = pendingManagerApp({});
+  try {
+    await app.hydrate();
+    app.nativeConversation(7, "9", context);
+    const rows = Array.from({ length: 19 }, (_, i) => ({
+      ...row, ordinal: String(i), action: (i + 1).toString(16).padStart(64, "0"),
+    }));
+    const page = (next: number, items: typeof rows, end = 18) => ({
+      backend: "text-v2", scope: "own-saved-originals", next: String(next), end_exclusive: String(end), items,
+    });
+    const selected = (i: number) => ({
+      backend: "text-v2", scope: "own-message-revision", action: rows[i].action, scanning: false,
+      item: { revision: rows[i].action, text: "original", status: "pending" },
+    });
+    app.nativeHistory(page(18, rows.slice(10, 18)), page(10, rows.slice(2, 10)), page(8, rows.slice(0, 8)));
+    app.nativeOwnHistory(selected(17));
+    await app.nativeRefresh();
+    await app.nativeRefresh(false, true, true);
+    await app.nativeRefresh(false, true, true);
+
+    // Seventeen later ordinals take three native requests. Hold the second
+    // response until the composer has sealed its request and tried to drain.
+    const scanning = { ...selected(0), scanning: true, item: null };
+    const second = deferred<unknown>();
+    app.nativeOwnHistory(scanning, second.promise, selected(0), selected(18));
+    const reading = app.nativeReadOwn(rows[0].action);
+    await settle();
+    assert.deepEqual(app.nativeOwn().calls.map((c: { ownAction: string }) => c.ownAction),
+      [rows[17].action, rows[0].action, rows[0].action]);
+    app.type("original");
+    assert.equal(await app.manualSend(), "uncertain");
+    const [token] = Object.keys(app.state().sealed.nativeTextIntents);
+    assert.ok(token);
+    app.syncRetry();
+    await settle();
+    assert.equal(app.state().submissions.length, 0);
+    assert.equal(app.nativeOwn().messages[rows[0].action], undefined, "a partial scan cannot publish a body");
+    app.answer(async args => ({ ...saved(args), message_id: rows[18].action, ordinal: "18" }));
+    app.nativeHistory(page(19, [rows[18]], 19));
+    second.resolve(scanning);
+    await reading;
+    app.syncRetry();
+    await settle(); await settle();
+    assert.deepEqual(app.state().submissions.map((call: { args: { retryToken: string } }) => call.args.retryToken), [token]);
+    assert.equal(app.nativeOwn().messages[rows[0].action].item.revision, rows[0].action);
+    assert.equal(app.nativeOwn().messages[rows[18].action].item.revision, rows[18].action);
+    assert.equal(app.state().nativeOriginals.length, 19);
+  } finally { app.done(); }
+});
+
 test("a failed first attempt returns to backoff without waking another unresolved send early", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();
