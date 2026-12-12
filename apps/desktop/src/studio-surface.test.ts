@@ -1056,6 +1056,159 @@ test("the default eraser changes a saved frame's pixels and leaves the rest inta
   } finally { m.done(); }
 });
 
+test("Flipnote paints at document resolution once per display frame and keeps every pen sample", async () => {
+  const { decodePix } = await import("./pix.ts");
+  const originalContext = w.HTMLCanvasElement.prototype.getContext;
+  const originalImage = Object.getOwnPropertyDescriptor(globalThis, "ImageData");
+  const originalObserver = Object.getOwnPropertyDescriptor(globalThis, "IntersectionObserver");
+  const originalRequest = globalThis.requestAnimationFrame;
+  const originalCancel = globalThis.cancelAnimationFrame;
+  const callbacks = new Map<number, FrameRequestCallback>();
+  let nextHandle = 0;
+  globalThis.requestAnimationFrame = fn => { const handle = ++nextHandle; callbacks.set(handle, fn); return handle; };
+  globalThis.cancelAnimationFrame = handle => { callbacks.delete(handle); };
+  const paint = () => {
+    for (const [handle, fn] of [...callbacks]) if (callbacks.delete(handle)) fn(0);
+    flushSync();
+  };
+  Object.defineProperty(globalThis, "ImageData", { configurable: true, value: class {
+    readonly data: Uint8ClampedArray;
+    constructor(data: Uint8ClampedArray) { this.data = data; }
+  } });
+  // Keep the strip thumbnails offscreen so the onion layer owns its own fetch and retry.
+  Object.defineProperty(globalThis, "IntersectionObserver", { configurable: true, value: class {
+    observe() {}
+    disconnect() {}
+  } });
+  let artWrites = 0, onionWrites = 0, overlayClears = 0, gridStrokes = 0;
+  w.HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement) {
+    if (this.matches(".st-canvas")) return { fillRect() {}, drawImage() {}, putImageData() { artWrites++; } };
+    if (this.matches(".st-onion")) return { putImageData() { onionWrites++; } };
+    if (this.matches(".st-grid")) return {
+      clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() { gridStrokes++; },
+    };
+    if (this.matches(".st-overlay")) return {
+      clearRect() { overlayClears++; }, fillRect() {}, strokeRect() {},
+      beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+    };
+    return this.isConnected ? null : { putImageData() {} }; // The original renderer uses a detached scratch canvas.
+  } as unknown as typeof originalContext;
+
+  const ipc = openFlipnoteIpc();
+  const second = id32(0x12);
+  let previous = id64(1);
+  ipc.on("studio_read", () => ordinaryView(flipnoteContent({ frames: [
+    { id: F1, cid: previous, bytes: pix.length }, { id: second, after: F1, cid: id64(2), bytes: pix.length },
+  ] })));
+  ipc.on("publish_pix", () => deferred<unknown>().promise);
+  const m = mountStudio(ipc);
+  let disposed = false;
+  try {
+    await settled();
+    state.studio.selected = OBJ;
+    flushSync();
+    await settled(400);
+    m.click('[title="last frame"]');
+    await settled();
+    paint();
+    const art = m.target.querySelector<HTMLCanvasElement>(".st-canvas")!;
+    const overlay = m.target.querySelector<HTMLCanvasElement>(".st-overlay")!;
+    const undoButton = m.target.querySelector<HTMLButtonElement>('[title="undo [ctrl+z]"]')!;
+    assert.equal(undoButton.disabled, true, "a newly opened frame has no undo history");
+    assert.deepEqual([art.width, art.height], [192, 144]);
+    assert.ok(artWrites > 0 && gridStrokes > 0 && onionWrites > 0, "the frame, grid and onion skin were drawn");
+
+    m.click('[title="zoom in [+]"]');
+    paint();
+    assert.equal(art.width, 192);
+    assert.equal(overlay.width, 192 * 4);
+    m.click('[title="eraser [e]"]');
+    paint();
+    const before = { artWrites, overlayClears, gridStrokes, onionWrites };
+    state.studio.rev++;
+    flushSync();
+    paint();
+    assert.deepEqual({ artWrites, overlayClears, gridStrokes, onionWrites }, before, "an unrelated session notice leaves the canvas alone");
+
+    let layoutReads = 0;
+    // Even a same-value assignment clears the canvas. Reading the final size
+    // alone would miss a regression to resetting the backing store on input.
+    const resizes = new w.MutationObserver(() => {});
+    resizes.observe(art.parentElement!, { subtree: true, attributes: true, attributeFilter: ["width", "height"] });
+    art.getBoundingClientRect = () => { layoutReads++; return { left: 0, top: 0, width: 768, height: 576 } as DOMRect; };
+    overlay.setPointerCapture = () => {};
+    function pointer(type: string, x: number, y: number, pressure = 0.25) {
+      const event = new w.MouseEvent(type, { bubbles: true, clientX: x * 4, clientY: y * 4 });
+      return Object.defineProperties(event, { pointerType: { value: "pen" }, pressure: { value: pressure } });
+    }
+    overlay.dispatchEvent(pointer("pointerdown", 10, 10));
+    flushSync();
+    assert.equal(undoButton.disabled, false, "toolbar tracks the snapshot even before the next paint");
+    for (let x = 20; x < 25; x++) {
+      const event = pointer("pointermove", x, 10);
+      Object.defineProperty(event, "getCoalescedEvents", { value: () => [pointer("pointermove", x, 16, 1), event] });
+      overlay.dispatchEvent(event);
+      flushSync();
+    }
+    assert.equal(layoutReads, 6, "one layout read per dispatched event, including coalesced samples");
+    assert.equal(artWrites, before.artWrites, "none of the samples paints ahead of the display frame");
+    // Pointer-up must stage the entire stroke even if the browser has presented none of it yet.
+    overlay.dispatchEvent(pointer("pointerup", 24, 10));
+    const session = state.ensureStudio(ME);
+    const bytes = session.unsavedPix(OBJ, second);
+    assert.ok(bytes);
+    const result = decodePix(bytes);
+    assert.equal(result.pixels[16 * result.w + 25], 0, "the off-path full-pressure sample made a wider mark");
+    assert.equal(result.pixels[10 * result.w + 25], 1, "the final sample narrowed the mark");
+    paint();
+    assert.equal(artWrites, before.artWrites + 1);
+    assert.equal(overlayClears, before.overlayClears + 1);
+    assert.equal(gridStrokes, before.gridStrokes, "moving the brush never rebuilds the grid");
+    assert.equal(onionWrites, before.onionWrites, "painting never rebuilds the previous frame");
+    assert.equal(resizes.takeRecords().length, 0);
+    resizes.disconnect();
+
+    let available = false, requests = 0;
+    ipc.on("request_blob_bounded", ({ cid }) => {
+      assert.equal(cid, previous);
+      requests++;
+      return available ? { bytes_b64: b64(pix), bytes: pix.length } : null;
+    });
+    previous = id64(3);
+    await session.refreshDoc(OBJ);
+    await settled();
+    assert.equal(m.target.querySelector(".st-onion"), null);
+    assert.equal(requests, 1);
+
+    // A change notice revives an unavailable reference even with the document reread still waiting.
+    const reread = deferred<unknown>();
+    ipc.on("studio_read", () => reread.promise);
+    available = true;
+    ipc.emit("studio-updated", { server: SERVER, channel: CHANNEL, object: OBJ });
+    await settled();
+    assert.equal(requests, 2);
+    assert.ok(m.target.querySelector(".st-onion"));
+    paint();
+    m.click(".st-layer.on .eye");
+    overlay.dispatchEvent(pointer("pointermove", 28, 10));
+    flushSync();
+    const pending = [...callbacks.keys()];
+    assert.ok(pending.length >= 2, "both the layer toggle and cursor await presentation");
+    disposed = true;
+    m.done();
+    assert.ok(pending.every(handle => !callbacks.has(handle)), "unmount cancels both pending paints");
+  } finally {
+    if (!disposed) m.done();
+    w.HTMLCanvasElement.prototype.getContext = originalContext;
+    if (originalImage) Object.defineProperty(globalThis, "ImageData", originalImage);
+    else Reflect.deleteProperty(globalThis, "ImageData");
+    if (originalObserver) Object.defineProperty(globalThis, "IntersectionObserver", originalObserver);
+    else Reflect.deleteProperty(globalThis, "IntersectionObserver");
+    globalThis.requestAnimationFrame = originalRequest;
+    globalThis.cancelAnimationFrame = originalCancel;
+  }
+});
+
 test("G6-UI-002: Play calls preparation in the gesture adapter and source invalidation immediately stops ownership", async () => {
   const ipc = openFlipnoteIpc(); let stops = 0, starts = 0;
   const m = mountStudio(ipc, { audioActions: { stop: () => { stops++; }, start: async (kind, prepare) => { starts++; assert.equal(kind, "flipnote"); await assert.rejects(prepare(), /stable native group/); return false; } } });

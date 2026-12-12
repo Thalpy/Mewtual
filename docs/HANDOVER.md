@@ -3762,11 +3762,33 @@ What changed:
 - **Score layout**: the same header as the flipnote (save state, Save) and a right-hand
   Music/History inspector with a show/hide toggle.
 
+The December Flipnote rendering pass keeps the art canvas at the document's pixel dimensions and
+uses CSS for Fit and zoom. The cursor and art combine redraw requests on the display clock. The
+grid and size-checked onion skin have separate paint dependencies, so other Studio notifications
+and brush motion do not rebuild them. Coalesced input samples still update the raster immediately,
+including the pixels that pointer-up or navigation stages for saving. Theme changes repaint artwork,
+onion skin and thumbnails only when adaptive colours are enabled and the resolved palette changes.
+Undo and Redo publish their availability to the toolbar when the snapshot stack changes.
+Coordinates, active layer and save status sit below the drawing. Studio reserves the
+member column for editing and preserves the chat preference. Compact tools and inspector
+tabs use two columns so Fit can show more of the artwork in a small window.
+
+The opt-in Edge scenario `FLOW_SCENARIO=studio-canvas` for `npm --prefix apps/desktop run test:flows`
+uses the Moon cat fixture to check canvas pixels, layer visibility, history, palette updates, and
+fractional Fit alignment at 125% and 150% emulated display scaling. Inspect the composited
+screenshots in `target/studio-canvas-fit-<width>x<height>-<scale>.png` at 720 × 560, 900 × 640 and
+1280 × 900 for sampling differences between the art, guides and cursor. The scenario measures
+96 pen moves over 12 display frames at 6× zoom, then keeps the stroke open until the five-second
+autosave attempts publication. It reports that timing separately. The fixture intercepts
+publication from before pointer-down through Redo and leaves the save pending. This checks
+rendering and autosave dispatch with synthetic input. It does not verify native pen capture
+or durable saves.
+
 Known gaps and follow-ups: unconfirmed-preview drafts are still excluded from automatic handoff
 (reconciliation needs a design); restored queued work still waits for an explicit Save after
 unlock; a retry identity minted inside a checkpoint window is not journalled ahead of dispatch;
 the Index cold-reconstruction cache (P1-PERFORMANCE) and an echo-skip for our own Save's
-`studio-updated` were not attempted; the main canvas still repaints on every session revision;
+`studio-updated` were not attempted;
 the native epoch rejection of a retired request is still untyped (the frontend no longer sends it
 after a local refusal). No new regression covers `focusBlobs` eviction or the App checkpoint wiring.
 

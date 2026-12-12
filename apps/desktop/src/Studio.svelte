@@ -218,6 +218,13 @@
   let rasterRef = $state("");
   const refKey = (object: string, frame: string, cid: string, bytes: number) => `${object}/${frame}/${cid}/${bytes}`;
   const undo = new UndoStack();
+  // The snapshot stack is deliberately outside Svelte. Publish just its two
+  // button states after a stack change, including a press on unchanged ink
+  // that clears redo without scheduling a paint.
+  let canUndo = $state(false), canRedo = $state(false);
+  function syncHistory() { canUndo = undo.canUndo; canRedo = undo.canRedo; }
+  function checkpoint(r: PixRaster) { undo.push(r); syncHistory(); }
+  function clearHistory() { undo.clear(); syncHistory(); }
   let tool = $state<Tool>("pen");
   let shape = $state<Shape>("ellipse");
   let shapeFill = $state(false);
@@ -266,7 +273,9 @@
   // object/frame that loaded this raster, never to the newly selected sidebar item.
   let rasterOwner: { generation: number; object: string; frame: string } | null = null;
   let tick = $state(0); // 1 Hz for countdowns
-  let paintRev = $state(0); // bumped after every raster edit so overlays repaint
+  let paintRev = $state(0); // The raster mutates in place, so the art canvas needs an explicit paint signal.
+  const artWidth = $derived(raster?.w ?? FLIPNOTE_W);
+  const artHeight = $derived(raster?.h ?? FLIPNOTE_H);
 
   const frames = $derived<FrameView[]>(model?.frames ?? []);
   const frameIds = $derived(frames.map((f) => f.id));
@@ -307,31 +316,41 @@
   }
 
   // --- Theme adaptation: role entries take the viewer's tokens ---------------------------------
-  function cssRgb(name: string): [number, number, number] | null {
-    const v = getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+  function cssRgb(styles: CSSStyleDeclaration, name: string): [number, number, number] | null {
+    const v = styles.getPropertyValue(name).trim();
     const m = /^#([0-9a-f]{6})$/i.exec(v);
     if (!m) return null;
     const n = parseInt(m[1], 16);
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
   let roleLut = $state.raw<Record<number, [number, number, number]>>({});
+  // Art and thumbnails share this identity. While adaptation is off they
+  // need no palette updates, but the guides still follow the viewer's accent.
+  const activeRoles = $derived(adaptOn ? roleLut : null);
+  let guideAccent = $state("#977df2");
   function refreshRoles() {
-    const bg = cssRgb("--bg-0");
+    const styles = getComputedStyle(document.documentElement);
+    const bg = cssRgb(styles, "--bg-0");
     const out: Record<number, [number, number, number]> = {};
     const set = (role: number, c: [number, number, number] | null) => { if (c) out[role] = c; };
     set(1, bg);
-    set(2, cssRgb("--text"));
-    set(3, cssRgb("--accent"));
-    set(4, cssRgb("--muted"));
+    set(2, cssRgb(styles, "--text"));
+    set(3, cssRgb(styles, "--accent"));
+    set(4, cssRgb(styles, "--muted"));
     set(5, bg ? [Math.round(bg[0] * 0.6), Math.round(bg[1] * 0.6), Math.round(bg[2] * 0.6)] : null);
-    set(6, cssRgb("--border"));
-    set(7, cssRgb("--faint"));
-    set(8, cssRgb("--text-2"));
-    roleLut = out;
+    set(6, cssRgb(styles, "--border"));
+    set(7, cssRgb(styles, "--faint"));
+    set(8, cssRgb(styles, "--text-2"));
+    // Root styles also carry typography, scale and other unrelated options.
+    // Preserve identity unless a colour changed or a role gained/lost a value.
+    if (Object.keys(out).length !== Object.keys(roleLut).length ||
+        Object.entries(out).some(([role, rgb]) => rgb.some((v, i) => roleLut[Number(role)]?.[i] !== v))) {
+      roleLut = out;
+    }
+    guideAccent = styles.getPropertyValue("--accent").trim() || "#977df2";
   }
   function resolve(e: PixPaletteEntry): readonly [number, number, number] {
-    if (adaptOn && e.role !== 0) { const c = roleLut[e.role]; if (c) return c; }
-    return [e.r, e.g, e.b];
+    return activeRoles?.[e.role] ?? [e.r, e.g, e.b];
   }
   function wellCss(e: PixPaletteEntry): string {
     const [r, g, b] = resolve(e);
@@ -370,7 +389,7 @@
     raster = r;
     rasterOwner = objectId ? { generation: session.generation, object: objectId, frame: frameId } : null;
     rasterRef = unsaved ? "unsaved" : rec ? refKey(objectId, frameId, rec.cid, rec.bytes) : "";
-    undo.clear();
+    clearHistory();
     dirty = false;
     paintRev++;
   }
@@ -451,6 +470,8 @@
   // --- Pointer input on the canvas ----------------------------------------------------------------
   let rootEl = $state<HTMLDivElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
+  let onionEl = $state<HTMLCanvasElement | null>(null);
+  let gridEl = $state<HTMLCanvasElement | null>(null);
   let overlayEl = $state<HTMLCanvasElement | null>(null);
   let hover = $state<Cell | null>(null);
   let anchor: Cell | null = null;
@@ -458,9 +479,8 @@
   let stroking = false;
   let previewCells = $state.raw<Cell[]>([]);
 
-  function cellAt(e: PointerEvent): Cell | null {
-    if (!canvasEl || !raster) return null;
-    const rect = canvasEl.getBoundingClientRect();
+  function cellAt(e: PointerEvent, rect = canvasEl?.getBoundingClientRect()): Cell | null {
+    if (!rect || !raster || rect.width <= 0 || rect.height <= 0) return null;
     const x = Math.floor(((e.clientX - rect.left) / rect.width) * raster.w);
     const y = Math.floor(((e.clientY - rect.top) / rect.height) * raster.h);
     return [x, y];
@@ -482,24 +502,24 @@
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     e.preventDefault();
     if (tool === "pen" || tool === "eraser") {
-      undo.push(raster);
+      checkpoint(raster);
       stroking = true;
       last = c;
       edited(paintDot(raster, layer, c[0], c[1], paintValue(), sizeFor(e), mirror));
     } else if (tool === "fill") {
-      undo.push(raster);
+      checkpoint(raster);
       edited(floodFill(raster, layer, c[0], c[1], color));
       commit();
     } else if (tool === "shape") {
       anchor = c;
       previewCells = [];
     } else if (tool === "stamp") {
-      undo.push(raster);
+      checkpoint(raster);
       const bm = STAMPS[stampIdx].bm;
       edited(stampBitmap(raster, layer, c[0] - (bm.w >> 1), c[1] - (bm.h >> 1), bm, mirror));
       commit();
     } else if (tool === "text") {
-      undo.push(raster);
+      checkpoint(raster);
       const bm = textBitmap(textDraft, color);
       edited(stampBitmap(raster, layer, c[0], c[1], bm, mirror));
       commit();
@@ -507,16 +527,19 @@
   }
 
   function onMove(e: PointerEvent) {
-    const c = cellAt(e);
-    hover = c;
+    // Coalesced samples share the dispatched event's geometry. Read layout once and still
+    // apply every pressure sample before any pointer-up or save can encode the raster.
+    const bounds = canvasEl?.getBoundingClientRect();
+    const c = bounds ? cellAt(e, bounds) : null;
+    if (c?.[0] !== hover?.[0] || c?.[1] !== hover?.[1]) hover = c;
     if (!raster || !c) return;
     if (stroking && last && (tool === "pen" || tool === "eraser")) {
       // The samples the browser coalesced since the last event, each with its own pressure,
       // so a fast pen stroke stays continuous and a lightening touch thins along the way.
-      const samples = typeof e.getCoalescedEvents === "function" && e.getCoalescedEvents().length ? e.getCoalescedEvents() : [e];
+      const coalesced = e.getCoalescedEvents?.();
       let changed = 0;
-      for (const s of samples) {
-        const sc = cellAt(s);
+      for (const s of coalesced?.length ? coalesced : [e]) {
+        const sc = cellAt(s, bounds);
         if (!sc) continue;
         changed += paintStroke(raster, layer, last[0], last[1], sc[0], sc[1], paintValue(), sizeFor(s), mirror);
         last = sc;
@@ -536,7 +559,7 @@
       last = null;
       commit();
     } else if (anchor && tool === "shape" && c) {
-      undo.push(raster);
+      checkpoint(raster);
       edited(paintShape(raster, layer, shape, anchor[0], anchor[1], c[0], c[1], color, brush, shapeFill, mirror));
       anchor = null;
       previewCells = [];
@@ -552,8 +575,8 @@
   // Undo and Redo are edits: they change the raster and mark it for saving, so they run only where
   // a stroke could (`canEdit`). In a document that had turned read-only they dirtied a raster that
   // staging then refused, leaving no save card and refusing every departure (review of 13792739).
-  function doUndo() { if (canEdit && raster && undo.undo(raster)) { dirty = true; paintRev++; commit(); } }
-  function doRedo() { if (canEdit && raster && undo.redo(raster)) { dirty = true; paintRev++; commit(); } }
+  function doUndo() { if (canEdit && raster && undo.undo(raster)) { syncHistory(); dirty = true; paintRev++; commit(); } }
+  function doRedo() { if (canEdit && raster && undo.redo(raster)) { syncHistory(); dirty = true; paintRev++; commit(); } }
 
   /// Strokes on the canvas that can no longer enter the save queue, because the document became
   /// read-only under them (a history fault). Staging refuses them, and so would every departure
@@ -578,117 +601,125 @@
   let scratch: HTMLCanvasElement | null = null;
   function scratchCanvas(w: number, h: number): CanvasRenderingContext2D {
     if (!scratch) scratch = document.createElement("canvas");
-    scratch.width = w;
-    scratch.height = h;
+    if (scratch.width !== w) scratch.width = w;
+    if (scratch.height !== h) scratch.height = h;
     return scratch.getContext("2d")!;
   }
 
-  function drawFrame() {
-    if (!canvasEl || !model) return;
-    const ctx = canvasEl.getContext("2d");
-    if (!ctx) return;
-    const w = raster?.w ?? FLIPNOTE_W, h = raster?.h ?? FLIPNOTE_H;
-    canvasEl.width = w * zoom;
-    canvasEl.height = h * zoom;
-    ctx.imageSmoothingEnabled = false;
-    const bgc = resolve(raster?.palette[raster.bgIndex()] ?? DEFAULT_PALETTE[0]);
-    ctx.fillStyle = `rgb(${bgc[0]}, ${bgc[1]}, ${bgc[2]})`;
-    ctx.fillRect(0, 0, canvasEl.width, canvasEl.height);
-    if (raster) {
-      // Respect hidden layers in the view only: the frame's bytes always flatten everything.
-      const flat = new Uint8Array(raster.w * raster.h);
-      const base = raster.layers[0];
-      flat.set(layerVisible[0] ? base : new Uint8Array(base.length).fill(raster.bgIndex()));
-      for (let l = 1; l < raster.layers.length; l++) {
-        if (!layerVisible[l]) continue;
-        const src = raster.layers[l];
-        for (let i = 0; i < src.length; i++) if (src[i] !== CLEAR) flat[i] = src[i];
-      }
-      const s = scratchCanvas(raster.w, raster.h);
-      s.putImageData(new ImageData(pixToRgba({ w: raster.w, h: raster.h, palette: raster.palette, pixels: flat }, resolve), raster.w, raster.h), 0, 0);
-      ctx.drawImage(scratch!, 0, 0, canvasEl.width, canvasEl.height);
+  function drawFrame(ctx: CanvasRenderingContext2D) {
+    if (!raster) {
+      const [r, g, b] = resolve(DEFAULT_PALETTE[0]);
+      ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+      ctx.fillRect(0, 0, artWidth, artHeight);
+      return;
     }
-    // Onion: the previous frame ghosted OVER the current one (one frame back in v1), with its
-    // paper cells cut out so only its marks show through. Under the frame it would be hidden by
-    // the current frame's opaque paper.
-    if (onion && frameIndex > 0) {
-      const prevRec = frames[frameIndex - 1];
-      const prev = session.blob(prevRec.cid, prevRec.bytes);
-      if (!prev) session.want(prevRec.cid, prevRec.bytes, 1);
-      else {
-        try {
-          const img = decodePix(prev);
-          const rgba = pixToRgba(img, resolve);
-          const paper = 0;
-          for (let i = 0; i < img.pixels.length; i++) if (img.pixels[i] === paper) rgba[i * 4 + 3] = 0;
-          const s = scratchCanvas(img.w, img.h);
-          s.putImageData(new ImageData(rgba, img.w, img.h), 0, 0);
-          ctx.globalAlpha = 0.3;
-          ctx.drawImage(scratch!, 0, 0, canvasEl.width, canvasEl.height);
-          ctx.globalAlpha = 1;
-        } catch { /* an invalid neighbour is reported on its own thumbnail */ }
-      }
+    // Respect hidden layers in the view only: the frame's bytes always flatten everything.
+    const { w, h, layers, palette } = raster;
+    const flat = new Uint8Array(w * h);
+    if (layerVisible[0]) flat.set(layers[0]);
+    else flat.fill(raster.bgIndex());
+    for (let l = 1; l < layers.length; l++) {
+      if (!layerVisible[l]) continue;
+      const src = layers[l];
+      for (let i = 0; i < src.length; i++) if (src[i] !== CLEAR) flat[i] = src[i];
     }
+    ctx.putImageData(new ImageData(pixToRgba({ w, h, palette, pixels: flat }, resolve), w, h), 0, 0);
   }
 
-  function drawOverlay() {
-    if (!overlayEl || !model) return;
-    const ctx = overlayEl.getContext("2d");
-    if (!ctx) return;
-    const w = raster?.w ?? FLIPNOTE_W, h = raster?.h ?? FLIPNOTE_H;
-    const z = zoom;
-    overlayEl.width = w * z;
-    overlayEl.height = h * z;
-    ctx.clearRect(0, 0, overlayEl.width, overlayEl.height);
-    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#977df2";
-    const ink = "#000000";
-    // The cell grid needs at least three screen pixels per cell to read; the 4th-cell grid always.
-    if (grid) {
-      ctx.lineWidth = 1;
-      if (z >= 3) {
-        ctx.strokeStyle = ink;
-        ctx.globalAlpha = 0.1;
-        ctx.beginPath();
-        for (let x = 1; x < w; x++) { ctx.moveTo(x * z + 0.5, 0); ctx.lineTo(x * z + 0.5, h * z); }
-        for (let y = 1; y < h; y++) { ctx.moveTo(0, y * z + 0.5); ctx.lineTo(w * z, y * z + 0.5); }
-        ctx.stroke();
-      }
-      ctx.strokeStyle = accent;
-      ctx.globalAlpha = 0.3;
-      ctx.beginPath();
-      for (let x = 4; x < w; x += 4) { ctx.moveTo(x * z + 0.5, 0); ctx.lineTo(x * z + 0.5, h * z); }
-      for (let y = 4; y < h; y += 4) { ctx.moveTo(0, y * z + 0.5); ctx.lineTo(w * z, y * z + 0.5); }
-      ctx.stroke();
-      ctx.globalAlpha = 1;
+  const onionFrame = $derived(onion && frameIndex > 0 ? frames[frameIndex - 1] : null);
+  const onionPixels = $derived.by(() => {
+    // Only a change in the selected, size-checked bytes should invalidate the ghost.
+    void studio.rev;
+    return onionFrame ? session.blob(onionFrame.cid, onionFrame.bytes) : undefined;
+  });
+  const onionImage = $derived.by(() => {
+    if (!onionPixels) return null;
+    try { return decodePix(onionPixels); }
+    catch { return null; } // An invalid neighbour is reported on its own thumbnail.
+  });
+  $effect(() => {
+    if (!canvasEl || !onionFrame || onionPixels) return;
+    const { cid, bytes } = onionFrame;
+    if (cid.startsWith("draft:")) return; // A working reference can only resolve in this session.
+    // A peer notice can make an unavailable neighbour eligible again before a document
+    // reread completes. Track availability independently of the unchanged missing pixels.
+    const state = blobStateOf(cid, bytes);
+    if (state === "idle" || state === "queued") {
+      untrack(() => session.want(cid, bytes, 1));
     }
-    ctx.fillStyle = accent;
+  });
+  $effect(() => {
+    const ctx = onionEl?.getContext("2d");
+    const img = onionImage;
+    if (!ctx || !img) return;
+    const rgba = pixToRgba(img, resolve);
+    // The previous frame is composited over the current one. Its paper stays transparent.
+    for (let i = 0; i < img.pixels.length; i++) if (img.pixels[i] === 0) rgba[i * 4 + 3] = 0;
+    ctx.putImageData(new ImageData(rgba, img.w, img.h), 0, 0);
+  });
+
+  function drawGrid(ctx: CanvasRenderingContext2D, w: number, h: number, z: number, accent: string) {
+    ctx.clearRect(0, 0, w * z, h * z);
+    ctx.lineWidth = 1;
+    // The cell grid needs at least three screen pixels per cell to read; the 4th-cell grid always.
+    if (z >= 3) {
+      ctx.strokeStyle = "#000000";
+      ctx.globalAlpha = 0.1;
+      ctx.beginPath();
+      for (let x = 1; x < w; x++) { ctx.moveTo(x * z + 0.5, 0); ctx.lineTo(x * z + 0.5, h * z); }
+      for (let y = 1; y < h; y++) { ctx.moveTo(0, y * z + 0.5); ctx.lineTo(w * z, y * z + 0.5); }
+      ctx.stroke();
+    }
+    ctx.strokeStyle = accent;
+    ctx.globalAlpha = 0.3;
+    ctx.beginPath();
+    for (let x = 4; x < w; x += 4) { ctx.moveTo(x * z + 0.5, 0); ctx.lineTo(x * z + 0.5, h * z); }
+    for (let y = 4; y < h; y += 4) { ctx.moveTo(0, y * z + 0.5); ctx.lineTo(w * z, y * z + 0.5); }
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+
+  function drawOverlay(ctx: CanvasRenderingContext2D) {
+    const w = artWidth, h = artHeight, z = zoom;
+    ctx.clearRect(0, 0, w * z, h * z);
+    ctx.fillStyle = guideAccent;
     ctx.globalAlpha = 0.55;
     for (const [x, y] of previewCells) if (x >= 0 && y >= 0 && x < w && y < h) ctx.fillRect(x * z, y * z, z, z);
     ctx.globalAlpha = 1;
     if (hover && canEdit && (tool === "pen" || tool === "eraser" || tool === "shape")) {
-      ctx.strokeStyle = accent;
+      ctx.strokeStyle = guideAccent;
       ctx.lineWidth = 1;
       for (const [x, y] of mirrored(brushCells(hover[0], hover[1], tool === "shape" ? 1 : brush), w, h, mirror)) {
         if (x >= 0 && y >= 0 && x < w && y < h) ctx.strokeRect(x * z + 0.5, y * z + 0.5, z - 1, z - 1);
       }
     } else if (hover && canEdit && tool === "stamp") {
       const bm = STAMPS[stampIdx].bm;
-      ctx.strokeStyle = accent;
+      ctx.strokeStyle = guideAccent;
       ctx.strokeRect((hover[0] - (bm.w >> 1)) * z + 0.5, (hover[1] - (bm.h >> 1)) * z + 0.5, bm.w * z, bm.h * z);
     }
   }
 
   $effect(() => {
-    void paintRev; void onion; void adaptOn; void roleLut; void layerVisible; void frameIndex; void studio.rev; void zoom;
-    drawFrame();
+    const ctx = canvasEl?.getContext("2d");
+    if (!ctx) return;
+    // Zoom only changes the CSS size of the art. Session notices can replace the raster
+    // through the effect below; unrelated network and save updates need no bitmap work.
+    void paintRev; void raster; void layerVisible; void activeRoles;
+    const draw = requestAnimationFrame(() => drawFrame(ctx));
+    return () => cancelAnimationFrame(draw);
   });
   $effect(() => {
-    void grid; void hover; void previewCells; void brush; void mirror; void tool; void stampIdx; void canEdit; void zoom;
-    drawOverlay();
+    const ctx = gridEl?.getContext("2d");
+    if (ctx) drawGrid(ctx, artWidth, artHeight, zoom, guideAccent);
   });
   $effect(() => {
-    void adaptOn;
-    refreshRoles();
+    const ctx = overlayEl?.getContext("2d");
+    if (!ctx) return;
+    void hover; void previewCells; void brush; void mirror; void tool; void stampIdx; void canEdit;
+    void artWidth; void artHeight; void zoom; void guideAccent;
+    // A burst may edit many pixels but only its final guide needs to reach this display frame.
+    const draw = requestAnimationFrame(() => drawOverlay(ctx));
+    return () => cancelAnimationFrame(draw);
   });
   $effect(() => {
     // A new object, or a frame list that no longer holds the open frame: open the first frame.
@@ -715,7 +746,7 @@
     if (rasterRef === "unsaved" && raster && rec && sameBytes(session.blob(rec.cid, rec.bytes), raster.encode())) { rasterRef = wanted; return; }
     if (unsaved || (rec && session.blob(rec.cid, rec.bytes))) { loadRaster(); return; }
     // The current reference has no valid bytes here: a stale raster must not stand in for it.
-    if (raster) { raster = null; rasterRef = ""; undo.clear(); paintRev++; }
+    if (raster) { raster = null; rasterRef = ""; clearHistory(); paintRev++; }
     if (rec) session.want(rec.cid, rec.bytes, 0);
   });
   $effect(() => {
@@ -725,9 +756,7 @@
     untrack(() => { if (id) session.watchRecovery(id); });
   });
 
-  /// What a thumbnail's colours depend on besides its own bytes. A new object only when the
-  /// adaptive palette is switched or the theme's role colours are re-read.
-  const thumbPalette = $derived({ adaptOn, roleLut });
+  const thumbPalette = $derived(activeRoles);
   /// Held bytes for one timeline record, re-read with the session (a blob arriving, an eviction).
   function heldOf(cid: string, bytes: number): Uint8Array | undefined { void studio.rev; return session.blob(cid, bytes); }
 
@@ -1314,7 +1343,12 @@
 
   onMount(() => {
     const t = setInterval(() => { tick++; }, 1000);
-    return () => clearInterval(t);
+    refreshRoles();
+    // Presets and server/user accents are set on the root. Refresh the grid and adaptive
+    // colours on theme changes, keeping computed-style reads off the pointer path.
+    const theme = new window.MutationObserver(refreshRoles);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-preset", "style"] });
+    return () => { clearInterval(t); theme.disconnect(); };
   });
   onDestroy(() => { heldScopePanelLive = false; removeCloseHandler(); removeSaveHandler(); auditionRequest++; audioActions?.stop(); commit(); claimActions?.release(); claimActions?.cancelAsk(); });
 
@@ -1742,17 +1776,21 @@
         <button type="button" class="st-tool" class:on={onion} title="onion skin [o]" onclick={() => (onion = !onion)}><svg viewBox="0 0 16 16"><rect x="2" y="2" width="8" height="8" rx="1"></rect><rect x="6" y="6" width="8" height="8" rx="1"></rect></svg><span class="k">o</span></button>
         <button type="button" class="st-tool" class:on={grid} title="gridlines [#]" onclick={() => (grid = !grid)}><svg viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="1"></rect><path d="M6 2v12M10 2v12M2 6h12M2 10h12"></path></svg><span class="k">#</span></button>
         <span class="grow"></span>
-        <button type="button" class="st-tool" title="undo [ctrl+z]" disabled={!canEdit || !undo.canUndo} onclick={doUndo}><svg viewBox="0 0 16 16"><path d="M6 4L3 7l3 3"></path><path d="M3 7h6.5a3.5 3.5 0 010 7H7"></path></svg></button>
-        <button type="button" class="st-tool" title="redo [ctrl+shift+z]" disabled={!canEdit || !undo.canRedo} onclick={doRedo}><svg viewBox="0 0 16 16"><path d="M10 4l3 3-3 3"></path><path d="M13 7H6.5a3.5 3.5 0 000 7H9"></path></svg></button>
+        <button type="button" class="st-tool" title="undo [ctrl+z]" disabled={!canEdit || !canUndo} onclick={doUndo}><svg viewBox="0 0 16 16"><path d="M6 4L3 7l3 3"></path><path d="M3 7h6.5a3.5 3.5 0 010 7H7"></path></svg></button>
+        <button type="button" class="st-tool" title="redo [ctrl+shift+z]" disabled={!canEdit || !canRedo} onclick={doRedo}><svg viewBox="0 0 16 16"><path d="M10 4l3 3-3 3"></path><path d="M13 7H6.5a3.5 3.5 0 000 7H9"></path></svg></button>
       </div>
 
       <div class="st-canvas-card">
         <div class="st-canvas-scroll">
-        <div class="st-canvas-wrap" class:locked={!canEdit} style="width: {fitCanvas ? '100%' : `${(raster?.w ?? FLIPNOTE_W) * zoom}px`}; aspect-ratio: {raster?.w ?? FLIPNOTE_W} / {raster?.h ?? FLIPNOTE_H}" onwheel={(e) => { if (e.ctrlKey) { e.preventDefault(); setZoom(zoom + (e.deltaY < 0 ? 1 : -1)); } }}>
-          <canvas bind:this={canvasEl} class="st-canvas"></canvas>
+        <div class="st-canvas-wrap" class:locked={!canEdit} style="width: {fitCanvas ? '100%' : `${artWidth * zoom}px`}; aspect-ratio: {artWidth} / {artHeight}" onwheel={(e) => { if (e.ctrlKey) { e.preventDefault(); setZoom(zoom + (e.deltaY < 0 ? 1 : -1)); } }}>
+          <canvas bind:this={canvasEl} class="st-canvas" width={artWidth} height={artHeight}></canvas>
+          {#if onionImage}<canvas bind:this={onionEl} class="st-onion" aria-hidden="true" width={onionImage.w} height={onionImage.h}></canvas>{/if}
+          {#if grid}<canvas bind:this={gridEl} class="st-grid" aria-hidden="true" width={artWidth * zoom} height={artHeight * zoom}></canvas>{/if}
           <canvas
             bind:this={overlayEl}
             class="st-overlay"
+            width={artWidth * zoom}
+            height={artHeight * zoom}
             onpointerdown={onDown}
             onpointermove={onMove}
             onpointerup={onUp}
@@ -1771,12 +1809,14 @@
           {:else if pendingHere}
             <div class="st-veil soft"><span class="micro">{pendingHere.status === "uncertain" ? "This frame's save is not confirmed yet." : pendingHere.status === "blocked" ? "This frame is not saved yet." : "Saving this frame…"}</span></div>
           {/if}
-          <span class="st-readout left">{hover ? `${hover[0]},${hover[1]}` : ""}{#if tool === "shape"} · {shape}{/if}</span>
-          <span class="st-readout right">layer · {LAYER_NAMES[layer]}{#if dirty} · unsaved{:else if rasterRef === "unsaved"} · saving{/if}</span>
         </div>
         </div>
         <div class="st-canvas-foot">
-          <span class="grow"></span>
+          <!-- Keep labels outside the pointer surface, including in a narrow Fit view. -->
+          <div class="st-readouts">
+            <span class="st-readout left">{hover ? `${hover[0]},${hover[1]}` : ""}{#if tool === "shape"} · {shape}{/if}</span>
+            <span class="st-readout right">layer · {LAYER_NAMES[layer]}{#if dirty} · unsaved{:else if rasterRef === "unsaved"} · saving{/if}</span>
+          </div>
           <span class="st-zoom">
             <button type="button" class="st-tile txt" title="Fit the whole frame" class:on={fitCanvas} onclick={() => fitCanvas = true}>Fit</button>
             <button type="button" class="st-tile txt" title="zoom out [-]" disabled={!fitCanvas && zoom <= ZOOM_MIN} onclick={() => setZoom(zoom - 1)}>-</button>
@@ -2136,8 +2176,12 @@
   .st-banner.st-save .micro.wrap { margin: 0; }
 
   /* Editor row */
-  .st-row { flex: 1; min-height: 0; display: flex; gap: 10px; padding: 6px 0; }
-  .st-tools { display: flex; flex-direction: column; gap: 4px; flex: none; }
+  /* Save notices can also consume the remaining height. Allow the whole
+     editor to scroll before its drawing surface or tool buttons collapse. */
+  .studio:has(> .st-row) { overflow-y: auto; overflow-x: hidden; }
+  .st-row { container: flipnote / size; flex: 1; min-height: 232px; display: flex; gap: 10px; padding: 6px 0; }
+  .st-tools { display: flex; flex-direction: column; gap: 4px; flex: none; overflow-y: auto; }
+  .st-tools .st-tool { flex-shrink: 0; }
   .st-tool { width: 32px; height: 32px; border: 1px solid var(--border-soft); border-radius: var(--r); background: var(--bg-elev); color: var(--muted); display: flex; align-items: center; justify-content: center; position: relative; padding: 0; }
   .st-tool.on { background: var(--accent-dim); border-color: var(--accent); color: var(--accent-hi); }
   .st-tool:disabled { opacity: 0.4; }
@@ -2155,15 +2199,19 @@
   .st-zoom { display: inline-flex; align-items: center; gap: 6px; }
   .st-zoom .st-tile.txt { width: 26px; padding: 0; font-size: 0.8rem; }
   .st-canvas-wrap.locked { cursor: default; }
-  .st-canvas, .st-overlay { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+  .st-canvas, .st-onion, .st-grid, .st-overlay { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
   .st-canvas { position: relative; display: block; }
+  .st-grid, .st-onion { pointer-events: none; }
+  .st-onion { opacity: 0.3; }
   .st-overlay { touch-action: none; }
   .st-veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; background: color-mix(in oklab, var(--bg-0) 72%, transparent); color: var(--text); font-size: 0.84rem; line-height: 1.4; text-align: center; }
   .st-veil.soft { justify-content: flex-end; padding-bottom: 28px; background: transparent; }
   .st-veil-acts, .st-card-acts { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
-  .st-readout { position: absolute; bottom: 6px; font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); background: color-mix(in oklab, var(--bg-0) 70%, transparent); padding: 2px 5px; border-radius: 3px; line-height: 1.3; }
-  .st-readout.left { left: 8px; } .st-readout.right { right: 8px; color: var(--accent-hi); }
-  .st-canvas-foot { display: flex; align-items: center; gap: 10px; }
+  .st-canvas-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+  .st-readouts { flex: 1 1 180px; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .st-readout { display: block; padding: 0; border: none; background: transparent; font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); line-height: 1.3; }
+  .st-readout.right { color: var(--accent-hi); text-align: right; }
+  .st-zoom { margin-left: auto; }
 
   /* Inspector */
   .st-inspector { flex: 0 0 260px; min-width: 240px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; }
@@ -2191,6 +2239,22 @@
   .st-well .micro { position: absolute; left: 0; right: 0; top: 100%; font-size: 0.5rem; letter-spacing: 0.04em; text-align: center; }
   .st-wells { margin-bottom: 8px; }
   .st-wells.grays { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  /* Use the available editor size, including split views and short windows. */
+  @container flipnote (max-width: 570px) or (max-height: 410px) {
+    .st-tools { display: grid; grid-template-columns: repeat(2, 26px); gap: 3px; align-content: start; }
+    .st-tools .st-tool { width: 26px; height: 26px; }
+    .st-tools .st-sep, .st-tools .grow { display: none; }
+  }
+  @container flipnote (max-width: 570px) {
+    .st-canvas-card { padding: 6px; }
+    .st-canvas-scroll { scrollbar-gutter: auto; }
+    .st-inspector { flex-basis: 37%; min-width: 144px; }
+    .st-itabs { display: grid; grid-template-columns: 1fr 1fr; }
+    .st-ibody { padding-inline: 6px; }
+    .st-ibody .micro { white-space: normal; overflow-wrap: anywhere; }
+    .st-ibody .st-layer .pick { flex-wrap: wrap; gap: 4px; }
+    .st-wells { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
   .st-theme-colors { font-size: .72rem; color: var(--muted); }
   .st-theme-colors summary { cursor: pointer; margin: 3px 0 7px; }
   .st-theme-colors label { display: flex; align-items: center; gap: 6px; }
