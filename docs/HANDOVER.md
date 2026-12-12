@@ -66,6 +66,12 @@ clock. In a score with a fresh sound rack, the first pitched note adds the
 Triangle instrument. Reopening a flattened PIX frame selects its base layer
 so saved pixels can be erased.
 
+Score placement reuses a 25 × 256 occupancy grid for the shown surface.
+Each move or copy builds a temporary grid, reserves successful destinations
+and leaves the original model intact. Phrase previews project only the visible
+page. The existing layer translation, release checks and native admission
+still govern writes.
+
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and
 Studio objects have their own transfer and storage checks. In the Studio Score

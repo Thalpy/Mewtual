@@ -1201,6 +1201,38 @@ test("the right part of a note's last cell is the resize handle and the rest of 
   } finally { doc.elementFromPoint = original; await ui.done(); }
 });
 
+test("hover and clipped phrase previews leave stable cell diagnostics alone", async () => {
+  const m = model();
+  m.cells["1:1"] = { k: "n", p: PATCH_ID, len: 3 };
+  m.cells["10:5"] = { k: "n", p: PATCH_ID, len: 2 };
+  let reads = 0;
+  const first = slot<ScoreCell>(m.cells["1:1"]);
+  Object.defineProperty(m.cellSlots, "1:1", { enumerable: true, get() { reads++; return first; } });
+  const ui = surface(m, { selection: { selected: "10:5", picked: ["1:1", "10:5"] } });
+  const pointer = (type: string, target: EventTarget) => {
+    target.dispatchEvent(new w.PointerEvent(type, { bubbles: true, cancelable: true, pointerId: 1, button: 0 }));
+    flushSync();
+  };
+  const original = document.elementFromPoint;
+  try {
+    const mounted = reads;
+    assert.ok(mounted > 0);
+    pointer("pointerover", ui.cell("9:5"));
+    assert.ok(ui.cell("9:5").classList.contains("target"));
+    assert.ok(!ui.cell("10:5").classList.contains("target"));
+    pointer("pointerdown", ui.cell("10:5"));
+    document.elementFromPoint = () => ui.cell("8:5");
+    pointer("pointermove", window);
+    // The first note would span -1..1. Its visible tail still previews the rejected drop.
+    for (const key of ["0:1", "1:1", "8:5", "9:5"]) assert.ok(ui.cell(key).classList.contains("bad"), key);
+    assert.ok(ui.cell("3:1").classList.contains("lifting"));
+    assert.equal(reads, mounted);
+    pointer("pointerup", window);
+    assert.deepEqual(ui.ops, []);
+    assert.ok(!ui.cell("3:1").classList.contains("lifting"));
+  } finally { document.elementFromPoint = original; await ui.done(); }
+});
+
 test("shift+click and a shift+drag marquee build a phrase; it moves, nudges and clears as one gesture", async () => {
   const m = model(); m.steps = 16; m.cells["2:5"] = { k: "n", p: PATCH_ID, len: 2 }; m.cells["4:7"] = { k: "n", p: PATCH_ID, len: 2 }; m.cells["3:0"] = { k: "d", pad: 3 }; m.cells["12:9"] = { k: "n", p: PATCH_ID, len: 1 };
   const ui = surface(m);
