@@ -18,6 +18,9 @@ mod founder_archive;
 const REOPEN_DELAY: Duration = Duration::from_secs(1);
 const DEPENDENCY_TIMEOUT: Duration = Duration::from_secs(2);
 const DEPENDENCIES_PER_FRAME: usize = 4;
+// In addition to the single in-flight recovery. Each authenticated child
+// keeps App's original buffer charge, carrier observation and row selection.
+const QUEUED_CHILDREN: usize = 2;
 const FOUNDER_CAPTURE_RETRY_DELAY: Duration = Duration::from_millis(25);
 const FOUNDER_CAPTURE_ATTEMPTS: usize = 8;
 const FOUNDER_RECEIVE_RETRY_MS: u64 = 2_000;
@@ -552,13 +555,7 @@ pub(super) async fn run<R: tauri::Runtime>(
     let mut receiver = initial;
     loop {
         let state = app.state::<AppState>();
-        let next = if let Some(ingress) = receiver.as_mut() {
-            tokio::select! {
-                biased;
-                _ = scope.cancelled() => break,
-                event = ingress.next() => event,
-            }
-        } else {
+        let Some(mut ingress) = receiver.take() else {
             tokio::select! {
                 biased;
                 _ = scope.cancelled() => break,
@@ -567,40 +564,22 @@ pub(super) async fn run<R: tauri::Runtime>(
             receiver = open(&state, source).await;
             continue;
         };
-        match next {
-            Some(NativeChatMemberGossipEvent::Frame(frame)) => {
-                let action = tokio::select! {
-                    biased;
-                    _ = scope.cancelled() => break,
-                    action = receive(app, &state, source, frame) => action,
-                };
-                if let Some((action, live_create)) = action {
-                    source
-                        .notify_chat_change(app, &state, Some(action), live_create)
-                        .await;
-                }
-            }
-            Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
-                if let Some(publisher) = publisher {
-                    source.note_history_loss(publisher);
-                }
-                #[cfg(test)]
-                eprintln!(
-                    "chat live receiver row {:p} needs recovery (publisher {publisher:?})",
-                    Arc::as_ptr(local),
-                );
-            }
-            None => {
-                receiver = None;
-                let retired = local
-                    .received
-                    .try_lock()
-                    .ok()
-                    .and_then(|mut slot| slot.take());
-                drop(retired);
-                source.notify_received(app, &state, None).await;
-            }
+        // Both futures belong to this exact attachment. A closed subscription
+        // drops its queue and pending exchange before the next open. Neither
+        // a detached task nor a row permit survives a dependency network wait.
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => break,
+            _ = run_attachment(app, &state, source, &mut ingress) => {}
         }
+        drop(ingress);
+        let retired = local
+            .received
+            .try_lock()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        drop(retired);
+        source.notify_received(app, &state, None).await;
     }
     let retired = local
         .received
@@ -610,35 +589,121 @@ pub(super) async fn run<R: tauri::Runtime>(
     drop(retired);
 }
 
-async fn receive<R: tauri::Runtime>(
+struct WaitingChild {
+    original: Arc<NativeTextJoinedReceivedOriginal>,
+    publisher: catcoms_rt::PeerId,
+}
+
+/// One consumer preserves the existing per-row dependency exchange limit.
+/// A slow carrier must never make ingress wait for a queue position.
+async fn run_attachment<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     source: &Arc<Source>,
+    ingress: &mut NativeTextJoinedMemberReceiver,
+) {
+    let intake = |send: tokio::sync::mpsc::Sender<Box<WaitingChild>>| async move {
+        while let Some(event) = ingress.next().await {
+            let frame = match event {
+                NativeChatMemberGossipEvent::Frame(frame) => frame,
+                NativeChatMemberGossipEvent::RecoveryNeeded(publisher) => {
+                    if let Some(peer) = publisher {
+                        source.note_history_loss(peer);
+                    }
+                    continue;
+                }
+            };
+            let Some((_, publisher, _)) = frame.current_data() else {
+                continue;
+            };
+            let Some((original, status)) = receive(state, source, frame, publisher).await else {
+                continue;
+            };
+            if matches!(
+                status,
+                JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(_))
+            ) {
+                // Only keep the paid original. Missing IDs can change while
+                // waiting and are recomputed under the checked row on dequeue.
+                if let Ok(permit) = send.try_reserve() {
+                    permit.send(Box::new(WaitingChild {
+                        original,
+                        publisher,
+                    }));
+                } else {
+                    source.note_history_loss(publisher);
+                }
+            } else {
+                notify_live(app, state, source, &original, status).await;
+            }
+        }
+    };
+    drive_attachment(intake, |child| async move {
+        let WaitingChild {
+            original,
+            publisher,
+        } = child;
+        match repair_child(app, state, source, &original).await {
+            None
+            | Some(JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(_))) => {
+                source.note_history_loss(publisher);
+            }
+            Some(status) => notify_live(app, state, source, &original, status).await,
+        }
+    })
+    .await;
+}
+
+/// Keep the queue scoped to the subscription. The sender reserves a slot
+/// before boxing a child, so even a flood cannot allocate a waiting list.
+async fn drive_attachment<T, I: Future<Output = ()>, R: Future<Output = ()>>(
+    intake: impl FnOnce(tokio::sync::mpsc::Sender<Box<T>>) -> I,
+    mut repair: impl FnMut(T) -> R,
+) {
+    let (send, mut pending) = tokio::sync::mpsc::channel(QUEUED_CHILDREN);
+    let intake = intake(send);
+    let repair = async {
+        while let Some(child) = pending.recv().await {
+            repair(*child).await;
+        }
+    };
+    tokio::select! {
+        _ = intake => {}
+        _ = repair => {}
+    }
+}
+
+async fn receive(
+    state: &AppState,
+    source: &Arc<Source>,
     frame: NativeChatMemberFrame,
-) -> Option<(ActionId, bool)> {
-    #[cfg(test)]
-    let incoming = frame.current_data().map(|(_, origin, _)| origin);
+    publisher: catcoms_rt::PeerId,
+) -> Option<(Arc<NativeTextJoinedReceivedOriginal>, JoinedApply)> {
     if !prepare_ledger(state, source).await {
         #[cfg(test)]
         eprintln!(
-            "chat live receiver row {:p} could not prepare ledger for {incoming:?}",
+            "chat live receiver row {:p} could not prepare ledger for {publisher:?}",
             Arc::as_ptr(source.member_work())
         );
+        source.note_history_loss(publisher);
         return None;
     }
     let channel = source.channel();
-    let Some((original, status)) = with_row(state, source, move |selected, row, local, scope| {
+    let admission = with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         #[cfg(test)]
         let open_started = SystemClock.monotonic_ms();
         let opened = selected.open_member_frame(&row, channel, &frame, &scope);
-        #[cfg(test)]
-        if let Err(error) = &opened {
-            eprintln!(
-                "chat live receiver row {local:p} refused frame from {incoming:?}: {error:?}"
-            );
-        }
-        let original = opened.ok()?;
+        let original = match opened {
+            Ok(original) => original,
+            Err(error) => {
+                #[cfg(test)]
+                eprintln!(
+                    "chat live receiver row {local:p} refused frame from {publisher:?}: {error:?}"
+                );
+                return Some(Err(error));
+            }
+        };
         #[cfg(test)]
         {
             let elapsed = SystemClock.monotonic_ms().saturating_sub(open_started);
@@ -649,31 +714,66 @@ async fn receive<R: tauri::Runtime>(
                 );
             }
         }
-        let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true)?;
-        Some((original, status))
+        let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true);
+        Some(Ok((original, status)))
     })
-    .await
-    else {
-        return None;
+    .await;
+    let (original, status) = match admission {
+        // A local capture miss may lose a valid frame. This only reorders
+        // independently authorized history work. An authentication failure
+        // below never nominates a publisher or allocates a queue entry.
+        None | Some(Err(V2MemberSaveRefusal::Busy)) => {
+            source.note_history_loss(publisher);
+            return None;
+        }
+        Some(Err(_)) => return None,
+        Some(Ok((original, status))) => (original, status?),
     };
     let original = Arc::new(original);
     let status = retry_after_rollover(state, source, &original, status).await?;
+    Some((original, status))
+}
+
+async fn repair_child<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: &Arc<Source>,
+    original: &Arc<NativeTextJoinedReceivedOriginal>,
+) -> Option<JoinedApply> {
+    // Re-stage before any fetch. Another live frame may have supplied all
+    // missing parents or rotated the ledger. App rechecks the original lease.
+    match apply_and_archive(state, source, original.clone()).await? {
+        JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(missing)) => {
+            recover_dependencies(app, state, source, original, missing).await;
+            apply_and_archive(state, source, original.clone()).await
+        }
+        status => Some(status),
+    }
+}
+
+async fn notify_live<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: &Arc<Source>,
+    original: &NativeTextJoinedReceivedOriginal,
+    status: JoinedApply,
+) {
     let target = original.projection_target_data();
     let id = original.action_id_data();
-    let status = match status {
-        JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(missing)) => {
-            recover_dependencies(app, state, source, &original, missing).await;
-            apply_and_archive(state, source, original).await?
-        }
-        status => status,
-    };
     let selected = matches!(
         status,
         JoinedApply::Ordinary(V2OrdinaryReceiveStatus::Retained(ActionState::Valid))
     );
-    status
-        .invalidation(target)
-        .map(|target| (target, live_create_notice(id, target, selected)))
+    if let Some(target) = status.invalidation(target) {
+        source
+            .notify_chat_change(
+                app,
+                state,
+                Some(target),
+                live_create_notice(id, target, selected),
+            )
+            .await;
+    }
 }
 
 /// Only a Create projects onto its own action ID. Edits, deletions and joins name
@@ -764,6 +864,14 @@ async fn prepare_ledger(state: &AppState, source: &Arc<Source>) -> bool {
     let channel = source.channel();
     with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
+        // A busy fast-path lock can mean the other lane just prepared or
+        // updated this ledger. Never discard its current causal evidence.
+        if slot
+            .as_ref()
+            .is_some_and(|ledger| ledger.is_current_cached())
+        {
+            return Some(());
+        }
         *slot = None;
         let ledger = selected.prepare_member_ledger(&row, channel, scope).ok()?;
         *slot = Some(Box::new(ledger));
@@ -914,7 +1022,11 @@ fn apply_original(
     scope: &RequestCancellation,
     may_rotate: bool,
 ) -> Option<JoinedApply> {
-    let ledger = slot.as_deref_mut()?;
+    // The other lane may have begun an archive-backed rotation after
+    // prepare_ledger. Keep the paid child through one checked reprepare.
+    let Some(ledger) = slot.as_deref_mut() else {
+        return may_rotate.then_some(JoinedApply::RetryAfterRollover);
+    };
     let action = original.action_id_data();
     let target = original.projection_target_data();
     let newly_reserved = local.reserve_archive_change(action, target)?;
@@ -999,6 +1111,35 @@ async fn with_row<T: Send + 'static>(
 #[cfg(test)]
 mod live_alert_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stalled_dependency_allows_ingress_and_retires_with_its_bounded_queue() {
+        let started = tokio::sync::Notify::new();
+        let child = Arc::new(());
+        let first = child.clone();
+        let queued = child.clone();
+        let ready = &started;
+        drive_attachment(
+            |send| async move {
+                send.try_send(Box::new(first)).unwrap();
+                ready.notified().await;
+                for _ in 0..QUEUED_CHILDREN {
+                    send.try_send(Box::new(queued.clone())).unwrap();
+                }
+                assert!(send.try_reserve().is_err());
+                // Independent intake can finish while the first exchange
+                // is still pending and all waiting slots are occupied.
+                assert_eq!(Arc::strong_count(&queued), QUEUED_CHILDREN + 3);
+            },
+            |held| async move {
+                ready.notify_one();
+                std::future::pending::<()>().await;
+                drop(held);
+            },
+        )
+        .await;
+        assert_eq!(Arc::strong_count(&child), 1);
+    }
 
     #[test]
     fn only_a_selected_live_create_can_request_a_sound() {

@@ -29,7 +29,8 @@ const REVIEW_CHECK_TIP_MS: u64 = 30_000;
 const APPROVAL_COMPLETIONS: usize = 64;
 const INVENTORY_ADMISSION_MS: u64 = 15_000;
 const REPLAY_MS: u64 = 15_000;
-const MAX_ARCHIVE_SWEEP_PAGES: u16 = 256;
+const MAX_ARCHIVE_SWEEP_PAGES: usize =
+    catcoms_app::store::NativeTextJoinedArchivedActions::MAX_INVENTORY_PAGES;
 const MAX_ARCHIVE_CONTINUATION_FAILURES: u8 = 3;
 const INITIAL_PAGE_RETRY_LIMIT: u8 = 3;
 const MAX_ARCHIVE_ANCESTORS: usize = 8;
@@ -560,7 +561,7 @@ struct PeerSweep {
     next_entry: usize,
     deferred: bool,
     pages: u8,
-    total_pages: u16,
+    total_pages: u32,
     continuation_failures: u8,
     initial_page_failures: u8,
     exact_retry: bool,
@@ -1594,7 +1595,7 @@ async fn scan_inventory(
         sweep.rescan_after(RETRY_MS);
         return None;
     }
-    if sweep.archive && sweep.total_pages == MAX_ARCHIVE_SWEEP_PAGES {
+    if sweep.archive && sweep.total_pages as usize >= MAX_ARCHIVE_SWEEP_PAGES {
         sweep.rescan_after(if sweep.deferred { RETRY_MS } else { RESCAN_MS });
         return None;
     }

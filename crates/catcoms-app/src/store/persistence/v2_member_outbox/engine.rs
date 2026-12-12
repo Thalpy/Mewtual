@@ -82,7 +82,10 @@ pub(in crate::store) struct MemberOutboxQuota {
     pub(in crate::store) max_live_objects: u64,
 }
 pub(in crate::store) const MEMBER_OUTBOX_DEFAULT_QUOTA: MemberOutboxQuota = MemberOutboxQuota {
-    max_pending: 256,
+    // Pending is a durable ordinal range, never an in-memory batch. At
+    // 512 the conservative checkpoint reserve alone costs 128 MiB. Keep
+    // the independent live byte/object checks and the eight-item read cap.
+    max_pending: 512,
     max_live_bytes: 256 * 1024 * 1024,
     max_live_objects: 1 << 20,
 };

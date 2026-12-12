@@ -11,6 +11,7 @@ import { persistenceWarning, sendAndRefresh, sendOutcome } from "./message-send.
 import { closeContinuityAcknowledgement, NativeVaultLockCoordinator } from "./window-close.ts";
 import { VideoReviewQueue } from "./video-review.ts";
 import { createNativeTextDriver } from "./native-text-driver.ts";
+import { readNativeReceivedIndex } from "./native-text-history.ts";
 import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { PendingSendRetry } from "./pending-send-retry.ts";
 import { decodeNativeMembershipNotice, decodeRestoredChatSession } from "./native-text-session.ts";
@@ -47,10 +48,10 @@ function productionRetryUpdate(){
 export function pendingManagerBackend(initial:unknown){return{sealed:JSON.stringify(sanitizeUiContinuity(initial)),nativeWrites:Promise.resolve(),nativeLocked:false,nativeGeneration:1};}
 /** Shared test fixture for real App save queue, hydration, decisions and submit/retry. */
 export function pendingManagerApp(initial: unknown, backend=pendingManagerBackend(initial)) {
-  const dependencies = { initial, backend, SvelteSet, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
+  const dependencies = { initial, backend, SvelteSet, readNativeReceivedIndex, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
     MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
   return new Function("NativeComposer","earlierCreatePending",...Object.keys(dependencies), `
-    const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {};
+    const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {}, nativeSaveIssues = {};
     let nativeRetiringTokens = new SvelteSet();
     let nativeWritingToken = null, nativeQueueSeal = null, nativeChatPane;
 
@@ -80,7 +81,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     const nativeReceivedReads = new Map();
     let nativeReceivedPump = null;
     let nativeArchive = null, nativeArchiveRevision = 0, nativeArchiveFirstPage = false, nativeArchiveReading = false, nativeArchiveReadChanges = null;
-    let nativeArchivePages = [], nativeArchiveCalls = [];
+    let nativeArchivePages = [], nativeArchiveCalls = [], nativeCapacityPending = null;
     let nativeReviewedPages = [], nativeReviewedCalls = [];
     const untrack = read => read();
     let nativeRemovedContexts = {}, membersOpen = false, nativeRosterWanted = false, leaveConfirm = null;

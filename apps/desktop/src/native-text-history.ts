@@ -415,36 +415,51 @@ export async function readNativeOwnMessage(
   return { scanning: true, item: null };
 }
 
-/** Fetch one bounded page, resolving each body under its own native guard. */
+/** The short contention retry applies only to this exact local refusal. */
 export function isNativeHistoryBusy(failure: unknown): boolean {
   return (failure instanceof Error ? failure.message : failure) === "Chat history is busy. Try again.";
 }
 
-export async function readNativeReceivedArchive(
+/** Read the checked inventory without taking ownership of any message bodies. */
+export async function readNativeReceivedIndex(
   invoke: NativeInvoke,
   target: NativeHistoryTarget,
   current: () => boolean,
   after: string | null,
-  onVerified?: (id: string, item: NativeReceived | null) => void,
-): Promise<{ available: boolean; ids: string[]; more: boolean; items: NativeReceived[]; covered: string[]; incomplete: boolean; blocked: boolean } | null> {
+): Promise<{ available: boolean; atCapacity?: boolean; ids: string[]; more: boolean } | null> {
   if (!current()) return null;
   const address = { server: target.server, channel: target.channel, expectedContext: target.context };
   const raw = await invoke("get_message_page", { ...address, archiveAfter: after, limit: 8 });
   if (!current()) return null;
   const root = object(raw);
-  fields(root, ["backend", "scope", "available", "ids", "more"]);
+  const atCapacity = root.atCapacity === true;
+  fields(root, ["backend", "scope", "available", "ids", "more", ...(atCapacity ? ["atCapacity"] : [])]);
   if (root.backend !== "text-v2" || root.scope !== "received-archive-index"
     || typeof root.available !== "boolean" || typeof root.more !== "boolean"
     || !Array.isArray(root.ids) || root.ids.length > 8
-    || (!root.available && root.ids.length > 0) || (root.more && root.ids.length !== 8)) return fail();
+    || (!root.available && (atCapacity || root.ids.length > 0)) || (root.more && root.ids.length !== 8)) return fail();
   const ids = root.ids.map(hex);
   let previous = after;
   for (const id of ids) {
     if (previous !== null && previous >= id) return fail();
     previous = id;
   }
-  const bodies = await readNativeArchiveBodies(invoke, address, ids, current, onVerified);
-  return bodies && { available: root.available, ids, more: root.more, ...bodies };
+  return { available: root.available, ids, more: root.more, ...(atCapacity ? { atCapacity } : {}) };
+}
+
+/** Fetch one bounded page, resolving each body under its own native guard. */
+export async function readNativeReceivedArchive(
+  invoke: NativeInvoke,
+  target: NativeHistoryTarget,
+  current: () => boolean,
+  after: string | null,
+  onVerified?: (id: string, item: NativeReceived | null) => void,
+) {
+  const index = await readNativeReceivedIndex(invoke, target, current, after);
+  if (!index || !current()) return null;
+  const address = { server: target.server, channel: target.channel, expectedContext: target.context };
+  const bodies = await readNativeArchiveBodies(invoke, address, index.ids, current, onVerified);
+  return bodies && { ...index, ...bodies };
 }
 
 // The cursor is the exact 219-byte sealed frame returned by native.

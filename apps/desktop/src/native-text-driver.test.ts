@@ -1,17 +1,50 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createNativeTextDriver, type NativeReviewSettings } from "./native-text-driver.ts";
+import { createNativeTextDriver, type NativeReviewSettings, type NativeSaveIssue } from "./native-text-driver.ts";
 import type { NativeTextIntents } from "./native-text-intents.ts";
 const settings={displayName:"Catte",serverName:"  ",advertise:"",relay:"",rendezvous:"",isDm:false};
 function fixture(){
+  const issues: [string, NativeSaveIssue | null][] = [];
   let intents:NativeTextIntents={},sealed:NativeTextIntents={},draws=0,current=true,fail=false;
   const calls:{command:string,args:Record<string,unknown>,sealed:NativeTextIntents}[]=[];
   let reply:(command:string,args:Record<string,unknown>)=>Promise<unknown>=async(_command,args)=>({backend:"text-v2",server:1,context:args.requestId,channel:"9",is_dm:false});
   const driver=createNativeTextDriver({read:()=>intents,replace:next=>{intents=next;},seal:async()=>{if(fail)throw new Error("disk failure");sealed=structuredClone(intents);},current:()=>current,
+    saveIssue: (token, issue) => issues.push([token, issue]),
     token:()=> (++draws).toString(16).padStart(64,"0"),invoke:async(command,args)=>{calls.push({command,args:structuredClone(args),sealed:structuredClone(sealed)});return reply(command,args);}});
   return {driver,calls,state:()=>({intents,sealed,draws}),fail:(yes:boolean)=>{fail=yes;},current:(yes:boolean)=>{current=yes;},answer:(fn:typeof reply)=>{reply=fn;},
-    reopen:()=>{intents=structuredClone(sealed);current=true;}};
+    issues, reopen:()=>{intents=structuredClone(sealed);current=true;}};
 }
+test("local refusals follow the exact sealed token through retry and clear on success", async () => {
+  const f = fixture();
+  const send = () => f.driver.send(1, "9", "02".repeat(32), "offline");
+  for (const [error, expected] of [
+    ["The local outbox has reached a storage or queue limit.", "capacity"],
+    [new Error("The local chat store is unavailable."), "unavailable"],
+    ["Chat is busy. Retry with the same message.", "busy"],
+    ["unexpected reply with private data", null],
+  ] as const) {
+    f.answer(async () => { throw error; });
+    await assert.rejects(send());
+    assert.deepEqual(f.issues.at(-1), [f.calls[0].args.retryToken, expected]);
+    assert.deepEqual(f.state().sealed, f.calls[0].sealed);
+    assert.equal(f.state().draws, 1);
+  }
+  f.answer(async (_, args) => ({ backend: "text-v2", retry_token: args.retryToken,
+    disposition: "saved-local", message_id: "a".repeat(64), ordinal: "1" }));
+  await send();
+  assert.deepEqual(f.issues.at(-1), [f.calls[0].args.retryToken, null]);
+  assert.deepEqual(f.state().sealed, {});
+});
+
+test("a delayed quota refusal cannot update a retired session", async () => {
+  const f = fixture();
+  f.answer(async () => {
+    f.current(false);
+    throw new Error("The local outbox has reached a storage or queue limit.");
+  });
+  await assert.rejects(f.driver.send(1, "9", "02".repeat(32), "old session"));
+  assert.deepEqual(f.issues, []);
+});
 test("native founder resolves name before sealing and dispatches those exact settings",async()=>{
   const f=fixture();const created=await f.driver.found(settings);assert.equal(created?.server.name,"Catte");
   assert.equal(f.calls[0].args.serverName,"Catte");

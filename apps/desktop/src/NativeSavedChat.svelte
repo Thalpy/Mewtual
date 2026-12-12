@@ -19,7 +19,7 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, documentVisible = true }: {
+  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true }: {
     profileFor?: (own: boolean, admission?: string, signer?: string) => ServerProfile | undefined;
     layers?: Snippet<[ServerProfile | undefined]>;
     frameFor?: (profile:ServerProfile | undefined, own:boolean, arriving:boolean) => {bubble:string; motion:MessageFrameMotion; style:string};
@@ -34,6 +34,7 @@
     earlier?: boolean; ownStart?: string; ownEnd?: string; readEarlier?: (background?: boolean) => void; retryFailed?: () => void;
     documentVisible?: boolean;
     diagnostic?: string; pending?: string[];
+    saveIssues?: Record<string, import("./native-text-driver").NativeSaveIssue>;
     inboxJump?: string | null;
     composerBusy?: boolean;
     saveFailed?: boolean;
@@ -41,7 +42,7 @@
     readOwn?: (action: string) => void;
     mutate?: (action: string, revision: string, text: string | null) => void;
     archive?: { items: NativeReceived[]; note: string | null; loading: boolean; more: boolean;
-      after?: string | null; reviewedAfter?: string | null; retry?: boolean } | null;
+      after?: string | null; reviewedAfter?: string | null; retry?: boolean; atCapacity?: boolean } | null;
     readArchive?: (append: boolean) => void;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
@@ -107,6 +108,8 @@
   // local preview. A Busy response or an unfinished scan carries no such fact.
   $effect(() => { if (visibleEchoes.length !== echoes.length) echoes = visibleEchoes; });
   const otherPending = $derived(pending.filter(token => !visibleEchoes.some(echo => echo.token === token)).length);
+  // Only pending tokens in this exact conversation can explain a delayed save.
+  const issues = $derived(pending.map(token => saveIssues[token]));
   const echoActions = $derived(new Set(visibleEchoes.map(echo => echo.action)));
   const replyCounts = $derived(signedReplyCounts(roster, incoming));
   const otherAdmissions = $derived(currentOtherAdmissions(roster));
@@ -478,7 +481,11 @@
       <li class="message-window-edge"><button onclick={resume}>Retry loading messages</button></li>
     {/if}
   </ul>
+  {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages and edits may be missing.</small>{/if}
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>
+  {:else if issues.includes("capacity")}<small role="status">The local outbox has reached a storage or queue limit. Your changes are queued for retry.</small>
+  {:else if issues.includes("unavailable")}<small role="status">The local chat store is unavailable. Your changes are queued for retry.</small>
+  {:else if issues.includes("busy")}<small class="muted" role="status">Chat is busy. Retrying automatically.</small>
   {:else if otherPending}<small class="muted" role="status">{otherPending === 1 ? "One message change awaiting confirmation" : `${otherPending} message changes awaiting confirmation`}</small>{/if}
   {#if replyTo && reply}
     <div class="native-reply" role="status">

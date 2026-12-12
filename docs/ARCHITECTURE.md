@@ -31,6 +31,22 @@ delivery. Disk operations and UI events never run inside the swarm poll loop.
 Chat and workspace services share the resulting authenticated connections.
 Their original membership and operation checks still apply to every service.
 
+On creation, a founder may configure one named TCP relay. The
+[native transport](communication-recovery/CHAT-V2-NATIVE-TCP-LIFETIME.md)
+limits DNS to that destination. Member introductions, Join and restart
+routes retain their existing address policies.
+
+## V2 chat worker ownership
+
+Each installed row has one worker claim per authenticated UI generation.
+If startup runs out of UI metadata credit, the claim owns a cancellable retry.
+Recapture checks the original vault, generation and row. A joined receiver
+owns an ingress loop and one serial dependency resolver per attachment.
+The resolver can hold two queued originals in addition to the active one.
+The two loops share the row's FIFO for local work and recheck the ledger
+after rotation. Closing the attachment cancels pending exchanges and drops
+the queue. The [message flow](MESSAGE-FLOW.md) describes scheduling and recovery.
+
 ## Native workspace scheduling
 
 A native workspace uses the selected V2 group's existing device, MLS state and mesh connection.
@@ -79,8 +95,8 @@ sweeps keep their own limits.
 The indexed default switch and larger quotas remain future work.
 [Storage draft](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md).
 
-The disabled Chat V2 joined source can discover missed IDs one bounded page
- at a time on an approved member's existing native connection. Discovery uses
+The native Chat V2 joined source can discover missed IDs one bounded page
+at a time on an approved member's existing native connection. Discovery uses
 the peer's selected outbox and leaves fetching and admission to the existing
 exact-original path. The native recovery worker rotates through approved
 members, stages verified originals separately from the hot ledger, and

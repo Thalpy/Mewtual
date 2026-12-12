@@ -9067,7 +9067,7 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let history = AdmissionBarrier::new();
     *joiner_state.native_text.join_startup_edge.lock().unwrap() = Some(startup.clone());
     let original = join("127.0.0.1", "Member");
-    let join_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
+    let mut join_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
     let initial_response = tokio::time::timeout(Duration::from_secs(30), async {
         let release = async {
             SystemClock.sleep(Duration::from_millis(100)).await;
@@ -9126,7 +9126,43 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     timeout(Duration::from_secs(5), history.arrived.notified())
         .await
         .expect("first history read holds the original metadata slot");
+    // Exercise the other startup order in the delete variant. Leave just
+    // enough credit for the installed Source, with none for its provider.
+    // Unlock must be able to return while this exact row waits. The normal
+    // Join startup below must share that claim and the receiver must attach
+    // once we release the credits and the paused history read.
+    let receiver_ready = block_delete_archive.then(AdmissionBarrier::new);
+    if let Some(ready) = &receiver_ready {
+        *joiner_state
+            .native_text
+            .join_history_receive_edge
+            .lock()
+            .unwrap() = Some(ready.clone());
+        let target = joiner_state.native_text.ui_state.original_target().unwrap();
+        let mut held = Vec::new();
+        while let Ok(payment) = joiner_state.native_text.ui_budget.prepare() {
+            held.push(payment);
+        }
+        drop(held.pop().unwrap());
+        timeout(
+            Duration::from_secs(5),
+            connected::start_current(joiner.handle(), &joiner_state, generation, &target),
+        )
+        .await
+        .expect("provider budget pressure must not block startup");
+        assert!(joiner_state.native_text.ui_budget.prepare().is_err());
+        drop(held);
+    }
     startup.release.notify_one();
+    if receiver_ready.is_some() {
+        // Finish duplicate startup before taking the table below. Waiting
+        // for the probe while another start holds the UI commit would
+        // invert the order of those locks.
+        timeout(Duration::from_secs(5), &mut join_task)
+            .await
+            .expect("duplicate Join startup shares the existing worker claim")
+            .unwrap();
+    }
     timeout(
         Duration::from_secs(5),
         joiner_state.native_text.join_startup_busy.notified(),
@@ -9171,10 +9207,17 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         found_value(first_history.await.unwrap())["items"],
         serde_json::json!([])
     );
-    timeout(Duration::from_secs(15), join_task)
-        .await
-        .expect("the original Join starts its workers after history drains")
-        .unwrap();
+    if let Some(ready) = receiver_ready {
+        timeout(Duration::from_secs(10), ready.arrived.notified())
+            .await
+            .expect("the receiver resumed on the same installed row");
+        ready.release.notify_one();
+    } else {
+        timeout(Duration::from_secs(15), join_task)
+            .await
+            .expect("the original Join starts its workers after history drains")
+            .unwrap();
+    }
     let state = joiner.state::<AppState>();
     let instance = state
         .servers

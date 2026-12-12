@@ -43,6 +43,10 @@ impl SaveJob {
     }
 }
 pub(super) const BUSY: &str = "Chat is busy. Retry with the same message.";
+// Exact, non-sensitive refusals recognized by native-text-driver.ts. These
+// describe local admission only. Saving does not require a peer connection.
+const PRESSURE: &str = "The local outbox has reached a storage or queue limit.";
+const UNAVAILABLE: &str = "The local chat store is unavailable.";
 const STALE: &str = "The chat session changed. Retry with the same message.";
 const TEXT_LIMIT: usize = 8 * 1024;
 
@@ -507,6 +511,8 @@ async fn prepare(
 fn refusal(reason: V2MemberSaveRefusal) -> String {
     match reason {
         V2MemberSaveRefusal::Busy => BUSY.into(),
+        V2MemberSaveRefusal::Pressure => PRESSURE.into(),
+        V2MemberSaveRefusal::Unavailable => UNAVAILABLE.into(),
         V2MemberSaveRefusal::Conflict => {
             "This retry belongs to a different message request.".into()
         }
@@ -756,6 +762,20 @@ const _: () = assert!(
 mod tests {
     use super::*;
     use std::sync::{atomic::AtomicUsize, Weak};
+
+    #[test]
+    fn local_save_refusals_distinguish_contention_capacity_and_unavailable_store() {
+        use V2MemberSaveRefusal::*;
+        assert_eq!(refusal(Busy), BUSY);
+        assert_eq!(
+            refusal(Pressure),
+            "The local outbox has reached a storage or queue limit."
+        );
+        assert_eq!(refusal(Unavailable), "The local chat store is unavailable.");
+        for other in [ReceiveCapacity, Failed, Incomplete, Stale] {
+            assert_ne!(refusal(other), PRESSURE);
+        }
+    }
 
     pub(super) struct PaymentNotice {
         payment: Weak<Payment>,

@@ -291,6 +291,18 @@ pub struct NativeTextJoinedMemberProjection {
 pub struct NativeTextJoinedArchivedActions(pub(in crate::store) SharedHistoryActionPage);
 
 impl NativeTextJoinedArchivedActions {
+    /// Finite sweep bound for both requesters, derived from the supported
+    /// archive size. Ordinary inventory filters after paging raw records.
+    pub const MAX_INVENTORY_PAGES: usize =
+        crate::store::persistence::v2_shared_history::MAX_SHARED_HISTORY_RECORDS
+            .div_ceil(catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE);
+
+    /// A positive observation refers to the checked inventory snapshot.
+    /// Absence is no promise that another variable-sized append will fit.
+    pub fn at_capacity(&self) -> bool {
+        self.0.at_capacity
+    }
+
     pub fn actions(&self) -> &[ActionId] {
         &self.0.actions
     }

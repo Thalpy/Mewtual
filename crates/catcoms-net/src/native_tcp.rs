@@ -2,14 +2,17 @@
 //! authentication. The checked Root owner must supply its original paid tail.
 //!
 //! Legacy constructors keep their existing TCP/QUIC/WebSocket behavior. This
-//! constructor deliberately uses TCP/Noise/yamux: Quinn's endpoint driver is
-//! spawned outside Swarm's Executor and cannot be covered by this observation.
+//! constructor uses TCP/Noise/yamux with optional DNS for one configured
+//! relay. Quinn's endpoint driver runs outside Swarm's Executor and cannot
+//! be covered by this observation.
 use super::*;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use tokio::sync::Notify;
+
+mod configured;
 
 const CLOSED: usize = 1 << (usize::BITS - 1);
 const MAX_TASKS: usize = 1024;
@@ -234,8 +237,8 @@ impl NativeTcpPreparation {
         NativeTcpDrain(self.executor.state.clone())
     }
 
-    /// Build direct TCP/Noise/yamux plus the member-relay client. QUIC,
-    /// WebSocket and DNS are deliberately absent from this initial constructor.
+    /// Build direct TCP/Noise/yamux plus the member-relay client. Ordinary
+    /// bootstraps cannot enable name resolution or WebSocket dialing.
     /// Mapper cleanup is best effort and public-address-only; this observation
     /// promises neither mapper task drainage nor immediate router lease removal.
     pub fn build(
@@ -244,7 +247,7 @@ impl NativeTcpPreparation {
         listen: &[Multiaddr],
         dial: &[Multiaddr],
     ) -> Result<(MeshService, libp2p::PeerId, Vec<Multiaddr>), NetError> {
-        self.build_original(key, listen, dial, false)
+        self.build_original(key, listen, dial, false, None)
     }
 
     /// Product opt-in to public-address mapper helpers. Ordinary library/test
@@ -255,7 +258,23 @@ impl NativeTcpPreparation {
         listen: &[Multiaddr],
         dial: &[Multiaddr],
     ) -> Result<(MeshService, libp2p::PeerId, Vec<Multiaddr>), NetError> {
-        self.build_original(key, listen, dial, true)
+        self.build_original(key, listen, dial, true, None)
+    }
+
+    /// Founder-only product configuration, including the existing mapper
+    /// opt-in. Only the operator's single explicit relay may use DNS.
+    /// Do not call this with an invite, peer record or discovered endpoint.
+    pub fn build_with_configured_relay(
+        &mut self,
+        key: libp2p::identity::Keypair,
+        listen: &[Multiaddr],
+        relay: &str,
+    ) -> Result<(MeshService, libp2p::PeerId, Vec<Multiaddr>), NetError> {
+        let Some(relay) = configured::parse_relay(relay) else {
+            return self.build_with_port_mapping(key, listen, &[]);
+        };
+        let named = crate::addr::addr_has_dns(&relay).then_some(&relay);
+        self.build_original(key, listen, std::slice::from_ref(&relay), true, named)
     }
 
     fn build_original(
@@ -264,6 +283,7 @@ impl NativeTcpPreparation {
         listen: &[Multiaddr],
         dial: &[Multiaddr],
         enable_port_mapping: bool,
+        configured_relay: Option<&Multiaddr>,
     ) -> Result<(MeshService, libp2p::PeerId, Vec<Multiaddr>), NetError> {
         if self.attempted {
             return Err(NetError::Build(
@@ -290,14 +310,7 @@ impl NativeTcpPreparation {
         let signer = key.clone();
         let mut swarm = SwarmBuilder::with_existing_identity(key)
             .with_tokio()
-            .with_other_transport(|key| {
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
-                    libp2p::tcp::tokio::Transport::new(libp2p::tcp::Config::default())
-                        .upgrade(Version::V1Lazy)
-                        .authenticate(noise::Config::new(key)?)
-                        .multiplex(yamux::Config::default()),
-                )
-            })
+            .with_other_transport(|key| configured::transport(key, configured_relay))
             .map_err(|e| NetError::Build(e.to_string()))?
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| NetError::Build(e.to_string()))?

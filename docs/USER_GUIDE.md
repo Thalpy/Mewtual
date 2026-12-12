@@ -8,6 +8,13 @@ This guide covers the **desktop app** (`apps/desktop`).
 
 The Chat V2 preview creates peer-to-peer groups. The founder approves membership changes. For chat, files and workspace edits, the founder is another peer. Two members with a direct connection can continue working together while the founder is offline. Dedicated server mode is unavailable in this preview.
 
+You can save messages offline. A local check mark confirms a save on this
+device. Peer confirmation requires contact with another member. If the
+outbox reaches its limit, keep the queued changes and reconnect so the app
+can retry them. A separate **Received history is full** warning means newer
+messages or edits may be missing on this device. Reconnecting alone cannot
+expand that archive.
+
 If Alice and Bob each join through the founder, both learn how to reach the founder. The preview does not automatically introduce Alice to Bob. If the founder closes the app before they establish another route, they lose contact with each other.
 
 The founder can open the Announcements board to everyone. If the board closes while you are typing, saving keeps your words as a private draft. An announcement shared during a network split can later appear as **Withdrawn from feed**. Members who received it earlier may still have its original text.

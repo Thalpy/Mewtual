@@ -50,6 +50,25 @@ passing the signed expiry retires its authority. Private, loopback and
 relay addresses cannot enter that cache. These mechanisms do not create a
 publicly reachable endpoint through a restrictive NAT.
 
+The local founder can explicitly name a relay during creation. The dialer
+matches that exact name, family, TCP port and peer ID before querying the
+configured resolver with an absolute name. Each resolved socket must pass
+the public-address filter. A DNS answer can redirect a connection attempt
+to another public host. Noise must still authenticate the configured peer.
+The resolver can observe the hostname, and the destination can observe the
+connection attempt. Join, learned contacts and referrals cannot supply new
+names to this dialer. Resolver cleanup is outside the key-task drain guarantee.
+
+Network changes and verified Discovery can bring forward a saved-route
+check. Each loop coalesces notifications behind a three-second floor after
+its initial pass. Dial and consent checks remain in force. Gossip loss hints
+only reorder checks for independently eligible history peers. A stalled
+dependency can occupy one exchange and two queued paid originals per joined
+receiver. Overflow can delay display until an authorized holder is reachable.
+At the received archive limit, unconfirmed changes can still prevent
+projection. The capacity notice reports a checked snapshot and cannot
+guarantee timely detection of every failed append.
+
 ## Joined chat publication and source retirement
 
 An admitted joined device can hold one paid outbound chat publication per
@@ -65,8 +84,11 @@ the sender must open an exact response bound to the holder's original live grant
 and connection. It compares the original signed bytes, including the signature,
 to the digest of the selected local revision. The admission counted is the
 authenticated holder's. The evidence means the holder could return that revision
-at that time. The sender's current row retains at most 64 revisions and 64 holders
-per revision in memory. An author-copy request deliberately reveals the queried
+at that time. The sender's current row actively tracks at most 64 revisions
+and 64 holders per revision. Its separate FIFO keeps up to 256 inactive
+holder observations in memory. Reuse requires the same channel, Create,
+revision and digest of the signed bytes. These observations carry no
+live grant and expire with the row. An author-copy request deliberately reveals the queried
 ActionId to that connected current peer even if it missed the message. It
 carries neither the original signature nor its digest. Both endpoints verify
 the exact Discovery grant, channel, live admission and original connection.
