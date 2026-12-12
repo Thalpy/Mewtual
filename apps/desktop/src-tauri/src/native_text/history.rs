@@ -627,6 +627,12 @@ struct Output {
     _payment: Arc<Payment>,
 }
 
+// Bound the inline response separately from the already reserved page bodies.
+const _: () = assert!(size_of::<Response>() <= NativeUiInvocationBudget::metadata_bytes());
+#[expect(
+    clippy::large_enum_variant,
+    reason = "avoid an allocation on each received history page"
+)]
 enum Response {
     Saved(Output),
     Received(ReceivedOutput),

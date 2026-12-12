@@ -9701,6 +9701,10 @@ async fn delete_file(
 /// This records metadata. It does **not** cause the file to be dropped, deleted or evicted at the
 /// deadline; no retention pass consumes it yet.
 #[tauri::command]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "keep the existing Tauri IPC argument names and shape"
+)]
 async fn set_file_expiry(
     state: State<'_, AppState>,
     server: u64,

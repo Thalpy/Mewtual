@@ -2400,6 +2400,10 @@ async fn resume_entry(
         #[cfg(test)]
         let blocking_started = SystemClock.monotonic_ms();
         let _permit = permit;
+        // The preparation owns the single metadata slot. Move it out of the
+        // closure's captures into a local *after* the permit so early returns
+        // also release the slot before waking the next row waiter.
+        let prepared = original;
         if SystemClock.monotonic_ms() >= work.deadline {
             #[cfg(test)]
             eprintln!(
@@ -2418,7 +2422,7 @@ async fn resume_entry(
         let action = work.action;
         #[cfg(test)]
         let advance_started = SystemClock.monotonic_ms();
-        let ready = original.advance_discovered_archive(replay, &scope, &mut OsCryptoRng);
+        let ready = prepared.advance_discovered_archive(replay, &scope, &mut OsCryptoRng);
         #[cfg(test)]
         let advance_ms = SystemClock.monotonic_ms().saturating_sub(advance_started);
         match ready {
@@ -2456,7 +2460,7 @@ async fn resume_entry(
         let deadline = work.deadline;
         #[cfg(test)]
         let selection_started = SystemClock.monotonic_ms();
-        let selected = original.select_discovered_archive_with_admission(
+        let selected = prepared.select_discovered_archive_with_admission(
             replay,
             &scope,
             &mut OsCryptoRng,
@@ -2489,10 +2493,10 @@ async fn resume_entry(
                 (admission == Some(true)).then_some(target),
             )),
         };
+        drop(prepared);
+        drop(_permit);
         #[cfg(test)]
         {
-            drop(_permit);
-            drop(original);
             eprintln!(
                 "chat history row {:p} selection of {action:?} at {checked_at} ms, turn {admission_started}, capture poll {capture_started:?}, captured {admitted_at}, dispatched {dispatched_at}, blocking start {blocking_started}, ancestry slice {advance_ms} ms, selection {} ms, admission {admission:?}, expired before admission {expired_before_admission}, result {:?}",
                 Arc::as_ptr(local),
@@ -3173,7 +3177,8 @@ mod tests {
         }));
         let (finish, capture_ready) = tokio::sync::oneshot::channel();
         let mut admission = std::pin::pin!(admit_replay_row(&clock, 550, &mut row_wait, async {
-            Ok(capture_ready.await.unwrap())
+            capture_ready.await.unwrap();
+            Ok(())
         }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(admission.as_mut().poll(&mut cx).is_pending());

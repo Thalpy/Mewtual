@@ -661,7 +661,6 @@ async fn a_departed_studio_requester_cancels_an_already_detached_workspace_turn(
     assert!(!original.completed());
     drop(turn);
     drop(source);
-    drop(state);
     desktop.close().await;
 }
 
@@ -1740,6 +1739,10 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     drop(release_stage);
     let following = timeout(LOCAL_SELECTION, following).await.unwrap().unwrap();
     let (prepared, row, channel, scope) = capture_joined_worker(&state, id, generation).await;
+    assert!(
+        !prepared.is_capture_busy_cached(),
+        "the history worker must release metadata before handing off the row"
+    );
     let covered = tauri::async_runtime::spawn_blocking(move || {
         let _following = following;
         prepared.selected_archive_target_data(&row, channel, action, &scope)
@@ -1749,7 +1752,6 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     .unwrap();
     assert_eq!(covered, Some(action));
     assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
-    drop(state);
     member.close().await;
     founder.close().await;
 }

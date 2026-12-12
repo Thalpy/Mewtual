@@ -186,7 +186,6 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         };
         let resolver = invoke.resolver;
         drop(invoke.message);
-        drop(state);
         spawn(Box::pin(async move {
             let _permit = permit;
             let state = app.state::<AppState>();
@@ -241,7 +240,6 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     };
     let resolver = invoke.resolver;
     drop(invoke.message);
-    drop(state);
     spawn(Box::pin(async move {
         let _permit = permit;
         let state = app.state::<AppState>();

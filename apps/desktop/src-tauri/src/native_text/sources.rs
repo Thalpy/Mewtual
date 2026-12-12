@@ -60,8 +60,7 @@ impl ReadyBundle {
             OsCryptoRng,
         >,
         authentication: NativeTextVaultAuthenticationCheck,
-        name: &str,
-        display_name: &str,
+        (name, display_name): (&str, &str),
         row_budget: &NativeUiInvocationBudget,
         instance: u64,
     ) -> Result<Self, String> {
