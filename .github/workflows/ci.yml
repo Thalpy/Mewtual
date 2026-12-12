@@ -89,6 +89,11 @@ jobs:
       - name: Test
         # Keep the full workspace result after collecting independent failure output.
         if: ${{ !cancelled() && (steps.mounted_restart.outcome == 'success' || steps.mounted_restart.outcome == 'failure') }}
+        env:
+          # Match the Chat V2 root workflow. Several mounted fixtures start
+          # multiple vaults and TCP peers each. Running one fixture per CPU
+          # can starve their socket and proof workers during a Welcome.
+          RUST_TEST_THREADS: 2
         # The user deferred only this known slow cost case until final Chat V2
         # acceptance. With no positive filter, every other workspace test still
         # executes. This intermediate gate is not final unfiltered acceptance.

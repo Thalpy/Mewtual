@@ -1,6 +1,6 @@
 # Mewtual; Handover
 
-## Native provider replacement and Linux CI
+## Native provider replacement and CI
 
 After a membership change the joined dependency worker drops the previous
 subscription, then queues on the original row for each local attach attempt.
@@ -9,12 +9,26 @@ so the first history read can own the row while startup observes contention.
 The three-vault regression checks the queued turn before holding up attachment
 at the original TCP capture mutex.
 
-Linux desktop CI now runs one native test fixture at a time, as in the full
-native workflow. Each fixture still runs its own concurrent workers. The
-desktop job uses test opt-level 1 with debug assertions and overflow checks,
+The root CI test step runs two fixtures at a time on both platforms, matching
+the dedicated Chat V2 root workflow. Linux desktop CI runs one native fixture
+at a time, as in the full native workflow. Each fixture still runs its own
+concurrent workers.
+
+The desktop job uses test opt-level 1 with debug assertions and overflow checks,
 following the [Linux scale comparison](communication-recovery/CHAT-FILES-VOICE-ACCEPTANCE.md).
 The focused native PR jobs retain their ordinary test profile. These settings
 affect neither the release build nor the fixtures' protocol deadlines.
+
+At `c31672d2`, [Linux desktop CI](https://github.com/Thalpy/Mewtual/actions/runs/48938938681/job/150519020243)
+passed 1,431 native tests, ignored five and failed only the
+[three-peer Voice V2 case](communication-recovery/VOICE-MULTIPEER-ADMISSION-NEXT.md).
+The same case failed on Windows in isolation. Two endpoints each completed
+one peer and the third completed neither. In the Windows run, the third
+endpoint's two 15-second windows expired around 16.6 and 32.5 seconds.
+The first pair started looking for another peer around 32.7 seconds.
+Local media adoption alone cannot safely stop retries of an Answer that may
+still be in transit. The [retirement requirements](communication-recovery/VOICE-NATIVE-RESULTS-NEXT.md#reviewed-operational-retirement-path-not-implemented)
+and the three-peer test remain in force.
 
 ## Combined Chat V2 integration
 
