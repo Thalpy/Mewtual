@@ -645,13 +645,35 @@ impl Source {
     }
 }
 
+enum ProviderAttachment {
+    Startup,
+    Replacement,
+}
+
 async fn attach_joined_dependency_provider(
     state: &AppState,
     source: &Arc<Source>,
+    phase: ProviderAttachment,
 ) -> Option<NativeTextJoinedDependencyProvider> {
     use NativeTextJoinedDependencyAttachRefusal as Attach;
     let mut scope = source.negative();
     loop {
+        // Initial startup must be able to observe a first history read holding
+        // the metadata slot. After a membership change the other row workers
+        // are already running. Join their FIFO instead of racing them for the
+        // single slot on every retry. Retirement cancels the queued turn.
+        let mut turn = match phase {
+            ProviderAttachment::Startup => None,
+            ProviderAttachment::Replacement => {
+                let permit = source.member_work.foreground(scope.clone());
+                #[cfg(test)]
+                let permit = super::tests::observe_queued_turn(
+                    permit,
+                    &state.native_text.join_dependency_reopen_pending,
+                );
+                Some(permit.await?)
+            }
+        };
         match source.try_capture_joined(state).await {
             Ok((original, row)) => {
                 if original.is_capture_busy_cached() {
@@ -660,7 +682,11 @@ async fn attach_joined_dependency_provider(
                     state.native_text.join_startup_busy.notify_one();
                 } else {
                     let original_source = source.clone();
+                    let local = turn.take();
                     match tauri::async_runtime::spawn_blocking(move || {
+                        // Cancellation of the waiter must not free the row
+                        // while the original local attachment is still running.
+                        let _local = local;
                         original
                             .attach_dependency_provider_checked(&row, original_source.negative())
                     })
@@ -693,6 +719,7 @@ async fn attach_joined_dependency_provider(
             Err(JoinedCaptureRefusal::Busy) => {}
             Err(JoinedCaptureRefusal::Stale) => return None,
         }
+        drop(turn);
         // Each failed attempt has returned all original guards and payment.
         tokio::select! {
             biased;
@@ -748,7 +775,9 @@ async fn start_dependencies<R: tauri::Runtime>(
     let Some(worker_group) = InstalledWorkers::claim(&source) else {
         return;
     };
-    let Some(provider) = attach_joined_dependency_provider(state, &source).await else {
+    let Some(provider) =
+        attach_joined_dependency_provider(state, &source, ProviderAttachment::Startup).await
+    else {
         return;
     };
     let receive = match state.native_text.ui_budget.prepare() {
@@ -1390,7 +1419,10 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let original = (source.generation, source.member_work.clone());
         let result = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            let result = prepared.apply_governing_response_with_removal(
+            // Applying the new membership can wake the replacement provider.
+            // Release the borrowed preparation before the row on every exit.
+            let selection = prepared;
+            let result = selection.apply_governing_response_with_removal(
                 &row,
                 &response,
                 &caller,
@@ -1417,7 +1449,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                     // asks for a fresh physical read while the same native
                     // row permit is still held, without queueing another turn.
                     if let Ok(position) =
-                        prepared.checked_governing_position_for_test(&row, &caller)
+                        selection.checked_governing_position_for_test(&row, &caller)
                     {
                         if position == selected {
                             let _ = request.answer.send(server_table::GoverningReadbackProof {
@@ -1848,24 +1880,14 @@ async fn capture_admitted_joined_request(
             .member_work
             .foreground_for_request(scope.clone(), waiting);
         #[cfg(test)]
-        let permit = async {
-            let mut permit = std::pin::pin!(permit);
-            std::future::poll_fn(|context| {
-                let result = std::future::Future::poll(permit.as_mut(), context);
-                if result.is_pending() {
-                    let probe = if probe_dependency {
-                        &state.native_text.join_dependency_pending
-                    } else {
-                        &state.native_text.join_governing_pending
-                    };
-                    if let Some(entered) = probe.lock().unwrap().take() {
-                        let _ = entered.send(());
-                    }
-                }
-                result
-            })
-            .await
-        };
+        let permit = super::tests::observe_queued_turn(
+            permit,
+            if probe_dependency {
+                &state.native_text.join_dependency_pending
+            } else {
+                &state.native_text.join_governing_pending
+            },
+        );
         let local = permit.await?;
         let prepared = tokio::select! {
             biased;
@@ -2032,7 +2054,10 @@ async fn serve_dependencies<R: tauri::Runtime>(
                 edge.wait_once().await;
             }
         }
-        let Some(current) = attach_joined_dependency_provider(&state, &source).await else {
+        let Some(current) =
+            attach_joined_dependency_provider(&state, &source, ProviderAttachment::Replacement)
+                .await
+        else {
             return;
         };
         provider = current;

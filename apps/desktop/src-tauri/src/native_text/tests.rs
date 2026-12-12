@@ -13,6 +13,24 @@ const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 type Queue = Arc<StdMutex<Vec<Task>>>;
 type Reply = oneshot::Receiver<tauri::ipc::InvokeResponse>;
 
+/// Signal only after the real permit future has registered a waiter.
+pub(super) async fn observe_queued_turn<F: Future>(
+    permit: F,
+    probe: &StdMutex<Option<oneshot::Sender<()>>>,
+) -> F::Output {
+    let mut permit = std::pin::pin!(permit);
+    std::future::poll_fn(|cx| {
+        let result = permit.as_mut().poll(cx);
+        if result.is_pending() {
+            if let Some(queued) = probe.lock().unwrap().take() {
+                let _ = queued.send(());
+            }
+        }
+        result
+    })
+    .await
+}
+
 pub(crate) struct AdmissionBarrier {
     armed: AtomicBool,
     arrived: Notify,
@@ -1853,6 +1871,41 @@ async fn command_after_busy_at(
     }
 }
 
+// A connected worker may hold the table at router admission. Only retry a
+// synchronous Busy with no scheduled work, and never across a generation.
+// Return the very first admitted worker unpolled so the test can close the vault.
+async fn unpolled_membership_request(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    request: &serde_json::Value,
+) -> (Reply, Task) {
+    let state = window.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(
+                state.ui_session_generation.load(Ordering::SeqCst),
+                generation
+            );
+            assert!(queue.lock().unwrap().is_empty());
+            let reply = invite_command(window, command, request.clone());
+            let pending = queue.lock().unwrap().pop();
+            if let Some(work) = pending {
+                assert!(queue.lock().unwrap().is_empty());
+                return (reply, work);
+            }
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("{command} returned success before scheduling");
+            };
+            assert_eq!(error.0.as_str(), Some(membership::BUSY));
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("capture the original unpolled {command} request"))
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn held_review_does_not_adopt_an_unlock_after_router_admission() {
     let root = tempfile::tempdir().unwrap();
@@ -1862,20 +1915,27 @@ async fn held_review_does_not_adopt_an_unlock_after_router_admission() {
     let found = found_request(&main, 17, "Review source");
     run(&queue).await;
     let found = found_value(found.await.unwrap());
-    let old = invite_command(
+    let (old, task) = unpolled_membership_request(
         &main,
+        &queue,
         "check_native_chat_removed_posts",
-        serde_json::json!({
+        &serde_json::json!({
             "server": found["server"], "expectedContext": found["context"],
             "expectedAdmission": "a1".repeat(32),
             "contact": "a2".repeat(catcoms_sync::V2_MEMBER_CONTACT_BYTES),
         }),
-    );
+    )
+    .await;
     // Actual router admission succeeded. Nothing in the worker has run yet.
-    let task = run(&queue);
-    let sent = native_send_request(&main, &found, 46, "Send while a device check is queued");
-    run(&queue).await;
-    found_value(sent.await.unwrap());
+    let sent = command_value_after_busy(
+        &main,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&found, 46, "Send while a device check is queued"),
+    )
+    .await;
+    assert_eq!(sent["disposition"], "saved-local");
     let state = app.state::<AppState>();
     let previous = state.ui_session_generation.load(Ordering::SeqCst);
     lock_session_outcome_inner(&state, None).await;
@@ -3062,28 +3122,8 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     };
     assert_eq!(busy.0.as_str(), Some(membership::BUSY));
     drop(table);
-    let original_generation = state.ui_session_generation.load(Ordering::SeqCst);
-    let (stale, worker) = timeout(Duration::from_secs(5), async {
-        loop {
-            assert_eq!(
-                state.ui_session_generation.load(Ordering::SeqCst),
-                original_generation
-            );
-            let reply = invite_command(&main, "get_native_chat_members", request.clone());
-            let pending = queue.lock().unwrap().pop();
-            if let Some(work) = pending {
-                assert!(queue.lock().unwrap().is_empty());
-                return (reply, work);
-            }
-            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
-                panic!("roster returned success before scheduling");
-            };
-            assert_eq!(error.0.as_str(), Some(membership::BUSY));
-            SystemClock.sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("capture the original unpolled roster request");
+    let (stale, worker) =
+        unpolled_membership_request(&main, &queue, "get_native_chat_members", &request).await;
     let _close = register_vault_close(&state).await.unwrap();
     worker.await;
     let tauri::ipc::InvokeResponse::Err(stale) = stale.await.unwrap() else {
@@ -4275,18 +4315,26 @@ async fn check_active_rejoin(
     .await;
     refused(rejected);
 
-    let post = native_send_request(&window, active, 191, "Saved by the replacement admission");
-    run(&queue).await;
-    let post = found_value(post.await.unwrap());
+    // Reconnection and the first archive pass also use the mounted row.
+    // Only Busy permits a bounded retry with the same context and token.
+    // The retired admission above still gets exactly one refused invocation.
+    let post = command_value_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(active, 191, "Saved by the replacement admission"),
+    )
+    .await;
     assert_eq!(post["disposition"], "saved-local");
-    let reply = native_send_request(
+    let reply = command_value_after_busy(
         founder,
-        founder_row,
-        192,
-        "Received by the replacement admission",
-    );
-    run(founder_queue).await;
-    let reply = found_value(reply.await.unwrap());
+        founder_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(founder_row, 192, "Received by the replacement admission"),
+    )
+    .await;
     assert_eq!(reply["disposition"], "saved-local");
     async fn wait_for_archive(
         window: &tauri::WebviewWindow<MockRuntime>,
@@ -7046,6 +7094,20 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     timeout(Duration::from_secs(5), reopen.arrived.notified())
         .await
         .expect("the old dependency provider retired after the selected Add");
+    // Hold the actual row across replacement. A polling capture that bypasses
+    // the FIFO could reach the TCP mutex but would never queue on this turn.
+    let work = joined_work(&member_state, member_id).await;
+    let scope = keep_session::current(&member_state, member_generation).unwrap();
+    let prior = timeout(Duration::from_secs(5), work.foreground(scope))
+        .await
+        .expect("the row was released before provider replacement")
+        .unwrap();
+    let (queued, pending) = oneshot::channel();
+    *member_state
+        .native_text
+        .join_dependency_reopen_pending
+        .lock()
+        .unwrap() = Some(queued);
     let (original, _, _, _) =
         capture_joined_worker(&member_state, member_id, member_generation).await;
     let (transport, release_transport) = BlockingIoBarrier::new();
@@ -7057,6 +7119,11 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         .await
         .expect("the original TCP transport capture mutex is held");
     reopen.release.notify_one();
+    timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("the replacement queued for the original row")
+        .unwrap();
+    drop(prior);
     timeout(
         Duration::from_secs(5),
         member_state

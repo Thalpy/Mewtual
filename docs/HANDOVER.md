@@ -1,5 +1,21 @@
 # Mewtual; Handover
 
+## Native provider replacement and Linux CI
+
+After a membership change the joined dependency worker drops the previous
+subscription, then queues on the original row for each local attach attempt.
+It releases the turn before retrying. Initial startup still probes directly
+so the first history read can own the row while startup observes contention.
+The three-vault regression checks the queued turn before holding up attachment
+at the original TCP capture mutex.
+
+Linux desktop CI now runs one native test fixture at a time, as in the full
+native workflow. Each fixture still runs its own concurrent workers. The
+desktop job uses test opt-level 1 with debug assertions and overflow checks,
+following the [Linux scale comparison](communication-recovery/CHAT-FILES-VOICE-ACCEPTANCE.md).
+The focused native PR jobs retain their ordinary test profile. These settings
+affect neither the release build nor the fixtures' protocol deadlines.
+
 ## Combined Chat V2 integration
 
 The combined branch includes the reviewed Alpha 23 follow-ups and uses the

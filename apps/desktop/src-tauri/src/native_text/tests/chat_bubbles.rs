@@ -1740,6 +1740,10 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     drop(release_stage);
     let following = timeout(LOCAL_SELECTION, following).await.unwrap().unwrap();
     let (prepared, row, channel, scope) = capture_joined_worker(&state, id, generation).await;
+    assert!(
+        !prepared.is_capture_busy_cached(),
+        "the history worker must release metadata before handing off the row"
+    );
     let covered = tauri::async_runtime::spawn_blocking(move || {
         let _following = following;
         prepared.selected_archive_target_data(&row, channel, action, &scope)

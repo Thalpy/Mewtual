@@ -152,6 +152,16 @@ jobs:
           libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
       - name: Run Linux desktop checks
         shell: bash
+        env:
+          # Match the full native lane's fixture isolation. Each test still
+          # runs its concurrent actors, real TCP peers and original deadlines.
+          RUST_TEST_THREADS: 1
+          # Use the Linux scale run's test profile for the signed catalogue
+          # and history proofs. Keep the checked arithmetic and debug assertions.
+          CARGO_PROFILE_TEST_OPT_LEVEL: 1
+          CARGO_PROFILE_TEST_DEBUG_ASSERTIONS: "true"
+          CARGO_PROFILE_TEST_OVERFLOW_CHECKS: "true"
+          CARGO_PROFILE_TEST_DEBUG: "line-tables-only"
         run: bash scripts/linux-container-test.sh desktop --install
       - name: Strict desktop Clippy
         run: >-
