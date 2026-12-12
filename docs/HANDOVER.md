@@ -3762,11 +3762,17 @@ What changed:
 - **Score layout**: the same header as the flipnote (save state, Save) and a right-hand
   Music/History inspector with a show/hide toggle.
 
+The December Flipnote rendering pass keeps the art canvas at the document's pixel dimensions and
+uses CSS for Fit and zoom. The cursor and art combine redraw requests on the display clock. The
+grid and size-checked onion skin have separate paint dependencies, so other Studio notifications
+and brush motion do not rebuild them. Coalesced input samples still update the raster immediately,
+including the pixels that pointer-up or navigation stages for saving.
+
 Known gaps and follow-ups: unconfirmed-preview drafts are still excluded from automatic handoff
 (reconciliation needs a design); restored queued work still waits for an explicit Save after
 unlock; a retry identity minted inside a checkpoint window is not journalled ahead of dispatch;
 the Index cold-reconstruction cache (P1-PERFORMANCE) and an echo-skip for our own Save's
-`studio-updated` were not attempted; the main canvas still repaints on every session revision;
+`studio-updated` were not attempted;
 the native epoch rejection of a retired request is still untyped (the frontend no longer sends it
 after a local refusal). No new regression covers `focusBlobs` eviction or the App checkpoint wiring.
 
