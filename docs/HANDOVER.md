@@ -33,6 +33,12 @@ bounded native pages verify the intervening ordinals and exact Create receipts.
 Long sparse searches yield between pages and pause while the window is hidden.
 The provisional row shows a single local check mark after the saved receipt.
 
+The follow-up shortens the first wait for a missing visible body or explicit
+page request from 160 ms to 16 ms. A pending delivery check keeps the longer
+delay. The timeline sorts on window changes and resolves reply quotes by
+action. Unchanged text and quotes can reuse the mounted row's rendering
+while the selected revision, delivery evidence and controls update.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange

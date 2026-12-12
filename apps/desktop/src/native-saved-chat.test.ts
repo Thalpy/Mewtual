@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { mount,unmount,flushSync,tick } from "svelte";
 import { fromStore, writable } from "svelte/store";
+import DOMPurify from "dompurify";
 import NativeSavedChat from "./NativeSavedChat.svelte";
 import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history.ts";
 const w=window as Window & typeof globalThis;
@@ -212,6 +213,47 @@ test("native conversation formats the selected body and opens links only on deli
   } finally { await unmount(app); target.remove(); }
 });
 
+test("receipt updates and archive arrivals only sanitize changed bodies and quotes", async t => {
+  const sanitized = t.mock.method(DOMPurify, "sanitize");
+  const target = document.createElement("div");
+  const parent = "a1".repeat(32), child = "a2".repeat(32);
+  const archived: NativeReceived = { action: parent, text: "Old copy", certainty: "proven" };
+  const live = writable<NativeReceived[]>([{ ...archived, text: "**New** ||hidden||" }, {
+    action: child, text: "@[Rowan]", certainty: "proven",
+    presentation: { signer: "a3".repeat(32), presented_ms: "2", reply_to: parent },
+  }]);
+  const received = fromStore(live), name = writable("Rowan"), mention = fromStore(name);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get received() { return received.current; }, get mentionName() { return mention.current; },
+    archive: { items: [archived], note: null, more: false, loading: false },
+    loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  try {
+    flushSync();
+    const quote = () => target.querySelector(".reply-quote")!.textContent!;
+    assert.match(quote(), /New.*Hidden text/);
+    assert.doesNotMatch(quote(), /Old copy|hidden/);
+    assert.ok(target.querySelector(".mention-me"));
+    const initial = sanitized.mock.callCount();
+    assert.ok(initial >= 3, "both messages and the concealed quote went through the real sanitizer");
+    live.update(items => items.map(item => ({ ...item, certainty: "provisional" })));
+    flushSync();
+    assert.equal(sanitized.mock.callCount(), initial);
+    assert.match(target.querySelector(".dtick")!.getAttribute("title")!, /provisional/);
+    live.update(items => [...items, { ...archived, action: "a4".repeat(32), text: "**Third**" }]);
+    flushSync();
+    assert.equal(sanitized.mock.callCount(), initial + 1);
+    live.update(items => items.map(item => item.action === parent ? { ...item, text: "Edited" } : item));
+    flushSync();
+    assert.match(quote(), /Edited/);
+    assert.equal(target.querySelector("[data-spoiler]"), null);
+    name.set("Different");
+    flushSync();
+    assert.equal(target.querySelector(".mention-me"), null, "mention highlighting still follows the local name");
+  } finally { await unmount(app); }
+});
+
 test("a founder without a received archive has a quiet chat and can inspect the result in debug", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   for (const debug of [false, true]) {
@@ -275,6 +317,48 @@ test("the native reply control selects and clears the displayed action", async (
   assert.deepEqual(selected, [action, null]);
   await unmount(app);
   target.remove();
+});
+
+test("missing visible bodies yield briefly between serial reads and back off on a failed read", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const rows: NativeOriginal[] = ["31", "32"].map((id, i) => ({
+    action: id.repeat(32), ordinal: String(i), signer: "33".repeat(32), channel: "1", presented_ms: String(i),
+    status: "submitted", body: { kind: "create", text: "Unselected original", reply_to: null },
+  }));
+  const store = writable<Record<string, NativeOwnMessage>>({}), own = fromStore(store);
+  const target = document.createElement("div"), reads: string[] = [];
+  let release!: () => void;
+  const first = new Promise<void>(resolve => { release = resolve; });
+  const app = mount(NativeSavedChat, { target, props: {
+    rows, get own() { return own.current; }, loading: false, loaded: true, failure: null, more: false, text: "", busy: false,
+    async readOwn(action) {
+      reads.push(action);
+      if (reads.length === 1) await first;
+      if (reads.length === 2) return; // no projection, as on Busy
+      store.update(old => ({ ...old, [action]: { scanning: false, item: { revision: action, text: "Selected", status: "submitted" } } }));
+    },
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const advance = async (ms: number) => { t.mock.timers.tick(ms); await tick(); await tick(); flushSync(); };
+  try {
+    flushSync();
+    await advance(15);
+    assert.equal(reads.length, 0);
+    await advance(1);
+    assert.deepEqual(reads, [rows[0].action]);
+    await advance(1000);
+    assert.equal(reads.length, 1, "never start a second read while the first one is pending");
+    release();
+    await advance(0);
+    await advance(16);
+    assert.deepEqual(reads, rows.map(row => row.action));
+    assert.doesNotMatch(target.textContent!, /Unselected/);
+    await advance(799);
+    assert.equal(reads.length, 2);
+    await advance(1);
+    assert.equal(reads[2], rows[1].action);
+    assert.equal(target.querySelectorAll(".own-message .text").length, 2);
+  } finally { release(); await unmount(app); }
 });
 
 test("visible revisions finish the native single-target scan before switching rows", async t => {
@@ -396,7 +480,7 @@ test("an upward scroll at the history edge loads the preceding window once per g
   assert.equal(reads, 0);
   list.dispatchEvent(new w.WheelEvent("wheel",{deltaY:-24,bubbles:true}));
   flushSync();
-  t.mock.timers.tick(160);
+  t.mock.timers.tick(16); // explicit navigation gets the same short yield as an empty visible row
   await Promise.resolve();
   flushSync();
   assert.equal(reads, 1);
@@ -648,7 +732,9 @@ test("a visible pending tick rechecks its native selection while keeping the mes
   assert.equal(target.querySelector(".text")?.textContent, "visible text");
   for (let i = 0; i < 4; i++) {
     if (i) { own.update(rows => ({[action]:{...rows[action],refreshPending:true}})); flushSync(); }
-    t.mock.timers.tick(160);
+    t.mock.timers.tick(159);
+    assert.equal(calls.length, i, "a readable pending tick keeps its background delay");
+    t.mock.timers.tick(1);
     for (let n=0; n<5; n++) await Promise.resolve();
     flushSync();
     assert.equal(calls.length,i+1);
