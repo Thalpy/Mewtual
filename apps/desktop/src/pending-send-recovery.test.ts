@@ -75,7 +75,7 @@ test("failed continuity hydration cannot replace the sealed pending identities w
   const studioDraft = JSON.stringify({ version: 1, scope: { server: 1, channel: "1" }, group: "a".repeat(64), records: [] });
   const initial = sanitizeUiContinuity({ pendingSends: { [intent.token]: intent }, drafts: { room: intent.text }, studioDraft });
   const app = new Function("initial", "sanitizeUiContinuity", "planLegacyReadMarkMigration", "console", "nativeComposer", `
-    let nativeUnsealedCreates = {}, nativeLocalLabels = {};
+    let nativeUnsealedCreates = {}, nativeLocalLabels = {}, nativeSaveIssues = { stale: "busy" };
     let locked = false, uiStateLoadGeneration = 7, uiStateHydrationAttempt = 0, uiStateReady = false, uiStateSaveTimer,uiSessionRetired=false;
     let uiStateSaveChain = Promise.resolve(), uiStateSaveFailed = false, uiStateFailureToast = 0;
     let pendingSends = structuredClone(initial.pendingSends), drafts = structuredClone(initial.drafts), uiContinuityVersion = 1;
@@ -102,7 +102,7 @@ test("failed continuity hydration cannot replace the sealed pending identities w
     return {
       load: () => loadUiContinuity(7), save: saveUiStateImmediately,
       allowLoad() { failLoad = false; },
-      state() { return { uiStateReady, pendingSends, drafts, writes, flushed, sealed, error }; }
+      state() { return { uiStateReady, pendingSends, drafts, writes, flushed, sealed, error, nativeSaveIssues }; }
     };
   `)(initial, sanitizeUiContinuity, planLegacyReadMarkMigration, { warn() {} }, new NativeComposer());
 
@@ -118,6 +118,7 @@ test("failed continuity hydration cannot replace the sealed pending identities w
   app.allowLoad();
   await app.load();
   assert.equal(app.state().uiStateReady, true);
+  assert.deepEqual(app.state().nativeSaveIssues, {});
   assert.equal(app.state().flushed, 1);
   assert.equal(await app.save(), true);
   assert.deepEqual(JSON.parse(app.state().sealed).pendingSends, initial.pendingSends);

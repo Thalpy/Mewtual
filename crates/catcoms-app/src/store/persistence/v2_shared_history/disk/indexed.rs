@@ -445,6 +445,12 @@ impl SharedHistoryDisk {
         Ok((file, head))
     }
 
+    /// Called under the final publication gate of an inventory scan.
+    pub(super) fn indexed_at_capacity(&self, key: &[u8; 32]) -> Result<bool, AppError> {
+        let (_, head) = self.indexed_head(key)?;
+        Ok(head.count >= self.quota.records as u64 || head.bytes >= self.quota.bytes as u64)
+    }
+
     fn indexed_layout(&self) -> Result<IndexedHistoryLayout, AppError> {
         Ok(self.indexed.as_ref().ok_or_else(refused)?.layout)
     }

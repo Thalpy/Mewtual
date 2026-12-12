@@ -739,11 +739,6 @@ impl<R: CryptoRngCore> NativeTextCreationJob<catcoms_net::MeshService, R> {
                 .ok_or(Error::Unavailable)?
                 .settings
                 .relay;
-            let dial = if relay.is_empty() {
-                Vec::new()
-            } else {
-                vec![relay.parse().map_err(|_| Error::Unavailable)?]
-            };
             if network.tcp.is_none() {
                 // Never reuse the runtime's debit for an overlapping old task
                 // allocation. Each attempt's fee follows its own metadata too.
@@ -787,11 +782,10 @@ impl<R: CryptoRngCore> NativeTextCreationJob<catcoms_net::MeshService, R> {
             #[cfg(test)]
             tests::transport_construction();
             network.transport_build = TransportBuild::Entered;
-            let built = network
-                .tcp
-                .as_mut()
-                .unwrap()
-                .build_with_port_mapping(key, &listen, &dial);
+            let tcp = network.tcp.as_mut().unwrap();
+            // This field is the local founder's frozen setting. Never
+            // extend this opt-in to a Join address or an introduced peer.
+            let built = tcp.build_with_configured_relay(key, &listen, relay);
             let (transport, actual, _) = match built {
                 Ok(returned) => {
                     network.transport_build = TransportBuild::Returned;

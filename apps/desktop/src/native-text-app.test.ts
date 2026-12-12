@@ -539,6 +539,95 @@ test("joining with an approved recovery preview starts history after the join re
   app.done();
 });
 
+test("only a checked available inventory can report archive capacity", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+  app.nativeArchivePages({ ...index, atCapacity: true });
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().atCapacity, true);
+  for (const invalid of [{ available: false, atCapacity: true }, { atCapacity: "true" }]) {
+    app.nativeArchivePages({ ...index, ...invalid });
+    await app.nativeArchiveRefresh();
+    assert.match(app.archive().note, /could not be loaded/);
+  }
+  app.nativeArchivePages(index);
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().atCapacity, undefined);
+  app.done();
+});
+
+test("an unsettled live change can reveal capacity after the last page without rereading bodies", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+  app.nativeArchivePages(index, { ...index, ids: [row.action], atCapacity: true });
+  await app.nativeArchiveRefresh();
+  const pending = new Error("A received change is waiting to be saved.");
+  app.nativeHistory(pending, pending);
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  await app.receiveNotice(notice);
+  await settle();
+  assert.equal(app.archive().atCapacity, true);
+  await app.receiveNotice(notice);
+  assert.equal(app.nativeArchiveCalls().length, 2);
+  assert.equal(app.archive().after, null);
+  app.done();
+});
+
+test("a live refusal during a page defers one capacity check and preserves the next cursor", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const ids = Array.from({ length: 8 }, (_, i) => i.toString(16).padStart(64, "0"));
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids, more: true };
+  const first = deferred<unknown>(), check = deferred<unknown>();
+  const body = { backend: "text-v2", scope: "received-archive", item: null };
+  app.nativeArchivePages(index, first.promise, ...ids.slice(1).map(() => body), check.promise,
+    { ...index, ids: [], more: false });
+  const page = app.nativeArchiveRefresh();
+  await settle();
+  const waiting = new Error("A received change is waiting to be saved.");
+  app.nativeHistory(waiting, waiting, waiting);
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  await app.receiveNotice(notice);
+  await app.receiveNotice(notice);
+  assert.equal(app.nativeArchiveCalls().length, 2);
+  first.resolve(body);
+  await page;
+  assert.equal(app.archive().loading, true);
+  assert.equal(app.archive().more, true);
+  assert.equal(app.nativeArchiveCalls().length, 10);
+  check.resolve(index);
+  await settle();
+  assert.equal(app.archive().loading, false);
+  await app.nativeArchiveRefresh(true);
+  assert.equal(app.nativeArchiveCalls()[10].archiveAfter, ids.at(-1));
+  await app.receiveNotice(notice);
+  assert.equal(app.nativeArchiveCalls().length, 11, "appending preserves the cooldown");
+  app.done();
+});
+
+test("a delayed capacity result cannot follow its conversation through lock", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+  const check = deferred<unknown>();
+  app.nativeArchivePages(index, check.promise);
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(new Error("A received change is waiting to be saved."));
+  await app.receiveNotice({ server: 7, channel: "9", context, action: row.action });
+  assert.equal(app.archive().loading, true);
+  app.retireFoundUiForReauth();
+  check.resolve({ ...index, atCapacity: true });
+  await settle();
+  assert.equal(app.archive(), null);
+  app.done();
+});
+
 test("real App reads saved received bodies and suppresses them after a live change", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();

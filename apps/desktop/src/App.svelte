@@ -222,9 +222,9 @@
   import { changeNativeLabel, type NativeLocalLabels, type NativeLabelField } from "./native-local-labels";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
   import { nativeTextJournalFull, type NativeReviewChoice, type NativeTextIntent, type NativeTextIntents, type NativeTextReviewIntent } from "./native-text-intents";
-  import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
+  import { createNativeTextDriver, type NativeReviewDisposition, type NativeSaveIssue } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
-  import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
+  import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReceivedIndex, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
   import { memberProfile, initialServerProfile, type MemberProfile, type ServerProfile } from "./native-server-profile.ts";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
@@ -448,7 +448,7 @@
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
-    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean;
+    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number;
   } | null>(null);
   let nativeArchiveRevision = 0;
   let nativeArchiveFirstPage = $state(false);
@@ -460,6 +460,7 @@
   let nativeInviteError = $state("");
   let nativeFailedDirection: "latest" | "forward" | "earlier" = "latest";
   let nativeArchiveReadChanges: Set<string> | null = null;
+  let nativeCapacityPending: (() => boolean) | null = null;
   let nativeCursor = $state<{start:string;next:string;end:string}|null>(null);
   let nativeHistoryLoading = $state(false);
   let nativeHistoryLoaded = $state(false);
@@ -3802,6 +3803,7 @@
   let nativeWritingToken = $state<string | null>(null);
   let nativeQueueSeal = $state<symbol | null>(null);
   let nativeUnsealedCreates = $state<Record<string, boolean>>({});
+  let nativeSaveIssues = $state<Record<string, NativeSaveIssue>>({});
   let recoveredSendDrafts = $state<PendingSends>({});
   // Holds submissions/result mutations while a user's explicit resolution crosses the vault barrier.
   let pendingSendResolution = $state<string | null>(null);
@@ -3990,6 +3992,7 @@
       if (Object.keys(nativeLocalLabels).length) servers = servers.map(applyNativeLabels);
       nativeComposer.clear();
       nativeUnsealedCreates = {};
+      nativeSaveIssues = {};
       drafts = next.drafts;
       readMarks = next.readMarks;
       statusCursors = next.statusCursors;
@@ -7670,6 +7673,7 @@
     nativeComposer.clear();
     nativeWritingToken = null; nativeQueueSeal = null; nativeRetiringTokens = new SvelteSet();
     nativeUnsealedCreates = {};
+    nativeSaveIssues = {};
     nativeRemovedContexts = {};
     chatBackend = null;
     nativeOriginals = [];nativeCursor=null;nativeHistoryLoading=false;nativeHistoryRevision++;
@@ -7700,7 +7704,12 @@
     return createNativeTextDriver({
       retiring: nativeRetiringTokens,
       read:()=>nativeTextIntents,
-      replace:next=>{if(!current())throw new Error("The chat session changed.");nativeTextIntents=next;uiContinuityVersion=4;},
+      replace: next => {
+        if (!current()) throw new Error("The chat session changed.");
+        for (const token of Object.keys(nativeSaveIssues)) if (!next[token]) delete nativeSaveIssues[token];
+        nativeTextIntents = next;
+        uiContinuityVersion = 4;
+      },
       seal:()=>queueUiStateSave(()=>{if(!current())throw new Error("The chat session changed.");return continuityJson();}),
       current,
       mayDispatch: intent => nativeIntentCanRetry(intent) && (intent.kind !== "review" || nativeReviewCurrent(intent.server, intent.channel, intent.expectedContext)),
@@ -7723,6 +7732,11 @@
         if (current()) nativeChatPane?.finishEcho(intent.token, action);
       },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
+      saveIssue: (token, issue) => {
+        if (!current()) return;
+        if (issue && nativeTextIntents[token]) nativeSaveIssues[token] = issue;
+        else delete nativeSaveIssues[token];
+      },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
       invoke:async(command,args)=>{
         if(command==="found_server")return(await invokeDebugged<unknown>("found_server",args)).value;
@@ -8170,6 +8184,8 @@
           catch (failure) {
             const message = failure instanceof Error ? failure.message : failure;
             busy = message === "Chat history is busy. Try again.";
+            if (message === "A received change is waiting to be saved." && work.current()
+              && nativeReceivedReads.get(action) === work) void recheckNativeCapacity(work.current);
           }
         }
         if (nativeReceivedReads.get(action) !== work) continue;
@@ -8184,6 +8200,36 @@
     }
   }
 
+  // A live change can fill the archive after the last page. An unsettled
+  // change alone proves no limit. Reuse the single archive IPC slot and
+  // check only the index, preserving the reader's cursor and visible bodies.
+  async function recheckNativeCapacity(current: () => boolean) {
+    const page = nativeArchive;
+    if (!current() || !page || page.atCapacity || page.server !== activeServerId
+      || page.channel !== cur?.active || page.context !== cur?.context
+      || performance.now() < (page.capacityRetryAt ?? 0)) return;
+    if (nativeArchiveReading) {
+      // One coalesced request can follow a page whose index predates the
+      // unsettled change. Keep no action ID or message body for this.
+      if (nativeArchiveReadChanges) nativeCapacityPending = current;
+      return;
+    }
+    const revision = nativeArchiveRevision;
+    const valid = () => current() && revision === nativeArchiveRevision;
+    // Also pause the timeline's page attempts while this slot is occupied.
+    nativeArchive = { ...page, loading: true, capacityRetryAt: performance.now() + 15_000 };
+    nativeArchiveReading = true;
+    try {
+      const index = await readNativeReceivedIndex(invoke, page, valid, null);
+      if (valid() && nativeArchive && index?.atCapacity) nativeArchive = { ...nativeArchive, atCapacity: true };
+    } catch {
+      // A later page or another unsettled change can obtain fresh evidence.
+    } finally {
+      if (revision === nativeArchiveRevision && nativeArchive) nativeArchive = { ...nativeArchive, loading: false };
+      nativeArchiveReading = false;
+    }
+  }
+
   function resetNativeReceived() {
     nativeReceivedRevision++;
     nativeReceived = [];
@@ -8195,6 +8241,7 @@
   function resetNativeArchive() {
     nativeArchiveRevision++;
     nativeArchive = null;
+    nativeCapacityPending = null;
     nativeArchiveReadChanges = null;
     nativeArchiveFirstPage = false;
   }
@@ -8230,6 +8277,7 @@
     const base = append && nativeArchive?.server === server && nativeArchive.channel === channel && nativeArchive.context === context
       ? nativeArchive : null;
     const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false,
+      atCapacity: base?.atCapacity, capacityRetryAt: base?.capacityRetryAt,
       reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null };
     const changed = new Set<string>();
     nativeArchiveReadChanges = changed;
@@ -8308,6 +8356,7 @@
         ...previous,
         items: items.slice(-64), reviewed: approved.slice(-64),
         truncated: base?.truncated || items.length > 64 || approved.length > 64,
+        atCapacity: page ? page.atCapacity : previous.atCapacity,
         reviewedAfter,
         after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,
         more: retryPage || (!page ? previous.more : page.more),
@@ -8321,6 +8370,9 @@
     } finally {
       if (nativeArchiveReadChanges === changed) nativeArchiveReadChanges = null;
       nativeArchiveReading = false;
+      const pending = nativeCapacityPending;
+      nativeCapacityPending = null;
+      if (pending) void recheckNativeCapacity(pending);
     }
   }
   async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {
@@ -30216,8 +30268,12 @@
               </label>
                 <label class="field">
                   <span class="muted">Relay node</span>
-                  <input bind:value={relay} placeholder="/ip4/…/udp/…/quic-v1/p2p/…" />
-                  <small class="muted">An optional relay can help members connect. It carries encrypted traffic and does not change the group's peer-to-peer policy.</small>
+                  <input bind:value={relay} placeholder={chatBackend === "text-v2" ? "/dns4/relay.example/tcp/443/p2p/…" : "/ip4/…/udp/…/quic-v1/p2p/…"} />
+                  {#if chatBackend === "text-v2"}
+                    <small class="muted">During group creation, Mewtual can try a trusted TCP relay with a peer ID. Your DNS resolver can see the name. Only public DNS results are used. Invalid addresses are skipped. Connecting does not reserve a relay slot.</small>
+                  {:else}
+                    <small class="muted">An optional relay can help members connect. It carries encrypted traffic and does not change the group's peer-to-peer policy.</small>
+                  {/if}
                 </label>
             </div>
           </details>
@@ -30782,6 +30838,7 @@
                 else toast("This file is no longer listed in the group.", "info");
               }}
               diagnostic={nativeChatDiagnostic}
+              saveIssues={nativeSaveIssues}
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
               pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}

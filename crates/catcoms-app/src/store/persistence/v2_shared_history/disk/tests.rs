@@ -120,6 +120,12 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
     assert_eq!(saved.admission, admission);
     assert_eq!(saved.original.original_bytes(), first.encode());
     drop(saved);
+    assert!(
+        !disk
+            .action_page(&KEY, creates(None, 1), &session, pay())
+            .unwrap()
+            .at_capacity
+    );
 
     let occupied = pay();
     assert!(matches!(
@@ -299,6 +305,7 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
         .unwrap();
     assert_eq!(first_page.actions, expected_actions[..1]);
     assert!(first_page.more);
+    assert!(first_page.at_capacity);
     let last_page = disk
         .action_page(
             &KEY,
@@ -416,6 +423,11 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
         &KEY,
     )
     .unwrap();
+    assert!(
+        disk.action_page(&KEY, creates(None, 1), &session, pay())
+            .unwrap()
+            .at_capacity
+    );
     assert!(disk
         .prepare_save(&KEY, fourth, &bundle, &mut rng, &session, pay())
         .unwrap()

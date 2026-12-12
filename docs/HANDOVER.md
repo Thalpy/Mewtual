@@ -8,6 +8,41 @@ branch owns its own build and publication. Leave bounds UI observers separately
 from the admitted departure. Founders can reopen saved messages after leaving.
 Members keep their encrypted history and lose in-app access after leaving.
 
+## Chat V2 communications audit follow-up
+
+These changes have had static review only. Their regressions and the full
+desktop and workspace suites still need to run before release assessment.
+
+* **C02, C07, C09** — Joined startup retains one worker claim through UI
+  budget contention. One bounded dependency queue lets independent live
+  frames proceed. Network changes and the first verified Discovery on a
+  connection wake saved-route checks. Quiet timers still cover missed events.
+* **C04, C05** — Publication yields between durable checkpoints and pauses
+  after four consecutive successes. The durable pending limit is 512 with
+  independent object, byte and checkpoint limits. The composer distinguishes
+  local contention, capacity and unavailable storage. The separate UI retry
+  journal keeps its existing limits.
+* **C01, C08** — A checked archive page can report saturation. Both ordinary
+  inventory requesters derive their sweep bound from the supported record
+  count and page size. It still comes to 256 pages. The
+  [archive successor](communication-recovery/CHAT-V2-SHARED-ARCHIVE-SUCCESSOR.md)
+  needs migration, crash recovery and bounded-read qualification before
+  raising the 2,048-record or 256 MiB limits. Progress across restart still
+  needs a durable checkpoint and a fresh authorized peer exchange.
+* **C03** — Only the local founder's explicit creation-time TCP relay can
+  use DNS. Native WSS, QUIC and restoring named relays on restart remain open.
+* **C06** — The sender retains a bounded set of inactive exact observations
+  and can request another revision sooner after success. Batched proof
+  exchange and durable copy evidence remain open.
+
+Validate real receiver recovery under contention, cancellation during a stalled
+dependency, reconnect with a full backlog, and delivery evidence across edits
+and replacement. Measure first and last delivery on separate networks with
+direct connectivity restricted. Exercise full archives and cold recovery at
+10,000, 100,000 and one million operations as the successor becomes available.
+There is no always-online mailbox. Peers still need overlapping connectivity
+with an eligible holder.
+
 ## V2 server profiles
 
 The bottom-left avatar opens the per-server profile editor. Save keeps the full
@@ -119,8 +154,9 @@ names its parent Create. A directly connected archive holder can also return the
 exact signed Create or Edit without posting a reply. The tooltip explains which
 evidence the sender observed. An amber mark indicates partial confirmation. A
 blue double tick requires evidence from every other current admission. Editing
-starts a fresh count. The sender tracks up to 64 recently selected revisions per
-mounted group. Copy evidence expires on lock or row replacement. Two current
+starts a fresh count. The sender actively tracks up to 64 selected revisions per
+mounted group and can restore up to 256 individual observations on exact
+reselection. Copy evidence expires on lock or row replacement. Two current
 clients can ask each other for their own signed revisions after Discovery on
 the existing connection, including the original Join connection to the founder.
 Older clients can corroborate a revision through their ordinary archive grant

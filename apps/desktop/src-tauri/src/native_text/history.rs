@@ -954,16 +954,18 @@ async fn execute_archive(
                     .map(|id| hex::encode(id.as_bytes()))
                     .collect()
             });
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "backend": "text-v2",
                 "scope": "received-archive-index",
                 "available": page.is_some(),
                 "ids": ids,
                 "more": page.as_ref().is_some_and(|page| page.has_more()),
-            })
-            .to_string();
+            });
+            if page.as_ref().is_some_and(|page| page.at_capacity()) {
+                body["atCapacity"] = true.into();
+            }
             Ok(Response::ArchivePage(ArchivePageOutput {
-                body: Some(body),
+                body: Some(body.to_string()),
                 _payment: payment,
             }))
         }

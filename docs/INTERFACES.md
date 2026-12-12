@@ -1,5 +1,33 @@
 # Mewtual; Interfaces & Hooks Schema
 
+## Chat V2 communications
+
+The optional `relay` setting of a local `found_server` request may name a
+TCP peer as `/dns4/relay.example/tcp/443/p2p/<peer-id>`. The `dns` and `dns6`
+forms are also accepted. A malformed address or unsupported named route is
+omitted with a generic log warning. The sealed request and retry identity
+still include the original setting. A successful creation proves no relay
+reservation or connection.
+
+For the `received-archive-index` reply to `get_message_page`, optional
+`atCapacity: true` means the checked archive reached its record or byte cap.
+Only an available archive can report it. Omitting the field preserves the
+ordinary reply shape and makes no promise that the next append will fit.
+An unsettled live projection can trigger an index-only check, at most once
+in 15 seconds on the current page. This check does not advance the cursor.
+
+The desktop recognizes three exact local save refusals for pending Create,
+Edit and Delete requests. They leave the original retry token in place.
+
+| Native refusal | Composer meaning |
+| --- | --- |
+| Chat is busy. Retry with the same message. | Temporary contention |
+| The local outbox has reached a storage or queue limit. | Local capacity |
+| The local chat store is unavailable. | Unavailable local store |
+
+Neither a refusal nor an ambiguous IPC outcome establishes peer availability.
+These notices are ephemeral. The exact save receipt still controls success.
+
 ## Native server profiles
 
 The main window opens the selected server’s profile editor from its sidebar avatar.

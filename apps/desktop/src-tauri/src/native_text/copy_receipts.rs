@@ -7,6 +7,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 const REVISIONS: usize = 64;
+// Inactive evidence is a flat list of individual exact observations. It
+// retains no live grants and cannot itself schedule any network work.
+const SAVED_OBSERVATIONS: usize = 256;
 pub(crate) const HOLDERS: usize = 64;
 const NEXT_PROBE_MS: u64 = 1_000;
 const PEER_RETRY_MS: u64 = 5_000;
@@ -19,6 +22,7 @@ pub(crate) struct Probe {
     revision: ActionId,
     digest: [u8; 32],
     holder: [u8; 32],
+    started: u64,
 }
 
 struct Entry {
@@ -28,6 +32,11 @@ struct Entry {
     digest: [u8; 32],
     holders: VecDeque<[u8; 32]>,
     quiet: VecDeque<Quiet>,
+}
+
+struct Observation {
+    create: ActionId,
+    proof: Probe,
 }
 
 struct Quiet {
@@ -55,12 +64,17 @@ const WINDOW_BYTES: u32 = (REVISIONS
         + HOLDERS
             * (std::mem::size_of::<[u8; 32]>() + std::mem::size_of::<Quiet>() + QUIET_TOKEN_BYTES))
     + HOLDERS * std::mem::size_of::<Attempt>()
+    + SAVED_OBSERVATIONS * std::mem::size_of::<Observation>()
+    // A returning revision restores holders before evicting a live slot.
+    + HOLDERS * std::mem::size_of::<[u8; 32]>()
     + 1024) as u32;
 static BUDGET: LazyLock<Arc<Semaphore>> =
     LazyLock::new(|| Arc::new(Semaphore::new(64 * WINDOW_BYTES as usize)));
 
 struct Window {
     entries: VecDeque<Entry>,
+    inactive: VecDeque<Observation>,
+    changed: Arc<tokio::sync::Notify>,
     next: u64,
     attempts: VecDeque<Attempt>,
     // LAST, including while workers retain a retired row.
@@ -96,6 +110,8 @@ impl Copies {
             // common row metadata then needs just one optional pointer and the budget.
             *slot = Some(Box::new(Window {
                 entries: VecDeque::with_capacity(REVISIONS),
+                inactive: VecDeque::with_capacity(SAVED_OBSERVATIONS),
+                changed: Arc::new(tokio::sync::Notify::new()),
                 next: 0,
                 attempts: VecDeque::with_capacity(HOLDERS),
                 _credit: credit,
@@ -114,18 +130,51 @@ impl Copies {
         window
             .entries
             .retain(|e| e.channel != channel || e.create != create);
+        // Restore only a fresh selection of the exact signed bytes. A new
+        // revision retires older observations for this target, even when
+        // it has the same semantic action ID but a different signature.
+        let mut holders = VecDeque::new();
+        window.inactive.retain(|old| {
+            if old.create != create || old.proof.channel != channel {
+                return true;
+            }
+            if old.proof.revision == revision && old.proof.digest == digest {
+                if holders.is_empty() {
+                    holders.reserve_exact(HOLDERS);
+                }
+                holders.push_back(old.proof.holder);
+            }
+            false
+        });
         if window.entries.len() == REVISIONS {
-            window.entries.pop_front();
+            let old = window.entries.pop_front().expect("full revision window");
+            for holder in old.holders {
+                if window.inactive.len() == SAVED_OBSERVATIONS {
+                    window.inactive.pop_front();
+                }
+                window.inactive.push_back(Observation {
+                    create: old.create,
+                    proof: Probe {
+                        channel: old.channel,
+                        revision: old.revision,
+                        digest: old.digest,
+                        holder,
+                        started: 0,
+                    },
+                });
+            }
         }
+        let confirmed = holders.iter().map(hex::encode).collect();
         window.entries.push_back(Entry {
             channel,
             create,
             revision,
             digest,
-            holders: VecDeque::new(),
+            holders,
             quiet: VecDeque::new(),
         });
-        Vec::new()
+        window.changed.notify_one();
+        confirmed
     }
 
     /// A completed own-history lookup can also select a tombstone or a Held revision.
@@ -136,6 +185,9 @@ impl Copies {
                 window
                     .entries
                     .retain(|e| e.channel != channel || e.create != create);
+                window
+                    .inactive
+                    .retain(|e| e.proof.channel != channel || e.create != create);
             }
         }
     }
@@ -316,6 +368,7 @@ impl Copies {
             revision,
             digest,
             holder,
+            started: now,
         })
     }
 
@@ -371,6 +424,15 @@ impl Copies {
             entry.holders.pop_front();
         }
         entry.holders.push_back(holder);
+        // A verified success can move on to a different revision on the
+        // next global tick. A late answer cannot shorten a newer retry.
+        if let Some(attempt) = window.attempts.iter_mut().find(|attempt| {
+            attempt.holder == holder
+                && attempt.revision == revision
+                && attempt.due == probe.started.saturating_add(PEER_RETRY_MS)
+        }) {
+            attempt.due = attempt.due.min(window.next);
+        }
         Some(entry.create)
     }
 }
@@ -388,12 +450,31 @@ pub(super) async fn run<R: tauri::Runtime>(
     let mut scope = source.negative();
     let copies = &source.member_work().copies;
     let mut offset = 0;
+    let mut idle = false;
     loop {
+        // Avoid rebuilding an unchanged candidate list every second when
+        // nothing is eligible. A newly selected message can wake us sooner.
+        let changed = if idle {
+            copies
+                .0
+                .lock()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|w| w.changed.clone()))
+        } else {
+            None
+        };
+        let delay = if changed.is_some() {
+            PEER_RETRY_MS
+        } else {
+            NEXT_PROBE_MS
+        };
         tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(Duration::from_millis(NEXT_PROBE_MS)) => {}
+            _ = async { if let Some(wake) = &changed { wake.notified().await } }, if changed.is_some() => {}
+            _ = SystemClock.sleep(Duration::from_millis(delay)) => {}
         }
+        idle = false;
         if !copies.active() {
             continue;
         }
@@ -413,6 +494,7 @@ pub(super) async fn run<R: tauri::Runtime>(
             }
         }
         let Some((holder, probe)) = selected else {
+            idle = true;
             continue;
         };
         let peer = holder.peer;
@@ -566,6 +648,63 @@ mod tests {
             generation: Arc::downgrade(&generation),
         };
         (generation, peer)
+    }
+
+    #[test]
+    fn exact_success_allows_the_next_revision_at_the_global_tick() {
+        let copies = Copies::default();
+        let (_live, peer) = contact(3);
+        let first = ActionId::from_bytes([1; 32]);
+        let second = ActionId::from_bytes([2; 32]);
+        copies.observe(1, first, first, b"first");
+        copies.observe(1, second, second, b"second");
+        let proof = copies.next_author_probe(1, &peer, 0).unwrap();
+        assert_eq!(copies.record(proof), Some(first));
+        assert!(copies
+            .next_author_probe(1, &peer, NEXT_PROBE_MS - 1)
+            .is_none());
+        assert_eq!(
+            copies
+                .next_author_probe(1, &peer, NEXT_PROBE_MS)
+                .unwrap()
+                .revision,
+            second
+        );
+        assert!(copies
+            .next_author_probe(1, &peer, 2 * NEXT_PROBE_MS)
+            .is_none());
+    }
+
+    #[test]
+    fn inactive_evidence_needs_exact_reselection_and_expires_on_forget() {
+        let copies = Copies::default();
+        let action = ActionId::from_bytes([0; 32]);
+        let holder = [99; 32];
+        let evict = || {
+            for n in 1..=REVISIONS as u8 {
+                let id = ActionId::from_bytes([n; 32]);
+                copies.observe(1, id, id, &[n]);
+            }
+        };
+        copies.observe(1, action, action, b"original");
+        let proof = copies.probe(1, action, holder, 0).unwrap();
+        assert_eq!(copies.record(proof), Some(action));
+        evict();
+        assert!(copies.record(proof).is_none());
+        assert_eq!(
+            copies.observe(1, action, action, b"original"),
+            vec![hex::encode(holder)]
+        );
+        evict();
+        assert!(copies
+            .observe(1, action, action, b"other signature")
+            .is_empty());
+        assert!(copies.observe(1, action, action, b"original").is_empty());
+        let probe = copies.probe(1, action, holder, PEER_RETRY_MS).unwrap();
+        assert_eq!(copies.record(probe), Some(action));
+        evict();
+        copies.forget(1, action);
+        assert!(copies.observe(1, action, action, b"original").is_empty());
     }
 
     #[test]
