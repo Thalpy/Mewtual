@@ -1,20 +1,32 @@
 // FLOW_SCENARIO=studio-canvas npm run test:flows. Use the real development
 // fixture, Svelte actions, CSS and Canvas 2D contexts in the harness's isolated
 // Edge tab. All instrumentation lives in this tab and leaves native code alone.
+import { mkdirSync, writeFileSync } from "node:fs";
+
 export async function checkStudioCanvas(cdp, url) {
-  const scale = deviceScaleFactor => cdp.send("Emulation.setDeviceMetricsOverride",
-    { width: 900, height: 640, deviceScaleFactor, mobile: false });
+  const scale = (deviceScaleFactor, width = 900, height = 640) => cdp.send("Emulation.setDeviceMetricsOverride",
+    { width, height, deviceScaleFactor, mobile: false });
   await scale(1);
   await cdp.navigate(url);
   await cdp.waitReady();
   await cdp.eval(`(${checkFrames})()`);
-  for (const dpr of [1.25, 1.5]) {
-    await scale(dpr);
+  const output = new URL("../../../target/", import.meta.url);
+  mkdirSync(output, { recursive: true });
+  // Check the minimum window and larger drawing areas. Leave the sizing of
+  // the canvas to Studio, including room for the toolbar and inspector.
+  for (const [w, h] of [[720, 560], [900, 640], [1280, 900]]) for (const dpr of [1.25, 1.5]) {
+    await scale(dpr, w, h);
     const width = await cdp.eval(`(${checkFit})(${dpr})`);
-    console.log("Studio Fit alignment", { dpr, width });
+    // Canvas readback cannot show how Edge sampled the different backing
+    // resolutions together. Keep the actual composited viewport for review.
+    const screenshot = await cdp.send("Page.captureScreenshot", { format: "png", fromSurface: true });
+    if (!screenshot.result?.data) throw Error("No Fit screenshot at " + dpr);
+    const file = new URL(`studio-canvas-fit-${w}x${h}-${dpr * 100}.png`, output);
+    writeFileSync(file, Buffer.from(screenshot.result.data, "base64"));
+    console.log("Studio Fit alignment", { dpr, width, screenshot: file.href });
   }
   await scale(1);
-  const profile = await cdp.eval(`(${checkStroke})()`);
+  const profile = await cdp.eval(`(${withPendingPublication})(${checkStroke})`);
   console.log("STUDIO_CANVAS_PROFILE", JSON.stringify(profile));
 }
 
@@ -54,6 +66,7 @@ async function checkFrames() {
   const thumbs = [...document.querySelectorAll(".st-thumb")];
   // Settle the palette first so a later theme paint cannot conceal stale art.
   const adapt = document.querySelector(".st-theme-colors input");
+  const originalAdapt = adapt.checked;
   if (adapt.checked) adapt.click();
   await settle();
   // Force several selections before a paint. Only the last should appear.
@@ -92,6 +105,8 @@ async function checkFrames() {
     return draw.apply(this, args);
   };
   const root = document.documentElement.style;
+  const original = ["--bg-0", "--studio-unrelated"].map(key =>
+    [key, root.getPropertyValue(key), root.getPropertyPriority(key)]);
   const change = async (key, value, expectPaint) => {
     const before = { ...paints };
     root.setProperty(key, value);
@@ -113,10 +128,11 @@ async function checkFrames() {
   } finally {
     proto.putImageData = put;
     proto.drawImage = draw;
+    // Do not carry the diagnostic colours into the Fit screenshots or stroke.
+    for (const [key, value, priority] of original) root.setProperty(key, value, priority);
+    if (adapt.checked !== originalAdapt) adapt.click();
   }
   document.querySelector('[aria-label="brush 1"]').click();
-  // Force a non-integral cell size while keeping the real Fit layout rules.
-  document.querySelector(".st-canvas-scroll").style.width = "287.5px";
   await settle();
 }
 
@@ -125,8 +141,23 @@ async function checkFit(dpr) {
   await frame();
   if (devicePixelRatio !== dpr) throw Error("Display scale was not applied");
   const art = document.querySelector(".st-canvas"), overlay = document.querySelector(".st-overlay");
+  if (document.querySelector("#native-member-list, .sb-members")) throw Error("Studio did not reserve the member column");
+  document.querySelector(".st-row").scrollIntoView({ block: "nearest" });
+  await frame();
+  for (const selector of ['[title="zoom in [+]"]', '[title="redo [ctrl+shift+z]"]']) {
+    const button = document.querySelector(selector), rect = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    if (!button.contains(hit)) throw Error("Unreachable Studio control " + selector + " at " + innerWidth);
+  }
   const bounds = art.getBoundingClientRect();
   if (bounds.width <= 0 || bounds.height <= 0 || Number.isInteger(bounds.width / art.width)) throw Error("Expected a fractional Fit");
+  if (bounds.width * dpr < art.width) throw Error("Fit has less than one display pixel per artwork pixel");
+  for (const label of document.querySelectorAll(".st-readout, .st-zoom")) {
+    const box = label.getBoundingClientRect();
+    if (box.top < bounds.bottom && box.bottom > bounds.top && box.left < bounds.right && box.right > bounds.left) {
+      throw Error("Canvas controls obscure the artwork");
+    }
+  }
   for (const selector of [".st-grid", ".st-onion", ".st-overlay"]) {
     const layer = document.querySelector(selector).getBoundingClientRect();
     for (const edge of ["top", "left", "right", "bottom"]) {
@@ -136,9 +167,12 @@ async function checkFit(dpr) {
   // The white star at (16,16) sits on major grid lines. Move away first so
   // the second scale has to repaint the guide even if its target is unchanged.
   for (const cell of [10, 16]) {
-    overlay.dispatchEvent(new PointerEvent("pointermove", { bubbles: true,
-      clientX: bounds.left + bounds.width * (cell + 0.5) / art.width,
-      clientY: bounds.top + bounds.height * (cell + 0.5) / art.height }));
+    const clientX = bounds.left + bounds.width * (cell + 0.5) / art.width;
+    const clientY = bounds.top + bounds.height * (cell + 0.5) / art.height;
+    if (cell === 16 && document.elementFromPoint(clientX, clientY) !== overlay) {
+      throw Error("Reference star is clipped or covered at " + dpr);
+    }
+    overlay.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, clientX, clientY }));
     await frame();
   }
   await frame();
@@ -152,7 +186,24 @@ async function checkFit(dpr) {
   return bounds.width;
 }
 
-async function checkStroke() {
+// The first changed pixel starts autosave, even with the pointer held down.
+// Intercept before drawing and keep publication pending through history checks.
+// All other commands retain the fixture's normal validation and error handling.
+async function withPendingPublication(run) {
+  const ipc = window.__TAURI_INTERNALS__, invoke = ipc.invoke;
+  const pending = new Promise(() => {});
+  let observed;
+  const attempted = new Promise(resolve => { observed = resolve; });
+  ipc.invoke = function (command, ...args) {
+    if (command !== "publish_pix") return invoke.call(this, command, ...args);
+    observed(performance.now());
+    return pending;
+  };
+  try { return await run(attempted); }
+  finally { ipc.invoke = invoke; }
+}
+
+async function checkStroke(autosave) {
   const frame = () => new Promise(resolve => requestAnimationFrame(resolve));
   document.querySelector(".st-thumb").click();
   await frame();
@@ -165,6 +216,8 @@ async function checkStroke() {
   if (art.width !== 192 || art.height !== 144 || overlay.width !== 1152 || overlay.height !== 864 ||
       !document.querySelector(".st-grid")) throw Error("Expected a native-size drawing at 6× with grid");
   const measure = art.getBoundingClientRect, ctx = art.getContext("2d"), upload = ctx.putImageData;
+  const background = ctx.getImageData(24, 40, 1, 1).data.join();
+  if (background === "0,0,0,255") throw Error("The test stroke needs a contrasting background");
   const guide = overlay.getContext("2d"), clear = guide.clearRect;
   const stats = { layoutReads: 0, resets: 0, bitmapWrites: 0, overlayClears: 0, frames: 12, events: 96 };
   const sizes = new MutationObserver(records => { stats.resets += records.length; });
@@ -205,15 +258,22 @@ async function checkStroke() {
   if (stats.resets || stats.layoutReads !== 97 || stats.bitmapWrites !== 12 || stats.overlayClears !== 12) {
     throw Error("Unexpected drawing work " + JSON.stringify(stats));
   }
-  // The fixture is read-only. Hold publication pending throughout these
-  // local edits, without simulating a successful save or changing the fixture.
-  const ipc = window.__TAURI_INTERNALS__, invoke = ipc.invoke;
-  ipc.invoke = function (command, ...args) {
-    return command === "publish_pix" ? new Promise(() => {}) : invoke.call(this, command, ...args);
-  };
+  // Hold the stroke open until Studio's five-second deadline actually fires.
+  // Keep this wait outside the 12-frame timing and accept a delayed callback
+  // on a busy machine. The guard must see the attempt before pointer-up.
+  let timer;
+  try {
+    const attempted = await Promise.race([autosave, new Promise((_, reject) => {
+      timer = setTimeout(() => reject(Error("No guarded autosave during the held stroke")), 15000);
+    })]);
+    stats.autosaveMilliseconds = Math.round(attempted - started);
+    // Allow timer rounding, but reject publication during setup or an
+    // immediate save that would bypass the five-second first-edit deadline.
+    if (stats.autosaveMilliseconds < 4900) throw Error("Premature publication " + JSON.stringify(stats));
+  } finally { clearTimeout(timer); }
   const checkLine = async (visible, label) => {
     await frame(); await frame();
-    const expected = visible ? "0,0,0,255" : "171,18,239,255";
+    const expected = visible ? "0,0,0,255" : background;
     if (ctx.getImageData(60, 45, 1, 1).data.join() !== expected) throw Error(label + " at coalesced sample");
     const data = ctx.getImageData(24, 40, 97, 1).data;
     for (let i = 0; i < data.length; i += 4) {
@@ -222,16 +282,14 @@ async function checkStroke() {
       }
     }
   };
-  try {
-    overlay.dispatchEvent(pen("pointerup", 120));
-    await checkLine(true, "stroke");
-    const eye = document.querySelector(".st-layer.on .eye");
-    eye.click(); await checkLine(false, "hide layer");
-    eye.click(); await checkLine(true, "show layer");
-    document.querySelector('[title="undo [ctrl+z]"]').click();
-    await checkLine(false, "undo");
-    document.querySelector('[title="redo [ctrl+shift+z]"]').click();
-    await checkLine(true, "redo");
-    return stats;
-  } finally { ipc.invoke = invoke; }
+  overlay.dispatchEvent(pen("pointerup", 120));
+  await checkLine(true, "stroke");
+  const eye = document.querySelector(".st-layer.on .eye");
+  eye.click(); await checkLine(false, "hide layer");
+  eye.click(); await checkLine(true, "show layer");
+  document.querySelector('[title="undo [ctrl+z]"]').click();
+  await checkLine(false, "undo");
+  document.querySelector('[title="redo [ctrl+shift+z]"]').click();
+  await checkLine(true, "redo");
+  return stats;
 }

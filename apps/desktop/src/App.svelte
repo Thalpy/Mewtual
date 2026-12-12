@@ -30728,7 +30728,7 @@
             </button>
             <!-- Pinned to the strip's right edge, directly over the column it folds away. Only
                  where there is a roster to fold: a DM's two people need no member column. -->
-            {#if !cur.isDm}
+            {#if !cur.isDm && view !== "studio"}
               <span class="sb-spacer"></span>
               <button
                 type="button"
@@ -32662,7 +32662,7 @@
 
       <!-- Studio reserves this width for the drawing and its controls. The member-list
            preference is preserved for chat; call frame claims remain in Studio's Art tab. -->
-      {#if !dmHome && cur?.backend === "text-v2" && !cur.isDm && membersOpen && !nativeSelectedRemoved}
+      {#if !dmHome && cur?.backend === "text-v2" && !cur.isDm && membersOpen && view !== "studio" && !nativeSelectedRemoved}
         {@const snapshot = nativeRoster?.server === activeServerId && nativeRoster.mount === chatLedgerMount ? nativeRoster : null}
         <aside id="native-member-list" class="members-col" aria-label="Members">
           <h3><span>Members{snapshot && !snapshot.loading && !snapshot.failure && !snapshot.pendingRemoval ? ` (${snapshot.members.length})` : ""}</span></h3>

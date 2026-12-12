@@ -1809,12 +1809,14 @@
           {:else if pendingHere}
             <div class="st-veil soft"><span class="micro">{pendingHere.status === "uncertain" ? "This frame's save is not confirmed yet." : pendingHere.status === "blocked" ? "This frame is not saved yet." : "Saving this frame…"}</span></div>
           {/if}
-          <span class="st-readout left">{hover ? `${hover[0]},${hover[1]}` : ""}{#if tool === "shape"} · {shape}{/if}</span>
-          <span class="st-readout right">layer · {LAYER_NAMES[layer]}{#if dirty} · unsaved{:else if rasterRef === "unsaved"} · saving{/if}</span>
         </div>
         </div>
         <div class="st-canvas-foot">
-          <span class="grow"></span>
+          <!-- Keep labels outside the pointer surface, including in a narrow Fit view. -->
+          <div class="st-readouts">
+            <span class="st-readout left">{hover ? `${hover[0]},${hover[1]}` : ""}{#if tool === "shape"} · {shape}{/if}</span>
+            <span class="st-readout right">layer · {LAYER_NAMES[layer]}{#if dirty} · unsaved{:else if rasterRef === "unsaved"} · saving{/if}</span>
+          </div>
           <span class="st-zoom">
             <button type="button" class="st-tile txt" title="Fit the whole frame" class:on={fitCanvas} onclick={() => fitCanvas = true}>Fit</button>
             <button type="button" class="st-tile txt" title="zoom out [-]" disabled={!fitCanvas && zoom <= ZOOM_MIN} onclick={() => setZoom(zoom - 1)}>-</button>
@@ -2174,8 +2176,12 @@
   .st-banner.st-save .micro.wrap { margin: 0; }
 
   /* Editor row */
-  .st-row { flex: 1; min-height: 0; display: flex; gap: 10px; padding: 6px 0; }
-  .st-tools { display: flex; flex-direction: column; gap: 4px; flex: none; }
+  /* Save notices can also consume the remaining height. Allow the whole
+     editor to scroll before its drawing surface or tool buttons collapse. */
+  .studio:has(> .st-row) { overflow-y: auto; overflow-x: hidden; }
+  .st-row { container: flipnote / size; flex: 1; min-height: 232px; display: flex; gap: 10px; padding: 6px 0; }
+  .st-tools { display: flex; flex-direction: column; gap: 4px; flex: none; overflow-y: auto; }
+  .st-tools .st-tool { flex-shrink: 0; }
   .st-tool { width: 32px; height: 32px; border: 1px solid var(--border-soft); border-radius: var(--r); background: var(--bg-elev); color: var(--muted); display: flex; align-items: center; justify-content: center; position: relative; padding: 0; }
   .st-tool.on { background: var(--accent-dim); border-color: var(--accent); color: var(--accent-hi); }
   .st-tool:disabled { opacity: 0.4; }
@@ -2201,9 +2207,11 @@
   .st-veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; background: color-mix(in oklab, var(--bg-0) 72%, transparent); color: var(--text); font-size: 0.84rem; line-height: 1.4; text-align: center; }
   .st-veil.soft { justify-content: flex-end; padding-bottom: 28px; background: transparent; }
   .st-veil-acts, .st-card-acts { display: flex; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
-  .st-readout { position: absolute; bottom: 6px; font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); background: color-mix(in oklab, var(--bg-0) 70%, transparent); padding: 2px 5px; border-radius: 3px; line-height: 1.3; }
-  .st-readout.left { left: 8px; } .st-readout.right { right: 8px; color: var(--accent-hi); }
-  .st-canvas-foot { display: flex; align-items: center; gap: 10px; }
+  .st-canvas-foot { display: flex; align-items: center; flex-wrap: wrap; gap: 4px 10px; }
+  .st-readouts { flex: 1 1 180px; display: flex; align-items: center; justify-content: space-between; gap: 4px; }
+  .st-readout { display: block; padding: 0; border: none; background: transparent; font-family: var(--mono); font-size: 0.62rem; letter-spacing: 0.1em; text-transform: uppercase; color: var(--muted); line-height: 1.3; }
+  .st-readout.right { color: var(--accent-hi); text-align: right; }
+  .st-zoom { margin-left: auto; }
 
   /* Inspector */
   .st-inspector { flex: 0 0 260px; min-width: 240px; display: flex; flex-direction: column; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-lg); overflow: hidden; }
@@ -2231,6 +2239,22 @@
   .st-well .micro { position: absolute; left: 0; right: 0; top: 100%; font-size: 0.5rem; letter-spacing: 0.04em; text-align: center; }
   .st-wells { margin-bottom: 8px; }
   .st-wells.grays { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  /* Use the available editor size, including split views and short windows. */
+  @container flipnote (max-width: 570px) or (max-height: 410px) {
+    .st-tools { display: grid; grid-template-columns: repeat(2, 26px); gap: 3px; align-content: start; }
+    .st-tools .st-tool { width: 26px; height: 26px; }
+    .st-tools .st-sep, .st-tools .grow { display: none; }
+  }
+  @container flipnote (max-width: 570px) {
+    .st-canvas-card { padding: 6px; }
+    .st-canvas-scroll { scrollbar-gutter: auto; }
+    .st-inspector { flex-basis: 37%; min-width: 144px; }
+    .st-itabs { display: grid; grid-template-columns: 1fr 1fr; }
+    .st-ibody { padding-inline: 6px; }
+    .st-ibody .micro { white-space: normal; overflow-wrap: anywhere; }
+    .st-ibody .st-layer .pick { flex-wrap: wrap; gap: 4px; }
+    .st-wells { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  }
   .st-theme-colors { font-size: .72rem; color: var(--muted); }
   .st-theme-colors summary { cursor: pointer; margin: 3px 0 7px; }
   .st-theme-colors label { display: flex; align-items: center; gap: 6px; }
