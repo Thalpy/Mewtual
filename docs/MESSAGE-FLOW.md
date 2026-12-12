@@ -29,8 +29,16 @@ changed view uses the normal history read.
 Opening the conversation reads one page of up to eight saved originals directly
 from the authenticated outbox tail. The newest Create gets an immediate
 selected-revision read when the send queue is idle. Other rows resolve their
-current revision as they enter the viewport. Earlier and later pages use the
-fixed end of the selected window and release the read lane between requests.
+current revision as they enter the viewport. The UI yields for 16 ms before
+a first read of a missing visible body or a reader-requested page. Background
+delivery checks still start at 160 ms and retries back off as before.
+The 16 ms yield applies between UI jobs. Selecting an older Create can
+take up to 16 consecutive native requests within one job. Each scan reads
+up to eight later ordinals. A partial scan supplies no message body.
+The composer can seal a send during that job and dispatch it once the
+reader releases the lane.
+Earlier and later pages use the fixed end of the selected window and release
+the read lane between requests.
 When the loaded own history contains no Create candidate, the browser searches
 backward even if received or archived messages are visible. It pauses
 progressively between pages and stops when it finds a candidate, reaches

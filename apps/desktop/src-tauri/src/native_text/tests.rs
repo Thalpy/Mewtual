@@ -1060,6 +1060,122 @@ async fn native_text_history_reads_actual_saved_originals_and_keeps_first_end_ac
     assert_eq!(current["items"].as_array().unwrap().len(), 3);
 }
 
+/// The desktop serializes its own reader and writer. Exercise the stronger
+/// case at the router where another caller can contend for the same vault.
+/// Keep elapsed time diagnostic only. A slow machine must see the same
+/// selected revision and exactly one saved Create after any Busy retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_history_send_during_a_populated_revision_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, window, queue) = app(root.path().join("vault"), None, true);
+    unlock_current(&app, &window, &queue).await;
+    let found = found_request(&window, 42, "History contention");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    for token in 1..=18 {
+        let saved = command_value_after_busy(
+            &window,
+            &queue,
+            "send_message",
+            sending::BUSY,
+            native_send_args(&found, token, "Earlier message"),
+        )
+        .await;
+        assert_eq!(saved["ordinal"], (token - 1).to_string());
+    }
+    let page = |start: &str| {
+        command_value_after_busy(
+            &window,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            serde_json::json!({
+                "server":found["server"], "channel":found["channel"],
+                "expectedContext":found["context"], "start":start, "limit":8,
+            }),
+        )
+    };
+    let first = page("0").await;
+    let target = &first["items"][0]["action"];
+    let selection = serde_json::json!({
+        "server":found["server"], "channel":found["channel"],
+        "expectedContext":found["context"], "ownAction":target, "presentation":"confirmed-copies",
+    });
+    let mut read_busy = 0;
+    let mut scans = 0;
+    // Seventeen later ordinals require multiple eight-entry scan turns.
+    // Admit the competing send only after seeing a partial result.
+    let mut scan = async || {
+        scans += 1;
+        found_value(
+            command_after_busy_at(
+                &window,
+                &queue,
+                "get_message_page",
+                history::BUSY,
+                selection.clone(),
+                CommandCompletion::Counted(&mut read_busy),
+            )
+            .await,
+        )
+    };
+    let partial = scan().await;
+    assert_eq!(partial["scanning"], true);
+    assert!(partial["item"].is_null());
+    // Pause after the second reader owns the real vault and admission permit.
+    // Starting two futures together would also pass on a serialized schedule.
+    let state = app.state::<AppState>();
+    let edge = AdmissionBarrier::new();
+    *state.native_text.history_capture_edge.lock().unwrap() = Some(edge.clone());
+    let args = native_send_args(&found, 19, "During selection");
+    let contend = async {
+        timeout(Duration::from_secs(60), edge.arrived.notified())
+            .await
+            .expect("second scan reached native capture");
+        assert_eq!(state.native_text.inflight.available_permits(), 0);
+        let start = SystemClock.monotonic_ms();
+        let attempted = invite_command(&window, "send_message", args.clone());
+        assert!(queue.lock().unwrap().is_empty(), "a second worker escaped");
+        let tauri::ipc::InvokeResponse::Err(error) = attempted.await.unwrap() else {
+            panic!("a competing send must yield to the active reader");
+        };
+        assert_eq!(error.0.as_str(), Some(sending::BUSY));
+        edge.release.notify_one();
+        start
+    };
+    let (mut selected, start) = tokio::join!(scan(), contend);
+    *state.native_text.history_capture_edge.lock().unwrap() = None;
+    let mut send_busy = 1; // the forced refusal above
+    let saved = found_value(
+        command_after_busy_at(
+            &window,
+            &queue,
+            "send_message",
+            sending::BUSY,
+            args,
+            CommandCompletion::Counted(&mut send_busy),
+        )
+        .await,
+    );
+    let elapsed = SystemClock.monotonic_ms().saturating_sub(start);
+    for _ in 2..16 {
+        if selected["scanning"] == false {
+            break;
+        }
+        assert!(selected["item"].is_null());
+        selected = scan().await;
+    }
+    assert_eq!(selected["scanning"], false);
+    assert_eq!(&selected["item"]["revision"], target);
+    assert_eq!(selected["item"]["text"], "Earlier message");
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "18");
+    let tail = page("18").await;
+    assert_eq!(tail["end_exclusive"], "19");
+    assert_eq!(tail["items"][0]["action"], saved["message_id"]);
+    eprintln!("history contention: scans={scans} read_busy={read_busy} send_busy={send_busy} send_ms={elapsed}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_history_unrun_admission_is_bounded_and_stale_context_never_selects_another_row(
 ) {
@@ -1819,6 +1935,9 @@ async fn command_after_busy(
 
 enum CommandCompletion<'a> {
     Worker,
+    // Count only explicit IPC Busy retries. Successful partial selections
+    // are separate scan turns, even when the vault is otherwise idle.
+    Counted(&'a mut usize),
     Reply(&'a mut tokio::task::JoinSet<()>),
 }
 
@@ -1838,7 +1957,7 @@ async fn command_after_busy_at(
         let pending = queue.lock().unwrap().pop();
         if let Some(work) = pending {
             match &mut completion {
-                CommandCompletion::Worker => work.await,
+                CommandCompletion::Worker | CommandCompletion::Counted(_) => work.await,
                 CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
             }
         }
@@ -1846,6 +1965,9 @@ async fn command_after_busy_at(
             tauri::ipc::InvokeResponse::Err(error)
                 if error.0.as_str() == Some(busy) && SystemClock.monotonic_ms() < retry_until =>
             {
+                if let CommandCompletion::Counted(count) = &mut completion {
+                    **count += 1;
+                }
                 SystemClock.sleep(Duration::from_millis(25)).await;
             }
             result => return result,

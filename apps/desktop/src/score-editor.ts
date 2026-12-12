@@ -68,24 +68,34 @@ export function scoreCellOperation(model: ScoreModel, step: number, row: number,
   if (!integer(step, 0, SCORE_MAX_STEPS - 1) || !integer(row, 0, SCORE_ROWS - 1)) throw new Error("Cell is outside the score coordinate bounds.");
   if (entry.mode === "clear") return { op: "clear_cell", step, row };
   if (step >= model.steps) throw new Error("Cell is beyond the authored score length. Clear it or extend the score first.");
-  if (!model.cells[`${step}:${row}`] && Object.keys(model.cells).length >= SCORE_MAX_CELLS) throw new Error("The score already has 4096 active cells. Clear one before adding another.");
+  const full = !model.cells[`${step}:${row}`] && Object.keys(model.cells).length >= SCORE_MAX_CELLS;
+  const value = checkedCellValue(model, step, entry, full);
+  if (entry.mode === "note") {
+    for (const [key, cell] of Object.entries(model.cells)) {
+      const [otherStep, otherRow] = key.split(":").map(Number);
+      if (cell.k === "n" && otherRow === row && otherStep !== step && otherStep < step + entry.len && step < otherStep + (cell.len ?? 1)) {
+        throw new Error("This hold overlaps another note at the same pitch. Clear or shorten that note first.");
+      }
+    }
+  }
+  return { op: "set_cell", step, row, value };
+}
+
+// Single-cell writes may replace an onset. Moves require a completely free
+// destination. Both paths must enforce the same budget and value checks.
+function checkedCellValue(model: ScoreModel, step: number, entry: Exclude<ScoreEntry, { mode: "clear" }>, full: boolean): ScoreCell {
+  if (full) throw new Error("The score already has 4096 active cells. Clear one before adding another.");
   if (entry.mode === "drum") {
     if (!integer(entry.pad, 0, 9)) throw new Error("Drum pad must be 0–9.");
-    return { op: "set_cell", step, row, value: { k: "d", pad: entry.pad } };
+    return { k: "d", pad: entry.pad };
   }
   if (!/^[0-9a-f]{64}$/.test(entry.patch) || !Object.hasOwn(model.patches, entry.patch)) throw new Error("Choose a sound this score holds. A sound still being saved is not available until it is read back.");
   if (!integer(entry.len, 1, model.steps - step)) throw new Error("The authored hold must fit the remaining sixteenth steps. No note is shortened automatically.");
   if (entry.volume !== undefined && !integer(entry.volume, SCORE_VOLUME_MIN, SCORE_VOLUME_MAX)) throw new Error(`Volume is ${SCORE_VOLUME_MIN} to ${SCORE_VOLUME_MAX}.`);
-  for (const [key, cell] of Object.entries(model.cells)) {
-    const [otherStep, otherRow] = key.split(":").map(Number);
-    if (cell.k === "n" && otherRow === row && otherStep !== step && otherStep < step + entry.len && step < otherStep + (cell.len ?? 1)) {
-      throw new Error("This hold overlaps another note at the same pitch. Clear or shorten that note first.");
-    }
-  }
   // Full level is the format's absent value: the editor authors the smallest body that means
   // what was chosen, so a note at 100 stays byte-identical to one placed before levels existed.
   const vol = entry.volume === undefined || entry.volume === SCORE_VOLUME_MAX ? {} : { vol: entry.volume };
-  return { op: "set_cell", step, row, value: { k: "n", p: entry.patch, len: entry.len, ...vol } };
+  return { k: "n", p: entry.patch, len: entry.len, ...vol };
 }
 
 export function scoreHeaderOperation(field: "title" | "bpm" | "bpb" | "steps", input: string): ScoreOp {
@@ -201,24 +211,42 @@ export function scoreSnapStart(step: number, snap: number, steps: number): numbe
   return Math.max(0, Math.min(steps - 1, Math.floor(step / unit) * unit));
 }
 
-/**
- * How many consecutive cells from `step` on `row` hold no note or continuation, at most `max`
- * and never past the authored length. Zero means the cell itself is taken. A new note is fitted
- * to this run so a click can never collide with a neighbour the preview did not show.
- */
-export function scoreFreeRun(model: Pick<ScoreModel, "steps" | "cells">, step: number, row: number, max: number): number {
-  const limit = Math.min(max, model.steps - step);
-  if (limit <= 0) return 0;
-  const taken = new Set<number>();
-  for (const [key, cell] of Object.entries(model.cells)) {
-    const [s, r] = key.split(":").map(Number);
-    if (r !== row) continue;
-    const len = cell.k === "n" ? (cell.len ?? 1) : 1;
-    for (let i = Math.max(s, step); i < s + len && i < step + limit; i++) taken.add(i);
+// One bounded surface (25 × 256 bytes), independent of the number of layers
+// in the document. Omit lifted onsets while building it, never erase their
+// spans afterwards: an overlapping hold left behind must still block a move.
+function surfaceSpace({ cells, steps }: Pick<ScoreModel, "steps" | "cells">, lifted?: ReadonlySet<string>) {
+  const occupied = Array.from({ length: SCORE_ROWS }, () => new Uint8Array(SCORE_MAX_STEPS));
+  let count = 0;
+  function mark(step: number, row: number, len: number) {
+    occupied[row].fill(1, step, step + len);
+    count++; // onsets count toward capacity even past a shortened header
   }
-  let run = 0;
-  while (run < limit && !taken.has(step + run)) run++;
-  return run;
+  for (const [key, cell] of Object.entries(cells)) {
+    if (lifted?.has(key)) continue;
+    const at = parseNoteKey(key);
+    if (!at || at.layer !== null) throw new Error("Expected a projected score cell.");
+    mark(at.step, at.row, cell.k === "n" ? cell.len ?? 1 : 1);
+  }
+  function freeRun(step: number, row: number, max: number) {
+    if (!integer(row, 0, SCORE_ROWS - 1) || !integer(step, 0, steps - 1)) return 0;
+    const limit = Math.min(max, steps - step);
+    let run = 0;
+    while (run < limit && !occupied[row][step + run]) run++;
+    return run;
+  }
+  return { mark, freeRun, full: (reserved = 0) => count + reserved >= SCORE_MAX_CELLS };
+}
+
+/** Snapshot the shown surface for repeated placement queries. The result counts
+ * consecutive free steps, clipped at the authored end, including off-page holds.
+ * Rebuild when the surface changes, including changes of layer visibility. */
+export function scoreFreeRuns(model: Pick<ScoreModel, "steps" | "cells">) {
+  return surfaceSpace(model).freeRun;
+}
+
+/** Single placement query for callers without a reusable surface. */
+export function scoreFreeRun(model: Pick<ScoreModel, "steps" | "cells">, step: number, row: number, max: number): number {
+  return scoreFreeRuns(model)(step, row, max);
 }
 
 export type ScoreScaleKind = "chromatic" | "major" | "minor" | "pentatonic";
@@ -460,12 +488,9 @@ export function scoreMoveOperations(model: ScoreModel, from: string, to: { step:
   const [fromStep, fromRow] = from.split(":").map(Number);
   if (to.step === fromStep && to.row === fromRow) return [];
   if (!integer(to.step, 0, SCORE_MAX_STEPS - 1) || !integer(to.row, 0, SCORE_ROWS - 1)) throw new Error("That destination is outside the grid.");
-  const without = scoreApplyLocal(model, { op: "clear_cell", step: fromStep, row: fromRow });
   const len = cell.k === "n" ? (cell.len ?? 1) : 1;
   if (to.step + len > model.steps) throw new Error("It would run past the end of the score.");
-  if (scoreFreeRun(without, to.step, to.row, len) !== len) throw new Error("Another note is in the way there.");
-  const entry: ScoreEntry = cell.k === "d" ? { mode: "drum", pad: cell.pad } : { mode: "note", patch: cell.p, len, ...(cell.vol === undefined ? {} : { volume: cell.vol }) };
-  return [{ op: "clear_cell", step: fromStep, row: fromRow }, scoreCellOperation(without, to.step, to.row, entry)];
+  return scoreMoveSelection(model, [from], to.step - fromStep, to.row - fromRow);
 }
 
 /**
@@ -487,15 +512,12 @@ export function scoreRepeatBar(model: ScoreModel, bar: number, stepsPerBar: numb
   let copied = 0, skipped = 0;
   const sources = Object.entries(model.cells).map(([key, cell]) => ({ key, cell, step: Number(key.split(":")[0]), row: Number(key.split(":")[1]) }))
     .filter(({ step }) => step >= start && step < next).sort((a, b) => a.step - b.step || a.row - b.row);
+  const space = surfaceSpace(working);
   for (const { cell, step, row } of sources) {
-    const len = cell.k === "n" ? (cell.len ?? 1) : 1, dest = step + stepsPerBar;
-    if (scoreFreeRun(working, dest, row, len) !== len) { skipped++; continue; }
-    const entry: ScoreEntry = cell.k === "d" ? { mode: "drum", pad: cell.pad } : { mode: "note", patch: cell.p, len, ...(cell.vol === undefined ? {} : { volume: cell.vol }) };
     // A note whose sound the score no longer holds cannot be placed again; it is skipped like a
     // taken cell rather than aborting the whole bar.
-    let op: ScoreOp;
-    try { op = scoreCellOperation(working, dest, row, entry); } catch { skipped++; continue; }
-    ops.push(op); working = scoreApplyLocal(working, op); copied++;
+    try { ops.push(placeInSpace(working, space, step + stepsPerBar, row, cell)); } catch { skipped++; continue; }
+    copied++;
   }
   return { ops, copied, skipped };
 }
@@ -518,8 +540,59 @@ function selectionSources(model: ScoreModel, keys: readonly string[]) {
   if (!sources.length) throw new Error("Nothing is selected.");
   return sources;
 }
-function entryOf(cell: ScoreCell): ScoreEntry {
+function entryOf(cell: ScoreCell): Exclude<ScoreEntry, { mode: "clear" }> {
   return cell.k === "d" ? { mode: "drum", pad: cell.pad } : { mode: "note", patch: cell.p, len: cell.len ?? 1, ...(cell.vol === undefined ? {} : { volume: cell.vol }) };
+}
+
+// Reserve the complete destination only after every check succeeds. A failed
+// copy must leave the space available to later notes in the same gesture.
+// Only this disposable surface changes, never the model or the layer keys.
+function placeInSpace(model: ScoreModel, space: ReturnType<typeof surfaceSpace>, step: number, row: number, cell: ScoreCell): ScoreOp {
+  const len = cell.k === "n" ? cell.len ?? 1 : 1;
+  if (space.freeRun(step, row, len) !== len) throw new Error("Another note is in the way there.");
+  const value = checkedCellValue(model, step, entryOf(cell), space.full());
+  space.mark(step, row, len);
+  return { op: "set_cell", step, row, value };
+}
+
+/**
+ * Prepare a move against one projected surface. Reuse its read-only destination
+ * check across a drag, never across changes of model or layer visibility.
+ * Invalid sources throw here. A blocked destination returns its reason without
+ * reserving any cells, so a failed preview cannot affect the next one.
+ */
+export function prepareScoreMove(model: ScoreModel, keys: readonly string[]) {
+  const selected = selectionSources(model, keys);
+  const lifted = new Set(keys);
+  // Other selection tools can act on surviving notes. A move must carry the
+  // entire original phrase, even for callers outside the pointer gesture.
+  if (selected.length !== lifted.size) throw new Error("The phrase changed while you were moving it.");
+  const space = surfaceSpace(model, lifted);
+  const steps = model.steps;
+  // Translation preserves every pairwise overlap. Check the step-sorted
+  // sources once, including pad hits under holds. Only stationary notes and
+  // the score boundaries need checking again when the pointer moves.
+  const ends = new Uint16Array(SCORE_ROWS);
+  const sources = selected.map(({ step, row, len, cell }, i) => {
+    if (step < ends[row]) throw new Error("Another note is in the way there.");
+    ends[row] = step + len;
+    if (len > steps) throw new Error("That would push a note past the end of the score.");
+    // Validate at the earliest possible start. Each lifted onset is added
+    // back exactly once, regardless of the eventual write order.
+    const value = checkedCellValue(model, 0, entryOf(cell), space.full(i));
+    return { step, row, len, value };
+  });
+  function problem(dStep: number, dRow: number): string | null {
+    if (dStep === 0 && dRow === 0) return null;
+    for (const source of sources) {
+      const step = source.step + dStep, row = source.row + dRow;
+      if (!integer(step, 0, SCORE_MAX_STEPS - 1) || !integer(row, 0, SCORE_ROWS - 1)) return "That would push a note off the grid.";
+      if (step + source.len > steps) return "That would push a note past the end of the score.";
+      if (space.freeRun(step, row, source.len) !== source.len) return "Another note is in the way there.";
+    }
+    return null;
+  }
+  return { sources, problem };
 }
 
 /**
@@ -530,8 +603,11 @@ function entryOf(cell: ScoreCell): ScoreEntry {
  */
 export function scoreMoveSelection(model: ScoreModel, keys: readonly string[], dStep: number, dRow: number): ScoreOp[] {
   if (dStep === 0 && dRow === 0) return [];
-  const sources = selectionSources(model, keys);
-  let working = sources.reduce((m, { step, row }) => scoreApplyLocal(m, { op: "clear_cell", step, row }), model);
+  // Release always prepares again against the latest projection. A preview
+  // never grants permission to write into a changed document.
+  const { sources, problem } = prepareScoreMove(model, keys);
+  const reason = problem(dStep, dRow);
+  if (reason) throw new Error(reason);
   const clears: ScoreOp[] = sources.map(({ step, row }) => ({ op: "clear_cell", step, row }));
   const sets: ScoreOp[] = [];
   // Sets run against the direction of travel (the note furthest ahead first). Each destination is
@@ -539,13 +615,8 @@ export function scoreMoveSelection(model: ScoreModel, keys: readonly string[], d
   // the writes keeps every note, even where values repeat (an accent pattern); orderWrites alone
   // cannot tell two equal values apart (re-review M1).
   const ahead = (s: { step: number; row: number }) => s.step * dStep + s.row * dRow;
-  for (const { cell, step, row, len } of [...sources].sort((x, y) => ahead(y) - ahead(x) || x.step - y.step || x.row - y.row)) {
-    const to = { step: step + dStep, row: row + dRow };
-    if (!integer(to.step, 0, SCORE_MAX_STEPS - 1) || !integer(to.row, 0, SCORE_ROWS - 1)) throw new Error("That would push a note off the grid.");
-    if (to.step + len > model.steps) throw new Error("That would push a note past the end of the score.");
-    if (scoreFreeRun(working, to.step, to.row, len) !== len) throw new Error("Another note is in the way there.");
-    const op = scoreCellOperation(working, to.step, to.row, entryOf(cell));
-    sets.push(op); working = scoreApplyLocal(working, op);
+  for (const { value, step, row } of [...sources].sort((x, y) => ahead(y) - ahead(x) || x.step - y.step || x.row - y.row)) {
+    sets.push({ op: "set_cell", step: step + dStep, row: row + dRow, value });
   }
   return [...clears, ...sets];
 }
@@ -567,12 +638,11 @@ export function scoreDuplicateSelection(model: ScoreModel, keys: readonly string
   }
   let copied = 0, skipped = 0;
   const placed: string[] = [];
-  for (const { cell, step, row, len } of sources) {
+  const space = surfaceSpace(working);
+  for (const { cell, step, row } of sources) {
     const dest = step + shift;
-    if (scoreFreeRun(working, dest, row, len) !== len) { skipped++; continue; }
-    let op: ScoreOp;
-    try { op = scoreCellOperation(working, dest, row, entryOf(cell)); } catch { skipped++; continue; }
-    ops.push(op); working = scoreApplyLocal(working, op); copied++; placed.push(`${dest}:${row}`);
+    try { ops.push(placeInSpace(working, space, dest, row, cell)); } catch { skipped++; continue; }
+    copied++; placed.push(`${dest}:${row}`);
   }
   return { ops, copied, skipped, shift, keys: placed };
 }
