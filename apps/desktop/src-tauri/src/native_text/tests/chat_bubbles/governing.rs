@@ -588,7 +588,6 @@ async fn native_text_governing_exact_batch_survives_the_first_connection_closing
         assert_eq!(member.await_epoch("surviving original", 4).await, at_four);
     }
     assert_eq!(probe.requests.load(Ordering::SeqCst), 1);
-    drop(state);
     newest.close().await;
     other.close().await;
     survivor.close().await;
@@ -1137,7 +1136,6 @@ async fn native_text_contact_share_keeps_its_signed_reply_until_publication() {
     while let Some(task) = tasks.join_next().await {
         task.unwrap();
     }
-    drop(state);
     drop(member);
     founder.close().await;
 }
@@ -1223,7 +1221,6 @@ async fn native_text_contact_share_retries_original_capture_and_retires_on_lock(
         }
     }
     drop(source);
-    drop(state);
     drop(member);
     founder.close().await;
 }
@@ -1760,7 +1757,6 @@ async fn native_text_discovery_yields_before_preparing_the_tcp_probe() {
         .unwrap()
         .take();
     assert!(probe.prepared.load(Ordering::SeqCst));
-    drop((state, responder));
     left.close().await;
     right.close().await;
 }

@@ -1682,11 +1682,25 @@ enum PublicationSource {
     ),
 }
 
+// A row sends at most one original at a time. Bound both inline values
+// together to avoid a separate heap allocation on every submission.
+const _: () = assert!(
+    size_of::<Publication>() + size_of::<PublicationReceipt>()
+        <= NativeUiInvocationBudget::metadata_bytes()
+);
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the single charged publication inline"
+)]
 enum Publication {
     Founder(NativeTextFounderMemberPublication<catcoms_net::MeshService, OsCryptoRng>),
     Joined(NativeTextJoinedMemberPublication),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retain the original receipt through checkpointing"
+)]
 enum PublicationReceipt {
     Founder(NativeTextFounderMemberPublicationReceipt<catcoms_net::MeshService, OsCryptoRng>),
     Joined(NativeTextJoinedMemberPublicationReceipt),

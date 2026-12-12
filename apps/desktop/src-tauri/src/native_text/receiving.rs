@@ -627,7 +627,7 @@ async fn receive<R: tauri::Runtime>(
         return None;
     }
     let channel = source.channel();
-    let Some((original, status)) = with_row(state, source, move |selected, row, local, scope| {
+    let (original, status) = with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         #[cfg(test)]
         let open_started = SystemClock.monotonic_ms();
@@ -652,10 +652,7 @@ async fn receive<R: tauri::Runtime>(
         let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true)?;
         Some((original, status))
     })
-    .await
-    else {
-        return None;
-    };
+    .await?;
     let original = Arc::new(original);
     let status = retry_after_rollover(state, source, &original, status).await?;
     let target = original.projection_target_data();

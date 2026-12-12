@@ -24,11 +24,23 @@ enum Preparation {
     ),
 }
 
+// Both input and outcome slots are created before the critical section.
+// Keep the variant transitions allocation-free under the commit and table
+// guards. The existing Attempt bound covers FinalPreparation. Admitted holds
+// either a SaveJob or the original refused work until those guards are gone.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the preparation fits the bounded Attempt below"
+)]
 enum FinalPreparation {
     Founder(FounderFinal),
     Joined(Option<NativeTextJoinedMemberFinalPreparation<OsCryptoRng>>),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "do not allocate after admitting the original save"
+)]
 enum SaveJob {
     Founder(FounderJob),
     Joined(NativeTextJoinedMemberSaveJob<OsCryptoRng>),
@@ -45,6 +57,7 @@ impl SaveJob {
 pub(super) const BUSY: &str = "Chat is busy. Retry with the same message.";
 const STALE: &str = "The chat session changed. Retry with the same message.";
 const TEXT_LIMIT: usize = 8 * 1024;
+const SEND_CREDITS: usize = 8;
 
 struct Payment {
     _permit: OwnedSemaphorePermit,
@@ -212,9 +225,9 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             .try_acquire_owned()
             .map_err(|_| BUSY)?;
         let first = state.native_text.ui_budget.prepare().map_err(|_| BUSY)?;
-        let mut credits = Vec::with_capacity(8);
+        let mut credits = Vec::with_capacity(SEND_CREDITS);
         credits.push(first);
-        for _ in 1..8 {
+        for _ in 1..SEND_CREDITS {
             credits.push(state.native_text.ui_budget.prepare().map_err(|_| BUSY)?);
         }
         let payment = Arc::new(Payment {
@@ -535,6 +548,10 @@ struct Admitted {
     job: Option<Result<SaveJob, SaveAdmissionRefusal>>,
     _payment: Arc<Payment>,
 }
+#[expect(
+    clippy::large_enum_variant,
+    reason = "return unentered work without allocating under the table lock"
+)]
 enum SaveAdmissionRefusal {
     Founder(
         Box<
@@ -749,7 +766,18 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
 
 const _: () = assert!(
     std::mem::size_of::<Invocation>() + std::mem::size_of::<Attempt>() + 3 * TEXT_LIMIT + 4096
-        <= 8 * 4096
+        <= SEND_CREDITS * 4096
+);
+// Keep the original headroom check above. During admission both slots can
+// coexist until the store and table guards leave. Also bound that overlap
+// against the actual metadata quote, including the boxed native custody.
+const _: () = assert!(
+    size_of::<Invocation>()
+        + size_of::<Attempt>()
+        + size_of::<Custody>()
+        + size_of::<Admitted>()
+        + 3 * TEXT_LIMIT
+        <= SEND_CREDITS * NativeUiInvocationBudget::metadata_bytes()
 );
 
 #[cfg(test)]

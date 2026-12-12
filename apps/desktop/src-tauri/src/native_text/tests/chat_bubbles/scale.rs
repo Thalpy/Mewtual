@@ -183,7 +183,7 @@ async fn partitioned_members(size: usize) {
         write_replies(&right, &right_label, right_writers, base),
     );
     for (holder, other) in [(&left, &right_bubble), (&right, &left_bubble)] {
-        for (id, _) in &other.originals {
+        for id in other.originals.keys() {
             assert_eq!(
                 selected_after_busy(holder, *id).await,
                 None,

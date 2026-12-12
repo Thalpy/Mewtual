@@ -3177,7 +3177,8 @@ mod tests {
         }));
         let (finish, capture_ready) = tokio::sync::oneshot::channel();
         let mut admission = std::pin::pin!(admit_replay_row(&clock, 550, &mut row_wait, async {
-            Ok(capture_ready.await.unwrap())
+            capture_ready.await.unwrap();
+            Ok(())
         }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(admission.as_mut().poll(&mut cx).is_pending());

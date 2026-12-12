@@ -661,7 +661,6 @@ async fn a_departed_studio_requester_cancels_an_already_detached_workspace_turn(
     assert!(!original.completed());
     drop(turn);
     drop(source);
-    drop(state);
     desktop.close().await;
 }
 
@@ -1753,7 +1752,6 @@ async fn native_text_paid_history_stage_selects_before_the_next_row_waiter() {
     .unwrap();
     assert_eq!(covered, Some(action));
     assert_eq!(probe.attempts.load(Ordering::SeqCst), 1);
-    drop(state);
     member.close().await;
     founder.close().await;
 }

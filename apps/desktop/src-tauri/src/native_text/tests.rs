@@ -2159,7 +2159,6 @@ async fn native_workspace_wiki_solo_save_retry_history_and_cold_reopen() {
         .await
         .unwrap();
     drop(close);
-    drop(state);
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
@@ -2545,7 +2544,6 @@ async fn workspace_files_stream_reject_stale_origin_and_reopen_verified_content(
         .await
         .unwrap();
     drop(close);
-    drop(state);
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
@@ -2959,7 +2957,6 @@ async fn workspace_studio_editor_creates_edits_and_reopens_the_original_score() 
         .await
         .unwrap();
     drop(close);
-    drop(state);
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
@@ -3134,7 +3131,6 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
         .await
         .unwrap();
     drop(_close);
-    drop(state);
     drop((other, main, app));
 
     let (reopened, window, cold_queue) = self::app(path, None, true);
