@@ -1102,6 +1102,7 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
   ] })));
   ipc.on("publish_pix", () => deferred<unknown>().promise);
   const m = mountStudio(ipc);
+  let disposed = false;
   try {
     await settled();
     state.studio.selected = OBJ;
@@ -1112,6 +1113,8 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     paint();
     const art = m.target.querySelector<HTMLCanvasElement>(".st-canvas")!;
     const overlay = m.target.querySelector<HTMLCanvasElement>(".st-overlay")!;
+    const undoButton = m.target.querySelector<HTMLButtonElement>('[title="undo [ctrl+z]"]')!;
+    assert.equal(undoButton.disabled, true, "a newly opened frame has no undo history");
     assert.deepEqual([art.width, art.height], [192, 144]);
     assert.ok(artWrites > 0 && gridStrokes > 0 && onionWrites > 0, "the frame, grid and onion skin were drawn");
 
@@ -1128,6 +1131,10 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     assert.deepEqual({ artWrites, overlayClears, gridStrokes, onionWrites }, before, "an unrelated session notice leaves the canvas alone");
 
     let layoutReads = 0;
+    // Even a same-value assignment clears the canvas. Reading the final size
+    // alone would miss a regression to resetting the backing store on input.
+    const resizes = new w.MutationObserver(() => {});
+    resizes.observe(art.parentElement!, { subtree: true, attributes: true, attributeFilter: ["width", "height"] });
     art.getBoundingClientRect = () => { layoutReads++; return { left: 0, top: 0, width: 768, height: 576 } as DOMRect; };
     overlay.setPointerCapture = () => {};
     function pointer(type: string, x: number, y: number, pressure = 0.25) {
@@ -1136,6 +1143,7 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     }
     overlay.dispatchEvent(pointer("pointerdown", 10, 10));
     flushSync();
+    assert.equal(undoButton.disabled, false, "toolbar tracks the snapshot even before the next paint");
     for (let x = 20; x < 25; x++) {
       const event = pointer("pointermove", x, 10);
       Object.defineProperty(event, "getCoalescedEvents", { value: () => [pointer("pointermove", x, 16, 1), event] });
@@ -1157,6 +1165,8 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     assert.equal(overlayClears, before.overlayClears + 1);
     assert.equal(gridStrokes, before.gridStrokes, "moving the brush never rebuilds the grid");
     assert.equal(onionWrites, before.onionWrites, "painting never rebuilds the previous frame");
+    assert.equal(resizes.takeRecords().length, 0);
+    resizes.disconnect();
 
     let available = false, requests = 0;
     ipc.on("request_blob_bounded", ({ cid }) => {
@@ -1178,8 +1188,17 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     await settled();
     assert.equal(requests, 2);
     assert.ok(m.target.querySelector(".st-onion"));
-  } finally {
+    paint();
+    m.click(".st-layer.on .eye");
+    overlay.dispatchEvent(pointer("pointermove", 28, 10));
+    flushSync();
+    const pending = [...callbacks.keys()];
+    assert.ok(pending.length >= 2, "both the layer toggle and cursor await presentation");
+    disposed = true;
     m.done();
+    assert.ok(pending.every(handle => !callbacks.has(handle)), "unmount cancels both pending paints");
+  } finally {
+    if (!disposed) m.done();
     w.HTMLCanvasElement.prototype.getContext = originalContext;
     if (originalImage) Object.defineProperty(globalThis, "ImageData", originalImage);
     else Reflect.deleteProperty(globalThis, "ImageData");

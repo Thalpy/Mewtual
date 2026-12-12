@@ -3766,7 +3766,15 @@ The December Flipnote rendering pass keeps the art canvas at the document's pixe
 uses CSS for Fit and zoom. The cursor and art combine redraw requests on the display clock. The
 grid and size-checked onion skin have separate paint dependencies, so other Studio notifications
 and brush motion do not rebuild them. Coalesced input samples still update the raster immediately,
-including the pixels that pointer-up or navigation stages for saving.
+including the pixels that pointer-up or navigation stages for saving. Theme changes repaint artwork,
+onion skin and thumbnails only when adaptive colours are enabled and the resolved palette changes.
+Undo and Redo publish their availability to the toolbar when the snapshot stack changes.
+
+The opt-in Edge scenario `FLOW_SCENARIO=studio-canvas` for `npm --prefix apps/desktop run test:flows`
+uses the Moon cat fixture to check canvas pixels, layer visibility, history, palette updates, and
+fractional Fit alignment at 125% and 150% emulated display scaling. It logs drawing work for
+96 pen moves over 12 display frames at 6× zoom. Synthetic pen input and a pending publication
+keep this a rendering check. It does not exercise native pen capture or durable saves.
 
 Known gaps and follow-ups: unconfirmed-preview drafts are still excluded from automatic handoff
 (reconciliation needs a design); restored queued work still waits for an explicit Save after

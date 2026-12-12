@@ -218,6 +218,13 @@
   let rasterRef = $state("");
   const refKey = (object: string, frame: string, cid: string, bytes: number) => `${object}/${frame}/${cid}/${bytes}`;
   const undo = new UndoStack();
+  // The snapshot stack is deliberately outside Svelte. Publish just its two
+  // button states after a stack change, including a press on unchanged ink
+  // that clears redo without scheduling a paint.
+  let canUndo = $state(false), canRedo = $state(false);
+  function syncHistory() { canUndo = undo.canUndo; canRedo = undo.canRedo; }
+  function checkpoint(r: PixRaster) { undo.push(r); syncHistory(); }
+  function clearHistory() { undo.clear(); syncHistory(); }
   let tool = $state<Tool>("pen");
   let shape = $state<Shape>("ellipse");
   let shapeFill = $state(false);
@@ -317,6 +324,9 @@
     return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
   }
   let roleLut = $state.raw<Record<number, [number, number, number]>>({});
+  // Art and thumbnails share this identity. While adaptation is off they
+  // need no palette updates, but the guides still follow the viewer's accent.
+  const activeRoles = $derived(adaptOn ? roleLut : null);
   let guideAccent = $state("#977df2");
   function refreshRoles() {
     const styles = getComputedStyle(document.documentElement);
@@ -331,12 +341,16 @@
     set(6, cssRgb(styles, "--border"));
     set(7, cssRgb(styles, "--faint"));
     set(8, cssRgb(styles, "--text-2"));
-    roleLut = out;
+    // Root styles also carry typography, scale and other unrelated options.
+    // Preserve identity unless a colour changed or a role gained/lost a value.
+    if (Object.keys(out).length !== Object.keys(roleLut).length ||
+        Object.entries(out).some(([role, rgb]) => rgb.some((v, i) => roleLut[Number(role)]?.[i] !== v))) {
+      roleLut = out;
+    }
     guideAccent = styles.getPropertyValue("--accent").trim() || "#977df2";
   }
   function resolve(e: PixPaletteEntry): readonly [number, number, number] {
-    if (adaptOn && e.role !== 0) { const c = roleLut[e.role]; if (c) return c; }
-    return [e.r, e.g, e.b];
+    return activeRoles?.[e.role] ?? [e.r, e.g, e.b];
   }
   function wellCss(e: PixPaletteEntry): string {
     const [r, g, b] = resolve(e);
@@ -375,7 +389,7 @@
     raster = r;
     rasterOwner = objectId ? { generation: session.generation, object: objectId, frame: frameId } : null;
     rasterRef = unsaved ? "unsaved" : rec ? refKey(objectId, frameId, rec.cid, rec.bytes) : "";
-    undo.clear();
+    clearHistory();
     dirty = false;
     paintRev++;
   }
@@ -488,24 +502,24 @@
     (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
     e.preventDefault();
     if (tool === "pen" || tool === "eraser") {
-      undo.push(raster);
+      checkpoint(raster);
       stroking = true;
       last = c;
       edited(paintDot(raster, layer, c[0], c[1], paintValue(), sizeFor(e), mirror));
     } else if (tool === "fill") {
-      undo.push(raster);
+      checkpoint(raster);
       edited(floodFill(raster, layer, c[0], c[1], color));
       commit();
     } else if (tool === "shape") {
       anchor = c;
       previewCells = [];
     } else if (tool === "stamp") {
-      undo.push(raster);
+      checkpoint(raster);
       const bm = STAMPS[stampIdx].bm;
       edited(stampBitmap(raster, layer, c[0] - (bm.w >> 1), c[1] - (bm.h >> 1), bm, mirror));
       commit();
     } else if (tool === "text") {
-      undo.push(raster);
+      checkpoint(raster);
       const bm = textBitmap(textDraft, color);
       edited(stampBitmap(raster, layer, c[0], c[1], bm, mirror));
       commit();
@@ -545,7 +559,7 @@
       last = null;
       commit();
     } else if (anchor && tool === "shape" && c) {
-      undo.push(raster);
+      checkpoint(raster);
       edited(paintShape(raster, layer, shape, anchor[0], anchor[1], c[0], c[1], color, brush, shapeFill, mirror));
       anchor = null;
       previewCells = [];
@@ -561,8 +575,8 @@
   // Undo and Redo are edits: they change the raster and mark it for saving, so they run only where
   // a stroke could (`canEdit`). In a document that had turned read-only they dirtied a raster that
   // staging then refused, leaving no save card and refusing every departure (review of 13792739).
-  function doUndo() { if (canEdit && raster && undo.undo(raster)) { dirty = true; paintRev++; commit(); } }
-  function doRedo() { if (canEdit && raster && undo.redo(raster)) { dirty = true; paintRev++; commit(); } }
+  function doUndo() { if (canEdit && raster && undo.undo(raster)) { syncHistory(); dirty = true; paintRev++; commit(); } }
+  function doRedo() { if (canEdit && raster && undo.redo(raster)) { syncHistory(); dirty = true; paintRev++; commit(); } }
 
   /// Strokes on the canvas that can no longer enter the save queue, because the document became
   /// read-only under them (a history fault). Staging refuses them, and so would every departure
@@ -690,7 +704,7 @@
     if (!ctx) return;
     // Zoom only changes the CSS size of the art. Session notices can replace the raster
     // through the effect below; unrelated network and save updates need no bitmap work.
-    void paintRev; void raster; void layerVisible; void adaptOn; void roleLut;
+    void paintRev; void raster; void layerVisible; void activeRoles;
     const draw = requestAnimationFrame(() => drawFrame(ctx));
     return () => cancelAnimationFrame(draw);
   });
@@ -732,7 +746,7 @@
     if (rasterRef === "unsaved" && raster && rec && sameBytes(session.blob(rec.cid, rec.bytes), raster.encode())) { rasterRef = wanted; return; }
     if (unsaved || (rec && session.blob(rec.cid, rec.bytes))) { loadRaster(); return; }
     // The current reference has no valid bytes here: a stale raster must not stand in for it.
-    if (raster) { raster = null; rasterRef = ""; undo.clear(); paintRev++; }
+    if (raster) { raster = null; rasterRef = ""; clearHistory(); paintRev++; }
     if (rec) session.want(rec.cid, rec.bytes, 0);
   });
   $effect(() => {
@@ -742,9 +756,7 @@
     untrack(() => { if (id) session.watchRecovery(id); });
   });
 
-  /// What a thumbnail's colours depend on besides its own bytes. A new object only when the
-  /// adaptive palette is switched or the theme's role colours are re-read.
-  const thumbPalette = $derived({ adaptOn, roleLut });
+  const thumbPalette = $derived(activeRoles);
   /// Held bytes for one timeline record, re-read with the session (a blob arriving, an eviction).
   function heldOf(cid: string, bytes: number): Uint8Array | undefined { void studio.rev; return session.blob(cid, bytes); }
 
@@ -1764,8 +1776,8 @@
         <button type="button" class="st-tool" class:on={onion} title="onion skin [o]" onclick={() => (onion = !onion)}><svg viewBox="0 0 16 16"><rect x="2" y="2" width="8" height="8" rx="1"></rect><rect x="6" y="6" width="8" height="8" rx="1"></rect></svg><span class="k">o</span></button>
         <button type="button" class="st-tool" class:on={grid} title="gridlines [#]" onclick={() => (grid = !grid)}><svg viewBox="0 0 16 16"><rect x="2" y="2" width="12" height="12" rx="1"></rect><path d="M6 2v12M10 2v12M2 6h12M2 10h12"></path></svg><span class="k">#</span></button>
         <span class="grow"></span>
-        <button type="button" class="st-tool" title="undo [ctrl+z]" disabled={!canEdit || !undo.canUndo} onclick={doUndo}><svg viewBox="0 0 16 16"><path d="M6 4L3 7l3 3"></path><path d="M3 7h6.5a3.5 3.5 0 010 7H7"></path></svg></button>
-        <button type="button" class="st-tool" title="redo [ctrl+shift+z]" disabled={!canEdit || !undo.canRedo} onclick={doRedo}><svg viewBox="0 0 16 16"><path d="M10 4l3 3-3 3"></path><path d="M13 7H6.5a3.5 3.5 0 000 7H9"></path></svg></button>
+        <button type="button" class="st-tool" title="undo [ctrl+z]" disabled={!canEdit || !canUndo} onclick={doUndo}><svg viewBox="0 0 16 16"><path d="M6 4L3 7l3 3"></path><path d="M3 7h6.5a3.5 3.5 0 010 7H7"></path></svg></button>
+        <button type="button" class="st-tool" title="redo [ctrl+shift+z]" disabled={!canEdit || !canRedo} onclick={doRedo}><svg viewBox="0 0 16 16"><path d="M10 4l3 3-3 3"></path><path d="M13 7H6.5a3.5 3.5 0 000 7H9"></path></svg></button>
       </div>
 
       <div class="st-canvas-card">
