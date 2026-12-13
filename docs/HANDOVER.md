@@ -9,8 +9,8 @@ trace does not establish a lost reply. Two rejoin tests also exhausted the
 capture budget before reporting registration.
 
 For an installed invitation, the parked-runtime check, registration and
-selection now each join the original row queue within the existing local
-capture budget. The mounted vault has one joined runtime. Its row context
+selection now share one original row turn. Each capture retains its
+existing budget and the turn ends before publication or TCP. The mounted vault has one joined runtime. Its row context
 differs from the invitation token. Registration still checks the original
 invitation and token, and publication checks the exact membership.
 Governing polls release metadata before the row, including a fresh negative
@@ -21,6 +21,17 @@ and review work for three scheduling opportunities. At the next eligible
 opportunity after ten seconds it also stops deferring, even if fewer turns
 ran. In-flight work retains its original bounds. The scheduler keeps the
 existing wire cadence, paid replay, loss-hint debt and selection checks.
+A ready peer gets an initial inventory opportunity before maintenance.
+A queued reconciliation rechecks the action and target under the permit
+to avoid another physical read after the original writer settled the debt.
+
+At `540f5d51`, the Windows fixture measured queue waits of 778 and 744 ms
+before the parked checks. Both subsequent registration attempts exhausted
+the local budget while queuing again. With one turn the two fixtures
+reconnected on the first admitted worker. In the focused provider run,
+five settled reservations avoided a second disk read and the last required
+reply was selected 10.9 seconds before the cutoff. This is one local result,
+not a worst-case latency guarantee.
 
 [Linux desktop CI at the same head](https://github.com/Thalpy/Mewtual/actions/runs/48950124654/job/150555090037)
 failed first in the Voice V2 local-discovery refusal media test during the

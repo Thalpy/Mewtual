@@ -765,14 +765,33 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut review_contact = None;
     let mut review_frozen = false;
     let mut approvals = ApprovalSweep::default();
+    // A peer can already be approved when the workers start. Give its
+    // first inventory one opportunity before periodic review/catalogue
+    // probes enter the same FIFO. Later turns retain the normal cadence.
+    let mut startup = true;
     loop {
-        let delay = if replay.is_some() { REPLAY_TURN } else { TURN };
+        let delay = if startup {
+            Duration::ZERO
+        } else if replay.is_some() {
+            REPLAY_TURN
+        } else {
+            TURN
+        };
+        let mut opened = None;
         let completed = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
             completed = exact.join_next(), if exact_peer.is_some() => completed,
+            // Consume a verified page promptly instead of idling after
+            // the provider has paid for the response. Never shorten a
+            // parked replay's cooldown or advance the peer_due gate.
+            result = inventory.join_next(), if !inventory.is_empty() && replay.is_none() => {
+                opened = result;
+                None
+            }
             _ = SystemClock.sleep(delay) => None,
         };
+        let first_turn = std::mem::take(&mut startup);
         let state = app.state::<AppState>();
         if let Some(completed) = completed {
             exact_peer = None;
@@ -796,7 +815,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         {
             suspended = None;
         }
-        if let Some(finished) = inventory.try_join_next() {
+        if let Some(finished) = opened.or_else(|| inventory.try_join_next()) {
             if inventory_peer.take().is_none() {
                 // Even a failed or slow review turn leaves ordinary
                 // discovery an opportunity before starting another.
@@ -911,6 +930,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         // Respect any maintenance turn already owed after a loss hint.
         // This changes neither peer ordering nor the wire pacing gate.
         let maintenance_available = maintenance_available
+            && (!first_turn || peers.is_empty())
             && (owe_maintenance_after_loss
                 || !maintenance.defer(
                     now,
@@ -1337,6 +1357,15 @@ async fn reconcile_archive_change(
         source,
         (Some(local_turn_deadline()), TURN, None),
         move |original, row, local, scope| {
+            // The timer can observe a reservation mid-write and wait
+            // behind the very selector that clears it. Recheck under
+            // that same permit before paying for another physical proof.
+            // Interrupted writes (including invalidated ones) remain due.
+            if !local.archive_change_pending(change) {
+                #[cfg(test)]
+                eprintln!("chat history skipped settled write {:?}", change.action);
+                return None;
+            }
             let selected =
                 original.selected_archive_target_data(&row, channel, change.action, &scope);
             #[cfg(test)]

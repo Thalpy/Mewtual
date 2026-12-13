@@ -351,7 +351,8 @@ pub(super) async fn capture_once<T>(
 }
 
 /// An already installed invitation shares the metadata slot with its
-/// history worker. Queue each local proof separately, within the existing
+/// history worker. Queue once for the local reconnect proofs. Rejoining
+/// at each cut would let multiple long history turns consume the next
 /// capture budget. The vault has one mounted joined runtime. Its row
 /// context and the invitation invocation token are distinct values.
 /// Registration still checks both the original token and invite binding
@@ -359,7 +360,6 @@ pub(super) async fn capture_once<T>(
 async fn selection_turn(
     state: &AppState,
     invocation: &Invocation,
-    phase: &'static str,
 ) -> Result<
     (
         SelectionPreparation,
@@ -401,7 +401,7 @@ async fn selection_turn(
         };
         #[cfg(test)]
         eprintln!(
-            "native Join {phase} row wait {} ms, installed {}",
+            "native Join parked runtime row wait {} ms, installed {}",
             SystemClock.monotonic_ms().saturating_sub(started),
             permit.is_some()
         );
@@ -415,8 +415,7 @@ async fn selection_turn(
         .await
         .map_err(|_| {
             #[cfg(test)]
-            eprintln!("native Join {phase} exceeded local admission budget");
-            let _ = phase;
+            eprintln!("native Join parked runtime exceeded local admission budget");
             BUSY.to_owned()
         })?
 }
@@ -425,20 +424,26 @@ async fn complete(
     state: &AppState,
     invocation: &Arc<Invocation>,
 ) -> Result<(NativeTextJoinedRowSelection, bool), String> {
-    let (selection, permit) = selection_turn(state, invocation, "parked runtime").await?;
+    let (selection, turn) = selection_turn(state, invocation).await?;
     let original = invocation.clone();
-    let parked = tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
+    let (parked, turn) = tauri::async_runtime::spawn_blocking(move || {
+        let permit = turn;
         let prepared = selection;
         // Refuse malformed/downgraded codes before any visible native work.
         original.invite()?;
         prepared
             .has_parked_runtime(&original.account)
+            .map(|parked| (parked, permit))
             .map_err(|_| join_phase_failed("checking for a parked runtime"))
     })
     .await
     .map_err(|_| join_phase_failed("running the parked-runtime check"))??;
     if !parked {
+        // An installed runtime disappearing during capture cannot turn
+        // a queued reconnect into a first Join or carry a guard onto TCP.
+        if turn.is_some() {
+            return Err(listing::STALE.to_owned());
+        }
         let prepared: NativeTextJoinedRequestPreparation =
             capture_active(state, invocation, |sources, command| {
                 sources.capture_join_request(command)
@@ -542,10 +547,15 @@ async fn complete(
         #[cfg(test)]
         join_progress("installed the original Welcome");
     }
-    let (selection, permit) = selection_turn(state, invocation, "registration").await?;
+    // Each proof still gets fresh generation and metadata checks. Move
+    // the turn into each blocking cut, including when its observer drops.
+    let selection = capture_active(state, invocation, |sources, command| {
+        sources.capture_joined_selection(command)
+    })
+    .await?;
     let original = invocation.clone();
-    tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
+    let permit = tauri::async_runtime::spawn_blocking(move || {
+        let permit = turn;
         let prepared = selection;
         let invite = original.invite()?;
         prepared
@@ -557,13 +567,17 @@ async fn complete(
                 &original.account,
                 &mut OsCryptoRng,
             )
+            .map(|_| permit)
             .map_err(|error| observed_join_error("registered", error))
     })
     .await
     .map_err(|_| FAILED)??;
     #[cfg(test)]
     join_progress("registered the original membership");
-    let (selection, permit) = selection_turn(state, invocation, "selection").await?;
+    let selection = capture_active(state, invocation, |sources, command| {
+        sources.capture_joined_selection(command)
+    })
+    .await?;
     #[cfg(test)]
     join_progress("captured registered selection");
     let original = invocation.clone();

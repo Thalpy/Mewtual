@@ -350,6 +350,16 @@ impl NativeMemberWork {
             })
     }
 
+    /// Called under the original row permit after a queued read. A slot
+    /// may have been reused since the timer sampled it. The action and
+    /// target together identify the debt, irrespective of UI invalidation.
+    pub(super) fn archive_change_pending(&self, attempted: ArchiveChange) -> bool {
+        self.pending_archive_changes()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry.action == attempted.action && entry.target == attempted.target)
+    }
+
     /// Retire only the exact outstanding entry. A confirmed absence is safe
     /// because a mounted row stages actions without a live effect.
     pub(super) fn reconcile_archive_change(
@@ -948,10 +958,15 @@ mod tests {
         );
         assert_eq!(work.reconcile_archive_change(create, Some(target)), None);
         assert_eq!(work.reserve_archive_change(other, other), Some(true));
+        // The queued observation predates both settlement and slot reuse.
+        assert!(!work.archive_change_pending(create));
+        assert!(work.archive_change_pending(mutation));
         let [Some(unselected), ..] = work.pending_archive_changes() else {
             panic!("the freed slot must accept a new attempt");
         };
+        assert!(work.archive_change_pending(unselected));
         assert_eq!(work.reconcile_archive_change(unselected, None), Some(other));
+        assert!(!work.archive_change_pending(unselected));
         assert_eq!(
             work.reconcile_archive_change(mutation, None),
             Some(mutation.target)
