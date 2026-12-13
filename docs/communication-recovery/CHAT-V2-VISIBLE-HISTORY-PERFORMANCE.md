@@ -71,6 +71,10 @@ debug toggle or log content, tokens, key material, paths, or peer identities.
   is being reselected. Test partial and complete replies with a burst of
   receipt notices. Check the same token saves once before the next target,
   invalidated controls stay hidden and surviving notices resume in the same view.
+  With an older unresolved Create and a later press for that conversation,
+  keep issuing receipt notices less than five seconds apart. Hold one reader
+  over the deadline. Check that its release admits the original token first,
+  the later press saves once in order and an actual failure backs off.
 - Alternate order and perform at least 30 independent runs per workload/build
   after warm-up. Record time to first and all visible checked bodies, press to
   durable saved-local receipt, p50/p95 and worst observed values, Busy counts,

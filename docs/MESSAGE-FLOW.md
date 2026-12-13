@@ -44,7 +44,10 @@ before the first selection. A receipt also retires its own prior selection
 immediately. The app coalesces pending own receipts by loaded Create and
 admits one at a time behind the writer, checking the current view and window.
 A Busy reply leaves the visible row for ordinary viewport backoff.
-Existing native admission, retry backoff and session retirement are unchanged.
+History and own-message reads no longer restart the ordinary retry timer.
+If it expires during a read, the current request finishes before the due pass
+takes the lane. Reader occupation consumes no attempt. Actual retries keep
+the existing exponential backoff and session retirement cancels a due wake.
 Earlier and later pages use the fixed end of the selected window and release
 the read lane between requests.
 When the loaded own history contains no Create candidate, the browser searches

@@ -48,6 +48,8 @@ the mounted browser flow also tests the automatic wake and resumed viewport
 timer with mock IPC. Mutation batches recheck writer priority between
 targets. Own receipts invalidate stale selections immediately and wait
 for the same lane, with at most one queued notice per loaded Create.
+A receipt or viewport read leaves the ordinary sealed retry deadline armed.
+An expired wake waits for reader release and precedes the next receipt.
 The Tauri
 `native_text_history_send_during_a_populated_revision_scan` case exercises
 overlapping router calls against a temporary vault. It forces one Busy refusal

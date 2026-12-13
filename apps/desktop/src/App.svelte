@@ -3815,7 +3815,9 @@
   // A remounted App gets a new flag; an old callback can never re-open this one.
   let uiSessionRetired = false;
   const pendingSendRetry = new PendingSendRetry(async (session) => {
-    if (!locked && uiStateReady && session === uiStateLoadGeneration) await retryPendingSends(true);
+    // The reader-release path can run inside the scheduling effect. Avoid
+    // subscribing that effect to the driver's transient journal reads.
+    if (!locked && uiStateReady && session === uiStateLoadGeneration) await untrack(() => retryPendingSends(true));
   });
   // Register before ANY other onMount/onDestroy cleanup: a later media or
   // preview teardown may throw, and Svelte does not finally-run later hooks.
@@ -3824,7 +3826,8 @@
     pendingSendRetry.update(
       !locked && uiStateReady && !windowCloseInFlight ? uiStateLoadGeneration : null,
       chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
-      sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
+      sending || (chatBackend==="text-v2" ? nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
+      chatBackend === "text-v2" && (nativeHistoryLoading || nativeOwnLoading),
     );
     if (chatBackend === "text-v2" && uiStateReady && !locked && !uiSessionRetired && !windowCloseInFlight
       && !sending && !busy && nativeQueueSeal === null && !nativeHistoryLoading && !nativeOwnLoading && nativeRetryGeneration === null) {
@@ -7811,7 +7814,7 @@
     return intent.kind === "create" && nativeComposer.readyFirst(intent, nativeTextIntents) && nativeIntentCanRetry(intent);
   }
   function nativeWriterWaiting() {
-    return sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady);
+    return pendingSendRetry.due || sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady);
   }
   async function retryNativeTextRequests(firstAttemptsOnly = false) {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;

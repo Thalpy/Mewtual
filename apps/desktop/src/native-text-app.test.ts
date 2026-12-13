@@ -315,6 +315,49 @@ test("actual native scheduler retries old v4 custody without guessing whether an
  assert.deepEqual(app.state().nativeTextIntents,{});assert.equal(app.state().draft,"original");
  assert.equal(app.state().submissions.length,1);app.done();
 });
+test("a restored token due during receipt reads owns the next turn before later same-room sends", async () => {
+  const app = pendingManagerApp(retained);
+  try {
+    await app.hydrate();
+    app.nativeConversation(7, "9", context);
+    app.nativeHistory({ backend: "text-v2", scope: "own-saved-originals", next: "1", end_exclusive: "1", items: [row] });
+    await app.nativeRefresh();
+    app.type("later");
+    assert.equal(await app.manualSend(), "uncertain");
+    const later = Object.keys(app.state().sealed.nativeTextIntents).find(key => key !== token);
+    assert.ok(later);
+    app.syncRetry();
+    const notice = { server: 7, channel: "9", context, action: row.action };
+    for (let n = 0; n < 3; n++) {
+      const held = deferred<unknown>();
+      app.nativeOwnHistory(held.promise);
+      await app.receiveNotice(notice);
+      app.syncRetry(); app.syncRetry();
+      assert.deepEqual(app.retryTimers(), [5000], "reader admission leaves the session timer armed");
+      if (n === 2) {
+        app.fireRetry();
+        await app.receiveNotice(notice);
+        app.syncRetry();
+        assert.equal(app.state().submissions.length, 0);
+      }
+      held.resolve({ backend: "text-v2", scope: "own-message-revision", action: row.action, scanning: false, item: null });
+      await settle();
+      if (n !== 2) app.syncRetry();
+    }
+    const reads = app.nativeOwn().calls.length;
+    const first = deferred<unknown>();
+    app.answer(async args => args.retryToken === token ? first.promise
+      : { ...saved(args), message_id: "ab".repeat(32), ordinal: "2" });
+    app.syncRetry(); await settle();
+    assert.equal(app.nativeOwn().calls.length, reads, "no next receipt while the writer is due");
+    assert.equal(app.state().submissions[0].args.retryToken, token);
+    first.resolve({ ...saved({ retryToken: token }), message_id: "ac".repeat(32), ordinal: "1" });
+    await new Promise<void>(resolve => setImmediate(resolve));
+    assert.deepEqual(app.state().submissions.map((call: { args: { retryToken: string } }) => call.args.retryToken), [token, later]);
+    assert.deepEqual(app.state().sealed.nativeTextIntents, {});
+  } finally { app.done(); }
+});
+
 test("native automatic retry owns admission and preserves a draft edited while its seal waits",async()=>{
  const app=pendingManagerApp(retained);await app.hydrate();app.nativeConversation(7,"9",context);const gate=deferred();app.holdSave(gate.promise);app.answer(async args=>saved(args));
  const retry=app.nativeRetry();await settle();app.type("different draft");
