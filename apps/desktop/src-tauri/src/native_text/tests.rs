@@ -1819,6 +1819,9 @@ async fn command_after_busy(
 
 enum CommandCompletion<'a> {
     Worker,
+    // Preserve pre-cover retries, but return the very first IPC result
+    // after the mint probe sees a journal-covered packet, including Busy.
+    CoveredMint(&'a MembershipReplyProbe),
     Reply(&'a mut tokio::task::JoinSet<()>),
 }
 
@@ -1839,6 +1842,12 @@ async fn command_after_busy_at(
         if let Some(work) = pending {
             match &mut completion {
                 CommandCompletion::Worker => work.await,
+                CommandCompletion::CoveredMint(probe) => {
+                    work.await;
+                    if probe.body.lock().unwrap().is_some() {
+                        return reply.await.unwrap();
+                    }
+                }
                 CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
             }
         }
@@ -9020,22 +9029,38 @@ async fn native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet
 
     let probe = MembershipReplyProbe::new();
     *state.native_text.mint_reply_probe.lock().unwrap() = Some(probe.clone());
-    let mint = command_value_after_busy(
-        &window,
-        &queue,
-        "mint_invite_fresh",
-        invite_mint::BUSY,
-        args,
-    );
-    let contend = async {
-        probe.ready.arrived.notified().await;
-        let table = state.servers.lock().await;
-        probe.ready.release.notify_one();
-        probe.waiting_for_table.notified().await;
-        drop(table);
-    };
-    let (code, ()) = timeout(Duration::from_secs(15), async {
-        tokio::join!(mint, contend)
+    let code = timeout(Duration::from_secs(15), async {
+        let mint = command_after_busy_at(
+            &window,
+            &queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            args.clone(),
+            CommandCompletion::CoveredMint(&probe),
+        );
+        tokio::pin!(mint);
+        tokio::select! {
+            _ = probe.ready.arrived.notified() => {}
+            _ = &mut mint => panic!("mint ended before covering its packet"),
+        }
+        {
+            let _table = state.servers.lock().await;
+            probe.ready.release.notify_one();
+            let tauri::ipc::InvokeResponse::Err(error) = mint.await else {
+                panic!("the covered packet escaped the busy reply fence");
+            };
+            assert_eq!(error.0, serde_json::json!(invite_mint::BUSY));
+        }
+
+        // A separate invocation must recover exactly the covered bytes.
+        command_value_after_busy(
+            &window,
+            &queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            args,
+        )
+        .await
     })
     .await
     .expect("the identical retry must publish the original covered invite");

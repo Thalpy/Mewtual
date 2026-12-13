@@ -157,11 +157,6 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             }
             Ok((commit, store, table))
         })();
-        #[cfg(test)]
-        if let Some(probe) = probe {
-            assert!(matches!(&admit, Err(error) if *error == BUSY));
-            probe.waiting_for_table.notify_one();
-        }
         match admit {
             Ok((_commit, _store, _table)) => resolver.resolve(InvokeResponseBody::Json(body)),
             Err(error) => resolver.reject(error),
