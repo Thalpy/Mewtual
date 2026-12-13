@@ -14,7 +14,7 @@
   import { check, type Update } from "@tauri-apps/plugin-updater";
   import { relaunch } from "@tauri-apps/plugin-process";
   import { onDestroy, onMount, tick, untrack } from "svelte";
-  import { SvelteSet } from "svelte/reactivity";
+  import { SvelteMap, SvelteSet } from "svelte/reactivity";
   import { CallMappingSession } from "./call-mappings.ts";
   import { renderMessage, nativeMessagePreview, renderTextDocument, renderWiki, parseRedirect, tocDirective } from "./render";
   import {
@@ -435,10 +435,9 @@
   let rejoinRestart = $state(false);
   let nativeOriginals = $state.raw<NativeOriginal[]>([]);
   let nativeOwnMessages = $state.raw<Record<string, NativeOwnMessage>>({});
-  // History refresh and a receipt notification may select the same revision concurrently.
+  // A receipt can invalidate a selection while its IPC reply is outstanding.
   const nativeOwnSelections = new Map<string, { current: () => boolean }>();
-  const nativeOwnReceiptReads = new Map<string, () => Promise<void>>();
-  let nativeOwnReceiptPump: Promise<void> | null = null;
+  const nativeOwnReceiptReads = new SvelteMap<string, () => boolean>();
   let nativeOwnLoading = $state(false);
   let nativeReceived = $state.raw<NativeReceived[]>([]);
   let nativeReceivedScope = $state.raw<{ server: number; channel: string; context: string } | null>(null);
@@ -3828,9 +3827,14 @@
       sending || (chatBackend==="text-v2" ? nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
     );
     if (chatBackend === "text-v2" && uiStateReady && !locked && !uiSessionRetired && !windowCloseInFlight
-      && !sending && !busy && nativeQueueSeal === null && !nativeHistoryLoading && !nativeOwnLoading && nativeRetryGeneration === null
-      && Object.values(nativeTextIntents).some(freshNativeCreateReady)) {
-      untrack(() => void retryNativeTextRequests(true));
+      && !sending && !busy && nativeQueueSeal === null && !nativeHistoryLoading && !nativeOwnLoading && nativeRetryGeneration === null) {
+      // Admit one receipt at a time through the same lane as viewport reads.
+      // A new press during that read gets another priority check on release.
+      if (nativeWriterWaiting()) {
+        untrack(() => void retryNativeTextRequests(true));
+      } else if (nativeOwnReceiptReads.size) {
+        untrack(resumeNativeOwnReceipt);
+      }
     }
   });
   onMount(() => () => pendingSendRetry.cancel());
@@ -7806,6 +7810,9 @@
   function freshNativeCreateReady(intent: NativeTextIntent) {
     return intent.kind === "create" && nativeComposer.readyFirst(intent, nativeTextIntents) && nativeIntentCanRetry(intent);
   }
+  function nativeWriterWaiting() {
+    return sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady);
+  }
   async function retryNativeTextRequests(firstAttemptsOnly = false) {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
     const session = uiStateLoadGeneration, retryView = viewGeneration;
@@ -7948,6 +7955,11 @@
       nativeCursor = {start: window.start, next: window.next, end: window.end};
       nativeHistoryLoaded = true;
       const visible = new Set(window.items.filter(row => row.body.kind === "create").map(row => row.action));
+      // Writer priority can delay the receipt queue across multiple windows.
+      // Retain debt only for anchors still present in this bounded window.
+      for (const action of nativeOwnReceiptReads.keys()) {
+        if (!visible.has(action)) nativeOwnReceiptReads.delete(action);
+      }
       const selected: Record<string, NativeOwnMessage> = {};
       if (retain) for (const [action, message] of Object.entries(nativeOwnMessages)) {
         if (!visible.has(action)) continue;
@@ -7986,7 +7998,7 @@
         // A press can seal while the reader owns the lane. Do not make it wait
         // for the rest of a 16-request scan. Yield only after a partial reply;
         // the normal session-scoped writer effect owns dispatch and backoff.
-        () => sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady));
+        nativeWriterWaiting);
       if (result && latest()) nativeOwnMessages = { ...nativeOwnMessages, [action]: result };
     } catch (failure) {
       if (latest()) {
@@ -8012,7 +8024,7 @@
     return refreshNativeOwnMessages(new Set([action]));
   }
 
-  async function refreshNativeOwnMessages(actions: ReadonlySet<string>, afterMutation = false) {
+  async function refreshNativeOwnMessages(actions: ReadonlySet<string>, afterMutation = false, receiptCurrent: () => boolean = () => true) {
     const selected = cur, server = activeServerId;
     if (server === null || selected?.backend !== "text-v2" || !selected.context || locked || !uiStateReady
       || uiSessionRetired || windowCloseInFlight || busy || sending || nativeHistoryLoading
@@ -8023,7 +8035,7 @@
     const { active: channel, context } = selected;
     const target = { server, channel, context };
     const session = uiStateLoadGeneration, view = viewGeneration, revision = nativeHistoryRevision;
-    const current = () => !locked && !uiSessionRetired && !windowCloseInFlight && uiStateReady
+    const current = () => receiptCurrent() && !locked && !uiSessionRetired && !windowCloseInFlight && uiStateReady
       && session === uiStateLoadGeneration && view === viewGeneration && revision === nativeHistoryRevision
       && activeServerId === server && cur?.backend === "text-v2" && cur.active === channel && cur.context === context
       && !nativeConversationRemoved(server, context);
@@ -8034,8 +8046,10 @@
         // reads before awaiting any selection, even after an uncertain reply.
         invalidateNativeOwnMessages(target, loadedActions);
       }
+      // Check the owner boundary even after a complete selection. Remaining
+      // anchors have no stale body and the viewport can select them later.
       for (const action of loadedActions) {
-        if (!current()) break;
+        if (!current() || nativeWriterWaiting()) break;
         await selectNativeOwnMessage(target, action, current, !afterMutation);
       }
     } finally {
@@ -8076,6 +8090,12 @@
     }
   }
 
+  function resumeNativeOwnReceipt() {
+    const [action, current] = nativeOwnReceiptReads.entries().next().value!;
+    nativeOwnReceiptReads.delete(action);
+    if (current()) void refreshNativeOwnMessages(new Set([action]), false, current);
+  }
+
   async function refreshNativeReceived(payload: unknown) {
     let target;
     try { target = decodeNativeReceivedNotice(payload); }
@@ -8097,23 +8117,11 @@
     // bounded by the timeline window, separately from the incoming archive queue:
     // its overflow rescan cannot reselect our outbox. Include a first read in flight.
     if (nativeOriginals.some(row => row.action === action && row.body.kind === "create")) {
-      const snapshot = nativeHistoryRevision;
-      nativeOwnReceiptReads.set(action, async () => {
-        const valid = () => current() && snapshot === nativeHistoryRevision
-          && nativeOriginals.some(row => row.action === action && row.body.kind === "create");
-        if (valid()) await selectNativeOwnMessage({server, channel, context}, action, valid);
-      });
-      nativeOwnReceiptPump ??= Promise.resolve().then(async () => {
-        try {
-          while (nativeOwnReceiptReads.size) {
-            const [target, read] = nativeOwnReceiptReads.entries().next().value!;
-            nativeOwnReceiptReads.delete(target);
-            await read();
-          }
-        } finally {
-          nativeOwnReceiptPump = null;
-        }
-      });
+      // Retire the old reply immediately, even if a writer owns admission.
+      // Keep only the notice across a same-view history replacement. The
+      // eventual read must use the new window and its own revision guard.
+      invalidateNativeOwnMessages({server, channel, context}, [action]);
+      nativeOwnReceiptReads.set(action, current);
     }
     if (nativeArchive) {
       // Preserve unaffected results in the current page. The targeted read

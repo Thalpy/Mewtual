@@ -29,7 +29,9 @@ npm run test:flows
 This drives the mounted Svelte App and real renderer timer with deterministic
 mock IPC. In the empty-group flow, a send sealed during a partial selected read
 takes the next turn; a further send does the same during a viewport-triggered
-read. The original action is reselected afterwards and the next draft survives.
+read. Two receipt notices arriving during that write retire the affected
+selection and cause one recheck after the save. The original action is
+reselected afterwards and the next draft survives.
 It is not evidence of native IPC or disk latency.
 
 From the repository root, on both Windows and Linux:
@@ -65,6 +67,10 @@ debug toggle or log content, tokens, key material, paths, or peer identities.
   revision scan and between visible jobs, while background native work is
   active. Repeat with an unresolved/ambiguous sealed intent on its existing
   retry schedule, lock/switch during a scan, and reconnect after a save.
+  Retry two retained mutations and seal a new Create while the first target
+  is being reselected. Test partial and complete replies with a burst of
+  receipt notices. Check the same token saves once before the next target,
+  invalidated controls stay hidden and surviving notices resume in the same view.
 - Alternate order and perform at least 30 independent runs per workload/build
   after warm-up. Record time to first and all visible checked bodies, press to
   durable saved-local receipt, p50/p95 and worst observed values, Busy counts,
@@ -98,3 +104,24 @@ renderer and Studio gates after reconciling sibling changes; do not silently
 filter tests or extend native deadlines. Keep #192 draft until the actual
 native A/B results and combined CI disposition are recorded. This document
 does not assert that those measurements or gates have passed.
+
+### CI comparison before the arbitration fix
+
+- Linux Tauri on [the original base](https://github.com/Thalpy/Mewtual/actions/runs/48841919823/job/150184001640)
+  failed 26 cases. [0486031](https://github.com/Thalpy/Mewtual/actions/runs/48920076998/job/150456898299)
+  failed 54. Eleven test names overlap, including cold founder history,
+  governing batch recovery, profile relay and Studio sharing. The other 43
+  failures require individual attribution. The PR changes no production Rust.
+- The Windows root removed-Create survivor case failed on both revisions.
+  The reviewed head also failed mounted join and invite recovery on Windows,
+  and the survivor and mounted join cases on Ubuntu. The
+  [focused Windows run](https://github.com/Thalpy/Mewtual/actions/runs/48920076988/job/150456897156)
+  includes a Busy error during founder route consent and retry refusals
+  during join/rejoin. Ubuntu failed linked review rejoin. Keep these in the
+  native integration gate with #193 and #194.
+- After #191, [main](https://github.com/Thalpy/Mewtual/actions/runs/49129517650/job/151129068580)
+  and [e85a607 CI](https://github.com/Thalpy/Mewtual/actions/runs/49131002825/job/151133834309)
+  both failed the same four mounted Studio cases before Linux Tauri ran.
+  The two affected jsdom suites now supply cancellable animation frames like
+  the Studio surface tests. This test environment fix supplies no evidence
+  about native contention.

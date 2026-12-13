@@ -20,13 +20,22 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     let holdMint = false, releaseMint, releaseFirstSelection, releaseFirstSend;
     let holdFirstSelection = true, dispatched = 0;
     let firstSelectionAction, releaseViewportSelection, holdViewportSelection = true;
+    let releaseThirdSend, secondNotice;
     const starts = [], selectionTurns = [];
     window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
       calls.push(command);
       if (command === 'send_message') dispatched++;
       if (command === 'get_message_page' && args.start !== undefined) starts.push(args.start);
       if (command === 'get_message_page' && args.ownAction) selectionTurns.push({ action: args.ownAction, dispatched });
+      // An own receipt also probes the incoming store, where it has no copy.
+      if (command === 'get_message_page' && args.receivedAction === secondNotice?.action && secondNotice) {
+        return { backend: 'text-v2', scope: 'received-live', item: null };
+      }
       const result = await base(command, args, options);
+      if (command === 'send_message' && dispatched === 3) await new Promise(resolve => { releaseThirdSend = resolve; });
+      if (command === 'get_message_page' && args.ownAction && dispatched === 2 && args.ownAction !== firstSelectionAction) {
+        secondNotice = { server: args.server, channel: args.channel, context: args.expectedContext, action: args.ownAction };
+      }
       if (command === 'send_message' && dispatched === 1) await new Promise(resolve => { releaseFirstSend = resolve; });
       if (command === 'get_message_page' && args.ownAction && dispatched === 1 && holdFirstSelection) {
         holdFirstSelection = false;
@@ -78,6 +87,20 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     if (document.getElementById('native-message-' + firstSelectionAction)?.querySelector('.text,.msg-actions')) throw new Error('partial selection exposed an unselected body or controls');
     input(field, 'Still typing again');
     releaseViewportSelection();
+    await wait(() => releaseThirdSend && secondNotice, 'third writer owns the lane');
+    const turnsBeforeReceipt = selectionTurns.length;
+    for (let n = 0; n < 2; n++) {
+      await window.__TAURI_INTERNALS__.invoke('plugin:event|emit', { event: 'chat-v2-received', payload: secondNotice });
+    }
+    const secondBody = () => document.getElementById('native-message-' + secondNotice.action)?.querySelector('.text');
+    await wait(() => !secondBody(), 'receipt retired the previous selection');
+    if (selectionTurns.length !== turnsBeforeReceipt) throw new Error('a receipt competed with an active writer');
+    releaseThirdSend();
+    await wait(() => secondBody()?.textContent === 'One more', 'automatic receipt wake after the writer');
+    const resumed = selectionTurns.slice(turnsBeforeReceipt);
+    if (resumed[0]?.action === secondNotice.action || resumed.filter(turn => turn.action === secondNotice.action).length !== 1) {
+      throw new Error('receipt debt was duplicated or ran before the saved Create selection');
+    }
     await wait(() => [...document.querySelectorAll('.own-message:not(.outgoing-echo) .text')].some(node => node.textContent === 'One more while reading'), 'automatic third send');
     if (dispatched !== 3 || field.value !== 'Still typing again' ||
         selectionTurns.filter(turn => turn.action === firstSelectionAction && turn.dispatched === 2).length !== 1) throw new Error('viewport scan did not yield to the sealed press');

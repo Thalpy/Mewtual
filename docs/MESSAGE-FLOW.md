@@ -38,7 +38,12 @@ later ordinals. A partial scan supplies no message body.
 If the composer is sealing a press or a fresh deferred Create is ready,
 the reader returns its partial result at the next completed IPC boundary,
 releases the lane, and lets the existing ordered writer effect dispatch.
-The visible row is reselected under current authority when reading resumes.
+After a mutation batch the reader checks for a waiting writer before each
+target, even after a complete reply. All affected bodies and controls retire
+before the first selection. A receipt also retires its own prior selection
+immediately. The app coalesces pending own receipts by loaded Create and
+admits one at a time behind the writer, checking the current view and window.
+A Busy reply leaves the visible row for ordinary viewport backoff.
 Existing native admission, retry backoff and session retirement are unchanged.
 Earlier and later pages use the fixed end of the selected window and release
 the read lane between requests.

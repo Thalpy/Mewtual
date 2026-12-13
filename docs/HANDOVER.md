@@ -45,7 +45,10 @@ Create makes the selection yield to the existing writer effect. The partial
 result has no selected body, and the row is checked again when reading resumes.
 The App regression queues a send during the second request of a three-part scan;
 the mounted browser flow also tests the automatic wake and resumed viewport
-timer with mock IPC. The Tauri
+timer with mock IPC. Mutation batches recheck writer priority between
+targets. Own receipts invalidate stale selections immediately and wait
+for the same lane, with at most one queued notice per loaded Create.
+The Tauri
 `native_text_history_send_during_a_populated_revision_scan` case exercises
 overlapping router calls against a temporary vault. It forces one Busy refusal
 while the reader holds admission. The focused Windows/Linux membership gate
