@@ -41,6 +41,8 @@ impl JoinCapture for SelectionPreparation {
 }
 
 struct Invocation {
+    #[cfg(test)]
+    reconnect: Option<Arc<super::tests::ReconnectProbe>>,
     generation: u64,
     target: Arc<NativeTextVaultAuthenticationCheck>,
     account: RequestCancellation,
@@ -250,8 +252,19 @@ fn capture_input(
     }
     let mut packet = Zeroizing::new(vec![0; hex.len() / 2]);
     hex::decode_to_slice(hex.as_bytes(), &mut packet).map_err(|_| INPUT)?;
+    #[cfg(test)]
+    let reconnect = state.native_text.reconnect_probe.lock().unwrap().take();
+    #[cfg(test)]
+    // A successful Join hands its original account to detached TCP work.
+    // Only the two refusal cases have an extra test lifetime.
+    let account = match reconnect.as_ref().and_then(|probe| probe.owner.as_ref()) {
+        Some(owner) => owner.scope(account),
+        None => account,
+    };
     Ok((
         Invocation {
+            #[cfg(test)]
+            reconnect,
             generation,
             target,
             account,
@@ -391,7 +404,15 @@ async fn selection_turn(
         };
         let permit = if let Some((work, scope)) = installed {
             let scope = scope.ok_or(listing::STALE)?;
-            let guard = work.foreground(scope.clone()).await.ok_or(listing::STALE)?;
+            let permit = work.foreground(scope.clone());
+            #[cfg(test)]
+            let permit = async {
+                match &invocation.reconnect {
+                    Some(probe) => super::tests::observe_queued_turn(permit, &probe.queued).await,
+                    None => permit.await,
+                }
+            };
+            let guard = permit.await.ok_or(listing::STALE)?;
             if scope.is_cancelled() {
                 return Err(listing::STALE.to_owned());
             }
@@ -433,7 +454,14 @@ async fn complete(
         original.invite()?;
         prepared
             .has_parked_runtime(&original.account)
-            .map(|parked| (parked, permit))
+            .map(|parked| {
+                #[cfg(test)]
+                if let Some(probe) = &original.reconnect {
+                    assert!(parked && permit.is_some());
+                    probe.completed(1);
+                }
+                (parked, permit)
+            })
             .map_err(|_| join_phase_failed("checking for a parked runtime"))
     })
     .await
@@ -567,7 +595,13 @@ async fn complete(
                 &original.account,
                 &mut OsCryptoRng,
             )
-            .map(|_| permit)
+            .map(|_| {
+                #[cfg(test)]
+                if let Some(probe) = &original.reconnect {
+                    probe.completed(2);
+                }
+                permit
+            })
             .map_err(|error| observed_join_error("registered", error))
     })
     .await
@@ -590,17 +624,26 @@ async fn complete(
         #[cfg(test)]
         join_progress("started blocking registered selection");
         #[cfg(test)]
+        let observed = |selection| {
+            if let Some(probe) = &original.reconnect {
+                probe.completed(3);
+            }
+            (selection, parked)
+        };
+        #[cfg(not(test))]
+        let observed = |selection| (selection, parked);
+        #[cfg(test)]
         if before_receiver {
             return prepared
                 .select_registered(&original.account)
-                .map(|selection| (selection, parked))
+                .map(observed)
                 .map_err(|error| observed_join_error("selected", error).to_owned());
         }
         // The same parked original provisions its receiver before the
         // first row and background workers can observe the joined state.
         prepared
             .select_registered_with_review_storage(&original.account, &mut OsCryptoRng)
-            .map(|selection| (selection, parked))
+            .map(observed)
             .map_err(|error| observed_join_error("selected", error).to_owned())
     })
     .await

@@ -3926,6 +3926,25 @@ async fn check_routed_rejoin(
     .await;
 }
 
+/// The extra retirement gate composes with the real account and row. It
+/// cannot authorize a request, and lets the fixture retire one invocation
+/// without invalidating the replacement needed by the subsequent real Join.
+pub(super) struct ReconnectProbe {
+    pub(super) owner: Option<keep_session::EntryOwner>,
+    pub(super) queued: StdMutex<Option<oneshot::Sender<()>>>,
+    completed: std::sync::atomic::AtomicUsize,
+    retire_after_parked: bool,
+}
+
+impl ReconnectProbe {
+    pub(super) fn completed(&self, cut: usize) {
+        assert_eq!(self.completed.fetch_add(1, Ordering::SeqCst), cut - 1);
+        if cut == 1 && self.retire_after_parked {
+            self.owner.as_ref().unwrap().retire();
+        }
+    }
+}
+
 async fn reconnect_rejoin_fixture(
     window: &tauri::WebviewWindow<MockRuntime>,
     queue: &Queue,
@@ -3936,25 +3955,63 @@ async fn reconnect_rejoin_fixture(
     let work = joined_work(&state, row["server"].as_u64().unwrap()).await;
     let (_live, signal) = tokio::sync::watch::channel(false);
     let scope = catcoms_rt::RequestCancellation::new(signal, None);
-    let history = work.foreground(scope.clone()).await.unwrap();
     let input = serde_json::json!({
         "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
         "displayName": "Member", "serverName": "Joined group", "isDm": false,
         "allowSwitchboards": false,
     });
-    // A later history caller cannot pass the first admitted Join. Exercise
-    // that exact worker through registration, selection and reconnect.
-    let (reply, mut task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
-    pending_once(task.as_mut()).await;
-    let mut later = Box::pin(work.foreground(scope));
-    pending_once(later.as_mut()).await;
-    drop(history);
-    pending_once(later.as_mut()).await;
-    drop(later);
-    task.await;
-    let returned = found_value(reply.await.unwrap());
-    assert_eq!(returned["server"], row["server"]);
-    assert_eq!(returned["context"], row["context"]);
+    // These are separate negative cases, followed by one successful
+    // admission. Never retry a worker that crossed the router boundary.
+    for retire_at in [Some(0), Some(1), None] {
+        let history = work.foreground(scope.clone()).await.unwrap();
+        let (queued, admitted) = oneshot::channel();
+        let probe = Arc::new(ReconnectProbe {
+            owner: retire_at.map(|_| keep_session::EntryOwner::new()),
+            queued: StdMutex::new(Some(queued)),
+            completed: std::sync::atomic::AtomicUsize::new(0),
+            retire_after_parked: retire_at == Some(1),
+        });
+        *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
+        let (reply, mut task) =
+            unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+        tokio::select! {
+            result = admitted => result.expect("actual FIFO registration"),
+            _ = &mut task => panic!("Join finished without queuing on the installed row"),
+        }
+        if retire_at == Some(0) {
+            probe.owner.as_ref().unwrap().retire();
+            // Cancellation must wake the waiter even with history still holding the row.
+            task.await;
+            drop(history);
+        } else {
+            let mut later = Box::pin(work.foreground(scope.clone()));
+            pending_once(later.as_mut()).await;
+            drop(history);
+            // Keep this FIFO position through all blocking cuts. Releasing
+            // and reacquiring between proofs would admit us too soon.
+            let successor = async {
+                let guard = later.await.expect("original successor remains live");
+                assert_eq!(
+                    probe.completed.load(Ordering::SeqCst),
+                    retire_at.unwrap_or(3)
+                );
+                drop(guard);
+            };
+            tokio::join!(task, successor);
+        }
+        let result = reply.await.unwrap();
+        if let Some(cut) = retire_at {
+            assert_eq!(probe.completed.load(Ordering::SeqCst), cut);
+            let tauri::ipc::InvokeResponse::Err(error) = result else {
+                panic!("a retired reconnect must not publish")
+            };
+            assert_eq!(error.0.as_str(), Some(listing::STALE));
+        } else {
+            let returned = found_value(result);
+            assert_eq!(returned["server"], row["server"]);
+            assert_eq!(returned["context"], row["context"]);
+        }
+    }
 }
 
 struct InterveningRejoinAdd {

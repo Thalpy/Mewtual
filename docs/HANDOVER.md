@@ -13,6 +13,10 @@ selection now share one original row turn. Each capture retains its
 existing budget and the turn ends before publication or TCP. The mounted
 vault has one joined runtime. Its row context differs from the invitation token. Registration still checks the original
 invitation and token, and publication checks the exact membership.
+The reconnect fixtures observe the actual FIFO registration and keep a
+second waiter queued through all three proofs. Separate attempts retire
+an additional cancellation gate while queued and inside the parked check.
+The successful reconnect uses the unmodified account and row lifetimes.
 Governing polls release metadata before the row, including a fresh negative
 route observation and an abandoned capture.
 
@@ -20,7 +24,11 @@ While verified entries are ready, history can defer review for three
 eligible scheduling opportunities or ten seconds, whichever comes first.
 Relay catalogue refresh can wait for eight such opportunities or thirty
 seconds, including ticks waiting for ordinary inventory. Each limit is
-checked on the next eligible turn. This batches index updates while a peer
+checked on the next eligible turn. Once exhausted, a due review retains
+priority across an occupied inventory slot or an owed ordinary discovery.
+Catalogue work retains its separate priority if a loss hint wins first.
+Admission starts the next budget. Existing cooldowns still apply after
+an unsuccessful attempt. This batches index updates while a peer
 is catching up and can delay when newly received entries become relayable.
 In-flight work retains its original bounds. The scheduler keeps the
 existing wire cadence, paid replay, loss-hint debt and selection checks.

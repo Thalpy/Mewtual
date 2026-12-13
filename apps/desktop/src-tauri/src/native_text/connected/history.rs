@@ -44,6 +44,7 @@ struct ReviewPollSchedule {
     due: u64,
     recheck_tip: u64,
     owe_ordinary: bool,
+    deferral: MaintenanceDeferral,
 }
 
 impl ReviewPollSchedule {
@@ -52,13 +53,21 @@ impl ReviewPollSchedule {
             due: now,
             recheck_tip: now.saturating_add(REVIEW_CHECK_TIP_MS),
             owe_ordinary: false,
+            deferral: MaintenanceDeferral::default(),
         }
+    }
+
+    // Only admission spends a due review's priority. An inventory
+    // completing between iterations must not buy another deferral window.
+    fn start_if_free(&mut self, now: u64, ordinary_due: bool, free: bool) -> Option<bool> {
+        free.then(|| self.start(now, ordinary_due)).flatten()
     }
 
     fn start(&mut self, now: u64, ordinary_due: bool) -> Option<bool> {
         if now < self.due || (self.owe_ordinary && ordinary_due) {
             return None;
         }
+        self.deferral = MaintenanceDeferral::default();
         self.owe_ordinary = true;
         let check_tip = now >= self.recheck_tip;
         if check_tip {
@@ -68,6 +77,7 @@ impl ReviewPollSchedule {
     }
 
     fn finish(&mut self, now: u64) {
+        self.deferral = MaintenanceDeferral::default();
         self.due = now.saturating_add(REVIEW_POLL_MS);
     }
 }
@@ -108,8 +118,18 @@ impl MaintenanceDeferral {
             self.turns += 1;
             return true;
         }
-        *self = Self::default();
+        // A free tick, a lost admission race and an exhausted budget
+        // are not admissions. Preserve both counters until the caller
+        // actually starts the job or clears its debt.
         false
+    }
+
+    fn admit_catalogue(&mut self, available: bool, loss_won: bool, due: bool) -> bool {
+        let admitted = available && !loss_won && due;
+        if admitted || !due {
+            *self = Self::default();
+        }
+        admitted
     }
 }
 
@@ -771,7 +791,6 @@ pub(super) async fn recover<R: tauri::Runtime>(
     let mut pending_cursor = 0;
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
     let mut suspended: Suspended = None;
-    let mut maintenance = MaintenanceDeferral::default();
     let mut catalogue = MaintenanceDeferral::default();
     let mut catalogue_due = 0;
     let mut peer_due = 0;
@@ -978,8 +997,8 @@ pub(super) async fn recover<R: tauri::Runtime>(
         let catalogue_available = eligible
             && (owe_maintenance_after_loss
                 || !catalogue.defer_catalogue(now, exact_ready || inventory_peer.is_some()));
-        let maintenance_available =
-            eligible && (owe_maintenance_after_loss || !maintenance.defer(now, exact_ready));
+        let maintenance_available = eligible
+            && (owe_maintenance_after_loss || !review_schedule.deferral.defer(now, exact_ready));
         let retry_ready = loss_retry.as_ref().is_some_and(|retry| {
             retry
                 .preferred_index(
@@ -1025,11 +1044,12 @@ pub(super) async fn recover<R: tauri::Runtime>(
         // review even with no approved ordinary archive peers. The local
         // catalogue preparation still checks the original selected prefix.
         // It does not wait for the founder's own outbox discovery.
-        if early_discovery.is_none()
-            && catalogue_available
-            && (!candidates.is_empty() || row.needs_removed_review_catalogue_cached())
-            && catalogue_due <= now
-        {
+        if catalogue.admit_catalogue(
+            catalogue_available,
+            early_discovery.is_some(),
+            catalogue_due <= now
+                && (!candidates.is_empty() || row.needs_removed_review_catalogue_cached()),
+        ) {
             let channel = source.channel();
             let updated = with_row_until(
                 &state,
@@ -1055,11 +1075,13 @@ pub(super) async fn recover<R: tauri::Runtime>(
         // paid reply it leaves for replay. Already running work keeps its
         // custody. A due review can start before we launch the next exact.
         let review_available = early_discovery.is_none() && maintenance_available && !review_frozen;
-        if inventory.is_empty() && review_available {
+        if review_available {
             let ordinary_due = peers.iter().any(|sweep| {
                 sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
             });
-            if let Some(check_tip) = review_schedule.start(now, ordinary_due) {
+            if let Some(check_tip) =
+                review_schedule.start_if_free(now, ordinary_due, inventory.is_empty())
+            {
                 let app = app.clone();
                 let source = source.clone();
                 let cached = review_contact.take();
@@ -3381,10 +3403,38 @@ mod tests {
             assert!(catalogue.defer_catalogue(tick * 500, true));
         }
         assert!(!catalogue.defer_catalogue(4000, true));
+        assert!(!catalogue.admit_catalogue(true, true, true));
+        assert!(
+            !catalogue.defer_catalogue(4100, true),
+            "loss won, debt survives"
+        );
+        assert!(catalogue.admit_catalogue(true, false, true));
         assert!(catalogue.defer_catalogue(4500, true));
         assert!(!catalogue.defer_catalogue(4500 + RESCAN_MS, true));
+        assert!(!catalogue.admit_catalogue(true, false, false));
         assert!(catalogue.defer_catalogue(5000 + RESCAN_MS, true));
         assert!(!catalogue.defer_catalogue(5500 + RESCAN_MS, false));
+    }
+
+    #[test]
+    fn due_review_retains_priority_when_inventory_slot_is_busy() {
+        let mut review = ReviewPollSchedule::new(100);
+        for now in [100, 600, 1100] {
+            assert!(review.deferral.defer(now, true));
+        }
+        assert!(!review.deferral.defer(1600, true));
+        assert_eq!(review.start_if_free(1600, false, false), None);
+        assert!(!review.deferral.defer(2100, true));
+        assert_eq!(review.start_if_free(2100, false, true), Some(false));
+        assert!(review.deferral.defer(2600, true));
+
+        // Time exhaustion also survives an owed ordinary discovery.
+        let due = 2600 + 2 * REVIEW_POLL_MS;
+        assert!(!review.deferral.defer(due, true));
+        assert_eq!(review.start_if_free(due, true, true), None);
+        review.owe_ordinary = false;
+        assert!(!review.deferral.defer(due + 500, true));
+        assert_eq!(review.start_if_free(due + 500, false, true), Some(false));
     }
 
     #[test]
@@ -3394,11 +3444,15 @@ mod tests {
             assert!(maintenance.defer(now, true));
         }
         assert!(!maintenance.defer(1600, true));
+        assert!(!maintenance.defer(1700, true));
+        maintenance = MaintenanceDeferral::default(); // admitted
         assert!(maintenance.defer(2100, true));
         assert!(!maintenance.defer(2100 + 2 * REVIEW_POLL_MS, true));
+        assert!(!maintenance.defer(15000, true));
+        maintenance = MaintenanceDeferral::default(); // admitted
         assert!(maintenance.defer(15000, true));
         assert!(!maintenance.defer(15500, false));
-        assert!(maintenance.defer(30000, true));
+        assert!(!maintenance.defer(30000, true));
     }
 
     #[test]
