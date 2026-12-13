@@ -33,6 +33,32 @@ bounded native pages verify the intervening ordinals and exact Create receipts.
 Long sparse searches yield between pages and pause while the window is hidden.
 The provisional row shows a single local check mark after the saved receipt.
 
+The follow-up shortens the first wait for a missing visible body or explicit
+page request from 160 ms to 16 ms. A pending delivery check keeps the longer
+delay. The timeline sorts on window changes and resolves reply quotes by
+action. Unchanged text and quotes can reuse the mounted row's rendering
+while the selected revision, delivery evidence and controls update.
+
+One selection can issue up to 16 native requests when no writer is waiting.
+After a partial IPC reply, a composer press in progress or a ready deferred
+Create makes the selection yield to the existing writer effect. The partial
+result has no selected body, and the row is checked again when reading resumes.
+The App regression queues a send during the second request of a three-part scan;
+the mounted browser flow also tests the automatic wake and resumed viewport
+timer with mock IPC. Mutation batches recheck writer priority between
+targets. Own receipts invalidate stale selections immediately and wait
+for the same lane, with at most one queued notice per loaded Create.
+A receipt or viewport read leaves the ordinary sealed retry deadline armed.
+An expired wake waits for reader release and precedes the next receipt.
+The Tauri
+`native_text_history_send_during_a_populated_revision_scan` case exercises
+overlapping router calls against a temporary vault. It forces one Busy refusal
+while the reader holds admission. The focused Windows/Linux membership gate
+runs it with `--nocapture` to record scan calls, Busy retries and elapsed save time.
+These regressions are not a real desktop A/B measurement. See
+[visible history performance verification](communication-recovery/CHAT-V2-VISIBLE-HISTORY-PERFORMANCE.md)
+for the remaining native contention and Score profiling gates.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange
@@ -59,6 +85,14 @@ or a seek starts each note at its elapsed envelope level on the local audio
 clock. In a score with a fresh sound rack, the first pitched note adds the
 Triangle instrument. Reopening a flattened PIX frame selects its base layer
 so saved pixels can be erased.
+
+Score placement reuses a 25 × 256 occupancy grid for the shown surface.
+Picking up notes dims them immediately. Drag previews reuse the carried
+notes and stationary grid until the visible score changes. They check the
+whole destination, including off-page holds, and draw only the visible page.
+Release rebuilds the move against the current score before the existing
+layer, conflict and native admission checks. Copies reserve only successful
+destinations and leave the original model intact.
 
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and

@@ -84,6 +84,38 @@ test("busy passes do not overlap, and old session callbacks cannot affect a repl
   assert.deepEqual(sessions, [1, 2]);
 });
 
+test("reader bursts preserve the ordinary deadline, backoff and session retirement", async () => {
+  const clock = new FakeClock();
+  const attempts: number[] = [];
+  const retry = new PendingSendRetry(async () => { attempts.push(clock.now); throw new Error("busy"); }, clock);
+  const read = (active: boolean) => retry.update(1, true, false, active);
+  read(false);
+  for (let n = 0; n < 4; n++) {
+    await clock.advance(900);
+    read(true);
+    await clock.advance(100);
+    read(false);
+  }
+  await clock.advance(900);
+  read(true);
+  await clock.advance(300);
+  assert.deepEqual(attempts, [], "expiry cannot preempt a read");
+  assert.equal(retry.due, true);
+  read(false);
+  await clock.flush();
+  assert.deepEqual(attempts, [5200], "release dispatches without another full delay");
+  await clock.advance(9999);
+  assert.deepEqual(attempts, [5200], "a failed attempt still backs off");
+  read(true);
+  await clock.advance(1);
+  assert.equal(retry.due, true);
+  retry.cancel();
+  retry.update(2, false, false);
+  await clock.advance(60000);
+  assert.deepEqual(attempts, [5200]);
+  assert.equal(clock.maxTimers, 1);
+});
+
 test("foreground work pauses retries without overlapping it or discarding the backoff", async () => {
   const clock = new FakeClock();
   let attempts = 0;
@@ -126,7 +158,7 @@ function appFixture(clock: FakeClock, failure: string | null = null, initial: Pe
     let savesFail = false, failure = initialFailure, lostAcknowledgement = false, writes = [], submissions = [], authored = new Set();
     // This scheduler-only fixture excludes Svelte teardown. ui-remount.test.ts
     // separately runs the actual retirement helper and real destroy ordering.
-    const effects = [], $effect = effect => effects.push(effect), onMount = () => {};
+    const effects = [], $effect = effect => effects.push(effect), onMount = () => {}, untrack = read => read();
     const onDestroy = () => {}, retireUiSessionOnUnmount = () => {};
     const chatScopeKey = () => "room", errorText = String, refresh = async () => {};
     const saveUiStateImmediately = async () => {

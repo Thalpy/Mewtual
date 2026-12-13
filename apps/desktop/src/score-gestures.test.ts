@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { JamPatch } from "./jam-contract.ts";
 import type { ScoreModel } from "./studio-native.ts";
-import { scoreApplyLocal, scoreClearSelection, scoreDuplicateSelection, scoreInverse, scoreMoveOperations, scoreMoveSelection, scoreOnsetsIn, scoreRepeatBar, scoreReplay } from "./score-editor.ts";
+import { prepareScoreMove, scoreApplyLocal, scoreClearSelection, scoreDuplicateSelection, scoreFreeRuns, scoreInverse, scoreMoveOperations, scoreMoveSelection, scoreOnsetsIn, scoreRepeatBar, scoreReplay } from "./score-editor.ts";
 
 const PATCH_ID = "a".repeat(64), OTHER_ID = "b".repeat(64);
 const PATCH: JamPatch = { v: 1, o: [{ w: 0, t: 0, c: 0, l: 80 }], e: { a: 10, d: 40, s: 70, r: 120 }, f: { m: 0, c: 18000, q: 0, e: 0 }, l: { r: 1, d: 0, t: 0 }, x: { c: 0, d: 0, r: 0 } };
@@ -38,6 +38,90 @@ test("inverses put back exactly what an operation replaced, and nothing for a no
   const inverse = scoreInverse(m, { op: "clear_cell", step: 4, row: 4 })!;
   m.cells["4:4"] = { k: "d", pad: 0 };
   assert.deepEqual((inverse as { value: unknown }).value, { k: "n", p: PATCH_ID, len: 3, vol: 60 }, "the inverse keeps its own copy of the previous value");
+});
+
+test("hover queries reuse one surface and include off-page holds, pads and the authored end", () => {
+  const m = model(32);
+  m.cells["14:6"] = { k: "n", p: PATCH_ID, len: 5 };
+  m.cells["23:6"] = { k: "d", pad: 2 };
+  let scans = 0;
+  m.cells = new Proxy(m.cells, { ownKeys(target) { scans++; return Reflect.ownKeys(target); } });
+  const free = scoreFreeRuns(m);
+  assert.equal(free(16, 6, 8), 0);
+  assert.equal(free(19, 6, 8), 4);
+  assert.equal(free(23, 6, 8), 0);
+  assert.equal(free(16, 7, 8), 8);
+  assert.equal(free(31, 24, 8), 1);
+  assert.equal(free(32, 24, 8), 0);
+  assert.equal(scans, 1);
+});
+
+test("a phrase scans its surface once and never clones the layered document per note", () => {
+  const m = model(256);
+  const keys = Array.from({ length: 128 }, (_, i) => `${i}:24`);
+  for (const key of keys) m.cells[key] = { k: "n", p: PATCH_ID, len: 1, vol: 75 };
+  let scans = 0, layerScans = 0;
+  m.cells = new Proxy(m.cells, { ownKeys(target) { scans++; return Reflect.ownKeys(target); } });
+  m.notes = new Proxy(m.notes, { ownKeys(target) { layerScans++; return Reflect.ownKeys(target); } });
+  const ops = scoreMoveSelection(m, keys, 1, 0);
+  assert.equal(ops.length, 256);
+  assert.equal(scans, 1);
+  assert.equal(layerScans, 0);
+  assert.deepEqual(ops[128], { op: "set_cell", step: 128, row: 24, value: { k: "n", p: PATCH_ID, len: 1, vol: 75 } });
+  assert.ok(m.cells["0:24"] && !m.cells["128:24"], "planning the move left its input alone");
+});
+
+test("thirty destinations share a single stationary grid and a rejected preview reserves nothing", () => {
+  const m = model(256);
+  const keys = Array.from({ length: 128 }, (_, i) => `${i}:0`);
+  for (const key of keys) m.cells[key] = { k: "n", p: PATCH_ID, len: 1 };
+  m.cells["150:0"] = { k: "d", pad: 2 };
+  let scans = 0;
+  m.cells = new Proxy(m.cells, { ownKeys(target) { scans++; return Reflect.ownKeys(target); } });
+  const preview = prepareScoreMove(m, keys);
+  for (let step = 1; step <= 30; step++) {
+    assert.equal(!!preview.problem(step, 0), step + 127 >= 150);
+  }
+  assert.equal(preview.problem(1, 0), null);
+  assert.equal(scans, 1);
+  m.cells["128:0"] = { k: "d", pad: 3 };
+  assert.match(prepareScoreMove(m, keys).problem(1, 0) ?? "", /in the way/);
+  assert.equal(scans, 2);
+  assert.throws(() => scoreMoveSelection(m, keys, 1, 0), /in the way/, "release uses the current model");
+});
+
+test("losing part of a phrase refuses both preview and release without moving the surviving note", () => {
+  const m = model();
+  m.cells["0:0"] = { k: "d", pad: 3 };
+  const keys = ["0:0", "2:0"];
+  assert.throws(() => prepareScoreMove(m, keys), /phrase changed/);
+  assert.throws(() => scoreMoveSelection(m, keys, 1, 0), /phrase changed/);
+  assert.equal(scoreMoveSelection(m, ["0:0", "0:0"], 1, 0).length, 2, "duplicates still represent one note");
+});
+
+test("lifting a phrase preserves other holds and rejects collisions between moved notes", () => {
+  const m = model();
+  m.cells["0:1"] = { k: "n", p: PATCH_ID, len: 6 };
+  m.cells["2:1"] = { k: "d", pad: 0 };
+  assert.throws(() => scoreMoveOperations(m, "2:1", { step: 3, row: 1 }), /in the way/);
+  assert.throws(() => scoreMoveSelection(m, ["0:1", "2:1"], 6, 0), /in the way/);
+  const copy = scoreDuplicateSelection(m, ["0:1", "2:1"]);
+  assert.deepEqual([copy.copied, copy.skipped], [1, 1]);
+  delete m.patches[PATCH_ID];
+  assert.throws(() => scoreMoveSelection(m, ["0:1"], 6, 0), /sound this score holds/);
+  const orphan = scoreDuplicateSelection(m, ["0:1", "2:1"]);
+  assert.deepEqual(orphan.keys, ["8:1"], "skipped copies never reserve their destination");
+});
+
+test("moves lift their sources before counting capacity and copies stop at the limit", () => {
+  const m = model(256);
+  for (let i = 0; i < 4096; i++) m.cells[`${Math.floor(i / 25)}:${i % 25}`] = { k: "d", pad: 0 };
+  assert.equal(scoreMoveSelection(m, ["0:0", "1:0"], 200, 0).length, 4);
+  const copied = scoreRepeatBar(m, 10, 16);
+  assert.equal(copied.copied, 0);
+  assert.equal(copied.skipped, 96);
+  m.cells["255:24"] = { k: "d", pad: 1 };
+  assert.throws(() => scoreMoveSelection(m, ["0:0", "1:0"], 200, 0), /4096/);
 });
 
 test("a move is a clear and a set that keep the note's sound, length and level, and refuse what is in the way", () => {

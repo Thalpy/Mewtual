@@ -6,6 +6,12 @@ import { planJamArchivalPlayback } from "./jam-archival-plan.ts";
 import type { JamArchivalPlayback } from "./jam-engine.ts";
 import { decodePix } from "./pix.ts";
 import { CHANNEL, ME, SERVER, b64, deferred, fakeIpc, flipnoteContent, fsource, id32, id64, indexContent, indexEntry, ordinaryView, pixBytes, reg } from "./studio-testkit.ts";
+// The mounted canvas schedules cancellable draws even with a null jsdom context.
+Object.assign(globalThis, {
+  requestAnimationFrame: (draw: FrameRequestCallback) => setTimeout(() => draw(performance.now()), 0),
+  cancelAnimationFrame: clearTimeout,
+});
+
 const w = (globalThis as unknown as { window: Window & typeof globalThis }).window;
 Object.assign(globalThis, { MutationObserver: w.MutationObserver, HTMLInputElement: w.HTMLInputElement, HTMLSelectElement: w.HTMLSelectElement, HTMLCanvasElement: w.HTMLCanvasElement, HTMLMediaElement: w.HTMLMediaElement, MouseEvent: w.MouseEvent, Event: w.Event });
 globalThis.getComputedStyle = w.getComputedStyle.bind(w);

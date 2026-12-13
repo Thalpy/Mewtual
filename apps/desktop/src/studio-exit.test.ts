@@ -189,6 +189,12 @@ test("leaveThen rechecks supersession and close at the actual async route mutati
   }
 });
 
+// The mounted canvas schedules cancellable draws even with a null jsdom context.
+Object.assign(globalThis, {
+  requestAnimationFrame: (draw: FrameRequestCallback) => setTimeout(() => draw(performance.now()), 0),
+  cancelAnimationFrame: clearTimeout,
+});
+
 // The review's reproduction on the real session and a mounted editor: the bounded draft queue is
 // full (512 records, saving blocked), a stroke is drawn, staging refuses it and the pixels stay on
 // the canvas. A route asking the gate must leave the editor, and those pixels, where they are.

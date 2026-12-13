@@ -95,12 +95,24 @@
   }
 
   const ownRows = $derived(rows.filter(row => row.body.kind === "create"));
-  const shownOwn = $derived(ownRows.filter(row => !own[row.action] || own[row.action].scanning || own[row.action].item));
-  // The same authenticated Create may arrive live while its archive page is open.
-  const incoming = $derived([...new Map([...(archive?.items ?? []), ...received].map(item => [item.action, item])).values()]
-    .filter(item => !rows.some(row => row.action === item.action)));
+  function showOwn(action: string) {
+    const selected = own[action];
+    return !selected || selected.scanning || selected.item !== null;
+  }
+  const shownOwn = $derived(ownRows.filter(row => showOwn(row.action)));
+  // Live projections supersede archived copies. Exclude every local ordinal
+  // (including hidden revisions) before using this index for reply quotes.
+  const localActions = $derived(new Set(rows.map(row => row.action)));
+  const incomingByAction = $derived.by(() => {
+    const index = new Map<string, NativeReceived>();
+    for (const item of [...(archive?.items ?? []), ...received]) {
+      if (!localActions.has(item.action)) index.set(item.action, item);
+    }
+    return index;
+  });
+  const incoming = $derived([...incomingByAction.values()]);
   const visibleEchoes = $derived(echoes.filter(echo => !echo.action || (
-    (!own[echo.action] || own[echo.action].scanning) && !incoming.some(message => message.action === echo.action)
+    (!own[echo.action] || own[echo.action].scanning) && !incomingByAction.has(echo.action)
     && !rows.some(row => (row.body.kind === "edit" || row.body.kind === "delete") && row.body.create === echo.action)
   )));
   // A selected edit, deletion or received copy permanently supersedes the
@@ -131,14 +143,17 @@
   }
   // Timestamps order the display only. The native owner alone chooses revisions,
   // permissions and reply targets. Historical replies with no clock sort last.
-  const timeline = $derived([
-    ...shownOwn.filter(row => !echoActions.has(row.action)).map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms })),
+  // Sort only when the underlying window changes. Resolving one visible
+  // revision can hide a row, but cannot change any Create's position.
+  const ordered = $derived([
+    ...ownRows.map(row => ({ action: row.action, original: row, item: null, stamp: row.presented_ms })),
     ...incoming.map(item => ({ action: item.action, original: null, item, stamp: item.presentation?.presented_ms })),
   ].sort((a, b) => {
     if (a.stamp === b.stamp) return a.action < b.action ? -1 : Number(a.action !== b.action);
     if (a.stamp === undefined || b.stamp === undefined) return a.stamp === undefined ? 1 : -1;
     return BigInt(a.stamp) < BigInt(b.stamp) ? -1 : 1;
   }));
+  const timeline = $derived(ordered.filter(row => !row.original || (showOwn(row.action) && !echoActions.has(row.action))));
   let viewport: HTMLUListElement;
   let visible = $state.raw(new Set<string>());
   let attempts = $state.raw(new Map<string, number>());
@@ -298,11 +313,11 @@
   // Keep physical requests serial. An unchanged cursor/revision gets three
   // spaced attempts. A stream of advancing empty pages also has a finite budget.
   const work = $derived.by(() => {
-    const jobs: { key: string; run: () => void; page?: boolean; sparseSearch?: boolean; interactive?: boolean }[] = [];
+    const jobs: { key: string; run: () => void; page?: boolean; sparseSearch?: boolean; interactive?: boolean; missingBody?: boolean }[] = [];
     if (failure) jobs.push({ key: "originals:" + (ownCursor ?? ""), run: retryFailed ?? refresh });
     for (const row of shownOwn) {
       if (visible.has(row.action) && readOwn && needsSelection(row.action)) {
-        jobs.push({ key: row.action, run: () => readOwn?.(row.action) });
+        jobs.push({ key: row.action, run: () => readOwn?.(row.action), missingBody: !own[row.action] });
       }
     }
     // An edit-only own tail may refer to a Create well before this window.
@@ -345,6 +360,10 @@
       return;
     }
     const count = attempts.get(job.key) ?? 0;
+    // Yield between serial reads so a queued send can take the next turn.
+    // Only the first visible body read or explicit page gesture gets the
+    // short delay. Keep background polls, scans and retry backoff separate.
+    const firstDelay = job.sparseSearch ? sparseDelay() : job.interactive || job.missingBody ? 16 : 160;
     const timer = setTimeout(async () => {
       if (retired || !documentVisible || document.visibilityState === "hidden" || job !== nextRead || busy || loading || archive?.loading) return;
       reading = true;
@@ -367,7 +386,7 @@
           }
         }
       } finally { if (!retired) reading = false; }
-    }, [job.sparseSearch ? sparseDelay() : 160, 800, 3200][Math.min(2, count)]);
+    }, [firstDelay, 800, 3200][Math.min(2, count)]);
     return () => clearTimeout(timer);
   });
   const replyText = $derived((replyTo && own[replyTo]?.item?.text)
@@ -427,6 +446,11 @@
       {@const name = profile?.name || (row.original ? author : signer?.slice(0, 12) ?? "Member")}
       {@const frame = frameFor?.(profile,!!row.original,liveArrivals.has(row.action))}
       {@const parent = row.original?.body.kind === "create" ? row.original.body.reply_to : row.item?.presentation?.reply_to}
+      <!-- Primitive dependencies keep unrelated arrivals and receipt updates
+           out of Markdown parsing, sanitization and concealed quote parsing. -->
+      {@const body = view?.text ?? row.item?.text ?? ""}
+      {@const quote = parent ? own[parent]?.item?.text ?? incomingByAction.get(parent)?.text ?? "Earlier message" : null}
+      {@const stamp = row.stamp}
       <li id={"native-message-" + row.action} class:own-message={!!row.original}
         class={frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : ""}
         class:has-bubble={!!frame?.bubble} style={frame?.style}
@@ -435,10 +459,10 @@
         <div class="m-body">
           {#if frame?.bubble && layers}{@render layers(profile)}{/if}
           <span class="author"><strong title={signer}>{#if displayAuthor}{@render displayAuthor(profile,name)}{:else}{name}{/if}</strong>
-            {#if row.stamp && Number(row.stamp) <= 8640000000000000}<span class="time">{formatTime(Number(row.stamp))}</span>{/if}
+            {#if stamp && Number(stamp) <= 8640000000000000}<span class="time">{formatTime(Number(stamp))}</span>{/if}
             {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
           </span>
-          {#if parent}<span class="reply-quote">↰ {nativeMessagePreview(own[parent]?.item?.text ?? incoming.find(item => item.action === parent)?.text ?? "Earlier message", 80)}</span>{/if}
+          {#if quote !== null}<span class="reply-quote">↰ {nativeMessagePreview(quote, 80)}</span>{/if}
           {#if view && changeTarget?.action === row.action && changeTarget.revision === view.revision}
             <form class="msg-edit" onsubmit={(event) => { event.preventDefault(); submit(); }}>
               {#if changeTarget.editing}<textarea aria-label="Edit message" bind:value={editText}></textarea>{:else}<p>Delete this message?</p>{/if}
@@ -446,7 +470,7 @@
               <button type="button" onclick={cancel}>Cancel</button>
             </form>
           {:else if view || row.item}
-            <span class="text">{@html renderNativeMessage(view?.text ?? row.item?.text ?? "", mentionName)}</span>
+            <span class="text">{@html renderNativeMessage(body, mentionName)}</span>
             <div class="msg-actions">
               {#if reply && row.item?.replyAllowed !== false}<button class="msg-action" title="Reply" aria-label="Reply" onclick={() => reply?.(row.action)} disabled={busy}>↰</button>{/if}
               {#if mutate && view}
