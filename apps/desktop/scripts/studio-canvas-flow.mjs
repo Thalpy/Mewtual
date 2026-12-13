@@ -14,7 +14,7 @@ export async function checkStudioCanvas(cdp, url) {
   mkdirSync(output, { recursive: true });
   // Check the minimum window and larger drawing areas. Leave the sizing of
   // the canvas to Studio, including room for the toolbar and inspector.
-  for (const [w, h] of [[720, 560], [900, 640], [1280, 900]]) for (const dpr of [1.25, 1.5]) {
+  for (const [w, h] of [[720, 560], [900, 640], [1280, 560], [1280, 900]]) for (const dpr of [1.25, 1.5]) {
     await scale(dpr, w, h);
     const width = await cdp.eval(`(${checkFit})(${dpr})`);
     // Canvas readback cannot show how Edge sampled the different backing
@@ -150,15 +150,27 @@ async function checkFit(dpr) {
     if (!button.contains(hit)) throw Error("Unreachable Studio control " + selector + " at " + innerWidth);
   }
   const bounds = art.getBoundingClientRect();
-  if (bounds.width <= 0 || bounds.height <= 0 || Number.isInteger(bounds.width / art.width)) throw Error("Expected a fractional Fit");
-  if (bounds.width * dpr < art.width) throw Error("Fit has less than one display pixel per artwork pixel");
+  const scroll = document.querySelector(".st-canvas-scroll"), viewport = scroll.getBoundingClientRect();
+  if (bounds.width <= 0 || bounds.height <= 0 ||
+      Math.abs(bounds.height - bounds.width * art.height / art.width) > 0.5) throw Error("Fit distorted the artwork");
+  if (scroll.scrollWidth > scroll.clientWidth + 1 || scroll.scrollHeight > scroll.clientHeight + 1 ||
+      bounds.left < viewport.left || bounds.top < viewport.top ||
+      bounds.right > viewport.left + scroll.clientWidth + 0.5 || bounds.bottom > viewport.top + scroll.clientHeight + 0.5) {
+    throw Error("Fit requires scrolling at " + innerWidth + "×" + innerHeight);
+  }
+  if (scroll.clientWidth - bounds.width > 3 && scroll.clientHeight - bounds.height > 3) {
+    throw Error("Fit is not using the available drawing space");
+  }
+  for (const [x, y] of [[bounds.left + 1, bounds.top + 1], [bounds.right - 1, bounds.bottom - 1]]) {
+    if (document.elementFromPoint(x, y) !== overlay) throw Error("Fit corner is clipped or covered");
+  }
   for (const label of document.querySelectorAll(".st-readout, .st-zoom")) {
     const box = label.getBoundingClientRect();
     if (box.top < bounds.bottom && box.bottom > bounds.top && box.left < bounds.right && box.right > bounds.left) {
       throw Error("Canvas controls obscure the artwork");
     }
   }
-  for (const selector of [".st-grid", ".st-onion", ".st-overlay"]) {
+  for (const selector of [".st-grid", ".st-onion", ".st-overlay", ".st-cursor"]) {
     const layer = document.querySelector(selector).getBoundingClientRect();
     for (const edge of ["top", "left", "right", "bottom"]) {
       if (Math.abs(bounds[edge] - layer[edge]) * dpr > 0.5) throw Error(selector + " drifted at " + edge);
@@ -177,11 +189,14 @@ async function checkFit(dpr) {
   }
   await frame();
   if (art.getContext("2d").getImageData(16, 16, 1, 1).data.join() !== "255,255,255,255") throw Error("Missing star");
-  for (const canvas of [overlay, document.querySelector(".st-grid")]) {
-    const z = canvas.width / art.width, edge = 16 * z;
-    const alpha = (x, y) => canvas.getContext("2d").getImageData(x, y, 1, 1).data[3];
-    if (z < 3 || canvas.height !== art.height * z || !alpha(edge, edge + 1) ||
-        !alpha(edge + 1, edge) || alpha(edge + 1, edge + 1)) throw Error("Misaligned guide at " + dpr);
+  const grid = document.querySelector("svg.st-grid"), cursor = document.querySelector("svg.st-cursor");
+  const view = grid.viewBox.baseVal, z = view.width / art.width, edge = 16 * z + 0.5;
+  if (z < 3 || view.height !== art.height * z ||
+      cursor.getAttribute("viewBox") !== grid.getAttribute("viewBox") ||
+      !grid.querySelector("path:last-child").getAttribute("d").includes(`M${edge} 0V${view.height}`) ||
+      !grid.querySelector("path:last-child").getAttribute("d").includes(`M0 ${edge}H${view.width}`) ||
+      cursor.querySelector("path").getAttribute("d") !== `M${edge} ${edge}h${z - 1}v${z - 1}h${1 - z}Z`) {
+    throw Error("Misaligned vector guide at " + dpr);
   }
   return bounds.width;
 }
@@ -213,18 +228,29 @@ async function checkStroke(autosave) {
   await frame(); await frame();
   const art = document.querySelector(".st-canvas"), overlay = document.querySelector(".st-overlay");
   const rect = art.getBoundingClientRect();
-  if (art.width !== 192 || art.height !== 144 || overlay.width !== 1152 || overlay.height !== 864 ||
-      !document.querySelector(".st-grid")) throw Error("Expected a native-size drawing at 6× with grid");
+  const cursor = document.querySelector("svg.st-cursor path"), grid = document.querySelector("svg.st-grid");
+  if (art.width !== 192 || art.height !== 144 || overlay.width !== 192 || overlay.height !== 144 ||
+      grid?.getAttribute("viewBox") !== "0 0 1152 864" || !cursor) throw Error("Expected native-size bitmaps and vector guides at 6×");
   const measure = art.getBoundingClientRect, ctx = art.getContext("2d"), upload = ctx.putImageData;
   const background = ctx.getImageData(24, 40, 1, 1).data.join();
   if (background === "0,0,0,255") throw Error("The test stroke needs a contrasting background");
   const guide = overlay.getContext("2d"), clear = guide.clearRect;
-  const stats = { layoutReads: 0, resets: 0, bitmapWrites: 0, overlayClears: 0, frames: 12, events: 96 };
+  const setCursor = cursor.setAttribute;
+  let image;
+  const stats = { layoutReads: 0, resets: 0, bitmapWrites: 0, imageInstances: 0, overlayClears: 0, cursorWrites: 0, frames: 12, events: 96 };
   const sizes = new MutationObserver(records => { stats.resets += records.length; });
   sizes.observe(art.parentElement, { subtree: true, attributes: true, attributeFilter: ["width", "height"] });
   art.getBoundingClientRect = function () { stats.layoutReads++; return measure.call(this); };
-  ctx.putImageData = function (...args) { stats.bitmapWrites++; return upload.apply(this, args); };
+  ctx.putImageData = function (...args) {
+    stats.bitmapWrites++;
+    if (args[0] !== image) { stats.imageInstances++; image = args[0]; }
+    return upload.apply(this, args);
+  };
   guide.clearRect = function (...args) { stats.overlayClears++; return clear.apply(this, args); };
+  cursor.setAttribute = function (name, value) {
+    if (name === "d") stats.cursorWrites++;
+    return setCursor.call(this, name, value);
+  };
   // Synthetic pen input cannot acquire browser capture. All events target
   // the overlay directly, including three coalesced samples per movement.
   overlay.setPointerCapture = () => {};
@@ -254,8 +280,10 @@ async function checkStroke(autosave) {
     delete overlay.setPointerCapture;
     delete ctx.putImageData;
     delete guide.clearRect;
+    delete cursor.setAttribute;
   }
-  if (stats.resets || stats.layoutReads !== 97 || stats.bitmapWrites !== 12 || stats.overlayClears !== 12) {
+  if (stats.resets || stats.layoutReads !== 97 || stats.bitmapWrites !== 12 || stats.imageInstances !== 1 ||
+      stats.overlayClears !== 0 || stats.cursorWrites !== 12) {
     throw Error("Unexpected drawing work " + JSON.stringify(stats));
   }
   // Hold the stroke open until Studio's five-second deadline actually fires.

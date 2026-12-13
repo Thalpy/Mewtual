@@ -4,7 +4,7 @@ All notable changes to Mewtual are documented here.
 
 ## [Unreleased]
 
-- Flipnote drawing in Studio uses a pixel-sized canvas at every zoom level. Pen and cursor updates paint once per display frame, and the grid and onion skin redraw independently.
+- Flipnote drawing in Studio uses pixel-sized artwork and shape-preview canvases at every zoom level, reusable artwork buffers, and vector grid and cursor guides. Pen and cursor updates paint once per display frame, and the grid and onion skin redraw independently. Fit respects both the available width and height.
 
 ## [0.3.0-alpha.24] - 2026-12-10
 

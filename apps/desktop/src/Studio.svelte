@@ -471,7 +471,7 @@
   let rootEl = $state<HTMLDivElement | null>(null);
   let canvasEl = $state<HTMLCanvasElement | null>(null);
   let onionEl = $state<HTMLCanvasElement | null>(null);
-  let gridEl = $state<HTMLCanvasElement | null>(null);
+  let cursorEl = $state<SVGPathElement | null>(null);
   let overlayEl = $state<HTMLCanvasElement | null>(null);
   let hover = $state<Cell | null>(null);
   let anchor: Cell | null = null;
@@ -606,8 +606,11 @@
     return scratch.getContext("2d")!;
   }
 
+  // Presentation-only buffers; every paint overwrites both, and save custody stays in PixRaster.
+  let artBuffer: { w: number; h: number; flat: Uint8Array; rgba: Uint8ClampedArray<ArrayBuffer>; image: ImageData } | null = null;
   function drawFrame(ctx: CanvasRenderingContext2D) {
     if (!raster) {
+      artBuffer = null;
       const [r, g, b] = resolve(DEFAULT_PALETTE[0]);
       ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
       ctx.fillRect(0, 0, artWidth, artHeight);
@@ -615,7 +618,11 @@
     }
     // Respect hidden layers in the view only: the frame's bytes always flatten everything.
     const { w, h, layers, palette } = raster;
-    const flat = new Uint8Array(w * h);
+    if (!artBuffer || artBuffer.w !== w || artBuffer.h !== h) {
+      const rgba = new Uint8ClampedArray(w * h * 4);
+      artBuffer = { w, h, flat: new Uint8Array(w * h), rgba, image: new ImageData(rgba, w, h) };
+    }
+    const { flat, rgba, image } = artBuffer;
     if (layerVisible[0]) flat.set(layers[0]);
     else flat.fill(raster.bgIndex());
     for (let l = 1; l < layers.length; l++) {
@@ -623,7 +630,8 @@
       const src = layers[l];
       for (let i = 0; i < src.length; i++) if (src[i] !== CLEAR) flat[i] = src[i];
     }
-    ctx.putImageData(new ImageData(pixToRgba({ w, h, palette, pixels: flat }, resolve), w, h), 0, 0);
+    pixToRgba({ w, h, palette, pixels: flat }, resolve, rgba);
+    ctx.putImageData(image, 0, 0);
   }
 
   const onionFrame = $derived(onion && frameIndex > 0 ? frames[frameIndex - 1] : null);
@@ -658,50 +666,51 @@
     ctx.putImageData(new ImageData(rgba, img.w, img.h), 0, 0);
   });
 
-  function drawGrid(ctx: CanvasRenderingContext2D, w: number, h: number, z: number, accent: string) {
-    ctx.clearRect(0, 0, w * z, h * z);
-    ctx.lineWidth = 1;
-    // The cell grid needs at least three screen pixels per cell to read; the 4th-cell grid always.
-    if (z >= 3) {
-      ctx.strokeStyle = "#000000";
-      ctx.globalAlpha = 0.1;
-      ctx.beginPath();
-      for (let x = 1; x < w; x++) { ctx.moveTo(x * z + 0.5, 0); ctx.lineTo(x * z + 0.5, h * z); }
-      for (let y = 1; y < h; y++) { ctx.moveTo(0, y * z + 0.5); ctx.lineTo(w * z, y * z + 0.5); }
-      ctx.stroke();
-    }
-    ctx.strokeStyle = accent;
-    ctx.globalAlpha = 0.3;
-    ctx.beginPath();
-    for (let x = 4; x < w; x += 4) { ctx.moveTo(x * z + 0.5, 0); ctx.lineTo(x * z + 0.5, h * z); }
-    for (let y = 4; y < h; y += 4) { ctx.moveTo(0, y * z + 0.5); ctx.lineTo(w * z, y * z + 0.5); }
-    ctx.stroke();
+  // SVG guides use the same logical zoom coordinates as the old canvas strokes,
+  // without allocating zoom-sized RGBA backing stores.
+  function gridPath(w: number, h: number, z: number, step: number): string {
+    const lines: string[] = [];
+    for (let x = step; x < w; x += step) lines.push(`M${x * z + 0.5} 0V${h * z}`);
+    for (let y = step; y < h; y += step) lines.push(`M0 ${y * z + 0.5}H${w * z}`);
+    return lines.join(" ");
+  }
+  const fineGrid = $derived(zoom >= 3 ? gridPath(artWidth, artHeight, zoom, 1) : "");
+  const coarseGrid = $derived(gridPath(artWidth, artHeight, zoom, 4));
+  const guideViewBox = $derived(`0 0 ${artWidth * zoom} ${artHeight * zoom}`);
+
+  // Filled shape previews can contain many cells. Keep those on a small
+  // document-resolution bitmap, not a vector path per preview cell.
+  function drawPreview(ctx: CanvasRenderingContext2D) {
+    const w = artWidth, h = artHeight;
+    ctx.clearRect(0, 0, w, h);
+    ctx.fillStyle = guideAccent;
+    ctx.globalAlpha = 0.55;
+    for (const [x, y] of previewCells) if (x >= 0 && y >= 0 && x < w && y < h) ctx.fillRect(x, y, 1, 1);
     ctx.globalAlpha = 1;
   }
 
-  function drawOverlay(ctx: CanvasRenderingContext2D) {
+  function drawCursor(node: SVGPathElement) {
     const w = artWidth, h = artHeight, z = zoom;
-    ctx.clearRect(0, 0, w * z, h * z);
-    ctx.fillStyle = guideAccent;
-    ctx.globalAlpha = 0.55;
-    for (const [x, y] of previewCells) if (x >= 0 && y >= 0 && x < w && y < h) ctx.fillRect(x * z, y * z, z, z);
-    ctx.globalAlpha = 1;
+    const paths: string[] = [];
+    const rect = (x: number, y: number, rw: number, rh: number) => {
+      paths.push(`M${x} ${y}h${rw}v${rh}h${-rw}Z`);
+    };
     if (hover && canEdit && (tool === "pen" || tool === "eraser" || tool === "shape")) {
-      ctx.strokeStyle = guideAccent;
-      ctx.lineWidth = 1;
+      const size = Math.max(0.5, z - 1), inset = (z - size) / 2;
       for (const [x, y] of mirrored(brushCells(hover[0], hover[1], tool === "shape" ? 1 : brush), w, h, mirror)) {
-        if (x >= 0 && y >= 0 && x < w && y < h) ctx.strokeRect(x * z + 0.5, y * z + 0.5, z - 1, z - 1);
+        if (x >= 0 && y >= 0 && x < w && y < h) rect(x * z + inset, y * z + inset, size, size);
       }
     } else if (hover && canEdit && tool === "stamp") {
       const bm = STAMPS[stampIdx].bm;
-      ctx.strokeStyle = guideAccent;
-      ctx.strokeRect((hover[0] - (bm.w >> 1)) * z + 0.5, (hover[1] - (bm.h >> 1)) * z + 0.5, bm.w * z, bm.h * z);
+      rect((hover[0] - (bm.w >> 1)) * z + 0.5, (hover[1] - (bm.h >> 1)) * z + 0.5, bm.w * z, bm.h * z);
     }
+    const path = paths.join(" ");
+    if (node.getAttribute("d") !== path) node.setAttribute("d", path);
   }
 
   $effect(() => {
     const ctx = canvasEl?.getContext("2d");
-    if (!ctx) return;
+    if (!ctx) { artBuffer = null; return; }
     // Zoom only changes the CSS size of the art. Session notices can replace the raster
     // through the effect below; unrelated network and save updates need no bitmap work.
     void paintRev; void raster; void layerVisible; void activeRoles;
@@ -709,16 +718,19 @@
     return () => cancelAnimationFrame(draw);
   });
   $effect(() => {
-    const ctx = gridEl?.getContext("2d");
-    if (ctx) drawGrid(ctx, artWidth, artHeight, zoom, guideAccent);
-  });
-  $effect(() => {
     const ctx = overlayEl?.getContext("2d");
     if (!ctx) return;
-    void hover; void previewCells; void brush; void mirror; void tool; void stampIdx; void canEdit;
-    void artWidth; void artHeight; void zoom; void guideAccent;
-    // A burst may edit many pixels but only its final guide needs to reach this display frame.
-    const draw = requestAnimationFrame(() => drawOverlay(ctx));
+    void previewCells; void artWidth; void artHeight; void guideAccent;
+    const draw = requestAnimationFrame(() => drawPreview(ctx));
+    return () => cancelAnimationFrame(draw);
+  });
+  $effect(() => {
+    const node = cursorEl;
+    if (!node) return;
+    void hover; void brush; void mirror; void tool; void stampIdx; void canEdit;
+    void artWidth; void artHeight; void zoom;
+    // Pointer bursts update only the final guide, not the preview bitmap.
+    const draw = requestAnimationFrame(() => drawCursor(node));
     return () => cancelAnimationFrame(draw);
   });
   $effect(() => {
@@ -1782,15 +1794,20 @@
 
       <div class="st-canvas-card">
         <div class="st-canvas-scroll">
-        <div class="st-canvas-wrap" class:locked={!canEdit} style="width: {fitCanvas ? '100%' : `${artWidth * zoom}px`}; aspect-ratio: {artWidth} / {artHeight}" onwheel={(e) => { if (e.ctrlKey) { e.preventDefault(); setZoom(zoom + (e.deltaY < 0 ? 1 : -1)); } }}>
+        <div class="st-canvas-wrap" class:locked={!canEdit} class:fit={fitCanvas} style="--manual-width: {artWidth * zoom}px; --art-ratio: {artWidth / artHeight}; aspect-ratio: {artWidth} / {artHeight}" onwheel={(e) => { if (e.ctrlKey) { e.preventDefault(); setZoom(zoom + (e.deltaY < 0 ? 1 : -1)); } }}>
           <canvas bind:this={canvasEl} class="st-canvas" width={artWidth} height={artHeight}></canvas>
           {#if onionImage}<canvas bind:this={onionEl} class="st-onion" aria-hidden="true" width={onionImage.w} height={onionImage.h}></canvas>{/if}
-          {#if grid}<canvas bind:this={gridEl} class="st-grid" aria-hidden="true" width={artWidth * zoom} height={artHeight * zoom}></canvas>{/if}
+          {#if grid}
+            <svg class="st-grid" aria-hidden="true" viewBox={guideViewBox} preserveAspectRatio="none" shape-rendering="crispEdges">
+              {#if fineGrid}<path d={fineGrid} stroke="#000000" stroke-opacity="0.1" />{/if}
+              <path d={coarseGrid} stroke={guideAccent} stroke-opacity="0.3" />
+            </svg>
+          {/if}
           <canvas
             bind:this={overlayEl}
             class="st-overlay"
-            width={artWidth * zoom}
-            height={artHeight * zoom}
+            width={artWidth}
+            height={artHeight}
             onpointerdown={onDown}
             onpointermove={onMove}
             onpointerup={onUp}
@@ -1798,6 +1815,9 @@
             onpointerleave={onLeave}
             oncontextmenu={(e) => e.preventDefault()}
           ></canvas>
+          <svg class="st-cursor" aria-hidden="true" viewBox={guideViewBox} preserveAspectRatio="none" shape-rendering="crispEdges">
+            <path bind:this={cursorEl} d="" stroke={guideAccent} />
+          </svg>
           {#if !frameId}
             <div class="st-veil"><span>no frames yet</span><span class="micro">add one below to start drawing</span></div>
           {:else if !raster && frameRec}
@@ -2194,14 +2214,21 @@
   .st-tool.play.on { background: var(--accent-dim); color: var(--accent-hi); }
   .st-sep { height: 1px; background: var(--border-soft); margin: 4px 2px; }
   .st-canvas-card { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; background: var(--panel); border: 1px solid var(--border); border-radius: var(--r-lg); padding: 10px; max-width: 100%; }
-  .st-canvas-scroll { overflow: auto; max-height: 100%; scrollbar-gutter: stable; }
-  .st-canvas-wrap { position: relative; max-width: none; border: 1px solid var(--border); line-height: 0; cursor: crosshair; }
+  /* The drawable viewport excludes the footer and inspector. Size containment
+     prevents the artwork from expanding it in Fit mode. */
+  .st-canvas-scroll { flex: 1 1 0; min-height: 0; min-width: 0; overflow: auto; scrollbar-gutter: stable; container-type: size; }
+  .st-canvas-wrap { position: relative; width: var(--manual-width); box-sizing: content-box; max-width: none; margin-inline: auto; border: 1px solid var(--border); line-height: 0; cursor: crosshair; }
+  .st-canvas-wrap.fit {
+    width: calc(100% - 2px); /* Width-only fallback for older webviews. */
+    width: min(calc(100% - 2px), calc((100cqh - 2px) * var(--art-ratio)));
+  }
   .st-zoom { display: inline-flex; align-items: center; gap: 6px; }
   .st-zoom .st-tile.txt { width: 26px; padding: 0; font-size: 0.8rem; }
   .st-canvas-wrap.locked { cursor: default; }
-  .st-canvas, .st-onion, .st-grid, .st-overlay { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
+  .st-canvas, .st-onion, .st-grid, .st-overlay, .st-cursor { position: absolute; inset: 0; width: 100%; height: 100%; image-rendering: pixelated; }
   .st-canvas { position: relative; display: block; }
-  .st-grid, .st-onion { pointer-events: none; }
+  .st-grid, .st-onion, .st-cursor { pointer-events: none; }
+  .st-grid, .st-cursor { stroke-width: 1; stroke-linecap: butt; stroke-linejoin: miter; overflow: hidden; }
   .st-onion { opacity: 0.3; }
   .st-overlay { touch-action: none; }
   .st-veil { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; background: color-mix(in oklab, var(--bg-0) 72%, transparent); color: var(--text); font-size: 0.84rem; line-height: 1.4; text-align: center; }

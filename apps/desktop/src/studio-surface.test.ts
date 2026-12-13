@@ -1080,16 +1080,16 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     observe() {}
     disconnect() {}
   } });
-  let artWrites = 0, onionWrites = 0, overlayClears = 0, gridStrokes = 0;
+  let artWrites = 0, onionWrites = 0, overlayClears = 0, previewFills = 0, cursorWrites = 0;
+  let lastArtImage: ImageData | undefined;
   w.HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement) {
-    if (this.matches(".st-canvas")) return { fillRect() {}, drawImage() {}, putImageData() { artWrites++; } };
+    if (this.matches(".st-canvas")) return { fillRect() {}, putImageData(image: ImageData) { artWrites++; lastArtImage = image; } };
     if (this.matches(".st-onion")) return { putImageData() { onionWrites++; } };
-    if (this.matches(".st-grid")) return {
-      clearRect() {}, beginPath() {}, moveTo() {}, lineTo() {}, stroke() { gridStrokes++; },
-    };
     if (this.matches(".st-overlay")) return {
-      clearRect() { overlayClears++; }, fillRect() {}, strokeRect() {},
-      beginPath() {}, moveTo() {}, lineTo() {}, stroke() {},
+      clearRect() { overlayClears++; }, fillRect(_x: number, _y: number, w: number, h: number) {
+        assert.deepEqual([w, h], [1, 1], "shape preview paints at document resolution");
+        previewFills++;
+      },
     };
     return this.isConnected ? null : { putImageData() {} }; // The original renderer uses a detached scratch canvas.
   } as unknown as typeof originalContext;
@@ -1116,19 +1116,31 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     const undoButton = m.target.querySelector<HTMLButtonElement>('[title="undo [ctrl+z]"]')!;
     assert.equal(undoButton.disabled, true, "a newly opened frame has no undo history");
     assert.deepEqual([art.width, art.height], [192, 144]);
-    assert.ok(artWrites > 0 && gridStrokes > 0 && onionWrites > 0, "the frame, grid and onion skin were drawn");
+    const grid = m.target.querySelector<SVGSVGElement>("svg.st-grid")!;
+    const cursor = m.target.querySelector<SVGPathElement>(".st-cursor path")!;
+    assert.ok(artWrites > 0 && grid?.querySelector("path")?.getAttribute("d") && onionWrites > 0, "the frame, vector grid and onion skin were drawn");
+    const originalSetAttribute = cursor.setAttribute.bind(cursor);
+    cursor.setAttribute = (name, value) => {
+      if (name === "d") cursorWrites++;
+      originalSetAttribute(name, value);
+    };
+    const initialImage = lastArtImage;
+    assert.ok(initialImage, "the artwork has a reusable ImageData");
 
     m.click('[title="zoom in [+]"]');
     paint();
     assert.equal(art.width, 192);
-    assert.equal(overlay.width, 192 * 4);
+    assert.deepEqual([overlay.width, overlay.height], [192, 144], "the preview backing stays small at any zoom");
+    assert.equal(grid.getAttribute("viewBox"), "0 0 768 576");
+    assert.equal(m.target.querySelector("canvas.st-grid, canvas.st-cursor"), null);
     m.click('[title="eraser [e]"]');
     paint();
-    const before = { artWrites, overlayClears, gridStrokes, onionWrites };
+    const gridPaths = grid.innerHTML;
+    const before = { artWrites, overlayClears, cursorWrites, onionWrites };
     state.studio.rev++;
     flushSync();
     paint();
-    assert.deepEqual({ artWrites, overlayClears, gridStrokes, onionWrites }, before, "an unrelated session notice leaves the canvas alone");
+    assert.deepEqual({ artWrites, overlayClears, cursorWrites, onionWrites }, before, "an unrelated session notice leaves the canvas alone");
 
     let layoutReads = 0;
     // Even a same-value assignment clears the canvas. Reading the final size
@@ -1162,8 +1174,11 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     assert.equal(result.pixels[10 * result.w + 25], 1, "the final sample narrowed the mark");
     paint();
     assert.equal(artWrites, before.artWrites + 1);
-    assert.equal(overlayClears, before.overlayClears + 1);
-    assert.equal(gridStrokes, before.gridStrokes, "moving the brush never rebuilds the grid");
+    assert.equal(lastArtImage, initialImage, "repaints reuse the artwork ImageData");
+    assert.equal(overlayClears, before.overlayClears, "pen motion never repaints the shape preview");
+    assert.equal(cursorWrites, before.cursorWrites + 1, "the cursor path updates once per display frame");
+    assert.ok(cursor.getAttribute("d"));
+    assert.equal(grid.innerHTML, gridPaths, "moving the brush never rebuilds the grid");
     assert.equal(onionWrites, before.onionWrites, "painting never rebuilds the previous frame");
     assert.equal(resizes.takeRecords().length, 0);
     resizes.disconnect();
@@ -1189,6 +1204,17 @@ test("Flipnote paints at document resolution once per display frame and keeps ev
     assert.equal(requests, 2);
     assert.ok(m.target.querySelector(".st-onion"));
     paint();
+    m.click('[title="shape [l]"]');
+    overlay.dispatchEvent(pointer("pointerdown", 30, 30));
+    overlay.dispatchEvent(pointer("pointermove", 35, 35));
+    flushSync(); paint();
+    assert.ok(previewFills > 0, "shape drag still renders preview cells");
+    const previewBeforeUp = { overlayClears, previewFills };
+    overlay.dispatchEvent(pointer("pointerup", 35, 35));
+    flushSync(); paint();
+    assert.equal(overlayClears, previewBeforeUp.overlayClears + 1, "ending a shape clears its preview");
+    assert.equal(previewFills, previewBeforeUp.previewFills);
+    m.click('[title="eraser [e]"]');
     m.click(".st-layer.on .eye");
     overlay.dispatchEvent(pointer("pointermove", 28, 10));
     flushSync();
