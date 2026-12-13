@@ -101,6 +101,87 @@ mod tests {
     use std::task::{Context, Poll, Waker};
 
     #[tokio::test]
+    async fn founder_inventory_and_publication_preserve_fifo_after_join_expiry() {
+        use super::super::PublicationTurn;
+
+        assert!(PublicationTurn::Retry.may_yield_to_join(false));
+        assert!(!PublicationTurn::Retry.may_yield_to_join(true));
+        assert!(!PublicationTurn::Checkpointed.may_yield_to_join(false));
+        assert!(!PublicationTurn::FounderIdle.may_yield_to_join(false));
+
+        for retire_at in [None, Some(0), Some(1)] {
+            let work = NativeMemberWork::new();
+            let scheduling = FounderJoinWaiter::default();
+            let (retire, live) = tokio::sync::watch::channel(false);
+            let scope = RequestCancellation::new(live, None);
+            let held = work.foreground(scope.clone()).await.unwrap();
+            let (request, _reply) = Responder::channel();
+            let original = request.cancellation_authority();
+            let (join, expired) = Responder::channel();
+            let (later, _later_reply) = Responder::channel();
+            let cx = &mut Context::from_waker(Waker::noop());
+            let mut owed = false;
+            {
+                let mut inventory = std::pin::pin!(scheduling.take_dependency_turn(
+                    &work,
+                    scope.clone(),
+                    original.as_ref(),
+                    true,
+                    &mut owed,
+                ));
+                let mut scan = std::pin::pin!(async {
+                    let guard = PublicationTurn::Retry
+                        .take_permit(&work, scope.clone(), false)
+                        .await?;
+                    scheduling.before_scan(&work, scope.clone(), guard).await
+                });
+                let mut first = std::pin::pin!(scheduling.take_join_turn(
+                    &work,
+                    scope.clone(),
+                    join.cancellation_authority(),
+                ));
+                assert!(inventory.as_mut().poll(cx).is_pending());
+                assert!(scan.as_mut().poll(cx).is_pending());
+                assert!(first.as_mut().poll(cx).is_pending());
+                drop(held);
+                // Each operation must move exactly once behind the same Join.
+                assert!(inventory.as_mut().poll(cx).is_pending());
+                assert!(scan.as_mut().poll(cx).is_pending());
+                drop(expired);
+                assert!(matches!(first.as_mut().poll(cx), Poll::Ready(None)));
+                let mut later = std::pin::pin!(scheduling.take_join_turn(
+                    &work,
+                    scope.clone(),
+                    later.cancellation_authority(),
+                ));
+                assert!(later.as_mut().poll(cx).is_pending());
+                if retire_at == Some(0) {
+                    retire.send_replace(true);
+                }
+                let Poll::Ready(turn) = inventory.as_mut().poll(cx) else {
+                    panic!("inventory should regain the first turn");
+                };
+                assert_eq!(turn.is_some(), retire_at != Some(0));
+                drop(turn);
+                if retire_at == Some(1) {
+                    retire.send_replace(true);
+                }
+                let Poll::Ready(turn) = scan.as_mut().poll(cx) else {
+                    panic!("the scan must precede a later Join");
+                };
+                assert_eq!(turn.is_some(), retire_at.is_none());
+                drop(turn);
+                let Poll::Ready(turn) = later.as_mut().poll(cx) else {
+                    panic!("no earlier permit should remain");
+                };
+                assert_eq!(turn.is_some(), retire_at.is_none());
+            }
+            assert!(owed, "expiry alone cannot discharge inventory fairness");
+            assert!(work.try_background().is_some());
+        }
+    }
+
+    #[tokio::test]
     async fn founder_scan_yields_once_and_keeps_its_new_place() {
         let work = NativeMemberWork::new();
         let scheduling = FounderJoinWaiter::default();

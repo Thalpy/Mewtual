@@ -134,6 +134,15 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 return;
             }
         };
+        // The fixture contends the actual reply fence only after the
+        // journal has covered the packet, leaving the original row intact.
+        #[cfg(test)]
+        let probe = state.native_text.mint_reply_probe.lock().unwrap().take();
+        #[cfg(test)]
+        if let Some(probe) = &probe {
+            probe.record_body(body.as_bytes());
+            probe.ready.wait_once().await;
+        }
         let publication = &published.0;
         // Lock and retirement can be waiting for this loan to return.
         let admit = (|| {
@@ -148,6 +157,11 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             }
             Ok((commit, store, table))
         })();
+        #[cfg(test)]
+        if let Some(probe) = probe {
+            assert!(matches!(&admit, Err(error) if *error == BUSY));
+            probe.waiting_for_table.notify_one();
+        }
         match admit {
             Ok((_commit, _store, _table)) => resolver.resolve(InvokeResponseBody::Json(body)),
             Err(error) => resolver.reject(error),

@@ -8999,6 +8999,54 @@ async fn assert_cold_founder_startup_refused(path: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, window, queue) = app(root.path().join("vault"), None, true);
+    unlock_current(&app, &window, &queue).await;
+    let found = found_request(&window, 1, "Mint retry");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    let args = serde_json::json!({"server": found["server"], "expectedContext": found["context"]});
+    let state = app.state::<AppState>();
+    {
+        let _table = state.servers.lock().await;
+        let reply = invite_command(&window, "mint_invite_fresh", args.clone());
+        assert!(queue.lock().unwrap().is_empty());
+        let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+            panic!("the busy table must block dispatch");
+        };
+        assert_eq!(error.0, serde_json::json!(invite_mint::BUSY));
+    }
+
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.mint_reply_probe.lock().unwrap() = Some(probe.clone());
+    let mint = command_value_after_busy(
+        &window,
+        &queue,
+        "mint_invite_fresh",
+        invite_mint::BUSY,
+        args,
+    );
+    let contend = async {
+        probe.ready.arrived.notified().await;
+        let table = state.servers.lock().await;
+        probe.ready.release.notify_one();
+        probe.waiting_for_table.notified().await;
+        drop(table);
+    };
+    let (code, ()) = timeout(Duration::from_secs(15), async {
+        tokio::join!(mint, contend)
+    })
+    .await
+    .expect("the identical retry must publish the original covered invite");
+    assert!(code.is_string());
+    assert_eq!(
+        *probe.body.lock().unwrap(),
+        Some(blake3::hash(&serde_json::to_vec(&code).unwrap()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_connected_join_gated_route_publishes_one_original_joined_row() {
     native_text_connected_join(false).await;
 }
@@ -9032,8 +9080,8 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     };
     assert_eq!(warm_founder["name"], "Founder group");
     assert_eq!(warm_founder["display_name"], "Founder");
-    // The newly mounted founder can be serving background work already.
-    // A pre-dispatch Busy has no queued task. Retry only that exact refusal.
+    // Busy can precede dispatch or follow a covered invite save. Only
+    // retry the identical request at the same row and selected parent.
     let code = command_value_after_busy(
         &founder_window,
         &founder_queue,

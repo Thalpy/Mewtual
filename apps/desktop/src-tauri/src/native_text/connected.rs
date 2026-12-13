@@ -1785,6 +1785,10 @@ impl PublicationTurn {
         matches!(self, Self::JoinedIdle | Self::FounderIdle)
     }
 
+    fn may_yield_to_join(self, woke: bool) -> bool {
+        !woke && self == Self::Retry
+    }
+
     async fn take_permit(
         self,
         local: &server_table::NativeMemberWork,
@@ -1985,8 +1989,7 @@ async fn publish_debt(
     // A timer retry can queue ahead of an incoming Join and spend much
     // of its transport window proving an empty outbox. Keep save wakes
     // and checkpoint continuations in their original order.
-    let preparation_guard = if !woke
-        && previous == PublicationTurn::Retry
+    let preparation_guard = if previous.may_yield_to_join(woke)
         && matches!(source.selection, server_table::NativeSelection::Founder(_))
     {
         let Some(guard) = source
