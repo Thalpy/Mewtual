@@ -6,6 +6,7 @@ import { gate7FlowExpression } from "./gate7-flow.mjs";
 import { keptFlowExpression } from "./kept-flow.mjs";
 import { privateDownloadFlowExpression } from "./private-download-flow.mjs";
 import { scoreFlowExpression } from "./score-flow.mjs";
+import { nativeTextFlowExpression } from "./native-text-flow.mjs";
 
 // These modules embed browser JavaScript in template literals. Importing catches
 // broken outer quoting; parsing the generated expression catches broken inner
@@ -18,6 +19,7 @@ for (const [name, expression] of Object.entries({
   kept: keptFlowExpression,
   privateDownload: privateDownloadFlowExpression,
   score: scoreFlowExpression,
+  nativeText: nativeTextFlowExpression,
 })) {
   test(`${name} browser flow is valid JavaScript`, () => {
     assert.equal(typeof expression, "string", "parse the generated browser source");

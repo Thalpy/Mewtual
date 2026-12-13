@@ -7982,7 +7982,11 @@
     nativeOwnSelections.set(key, request);
     const latest = () => current() && nativeOwnSelections.get(key) === request;
     try {
-      const result = await readNativeOwnMessage((_command, args) => invoke<unknown>("get_message_page", args), target, action, latest);
+      const result = await readNativeOwnMessage((_command, args) => invoke<unknown>("get_message_page", args), target, action, latest,
+        // A press can seal while the reader owns the lane. Do not make it wait
+        // for the rest of a 16-request scan. Yield only after a partial reply;
+        // the normal session-scoped writer effect owns dispatch and backoff.
+        () => sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady));
       if (result && latest()) nativeOwnMessages = { ...nativeOwnMessages, [action]: result };
     } catch (failure) {
       if (latest()) {

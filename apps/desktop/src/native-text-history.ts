@@ -403,6 +403,7 @@ export async function readNativeOwnMessage(
   target: NativeHistoryTarget,
   action: string,
   current: () => boolean,
+  yieldAfterPartial: () => boolean = () => false,
 ): Promise<NativeOwnMessage | null> {
   const address = { server: target.server, channel: target.channel, expectedContext: target.context, ownAction: action, presentation: "confirmed-copies" };
   for (let step = 0; step < 16; step++) {
@@ -410,7 +411,10 @@ export async function readNativeOwnMessage(
     const raw = await invoke("get_message_page", address);
     if (!current()) return null;
     const result = decodeNativeOwnMessage(raw, action);
-    if (!result.scanning) return result;
+    // A partial reply has released this IPC turn, not selected a revision.
+    // Let a waiting writer take the next turn; the same action can be
+    // reselected later under the then-current native snapshot and authority.
+    if (!result.scanning || yieldAfterPartial()) return result;
   }
   return { scanning: true, item: null };
 }

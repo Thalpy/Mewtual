@@ -39,14 +39,20 @@ delay. The timeline sorts on window changes and resolves reply quotes by
 action. Unchanged text and quotes can reuse the mounted row's rendering
 while the selected revision, delivery evidence and controls update.
 
-One selection can still issue up to 16 native requests. The desktop regression
-queues a send during the second request of a three-part scan. The Tauri
-`native_text_history_send_during_a_populated_revision_scan` case also exercises
+One selection can issue up to 16 native requests when no writer is waiting.
+After a partial IPC reply, a composer press in progress or a ready deferred
+Create makes the selection yield to the existing writer effect. The partial
+result has no selected body, and the row is checked again when reading resumes.
+The App regression queues a send during the second request of a three-part scan;
+the mounted browser flow also tests the automatic wake and resumed viewport
+timer with mock IPC. The Tauri
+`native_text_history_send_during_a_populated_revision_scan` case exercises
 overlapping router calls against a temporary vault. It forces one Busy refusal
-while the reader holds admission. With `--nocapture` it reports scan calls,
-Busy retries including that refusal, and time from first attempt to saved reply.
-Comparing the scheduling change still requires an end-to-end desktop trace
-of send latency and CPU use on the same populated workload against main.
+while the reader holds admission. The focused Windows/Linux membership gate
+runs it with `--nocapture` to record scan calls, Busy retries and elapsed save time.
+These regressions are not a real desktop A/B measurement. See
+[visible history performance verification](communication-recovery/CHAT-V2-VISIBLE-HISTORY-PERFORMANCE.md)
+for the remaining native contention and Score profiling gates.
 
 ## Alpha 23 automatic peer discovery
 

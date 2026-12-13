@@ -33,10 +33,13 @@ current revision as they enter the viewport. The UI yields for 16 ms before
 a first read of a missing visible body or a reader-requested page. Background
 delivery checks still start at 160 ms and retries back off as before.
 The 16 ms yield applies between UI jobs. Selecting an older Create can
-take up to 16 consecutive native requests within one job. Each scan reads
-up to eight later ordinals. A partial scan supplies no message body.
-The composer can seal a send during that job and dispatch it once the
-reader releases the lane.
+take up to 16 native requests within one job. Each scan reads up to eight
+later ordinals. A partial scan supplies no message body.
+If the composer is sealing a press or a fresh deferred Create is ready,
+the reader returns its partial result at the next completed IPC boundary,
+releases the lane, and lets the existing ordered writer effect dispatch.
+The visible row is reselected under current authority when reading resumes.
+Existing native admission, retry backoff and session retirement are unchanged.
 Earlier and later pages use the fixed end of the selected window and release
 the read lane between requests.
 When the loaded own history contains no Create candidate, the browser searches

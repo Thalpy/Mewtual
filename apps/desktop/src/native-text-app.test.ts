@@ -1107,7 +1107,7 @@ test("a first send queued behind a history read extends that tail as soon as the
   app.done();
 });
 
-test("a send sealed during a multi-request selection gets the first turn when that reader retires", async () => {
+test("a send sealed during a multi-request selection gets the next IPC turn before the unfinished reader resumes", async () => {
   const app = pendingManagerApp({});
   try {
     await app.hydrate();
@@ -1128,11 +1128,11 @@ test("a send sealed during a multi-request selection gets the first turn when th
     await app.nativeRefresh(false, true, true);
     await app.nativeRefresh(false, true, true);
 
-    // Seventeen later ordinals take three native requests. Hold the second
-    // response until the composer has sealed its request and tried to drain.
+    // Seventeen later ordinals take three native requests in the absence of
+    // a writer. Hold the second response until the composer seals a new send.
     const scanning = { ...selected(0), scanning: true, item: null };
     const second = deferred<unknown>();
-    app.nativeOwnHistory(scanning, second.promise, selected(0), selected(18));
+    app.nativeOwnHistory(scanning, second.promise, selected(18), selected(0));
     const reading = app.nativeReadOwn(rows[0].action);
     await settle();
     assert.deepEqual(app.nativeOwn().calls.map((c: { ownAction: string }) => c.ownAction),
@@ -1149,12 +1149,19 @@ test("a send sealed during a multi-request selection gets the first turn when th
     app.nativeHistory(page(19, [rows[18]], 19));
     second.resolve(scanning);
     await reading;
-    app.syncRetry();
+    assert.deepEqual(app.nativeOwn().calls.map((c: { ownAction: string }) => c.ownAction),
+      [rows[17].action, rows[0].action, rows[0].action], "do not start a third native scan with a sealed send waiting");
+    assert.deepEqual(app.nativeOwn().messages[rows[0].action], { scanning: true, item: null });
+    app.syncRetry(); // The mounted browser flow also covers the real reactive wake.
     await settle(); await settle();
     assert.deepEqual(app.state().submissions.map((call: { args: { retryToken: string } }) => call.args.retryToken), [token]);
-    assert.equal(app.nativeOwn().messages[rows[0].action].item.revision, rows[0].action);
     assert.equal(app.nativeOwn().messages[rows[18].action].item.revision, rows[18].action);
     assert.equal(app.state().nativeOriginals.length, 19);
+    assert.equal(app.nativeOwn().messages[rows[0].action].item, null, "the intervening save grants no selected body");
+    await app.nativeReadOwn(rows[0].action);
+    assert.equal(app.nativeOwn().messages[rows[0].action].item.revision, rows[0].action);
+    assert.deepEqual(app.nativeOwn().calls.map((c: { ownAction: string }) => c.ownAction),
+      [rows[17].action, rows[0].action, rows[0].action, rows[18].action, rows[0].action]);
   } finally { app.done(); }
 });
 

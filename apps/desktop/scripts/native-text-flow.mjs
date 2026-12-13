@@ -19,16 +19,25 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     const calls = [], base = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
     let holdMint = false, releaseMint, releaseFirstSelection, releaseFirstSend;
     let holdFirstSelection = true, dispatched = 0;
-    const starts = [];
+    let firstSelectionAction, releaseViewportSelection, holdViewportSelection = true;
+    const starts = [], selectionTurns = [];
     window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
       calls.push(command);
       if (command === 'send_message') dispatched++;
       if (command === 'get_message_page' && args.start !== undefined) starts.push(args.start);
+      if (command === 'get_message_page' && args.ownAction) selectionTurns.push({ action: args.ownAction, dispatched });
       const result = await base(command, args, options);
       if (command === 'send_message' && dispatched === 1) await new Promise(resolve => { releaseFirstSend = resolve; });
       if (command === 'get_message_page' && args.ownAction && dispatched === 1 && holdFirstSelection) {
         holdFirstSelection = false;
+        firstSelectionAction = args.ownAction;
         await new Promise(resolve => { releaseFirstSelection = resolve; });
+        return { ...result, scanning: true, item: null };
+      }
+      if (command === 'get_message_page' && args.ownAction === firstSelectionAction && dispatched === 2 && holdViewportSelection) {
+        holdViewportSelection = false;
+        await new Promise(resolve => { releaseViewportSelection = resolve; });
+        return { ...result, scanning: true, item: null };
       }
       if (command === 'mint_invite_fresh' && holdMint) await new Promise(resolve => { releaseMint = resolve; });
       return result;
@@ -57,8 +66,23 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     releaseFirstSelection();
     await wait(() => [...document.querySelectorAll('.own-message .text')].some(node => node.textContent === 'One more' && !node.closest('.outgoing-echo')), 'automatic second send');
     if (field.value !== 'Still typing' || dispatched !== 2 || starts.at(-1) !== '1') throw new Error('second send lost draft, duplicated dispatch, or reloaded history');
+    if (selectionTurns.filter(turn => turn.action === firstSelectionAction && turn.dispatched === 1).length !== 1) throw new Error('a pending composer send did not get the next selection turn');
+    // The first selection was interrupted by the second send. Now wait for
+    // NativeSavedChat itself to resume that visible row via its real timer.
+    // A third press must take the next turn without a manually invoked retry.
+    await wait(() => releaseViewportSelection, 'viewport resumed the partial selection');
+    input(field, 'One more while reading');
+    field.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+    await wait(() => field.value === '', 'third press sealed while the viewport reads');
+    if (dispatched !== 2) throw new Error('third native send overlapped the viewport read');
+    if (document.getElementById('native-message-' + firstSelectionAction)?.querySelector('.text,.msg-actions')) throw new Error('partial selection exposed an unselected body or controls');
+    input(field, 'Still typing again');
+    releaseViewportSelection();
+    await wait(() => [...document.querySelectorAll('.own-message:not(.outgoing-echo) .text')].some(node => node.textContent === 'One more while reading'), 'automatic third send');
+    if (dispatched !== 3 || field.value !== 'Still typing again' ||
+        selectionTurns.filter(turn => turn.action === firstSelectionAction && turn.dispatched === 2).length !== 1) throw new Error('viewport scan did not yield to the sealed press');
     input(field, '');
-    await wait(() => document.querySelector('.own-message .text')?.textContent === 'Just me for now', 'solo send');
+    await wait(() => document.getElementById('native-message-' + firstSelectionAction)?.querySelector('.text')?.textContent === 'Just me for now', 'solo send selected again');
     const soloMark = document.querySelector('.own-message .author .dtick');
     if (!soloMark?.title || soloMark.title !== soloMark.getAttribute('aria-label') ||
         soloMark.textContent !== '✓' || soloMark.classList.contains('d-all') ||
