@@ -76,6 +76,31 @@ fn may_start_history_maintenance(exact_active: bool, replay_pending: bool) -> bo
     !exact_active && !replay_pending
 }
 
+/// Slow physical proofs can make both maintenance jobs due again between
+/// successive entries of one verified page. Keep a short run of ready
+/// entries moving, without resetting the original maintenance deadlines.
+/// Count scheduling opportunities (including a competing discovery), not
+/// successes, so even a failing peer cannot indefinitely displace review.
+#[derive(Default)]
+struct MaintenanceDeferral {
+    turns: u8,
+    since: Option<u64>,
+}
+
+impl MaintenanceDeferral {
+    fn defer(&mut self, now: u64, exact_ready: bool) -> bool {
+        if exact_ready
+            && self.turns < 3
+            && now.saturating_sub(*self.since.get_or_insert(now)) < 2 * REVIEW_POLL_MS
+        {
+            self.turns += 1;
+            return true;
+        }
+        *self = Self::default();
+        false
+    }
+}
+
 fn loss_may_precede_maintenance(available: bool, owe_maintenance: &mut bool) -> bool {
     // An ordinary inventory can overlap exact work. Review needs a free
     // inventory slot and an idle exact lane before repaying this debt.
@@ -720,6 +745,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut pending_cursor = 0;
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
     let mut suspended: Suspended = None;
+    let mut maintenance = MaintenanceDeferral::default();
     let mut catalogue_due = 0;
     let mut peer_due = 0;
     let mut exact_turns = 0;
@@ -882,6 +908,16 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             exact_peer.is_some(),
             replay.is_some() || paid_resume.is_some(),
         );
+        // Respect any maintenance turn already owed after a loss hint.
+        // This changes neither peer ordering nor the wire pacing gate.
+        let maintenance_available = maintenance_available
+            && (owe_maintenance_after_loss
+                || !maintenance.defer(
+                    now,
+                    peers.iter().any(|sweep| {
+                        sweep.due_turn(now, false, can_open_page) == Some(HistoryTurn::Exact)
+                    }),
+                ));
         let retry_ready = loss_retry.as_ref().is_some_and(|retry| {
             retry
                 .preferred_index(
@@ -2606,6 +2642,8 @@ async fn with_row_until<T: Send + 'static>(
             }
         }
     };
+    #[cfg(test)]
+    let queued_at = SystemClock.monotonic_ms();
     let wait = time_remaining(deadline, maximum_wait);
     if wait.is_zero() {
         return None;
@@ -2620,23 +2658,30 @@ async fn with_row_until<T: Send + 'static>(
         );
     }
     let (permit, original, row) = admitted.ok()??;
+    #[cfg(test)]
+    let admitted_at = SystemClock.monotonic_ms();
     let source = source.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let preparation = original;
         if time_remaining(deadline, TURN).is_zero() {
             #[cfg(test)]
             {
-                drop(permit);
+                drop(preparation);
+                drop(_permit);
                 eprintln!("chat history reached its original deadline before the blocking cut");
             }
             return None;
         }
-        let _permit = permit;
-        Some(perform(
-            original,
-            row,
-            source.member_work(),
-            source.negative(),
-        ))
+        let result = perform(preparation, row, source.member_work(), source.negative());
+        drop(_permit);
+        #[cfg(test)]
+        eprintln!(
+            "chat history row {:p} queued {queued_at}, admitted {admitted_at}, finished {} ms",
+            Arc::as_ptr(source.member_work()),
+            SystemClock.monotonic_ms()
+        );
+        Some(result)
     })
     .await
     .ok()
@@ -3229,6 +3274,20 @@ mod tests {
             local.try_lock_owned().is_ok(),
             "the paid turn released its row"
         );
+    }
+
+    #[test]
+    fn ready_history_only_defers_maintenance_for_a_bounded_run() {
+        let mut maintenance = MaintenanceDeferral::default();
+        for now in [100, 600, 1100] {
+            assert!(maintenance.defer(now, true));
+        }
+        assert!(!maintenance.defer(1600, true));
+        assert!(maintenance.defer(2100, true));
+        assert!(!maintenance.defer(2100 + 2 * REVIEW_POLL_MS, true));
+        assert!(maintenance.defer(15000, true));
+        assert!(!maintenance.defer(15500, false));
+        assert!(maintenance.defer(30000, true));
     }
 
     #[test]

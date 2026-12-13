@@ -1091,8 +1091,10 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
 }
 
 struct GoverningPollCapture {
-    local: tokio::sync::OwnedMutexGuard<()>,
+    // Struct fields drop in declaration order. Even an abandoned poll
+    // must return metadata before handing off the FIFO to its successor.
     prepared: JoinedPreparation,
+    local: tokio::sync::OwnedMutexGuard<()>,
     #[cfg(test)]
     timing: GoverningPollTiming,
 }
@@ -1156,6 +1158,7 @@ async fn capture_governing_poll(
                 let (selection, row) = &prepared;
                 let route = route.get_or_insert_with(|| selection.observe_governing_poll(row));
                 if route.can_defer(&scope) {
+                    drop(prepared);
                     drop(local);
                     #[cfg(test)]
                     timing.report(source, "no governing route", None);
@@ -1175,6 +1178,7 @@ async fn capture_governing_poll(
                 return None;
             }
             Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                drop(prepared);
                 drop(local);
                 #[cfg(test)]
                 timing.report(source, "busy", None);
@@ -1974,6 +1978,8 @@ async fn serve_dependencies<R: tauri::Runtime>(
             };
             let mut retained = Some(request);
             for retried in [false, true] {
+                #[cfg(test)]
+                let queued = SystemClock.monotonic_ms();
                 let Some((local, (original, row))) = capture_admitted_joined_request(
                     &state,
                     &source,
@@ -1991,6 +1997,8 @@ async fn serve_dependencies<R: tauri::Runtime>(
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     let _local = local;
                     let mut request = retained;
+                    #[cfg(test)]
+                    let serving = SystemClock.monotonic_ms();
                     #[cfg(test)]
                     let purpose = request
                         .as_ref()
@@ -2021,6 +2029,9 @@ async fn serve_dependencies<R: tauri::Runtime>(
                         work.scope.clone(),
                         &mut OsCryptoRng,
                     );
+                    drop(_local);
+                    #[cfg(test)]
+                    eprintln!("joined dependency row {:p} {purpose:?} queued {queued}, serving {serving}, finished {} ms, retry {retried}, success {}", Arc::as_ptr(work.member_work()), SystemClock.monotonic_ms(), result.is_ok());
                     #[cfg(test)]
                     if let Err(ref failure) = result {
                         eprintln!("joined dependency provider refused {purpose:?}: {failure:?}");

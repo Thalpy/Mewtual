@@ -1880,6 +1880,16 @@ async fn unpolled_membership_request(
     command: &str,
     request: &serde_json::Value,
 ) -> (Reply, Task) {
+    unpolled_request(window, queue, command, request, membership::BUSY).await
+}
+
+async fn unpolled_request(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    request: &serde_json::Value,
+    busy: &str,
+) -> (Reply, Task) {
     let state = window.state::<AppState>();
     let generation = state.ui_session_generation.load(Ordering::SeqCst);
     timeout(Duration::from_secs(5), async {
@@ -1898,7 +1908,7 @@ async fn unpolled_membership_request(
             let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
                 panic!("{command} returned success before scheduling");
             };
-            assert_eq!(error.0.as_str(), Some(membership::BUSY));
+            assert_eq!(error.0.as_str(), Some(busy));
             SystemClock.sleep(Duration::from_millis(25)).await;
         }
     })
@@ -3922,18 +3932,27 @@ async fn reconnect_rejoin_fixture(
     row: &serde_json::Value,
     invite: &[u8],
 ) {
-    let returned = command_value_after_busy(
-        window,
-        queue,
-        "join_server",
-        JOIN_BUSY,
-        serde_json::json!({
-            "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
-            "displayName": "Member", "serverName": "Joined group", "isDm": false,
-            "allowSwitchboards": false,
-        }),
-    )
-    .await;
+    let state = window.state::<AppState>();
+    let work = joined_work(&state, row["server"].as_u64().unwrap()).await;
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let scope = catcoms_rt::RequestCancellation::new(signal, None);
+    let history = work.foreground(scope.clone()).await.unwrap();
+    let input = serde_json::json!({
+        "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
+        "displayName": "Member", "serverName": "Joined group", "isDm": false,
+        "allowSwitchboards": false,
+    });
+    // A later history caller cannot pass the first admitted Join. Exercise
+    // that exact worker through registration, selection and reconnect.
+    let (reply, mut task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+    pending_once(task.as_mut()).await;
+    let mut later = Box::pin(work.foreground(scope));
+    pending_once(later.as_mut()).await;
+    drop(history);
+    pending_once(later.as_mut()).await;
+    drop(later);
+    task.await;
+    let returned = found_value(reply.await.unwrap());
     assert_eq!(returned["server"], row["server"]);
     assert_eq!(returned["context"], row["context"]);
 }

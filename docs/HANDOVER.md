@@ -2,6 +2,31 @@
 
 ## Native provider replacement and CI
 
+At `0e7b63d`, the [Windows native trace](https://github.com/Thalpy/Mewtual/actions/runs/48950124700/job/150555129851)
+shows six outbox selections and the carried Edit and Delete. Preparation of
+the seventh outbox request finished just before the 45-second cutoff. The
+trace does not establish a lost reply. Two rejoin tests also exhausted the
+capture budget before reporting registration.
+
+For an installed invitation, the parked-runtime check, registration and
+selection now each join the original row queue within the existing local
+capture budget. The mounted vault has one joined runtime. Its row context
+differs from the invitation token. Registration still checks the original
+invitation and token, and publication checks the exact membership.
+Governing polls release metadata before the row, including a fresh negative
+route observation and an abandoned capture.
+
+While verified page entries are ready, history can defer periodic catalogue
+and review work for three scheduling opportunities. At the next eligible
+opportunity after ten seconds it also stops deferring, even if fewer turns
+ran. In-flight work retains its original bounds. The scheduler keeps the
+existing wire cadence, paid replay, loss-hint debt and selection checks.
+
+[Linux desktop CI at the same head](https://github.com/Thalpy/Mewtual/actions/runs/48950124654/job/150555090037)
+failed first in the Voice V2 local-discovery refusal media test during the
+WebCrypto pump. The fixture then refused 40 further admissions, so this run
+did not establish a three-peer result. Both Voice cases remain release gates.
+
 After a membership change the joined dependency worker drops the previous
 subscription, then queues on the original row for each local attach attempt.
 It releases the turn before retrying. Initial startup still probes directly

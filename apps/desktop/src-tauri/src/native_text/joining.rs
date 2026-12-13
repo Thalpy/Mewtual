@@ -19,6 +19,7 @@ pub(super) const FOUNDER_EXISTS: &str =
 pub(super) const NOT_STARTED: &str = "Chat is busy preparing to join.";
 const FAILED: &str = "Joining did not finish. Retry the same Chat V2 invitation.";
 const REOPEN: &str = "Reopen the vault to finish setting up approved chat history.";
+const CAPTURE_MS: u64 = 2_000;
 const CREDITS: usize = 8;
 
 type SelectionPreparation = NativeTextJoinedSelectionPreparation<OsCryptoRng>;
@@ -294,15 +295,21 @@ pub(super) async fn capture_with_retry<T: JoinCapture>(
         NativeTextSourceCommand,
     ) -> T,
 ) -> Result<T, String> {
-    let deadline = SystemClock.monotonic_ms().saturating_add(2_000);
+    let deadline = SystemClock.monotonic_ms().saturating_add(CAPTURE_MS);
     loop {
         if account.is_cancelled() {
             return Err(listing::STALE.to_owned());
         }
         match capture_once(state, generation, target, &capture).await {
             Ok(original) if !original.is_capture_busy() => return Ok(original),
-            Ok(_) => {}
-            Err(error) if [BUSY, founding::BUSY].contains(&error.as_str()) => {}
+            Ok(_) => {
+                #[cfg(test)]
+                eprintln!("native capture busy in App metadata preparation");
+            }
+            Err(error) if [BUSY, founding::BUSY].contains(&error.as_str()) => {
+                #[cfg(test)]
+                eprintln!("native capture busy before App preparation: {error}");
+            }
             Err(error) => return Err(error),
         }
         if SystemClock.monotonic_ms() >= deadline {
@@ -343,16 +350,86 @@ pub(super) async fn capture_once<T>(
     output.ok_or_else(|| listing::STALE.to_owned())
 }
 
+/// An already installed invitation shares the metadata slot with its
+/// history worker. Queue each local proof separately, within the existing
+/// capture budget. The vault has one mounted joined runtime. Its row
+/// context and the invitation invocation token are distinct values.
+/// Registration still checks both the original token and invite binding
+/// against the mounted runtime before publication can reuse this row.
+async fn selection_turn(
+    state: &AppState,
+    invocation: &Invocation,
+    phase: &'static str,
+) -> Result<
+    (
+        SelectionPreparation,
+        Option<tokio::sync::OwnedMutexGuard<()>>,
+    ),
+    String,
+> {
+    #[cfg(test)]
+    let started = SystemClock.monotonic_ms();
+    let capture = async {
+        let installed = {
+            let table = state.servers.lock().await;
+            let mut joined = table.native_iter().filter(|(_, row)| {
+                let data = row.data();
+                matches!(data.selection, server_table::NativeSelection::Joined(_))
+                    && data.target.same_original(&invocation.target)
+            });
+            let installed = joined.next().map(|(_, row)| {
+                (
+                    row.data().member_work.clone(),
+                    row.scope(invocation.account.clone()),
+                )
+            });
+            // Never pick an arbitrary queue if the single-slot model changes.
+            if joined.next().is_some() {
+                return Err(listing::STALE.to_owned());
+            }
+            installed
+        };
+        let permit = if let Some((work, scope)) = installed {
+            let scope = scope.ok_or(listing::STALE)?;
+            let guard = work.foreground(scope.clone()).await.ok_or(listing::STALE)?;
+            if scope.is_cancelled() {
+                return Err(listing::STALE.to_owned());
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        eprintln!(
+            "native Join {phase} row wait {} ms, installed {}",
+            SystemClock.monotonic_ms().saturating_sub(started),
+            permit.is_some()
+        );
+        let prepared = capture_active(state, invocation, |sources, command| {
+            sources.capture_joined_selection(command)
+        })
+        .await?;
+        Ok((prepared, permit))
+    };
+    tokio::time::timeout(Duration::from_millis(CAPTURE_MS), capture)
+        .await
+        .map_err(|_| {
+            #[cfg(test)]
+            eprintln!("native Join {phase} exceeded local admission budget");
+            let _ = phase;
+            BUSY.to_owned()
+        })?
+}
+
 async fn complete(
     state: &AppState,
     invocation: &Arc<Invocation>,
 ) -> Result<(NativeTextJoinedRowSelection, bool), String> {
-    let prepared: SelectionPreparation = capture_active(state, invocation, |sources, command| {
-        sources.capture_joined_selection(command)
-    })
-    .await?;
+    let (selection, permit) = selection_turn(state, invocation, "parked runtime").await?;
     let original = invocation.clone();
     let parked = tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let prepared = selection;
         // Refuse malformed/downgraded codes before any visible native work.
         original.invite()?;
         prepared
@@ -465,12 +542,11 @@ async fn complete(
         #[cfg(test)]
         join_progress("installed the original Welcome");
     }
-    let prepared = capture_active(state, invocation, |sources, command| {
-        sources.capture_joined_selection(command)
-    })
-    .await?;
+    let (selection, permit) = selection_turn(state, invocation, "registration").await?;
     let original = invocation.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let prepared = selection;
         let invite = original.invite()?;
         prepared
             .register(
@@ -487,10 +563,7 @@ async fn complete(
     .map_err(|_| FAILED)??;
     #[cfg(test)]
     join_progress("registered the original membership");
-    let prepared = capture_active(state, invocation, |sources, command| {
-        sources.capture_joined_selection(command)
-    })
-    .await?;
+    let (selection, permit) = selection_turn(state, invocation, "selection").await?;
     #[cfg(test)]
     join_progress("captured registered selection");
     let original = invocation.clone();
@@ -498,6 +571,8 @@ async fn complete(
     let before_receiver = *state.native_text.review_layout_fixture.lock().unwrap()
         == ReviewLayoutFixture::BeforeReceiver;
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let prepared = selection;
         #[cfg(test)]
         join_progress("started blocking registered selection");
         #[cfg(test)]
@@ -562,7 +637,7 @@ async fn prepare_reconnect(
             row.scope(invocation.account.clone())?,
         )
     };
-    let _foreground = work.foreground(scope.clone()).await?;
+    let foreground = work.foreground(scope.clone()).await?;
     let prepared = capture_active(state, invocation, |sources, command| {
         sources.capture_joined_selection(command)
     })
@@ -570,8 +645,12 @@ async fn prepare_reconnect(
     .ok()?;
     let original = invocation.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        // Keep the turn through the physical proof even if the caller
+        // drops its join handle. TCP starts only after this closure exits.
+        let _foreground = foreground;
+        let selection_preparation = prepared;
         let invite = original.invite().ok()?;
-        prepared
+        selection_preparation
             .prepare_reconnect(
                 &selection,
                 &invite,

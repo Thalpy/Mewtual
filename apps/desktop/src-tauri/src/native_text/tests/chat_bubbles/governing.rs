@@ -1780,14 +1780,35 @@ async fn no_governing_route(desktop: &Desktop) -> bool {
 }
 
 async fn request_at_selected_head(desktop: &Desktop) -> zeroize::Zeroizing<Vec<u8>> {
-    desktop
-        .inspect_joined(|prepared, row, _, scope| {
-            let request = prepared.member_add_request_data(&row, &scope).unwrap();
-            let mut wire = zeroize::Zeroizing::new(vec![catcoms_rt::CHAT_V2_GOVERNING_KIND]);
-            wire.extend_from_slice(&request.encode().unwrap());
-            wire
-        })
-        .await
+    // This read constructs fixture input before any wire request exists.
+    // A contended metadata slot says nothing about the selected head.
+    // Release the turn before another read and keep all proof assertions.
+    let state = desktop.app.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let request = timeout(LOCAL_SELECTION, async {
+        loop {
+            assert_eq!(
+                state.ui_session_generation.load(Ordering::SeqCst),
+                generation
+            );
+            match desktop
+                .inspect_joined(|prepared, row, _, scope| {
+                    prepared.member_add_request_data(&row, &scope)
+                })
+                .await
+            {
+                Err(V2MemberSaveRefusal::Busy) => {
+                    SystemClock.sleep(Duration::from_millis(25)).await
+                }
+                result => break result.unwrap(),
+            }
+        }
+    })
+    .await
+    .expect("read the original selected governing head");
+    let mut wire = zeroize::Zeroizing::new(vec![catcoms_rt::CHAT_V2_GOVERNING_KIND]);
+    wire.extend_from_slice(&request.encode().unwrap());
+    wire
 }
 
 async fn founder_is_at_request_head(founder: &Desktop, wire: &[u8]) -> bool {
@@ -2043,7 +2064,35 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
     )
     .await
     .expect("a no-route poll does not queue behind the held row"));
+    // Force a fresh observation (no negative cache), then queue a real
+    // successor behind the poll before either can acquire the row.
+    let mut fresh = None;
+    let mut first = Box::pin(connected::governing_poll_needs_fifo_for_test(
+        &recipient_state,
+        &recipient_source,
+        &mut fresh,
+    ));
+    pending_once(first.as_mut()).await;
+    let successor = async {
+        let _turn = recipient_source
+            .member_work()
+            .foreground(recipient_source.negative())
+            .await
+            .unwrap();
+        let (prepared, _) = recipient_source
+            .capture_joined(&recipient_state)
+            .await
+            .unwrap();
+        assert!(
+            !prepared.is_capture_busy_cached(),
+            "poll returned metadata before handoff"
+        );
+    };
+    let mut successor = Box::pin(successor);
+    pending_once(successor.as_mut()).await;
     drop(held);
+    assert!(!timeout(LOCAL_SELECTION, first).await.unwrap());
+    timeout(LOCAL_SELECTION, successor).await.unwrap();
     recipient.connect_once(&bridge_contact).await;
     assert!(
         !no_governing_route(&recipient).await,
@@ -2060,10 +2109,25 @@ async fn native_text_joined_governing_bridge_keeps_the_original_request_through_
         &mut observed,
     ));
     pending_once(poll.as_mut()).await;
+    let mut successor = Box::pin(
+        recipient_source
+            .member_work()
+            .foreground(recipient_source.negative()),
+    );
+    pending_once(successor.as_mut()).await;
     drop(held);
     assert!(timeout(LOCAL_SELECTION, poll)
         .await
         .expect("the same observer sees the approved helper and enters the regular FIFO"));
+    // The probe drops the entire successful capture without consuming it.
+    let turn = timeout(LOCAL_SELECTION, successor).await.unwrap().unwrap();
+    let (prepared, _) = recipient_source
+        .capture_joined(&recipient_state)
+        .await
+        .unwrap();
+    assert!(!prepared.is_capture_busy_cached());
+    drop(prepared);
+    drop(turn);
     drop((recipient_source, recipient_state));
 
     // Wait for the surviving provider's real post-Add attachment. A probe
