@@ -24,6 +24,11 @@ With the joined row installed and startup still paused, a separate routed
 invocation stops the blocking worker just before registered selection. Dropping its observer must leave the successor
 queued until the real proof finishes, with no IPC reply, new server
 instance allocation or change of installed row.
+On cold founder restart the duplicate attachment check runs before the
+explicit TCP reconnect. It pays a physical proof before checking the
+lane, so live requests could otherwise consume its ten-second budget
+while the provider was already serving them. The signed parent exchange
+still runs after reconnect and has its own original deadline.
 Governing polls release metadata before the row, including a fresh negative
 route observation and an abandoned capture.
 
