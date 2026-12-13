@@ -3934,6 +3934,7 @@ pub(super) struct ReconnectProbe {
     pub(super) queued: StdMutex<Option<oneshot::Sender<()>>>,
     completed: std::sync::atomic::AtomicUsize,
     retire_after_parked: bool,
+    pub(super) selection_edge: Option<Arc<BlockingIoBarrier>>,
 }
 
 impl ReconnectProbe {
@@ -3970,6 +3971,7 @@ async fn reconnect_rejoin_fixture(
             queued: StdMutex::new(Some(queued)),
             completed: std::sync::atomic::AtomicUsize::new(0),
             retire_after_parked: retire_at == Some(1),
+            selection_edge: None,
         });
         *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
         if retire_at == Some(1) {
@@ -4016,6 +4018,55 @@ async fn reconnect_rejoin_fixture(
             assert_eq!(returned["context"], row["context"]);
         }
     }
+}
+
+/// The installed row is live, but its other workers have not yet started.
+/// This isolates cancellation after admission from the two-second wait
+/// for a backlogged row. Both replacement fixtures still exercise that wait.
+async fn cancel_routed_selection(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    id: u64,
+    input: serde_json::Value,
+) {
+    let state = window.state::<AppState>();
+    let work = joined_work(&state, id).await;
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let scope = catcoms_rt::RequestCancellation::new(signal, None);
+    // Cancel the real router future after registration while spawn_blocking
+    // owns both selection metadata and the FIFO permit. Dropping the future
+    // detaches the blocking worker. It must finish before a successor can
+    // enter, and no detached selection may publish a new row or IPC reply.
+    let (edge, release) = BlockingIoBarrier::new();
+    let probe = Arc::new(ReconnectProbe {
+        owner: None,
+        queued: StdMutex::new(None),
+        completed: std::sync::atomic::AtomicUsize::new(0),
+        retire_after_parked: false,
+        selection_edge: Some(edge.clone()),
+    });
+    *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
+    let next_instance = state.next_server_instance.load(Ordering::SeqCst);
+    let (reply, mut task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+    tokio::select! {
+        _ = edge.arrived.notified() => {}
+        _ = &mut task => panic!("reconnect ended before blocking selection"),
+    }
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 2);
+    let mut successor = Box::pin(work.foreground(scope));
+    pending_once(successor.as_mut()).await;
+    drop(task);
+    pending_once(successor.as_mut()).await;
+    drop(release);
+    let guard = successor.await.expect("the original row remains live");
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 3);
+    drop(guard);
+    assert!(reply.await.is_err(), "abandoned Join must not reply");
+    assert_eq!(
+        state.next_server_instance.load(Ordering::SeqCst),
+        next_instance
+    );
+    assert!(Arc::ptr_eq(&work, &joined_work(&state, id).await));
 }
 
 struct InterveningRejoinAdd {
@@ -7021,6 +7072,15 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
+    check_reopened_provider(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_joined_dependency_provider_with_competing_archive_read() {
+    check_reopened_provider(true).await;
+}
+
+async fn check_reopened_provider(competing_read: bool) {
     use catcoms_replication::chat::ActionId;
     use tauri::Listener;
 
@@ -7600,11 +7660,48 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     );
     drop(metadata);
     paid_reply.capture_busy.release.notify_one();
-    // Measure the durable selector's completion. A second disk proof must
-    // not queue ahead of recovery or be included in the selection deadline.
+    // Both cases use the selector timestamps and the original deadline.
+    // Only the load case adds a real competing read of an already selected
+    // record. It cannot supply any missing original or update the observer.
+    let mut read_finished = false;
     let _ = timeout(
         Duration::from_millis(recovery_deadline.saturating_sub(SystemClock.monotonic_ms())),
         async {
+            if competing_read {
+                let _ = selected_at
+                    .wait_for(|times| times[0].is_some())
+                    .await
+                    .unwrap();
+                let queued = SystemClock.monotonic_ms();
+                let guard = newcomer_work
+                    .foreground(newcomer_scope.clone())
+                    .await
+                    .unwrap();
+                assert!(
+                    selected_at.borrow()[1].is_none(),
+                    "the deepest reply must still be outstanding"
+                );
+                let admitted = SystemClock.monotonic_ms();
+                let (prepared, selection, channel, scope) =
+                    capture_joined_worker(&new_state, id, generation).await;
+                tauri::async_runtime::spawn_blocking(move || {
+                    let _guard = guard;
+                    let reader = prepared; // Return metadata before handing off the row.
+                    assert_eq!(
+                        reader
+                            .selected_archive_target_data(&selection, channel, delete, &scope)
+                            .unwrap(),
+                        Some(action)
+                    );
+                })
+                .await
+                .unwrap();
+                read_finished = true;
+                eprintln!(
+                    "competing archive read queued {queued}, admitted {admitted}, finished {} ms",
+                    SystemClock.monotonic_ms()
+                );
+            }
             let _ = selected_at
                 .wait_for(|times| times.iter().all(Option::is_some))
                 .await
@@ -7614,6 +7711,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     .await;
     let times = *selected_at.borrow();
     let progress = times.map(|time| time.is_some_and(|at| at < recovery_deadline));
+    eprintln!("provider recovery competing={competing_read} deadline {recovery_deadline} ms, selections {times:?}");
     if !progress.iter().all(|covered| *covered) {
         let outbox_progress: Vec<_> = own_outbox_offers
             .iter()
@@ -7643,6 +7741,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
             progress[0], progress[1], progress[2], progress[3],
         );
     }
+    assert_eq!(read_finished, competing_read);
     timeout(Duration::from_secs(10), async {
         let permit = newcomer_work
             .foreground(newcomer_scope.clone())
@@ -9170,12 +9269,17 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     };
     assert_eq!(warm_founder["name"], "Founder group");
     assert_eq!(warm_founder["display_name"], "Founder");
-    let minted = invite_command(
+    // The founder's startup workers may hold the table at the router.
+    // Wait only for synchronous Busy and execute exactly one minted task.
+    let (minted, mint_task) = unpolled_request(
         &founder_window,
+        &founder_queue,
         "mint_invite_fresh",
-        serde_json::json!({ "server": found["server"], "expectedContext": found["context"] }),
-    );
-    run(&founder_queue).await;
+        &serde_json::json!({ "server": found["server"], "expectedContext": found["context"] }),
+        invite_mint::BUSY,
+    )
+    .await;
+    mint_task.await;
     let code = found_value(minted.await.unwrap());
     let preview = preview_request(&joiner_window, code.as_str().unwrap().to_owned());
     run(&joiner_queue).await;
@@ -9238,6 +9342,13 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let id = original["server"].as_u64().unwrap();
     let generation = joiner_state.ui_session_generation.load(Ordering::SeqCst);
     if !block_delete_archive {
+        cancel_routed_selection(
+            &joiner_window,
+            &joiner_queue,
+            id,
+            join_payload("127.0.0.1", "Member"),
+        )
+        .await;
         // No workers can take these ends while startup is parked. The first
         // preparation also owns metadata. The next retains only its end.
         let (first, ..) = capture_joined_worker(&joiner_state, id, generation).await;

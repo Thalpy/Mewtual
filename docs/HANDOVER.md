@@ -20,6 +20,10 @@ The successful reconnect goes first under startup load and uses the
 unmodified account and row lifetimes. Queued retirement uses the router.
 The blocking refusal transfers a real acquired guard directly into the
 admitted proof to isolate retirement from the pre-admission timeout.
+With the joined row installed and startup still paused, a separate routed
+invocation stops the blocking worker just before registered selection. Dropping its observer must leave the successor
+queued until the real proof finishes, with no IPC reply, new server
+instance allocation or change of installed row.
 Governing polls release metadata before the row, including a fresh negative
 route observation and an abandoned capture.
 
@@ -57,6 +61,18 @@ During round two at `3b734f41`, one ordinary Windows run completed the
 deepest selection 44 ms late while another native build was running.
 The second exact preparation alone took 4.58 seconds. Passing runs on
 the same scheduler do not establish a worst-case bound under load.
+The ordinary Windows and Ubuntu membership jobs exercise the original
+provider case and a second case with one competing physical archive read.
+After the own Delete is selected and before the deepest reply is present,
+the new case borrows the receiver FIFO to verify the Delete's target.
+Both cases require all four signed selections by the same 45-second
+deadline and independent readback before releasing gossip.
+At `3e803fd7` the ordinary [Windows](https://github.com/Thalpy/Mewtual/actions/runs/49155098517/job/151210784592)
+and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49155098517/job/151210785014)
+membership jobs passed the original provider and both replacement cases.
+Those runs predate the extra competing read and detached selection checks.
+The separate [Linux desktop job](https://github.com/Thalpy/Mewtual/actions/runs/49155098505/job/151210780907)
+had one failure, the three-peer Voice V2 case.
 
 A queued reconciliation rechecks the action and target under the permit
 to avoid another physical read after the original writer settled the debt.

@@ -653,6 +653,14 @@ async fn complete_admitted(
         #[cfg(test)]
         join_progress("started blocking registered selection");
         #[cfg(test)]
+        if let Some(edge) = original
+            .reconnect
+            .as_ref()
+            .and_then(|probe| probe.selection_edge.as_ref())
+        {
+            edge.wait_once();
+        }
+        #[cfg(test)]
         let observed = |selection| {
             if let Some(probe) = &original.reconnect {
                 probe.completed(3);
