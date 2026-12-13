@@ -161,6 +161,24 @@ pub(super) fn transport(
     with_resolver(key, relay, libp2p::dns::tokio::Transport::system)
 }
 
+#[cfg(test)]
+pub(super) fn test_transport(
+    key: &libp2p::identity::Keypair,
+    relay: Option<&Multiaddr>,
+    resolver: Result<std::net::SocketAddr, std::io::ErrorKind>,
+) -> Result<Stream, crate::infra_transport::BuildError> {
+    with_resolver(key, relay, |tcp| {
+        let addr = resolver?;
+        assert!(addr.ip().is_loopback());
+        let mut server = hickory_resolver::config::NameServerConfig::udp(addr.ip());
+        server.connections[0].port = addr.port();
+        let config = libp2p::dns::ResolverConfig::from_name_servers(vec![server]);
+        let mut opts = libp2p::dns::ResolverOpts::default();
+        opts.use_hosts_file = hickory_resolver::config::ResolveHosts::Never;
+        Ok(libp2p::dns::tokio::Transport::custom(tcp, config, opts))
+    })
+}
+
 type CheckedTcp = DialOnly<libp2p::tcp::tokio::Transport>;
 
 fn with_resolver(

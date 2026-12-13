@@ -8193,7 +8193,16 @@
               // stays uncertain until the conversation is reopened.
               if (unsettledActions.size < 64) unsettledActions.add(action);
               else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
-              void recheckNativeCapacity(work.current);
+              // Subscription replacement advances nativeReceivedRevision.
+              // Diagnostics belong to the conversation, not that attachment.
+              const server = activeServerId, channel = cur?.active, context = cur?.context;
+              const session = uiStateLoadGeneration, view = viewGeneration;
+              if (server !== null && context) void recheckNativeCapacity(() =>
+                !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight
+                && session === uiStateLoadGeneration && view === viewGeneration
+                && server === activeServerId && cur?.backend === "text-v2"
+                && channel === cur.active && context === cur.context
+                && !nativeConversationRemoved(server, context));
             }
           }
         }
@@ -8261,7 +8270,9 @@
     } finally {
       if (revision === nativeArchiveRevision && nativeArchive) nativeArchive = { ...nativeArchive, loading: false };
       nativeArchiveReading = false;
-      if (!checked && valid() && retries > 0) nativeCapacityPending ??= () => void recheckNativeCapacity(current, retries - 1);
+      // A same-view rescan can invalidate this IPC result. Keep the retry
+      // budget and floor, but never let an old scope schedule work on a new one.
+      if (!checked && current() && retries > 0) nativeCapacityPending ??= () => void recheckNativeCapacity(current, retries - 1);
       resumeCapacityCheck();
     }
   }
@@ -8286,7 +8297,22 @@
   }
 
   function requestNativeArchive() {
-    resetNativeArchive();
+    const page = nativeArchive;
+    if (page && (page.server !== activeServerId || page.channel !== cur?.active || page.context !== cur?.context)) {
+      resetNativeArchive();
+    } else {
+      // EOF, live queue overflow and paging back invalidate bodies, not
+      // unresolved saves. Keep the timer and its original retry deadline.
+      // True view retirement calls resetNativeArchive independently.
+      nativeArchiveRevision++;
+      nativeArchiveReadChanges = null;
+      nativeArchive = page && unsettledActions.size ? {
+        server: page.server, channel: page.channel, context: page.context,
+        items: [], reviewed: [], after: null, reviewedAfter: null, more: false,
+        loading: false, note: null, unsettled: true, capacityRetryAt: page.capacityRetryAt,
+        atCapacity: page.atCapacity,
+      } : null;
+    }
     nativeArchiveFirstPage = true;
   }
 
@@ -8406,7 +8432,8 @@
         loading: false,
       };
     } catch {
-      if (current()) nativeArchive = { ...previous, items: previous.items.filter(item => !changed.has(item.action)),
+      if (current()) nativeArchive = { ...previous, unsettled: unsettledActions.size > 0,
+        items: previous.items.filter(item => !changed.has(item.action)),
         reviewed: previous.reviewed.filter(item => !changed.has(item.action)), more: !base || previous.more, truncated: base?.truncated,
         retry: true, note: "Saved received messages could not be loaded. Try again.", loading: false };
     } finally {

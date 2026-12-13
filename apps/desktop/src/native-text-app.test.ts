@@ -658,6 +658,66 @@ test("a below-cap index does not settle an append refusal, a checked live read d
   app.done();
 });
 
+test("rescan keeps a missing Create warning and the original diagnostic floor", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const retire of ["none", "lock", "switch"]) {
+    const app = pendingManagerApp({});
+    await app.hydrate();
+    app.nativeConversation(7, "9", context);
+    const notice = { server: 7, channel: "9", context, action: row.action };
+    const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+    app.nativeArchivePages(index, new Error("Chat history is busy. Try again."), index, { ...index, atCapacity: true });
+    await app.nativeArchiveRefresh();
+    app.nativeHistory(new Error("A received change is waiting to be saved."));
+    await app.receiveNotice(notice);
+    await settle();
+    const deadline = app.archive().capacityRetryAt;
+    now += 5_000;
+    await app.receiveNotice({ ...notice, action: null });
+    app.requestNativeArchive();
+    await app.loadRequestedNativeArchive();
+    assert.equal(app.archive().unsettled, true);
+    assert.deepEqual(app.archive().items, []);
+    assert.equal(app.archive().capacityRetryAt, deadline);
+    assert.equal(app.nativeArchiveCalls().length, 3);
+    if (retire === "lock") app.retireFoundUiForReauth();
+    if (retire === "switch") {
+      app.nativeConversation(8, "9", context);
+      app.requestNativeArchive();
+    }
+    now += 10_000;
+    assert.equal(app.fireCapacity(), retire === "none" ? 1 : 0);
+    await settle();
+    if (retire === "none") assert.equal(app.archive().atCapacity, true);
+    else assert.equal(app.archive(), null);
+    app.done();
+  }
+});
+
+test("failed rescan cannot restore an already checked live warning", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+  const delayed = deferred<unknown>();
+  app.nativeArchivePages(index, index, delayed.promise);
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(new Error("A received change is waiting to be saved."),
+    { backend: "text-v2", scope: "received-live", item: null });
+  await app.receiveNotice(notice);
+  await settle();
+  const reading = app.nativeArchiveRefresh();
+  await settle();
+  await app.receiveNotice(notice);
+  delayed.resolve({ malformed: true });
+  await reading;
+  assert.equal(app.archive().unsettled, false);
+  assert.equal(app.archive().retry, true);
+  app.done();
+});
+
 test("a delayed capacity result cannot follow its conversation through lock", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();

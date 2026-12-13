@@ -213,6 +213,10 @@ pub struct NativeTcpPreparation {
     executor: Executor,
     actor: Option<End>,
     attempted: bool,
+    // Instance-local so concurrent constructor tests never change DNS for
+    // another owner. An explicit error simulates unreadable system config.
+    #[cfg(test)]
+    resolver: Option<Result<std::net::SocketAddr, std::io::ErrorKind>>,
 }
 impl NativeTcpPreparation {
     pub fn new(task_custody: impl Send + Sync + 'static, accounting: Custody) -> Self {
@@ -231,6 +235,8 @@ impl NativeTcpPreparation {
             executor,
             actor: Some(End(state)),
             attempted: false,
+            #[cfg(test)]
+            resolver: None,
         }
     }
     pub fn observe_drain(&self) -> NativeTcpDrain {
@@ -310,7 +316,13 @@ impl NativeTcpPreparation {
         let signer = key.clone();
         let mut swarm = SwarmBuilder::with_existing_identity(key)
             .with_tokio()
-            .with_other_transport(|key| configured::transport(key, configured_relay))
+            .with_other_transport(|key| {
+                #[cfg(test)]
+                if let Some(resolver) = self.resolver {
+                    return configured::test_transport(key, configured_relay, resolver);
+                }
+                configured::transport(key, configured_relay)
+            })
             .map_err(|e| NetError::Build(e.to_string()))?
             .with_relay_client(noise::Config::new, yamux::Config::default)
             .map_err(|e| NetError::Build(e.to_string()))?

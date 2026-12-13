@@ -90,14 +90,19 @@ current ledger before fetching missing parents. During a network wait
 ingress can still stage unrelated actions. A full queue or unresolved
 chain leaves a bounded history hint. The same applies to attachment loss
 during repair and local failures after authentication, including rollover.
-Hints carry no authorization and retire with the row. Ordinary projection still requires
+If only the ledger expired, a still-current original can use one fresh
+preparation. A retired carrier leaves only the publisher hint. Hints
+carry no authorization and retire with the row. Ordinary projection still requires
 verified dependencies and the applicable archive checks.
 
 The archive inventory counts selected revisions, including edits and
 deletions. A checked full page can flag the local limit. An unsettled live
 change may prompt another index read even after the last page. A failed
 check can retry twice after 15 and 30 seconds. A below-cap index cannot
-clear a pending save warning or establish that an append will fit. Both ordinary
+clear a pending save warning or establish that an append will fit.
+A rescan of the same conversation drops old bodies but keeps unresolved
+IDs and the diagnostic timer. A checked body read settles its ID. Lock,
+removal and view retirement clear the diagnostic state. Both ordinary
 requesters limit each sweep to the number of eight-record pages needed
 for the current 2,048-record archive. Reopening requires fresh authorization
 and starts a new sweep.

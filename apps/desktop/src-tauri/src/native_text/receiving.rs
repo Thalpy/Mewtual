@@ -996,14 +996,20 @@ enum JoinedApply {
 }
 
 impl JoinedApply {
-    /// Keep the hint armed only for local staging pressure. In particular
-    /// the ledger maps malformed actions to Failed, even after frame open.
+    /// Stale or cancelled can mean only the ledger or carrier retired.
+    /// The hint checks the mounted row separately and never reuses a grant.
+    /// Malformed actions still map to Failed, even after frame open.
     fn staged(status: Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal>) -> Option<Self> {
         use V2MemberSaveRefusal as Refusal;
         match status {
             Ok(status) => Some(Self::Ordinary(status)),
             Err(
-                Refusal::Busy | Refusal::ReceiveCapacity | Refusal::Unavailable | Refusal::Pressure,
+                Refusal::Busy
+                | Refusal::ReceiveCapacity
+                | Refusal::Unavailable
+                | Refusal::Pressure
+                | Refusal::Stale
+                | Refusal::Cancelled,
             ) => None,
             Err(_) => Some(Self::Rejected),
         }
@@ -1086,6 +1092,20 @@ fn apply_original(
     if status != Ok(V2OrdinaryReceiveStatus::Retained(ActionState::Valid)) {
         if newly_reserved {
             local.settle_archive_change(action, target);
+        }
+        // An Add can invalidate the ledger after prepare_ledger, even when
+        // this frame belongs to the new epoch. Reprepare once under a fresh
+        // capture. Never discard a current ledger for an expired carrier.
+        if may_rotate
+            && matches!(
+                status,
+                Err(V2MemberSaveRefusal::Stale | V2MemberSaveRefusal::Cancelled)
+            )
+            && !ledger.is_current_cached()
+            && original.is_for_original_row_cached(row)
+            && !scope.is_cancelled()
+        {
+            return Some(JoinedApply::RetryAfterRollover);
         }
         if status == Err(V2MemberSaveRefusal::ReceiveCapacity)
             && may_rotate
@@ -1189,17 +1209,19 @@ mod live_alert_tests {
     }
 
     #[test]
-    fn only_local_staging_pressure_preserves_the_recovery_hint() {
+    fn local_pressure_and_retired_carriers_preserve_only_the_history_hint() {
         use V2MemberSaveRefusal as Refusal;
         for refusal in [
             Refusal::Busy,
             Refusal::ReceiveCapacity,
             Refusal::Unavailable,
             Refusal::Pressure,
+            Refusal::Stale,
+            Refusal::Cancelled,
         ] {
             assert!(JoinedApply::staged(Err(refusal)).is_none());
         }
-        for refusal in [Refusal::Failed, Refusal::Cancelled, Refusal::Stale] {
+        for refusal in [Refusal::Failed, Refusal::Conflict] {
             assert!(matches!(
                 JoinedApply::staged(Err(refusal)),
                 Some(JoinedApply::Rejected)

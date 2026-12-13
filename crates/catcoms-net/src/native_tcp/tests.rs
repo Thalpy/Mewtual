@@ -357,6 +357,52 @@ async fn native_tcp_actual_connection_drains_with_original_owner_and_kept_comman
 }
 
 #[tokio::test]
+async fn configured_relay_lookup_and_resolver_failure_drain_with_the_native_owner() {
+    let peer = keypair_from_seed([58; 32]).unwrap().public().to_peer_id();
+    let relay =
+        configured::parse_relay(&format!("/dns4/relay.example/tcp/443/p2p/{peer}")).unwrap();
+    let literal = configured::parse_relay("/ip4/127.0.0.1/udp/9/quic-v1").unwrap();
+    let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let dns = socket.local_addr().unwrap();
+    for (route, resolver) in [
+        (&relay, Ok(dns)),
+        (&relay, Err(std::io::ErrorKind::NotFound)),
+        (&literal, Err(std::io::ErrorKind::NotFound)),
+    ] {
+        let (mut owner, notice) = preparation();
+        let drain = owner.observe_drain();
+        owner.resolver = Some(resolver);
+        // Use the founder construction path with the mapper off. An
+        // unsupported legacy bootstrap is still submitted asynchronously.
+        let (mesh, _, _) = owner
+            .build_original(
+                keypair_from_seed([59; 32]).unwrap(),
+                &["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+                std::slice::from_ref(route),
+                false,
+                crate::addr::addr_has_dns(route).then_some(route),
+            )
+            .unwrap();
+        let handle = mesh.handle();
+        let direct = bounded(mesh.next_listen_addr()).await.unwrap();
+        assert!(matches!(direct.iter().nth(1), Some(Protocol::Tcp(1..))));
+        if resolver.is_ok() {
+            // Leave the real DNS query unanswered through owner close.
+            let mut query = [0; 1024];
+            let (len, _) = bounded(socket.recv_from(&mut query)).await.unwrap();
+            assert!(len > 12);
+        }
+        assert!(!drain.is_drained());
+        drop(mesh);
+        drop(owner);
+        bounded(drain.wait()).await;
+        assert!(handle.cmd_tx.is_closed());
+        assert!(notice.dropped.load(Ordering::SeqCst));
+        assert_eq!(observed_order(&notice), ["custody"]);
+    }
+}
+
+#[tokio::test]
 async fn native_tcp_does_not_change_legacy_handle_ownership() {
     let (legacy, _, _) =
         MeshService::new_tcp_with_key(keypair_from_seed([55; 32]).unwrap(), &[], &[]).unwrap();
