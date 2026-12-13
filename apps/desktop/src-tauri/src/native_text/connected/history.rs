@@ -748,7 +748,21 @@ where
     tasks.spawn(turn);
 }
 
-pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
+/// Opening a workspace or discovery session on a cold row must never
+/// depend on a responsive peer. A closed channel releases both services,
+/// and even an indefinitely stalled first turn gets one request window.
+pub(super) async fn initial_turn(first: tokio::sync::oneshot::Receiver<()>, clock: &impl Clock) {
+    tokio::select! {
+        _ = first => {}
+        _ = clock.sleep(REQUEST) => {}
+    }
+}
+
+pub(super) async fn recover<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: &Arc<Source>,
+    first_history: tokio::sync::oneshot::Sender<()>,
+) {
     let server_table::NativeSelection::Joined(row) = &source.selection else {
         return;
     };
@@ -782,6 +796,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     // first inventory one opportunity before periodic review/catalogue
     // probes enter the same FIFO. Later turns retain the normal cadence.
     let mut startup = true;
+    // Only a contact already approved at startup can defer subscription.
+    // Drop the sender on an empty/failed inventory or first exact attempt.
+    let mut first_history = row
+        .history_peer_candidates()
+        .is_some_and(|peers| !peers.is_empty())
+        .then_some(first_history);
     loop {
         let delay = if startup {
             Duration::ZERO
@@ -807,6 +827,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let first_turn = std::mem::take(&mut startup);
         let state = app.state::<AppState>();
         if let Some(completed) = completed {
+            first_history = None;
             exact_peer = None;
             if let Ok((sweep, parked, retained, notice)) = completed {
                 suspended = retained;
@@ -829,6 +850,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             suspended = None;
         }
         if let Some(finished) = opened.or_else(|| inventory.try_join_next()) {
+            if first_history.is_some()
+                && !matches!(&finished,
+                Ok(InventoryResult::Ordinary(sweep, _)) if sweep.page.is_some())
+            {
+                first_history = None;
+            }
             if inventory_peer.take().is_none() {
                 // Even a failed or slow review turn leaves ordinary
                 // discovery an opportunity before starting another.
@@ -3318,6 +3345,33 @@ mod tests {
             local.try_lock_owned().is_ok(),
             "the paid turn released its row"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_subscriptions_resume_on_release_or_one_request_window() {
+        use catcoms_rt::ManualClock;
+        use std::task::Poll;
+
+        for release in [true, false] {
+            let clock = ManualClock::default();
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let mut wait = std::pin::pin!(initial_turn(receiver, &clock));
+            std::future::poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if release {
+                drop(sender);
+            } else {
+                clock.advance_ms(REQUEST.as_millis() as u64);
+            }
+            std::future::poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_ready());
+                Poll::Ready(())
+            })
+            .await;
+        }
     }
 
     #[test]

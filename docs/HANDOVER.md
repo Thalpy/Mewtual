@@ -25,6 +25,24 @@ is catching up and can delay when newly received entries become relayable.
 In-flight work retains its original bounds. The scheduler keeps the
 existing wire cadence, paid replay, loss-hint debt and selection checks.
 A ready peer gets an initial inventory opportunity before maintenance.
+At `990a3f76`, the first provider run passed with 9.6 seconds to spare.
+On repeat, opening the first page and preparing the first exact fetch
+waited about four seconds combined in the newcomer FIFO. Two writes
+each took over 2.8 seconds. The provider finished serving the deepest
+reply with only 146 ms left for transport and durable selection.
+
+With a peer already approved at joined startup, the workspace subscription
+and passive discovery (including Files and Studio services) now give the
+first history exchange up to one three-second request window to progress.
+An empty or failed first inventory or completion of the first exact turn
+ends this wait early. This can delay workspace traffic and passive discovery.
+The dependency provider, live chat, outbox and governing workers start as
+before. No row is held for the wait, and cancellation retires the group.
+In two ordinary-profile Windows runs, the waits to open the first page
+and prepare its first original totalled 259 ms and 465 ms. All four
+selections finished with 15.8 and 5.4 seconds left respectively. These
+are local timings and the hosted native gates still need to pass.
+
 A queued reconciliation rechecks the action and target under the permit
 to avoid another physical read after the original writer settled the debt.
 

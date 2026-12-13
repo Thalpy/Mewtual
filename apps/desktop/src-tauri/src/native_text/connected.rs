@@ -787,6 +787,7 @@ async fn start_dependencies<R: tauri::Runtime>(
     let app = app.clone();
     drop(tauri::async_runtime::spawn(async move {
         let _worker_group = worker_group;
+        let (first_history, startup) = tokio::sync::oneshot::channel();
         let mut scope = source.negative();
         tokio::select! {
             biased;
@@ -799,12 +800,21 @@ async fn start_dependencies<R: tauri::Runtime>(
                     serve_dependencies(app.clone(), source.clone(), provider),
                     drain_outbox(&app, &source),
                     serve_joined_governing(&app, &source),
-                    super::workspace_delivery::joined(&app,&source),
+                    async {
+                        // Let an already approved contact use the first row turns
+                        // before two more subscriptions start physical proofs.
+                        // No row or metadata is held across this bounded wait.
+                        // The outer select cancels the whole original group.
+                        history::initial_turn(startup, &SystemClock).await;
+                        tokio::join!(
+                            super::workspace_delivery::joined(&app, &source),
+                            discovery::run(&app, &source),
+                        );
+                    },
                     super::copy_receipts::run(&app, &source, false),
-                    history::recover(&app, &source),
+                    history::recover(&app, &source, first_history),
                     contact_recovery::restore(&app, &source),
                     contact_recovery::restore_founder(&app, &source),
-                    discovery::run(&app, &source),
                     async {
                         if let Some((initial, payment)) = receive {
                             #[cfg(test)]
