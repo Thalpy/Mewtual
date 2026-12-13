@@ -6794,9 +6794,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert!(!received.is_for_original_row_cached(&selection));
             // A new caller cannot revive an authenticated but retired frame.
             // Only a separate authorized history read can supply it again.
+            let mut stage_rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x77b0);
             assert_eq!(
                 recovered_row().stage_received_member_with_history(
-                    &mut ledger, &received, &fresh, &mut history_rng,
+                    &mut ledger, &received, &fresh, &mut stage_rng,
                 ),
                 Err(V2MemberSaveRefusal::Stale),
             );
