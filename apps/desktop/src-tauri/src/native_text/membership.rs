@@ -15,7 +15,7 @@ mod review;
 mod review_decision;
 
 pub(super) const BUSY: &str = "Chat membership is busy. Retry the request.";
-const FAILED: &str = "Chat membership is unavailable for this conversation.";
+pub(super) const FAILED: &str = "Chat membership is unavailable for this conversation.";
 const CONTACT_PREPARATION_WAIT: Duration = Duration::from_secs(5);
 const CONTACT_PREPARATION_RETRY: Duration = Duration::from_millis(100);
 const MEMBERSHIP_REPLY_WAIT: Duration = Duration::from_secs(2);

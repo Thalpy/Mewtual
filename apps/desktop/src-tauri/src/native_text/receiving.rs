@@ -393,6 +393,9 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
     // place until Discovery can finish. Expiry or reattachment keeps this
     // obligation on the same original worker.
     let mut owes_discovery = false;
+    // Keep inventory fairness separate. A successful Discovery must never
+    // consume the ordinary turn owed to a previous inventory or vice versa.
+    let mut owes_inventory = false;
     loop {
         tokio::select! {
             biased;
@@ -449,12 +452,17 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 .current_data()
                 .map(|(peer, _)| peer)
                 .zip(request.observe_connection());
+            // Classification is a scheduling hint only. The provider still
+            // authenticates the original request under its existing permit.
+            let inventory = !discovery
+                && request.current_data().is_some_and(|(_, wire)| {
+                    catcoms_sync::owner_v2::OpenedV2MemberHistoryRequest::recognizes(wire)
+                });
             #[cfg(test)]
-            let wire_class = request.current_data().map(|(_, wire)| {
-                use catcoms_sync::owner_v2::OpenedV2MemberHistoryRequest;
+            let wire_class = request.current_data().map(|_| {
                 if discovery {
                     "discovery"
-                } else if OpenedV2MemberHistoryRequest::recognizes(wire) {
+                } else if inventory {
                     "history inventory"
                 } else {
                     "other"
@@ -479,7 +487,15 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 }
             }
             let permit = source
-                .take_founder_dependency_turn(waiting.as_ref(), discovery, &mut owes_discovery)
+                .take_founder_dependency_turn(
+                    waiting.as_ref(),
+                    discovery || inventory,
+                    if discovery {
+                        &mut owes_discovery
+                    } else {
+                        &mut owes_inventory
+                    },
+                )
                 .await;
             let Some(permit) = permit else {
                 if scope.is_cancelled() {
@@ -519,6 +535,9 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                 })
             {
                 source.member_work().request_workspace_replay();
+            }
+            if inventory && result.is_ok() {
+                owes_inventory = false;
             }
             if discovery && result.is_ok() {
                 owes_discovery = false;

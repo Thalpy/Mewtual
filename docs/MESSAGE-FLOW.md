@@ -302,10 +302,12 @@ poll before the row queue when its original founder is disconnected and
 no helper is approved. A connected or uncertain route still takes the
 row queue and prepares a fresh authenticated request.
 
-The founder can let an already waiting Join pass one Discovery turn at
-row admission. The same Discovery keeps its responder and deadline and
-rejoins the queue. The next live Discovery has its ordinary place even
-if the requeued request expires.
+The founder can let an already waiting Join pass one Discovery or history
+inventory turn before row capture. The same request keeps its responder
+and deadline and rejoins the queue. Each class keeps its ordinary place
+after yielding until a request of that class succeeds, even across expiry
+or provider reattachment. A background founder outbox retry can also
+requeue once before capture. Save wakes and checkpoints keep their place.
 On the original warm founder, Discovery can also defer until the first
 save binds the outbox. The joined member retries on its usual cadence
 and the grant then covers only that founder's outbox.

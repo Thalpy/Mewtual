@@ -399,16 +399,16 @@ impl Source {
     pub(super) async fn take_founder_dependency_turn(
         &self,
         original: &dyn RequestAuthority,
-        discovery: bool,
-        owes_discovery: &mut bool,
+        may_yield: bool,
+        owes_turn: &mut bool,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.founder_join
             .take_dependency_turn(
                 &self.member_work,
                 self.negative(),
                 original,
-                discovery,
-                owes_discovery,
+                may_yield,
+                owes_turn,
             )
             .await
     }
@@ -1981,6 +1981,24 @@ async fn publish_debt(
     };
     let Some(preparation_guard) = permit.await else {
         return PublicationTurn::Retry;
+    };
+    // A timer retry can queue ahead of an incoming Join and spend much
+    // of its transport window proving an empty outbox. Keep save wakes
+    // and checkpoint continuations in their original order.
+    let preparation_guard = if !woke
+        && previous == PublicationTurn::Retry
+        && matches!(source.selection, server_table::NativeSelection::Founder(_))
+    {
+        let Some(guard) = source
+            .founder_join
+            .before_scan(local, source.negative(), preparation_guard)
+            .await
+        else {
+            return PublicationTurn::Retry;
+        };
+        guard
+    } else {
+        preparation_guard
     };
     let Some(original) = capture_publication(state, source).await else {
         return PublicationTurn::Retry;

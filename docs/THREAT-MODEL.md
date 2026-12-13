@@ -338,12 +338,14 @@ only. The new responder's own lease, deadline, native row, session keys
 and App checks still gate every effect. No additional capacity is
 reserved and a different queued request retains its original position.
 
-A current responder on the founder's original Discovery lane can yield
-its row turn once before capture when an admitted Join is waiting on
-that same source. It keeps the original lower responder, deadline and
-payment when it rejoins the FIFO. The founder then owes Discovery an
-ordinary turn until one live Discovery hands its checked reply to the
-responder. Probe expiry and provider reattachment keep that obligation.
+A current Discovery or history inventory request on the original founder
+can yield its row turn once before capture when an admitted Join is
+waiting on that same source. It keeps the original lower responder,
+deadline and payment when it rejoins the FIFO. The inventory tag is
+only a scheduling hint. Each class independently keeps its ordinary
+place until a live request of that class succeeds. Probe expiry and
+provider reattachment keep that obligation. A background publication
+retry can also rejoin the FIFO once before capture, without losing debt.
 The Join still needs the full invite, key and request checks at entry.
 
 The founder's responder keeps a separate bounded proof for each enrolled

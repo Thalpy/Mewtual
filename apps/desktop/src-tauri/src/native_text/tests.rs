@@ -7827,7 +7827,12 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
         request.clone(),
     )
     .await;
-    refused(failed);
+    // Busy or Stale can precede the write and cannot prove that a failed
+    // durable clear revoked the already queued restore.
+    let tauri::ipc::InvokeResponse::Err(error) = failed else {
+        panic!("the blocked consent stage must reject Forget");
+    };
+    assert_eq!(error.0, serde_json::json!(membership::FAILED));
     assert!(queued.connect(&state.endpoint_dials).await.is_err());
     assert!(
         attempt(&state, id).await.unwrap().is_none(),
@@ -9027,13 +9032,16 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     };
     assert_eq!(warm_founder["name"], "Founder group");
     assert_eq!(warm_founder["display_name"], "Founder");
-    let minted = invite_command(
+    // The newly mounted founder can be serving background work already.
+    // A pre-dispatch Busy has no queued task. Retry only that exact refusal.
+    let code = command_value_after_busy(
         &founder_window,
+        &founder_queue,
         "mint_invite_fresh",
+        invite_mint::BUSY,
         serde_json::json!({ "server": found["server"], "expectedContext": found["context"] }),
-    );
-    run(&founder_queue).await;
-    let code = found_value(minted.await.unwrap());
+    )
+    .await;
     let preview = preview_request(&joiner_window, code.as_str().unwrap().to_owned());
     run(&joiner_queue).await;
     let preview = found_value(preview.await.unwrap());

@@ -53,20 +53,35 @@ impl FounderJoinWaiter {
         work: &NativeMemberWork,
         scope: RequestCancellation,
         original: &dyn RequestAuthority,
-        discovery: bool,
-        owes_discovery: &mut bool,
+        may_yield: bool,
+        owes_turn: &mut bool,
     ) -> Option<OwnedMutexGuard<()>> {
         let permit = work.foreground_for_request(scope.clone(), original).await?;
-        if !discovery || *owes_discovery || !self.has_waiting_join() {
+        if !may_yield || *owes_turn || !self.has_waiting_join() {
             return Some(permit);
         }
         // Yield before App capture. Keep exactly this response and its
         // original lower cancellation while rejoining the regular FIFO.
-        *owes_discovery = true;
+        *owes_turn = true;
         #[cfg(test)]
-        eprintln!("native founder row {work:p} yielded one Discovery turn to a waiting Join");
+        eprintln!("native founder row {work:p} yielded one dependency turn to a waiting Join");
         drop(permit);
         work.foreground_for_request(scope, original).await
+    }
+
+    /// Requeue a background scan at most once, before capturing any
+    /// metadata. A stream of Joins cannot displace the same scan twice.
+    pub(super) async fn before_scan(
+        &self,
+        work: &NativeMemberWork,
+        scope: RequestCancellation,
+        permit: OwnedMutexGuard<()>,
+    ) -> Option<OwnedMutexGuard<()>> {
+        if !self.has_waiting_join() {
+            return Some(permit);
+        }
+        drop(permit);
+        work.foreground(scope).await
     }
 
     fn has_waiting_join(&self) -> bool {
@@ -84,6 +99,38 @@ mod tests {
     use super::*;
     use catcoms_rt::Responder;
     use std::task::{Context, Poll, Waker};
+
+    #[tokio::test]
+    async fn founder_scan_yields_once_and_keeps_its_new_place() {
+        let work = NativeMemberWork::new();
+        let scheduling = FounderJoinWaiter::default();
+        let (_owner, live) = tokio::sync::watch::channel(false);
+        let scope = RequestCancellation::new(live, None);
+        let held = work.foreground(scope.clone()).await.unwrap();
+        let (join, _reply) = Responder::channel();
+        let context = &mut Context::from_waker(Waker::noop());
+        let mut join = std::pin::pin!(scheduling.take_join_turn(
+            &work,
+            scope.clone(),
+            join.cancellation_authority(),
+        ));
+        assert!(join.as_mut().poll(context).is_pending());
+        let mut scan = std::pin::pin!(scheduling.before_scan(&work, scope.clone(), held));
+        assert!(scan.as_mut().poll(context).is_pending());
+        let Poll::Ready(Some(first)) = join.as_mut().poll(context) else {
+            panic!("the waiting Join must precede the scan");
+        };
+        let (later, _later_reply) = Responder::channel();
+        let mut later = std::pin::pin!(scheduling.take_join_turn(
+            &work,
+            scope,
+            later.cancellation_authority(),
+        ));
+        assert!(later.as_mut().poll(context).is_pending());
+        drop(first);
+        assert!(matches!(scan.as_mut().poll(context), Poll::Ready(Some(_))));
+        assert!(matches!(later.as_mut().poll(context), Poll::Ready(Some(_))));
+    }
 
     #[tokio::test]
     async fn queued_founder_join_only_moves_a_discovery_behind_existing_turns() {
