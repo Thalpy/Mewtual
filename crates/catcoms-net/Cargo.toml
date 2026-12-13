@@ -74,6 +74,8 @@ libp2p = { version = "0.57.1", features = [
 libp2p-gossipsub = { version = "=0.50.1", default-features = false }
 
 [dev-dependencies]
+# Configure an ephemeral DNS endpoint for the pinned libp2p adapter.
+hickory-resolver = { version = "0.26", default-features = false }
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 # Observe process-global provider state only in isolated transport regressions.
 # Provider features come from the actual production QUIC/WS dependency edges.

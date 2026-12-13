@@ -1603,6 +1603,56 @@ fn debt_keeps_identical_original_bytes_across_transport_epochs_and_settles_only_
 }
 
 #[test]
+fn full_offline_backlog_survives_checkpoint_crash_and_drains_in_order() {
+    let mut fx = Fixture::new(94);
+    let mut owner = fx.open();
+    let member = admission(0xa1);
+    let mut originals = Vec::new();
+    for i in 1..=512u16 {
+        let mut key = [1; 32];
+        key[..2].copy_from_slice(&i.to_le_bytes());
+        let action = fx.sign(&format!("{i} {}", "x".repeat(usize::from(i) * 3)), i as u8);
+        originals.push(action.encode());
+        owner = fx
+            .save(owner, MemberRequestToken::from_bytes(key), action, member)
+            .0;
+    }
+    assert_eq!(owner.pending().unwrap(), 512);
+    let excess = fx.sign("beyond pending limit", 1);
+    let rejected = fx.prepare(&owner, token(99), excess, member).unwrap_err();
+    assert!(matches!(
+        refusal(&rejected.error),
+        MemberOutboxRefusal::Pressure(MemberOutboxPressure::Pending)
+    ));
+    drop(rejected);
+    drop(owner);
+    let mut owner = fx.open();
+    for (page, expected) in originals.chunks(8).enumerate() {
+        let mut batch = fx.debt(&owner, member);
+        assert_eq!(batch.items().len(), expected.len());
+        for (index, bytes) in expected.iter().enumerate() {
+            assert_eq!(batch.items()[index].original_bytes(), bytes);
+            batch.record_submitted(index).unwrap();
+        }
+        if page == 0 {
+            // Recover a selected checkpoint before retiring its WAL at peak pressure.
+            let payment = fx.pay(MEMBER_OUTBOX_CHECKPOINT_FEE);
+            let prepared = owner
+                .prepare_checkpoint(&KEY, batch, &mut fx.rng, payment)
+                .map_err(|returned| returned.error)
+                .unwrap();
+            arm(Cut::Selected, HookAction::Crash);
+            drop(prepared.run(owner, fx.lease()));
+            owner = fx.open();
+        } else {
+            owner = fx.checkpoint(owner, batch);
+        }
+        assert_eq!(owner.pending().unwrap(), 512 - 8 * (page as u64 + 1));
+    }
+    assert_consistent(&owner);
+}
+
+#[test]
 fn checkpoint_crash_at_every_boundary_recovers_the_settled_front() {
     for (case, cut) in [
         Cut::WalStageWritten,

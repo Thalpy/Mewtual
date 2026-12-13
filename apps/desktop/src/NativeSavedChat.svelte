@@ -42,7 +42,7 @@
     readOwn?: (action: string) => void;
     mutate?: (action: string, revision: string, text: string | null) => void;
     archive?: { items: NativeReceived[]; note: string | null; loading: boolean; more: boolean;
-      after?: string | null; reviewedAfter?: string | null; retry?: boolean; atCapacity?: boolean } | null;
+      after?: string | null; reviewedAfter?: string | null; retry?: boolean; unsettled?: boolean; atCapacity?: boolean } | null;
     readArchive?: (append: boolean) => void;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
@@ -481,7 +481,11 @@
       <li class="message-window-edge"><button onclick={resume}>Retry loading messages</button></li>
     {/if}
   </ul>
-  {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages and edits may be missing.</small>{/if}
+  {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages and edits may be missing.</small>
+  {:else if archive?.unsettled}
+    <small role="status">Received changes are waiting to be saved. Some messages may be missing.</small>
+    {#if readArchive}<button class="ghost small" disabled={busy || archive.loading} onclick={() => { resume(); readArchive?.(false); }}>Refresh received messages</button>{/if}
+  {/if}
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>
   {:else if issues.includes("capacity")}<small role="status">The local outbox has reached a storage or queue limit. Your changes are queued for retry.</small>
   {:else if issues.includes("unavailable")}<small role="status">The local chat store is unavailable. Your changes are queued for retry.</small>

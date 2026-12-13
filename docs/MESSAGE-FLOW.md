@@ -74,7 +74,10 @@ An original local save can succeed offline. The durable outbox admits up
 to 512 pending operations, subject to independent byte, object and future
 checkpoint space. Reads remain bounded to eight. The worker releases the
 row between publications, yields after success and pauses for 250 ms after
-four consecutive durable checkpoints. A failed attempt keeps its retry
+four consecutive durable checkpoints. A continuation takes only a free row.
+Contention returns it to the paced retry path. Saved-route refreshes also
+take only a free row and defer contention until their next coalesced pass.
+A failed attempt keeps its retry
 delay. A local checkpoint alone provides no evidence of receipt.
 
 On joined startup, a missing source or receiver credit is retried after
@@ -85,12 +88,16 @@ and stages it under the row turn. A child waiting for dependencies can
 enter a two-place queue. One resolver rechecks the original against the
 current ledger before fetching missing parents. During a network wait
 ingress can still stage unrelated actions. A full queue or unresolved
-chain leaves a bounded history hint. Ordinary projection still requires
+chain leaves a bounded history hint. The same applies to attachment loss
+during repair and local failures after authentication, including rollover.
+Hints carry no authorization and retire with the row. Ordinary projection still requires
 verified dependencies and the applicable archive checks.
 
 The archive inventory counts selected revisions, including edits and
 deletions. A checked full page can flag the local limit. An unsettled live
-change may prompt another index read even after the last page. Both ordinary
+change may prompt another index read even after the last page. A failed
+check can retry twice after 15 and 30 seconds. A below-cap index cannot
+clear a pending save warning or establish that an append will fit. Both ordinary
 requesters limit each sweep to the number of eight-record pages needed
 for the current 2,048-record archive. Reopening requires fresh authorization
 and starts a new sweep.

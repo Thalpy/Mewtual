@@ -675,6 +675,7 @@ dependencies = [
  "futures",
  "getifs",
  "hex",
+ "hickory-resolver",
  "igd-next 0.16.2",
  "libp2p",
  "libp2p-gossipsub",

@@ -64,6 +64,21 @@ impl Refresh {
     }
 }
 
+/// Periodic maintenance takes one immediate turn. Both restoration loops
+/// share this gate and coalesce misses into their next refresh. Never join
+/// the interactive FIFO or wait for a physical slot while holding the row.
+async fn maintenance_turn(
+    state: &AppState,
+    source: &Source,
+) -> Option<(tokio::sync::OwnedMutexGuard<()>, JoinedPreparation)> {
+    let turn = source.member_work().try_background()?;
+    let pair = source.try_capture_joined(state).await.ok()?;
+    if pair.0.is_capture_busy_cached() {
+        return None;
+    }
+    Some((turn, pair))
+}
+
 pub(super) async fn restore_founder<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     source: &Arc<Source>,
@@ -80,9 +95,7 @@ pub(super) async fn restore_founder<R: tauri::Runtime>(
             continue;
         }
         let state = app.state::<AppState>();
-        let Some((local, (prepared, selection))) =
-            discovery::capture_turn(&state, source, scope.clone()).await
-        else {
+        let Some((local, (prepared, selection))) = maintenance_turn(&state, source).await else {
             refresh.finished(true);
             continue;
         };
@@ -121,9 +134,7 @@ pub(super) async fn restore<R: tauri::Runtime>(
     let mut refresh = Refresh::new(&app.state::<AppState>().network_changes, routes);
     while refresh.wait(&SystemClock, scope.clone()).await {
         let state = app.state::<AppState>();
-        let Some((local, (prepared, selection))) =
-            discovery::capture_turn(&state, source, scope.clone()).await
-        else {
+        let Some((local, (prepared, selection))) = maintenance_turn(&state, source).await else {
             refresh.finished(true);
             continue;
         };
@@ -149,10 +160,9 @@ pub(super) async fn restore<R: tauri::Runtime>(
                 _ = scope.cancelled() => return,
                 _ = SystemClock.sleep(PEER_TURN) => {}
             }
-            // Retain this peer's FIFO position behind interactive work.
+            // Skip this peer until the next pass if the row is in use.
             // Preparation still checks the saved consent and selected row.
-            let Some((local, (prepared, selection))) =
-                discovery::capture_turn(&state, source, scope.clone()).await
+            let Some((local, (prepared, selection))) = maintenance_turn(&state, source).await
             else {
                 failed = true;
                 continue;

@@ -10,8 +10,12 @@ Members keep their encrypted history and lose in-app access after leaving.
 
 ## Chat V2 communications audit follow-up
 
-These changes have had static review only. Their regressions and the full
-desktop and workspace suites still need to run before release assessment.
+Round 1 adds opportunistic route and publication turns, cancellation-safe
+receiver hints, a scoped archive diagnostic retry, and real-file backlog and
+loopback resolver regressions. Verify the provider replacement, history,
+rejoin and backlog cases on both Windows and Linux before release assessment.
+The DNS fixture redirects checked addresses to an owned loopback Noise peer.
+It cannot measure public relay reachability.
 
 * **C02, C07, C09** — Joined startup retains one worker claim through UI
   budget contention. One bounded dependency queue lets independent live

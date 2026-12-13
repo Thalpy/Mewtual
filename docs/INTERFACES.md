@@ -7,7 +7,10 @@ TCP peer as `/dns4/relay.example/tcp/443/p2p/<peer-id>`. The `dns` and `dns6`
 forms are also accepted. A malformed address or unsupported named route is
 omitted with a generic log warning. The sealed request and retry identity
 still include the original setting. A successful creation proves no relay
-reservation or connection.
+reservation or connection. These named-route restrictions do not change
+legacy non-DNS input. A parsed literal address, including a bare TCP socket
+without a pinned peer, still goes through the existing bootstrap dialer.
+Only use trusted operator settings.
 
 For the `received-archive-index` reply to `get_message_page`, optional
 `atCapacity: true` means the checked archive reached its record or byte cap.

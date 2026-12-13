@@ -709,9 +709,31 @@ impl Source {
     }
 }
 
+#[derive(Clone, Copy)]
+enum ProviderPhase {
+    Startup,
+    Replacement,
+}
+
+impl ProviderPhase {
+    // A first attachment can precede the startup history read. After an
+    // Add, compete fairly with the already-running workers for metadata.
+    async fn acquire(
+        self,
+        work: &server_table::NativeMemberWork,
+        scope: RequestCancellation,
+    ) -> Option<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        match self {
+            Self::Startup => Some(None),
+            Self::Replacement => work.foreground(scope).await.map(Some),
+        }
+    }
+}
+
 async fn attach_joined_dependency_provider(
     state: &AppState,
     source: &Arc<Source>,
+    phase: ProviderPhase,
     mut on_pressure: impl FnMut(),
 ) -> Option<NativeTextJoinedDependencyProvider> {
     use NativeTextJoinedDependencyAttachRefusal as Attach;
@@ -719,6 +741,7 @@ async fn attach_joined_dependency_provider(
     let mut backoff = Duration::from_millis(100);
     loop {
         let mut delay = Duration::from_millis(25);
+        let mut turn = phase.acquire(source.member_work(), scope.clone()).await?;
         match source.try_capture_joined(state).await {
             Ok((original, row)) => {
                 if original.is_capture_busy_cached() {
@@ -727,7 +750,10 @@ async fn attach_joined_dependency_provider(
                     state.native_text.join_startup_busy.notify_one();
                 } else {
                     let original_source = source.clone();
+                    let permit = turn.take();
                     match tauri::async_runtime::spawn_blocking(move || {
+                        // The physical attempt owns the turn through cancellation.
+                        let _permit = permit;
                         original
                             .attach_dependency_provider_checked(&row, original_source.negative())
                     })
@@ -766,6 +792,7 @@ async fn attach_joined_dependency_provider(
             }
             Err(JoinedCaptureRefusal::Stale) => return None,
         }
+        drop(turn);
         // Each failed attempt has returned all original guards and payment.
         tokio::select! {
             biased;
@@ -820,10 +847,11 @@ async fn start_dependencies<R: tauri::Runtime>(
         let _worker_group = worker_group;
         let state = app.state::<AppState>();
         let mut starting = Some(starting);
-        let Some(provider) = attach_joined_dependency_provider(&state, &source, || {
-            drop(starting.take());
-        })
-        .await
+        let Some(provider) =
+            attach_joined_dependency_provider(&state, &source, ProviderPhase::Startup, || {
+                drop(starting.take());
+            })
+            .await
         else {
             return;
         };
@@ -1234,8 +1262,9 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
 }
 
 struct GoverningPollCapture {
-    local: tokio::sync::OwnedMutexGuard<()>,
+    // Return metadata before releasing the row even on cancellation.
     prepared: JoinedPreparation,
+    local: tokio::sync::OwnedMutexGuard<()>,
     #[cfg(test)]
     timing: GoverningPollTiming,
 }
@@ -1299,6 +1328,7 @@ async fn capture_governing_poll(
                 let (selection, row) = &prepared;
                 let route = route.get_or_insert_with(|| selection.observe_governing_poll(row));
                 if route.can_defer(&scope) {
+                    drop(prepared);
                     drop(local);
                     #[cfg(test)]
                     timing.report(source, "no governing route", None);
@@ -1318,6 +1348,7 @@ async fn capture_governing_poll(
                 return None;
             }
             Ok(_) | Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => {
+                drop(prepared);
                 drop(local);
                 #[cfg(test)]
                 timing.report(source, "busy", None);
@@ -1562,7 +1593,9 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let original = (source.generation, source.member_work.clone());
         let result = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            let result = prepared.apply_governing_response_with_removal(
+            // A selected Add can wake the replacement provider immediately.
+            let selection = prepared;
+            let result = selection.apply_governing_response_with_removal(
                 &row,
                 &response,
                 &caller,
@@ -1589,7 +1622,7 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
                     // asks for a fresh physical read while the same native
                     // row permit is still held, without queueing another turn.
                     if let Ok(position) =
-                        prepared.checked_governing_position_for_test(&row, &caller)
+                        selection.checked_governing_position_for_test(&row, &caller)
                     {
                         if position == selected {
                             let _ = request.answer.send(server_table::GoverningReadbackProof {
@@ -1719,7 +1752,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
                 _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
             }
         } else {
-            // Each next item still queues behind existing row waiters. Never
+            // A burst continuation yields to existing row waiters. Never
             // hold a publication or a permit across the scheduler yield.
             tokio::task::yield_now().await;
         }
@@ -1758,10 +1791,10 @@ impl PublicationTurn {
         scope: RequestCancellation,
         woke: bool,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        // After an idle timer expires, use the row only if it is free.
+        // Idle probes and burst continuations take only a free row.
         // A contended probe returns Retry, whose next turn joins FIFO.
         // A save or Join notification always joins FIFO.
-        if self.is_idle() && !woke {
+        if (self.is_idle() || self == Self::Checkpointed) && !woke {
             if scope.is_cancelled() {
                 return None;
             }
@@ -1806,6 +1839,33 @@ fn publication_bursts_require_progress_and_stop_at_idle_or_failure() {
 
 #[cfg(test)]
 #[tokio::test]
+async fn provider_replacement_queues_once_and_cancels_behind_interactive_work() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let work = server_table::NativeMemberWork::new();
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    let scope = RequestCancellation::new(signal, None);
+    let held = work.try_background().unwrap();
+    assert!(matches!(
+        ProviderPhase::Startup.acquire(&work, scope.clone()).await,
+        Some(None)
+    ));
+    let mut interactive = std::pin::pin!(work.foreground(scope.clone()));
+    assert!(interactive.as_mut().poll(&mut cx).is_pending());
+    let mut replace = std::pin::pin!(ProviderPhase::Replacement.acquire(&work, scope));
+    assert!(replace.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+    let foreground = interactive.await.unwrap();
+    assert!(replace.as_mut().poll(&mut cx).is_pending());
+    cancel.send_replace(true);
+    assert!(replace.await.is_none());
+    drop(foreground);
+    assert!(work.try_background().is_some());
+}
+
+#[cfg(test)]
+#[tokio::test]
 async fn idle_publication_timer_yields_only_before_the_retry() {
     use std::future::{poll_fn, Future};
     use std::task::Poll;
@@ -1818,6 +1878,10 @@ async fn idle_publication_timer_yields_only_before_the_retry() {
         let scope = RequestCancellation::new(signal, None);
 
         let held = work.try_background().unwrap();
+        assert!(PublicationTurn::Checkpointed
+            .take_permit(&work, scope.clone(), false)
+            .await
+            .is_none());
         assert!(turn
             .take_permit(&work, scope.clone(), false)
             .await
@@ -2241,7 +2305,10 @@ async fn serve_dependencies<R: tauri::Runtime>(
                 edge.wait_once().await;
             }
         }
-        let Some(current) = attach_joined_dependency_provider(&state, &source, || {}).await else {
+        let Some(current) =
+            attach_joined_dependency_provider(&state, &source, ProviderPhase::Replacement, || {})
+                .await
+        else {
             return;
         };
         provider = current;

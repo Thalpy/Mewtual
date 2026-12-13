@@ -59,6 +59,8 @@ fn named_tcp(addr: &Multiaddr) -> bool {
 enum Destination {
     Configured(Multiaddr),
     PublicSocket,
+    #[cfg(test)]
+    Probe(Arc<std::sync::Mutex<Vec<Multiaddr>>>),
 }
 
 impl Destination {
@@ -71,6 +73,13 @@ impl Destination {
         }
         match self {
             Self::PublicSocket => Some(addr.clone()),
+            #[cfg(test)]
+            Self::Probe(dials) => {
+                // Record only addresses that passed the real socket filter.
+                // No test answer is ever sent to a public network.
+                dials.lock().unwrap().push(addr.clone());
+                addr.replace(0, |_| Some(Protocol::Ip4(std::net::Ipv4Addr::LOCALHOST)))
+            }
             Self::Configured(_) => addr.replace(0, |host| match host {
                 Protocol::Dns(name) => Some(Protocol::Dns(format!("{name}.").into())),
                 Protocol::Dns4(name) => Some(Protocol::Dns4(format!("{name}.").into())),
@@ -83,6 +92,8 @@ impl Destination {
     fn allows(&self, addr: &Multiaddr) -> bool {
         match self {
             Self::Configured(original) => addr == original,
+            #[cfg(test)]
+            Self::Probe(_) => Self::PublicSocket.allows(addr),
             Self::PublicSocket => {
                 let mut parts = addr.iter();
                 // Use the stricter global-unicast IPv6 policy used for
@@ -147,6 +158,16 @@ pub(super) fn transport(
     key: &libp2p::identity::Keypair,
     relay: Option<&Multiaddr>,
 ) -> Result<Stream, crate::infra_transport::BuildError> {
+    with_resolver(key, relay, libp2p::dns::tokio::Transport::system)
+}
+
+type CheckedTcp = DialOnly<libp2p::tcp::tokio::Transport>;
+
+fn with_resolver(
+    key: &libp2p::identity::Keypair,
+    relay: Option<&Multiaddr>,
+    resolve: impl FnOnce(CheckedTcp) -> std::io::Result<libp2p::dns::tokio::Transport<CheckedTcp>>,
+) -> Result<Stream, crate::infra_transport::BuildError> {
     let tcp = || libp2p::tcp::tokio::Transport::new(libp2p::tcp::Config::default());
     let direct = tcp()
         .upgrade(Version::V1Lazy)
@@ -159,7 +180,7 @@ pub(super) fn transport(
     };
     // The resolver owns only a public, numeric TCP dialer. Device keys
     // remain outside it, in the original Actor and Swarm executor futures.
-    let Ok(dns) = libp2p::dns::tokio::Transport::system(DialOnly {
+    let Ok(dns) = resolve(DialOnly {
         inner: tcp(),
         destination: Destination::PublicSocket,
     }) else {
@@ -179,6 +200,9 @@ pub(super) fn transport(
         .map(|either, _| either.into_inner())
         .boxed())
 }
+
+#[cfg(test)]
+mod resolver_tests;
 
 #[cfg(test)]
 mod tests {

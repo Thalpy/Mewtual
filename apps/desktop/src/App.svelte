@@ -448,7 +448,7 @@
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
-    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number;
+    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number; unsettled?: boolean;
   } | null>(null);
   let nativeArchiveRevision = 0;
   let nativeArchiveFirstPage = $state(false);
@@ -460,7 +460,9 @@
   let nativeInviteError = $state("");
   let nativeFailedDirection: "latest" | "forward" | "earlier" = "latest";
   let nativeArchiveReadChanges: Set<string> | null = null;
-  let nativeCapacityPending: (() => boolean) | null = null;
+  let nativeCapacityPending: (() => void) | null = null;
+  let nativeCapacityTimer: ReturnType<typeof setTimeout> | undefined;
+  const unsettledActions = new Set<string>();
   let nativeCursor = $state<{start:string;next:string;end:string}|null>(null);
   let nativeHistoryLoading = $state(false);
   let nativeHistoryLoaded = $state(false);
@@ -8167,6 +8169,7 @@
           && nativeReceivedScope.context === context;
         nativeReceived = updateNativeReceived(sameScope ? nativeReceived : [], action, decodeNativeReceived(raw, action));
         nativeReceivedScope = { server, channel, context };
+        settleReceivedAction(action);
       },
     };
     nativeReceivedReads.set(action, work);
@@ -8185,7 +8188,13 @@
             const message = failure instanceof Error ? failure.message : failure;
             busy = message === "Chat history is busy. Try again.";
             if (message === "A received change is waiting to be saved." && work.current()
-              && nativeReceivedReads.get(action) === work) void recheckNativeCapacity(work.current);
+              && nativeReceivedReads.get(action) === work) {
+              // Bound diagnostics independently of the timeline. Overflow
+              // stays uncertain until the conversation is reopened.
+              if (unsettledActions.size < 64) unsettledActions.add(action);
+              else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
+              void recheckNativeCapacity(work.current);
+            }
           }
         }
         if (nativeReceivedReads.get(action) !== work) continue;
@@ -8200,33 +8209,60 @@
     }
   }
 
-  // A live change can fill the archive after the last page. An unsettled
-  // change alone proves no limit. Reuse the single archive IPC slot and
-  // check only the index, preserving the reader's cursor and visible bodies.
-  async function recheckNativeCapacity(current: () => boolean) {
+  // Only a fresh checked read of this action settles a save warning.
+  // A below-cap index alone says nothing about the remaining byte budget.
+  function settleReceivedAction(action: string) {
+    if (!unsettledActions.delete(action) || unsettledActions.size) return;
+    clearTimeout(nativeCapacityTimer);
+    nativeCapacityTimer = undefined;
+    nativeCapacityPending = null;
+    if (nativeArchive) nativeArchive = { ...nativeArchive, unsettled: false };
+  }
+
+  function resumeCapacityCheck() {
+    const pending = nativeCapacityPending;
+    nativeCapacityPending = null;
+    pending?.();
+  }
+
+  // Reuse the single archive IPC slot and check only the index, preserving
+  // the reader's cursor and visible bodies even after the final page.
+  async function recheckNativeCapacity(current: () => boolean, retries = 2) {
     const page = nativeArchive;
-    if (!current() || !page || page.atCapacity || page.server !== activeServerId
-      || page.channel !== cur?.active || page.context !== cur?.context
-      || performance.now() < (page.capacityRetryAt ?? 0)) return;
+    if (!current() || !page || !unsettledActions.size || page.atCapacity || page.server !== activeServerId
+      || page.channel !== cur?.active || page.context !== cur?.context) return;
+    nativeArchive = { ...page, unsettled: true };
     if (nativeArchiveReading) {
-      // One coalesced request can follow a page whose index predates the
-      // unsettled change. Keep no action ID or message body for this.
-      if (nativeArchiveReadChanges) nativeCapacityPending = current;
+      nativeCapacityPending = () => void recheckNativeCapacity(current, retries);
       return;
     }
+    const delay = (page.capacityRetryAt ?? 0) - performance.now();
+    if (delay > 0) {
+      nativeCapacityTimer ??= setTimeout(() => {
+        nativeCapacityTimer = undefined;
+        void recheckNativeCapacity(current, retries);
+      }, Math.ceil(delay));
+      return;
+    }
+    // An event can win the race with an already due timer.
+    clearTimeout(nativeCapacityTimer);
+    nativeCapacityTimer = undefined;
     const revision = nativeArchiveRevision;
     const valid = () => current() && revision === nativeArchiveRevision;
-    // Also pause the timeline's page attempts while this slot is occupied.
-    nativeArchive = { ...page, loading: true, capacityRetryAt: performance.now() + 15_000 };
+    nativeArchive = { ...nativeArchive, loading: true, capacityRetryAt: performance.now() + (retries === 2 ? 15_000 : 30_000) };
     nativeArchiveReading = true;
+    let checked = false;
     try {
       const index = await readNativeReceivedIndex(invoke, page, valid, null);
+      checked = !!index?.available;
       if (valid() && nativeArchive && index?.atCapacity) nativeArchive = { ...nativeArchive, atCapacity: true };
     } catch {
-      // A later page or another unsettled change can obtain fresh evidence.
+      // Unavailability says nothing about capacity. Retry only the index.
     } finally {
       if (revision === nativeArchiveRevision && nativeArchive) nativeArchive = { ...nativeArchive, loading: false };
       nativeArchiveReading = false;
+      if (!checked && valid() && retries > 0) nativeCapacityPending ??= () => void recheckNativeCapacity(current, retries - 1);
+      resumeCapacityCheck();
     }
   }
 
@@ -8240,6 +8276,9 @@
 
   function resetNativeArchive() {
     nativeArchiveRevision++;
+    clearTimeout(nativeCapacityTimer);
+    nativeCapacityTimer = undefined;
+    unsettledActions.clear();
     nativeArchive = null;
     nativeCapacityPending = null;
     nativeArchiveReadChanges = null;
@@ -8277,7 +8316,7 @@
     const base = append && nativeArchive?.server === server && nativeArchive.channel === channel && nativeArchive.context === context
       ? nativeArchive : null;
     const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false,
-      atCapacity: base?.atCapacity, capacityRetryAt: base?.capacityRetryAt,
+      atCapacity: base?.atCapacity, capacityRetryAt: nativeArchive?.capacityRetryAt, unsettled: unsettledActions.size > 0,
       reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null };
     const changed = new Set<string>();
     nativeArchiveReadChanges = changed;
@@ -8333,7 +8372,10 @@
       const ordinaryCovered = new Set(page?.covered ?? []);
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
-      for (const action of covered) nativeReceivedReads.delete(action);
+      for (const action of covered) {
+        nativeReceivedReads.delete(action);
+        if (ordinaryCovered.has(action)) settleReceivedAction(action);
+      }
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
         nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
       }
@@ -8356,7 +8398,7 @@
         ...previous,
         items: items.slice(-64), reviewed: approved.slice(-64),
         truncated: base?.truncated || items.length > 64 || approved.length > 64,
-        atCapacity: page ? page.atCapacity : previous.atCapacity,
+        atCapacity: page ? page.atCapacity : previous.atCapacity, unsettled: unsettledActions.size > 0,
         reviewedAfter,
         after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,
         more: retryPage || (!page ? previous.more : page.more),
@@ -8370,9 +8412,7 @@
     } finally {
       if (nativeArchiveReadChanges === changed) nativeArchiveReadChanges = null;
       nativeArchiveReading = false;
-      const pending = nativeCapacityPending;
-      nativeCapacityPending = null;
-      if (pending) void recheckNativeCapacity(pending);
+      resumeCapacityCheck();
     }
   }
   async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {

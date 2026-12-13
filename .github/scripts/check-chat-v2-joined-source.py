@@ -12,7 +12,7 @@ import re
 import sys
 
 REPO = Path(__file__).resolve().parents[2]
-REGISTRY_NORMAL_COUNT = 463
+REGISTRY_NORMAL_COUNT = 464
 COHORTS = (
     ("core-read-accessors", "catcoms-replication", "v2_general::tests::read_accessors", 3),
     ("joined-facts", "catcoms-sync", "owner_v2::joined_source::tests", 4),
@@ -96,7 +96,7 @@ REGISTRY_PARTITIONS = (
     ("operational-cell", "operational::cell::", (), 49),
     ("operational-facade", "operational::facade::", (), 50),
     ("sources-joined", SOURCES + "join::", (), 11),
-    ("sources-network", SOURCES + "network::", (), 24),
+    ("sources-network", SOURCES + "network::", (), 25),
     ("sources-mounted-invites", INVITES + "mounted_", (), 24),
     ("sources-native-invites", INVITES + "native_runtime_invite_", (), 18),
     ("sources-other-invites", INVITES, (INVITES + "mounted_", INVITES + "native_runtime_invite_"), 5),

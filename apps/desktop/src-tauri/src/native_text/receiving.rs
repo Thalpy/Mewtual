@@ -589,9 +589,32 @@ pub(super) async fn run<R: tauri::Runtime>(
     drop(retired);
 }
 
+/// Follow the authenticated original across blocking work, rollover,
+/// queue admission and the active exchange. Dropping any unfinished stage
+/// nominates only a peer for separately authorized history. The source
+/// suppresses hints after retirement. No carrier lease lives in this guard.
+struct RecoveryHint<T> {
+    pending: Option<T>,
+    handoff: fn(T),
+}
+
+impl<T> RecoveryHint<T> {
+    fn settle(&mut self) {
+        self.pending = None;
+    }
+}
+
+impl<T> Drop for RecoveryHint<T> {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            (self.handoff)(pending);
+        }
+    }
+}
+
 struct WaitingChild {
     original: Arc<NativeTextJoinedReceivedOriginal>,
-    publisher: catcoms_rt::PeerId,
+    hint: RecoveryHint<(Arc<Source>, catcoms_rt::PeerId)>,
 }
 
 /// One consumer preserves the existing per-row dependency exchange limit.
@@ -616,7 +639,7 @@ async fn run_attachment<R: tauri::Runtime>(
             let Some((_, publisher, _)) = frame.current_data() else {
                 continue;
             };
-            let Some((original, status)) = receive(state, source, frame, publisher).await else {
+            let Some((mut child, status)) = receive(state, source, frame, publisher).await else {
                 continue;
             };
             if matches!(
@@ -626,29 +649,23 @@ async fn run_attachment<R: tauri::Runtime>(
                 // Only keep the paid original. Missing IDs can change while
                 // waiting and are recomputed under the checked row on dequeue.
                 if let Ok(permit) = send.try_reserve() {
-                    permit.send(Box::new(WaitingChild {
-                        original,
-                        publisher,
-                    }));
-                } else {
-                    source.note_history_loss(publisher);
+                    permit.send(Box::new(child));
                 }
             } else {
-                notify_live(app, state, source, &original, status).await;
+                child.hint.settle();
+                notify_live(app, state, source, &child.original, status).await;
             }
         }
     };
     drive_attachment(intake, |child| async move {
-        let WaitingChild {
-            original,
-            publisher,
-        } = child;
+        let WaitingChild { original, mut hint } = child;
         match repair_child(app, state, source, &original).await {
             None
-            | Some(JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(_))) => {
-                source.note_history_loss(publisher);
+            | Some(JoinedApply::Ordinary(V2OrdinaryReceiveStatus::WaitingForDependencies(_))) => {}
+            Some(status) => {
+                hint.settle();
+                notify_live(app, state, source, &original, status).await;
             }
-            Some(status) => notify_live(app, state, source, &original, status).await,
         }
     })
     .await;
@@ -678,7 +695,7 @@ async fn receive(
     source: &Arc<Source>,
     frame: NativeChatMemberFrame,
     publisher: catcoms_rt::PeerId,
-) -> Option<(Arc<NativeTextJoinedReceivedOriginal>, JoinedApply)> {
+) -> Option<(WaitingChild, JoinedApply)> {
     if !prepare_ledger(state, source).await {
         #[cfg(test)]
         eprintln!(
@@ -689,6 +706,7 @@ async fn receive(
         return None;
     }
     let channel = source.channel();
+    let recovery = source.clone();
     let admission = with_row(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         #[cfg(test)]
@@ -714,11 +732,26 @@ async fn receive(
                 );
             }
         }
-        let status = apply_original(&selected, &row, &mut slot, &original, local, &scope, true);
-        Some(Ok((original, status)))
+        let child = WaitingChild {
+            original: Arc::new(original),
+            hint: RecoveryHint {
+                pending: Some((recovery, publisher)),
+                handoff: |(source, peer)| source.note_history_loss(peer),
+            },
+        };
+        let status = apply_original(
+            &selected,
+            &row,
+            &mut slot,
+            &child.original,
+            local,
+            &scope,
+            true,
+        );
+        Some(Ok((child, status)))
     })
     .await;
-    let (original, status) = match admission {
+    let (child, status) = match admission {
         // A local capture miss may lose a valid frame. This only reorders
         // independently authorized history work. An authentication failure
         // below never nominates a publisher or allocates a queue entry.
@@ -727,11 +760,10 @@ async fn receive(
             return None;
         }
         Some(Err(_)) => return None,
-        Some(Ok((original, status))) => (original, status?),
+        Some(Ok((child, status))) => (child, status?),
     };
-    let original = Arc::new(original);
-    let status = retry_after_rollover(state, source, &original, status).await?;
-    Some((original, status))
+    let status = retry_after_rollover(state, source, &child.original, status).await?;
+    Some((child, status))
 }
 
 async fn repair_child<R: tauri::Runtime>(
@@ -958,10 +990,25 @@ async fn replay_local_dependency(
 enum JoinedApply {
     Ordinary(V2OrdinaryReceiveStatus),
     ArchiveUnconfirmed,
+    // A terminal ledger refusal is not a reason to prioritize this peer.
+    Rejected,
     RetryAfterRollover,
 }
 
 impl JoinedApply {
+    /// Keep the hint armed only for local staging pressure. In particular
+    /// the ledger maps malformed actions to Failed, even after frame open.
+    fn staged(status: Result<V2OrdinaryReceiveStatus, V2MemberSaveRefusal>) -> Option<Self> {
+        use V2MemberSaveRefusal as Refusal;
+        match status {
+            Ok(status) => Some(Self::Ordinary(status)),
+            Err(
+                Refusal::Busy | Refusal::ReceiveCapacity | Refusal::Unavailable | Refusal::Pressure,
+            ) => None,
+            Err(_) => Some(Self::Rejected),
+        }
+    }
+
     fn invalidation(self, target: ActionId) -> Option<ActionId> {
         // Both outcomes invalidate old text. ArchiveUnconfirmed leaves the
         // exact reservation in place so targeted reads cannot publish it.
@@ -1049,7 +1096,7 @@ fn apply_original(
             *slot = None;
             return Some(JoinedApply::RetryAfterRollover);
         }
-        return status.ok().map(JoinedApply::Ordinary);
+        return JoinedApply::staged(status);
     }
     let archived = selected.archive_received_member(ledger, original, scope, &mut OsCryptoRng);
     #[cfg(test)]
@@ -1139,6 +1186,56 @@ mod live_alert_tests {
         )
         .await;
         assert_eq!(Arc::strong_count(&child), 1);
+    }
+
+    #[test]
+    fn only_local_staging_pressure_preserves_the_recovery_hint() {
+        use V2MemberSaveRefusal as Refusal;
+        for refusal in [
+            Refusal::Busy,
+            Refusal::ReceiveCapacity,
+            Refusal::Unavailable,
+            Refusal::Pressure,
+        ] {
+            assert!(JoinedApply::staged(Err(refusal)).is_none());
+        }
+        for refusal in [Refusal::Failed, Refusal::Cancelled, Refusal::Stale] {
+            assert!(matches!(
+                JoinedApply::staged(Err(refusal)),
+                Some(JoinedApply::Rejected)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn eof_hands_active_and_queued_children_to_history_once() {
+        let lost = std::sync::Mutex::new(Vec::new());
+        let child = |peer: usize| RecoveryHint {
+            pending: Some((&lost, peer)),
+            handoff: |(lost, peer)| lost.lock().unwrap().push(peer),
+        };
+        child(0).settle();
+        let started = tokio::sync::Notify::new();
+        let ready = &started;
+        drive_attachment(
+            |send| async move {
+                assert!(send.try_send(Box::new(child(1))).is_ok());
+                ready.notified().await;
+                for peer in 2..=3 {
+                    assert!(send.try_send(Box::new(child(peer))).is_ok());
+                }
+                drop(child(4)); // admission or rollover refused
+            },
+            |held| async move {
+                ready.notify_one();
+                std::future::pending::<()>().await;
+                drop(held);
+            },
+        )
+        .await;
+        let mut peers = lost.into_inner().unwrap();
+        peers.sort_unstable();
+        assert_eq!(peers, [1, 2, 3, 4]);
     }
 
     #[test]

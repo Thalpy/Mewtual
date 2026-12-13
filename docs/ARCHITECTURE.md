@@ -45,7 +45,9 @@ owns an ingress loop and one serial dependency resolver per attachment.
 The resolver can hold two queued originals in addition to the active one.
 The two loops share the row's FIFO for local work and recheck the ledger
 after rotation. Closing the attachment cancels pending exchanges and drops
-the queue. The [message flow](MESSAGE-FLOW.md) describes scheduling and recovery.
+the queue. Unresolved authenticated children nominate their publishers for
+bounded history recovery while the row remains current. Replacement of a
+dependency provider after an Add takes a cancellable row turn. The [message flow](MESSAGE-FLOW.md) describes scheduling and recovery.
 
 ## Native workspace scheduling
 

@@ -610,6 +610,54 @@ test("a live refusal during a page defers one capacity check and preserves the n
   app.done();
 });
 
+test("quiet Busy capacity checks retry once per floor and retire on lock", async t => {
+  let now = 0;
+  t.mock.method(performance, "now", () => now);
+  for (const lock of [true, false]) {
+    const app = pendingManagerApp({});
+    await app.hydrate();
+    app.nativeConversation(7, "9", context);
+    const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+    app.nativeArchivePages(index, new Error("Chat history is busy. Try again."), { ...index, atCapacity: true });
+    await app.nativeArchiveRefresh();
+    app.nativeHistory(new Error("A received change is waiting to be saved."));
+    await app.receiveNotice({ server: 7, channel: "9", context, action: row.action });
+    await settle();
+    assert.equal(app.archive().unsettled, true);
+    assert.equal(app.archive().atCapacity, undefined);
+    if (lock) app.retireFoundUiForReauth();
+    now += 15_000;
+    assert.equal(app.fireCapacity(), lock ? 0 : 1);
+    await settle();
+    assert.equal(app.nativeArchiveCalls().length, lock ? 2 : 3);
+    if (!lock) {
+      assert.equal(app.archive().atCapacity, true);
+      assert.equal(app.archive().after, null);
+    }
+    app.done();
+  }
+});
+
+test("a below-cap index does not settle an append refusal, a checked live read does", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7, "9", context);
+  const index = { backend: "text-v2", scope: "received-archive-index", available: true, ids: [], more: false };
+  app.nativeArchivePages(index, index);
+  await app.nativeArchiveRefresh();
+  const notice = { server: 7, channel: "9", context, action: row.action };
+  app.nativeHistory(new Error("A received change is waiting to be saved."),
+    { backend: "text-v2", scope: "received-live", item: null });
+  await app.receiveNotice(notice);
+  await settle();
+  assert.equal(app.archive().unsettled, true);
+  assert.equal(app.archive().atCapacity, undefined);
+  await app.receiveNotice(notice);
+  assert.equal(app.archive().unsettled, false);
+  assert.equal(app.nativeArchiveCalls().length, 2);
+  app.done();
+});
+
 test("a delayed capacity result cannot follow its conversation through lock", async () => {
   const app = pendingManagerApp({});
   await app.hydrate();
