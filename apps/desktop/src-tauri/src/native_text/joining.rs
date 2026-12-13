@@ -446,6 +446,35 @@ async fn complete(
     invocation: &Arc<Invocation>,
 ) -> Result<(NativeTextJoinedRowSelection, bool), String> {
     let (selection, turn) = selection_turn(state, invocation).await?;
+    complete_admitted(state, invocation, selection, turn).await
+}
+
+/// Isolate revocation during the blocking proof from pre-admission
+/// contention. The successful reconnect and queued cancellation tests
+/// independently go through the router and the real selection_turn.
+#[cfg(test)]
+pub(super) async fn check_blocking_retirement(
+    state: &AppState,
+    input: &serde_json::Value,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+) {
+    let (invocation, _credit) = capture_input(state, &InvokeBody::Json(input.clone())).unwrap();
+    let invocation = Arc::new(invocation);
+    let selection = capture_active(state, &invocation, |sources, command| {
+        sources.capture_joined_selection(command)
+    })
+    .await
+    .unwrap();
+    let result = complete_admitted(state, &invocation, selection, Some(guard)).await;
+    assert!(matches!(result, Err(error) if error == listing::STALE));
+}
+
+async fn complete_admitted(
+    state: &AppState,
+    invocation: &Arc<Invocation>,
+    selection: SelectionPreparation,
+    turn: Option<tokio::sync::OwnedMutexGuard<()>>,
+) -> Result<(NativeTextJoinedRowSelection, bool), String> {
     let original = invocation.clone();
     let (parked, turn) = tauri::async_runtime::spawn_blocking(move || {
         let permit = turn;

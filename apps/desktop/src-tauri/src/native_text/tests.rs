@@ -3960,9 +3960,9 @@ async fn reconnect_rejoin_fixture(
         "displayName": "Member", "serverName": "Joined group", "isDm": false,
         "allowSwitchboards": false,
     });
-    // These are separate negative cases, followed by one successful
-    // admission. Never retry a worker that crossed the router boundary.
-    for retire_at in [Some(0), Some(1), None] {
+    // Exercise the real reconnect first, under the original startup load.
+    // Neither refusal case retries a worker or supplies the successful reply.
+    for retire_at in [None, Some(0), Some(1)] {
         let history = work.foreground(scope.clone()).await.unwrap();
         let (queued, admitted) = oneshot::channel();
         let probe = Arc::new(ReconnectProbe {
@@ -3972,6 +3972,13 @@ async fn reconnect_rejoin_fixture(
             retire_after_parked: retire_at == Some(1),
         });
         *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
+        if retire_at == Some(1) {
+            // Exercise the already-admitted blocking cut independently of
+            // router timing. Transfer this real FIFO guard to the proof.
+            joining::check_blocking_retirement(&state, &input, history).await;
+            assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+            continue;
+        }
         let (reply, mut task) =
             unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
         tokio::select! {
@@ -3991,10 +3998,7 @@ async fn reconnect_rejoin_fixture(
             // and reacquiring between proofs would admit us too soon.
             let successor = async {
                 let guard = later.await.expect("original successor remains live");
-                assert_eq!(
-                    probe.completed.load(Ordering::SeqCst),
-                    retire_at.unwrap_or(3)
-                );
+                assert_eq!(probe.completed.load(Ordering::SeqCst), 3);
                 drop(guard);
             };
             tokio::join!(task, successor);

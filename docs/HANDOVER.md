@@ -16,7 +16,10 @@ invitation and token, and publication checks the exact membership.
 The reconnect fixtures observe the actual FIFO registration and keep a
 second waiter queued through all three proofs. Separate attempts retire
 an additional cancellation gate while queued and inside the parked check.
-The successful reconnect uses the unmodified account and row lifetimes.
+The successful reconnect goes first under startup load and uses the
+unmodified account and row lifetimes. Queued retirement uses the router.
+The blocking refusal transfers a real acquired guard directly into the
+admitted proof to isolate retirement from the pre-admission timeout.
 Governing polls release metadata before the row, including a fresh negative
 route observation and an abandoned capture.
 
@@ -50,6 +53,10 @@ In two ordinary-profile Windows runs, the waits to open the first page
 and prepare its first original totalled 259 ms and 465 ms. All four
 selections finished with 15.8 and 5.4 seconds left respectively. These
 are local timings and the hosted native gates still need to pass.
+During round two at `3b734f41`, one ordinary Windows run completed the
+deepest selection 44 ms late while another native build was running.
+The second exact preparation alone took 4.58 seconds. Passing runs on
+the same scheduler do not establish a worst-case bound under load.
 
 A queued reconciliation rechecks the action and target under the permit
 to avoid another physical read after the original writer settled the debt.
