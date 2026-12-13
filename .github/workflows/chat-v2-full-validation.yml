@@ -17,7 +17,7 @@ on:
       scope:
         description: Select a focused lane or request the complete workspace tests. Use root-final-catchup for the deferred test after the other gates pass.
         type: choice
-        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, native-scale-50-app-sync-replication-opt1, indexed-archive-predecessor, ranges-archive-predecessor, linked-rejoin-predecessor, archive-ranges]
+        options: [all, root, root-chat-gates, root-final-catchup, native, native-focused, native-lock, native-join, native-mutations, native-founder-restart, native-first-add, native-later-add, native-remove-recovery, native-membership, native-rejoin, native-governing, native-review, native-bubbles, native-default-rollback, native-scale, native-scale-liveness-3, native-scale-liveness-8, native-scale-liveness-20, native-scale-liveness-50, native-scale-20, native-scale-50, native-scale-20-opt1, native-scale-50-opt1, native-scale-50-crypto, native-scale-20-app-opt1, native-scale-50-app-opt1, native-scale-50-app-sync-replication-opt1, indexed-archive-predecessor, ranges-archive-predecessor, linked-rejoin-predecessor, archive-ranges]
         default: native-membership
       run_deferred_catchup:
         description: Include the slow case at final Chat V2 acceptance (scope all or root).
@@ -628,6 +628,13 @@ jobs:
                   ('native-linked-stage-profile', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
                   ('native-founder-outbox', 'native_text::tests::chat_bubbles::native_text_recovers_warm_and_cold_founder_outbox_with_live_receive_parked', 1),
                   ('native-nested-history', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
+              ]
+          elif scope.startswith('native-scale-liveness-'):
+              size = scope.removeprefix('native-scale-liveness-')
+              assert size in ('3', '8', '20', '50'), scope
+              cases = [
+                  (f'native-{size}-member-concurrent-sends',
+                   f'native_text::tests::chat_bubbles::scale::liveness::native_text_{size}_members_concurrent_sends', 1),
               ]
           elif scale_scope:
               cases = [
