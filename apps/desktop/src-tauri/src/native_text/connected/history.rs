@@ -89,9 +89,21 @@ struct MaintenanceDeferral {
 
 impl MaintenanceDeferral {
     fn defer(&mut self, now: u64, exact_ready: bool) -> bool {
-        if exact_ready
-            && self.turns < 3
-            && now.saturating_sub(*self.since.get_or_insert(now)) < 2 * REVIEW_POLL_MS
+        self.defer_with_limits(now, exact_ready, 3, 2 * REVIEW_POLL_MS)
+    }
+
+    // Refreshing the relay index is a second local proof, and advertises
+    // a partial page to peers who can immediately start a reverse sweep.
+    // Let a short catch-up batch land first. Charge even empty inventory
+    // ticks, and force a turn by the next rescan interval under load.
+    fn defer_catalogue(&mut self, now: u64, catching_up: bool) -> bool {
+        self.defer_with_limits(now, catching_up, 8, RESCAN_MS)
+    }
+
+    fn defer_with_limits(&mut self, now: u64, busy: bool, turns: u8, limit_ms: u64) -> bool {
+        if busy
+            && self.turns < turns
+            && now.saturating_sub(*self.since.get_or_insert(now)) < limit_ms
         {
             self.turns += 1;
             return true;
@@ -746,6 +758,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
     let mut suspended: Suspended = None;
     let mut maintenance = MaintenanceDeferral::default();
+    let mut catalogue = MaintenanceDeferral::default();
     let mut catalogue_due = 0;
     let mut peer_due = 0;
     let mut exact_turns = 0;
@@ -929,15 +942,17 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         );
         // Respect any maintenance turn already owed after a loss hint.
         // This changes neither peer ordering nor the wire pacing gate.
-        let maintenance_available = maintenance_available
-            && (!first_turn || peers.is_empty())
+        let eligible = maintenance_available && (!first_turn || peers.is_empty());
+        let exact_ready = peers
+            .iter()
+            .any(|sweep| sweep.due_turn(now, false, can_open_page) == Some(HistoryTurn::Exact));
+        // Keep review on its shorter budget. Charge the catalogue on
+        // every eligible tick, even when review itself is deferred.
+        let catalogue_available = eligible
             && (owe_maintenance_after_loss
-                || !maintenance.defer(
-                    now,
-                    peers.iter().any(|sweep| {
-                        sweep.due_turn(now, false, can_open_page) == Some(HistoryTurn::Exact)
-                    }),
-                ));
+                || !catalogue.defer_catalogue(now, exact_ready || inventory_peer.is_some()));
+        let maintenance_available =
+            eligible && (owe_maintenance_after_loss || !maintenance.defer(now, exact_ready));
         let retry_ready = loss_retry.as_ref().is_some_and(|retry| {
             retry
                 .preferred_index(
@@ -984,7 +999,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         // catalogue preparation still checks the original selected prefix.
         // It does not wait for the founder's own outbox discovery.
         if early_discovery.is_none()
-            && maintenance_available
+            && catalogue_available
             && (!candidates.is_empty() || row.needs_removed_review_catalogue_cached())
             && catalogue_due <= now
         {
@@ -3303,6 +3318,19 @@ mod tests {
             local.try_lock_owned().is_ok(),
             "the paid turn released its row"
         );
+    }
+
+    #[test]
+    fn catalogue_yields_to_a_short_batch_but_not_to_continuous_inventory() {
+        let mut catalogue = MaintenanceDeferral::default();
+        for tick in 0..8 {
+            assert!(catalogue.defer_catalogue(tick * 500, true));
+        }
+        assert!(!catalogue.defer_catalogue(4000, true));
+        assert!(catalogue.defer_catalogue(4500, true));
+        assert!(!catalogue.defer_catalogue(4500 + RESCAN_MS, true));
+        assert!(catalogue.defer_catalogue(5000 + RESCAN_MS, true));
+        assert!(!catalogue.defer_catalogue(5500 + RESCAN_MS, false));
     }
 
     #[test]

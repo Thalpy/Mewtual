@@ -10,30 +10,36 @@ capture budget before reporting registration.
 
 For an installed invitation, the parked-runtime check, registration and
 selection now share one original row turn. Each capture retains its
-existing budget and the turn ends before publication or TCP. The mounted vault has one joined runtime. Its row context
-differs from the invitation token. Registration still checks the original
+existing budget and the turn ends before publication or TCP. The mounted
+vault has one joined runtime. Its row context differs from the invitation token. Registration still checks the original
 invitation and token, and publication checks the exact membership.
 Governing polls release metadata before the row, including a fresh negative
 route observation and an abandoned capture.
 
-While verified page entries are ready, history can defer periodic catalogue
-and review work for three scheduling opportunities. At the next eligible
-opportunity after ten seconds it also stops deferring, even if fewer turns
-ran. In-flight work retains its original bounds. The scheduler keeps the
+While verified entries are ready, history can defer review for three
+eligible scheduling opportunities or ten seconds, whichever comes first.
+Relay catalogue refresh can wait for eight such opportunities or thirty
+seconds, including ticks waiting for ordinary inventory. Each limit is
+checked on the next eligible turn. This batches index updates while a peer
+is catching up and can delay when newly received entries become relayable.
+In-flight work retains its original bounds. The scheduler keeps the
 existing wire cadence, paid replay, loss-hint debt and selection checks.
 A ready peer gets an initial inventory opportunity before maintenance.
 A queued reconciliation rechecks the action and target under the permit
 to avoid another physical read after the original writer settled the debt.
 
-At `540f5d51`, the Windows fixture measured queue waits of 778 and 744 ms
+During round one, the Windows fixture measured queue waits of 778 and 744 ms
 before the parked checks. Both subsequent registration attempts exhausted
 the local budget while queuing again. With one turn the two fixtures
-reconnected on the first admitted worker. In the focused provider run,
-five settled reservations avoided a second disk read and the last required
-reply was selected 10.9 seconds before the cutoff. This is one local result,
-not a worst-case latency guarantee.
+reconnected on the first admitted worker. One provider run finished with 10.9
+seconds to spare. At `e02fa301` a repeat missed the final selection.
+The receiver kept its paid reply. Queue waits and physical writes consumed
+the recovery window while the peer also started scanning newly relayed
+items. This motivated separating relay index scheduling from review.
+The 45-second bound and the offline-founder and parked-gossip conditions
+remain unchanged.
 
-[Linux desktop CI at the same head](https://github.com/Thalpy/Mewtual/actions/runs/48950124654/job/150555090037)
+[Linux desktop CI at `0e7b63d`](https://github.com/Thalpy/Mewtual/actions/runs/48950124654/job/150555090037)
 failed first in the Voice V2 local-discovery refusal media test during the
 WebCrypto pump. The fixture then refused 40 further admissions, so this run
 did not establish a three-peer result. Both Voice cases remain release gates.
