@@ -131,6 +131,57 @@ three reader cases missed by 8615, 230 and 23265 ms respectively.
 All three converged with gossip parked and one observed attempt. In the
 last case the carried Delete was last, after the deepest reply.
 
+**M193-01 remains a performance follow-up.** In round five the Windows
+comparison used separate unoptimized test builds without debug symbols
+for base `9b436559` and head `5b69cc7b`. The base used its own production
+paths and TCP setup with the head's test-only reader cases and late
+observation added. Both builds logged outbox ordinals, provider service
+and selection times. The head additionally checks the replacement queues
+on the row before the recovery window. No concurrent build or suite ran.
+Each process had a companion loop targeting one iteration every 80 ms,
+hashing 256 KiB 80 times and writing and syncing a 256 KiB scratch file
+once per iteration. Order was base/head, head/base, base/head for zero,
+one and three readers, then base/head for a repeat of the one-reader pair.
+
+All times below are milliseconds. Each phase is the **maximum** across
+the seven own-outbox entries, so the columns cannot be summed. Queue
+runs from the start of provider capture to service in the blocking worker.
+Selection is the final physical selection following ancestry. Recovery
+ends at the last of the four required durable timestamps.
+
+| Build | Readers | Prepare | Queue | Serve | Final ancestry slice | Selection | Recovery |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Base | 0 | 2508 | 1184 | 479 | 284 | 1907 | 39087 |
+| Head | 0 | 2157 | 1172 | 237 | 186 | 15382 | 44231 |
+| Head | 1 | 1893 | 1344 | 332 | 267 | 7380 | 67091 (failed) |
+| Base | 1 | ? | ? | ? | ? | ? | TCP setup failed |
+| Base | 3 | 1483 | 411 | 258 | 164 | 9310 | 38734 |
+| Head | 3 | 1264 | 747 | 278 | 213 | 905 | 30472 |
+| Base repeat | 1 | 1357 | 431 | 205 | 177 | 433 | 23416 |
+| Head repeat | 1 | 1152 | 1696 | 206 | 165 | 475 | 22477 |
+
+Per-entry elapsed time from recovery start through durable selection,
+including discovery, scheduling, proofs, network and any intervening
+archive work, in original outbox order.
+
+| Build | Readers | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Base | 0 | 13969 | 16466 | 20773 | 24422 | 30705 | 36536 | 39087 |
+| Head | 0 | 7332 | 27657 | 33666 | 35981 | 41892 | 42917 | 44231 |
+| Head | 1 | 4316 | 10602 | 16838 | 37523 | 58432 | 62734 | 67091 |
+| Base | 3 | 9329 | 11615 | 14296 | 17227 | 19970 | 26816 | 38734 |
+| Head | 3 | 4602 | 12905 | 17472 | 23784 | 26404 | 27965 | 30472 |
+| Base repeat | 1 | 8878 | 10130 | 12197 | 16170 | 18789 | 20997 | 23416 |
+| Head repeat | 1 | 3647 | 7976 | 12670 | 15983 | 19516 | 21237 | 22477 |
+
+The slowest measured head recovery exceeded 45 seconds by 22091 ms.
+Two interleaved archive selections alone took 9051 and 14732 ms.
+All four targets converged before gossip with one observed paid attempt.
+The base missed the contended TCP capture before its first one-reader
+window. Its longest observed recovery was 39087 ms. These small samples
+show variable physical latency and cannot establish a change in typical
+performance. The largest miss across both stress methods remains 23265 ms.
+
 The separate [Linux desktop job](https://github.com/Thalpy/Mewtual/actions/runs/49155098505/job/151210780907)
 had one failure, the three-peer Voice V2 case.
 

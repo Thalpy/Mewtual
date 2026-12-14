@@ -3975,7 +3975,7 @@ async fn reconnect_rejoin_fixture(
         let id = row["server"].as_u64().unwrap();
         let next = state.next_server_instance.load(Ordering::SeqCst);
         let held = work.foreground(scope.clone()).await.unwrap();
-        let (queued, admitted) = oneshot::channel();
+        let (queued, mut admitted) = oneshot::channel();
         let probe = Arc::new(ReconnectProbe {
             owner: None,
             queued: StdMutex::new(Some(queued)),
@@ -3984,12 +3984,20 @@ async fn reconnect_rejoin_fixture(
             selection_edge: None,
         });
         *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
-        let (reply, task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+        let (mut reply, task) =
+            unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
         timeout(Duration::from_secs(4), task)
             .await
             .expect("bounded refusal");
-        admitted.await.expect("the refused worker actually queued");
-        let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+        // The worker has returned. Both signals must already exist. The
+        // probe retains the sender if a regression skips FIFO registration,
+        // so awaiting it here could hang forever while we hold the row.
+        admitted
+            .try_recv()
+            .expect("the refused worker actually queued");
+        let tauri::ipc::InvokeResponse::Err(error) =
+            reply.try_recv().expect("the refused worker replied")
+        else {
             panic!("a blocked reconnect cannot publish");
         };
         assert_eq!(error.0.as_str(), Some(JOIN_BUSY));
