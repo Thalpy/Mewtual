@@ -72,6 +72,11 @@ const FILE_READ: &str = COMMANDS[18];
 const WIKI_MANAGE: &str = COMMANDS[19];
 const FOUNDER_FAILED: &str = "Could not save the founder's address. Use the original invitation and an address your device can connect to directly.";
 
+const _: () = assert!(size_of::<Retained>() <= NativeUiInvocationBudget::metadata_bytes());
+#[expect(
+    clippy::large_enum_variant,
+    reason = "hold one reply inline through the publication check"
+)]
 enum Retained {
     Roster(#[allow(dead_code)] catcoms_app::store::NativeTextRoster),
     Wiki(catcoms_app::store::NativeWikiReply, Option<String>),
@@ -326,16 +331,14 @@ async fn perform_studio(
     if let StudioInput::Document(doc) = &input {
         let target = doc.target();
         if let Ok(mut selected) = source.member_work().studio_watch.lock() {
-            if selected.is_none()
-                || !matches!(
-                    target,
-                    catcoms_replication::studio::StudioTarget::Index { .. }
-                )
-            {
-                if *selected != Some(target) {
-                    *selected = Some(target);
-                    source.member_work().studio_wake.notify_one();
-                }
+            // Refreshing the index must not displace a watched document.
+            let index = matches!(
+                target,
+                catcoms_replication::studio::StudioTarget::Index { .. }
+            );
+            if (selected.is_none() || !index) && *selected != Some(target) {
+                *selected = Some(target);
+                source.member_work().studio_wake.notify_one();
             }
         }
     }

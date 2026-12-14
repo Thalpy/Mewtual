@@ -229,7 +229,7 @@ pub(super) async fn workspace_turn_scoped<T: WorkspaceJob>(
     lifetime: RequestCancellation,
 ) -> Result<(catcoms_app::store::NativeWikiReply, T), &'static str> {
     if source.member_work().files_retired.load(Ordering::SeqCst) {
-        return Err(listing::STALE.into());
+        return Err(listing::STALE);
     }
     let mut request = request;
     let mut delay = Duration::from_millis(25);

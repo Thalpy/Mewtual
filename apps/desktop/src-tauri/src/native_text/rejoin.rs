@@ -104,7 +104,9 @@ fn capture(state: &AppState, body: &InvokeBody) -> Result<Invocation, &'static s
         scope,
         invite: decoded,
         host,
-        _credits: credits.try_into().ok().expect("eight independent credits"),
+        _credits: credits
+            .try_into()
+            .unwrap_or_else(|_| unreachable!("eight independent credits")),
     })
 }
 
