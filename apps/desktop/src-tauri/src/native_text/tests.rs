@@ -3951,6 +3951,7 @@ async fn reconnect_rejoin_fixture(
     queue: &Queue,
     row: &serde_json::Value,
     invite: &[u8],
+    linked_review: bool,
 ) {
     let state = window.state::<AppState>();
     let work = joined_work(&state, row["server"].as_u64().unwrap()).await;
@@ -3964,7 +3965,29 @@ async fn reconnect_rejoin_fixture(
     // Exercise the real reconnect first, under the original startup load.
     // Neither refusal case retries a worker or supplies the successful reply.
     for retire_at in [None, Some(0), Some(1)] {
-        let history = work.foreground(scope.clone()).await.unwrap();
+        // Linked review replay can continuously refill the FIFO. First
+        // queue our predecessor normally, then hold only *new* arrivals
+        // until Join queues. The two direct replacement cases always run
+        // with unrestricted startup contention.
+        let mut history = Box::pin(work.foreground(scope.clone()));
+        let mut release = None;
+        let history = if linked_review && retire_at.is_none() {
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(history.as_mut().poll(cx))).await;
+            match first {
+                std::task::Poll::Ready(guard) => guard.unwrap(),
+                std::task::Poll::Pending => {
+                    let (send, wait) = tokio::sync::watch::channel(());
+                    *work.stage_history.lock().unwrap() = Some(wait);
+                    release = Some(send);
+                    let guard = history.await.unwrap();
+                    work.stage_history.lock().unwrap().take();
+                    guard
+                }
+            }
+        } else {
+            history.await.unwrap()
+        };
         let (queued, admitted) = oneshot::channel();
         let probe = Arc::new(ReconnectProbe {
             owner: retire_at.map(|_| keep_session::EntryOwner::new()),
@@ -3987,6 +4010,7 @@ async fn reconnect_rejoin_fixture(
             result = admitted => result.expect("actual FIFO registration"),
             _ = &mut task => panic!("Join finished without queuing on the installed row"),
         }
+        drop(release);
         if retire_at == Some(0) {
             probe.owner.as_ref().unwrap().retire();
             // Cancellation must wake the waiter even with history still holding the row.
@@ -4062,6 +4086,19 @@ async fn cancel_routed_selection(
     assert_eq!(probe.completed.load(Ordering::SeqCst), 3);
     drop(guard);
     assert!(reply.await.is_err(), "abandoned Join must not reply");
+
+    // A different invocation facing a backlog beyond the admission
+    // budget must return Busy without publication. Never retry its worker.
+    let held = work.try_background().expect("startup is still parked");
+    let (reply, task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+    timeout(Duration::from_secs(4), task)
+        .await
+        .expect("Join must finish even with the row held");
+    let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+        panic!("the held row cannot admit a reconnect");
+    };
+    assert_eq!(error.0.as_str(), Some(JOIN_BUSY));
+    drop(held);
     assert_eq!(
         state.next_server_instance.load(Ordering::SeqCst),
         next_instance
@@ -4208,7 +4245,7 @@ async fn select_intervening_rejoin_add(
     }
     let before = rejoin_roster_at(&window, &queue, active, "on the same row after Busy").await;
     assert_eq!(before["members"].as_array().unwrap().len(), 2);
-    reconnect_rejoin_fixture(&window, &queue, active, replacement_invite).await;
+    reconnect_rejoin_fixture(&window, &queue, active, replacement_invite, true).await;
 
     let (notice, selected_add) = oneshot::channel();
     member.once_any("chat-v2-membership", move |event| {
@@ -4423,7 +4460,7 @@ async fn check_active_rejoin(
     }
     refused(old.await.unwrap());
 
-    reconnect_rejoin_fixture(&window, &queue, active, invite).await;
+    reconnect_rejoin_fixture(&window, &queue, active, invite, linked_review).await;
     let a2_context = serde_json::json!({
         "server": active_id, "expectedContext": active["context"],
     });

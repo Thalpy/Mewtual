@@ -16,8 +16,16 @@ invitation and token, and publication checks the exact membership.
 The reconnect fixtures observe the actual FIFO registration and keep a
 second waiter queued through all three proofs. Separate attempts retire
 an additional cancellation gate while queued and inside the parked check.
-The successful reconnect goes first under startup load and uses the
-unmodified account and row lifetimes. Queued retirement uses the router.
+The successful reconnect goes first with the original account and row
+lifetimes. The same-vault and startup replacement cases run under live
+startup load. In the linked review cases continuous replay can enqueue
+more than two seconds of physical work behind the fixture's simulated
+history turn. When that turn has to queue, the fixture lets existing
+waiters drain and delays new arrivals during setup until Join queues.
+It releases those arrivals before the history guard. Join still waits
+on the actual mutex. A separate invocation against a continuously held
+row must return Busy without publishing. No routed Join is retried.
+Queued retirement uses the router.
 The blocking refusal transfers a real acquired guard directly into the
 admitted proof to isolate retirement from the pre-admission timeout.
 With the joined row installed and startup still paused, a separate routed
@@ -76,6 +84,17 @@ At `3e803fd7` the ordinary [Windows](https://github.com/Thalpy/Mewtual/actions/r
 and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49155098517/job/151210785014)
 membership jobs passed the original provider and both replacement cases.
 Those runs predate the extra competing read and detached selection checks.
+At `d5760918` both ordinary [Windows](https://github.com/Thalpy/Mewtual/actions/runs/49167971927/job/151251945759)
+and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49167971927/job/151251945324)
+jobs passed both provider cases, both direct replacement cases and the
+detached selection check. Both failed the linked intervening Add before
+the fixture staging described above. Windows also missed the profile
+writer's epoch deadline.
+One local Windows competing read run during three Rust suites missed
+the deadline. The final original arrived and passed ancestry, but its
+selection started with 1.125 seconds left. It took 4.396 seconds and
+returned Stale after teardown began. The two subsequent
+passes with 1.342 and 2.802 seconds left do not establish an upper bound.
 The separate [Linux desktop job](https://github.com/Thalpy/Mewtual/actions/runs/49155098505/job/151210780907)
 had one failure, the three-peer Voice V2 case.
 

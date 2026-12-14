@@ -134,6 +134,8 @@ pub(super) struct NativeMemberWork {
     archive_observations: StdMutex<Box<ArchiveSelectionObservations>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
+    #[cfg(test)]
+    pub(super) stage_history: StdMutex<Option<tokio::sync::watch::Receiver<()>>>,
     local: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -229,6 +231,8 @@ impl NativeMemberWork {
             archive_observations: Default::default(),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
+            #[cfg(test)]
+            stage_history: StdMutex::new(None),
             local: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -290,6 +294,19 @@ impl NativeMemberWork {
         &self,
         mut scope: RequestCancellation,
     ) -> Option<OwnedMutexGuard<()>> {
+        // The linked review fixture can stage a single history predecessor
+        // while already queued work drains. Never park a current owner or
+        // lose cancellation while waiting for the fixture to drop its sender.
+        #[cfg(test)]
+        {
+            let staging = self.stage_history.lock().unwrap().clone();
+            if let Some(mut release) = staging {
+                tokio::select! {
+                    _ = scope.cancelled() => return None,
+                    _ = release.changed() => {}
+                }
+            }
+        }
         tokio::select! {
             biased;
             _ = scope.cancelled() => None,
