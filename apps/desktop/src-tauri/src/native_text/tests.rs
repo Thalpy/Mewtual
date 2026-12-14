@@ -1819,10 +1819,10 @@ async fn command_after_busy(
 
 enum CommandCompletion<'a> {
     Worker,
+    Reply(&'a mut tokio::task::JoinSet<()>),
     // Preserve pre-cover retries, but return the very first IPC result
     // after the mint probe sees a journal-covered packet, including Busy.
     CoveredMint(&'a MembershipReplyProbe),
-    Reply(&'a mut tokio::task::JoinSet<()>),
 }
 
 async fn command_after_busy_at(
@@ -1842,13 +1842,13 @@ async fn command_after_busy_at(
         if let Some(work) = pending {
             match &mut completion {
                 CommandCompletion::Worker => work.await,
+                CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
                 CommandCompletion::CoveredMint(probe) => {
                     work.await;
                     if probe.body.lock().unwrap().is_some() {
                         return reply.await.unwrap();
                     }
                 }
-                CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
             }
         }
         match reply.await.unwrap() {
