@@ -97,7 +97,10 @@ REGISTRY_PARTITIONS = (
     ("operational-facade", "operational::facade::", (), 50),
     ("sources-joined", SOURCES + "join::", (), 11),
     ("sources-network", SOURCES + "network::", (), 25),
-    ("sources-mounted-invites", INVITES + "mounted_", (), 24),
+    # Windows completed 22 of 24 before the batch deadline. Isolate the
+    # five founder cases, including the multi-vault survivor TCP fixture.
+    ("sources-mounted-founders", INVITES + "mounted_founder_", (), 5),
+    ("sources-mounted-invites", INVITES + "mounted_", (INVITES + "mounted_founder_",), 19),
     ("sources-native-invites", INVITES + "native_runtime_invite_", (), 18),
     ("sources-other-invites", INVITES, (INVITES + "mounted_", INVITES + "native_runtime_invite_"), 5),
     ("sources-other-member", SOURCES + "member::", (INVITES,), 20),
