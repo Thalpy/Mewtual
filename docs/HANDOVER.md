@@ -95,6 +95,42 @@ the deadline. The final original arrived and passed ancestry, but its
 selection started with 1.125 seconds left. It took 4.396 seconds and
 returned Stale after teardown began. The two subsequent
 passes with 1.342 and 2.802 seconds left do not establish an upper bound.
+At `f9e7cc72` [Windows](https://github.com/Thalpy/Mewtual/actions/runs/49188078027/job/151316439967)
+and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49188078027/job/151316439893)
+passed focused native acceptance. The linked cases with staged FIFO
+ordering do not establish recovery during unrestricted replay. A separate
+live case now holds the original row until the routed worker returns Busy.
+It observes an idle turn within 30 seconds without reserving a place or
+delaying replay. A new invocation using the same invitation must succeed
+within the normal admission budget, with the same row and context. This
+runs before and after the intervening Add. A single queued fence was
+insufficient locally because replay could enqueue behind it.
+
+Round four also adds three concurrent physical readers of the same
+already-selected Delete. A deadline miss freezes the failing result,
+then observes the same selections for up to 30 seconds before teardown.
+Gossip stays parked. Even complete late recovery still fails the test.
+In a Windows stress run, a CPU and disk loop hashed 256 KiB 80 times,
+wrote and synced 256 KiB, then slept 40 ms per iteration for up to five
+minutes. Root tests and a desktop build ran concurrently. Timings below
+are milliseconds for the deepest original. Positive slack means on time.
+
+| Readers | Prepare | Provider queue | Serve | Stage | Last ancestry slice | Selection | Slack |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1541 | 1402 | 320 | 524 | 351 | 853 | -12654 |
+| 1 | 254 | 783 | 223 | 358 | 268 | 611 | -4039 |
+| 3 | 259 | 218 | 267 | 375 | 265 | 614 | 8174 |
+
+In both misses the final request started after the deadline. All four
+selectors eventually appeared with the observed paid reply still at one
+attempt. The three readers queued together and waited 249, 720 and
+1405 ms. Concurrent build load varied, so these samples do not isolate
+reader cost or establish a worst-case bound. With the extra CPU and
+disk loop stopped but both full Rust suites running, the zero, one and
+three reader cases missed by 8615, 230 and 23265 ms respectively.
+All three converged with gossip parked and one observed attempt. In the
+last case the carried Delete was last, after the deepest reply.
+
 The separate [Linux desktop job](https://github.com/Thalpy/Mewtual/actions/runs/49155098505/job/151210780907)
 had one failure, the three-peer Voice V2 case.
 
