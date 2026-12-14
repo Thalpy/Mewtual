@@ -25,7 +25,7 @@ enum Preparation {
         NativeTextJoinedRowSelection,
     ),
 }
-const STALE: &str = "The chat session changed. Refresh this chat.";
+pub(super) const STALE: &str = "The chat session changed. Refresh this chat.";
 pub(super) const BUSY: &str = "Chat history is busy. Try again.";
 // Eight maximum-size texts, even with sixfold JSON escaping, fit below this
 // cap. Another MiB of the invoice covers bounded metadata and semantic-ID

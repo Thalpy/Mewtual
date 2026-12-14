@@ -1355,14 +1355,37 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     let found = found_request(&main, 1, "History");
     run(&queue).await;
     let found = found_value(found.await.unwrap());
-    let saved = native_send_request(&main, &found, 4, "Original");
-    run(&queue).await;
-    found_value(saved.await.unwrap());
+    // Startup may own the table before dispatch. Retry only synchronous
+    // Busy on this generation. Never retry a worker past its reply fence.
+    let (saved, write) = unpolled_request(
+        &main,
+        &queue,
+        "send_message",
+        &native_send_args(&found, 4, "Original"),
+        sending::BUSY,
+    )
+    .await;
+    write.await;
+    assert_eq!(
+        found_value(saved.await.unwrap())["disposition"],
+        "saved-local"
+    );
+    let page = serde_json::json!({
+        "server": found["server"], "channel": found["channel"],
+        "expectedContext": found["context"], "start": "0", "endExclusive": null, "limit": 8,
+    });
+    let read = || unpolled_request(&main, &queue, "get_message_page", &page, history::BUSY);
+    let require_stale = |response| {
+        let tauri::ipc::InvokeResponse::Err(error) = response else {
+            panic!("the retired history page escaped");
+        };
+        assert_eq!(error.0.as_str(), Some(history::STALE));
+    };
     let state = app.state::<AppState>();
     let edge = AdmissionBarrier::new();
     *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
-    let reply = native_history_request(&main, &found, "0", None, 8);
-    let task = tokio::spawn(queue.lock().unwrap().pop().unwrap());
+    let (reply, task) = read().await;
+    let task = tokio::spawn(task);
     timeout(Duration::from_secs(60), edge.arrived.notified())
         .await
         .unwrap();
@@ -1373,15 +1396,15 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     };
     edge.release.notify_one();
     task.await.unwrap();
-    refused(reply.await.unwrap());
+    require_stale(reply.await.unwrap());
     let replacement = {
         let mut table = state.servers.lock().await;
         std::mem::replace(&mut *table, original)
     };
     let edge = AdmissionBarrier::new();
     *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
-    let reply = native_history_request(&main, &found, "0", None, 8);
-    let task = tokio::spawn(queue.lock().unwrap().pop().unwrap());
+    let (reply, task) = read().await;
+    let task = tokio::spawn(task);
     timeout(Duration::from_secs(60), edge.arrived.notified())
         .await
         .unwrap();
@@ -1393,19 +1416,19 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     .unwrap();
     edge.release.notify_one();
     task.await.unwrap();
-    refused(reply.await.unwrap());
+    require_stale(reply.await.unwrap());
     *state.native_text.text_reply_edge.lock().unwrap() = None;
     unlock_current(&app, &main, &queue).await;
-    let retry = native_history_request(&main, &found, "0", None, 8);
-    run(&queue).await;
+    let (retry, task) = read().await;
+    task.await;
     assert_eq!(
         found_value(retry.await.unwrap())["items"][0]["body"]["text"],
         "Original"
     );
     let edge = AdmissionBarrier::new();
     *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
-    let reply = native_history_request(&main, &found, "0", None, 8);
-    let task = tokio::spawn(queue.lock().unwrap().pop().unwrap());
+    let (reply, task) = read().await;
+    let task = tokio::spawn(task);
     timeout(Duration::from_secs(60), edge.arrived.notified())
         .await
         .unwrap();
@@ -1422,7 +1445,7 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     catcoms_storage::acquire_vault_session(root.path().join("vault")).unwrap();
     edge.release.notify_one();
     task.await.unwrap();
-    refused(reply.await.unwrap());
+    require_stale(reply.await.unwrap());
     drop(close);
     drop(replacement);
 }

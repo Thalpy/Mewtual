@@ -569,6 +569,7 @@ jobs:
                   ('native-history-send-during-scan', 'native_text::tests::native_text_history_send_during_a_populated_revision_scan', 1),
                   ('native-profile-publication-recovery', 'native_text::tests::chat_bubbles::native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave', 1),
                   ('native-mint-busy-replay', 'native_text::tests::native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet', 1),
+                  ('native-history-reply-retirement', 'native_text::tests::native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hold_source_across_lock', 1),
                   ('native-worker-generation', 'native_text::connected::a_waiting_worker_claim_cannot_duplicate_or_retire_a_newer_group', 1),
                   ('native-lock-admitted-write', 'native_text::tests::native_text_send_lost_observer_keeps_actual_admitted_io_ahead_of_lock_completion', 1),
                   ('native-founder-join-expiry', 'native_text::connected::founder_turn::tests::founder_inventory_and_publication_preserve_fifo_after_join_expiry', 1),
