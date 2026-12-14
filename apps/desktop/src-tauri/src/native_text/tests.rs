@@ -13,6 +13,24 @@ const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";
 type Queue = Arc<StdMutex<Vec<Task>>>;
 type Reply = oneshot::Receiver<tauri::ipc::InvokeResponse>;
 
+/// Signal only after the real permit future has registered a waiter.
+pub(super) async fn observe_queued_turn<F: Future>(
+    permit: F,
+    probe: &StdMutex<Option<oneshot::Sender<()>>>,
+) -> F::Output {
+    let mut permit = std::pin::pin!(permit);
+    std::future::poll_fn(|cx| {
+        let result = permit.as_mut().poll(cx);
+        if result.is_pending() {
+            if let Some(queued) = probe.lock().unwrap().take() {
+                let _ = queued.send(());
+            }
+        }
+        result
+    })
+    .await
+}
+
 pub(crate) struct AdmissionBarrier {
     armed: AtomicBool,
     arrived: Notify,
@@ -1060,6 +1078,122 @@ async fn native_text_history_reads_actual_saved_originals_and_keeps_first_end_ac
     assert_eq!(current["items"].as_array().unwrap().len(), 3);
 }
 
+/// The desktop serializes its own reader and writer. Exercise the stronger
+/// case at the router where another caller can contend for the same vault.
+/// Keep elapsed time diagnostic only. A slow machine must see the same
+/// selected revision and exactly one saved Create after any Busy retries.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_history_send_during_a_populated_revision_scan() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, window, queue) = app(root.path().join("vault"), None, true);
+    unlock_current(&app, &window, &queue).await;
+    let found = found_request(&window, 42, "History contention");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    for token in 1..=18 {
+        let saved = command_value_after_busy(
+            &window,
+            &queue,
+            "send_message",
+            sending::BUSY,
+            native_send_args(&found, token, "Earlier message"),
+        )
+        .await;
+        assert_eq!(saved["ordinal"], (token - 1).to_string());
+    }
+    let page = |start: &str| {
+        command_value_after_busy(
+            &window,
+            &queue,
+            "get_message_page",
+            history::BUSY,
+            serde_json::json!({
+                "server":found["server"], "channel":found["channel"],
+                "expectedContext":found["context"], "start":start, "limit":8,
+            }),
+        )
+    };
+    let first = page("0").await;
+    let target = &first["items"][0]["action"];
+    let selection = serde_json::json!({
+        "server":found["server"], "channel":found["channel"],
+        "expectedContext":found["context"], "ownAction":target, "presentation":"confirmed-copies",
+    });
+    let mut read_busy = 0;
+    let mut scans = 0;
+    // Seventeen later ordinals require multiple eight-entry scan turns.
+    // Admit the competing send only after seeing a partial result.
+    let mut scan = async || {
+        scans += 1;
+        found_value(
+            command_after_busy_at(
+                &window,
+                &queue,
+                "get_message_page",
+                history::BUSY,
+                selection.clone(),
+                CommandCompletion::Counted(&mut read_busy),
+            )
+            .await,
+        )
+    };
+    let partial = scan().await;
+    assert_eq!(partial["scanning"], true);
+    assert!(partial["item"].is_null());
+    // Pause after the second reader owns the real vault and admission permit.
+    // Starting two futures together would also pass on a serialized schedule.
+    let state = app.state::<AppState>();
+    let edge = AdmissionBarrier::new();
+    *state.native_text.history_capture_edge.lock().unwrap() = Some(edge.clone());
+    let args = native_send_args(&found, 19, "During selection");
+    let contend = async {
+        timeout(Duration::from_secs(60), edge.arrived.notified())
+            .await
+            .expect("second scan reached native capture");
+        assert_eq!(state.native_text.inflight.available_permits(), 0);
+        let start = SystemClock.monotonic_ms();
+        let attempted = invite_command(&window, "send_message", args.clone());
+        assert!(queue.lock().unwrap().is_empty(), "a second worker escaped");
+        let tauri::ipc::InvokeResponse::Err(error) = attempted.await.unwrap() else {
+            panic!("a competing send must yield to the active reader");
+        };
+        assert_eq!(error.0.as_str(), Some(sending::BUSY));
+        edge.release.notify_one();
+        start
+    };
+    let (mut selected, start) = tokio::join!(scan(), contend);
+    *state.native_text.history_capture_edge.lock().unwrap() = None;
+    let mut send_busy = 1; // the forced refusal above
+    let saved = found_value(
+        command_after_busy_at(
+            &window,
+            &queue,
+            "send_message",
+            sending::BUSY,
+            args,
+            CommandCompletion::Counted(&mut send_busy),
+        )
+        .await,
+    );
+    let elapsed = SystemClock.monotonic_ms().saturating_sub(start);
+    for _ in 2..16 {
+        if selected["scanning"] == false {
+            break;
+        }
+        assert!(selected["item"].is_null());
+        selected = scan().await;
+    }
+    assert_eq!(selected["scanning"], false);
+    assert_eq!(&selected["item"]["revision"], target);
+    assert_eq!(selected["item"]["text"], "Earlier message");
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "18");
+    let tail = page("18").await;
+    assert_eq!(tail["end_exclusive"], "19");
+    assert_eq!(tail["items"][0]["action"], saved["message_id"]);
+    eprintln!("history contention: scans={scans} read_busy={read_busy} send_busy={send_busy} send_ms={elapsed}");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_history_unrun_admission_is_bounded_and_stale_context_never_selects_another_row(
 ) {
@@ -1819,6 +1953,9 @@ async fn command_after_busy(
 
 enum CommandCompletion<'a> {
     Worker,
+    // Count only explicit IPC Busy retries. Successful partial selections
+    // are separate scan turns, even when the vault is otherwise idle.
+    Counted(&'a mut usize),
     Reply(&'a mut tokio::task::JoinSet<()>),
     // Preserve pre-cover retries, but return the very first IPC result
     // after the mint probe sees a journal-covered packet, including Busy.
@@ -1841,7 +1978,7 @@ async fn command_after_busy_at(
         let pending = queue.lock().unwrap().pop();
         if let Some(work) = pending {
             match &mut completion {
-                CommandCompletion::Worker => work.await,
+                CommandCompletion::Worker | CommandCompletion::Counted(_) => work.await,
                 CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
                 CommandCompletion::CoveredMint(probe) => {
                     work.await;
@@ -1855,11 +1992,59 @@ async fn command_after_busy_at(
             tauri::ipc::InvokeResponse::Err(error)
                 if error.0.as_str() == Some(busy) && SystemClock.monotonic_ms() < retry_until =>
             {
+                if let CommandCompletion::Counted(count) = &mut completion {
+                    **count += 1;
+                }
                 SystemClock.sleep(Duration::from_millis(25)).await;
             }
             result => return result,
         }
     }
+}
+
+// A connected worker may hold the table at router admission. Only retry a
+// synchronous Busy with no scheduled work, and never across a generation.
+// Return the very first admitted worker unpolled so the test can close the vault.
+async fn unpolled_membership_request(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    request: &serde_json::Value,
+) -> (Reply, Task) {
+    unpolled_request(window, queue, command, request, membership::BUSY).await
+}
+
+async fn unpolled_request(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    command: &str,
+    request: &serde_json::Value,
+    busy: &str,
+) -> (Reply, Task) {
+    let state = window.state::<AppState>();
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            assert_eq!(
+                state.ui_session_generation.load(Ordering::SeqCst),
+                generation
+            );
+            assert!(queue.lock().unwrap().is_empty());
+            let reply = invite_command(window, command, request.clone());
+            let pending = queue.lock().unwrap().pop();
+            if let Some(work) = pending {
+                assert!(queue.lock().unwrap().is_empty());
+                return (reply, work);
+            }
+            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+                panic!("{command} returned success before scheduling");
+            };
+            assert_eq!(error.0.as_str(), Some(busy));
+            SystemClock.sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("capture the original unpolled {command} request"))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1871,20 +2056,27 @@ async fn held_review_does_not_adopt_an_unlock_after_router_admission() {
     let found = found_request(&main, 17, "Review source");
     run(&queue).await;
     let found = found_value(found.await.unwrap());
-    let old = invite_command(
+    let (old, task) = unpolled_membership_request(
         &main,
+        &queue,
         "check_native_chat_removed_posts",
-        serde_json::json!({
+        &serde_json::json!({
             "server": found["server"], "expectedContext": found["context"],
             "expectedAdmission": "a1".repeat(32),
             "contact": "a2".repeat(catcoms_sync::V2_MEMBER_CONTACT_BYTES),
         }),
-    );
+    )
+    .await;
     // Actual router admission succeeded. Nothing in the worker has run yet.
-    let task = run(&queue);
-    let sent = native_send_request(&main, &found, 46, "Send while a device check is queued");
-    run(&queue).await;
-    found_value(sent.await.unwrap());
+    let sent = command_value_after_busy(
+        &main,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&found, 46, "Send while a device check is queued"),
+    )
+    .await;
+    assert_eq!(sent["disposition"], "saved-local");
     let state = app.state::<AppState>();
     let previous = state.ui_session_generation.load(Ordering::SeqCst);
     lock_session_outcome_inner(&state, None).await;
@@ -2108,7 +2300,6 @@ async fn native_workspace_wiki_solo_save_retry_history_and_cold_reopen() {
         .await
         .unwrap();
     drop(close);
-    drop(state);
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
@@ -2494,7 +2685,6 @@ async fn workspace_files_stream_reject_stale_origin_and_reopen_verified_content(
         .await
         .unwrap();
     drop(close);
-    drop(state);
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
@@ -2908,7 +3098,6 @@ async fn workspace_studio_editor_creates_edits_and_reopens_the_original_score() 
         .await
         .unwrap();
     drop(close);
-    drop(state);
     drop((first, window));
     let (cold, window, queue) = app(path, None, true);
     unlock_current(&cold, &window, &queue).await;
@@ -3071,28 +3260,8 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
     };
     assert_eq!(busy.0.as_str(), Some(membership::BUSY));
     drop(table);
-    let original_generation = state.ui_session_generation.load(Ordering::SeqCst);
-    let (stale, worker) = timeout(Duration::from_secs(5), async {
-        loop {
-            assert_eq!(
-                state.ui_session_generation.load(Ordering::SeqCst),
-                original_generation
-            );
-            let reply = invite_command(&main, "get_native_chat_members", request.clone());
-            let pending = queue.lock().unwrap().pop();
-            if let Some(work) = pending {
-                assert!(queue.lock().unwrap().is_empty());
-                return (reply, work);
-            }
-            let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
-                panic!("roster returned success before scheduling");
-            };
-            assert_eq!(error.0.as_str(), Some(membership::BUSY));
-            SystemClock.sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .expect("capture the original unpolled roster request");
+    let (stale, worker) =
+        unpolled_membership_request(&main, &queue, "get_native_chat_members", &request).await;
     let _close = register_vault_close(&state).await.unwrap();
     worker.await;
     let tauri::ipc::InvokeResponse::Err(stale) = stale.await.unwrap() else {
@@ -3103,7 +3272,6 @@ async fn native_text_membership_dispatch_uses_the_original_founder_row() {
         .await
         .unwrap();
     drop(_close);
-    drop(state);
     drop((other, main, app));
 
     let (reopened, window, cold_queue) = self::app(path, None, true);
@@ -3483,6 +3651,11 @@ async fn native_text_linked_review_rejoin_preserves_an_intervening_replacement_a
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_linked_review_rejoin_recovers_after_live_fifo_busy() {
+    native_text_membership_removal_reopen(MembershipAfterRemove::RejoinLinkedLive).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_routes_same_vault_rejoin_and_drains_the_original_file_loan() {
     native_text_membership_removal_reopen(MembershipAfterRemove::RejoinRouted).await;
 }
@@ -3507,6 +3680,7 @@ enum MembershipAfterRemove {
     RejoinLinked,
     RejoinLinkedStage,
     RejoinLinkedAfterAdd,
+    RejoinLinkedLive,
     RejoinLinkedPredecessor,
     RejoinRouted,
 }
@@ -3518,6 +3692,7 @@ impl MembershipAfterRemove {
             Self::RejoinLinked
                 | Self::RejoinLinkedStage
                 | Self::RejoinLinkedAfterAdd
+                | Self::RejoinLinkedLive
                 | Self::RejoinLinkedPredecessor
         )
     }
@@ -3883,10 +4058,30 @@ async fn check_routed_rejoin(
         old_port,
         founder,
         (retired, None, &invite),
-        (false, None),
+        (MembershipAfterRemove::RejoinRouted, None),
         None,
     )
     .await;
+}
+
+/// The extra retirement gate composes with the real account and row. It
+/// cannot authorize a request, and lets the fixture retire one invocation
+/// without invalidating the replacement needed by the subsequent real Join.
+pub(super) struct ReconnectProbe {
+    pub(super) owner: Option<keep_session::EntryOwner>,
+    pub(super) queued: StdMutex<Option<oneshot::Sender<()>>>,
+    completed: std::sync::atomic::AtomicUsize,
+    retire_after_parked: bool,
+    pub(super) selection_edge: Option<Arc<BlockingIoBarrier>>,
+}
+
+impl ReconnectProbe {
+    pub(super) fn completed(&self, cut: usize) {
+        assert_eq!(self.completed.fetch_add(1, Ordering::SeqCst), cut - 1);
+        if cut == 1 && self.retire_after_parked {
+            self.owner.as_ref().unwrap().retire();
+        }
+    }
 }
 
 async fn reconnect_rejoin_fixture(
@@ -3894,21 +4089,220 @@ async fn reconnect_rejoin_fixture(
     queue: &Queue,
     row: &serde_json::Value,
     invite: &[u8],
+    scenario: MembershipAfterRemove,
 ) {
-    let returned = command_value_after_busy(
-        window,
-        queue,
-        "join_server",
-        JOIN_BUSY,
-        serde_json::json!({
-            "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
-            "displayName": "Member", "serverName": "Joined group", "isDm": false,
-            "allowSwitchboards": false,
-        }),
-    )
-    .await;
-    assert_eq!(returned["server"], row["server"]);
-    assert_eq!(returned["context"], row["context"]);
+    let state = window.state::<AppState>();
+    let work = joined_work(&state, row["server"].as_u64().unwrap()).await;
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let scope = catcoms_rt::RequestCancellation::new(signal, None);
+    let input = serde_json::json!({
+        "inviteHex": hex::encode(invite), "approvedHost": "127.0.0.1",
+        "displayName": "Member", "serverName": "Joined group", "isDm": false,
+        "allowSwitchboards": false,
+    });
+    if scenario == MembershipAfterRemove::RejoinLinkedLive {
+        // Deliberately exhaust one real invocation's admission budget.
+        // Neither this row nor its linked replay workers use stage_history.
+        let id = row["server"].as_u64().unwrap();
+        let next = state.next_server_instance.load(Ordering::SeqCst);
+        let held = work.foreground(scope.clone()).await.unwrap();
+        let (queued, mut admitted) = oneshot::channel();
+        let probe = Arc::new(ReconnectProbe {
+            owner: None,
+            queued: StdMutex::new(Some(queued)),
+            completed: std::sync::atomic::AtomicUsize::new(0),
+            retire_after_parked: false,
+            selection_edge: None,
+        });
+        *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
+        let (mut reply, task) =
+            unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+        timeout(Duration::from_secs(4), task)
+            .await
+            .expect("bounded refusal");
+        // The worker has returned. Both signals must already exist. The
+        // probe retains the sender if a regression skips FIFO registration,
+        // so awaiting it here could hang forever while we hold the row.
+        admitted
+            .try_recv()
+            .expect("the refused worker actually queued");
+        let tauri::ipc::InvokeResponse::Err(error) =
+            reply.try_recv().expect("the refused worker replied")
+        else {
+            panic!("a blocked reconnect cannot publish");
+        };
+        assert_eq!(error.0.as_str(), Some(JOIN_BUSY));
+        assert_eq!(probe.completed.load(Ordering::SeqCst), 0);
+        drop(held);
+
+        // A queued fence only proves that *older* work has finished.
+        // Replay can refill the queue behind it. Observe an actual idle
+        // turn without reserving a place, then release it before routing
+        // one new invocation. New arrivals are unrestricted throughout.
+        let released = SystemClock.monotonic_ms();
+        timeout(Duration::from_secs(30), async {
+            while work.try_background().is_none() {
+                SystemClock.sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the live backlog drains");
+        eprintln!(
+            "live reconnect backlog drained after {} ms",
+            SystemClock.monotonic_ms().saturating_sub(released)
+        );
+        assert_eq!(state.next_server_instance.load(Ordering::SeqCst), next);
+        assert!(Arc::ptr_eq(&work, &joined_work(&state, id).await));
+        let (fresh, task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+        task.await;
+        let returned = found_value(fresh.await.unwrap());
+        assert_eq!(returned["server"], row["server"]);
+        assert_eq!(returned["context"], row["context"]);
+        assert!(Arc::ptr_eq(&work, &joined_work(&state, id).await));
+        return;
+    }
+    // Exercise the real reconnect first, under the original startup load.
+    // Neither refusal case retries a worker or supplies the successful reply.
+    for retire_at in [None, Some(0), Some(1)] {
+        // Linked review replay can continuously refill the FIFO. First
+        // queue our predecessor normally, then hold only *new* arrivals
+        // until Join queues. The two direct replacement cases always run
+        // with unrestricted startup contention.
+        let mut history = Box::pin(work.foreground(scope.clone()));
+        let mut release = None;
+        let history = if scenario.linked_review() && retire_at.is_none() {
+            let first =
+                std::future::poll_fn(|cx| std::task::Poll::Ready(history.as_mut().poll(cx))).await;
+            match first {
+                std::task::Poll::Ready(guard) => guard.unwrap(),
+                std::task::Poll::Pending => {
+                    let (send, wait) = tokio::sync::watch::channel(());
+                    *work.stage_history.lock().unwrap() = Some(wait);
+                    release = Some(send);
+                    let guard = history.await.unwrap();
+                    work.stage_history.lock().unwrap().take();
+                    guard
+                }
+            }
+        } else {
+            history.await.unwrap()
+        };
+        let (queued, admitted) = oneshot::channel();
+        let probe = Arc::new(ReconnectProbe {
+            owner: retire_at.map(|_| keep_session::EntryOwner::new()),
+            queued: StdMutex::new(Some(queued)),
+            completed: std::sync::atomic::AtomicUsize::new(0),
+            retire_after_parked: retire_at == Some(1),
+            selection_edge: None,
+        });
+        *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
+        if retire_at == Some(1) {
+            // Exercise the already-admitted blocking cut independently of
+            // router timing. Transfer this real FIFO guard to the proof.
+            joining::check_blocking_retirement(&state, &input, history).await;
+            assert_eq!(probe.completed.load(Ordering::SeqCst), 1);
+            continue;
+        }
+        let (reply, mut task) =
+            unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+        tokio::select! {
+            result = admitted => result.expect("actual FIFO registration"),
+            _ = &mut task => panic!("Join finished without queuing on the installed row"),
+        }
+        drop(release);
+        if retire_at == Some(0) {
+            probe.owner.as_ref().unwrap().retire();
+            // Cancellation must wake the waiter even with history still holding the row.
+            task.await;
+            drop(history);
+        } else {
+            let mut later = Box::pin(work.foreground(scope.clone()));
+            pending_once(later.as_mut()).await;
+            drop(history);
+            // Keep this FIFO position through all blocking cuts. Releasing
+            // and reacquiring between proofs would admit us too soon.
+            let successor = async {
+                let guard = later.await.expect("original successor remains live");
+                assert_eq!(probe.completed.load(Ordering::SeqCst), 3);
+                drop(guard);
+            };
+            tokio::join!(task, successor);
+        }
+        let result = reply.await.unwrap();
+        if let Some(cut) = retire_at {
+            assert_eq!(probe.completed.load(Ordering::SeqCst), cut);
+            let tauri::ipc::InvokeResponse::Err(error) = result else {
+                panic!("a retired reconnect must not publish")
+            };
+            assert_eq!(error.0.as_str(), Some(listing::STALE));
+        } else {
+            let returned = found_value(result);
+            assert_eq!(returned["server"], row["server"]);
+            assert_eq!(returned["context"], row["context"]);
+        }
+    }
+}
+
+/// The installed row is live, but its other workers have not yet started.
+/// This isolates cancellation after admission from the two-second wait
+/// for a backlogged row. Both replacement fixtures still exercise that wait.
+async fn cancel_routed_selection(
+    window: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+    id: u64,
+    input: serde_json::Value,
+) {
+    let state = window.state::<AppState>();
+    let work = joined_work(&state, id).await;
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let scope = catcoms_rt::RequestCancellation::new(signal, None);
+    // Cancel the real router future after registration while spawn_blocking
+    // owns both selection metadata and the FIFO permit. Dropping the future
+    // detaches the blocking worker. It must finish before a successor can
+    // enter, and no detached selection may publish a new row or IPC reply.
+    let (edge, release) = BlockingIoBarrier::new();
+    let probe = Arc::new(ReconnectProbe {
+        owner: None,
+        queued: StdMutex::new(None),
+        completed: std::sync::atomic::AtomicUsize::new(0),
+        retire_after_parked: false,
+        selection_edge: Some(edge.clone()),
+    });
+    *state.native_text.reconnect_probe.lock().unwrap() = Some(probe.clone());
+    let next_instance = state.next_server_instance.load(Ordering::SeqCst);
+    let (reply, mut task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+    tokio::select! {
+        _ = edge.arrived.notified() => {}
+        _ = &mut task => panic!("reconnect ended before blocking selection"),
+    }
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 2);
+    let mut successor = Box::pin(work.foreground(scope));
+    pending_once(successor.as_mut()).await;
+    drop(task);
+    pending_once(successor.as_mut()).await;
+    drop(release);
+    let guard = successor.await.expect("the original row remains live");
+    assert_eq!(probe.completed.load(Ordering::SeqCst), 3);
+    drop(guard);
+    assert!(reply.await.is_err(), "abandoned Join must not reply");
+
+    // A different invocation facing a backlog beyond the admission
+    // budget must return Busy without publication. Never retry its worker.
+    let held = work.try_background().expect("startup is still parked");
+    let (reply, task) = unpolled_request(window, queue, "join_server", &input, JOIN_BUSY).await;
+    timeout(Duration::from_secs(4), task)
+        .await
+        .expect("Join must finish even with the row held");
+    let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+        panic!("the held row cannot admit a reconnect");
+    };
+    assert_eq!(error.0.as_str(), Some(JOIN_BUSY));
+    drop(held);
+    assert_eq!(
+        state.next_server_instance.load(Ordering::SeqCst),
+        next_instance
+    );
+    assert!(Arc::ptr_eq(&work, &joined_work(&state, id).await));
 }
 
 struct InterveningRejoinAdd {
@@ -3969,6 +4363,7 @@ async fn rejoin_roster_at(
 }
 
 async fn select_intervening_rejoin_add(
+    scenario: MembershipAfterRemove,
     (member_path, newcomer_path): (&Path, PathBuf),
     (founder, founder_queue, founder_row): (
         &tauri::WebviewWindow<MockRuntime>,
@@ -4050,7 +4445,7 @@ async fn select_intervening_rejoin_add(
     }
     let before = rejoin_roster_at(&window, &queue, active, "on the same row after Busy").await;
     assert_eq!(before["members"].as_array().unwrap().len(), 2);
-    reconnect_rejoin_fixture(&window, &queue, active, replacement_invite).await;
+    reconnect_rejoin_fixture(&window, &queue, active, replacement_invite, scenario).await;
 
     let (notice, selected_add) = oneshot::channel();
     member.once_any("chat-v2-membership", move |event| {
@@ -4151,9 +4546,10 @@ async fn check_active_rejoin(
         &serde_json::Value,
     ),
     (retired, expected, invite): (&serde_json::Value, Option<u64>, &[u8]),
-    (linked_review, staged): (bool, Option<LinkedReviewStage>),
+    (scenario, staged): (MembershipAfterRemove, Option<LinkedReviewStage>),
     intervening: Option<&InterveningRejoinAdd>,
 ) {
+    let linked_review = scenario.linked_review();
     // Hold the real old port throughout the rejoin. On Windows the kernel can
     // still be retiring the closed connection when the previous vault has drained.
     let _occupied_a1 = timeout(Duration::from_secs(10), async {
@@ -4265,11 +4661,14 @@ async fn check_active_rejoin(
     }
     refused(old.await.unwrap());
 
-    reconnect_rejoin_fixture(&window, &queue, active, invite).await;
+    reconnect_rejoin_fixture(&window, &queue, active, invite, scenario).await;
     let a2_context = serde_json::json!({
         "server": active_id, "expectedContext": active["context"],
     });
     let a2_roster = rejoin_roster_at(&window, &queue, active, "on A2 after reconnect").await;
+    if let Some(addition) = intervening {
+        addition.require_roster(&a2_roster);
+    }
     assert_eq!(a2_roster["canRememberFounderRoute"], false);
     let mut a2_consent = a2_context;
     a2_consent["inviteHex"] = hex::encode(invite).into();
@@ -4284,18 +4683,26 @@ async fn check_active_rejoin(
     .await;
     refused(rejected);
 
-    let post = native_send_request(&window, active, 191, "Saved by the replacement admission");
-    run(&queue).await;
-    let post = found_value(post.await.unwrap());
+    // Reconnection and the first archive pass also use the mounted row.
+    // Only Busy permits a bounded retry with the same context and token.
+    // The retired admission above still gets exactly one refused invocation.
+    let post = command_value_after_busy(
+        &window,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(active, 191, "Saved by the replacement admission"),
+    )
+    .await;
     assert_eq!(post["disposition"], "saved-local");
-    let reply = native_send_request(
+    let reply = command_value_after_busy(
         founder,
-        founder_row,
-        192,
-        "Received by the replacement admission",
-    );
-    run(founder_queue).await;
-    let reply = found_value(reply.await.unwrap());
+        founder_queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(founder_row, 192, "Received by the replacement admission"),
+    )
+    .await;
     assert_eq!(reply["disposition"], "saved-local");
     async fn wait_for_archive(
         window: &tauri::WebviewWindow<MockRuntime>,
@@ -6015,10 +6422,14 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                             );
                             return;
                         }
-                        let intervening = if scenario == MembershipAfterRemove::RejoinLinkedAfterAdd
-                        {
+                        let intervening = if matches!(
+                            scenario,
+                            MembershipAfterRemove::RejoinLinkedAfterAdd
+                                | MembershipAfterRemove::RejoinLinkedLive
+                        ) {
                             let before = covered_prefix.as_ref().unwrap().0.registration;
                             let addition = select_intervening_rejoin_add(
+                                scenario,
                                 (&member_path, root.path().join("newcomer")),
                                 (&main, &founder_queue, &found),
                                 (expected.row.id, before, &replacement_bytes),
@@ -6047,7 +6458,7 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
                             (&main, &founder_queue, &found),
                             (&joined, Some(expected.row.id), &replacement_bytes),
                             (
-                                linked_review,
+                                scenario,
                                 review.as_mut().and_then(|prepared| prepared.staged.take()),
                             ),
                             intervening.as_ref(),
@@ -6906,6 +7317,20 @@ async fn native_text_membership_removal_reopen(scenario: MembershipAfterRemove) 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
+    check_reopened_provider(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_joined_dependency_provider_with_competing_archive_read() {
+    check_reopened_provider(1).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_joined_dependency_provider_with_three_competing_archive_reads() {
+    check_reopened_provider(3).await;
+}
+
+async fn check_reopened_provider(readers: usize) {
     use catcoms_replication::chat::ActionId;
     use tauri::Listener;
 
@@ -7055,6 +7480,20 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     timeout(Duration::from_secs(5), reopen.arrived.notified())
         .await
         .expect("the old dependency provider retired after the selected Add");
+    // Hold the actual row across replacement. A polling capture that bypasses
+    // the FIFO could reach the TCP mutex but would never queue on this turn.
+    let work = joined_work(&member_state, member_id).await;
+    let scope = keep_session::current(&member_state, member_generation).unwrap();
+    let prior = timeout(Duration::from_secs(5), work.foreground(scope))
+        .await
+        .expect("the row was released before provider replacement")
+        .unwrap();
+    let (queued, pending) = oneshot::channel();
+    *member_state
+        .native_text
+        .join_dependency_reopen_pending
+        .lock()
+        .unwrap() = Some(queued);
     let (original, _, _, _) =
         capture_joined_worker(&member_state, member_id, member_generation).await;
     let (transport, release_transport) = BlockingIoBarrier::new();
@@ -7066,6 +7505,11 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
         .await
         .expect("the original TCP transport capture mutex is held");
     reopen.release.notify_one();
+    timeout(Duration::from_secs(5), pending)
+        .await
+        .expect("the replacement queued for the original row")
+        .unwrap();
+    drop(prior);
     timeout(
         Duration::from_secs(5),
         member_state
@@ -7466,11 +7910,59 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     );
     drop(metadata);
     paid_reply.capture_busy.release.notify_one();
-    // Measure the durable selector's completion. A second disk proof must
-    // not queue ahead of recovery or be included in the selection deadline.
+    // All cases use the original deadline. Each reader takes its own
+    // turn and physically verifies a selected record. None can supply a
+    // missing original or update the selection observer.
+    let mut read_finished = false;
     let _ = timeout(
         Duration::from_millis(recovery_deadline.saturating_sub(SystemClock.monotonic_ms())),
         async {
+            if readers != 0 {
+                let _ = selected_at
+                    .wait_for(|times| times[0].is_some())
+                    .await
+                    .unwrap();
+                let read = || async {
+                    let queued = SystemClock.monotonic_ms();
+                    let guard = newcomer_work
+                        .foreground(newcomer_scope.clone())
+                        .await
+                        .unwrap();
+                    assert!(
+                        selected_at.borrow()[1].is_none(),
+                        "the deepest reply must still be outstanding"
+                    );
+                    let admitted = SystemClock.monotonic_ms();
+                    let (prepared, selection, channel, scope) =
+                        capture_joined_worker(&new_state, id, generation).await;
+                    tauri::async_runtime::spawn_blocking(move || {
+                        let _guard = guard;
+                        let reader = prepared; // Return metadata before handing off the row.
+                        assert_eq!(
+                            reader
+                                .selected_archive_target_data(&selection, channel, delete, &scope)
+                                .unwrap(),
+                            Some(action)
+                        );
+                    })
+                    .await
+                    .unwrap();
+                    eprintln!(
+                        "competing archive read queued {queued}, admitted {admitted}, finished {} ms",
+                        SystemClock.monotonic_ms()
+                    );
+                };
+                match readers {
+                    1 => read().await,
+                    3 => {
+                        // Poll all three before the first blocking read
+                        // returns, so the other readers contend for the FIFO.
+                        tokio::join!(read(), read(), read());
+                    }
+                    _ => unreachable!(),
+                }
+                read_finished = true;
+            }
             let _ = selected_at
                 .wait_for(|times| times.iter().all(Option::is_some))
                 .await
@@ -7480,6 +7972,9 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
     .await;
     let times = *selected_at.borrow();
     let progress = times.map(|time| time.is_some_and(|at| at < recovery_deadline));
+    eprintln!(
+        "provider recovery readers={readers} deadline {recovery_deadline} ms, selections {times:?}"
+    );
     if !progress.iter().all(|covered| *covered) {
         let outbox_progress: Vec<_> = own_outbox_offers
             .iter()
@@ -7495,6 +7990,19 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
             "automatic history row {:p} deadline at {recovery_deadline} ms, signed selections {times:?}, own outbox selections by ordinal {outbox_progress:?}",
             Arc::as_ptr(&newcomer_work),
         );
+        // Freeze the failure above. Observe late convergence separately
+        // before teardown can turn an in-flight selection into Stale.
+        // Gossip stays parked and even a complete late recovery fails.
+        let converged = matches!(
+            timeout(
+                Duration::from_secs(30),
+                selected_at.wait_for(|times| times.iter().all(Option::is_some))
+            )
+            .await,
+            Ok(Ok(_))
+        );
+        eprintln!("after deadline: converged={}, selections {:?}, original attempts {original_attempts}, now {}",
+            converged, *selected_at.borrow(), paid_reply.attempts.load(Ordering::SeqCst));
         parked_live.release.notify_one();
         for state in [&member_state, &new_state] {
             let _ = timeout(Duration::from_secs(15), async {
@@ -7509,6 +8017,7 @@ async fn native_text_joined_dependency_provider_reopens_after_selected_add() {
             progress[0], progress[1], progress[2], progress[3],
         );
     }
+    assert_eq!(read_finished, readers != 0);
     timeout(Duration::from_secs(10), async {
         let permit = newcomer_work
             .foreground(newcomer_scope.clone())
@@ -9105,16 +9614,18 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     };
     assert_eq!(warm_founder["name"], "Founder group");
     assert_eq!(warm_founder["display_name"], "Founder");
-    // Busy can precede dispatch or follow a covered invite save. Only
-    // retry the identical request at the same row and selected parent.
-    let code = command_value_after_busy(
+    // The founder's startup workers may hold the table at the router.
+    // Wait only for synchronous Busy and execute exactly one minted task.
+    let (minted, mint_task) = unpolled_request(
         &founder_window,
         &founder_queue,
         "mint_invite_fresh",
+        &serde_json::json!({ "server": found["server"], "expectedContext": found["context"] }),
         invite_mint::BUSY,
-        serde_json::json!({ "server": found["server"], "expectedContext": found["context"] }),
     )
     .await;
+    mint_task.await;
+    let code = found_value(minted.await.unwrap());
     let preview = preview_request(&joiner_window, code.as_str().unwrap().to_owned());
     run(&joiner_queue).await;
     let preview = found_value(preview.await.unwrap());
@@ -9176,6 +9687,13 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let id = original["server"].as_u64().unwrap();
     let generation = joiner_state.ui_session_generation.load(Ordering::SeqCst);
     if !block_delete_archive {
+        cancel_routed_selection(
+            &joiner_window,
+            &joiner_queue,
+            id,
+            join_payload("127.0.0.1", "Member"),
+        )
+        .await;
         // No workers can take these ends while startup is parked. The first
         // preparation also owns metadata. The next retains only its end.
         let (first, ..) = capture_joined_worker(&joiner_state, id, generation).await;
@@ -10069,6 +10587,57 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     )
     .await
     .expect("the cold founder has subscribed on its original mesh");
+    // Check exclusive ownership on the resumed row before reconnecting.
+    // A duplicate attachment pays for a complete physical subscription
+    // proof before checking the lane. Once traffic resumes that probe can
+    // queue behind the very requests that demonstrate a working receiver.
+    // The post-reconnect exchange below still checks the signed parent
+    // over the actual live connection, independently of this Busy result.
+    let founder_generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let source = {
+        let target = state.native_text.ui_state.original_target().unwrap();
+        let account = keep_session::current(&state, founder_generation).unwrap();
+        let mut paid = Some(state.native_text.ui_budget.prepare().unwrap());
+        let table = state.servers.lock().await;
+        let founder_id = founder_row["server"].as_u64().unwrap();
+        connected::Source::for_row(
+            founder_generation,
+            &target,
+            table.native(&founder_id).unwrap(),
+            account,
+            &mut paid,
+        )
+        .unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let permit = source
+                .member_work()
+                .foreground(source.negative())
+                .await
+                .unwrap();
+            if let Some(preparation) = source.capture(&state).await {
+                let scope = source.negative();
+                let channel = source.channel();
+                let attached = tauri::async_runtime::spawn_blocking(move || {
+                    let _permit = permit;
+                    preparation.attach_founder_dependency_provider(channel, scope)
+                })
+                .await
+                .unwrap();
+                if matches!(attached, Err(catcoms_app::store::V2MemberSaveRefusal::Busy)) {
+                    break;
+                }
+                drop(attached);
+            } else {
+                drop(permit);
+            }
+            SystemClock.sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("the resumed native founder's dependency receiver owns the original lane");
+    drop(source);
     let occupied = hold_vault_metadata(&state).await;
     let reconnect = invite_command(
         &window,
@@ -10151,51 +10720,6 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let peer = catcoms_app::store::NativeTextInvitePacketData::decode(&packet)
         .unwrap()
         .connected_peer_data();
-    let founder_generation = state.ui_session_generation.load(Ordering::SeqCst);
-    let source = {
-        let target = state.native_text.ui_state.original_target().unwrap();
-        let account = keep_session::current(&state, founder_generation).unwrap();
-        let mut paid = Some(state.native_text.ui_budget.prepare().unwrap());
-        let table = state.servers.lock().await;
-        let founder_id = founder_row["server"].as_u64().unwrap();
-        connected::Source::for_row(
-            founder_generation,
-            &target,
-            table.native(&founder_id).unwrap(),
-            account,
-            &mut paid,
-        )
-        .unwrap()
-    };
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            let permit = source
-                .member_work()
-                .foreground(source.negative())
-                .await
-                .unwrap();
-            if let Some(preparation) = source.capture(&state).await {
-                let scope = source.negative();
-                let channel = source.channel();
-                let attached = tauri::async_runtime::spawn_blocking(move || {
-                    let _permit = permit;
-                    preparation.attach_founder_dependency_provider(channel, scope)
-                })
-                .await
-                .unwrap();
-                if matches!(attached, Err(catcoms_app::store::V2MemberSaveRefusal::Busy)) {
-                    break;
-                }
-                drop(attached);
-            } else {
-                drop(permit);
-            }
-            SystemClock.sleep(Duration::from_millis(100)).await;
-        }
-    })
-    .await
-    .expect("the resumed native founder's dependency receiver owns the original lane");
-    drop(source);
     let founder_saved = action;
     let joined_generation = joined_state.ui_session_generation.load(Ordering::SeqCst);
     let joined_work = joined_work(&joined_state, id).await;

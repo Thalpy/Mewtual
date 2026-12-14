@@ -29,8 +29,27 @@ changed view uses the normal history read.
 Opening the conversation reads one page of up to eight saved originals directly
 from the authenticated outbox tail. The newest Create gets an immediate
 selected-revision read when the send queue is idle. Other rows resolve their
-current revision as they enter the viewport. Earlier and later pages use the
-fixed end of the selected window and release the read lane between requests.
+current revision as they enter the viewport. The UI yields for 16 ms before
+a first read of a missing visible body or a reader-requested page. Background
+delivery checks still start at 160 ms and retries back off as before.
+The 16 ms yield applies between UI jobs. Selecting an older Create can
+take up to 16 native requests within one job. Each scan reads up to eight
+later ordinals. A partial scan supplies no message body.
+If the composer is sealing a press or a fresh deferred Create is ready,
+the reader returns its partial result at the next completed IPC boundary,
+releases the lane, and lets the existing ordered writer effect dispatch.
+After a mutation batch the reader checks for a waiting writer before each
+target, even after a complete reply. All affected bodies and controls retire
+before the first selection. A receipt also retires its own prior selection
+immediately. The app coalesces pending own receipts by loaded Create and
+admits one at a time behind the writer, checking the current view and window.
+A Busy reply leaves the visible row for ordinary viewport backoff.
+History and own-message reads no longer restart the ordinary retry timer.
+If it expires during a read, the current request finishes before the due pass
+takes the lane. Reader occupation consumes no attempt. Actual retries keep
+the existing exponential backoff and session retirement cancels a due wake.
+Earlier and later pages use the fixed end of the selected window and release
+the read lane between requests.
 When the loaded own history contains no Create candidate, the browser searches
 backward even if received or archived messages are visible. It pauses
 progressively between pages and stops when it finds a candidate, reaches

@@ -11,6 +11,10 @@ on:
       - 'apps/desktop/src/NativeTextFounderRoute.svelte'
       - 'apps/desktop/src/native-text-*.ts'
       - 'apps/desktop/src/native-saved-chat.test.ts'
+      - 'apps/desktop/src/NativeSavedChat.svelte'
+      - 'apps/desktop/scripts/native-text-flow.mjs'
+      - 'apps/desktop/scripts/flow-check.mjs'
+      - 'apps/desktop/scripts/flow-expressions.test.mjs'
       - 'apps/desktop/src/pending-manager-fixture.test.ts'
   workflow_dispatch:
     inputs:
@@ -325,6 +329,29 @@ jobs:
           src/visual-native-text-fixture.test.ts
           src/tauri-command-security.test.ts src/studio-exit-routes.test.ts
 
+  renderer-browser:
+    name: Chat V2 mounted browser flow (mock IPC)
+    if: github.event_name == 'pull_request' || inputs.scope == 'native-join' || inputs.scope == 'native-mutations' || inputs.scope == 'native-membership'
+    runs-on: windows-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: apps/desktop
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      - run: npm ci
+      - name: Check automatic composer wake during a mounted viewport selection
+        env:
+          FLOW_SCENARIO: native-text
+        run: |
+          New-Item -ItemType Directory -Force ../../target | Out-Null
+          npm run test:flows
+
   native:
     name: Native tests (${{ matrix.os }}, ${{ inputs.scope || 'native-membership' }})
     if: github.event_name != 'workflow_dispatch' || (inputs.scope != 'root' && inputs.scope != 'root-chat-gates' && inputs.scope != 'root-final-catchup' && inputs.scope != 'indexed-archive-predecessor' && inputs.scope != 'ranges-archive-predecessor' && inputs.scope != 'linked-rejoin-predecessor' && inputs.scope != 'archive-ranges')
@@ -539,6 +566,7 @@ jobs:
               scale_executable = executables[0]
           if scope == 'native-membership':
               cases = membership + held_review + native_row_roles + [
+                  ('native-history-send-during-scan', 'native_text::tests::native_text_history_send_during_a_populated_revision_scan', 1),
                   ('native-profile-publication-recovery', 'native_text::tests::chat_bubbles::native_server_profiles_save_solo_and_relay_the_latest_after_both_authors_leave', 1),
                   ('native-mint-busy-replay', 'native_text::tests::native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet', 1),
                   ('native-founder-join-expiry', 'native_text::connected::founder_turn::tests::founder_inventory_and_publication_preserve_fifo_after_join_expiry', 1),
@@ -546,6 +574,8 @@ jobs:
                   ('native-archive-debt', 'server_table::tests::joined_archive_debt_stays_targeted_and_recovers_exactly', 1),
                   ('native-join-history-startup', 'native_text::tests::native_text_connected_join_gated_route_publishes_one_original_joined_row', 1),
                   ('native-dependency-after-add', 'native_text::tests::native_text_joined_dependency_provider_reopens_after_selected_add', 1),
+                  ('native-dependency-under-three-reads', 'native_text::tests::native_text_joined_dependency_provider_with_three_competing_archive_reads', 1),
+                  ('native-dependency-under-read', 'native_text::tests::native_text_joined_dependency_provider_with_competing_archive_read', 1),
                   ('native-idle-reopen', 'native_text::tests::native_text_connected_join_cold_idle_unlock_requires_the_existing_vault', 1),
                   ('native-eviction-notice', 'native_text::tests::native_text_membership_selected_eviction_notifies_the_original_joined_row', 1),
                   ('native-rejoin-registry', 'native_text::tests::native_text_rejoin_index_recovers_saved_invite_and_preserves_original_membership', 1),
@@ -556,6 +586,7 @@ jobs:
                   ('native-rejoin-local-ancestry', 'native_text::tests::native_text_direct_rejoin_replays_a_selected_reply_offline', 1),
                   ('native-linked-review-rejoin', 'native_text::tests::native_text_linked_review_rejoin_restores_the_exact_replacement', 1),
                   ('native-linked-review-resume', 'native_text::tests::native_text_linked_review_rejoin_recovers_the_synced_stage_on_unlock', 1),
+                  ('native-linked-review-live-busy', 'native_text::tests::native_text_linked_review_rejoin_recovers_after_live_fifo_busy', 1),
                   ('native-linked-review-later-add', 'native_text::tests::native_text_linked_review_rejoin_preserves_an_intervening_replacement_add', 1),
                   ('native-unconfirmed-delete', 'native_text::tests::native_text_unconfirmed_delete_invalidates_the_visible_founder_message', 1),
                   ('native-recovered-add', 'native_text::tests::native_text_recovered_founder_admits_a_fresh_join_after_selected_remove', 1),
@@ -674,7 +705,7 @@ jobs:
                   command = base_command + [pattern, '--', '--test-threads=1']
                   if scope in ('native-founder-restart', 'native-first-add', 'native-later-add', 'native-remove-recovery', 'native-membership', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
                       command.append('--exact')
-                  if scope in ('native-first-add', 'native-later-add', 'native-remove-recovery', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
+                  if name == 'native-history-send-during-scan' or scope in ('native-first-add', 'native-later-add', 'native-remove-recovery', 'native-rejoin', 'native-governing', 'native-review', 'native-bubbles'):
                       command.append('--nocapture')
                   cwd = Path.cwd()
               if scale_runner is not None:

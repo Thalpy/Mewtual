@@ -75,7 +75,6 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     let nativeReviewGeneration = null, nativeChatDebug = false, nativeChatDiagnostic = "", nativeSettingsContext = null, nativeFailedDirection = "latest";
     let nativePages = [], nativeHistoryCalls = [];
     const nativeOwnSelections = new Map(), nativeOwnReceiptReads = new Map();
-    let nativeOwnReceiptPump = null;
     let nativeOwnMessages = {}, nativeOwnLoading = false, nativeOwnPages = [], nativeOwnCalls = [];
     let nativeReceived = [], nativeReceivedScope = null, nativeReceivedRevision = 0;
     const nativeReceivedReads = new Map();

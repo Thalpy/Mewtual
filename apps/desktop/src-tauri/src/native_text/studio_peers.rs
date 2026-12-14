@@ -166,8 +166,15 @@ pub(super) async fn scan_founder<R: tauri::Runtime>(
     scan(app, &state, source, None).await;
 }
 
+const _: () =
+    assert!(size_of::<InboundStage>() <= super::NativeUiInvocationBudget::metadata_bytes());
+
 /// Transport admission and submission are affine. Keep the actual waiter in
 /// the stage until its authenticated row has completed every fallible check.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the bounded request inline across local retries"
+)]
 enum InboundStage {
     Open(Option<catcoms_net::NativeChatMemberDependencyIncoming>),
     Seal(Option<NativeStudioInbound>, NativeStudioAnswer),
@@ -360,11 +367,18 @@ struct ObjectResume {
     seed: Option<[u8; 32]>,
     head: [u8; 32],
 }
+struct QuietPull {
+    target: StudioTarget,
+    doc_id: u128,
+    fingerprint: [u8; 32],
+    until: u64,
+}
+
 /// Each holder remembers only its index and most recent object. An authenticated
 /// empty response briefly yields inbound capacity to peers that still need data.
 /// Changed local heads or a new peer can request immediately.
 #[derive(Default)]
-struct QuietPulls([Option<(StudioTarget, u128, [u8; 32], u64)>; 2]);
+struct QuietPulls([Option<QuietPull>; 2]);
 
 impl QuietPulls {
     const INTERVAL_MS: u64 = 15_000;
@@ -387,23 +401,25 @@ impl QuietPulls {
 
     fn waiting(&self, pass: &PendingPull, now: u64) -> bool {
         pass.fresh
-            && self.0[Self::slot(&pass.query)].is_some_and(|(target, doc, heads, until)| {
-                now < until
-                    && target == pass.query.target
-                    && doc == pass.query.doc_id
-                    && heads == Self::fingerprint(&pass.query)
-            })
+            && self.0[Self::slot(&pass.query)]
+                .as_ref()
+                .is_some_and(|last| {
+                    now < last.until
+                        && last.target == pass.query.target
+                        && last.doc_id == pass.query.doc_id
+                        && last.fingerprint == Self::fingerprint(&pass.query)
+                })
     }
 
     fn remember(&mut self, pass: &PendingPull, now: u64) {
         if pass.fresh {
             let query = &pass.query;
-            self.0[Self::slot(query)] = Some((
-                query.target,
-                query.doc_id,
-                Self::fingerprint(query),
-                now.saturating_add(Self::INTERVAL_MS),
-            ));
+            self.0[Self::slot(query)] = Some(QuietPull {
+                target: query.target,
+                doc_id: query.doc_id,
+                fingerprint: Self::fingerprint(query),
+                until: now.saturating_add(Self::INTERVAL_MS),
+            });
         }
     }
 }

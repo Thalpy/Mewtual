@@ -27,6 +27,7 @@ import { chatAdminLedgerFlowExpression } from "./chat-admin-ledger-flow.mjs";
 import { nativeTextFlowExpression } from "./native-text-flow.mjs";
 import { nativeTextRemountFlowExpression } from "./native-text-remount-flow.mjs";
 import { scoreFlowExpression } from "./score-flow.mjs";
+import { checkStudioCanvas } from "./studio-canvas-flow.mjs";
 
 const PORT = Number(process.env.FLOW_PORT ?? 5177);
 const URL_UNDER_TEST = `http://localhost:${PORT}/?fixture=chat`;
@@ -667,7 +668,7 @@ try {
   // A private debugger endpoint plus our exact navigation prevents touching an existing app.
   // The native scenario opens its own fixture URL below. Starting the legacy
   // app only to interrupt its first load races the cold Svelte transform.
-  if (!["native-text", "native-text-departed", "native-invite", "workspace-parity", "native-settings", "native-studio", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
+  if (!["native-text", "native-text-departed", "native-invite", "workspace-parity", "native-settings", "native-studio", "studio-canvas", "native-files", "native-wiki", "native-events", "native-announcements"].includes(process.env.FLOW_SCENARIO)) await cdp.navigate(URL_UNDER_TEST);
 
   if (process.env.FLOW_SCENARIO === "workspace-parity") {
     // Run one contract on both actual renderers. A painted or selected tab
@@ -996,6 +997,8 @@ try {
       personal: "Your profile", who: "Captain Rowan", savedPersonal: "Captain Rowan", overview: "Overview",
       savedServer: "Pocket Lantern", override: "off", coldLabel: "Pocket Lantern", coldOverride: "off", reads: 2, chimes: 3,
     });
+  } else if (process.env.FLOW_SCENARIO === "studio-canvas") {
+    await checkStudioCanvas(cdp, URL_UNDER_TEST + "&nativeText=1");
   } else if (process.env.FLOW_SCENARIO === "native-studio") {
     await cdp.send("Emulation.setDeviceMetricsOverride",{width:900,height:640,deviceScaleFactor:1,mobile:false});
     await cdp.navigate(URL_UNDER_TEST + "&nativeText=1");

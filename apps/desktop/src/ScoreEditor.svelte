@@ -43,11 +43,11 @@
   import {
     PAD_CODES, PAD_NAMES, SCORE_ALTERNATIVE_PAGE, SCORE_DEFAULT_HOLD, SCORE_DEFAULT_INTERVAL, SCORE_DIAGNOSTIC_PAGE, SCORE_INTERVALS, SCORE_ISSUE_LABELS, SCORE_PAGE_STEPS,
     SCORE_ROOTS, SCORE_ROW_BASE_NOTE, SCORE_SCALE_KINDS, SCORE_SNAPS, SCORE_STEPS_PER_BEAT, SCORE_WIDE_CARD_PX, SCORE_WIDE_PAGE_STEPS,
-    scoreApplyLocal, scoreAttention, scoreBarBeat, scoreCellOperation, scoreClearSelection, scoreDiagnosticOperation, scoreDuplicateSelection, scoreDurationMs,
+    prepareScoreMove, scoreApplyLocal, scoreAttention, scoreBarBeat, scoreCellOperation, scoreClearSelection, scoreDiagnosticOperation, scoreDuplicateSelection, scoreDurationMs,
     scoreHeaderOperation, scoreHolds, scoreInverse, scoreLastSoundingStep, scoreMoveOperations, scoreMoveSelection, scoreNotesAt, scoreOccupiedSteps, scoreOnsetAt,
     scoreOnsetsIn, scoreOverlappingNotes, scorePadForRow,
     scorePatchOrder, scorePatchUsage, scorePitch, scorePlayheadStep, scoreRepeatBar, scoreReplay, scoreRowIsBlack, scoreScaleRows, scoreSlotDiagnostic, scoreSnapStart,
-    scoreTapTempo, scoreTimeLabel, scoreExtent, scoreFreeRun,
+    scoreTapTempo, scoreTimeLabel, scoreExtent, scoreFreeRuns,
     SCORE_VISIBILITY_NEXT, scoreGestureId, scoreGhostCells, scoreHeaderOthers, scoreIssuesAt, scoreLayerOf, scoreOpLayers, scoreOpSeveralValues, scoreSurface, scoreSurfaceOps, scoreVisibilityOf,
     type ScoreDiagnostic, type ScoreGhostCell, type ScoreHold, type ScoreScaleKind, type ScoreSurface, type ScoreVisibility,
   } from "./score-editor.ts";
@@ -180,14 +180,13 @@
     | { kind: "place"; pointerId: number; row: number; start: number; end: number; min: number; origin: number; patch: string; moved: boolean }
     | { kind: "resize"; pointerId: number; onset: string; row: number; from: number; end: number; original: number; patch: string }
     // A note (or pad hit) carried by its body: `offset` is how far into the note the press was, so
-    // the note keeps its position under the pointer; `to` is the candidate onset and `fits`
-    // whether that destination is free of every other note along the hold. `keys` is every onset
+    // the note keeps its position under the pointer. `to` is the candidate onset. `keys` is every onset
     // carried (the picked phrase when the pressed note is part of it, else just this one) and
     // `delta` the offset the phrase has been carried by.
     // `bound` is every carried note as pointer-down saw it: its cell, the document note behind that
     // cell and its value. The grid keeps notes by cell, so a remote edit during the drag could
     // otherwise put another note (another sound's, or a changed value) under a carried cell.
-    | { kind: "move"; pointerId: number; onset: string; cell: ScoreCell; len: number; offset: number; to: { step: number; row: number }; fits: boolean; reason: string; moved: boolean; keys: string[]; bound: { cell: string; key: string; bytes: string }[]; delta: { step: number; row: number } }
+    | { kind: "move"; pointerId: number; onset: string; len: number; offset: number; to: { step: number; row: number }; moved: boolean; keys: string[]; bound: { cell: string; key: string; bytes: string; step: number; row: number; len: number }[]; delta: { step: number; row: number } }
     // Shift+drag: a rectangle whose onsets become the phrase on release.
     | { kind: "marquee"; pointerId: number; from: { step: number; row: number }; to: { step: number; row: number }; moved: boolean };
   let drag = $state<Drag | null>(null);
@@ -271,6 +270,7 @@
   const columns = $derived(Array.from({ length: Math.max(0, Math.min(size, extent - currentPage * size)) }, (_, i) => currentPage * size + i));
   const rows = Array.from({ length: SCORE_ROWS }, (_, i) => SCORE_ROWS - 1 - i);
   const holds = $derived<Map<string, ScoreHold>>(model ? scoreHolds(model, columns) : new Map());
+  const freeRun = $derived(model ? scoreFreeRuns(model) : null);
   const ghostCells = $derived<Map<string, ScoreGhostCell>>(view ? scoreGhostCells(view.ghosts, columns) : new Map());
   const usage = $derived<Map<string, number>>(allNotes ? scorePatchUsage(allNotes) : new Map());
   const patchPending = $derived(!!patch && !order.includes(patch));
@@ -338,6 +338,34 @@
     for (let s = fit.start; s < fit.start + fit.len; s++) result.add(`${s}:${row}`);
     return result;
   });
+  // Pickup dims the original holds immediately, even before the first move.
+  // Only the destination fields change in dragMove. A new projected model
+  // rechecks the bound document notes and rebuilds stationary occupancy
+  // even when a collaborator edits the score under a motionless pointer.
+  const lifted = $derived(drag?.kind === "move" ? new Set(drag.keys) : null);
+  const checkMove = $derived.by(() => {
+    if (drag?.kind !== "move" || !model) return null;
+    if (!boundStill(drag.bound)) return () => "the phrase changed while you were moving it";
+    try { return prepareScoreMove(model, drag.keys).problem; }
+    catch (cause) { const reason = message(cause); return () => reason; }
+  });
+  // Project the original shape even when the drop is invalid. Include holds
+  // that start off-page and clip at the visible page edges.
+  const movePreview = $derived.by(() => {
+    if (drag?.kind !== "move" || !drag.moved || !checkMove || !columns.length) return null;
+    const landing = new Set<string>();
+    let problem = checkMove(drag.delta.step, drag.delta.row);
+    for (const { step, row, len } of drag.bound) {
+      const start = step + drag.delta.step, pitch = row + drag.delta.row;
+      if (pitch < 0 || pitch >= SCORE_ROWS) continue;
+      if (folded.has(pitch)) problem = "that row is folded away by the scale view";
+      const end = start + len;
+      for (let s = Math.max(start, columns[0]); s < end && s <= columns[columns.length - 1]; s++) {
+        landing.add(`${s}:${pitch}`);
+      }
+    }
+    return { landing, problem };
+  });
   // Follow the playhead across pages while the document plays.
   $effect(() => {
     const ph = playhead, s = size;
@@ -369,10 +397,10 @@
    * end or folded away. The hover preview and the write share this, so they cannot disagree.
    */
   function fitPlacement(step: number, row: number): { start: number; len: number } | null {
-    if (!model || !placeable || step >= model.steps || folded.has(row) || scoreOnsetAt(model, step, row)) return null;
+    if (!model || !freeRun || !placeable || step >= model.steps || folded.has(row)) return null;
     const snapped = scoreSnapStart(step, snap, model.steps);
-    const start = snapped < step && scoreFreeRun(model, snapped, row, step - snapped + 1) === step - snapped + 1 ? snapped : step;
-    const len = scoreFreeRun(model, start, row, hold);
+    const start = snapped < step && freeRun(snapped, row, step - snapped + 1) === step - snapped + 1 ? snapped : step;
+    const len = freeRun(start, row, hold);
     return len > 0 ? { start, len } : null;
   }
   function valueLabel(value: unknown): string {
@@ -431,8 +459,8 @@
     if (held) return `${base}: ${nameOf(held.p)} continues${held.others.length ? ` (${held.others.length} more here)` : ""}`;
     return `${base}: empty`;
   }
-  function cellTitle(step: number, row: number, label: string): string {
-    const key = `${step}:${row}`, issues = issuesOf(key), slot = slotOf(key), held = holds.get(key);
+  function cellTitle(key: string, label: string, slot: ReturnType<typeof slotOf>): string {
+    const issues = issuesOf(key), held = holds.get(key);
     const flags = issues ? (Object.entries(issues) as [keyof typeof SCORE_ISSUE_LABELS, boolean][]).filter(([, v]) => v).map(([k]) => SCORE_ISSUE_LABELS[k]) : [];
     const parts = [label];
     if (held?.others.length) parts.push(`also ${held.others.map((k) => `${nameOf(model!.cells[k].k === "n" ? (model!.cells[k] as { p: string }).p : "")} from ${stepLabel(Number(k.split(":")[0]))}`).join(", ")}`);
@@ -442,8 +470,8 @@
     if (slot.author && model?.cells[key]) parts.push(`by ${who(slot.author)}`);
     return [...parts, ...flags].join(" · ");
   }
-  function cellClass(step: number, row: number): string {
-    const key = `${step}:${row}`, cell = model?.cells[key], held = holds.get(key), issues = issuesOf(key), slot = slotOf(key);
+  function cellClass(step: number, row: number, slot: ReturnType<typeof slotOf>): string {
+    const key = `${step}:${row}`, cell = model?.cells[key], held = holds.get(key), issues = issuesOf(key);
     const ghost = !cell && !held ? ghostCells.get(key) : undefined;
     const classes: string[] = [];
     if ((step + 1) % stepsPerBar === 0) classes.push("bar"); else if ((step + 1) % SCORE_STEPS_PER_BEAT === 0) classes.push("beat");
@@ -465,24 +493,20 @@
     if (slot.gone && !cell && !held && !ghost) classes.push("gone");
     if (folded.has(row)) classes.push("fold");
     if (mode === "drum" && scorePadForRow(row) !== null) classes.push("lane");
+    return classes.join(" ");
+  }
+  // Selection, drag and playback change independently of note diagnostics.
+  // Keep those reads out of the per-cell slot and conflict calculation.
+  function gestureClass(step: number, row: number, key: string, held: ScoreHold | undefined): string {
+    const classes: string[] = [];
     if (selected === key || (selected !== null && held?.onset === selected)) classes.push("sel");
     if (phrase && (groupSet.has(key) || (held !== undefined && groupSet.has(held.onset)))) classes.push("sel", "grp");
     if (drag?.kind === "move") {
-      if (drag.moved) {
-        // Every carried note previews at its own destination; the pressed one is `to`, the rest
-        // follow by the same offset.
-        for (const carried of drag.keys) {
-          const [cs, cr] = carried.split(":").map(Number), c = model?.cells[carried];
-          const len = c?.k === "n" ? (c.len ?? 1) : 1, ds = cs + drag.delta.step, dr = cr + drag.delta.row;
-          if (row === dr && step >= ds && step < ds + len) { classes.push(drag.fits ? "drag" : "drag bad"); break; }
-        }
-        if (drag.keys.includes(key) || (held !== undefined && drag.keys.includes(held.onset))) classes.push("lifting");
-      }
+      if (lifted?.has(key) || (held && lifted?.has(held.onset))) classes.push("lifting");
+      if (movePreview?.landing.has(key)) classes.push(movePreview.problem ? "drag bad" : "drag");
     } else if (drag?.kind === "marquee") {
       if (drag.moved && step >= Math.min(drag.from.step, drag.to.step) && step <= Math.max(drag.from.step, drag.to.step) && row >= Math.min(drag.from.row, drag.to.row) && row <= Math.max(drag.from.row, drag.to.row)) classes.push("mq");
     } else if (drag && drag.row === row && step >= (drag.kind === "place" ? drag.start : drag.from) && step <= drag.end) classes.push("drag");
-    if (target.has(key)) classes.push("target");
-    if (step === playhead) classes.push("ph");
     return classes.join(" ");
   }
   function cellStyle(step: number, row: number): string {
@@ -877,8 +901,11 @@
       const onsetStep = Number(onset.split(":")[0]);
       // Pressing a note of the phrase carries the whole phrase; any other note travels alone.
       const keys = phrase && picked.has(onset) ? group : [onset];
-      const bound = keys.map((k) => ({ cell: k, key: realKey(k), bytes: canonicalJson(model!.cells[k]) }));
-      drag = { kind: "move", pointerId: event.pointerId, onset, cell: carried, len: carried.k === "n" ? (carried.len ?? 1) : 1, offset: step - onsetStep, to: { step: onsetStep, row }, fits: true, reason: "", moved: false, keys, bound, delta: { step: 0, row: 0 } };
+      const bound = keys.map((k) => {
+        const [step, row] = k.split(":").map(Number), note = model!.cells[k];
+        return { cell: k, key: realKey(k), bytes: canonicalJson(note), step, row, len: note.k === "n" ? note.len ?? 1 : 1 };
+      });
+      drag = { kind: "move", pointerId: event.pointerId, onset, len: carried.k === "n" ? (carried.len ?? 1) : 1, offset: step - onsetStep, to: { step: onsetStep, row }, moved: false, keys, bound, delta: { step: 0, row: 0 } };
       return;
     }
     if (mode !== "note" || !selectedPatch || !placeable) return;
@@ -905,18 +932,10 @@
       const step = Math.max(0, Math.min(model.steps - drag.len, s - drag.offset));
       if (drag.moved && step === drag.to.step && r === drag.to.row) return;
       const [onsetStep, onsetRow] = drag.onset.split(":").map(Number);
-      const delta = { step: step - onsetStep, row: r - onsetRow };
-      // The preview asks the same question the release will: the very helper that builds the
-      // write decides, so a phrase that overlaps itself or a note whose sound is gone shows red
-      // here instead of being refused on release. Folded rows are the view's own rule.
-      const carried = drag.keys.filter((k) => model!.cells[k]);
-      let fits = carried.length === drag.keys.length && boundStill(drag.bound), reason = fits ? "" : "the phrase changed while you were moving it";
-      if (fits && carried.some((k) => folded.has(Number(k.split(":")[1]) + delta.row))) { fits = false; reason = "that row is folded away by the scale view"; }
-      if (fits) {
-        try { if (carried.length > 1) scoreMoveSelection(model, carried, delta.step, delta.row); else scoreMoveOperations(model, drag.onset, { step, row: r }); }
-        catch (cause) { fits = false; reason = message(cause); }
-      }
-      drag = { ...drag, to: { step, row: r }, delta, fits, reason, moved: true };
+      // Preserve the gesture identity so lifted and checkMove stay cached.
+      drag.to = { step, row: r };
+      drag.delta = { step: step - onsetStep, row: r - onsetRow };
+      drag.moved = true;
       return;
     }
     if (r !== drag.row) return; // a hold runs along one pitch
@@ -950,6 +969,7 @@
   function dragEnd(event: PointerEvent) {
     if (!drag || event.pointerId !== drag.pointerId) return;
     const gesture = drag;
+    const problem = gesture.kind === "move" ? movePreview?.problem : null;
     drag = null;
     if (!model || blocked) return;
     dragged = true;
@@ -969,7 +989,7 @@
       // note must still be the same document note with the same value, or nothing moves (review of
       // e7250d48, MEDIUM 1: a collaborator's note that replaced a carried one used to move instead).
       if (!boundStill(gesture.bound)) { onnotice(gesture.keys.length > 1 ? "the phrase changed while you were moving it" : "that note changed while you were moving it", "info"); return; }
-      if (!gesture.fits) { onnotice(gesture.reason || "that cannot land there", "info"); return; }
+      if (problem) { onnotice(problem, "info"); return; }
       // Exactly the notes the press picked up move, never whatever the phrase is now.
       if (gesture.keys.length > 1) moveGroup(gesture.delta.step, gesture.delta.row, gesture.keys);
       else moveOnset(gesture.onset, gesture.to);
@@ -1398,9 +1418,14 @@
               {@const cell = model.cells[key]}
               {@const held = holds.get(key)}
               {@const label = cellLabel(step, row)}
-              <button type="button" class="sc-cell {cellClass(step, row)}" class:blk={scoreRowIsBlack(row)} class:off={cellOff(step, row)} data-score-cell={key} data-k={cell?.k === "d" ? PAD_CODES[cell.pad] : undefined}
-                style={cellStyle(step, row)} aria-label={label} title={cellTitle(step, row, label)} tabindex={key === tabbable ? 0 : -1}
-                disabled={blocked} aria-disabled={cellOff(step, row)}
+              {@const cellSlot = slotOf(key)}
+              {@const base = cellClass(step, row, cellSlot)}
+              {@const gesture = gestureClass(step, row, key, held)}
+              {@const off = cellOff(step, row)}
+              <button type="button" class="sc-cell {base} {gesture}" class:blk={scoreRowIsBlack(row)} class:off={off}
+                class:target={target.has(key)} class:ph={step === playhead} data-score-cell={key} data-k={cell?.k === "d" ? PAD_CODES[cell.pad] : undefined}
+                style={cellStyle(step, row)} aria-label={label} title={cellTitle(key, label, cellSlot)} tabindex={key === tabbable ? 0 : -1}
+                disabled={blocked} aria-disabled={off}
                 onclick={(e) => clickCell(e, step, row)} oncontextmenu={(e) => contextCell(e, step, row)} onpointerdown={(e) => pointerDownCell(e, step, row)} onfocus={() => focusCell(key)}></button>
             {/each}
           {/each}

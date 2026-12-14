@@ -286,8 +286,22 @@ test("own message reads bind the Create and keep partial and retired plaintext o
   }, target, item.action, () => true);
   assert.equal(calls, 16);
   assert.deepEqual(scanning, { scanning: true, item: null });
+  let pausedCalls = 0;
+  const pause = await readNativeOwnMessage(async () => {
+    pausedCalls++;
+    return { ...selected, scanning: true, item: null };
+  }, target, item.action, () => true, () => true);
+  assert.equal(pausedCalls, 1, "a waiting writer gets the turn after the first partial IPC");
+  assert.deepEqual(pause, { scanning: true, item: null });
+  assert.deepEqual(await readNativeOwnMessage(async () => selected, target, item.action, () => true, () => true),
+    decodeNativeOwnMessage(selected, item.action), "a completed selection is still returned");
   let current = true;
   assert.equal(await readNativeOwnMessage(async () => { current = false; return selected; }, target, item.action, () => current), null);
+  current = true;
+  assert.equal(await readNativeOwnMessage(async () => {
+    current = false;
+    return { ...selected, scanning: true, item: null };
+  }, target, item.action, () => current, () => true), null, "retirement wins over a writer yield");
 });
 
 test("a verified extension preserves a complete tail across filtered pages and checks every Create receipt", async () => {

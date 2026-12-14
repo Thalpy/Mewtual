@@ -134,6 +134,8 @@ pub(super) struct NativeMemberWork {
     archive_observations: StdMutex<Box<ArchiveSelectionObservations>>,
     pub(super) received: StdMutex<Option<Box<NativeTextJoinedMemberLedger>>>,
     archive_changes: StdMutex<ArchiveChanges>,
+    #[cfg(test)]
+    pub(super) stage_history: StdMutex<Option<tokio::sync::watch::Receiver<()>>>,
     local: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -229,6 +231,8 @@ impl NativeMemberWork {
             archive_observations: Default::default(),
             received: StdMutex::new(None),
             archive_changes: StdMutex::new(ArchiveChanges::default()),
+            #[cfg(test)]
+            stage_history: StdMutex::new(None),
             local: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
@@ -290,6 +294,19 @@ impl NativeMemberWork {
         &self,
         mut scope: RequestCancellation,
     ) -> Option<OwnedMutexGuard<()>> {
+        // The linked review fixture can stage a single history predecessor
+        // while already queued work drains. Never park a current owner or
+        // lose cancellation while waiting for the fixture to drop its sender.
+        #[cfg(test)]
+        {
+            let staging = self.stage_history.lock().unwrap().clone();
+            if let Some(mut release) = staging {
+                tokio::select! {
+                    _ = scope.cancelled() => return None,
+                    _ = release.changed() => {}
+                }
+            }
+        }
         tokio::select! {
             biased;
             _ = scope.cancelled() => None,
@@ -348,6 +365,16 @@ impl NativeMemberWork {
             .map_or([None; MAX_UNSETTLED_ARCHIVE_CHANGES], |changes| {
                 changes.unsettled
             })
+    }
+
+    /// Called under the original row permit after a queued read. A slot
+    /// may have been reused since the timer sampled it. The action and
+    /// target together identify the debt, irrespective of UI invalidation.
+    pub(super) fn archive_change_pending(&self, attempted: ArchiveChange) -> bool {
+        self.pending_archive_changes()
+            .into_iter()
+            .flatten()
+            .any(|entry| entry.action == attempted.action && entry.target == attempted.target)
     }
 
     /// Retire only the exact outstanding entry. A confirmed absence is safe
@@ -948,10 +975,15 @@ mod tests {
         );
         assert_eq!(work.reconcile_archive_change(create, Some(target)), None);
         assert_eq!(work.reserve_archive_change(other, other), Some(true));
+        // The queued observation predates both settlement and slot reuse.
+        assert!(!work.archive_change_pending(create));
+        assert!(work.archive_change_pending(mutation));
         let [Some(unselected), ..] = work.pending_archive_changes() else {
             panic!("the freed slot must accept a new attempt");
         };
+        assert!(work.archive_change_pending(unselected));
         assert_eq!(work.reconcile_archive_change(unselected, None), Some(other));
+        assert!(!work.archive_change_pending(unselected));
         assert_eq!(
             work.reconcile_archive_change(mutation, None),
             Some(mutation.target)

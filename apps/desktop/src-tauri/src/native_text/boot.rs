@@ -25,6 +25,13 @@ pub(super) enum Bootstrap {
     Failed,
 }
 
+// Only one ready bundle exists in the startup plan. Keep its size bounded
+// without allocating a second container on every ordinary vault open.
+const _: () = assert!(size_of::<StartupReady>() <= NativeUiInvocationBudget::metadata_bytes());
+#[expect(
+    clippy::large_enum_variant,
+    reason = "the active vault is the common startup path"
+)]
 pub(super) enum StartupReady {
     Active(super::sources::ReadyBundle),
     Retired(super::sources::ReadyRetired),
@@ -207,8 +214,7 @@ impl Bootstrap {
                                         sources,
                                         selection,
                                         authentication,
-                                        &name,
-                                        &display,
+                                        (&name, &display),
                                         &row.budget,
                                         row.instance,
                                     )

@@ -741,7 +741,15 @@ async fn attach_joined_dependency_provider(
     let mut backoff = Duration::from_millis(100);
     loop {
         let mut delay = Duration::from_millis(25);
-        let mut turn = phase.acquire(source.member_work(), scope.clone()).await?;
+        let turn = phase.acquire(source.member_work(), scope.clone());
+        // Startup never queues. The replacement fixture observes the real
+        // FIFO wait before it contends the physical attachment.
+        #[cfg(test)]
+        let turn = super::tests::observe_queued_turn(
+            turn,
+            &state.native_text.join_dependency_reopen_pending,
+        );
+        let mut turn = turn.await?;
         match source.try_capture_joined(state).await {
             Ok((original, row)) => {
                 if original.is_capture_busy_cached() {
@@ -860,6 +868,7 @@ async fn start_dependencies<R: tauri::Runtime>(
             Err(_) => None,
         };
         drop(starting);
+        let (first_history, startup) = tokio::sync::oneshot::channel();
         let mut scope = source.negative();
         tokio::select! {
             biased;
@@ -875,12 +884,21 @@ async fn start_dependencies<R: tauri::Runtime>(
                     serve_dependencies(app.clone(), source.clone(), provider),
                     drain_outbox(&app, &source),
                     serve_joined_governing(&app, &source),
-                    super::workspace_delivery::joined(&app,&source),
+                    async {
+                        // Let an already approved contact use the first row turns
+                        // before two more subscriptions start physical proofs.
+                        // No row or metadata is held across this bounded wait.
+                        // The outer select cancels the whole original group.
+                        history::initial_turn(startup, &SystemClock).await;
+                        tokio::join!(
+                            super::workspace_delivery::joined(&app, &source),
+                            discovery::run(&app, &source, &routes),
+                        );
+                    },
                     super::copy_receipts::run(&app, &source, false),
-                    history::recover(&app, &source),
+                    history::recover(&app, &source, first_history),
                     contact_recovery::restore(&app, &source, &routes),
                     contact_recovery::restore_founder(&app, &source, &routes),
-                    discovery::run(&app, &source, &routes),
                     async {
                         // Keep the uncontended synchronous open above. A missed
                         // payment belongs to this worker group, so it can recover
@@ -1262,7 +1280,8 @@ async fn serve_joined_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, so
 }
 
 struct GoverningPollCapture {
-    // Return metadata before releasing the row even on cancellation.
+    // Struct fields drop in declaration order. Even an abandoned poll
+    // must return metadata before handing off the FIFO to its successor.
     prepared: JoinedPreparation,
     local: tokio::sync::OwnedMutexGuard<()>,
     #[cfg(test)]
@@ -1593,7 +1612,8 @@ async fn catch_up_governing<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         let original = (source.generation, source.member_work.clone());
         let result = tauri::async_runtime::spawn_blocking(move || {
             let _local = local;
-            // A selected Add can wake the replacement provider immediately.
+            // Applying the new membership can wake the replacement provider.
+            // Release the borrowed preparation before the row on every exit.
             let selection = prepared;
             let result = selection.apply_governing_response_with_removal(
                 &row,
@@ -1927,11 +1947,25 @@ enum PublicationSource {
     ),
 }
 
+// A row sends at most one original at a time. Bound both inline values
+// together to avoid a separate heap allocation on every submission.
+const _: () = assert!(
+    size_of::<Publication>() + size_of::<PublicationReceipt>()
+        <= NativeUiInvocationBudget::metadata_bytes()
+);
+#[expect(
+    clippy::large_enum_variant,
+    reason = "keep the single charged publication inline"
+)]
 enum Publication {
     Founder(NativeTextFounderMemberPublication<catcoms_net::MeshService, OsCryptoRng>),
     Joined(NativeTextJoinedMemberPublication),
 }
 
+#[expect(
+    clippy::large_enum_variant,
+    reason = "retain the original receipt through checkpointing"
+)]
 enum PublicationReceipt {
     Founder(NativeTextFounderMemberPublicationReceipt<catcoms_net::MeshService, OsCryptoRng>),
     Joined(NativeTextJoinedMemberPublicationReceipt),
@@ -2142,24 +2176,14 @@ async fn capture_admitted_joined_request(
             .member_work
             .foreground_for_request(scope.clone(), waiting);
         #[cfg(test)]
-        let permit = async {
-            let mut permit = std::pin::pin!(permit);
-            std::future::poll_fn(|context| {
-                let result = std::future::Future::poll(permit.as_mut(), context);
-                if result.is_pending() {
-                    let probe = if probe_dependency {
-                        &state.native_text.join_dependency_pending
-                    } else {
-                        &state.native_text.join_governing_pending
-                    };
-                    if let Some(entered) = probe.lock().unwrap().take() {
-                        let _ = entered.send(());
-                    }
-                }
-                result
-            })
-            .await
-        };
+        let permit = super::tests::observe_queued_turn(
+            permit,
+            if probe_dependency {
+                &state.native_text.join_dependency_pending
+            } else {
+                &state.native_text.join_governing_pending
+            },
+        );
         let local = permit.await?;
         let prepared = tokio::select! {
             biased;
@@ -2232,6 +2256,8 @@ async fn serve_dependencies<R: tauri::Runtime>(
             };
             let mut retained = Some(request);
             for retried in [false, true] {
+                #[cfg(test)]
+                let queued = SystemClock.monotonic_ms();
                 let Some((local, (original, row))) = capture_admitted_joined_request(
                     &state,
                     &source,
@@ -2249,6 +2275,8 @@ async fn serve_dependencies<R: tauri::Runtime>(
                 let result = tauri::async_runtime::spawn_blocking(move || {
                     let _local = local;
                     let mut request = retained;
+                    #[cfg(test)]
+                    let serving = SystemClock.monotonic_ms();
                     #[cfg(test)]
                     let purpose = request
                         .as_ref()
@@ -2279,6 +2307,9 @@ async fn serve_dependencies<R: tauri::Runtime>(
                         work.scope.clone(),
                         &mut OsCryptoRng,
                     );
+                    drop(_local);
+                    #[cfg(test)]
+                    eprintln!("joined dependency row {:p} {purpose:?} queued {queued}, serving {serving}, finished {} ms, retry {retried}, success {}", Arc::as_ptr(work.member_work()), SystemClock.monotonic_ms(), result.is_ok());
                     #[cfg(test)]
                     if let Err(ref failure) = result {
                         eprintln!("joined dependency provider refused {purpose:?}: {failure:?}");

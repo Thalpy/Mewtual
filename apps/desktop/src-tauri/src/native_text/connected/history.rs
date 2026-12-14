@@ -45,6 +45,7 @@ struct ReviewPollSchedule {
     due: u64,
     recheck_tip: u64,
     owe_ordinary: bool,
+    deferral: MaintenanceDeferral,
 }
 
 impl ReviewPollSchedule {
@@ -53,13 +54,21 @@ impl ReviewPollSchedule {
             due: now,
             recheck_tip: now.saturating_add(REVIEW_CHECK_TIP_MS),
             owe_ordinary: false,
+            deferral: MaintenanceDeferral::default(),
         }
+    }
+
+    // Only admission spends a due review's priority. An inventory
+    // completing between iterations must not buy another deferral window.
+    fn start_if_free(&mut self, now: u64, ordinary_due: bool, free: bool) -> Option<bool> {
+        free.then(|| self.start(now, ordinary_due)).flatten()
     }
 
     fn start(&mut self, now: u64, ordinary_due: bool) -> Option<bool> {
         if now < self.due || (self.owe_ordinary && ordinary_due) {
             return None;
         }
+        self.deferral = MaintenanceDeferral::default();
         self.owe_ordinary = true;
         let check_tip = now >= self.recheck_tip;
         if check_tip {
@@ -69,12 +78,60 @@ impl ReviewPollSchedule {
     }
 
     fn finish(&mut self, now: u64) {
+        self.deferral = MaintenanceDeferral::default();
         self.due = now.saturating_add(REVIEW_POLL_MS);
     }
 }
 
 fn may_start_history_maintenance(exact_active: bool, replay_pending: bool) -> bool {
     !exact_active && !replay_pending
+}
+
+/// Slow physical proofs can make both maintenance jobs due again between
+/// successive entries of one verified page. Keep a short run of ready
+/// entries moving, without resetting the original maintenance deadlines.
+/// Count scheduling opportunities (including a competing discovery), not
+/// successes, so even a failing peer cannot indefinitely displace review.
+#[derive(Default)]
+struct MaintenanceDeferral {
+    turns: u8,
+    since: Option<u64>,
+}
+
+impl MaintenanceDeferral {
+    fn defer(&mut self, now: u64, exact_ready: bool) -> bool {
+        self.defer_with_limits(now, exact_ready, 3, 2 * REVIEW_POLL_MS)
+    }
+
+    // Refreshing the relay index is a second local proof, and advertises
+    // a partial page to peers who can immediately start a reverse sweep.
+    // Let a short catch-up batch land first. Charge even empty inventory
+    // ticks, and force a turn by the next rescan interval under load.
+    fn defer_catalogue(&mut self, now: u64, catching_up: bool) -> bool {
+        self.defer_with_limits(now, catching_up, 8, RESCAN_MS)
+    }
+
+    fn defer_with_limits(&mut self, now: u64, busy: bool, turns: u8, limit_ms: u64) -> bool {
+        if busy
+            && self.turns < turns
+            && now.saturating_sub(*self.since.get_or_insert(now)) < limit_ms
+        {
+            self.turns += 1;
+            return true;
+        }
+        // A free tick, a lost admission race and an exhausted budget
+        // are not admissions. Preserve both counters until the caller
+        // actually starts the job or clears its debt.
+        false
+    }
+
+    fn admit_catalogue(&mut self, available: bool, loss_won: bool, due: bool) -> bool {
+        let admitted = available && !loss_won && due;
+        if admitted || !due {
+            *self = Self::default();
+        }
+        admitted
+    }
 }
 
 fn loss_may_precede_maintenance(available: bool, owe_maintenance: &mut bool) -> bool {
@@ -712,7 +769,21 @@ where
     tasks.spawn(turn);
 }
 
-pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
+/// Opening a workspace or discovery session on a cold row must never
+/// depend on a responsive peer. A closed channel releases both services,
+/// and even an indefinitely stalled first turn gets one request window.
+pub(super) async fn initial_turn(first: tokio::sync::oneshot::Receiver<()>, clock: &impl Clock) {
+    tokio::select! {
+        _ = first => {}
+        _ = clock.sleep(REQUEST) => {}
+    }
+}
+
+pub(super) async fn recover<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: &Arc<Source>,
+    first_history: tokio::sync::oneshot::Sender<()>,
+) {
     let server_table::NativeSelection::Joined(row) = &source.selection else {
         return;
     };
@@ -721,6 +792,7 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut pending_cursor = 0;
     let mut replay: Option<(PeerSweep, ParkedOriginal)> = None;
     let mut suspended: Suspended = None;
+    let mut catalogue = MaintenanceDeferral::default();
     let mut catalogue_due = 0;
     let mut peer_due = 0;
     let mut exact_turns = 0;
@@ -740,16 +812,42 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
     let mut review_contact = None;
     let mut review_frozen = false;
     let mut approvals = ApprovalSweep::default();
+    // A peer can already be approved when the workers start. Give its
+    // first inventory one opportunity before periodic review/catalogue
+    // probes enter the same FIFO. Later turns retain the normal cadence.
+    let mut startup = true;
+    // Only a contact already approved at startup can defer subscription.
+    // Drop the sender on an empty/failed inventory or first exact attempt.
+    let mut first_history = row
+        .history_peer_candidates()
+        .is_some_and(|peers| !peers.is_empty())
+        .then_some(first_history);
     loop {
-        let delay = if replay.is_some() { REPLAY_TURN } else { TURN };
+        let delay = if startup {
+            Duration::ZERO
+        } else if replay.is_some() {
+            REPLAY_TURN
+        } else {
+            TURN
+        };
+        let mut opened = None;
         let completed = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
             completed = exact.join_next(), if exact_peer.is_some() => completed,
+            // Consume a verified page promptly instead of idling after
+            // the provider has paid for the response. Never shorten a
+            // parked replay's cooldown or advance the peer_due gate.
+            result = inventory.join_next(), if !inventory.is_empty() && replay.is_none() => {
+                opened = result;
+                None
+            }
             _ = SystemClock.sleep(delay) => None,
         };
+        let first_turn = std::mem::take(&mut startup);
         let state = app.state::<AppState>();
         if let Some(completed) = completed {
+            first_history = None;
             exact_peer = None;
             if let Ok((sweep, parked, retained, notice)) = completed {
                 suspended = retained;
@@ -771,7 +869,13 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         {
             suspended = None;
         }
-        if let Some(finished) = inventory.try_join_next() {
+        if let Some(finished) = opened.or_else(|| inventory.try_join_next()) {
+            if first_history.is_some()
+                && !matches!(&finished,
+                Ok(InventoryResult::Ordinary(sweep, _)) if sweep.page.is_some())
+            {
+                first_history = None;
+            }
             if inventory_peer.take().is_none() {
                 // Even a failed or slow review turn leaves ordinary
                 // discovery an opportunity before starting another.
@@ -883,6 +987,19 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
             exact_peer.is_some(),
             replay.is_some() || paid_resume.is_some(),
         );
+        // Respect any maintenance turn already owed after a loss hint.
+        // This changes neither peer ordering nor the wire pacing gate.
+        let eligible = maintenance_available && (!first_turn || peers.is_empty());
+        let exact_ready = peers
+            .iter()
+            .any(|sweep| sweep.due_turn(now, false, can_open_page) == Some(HistoryTurn::Exact));
+        // Keep review on its shorter budget. Charge the catalogue on
+        // every eligible tick, even when review itself is deferred.
+        let catalogue_available = eligible
+            && (owe_maintenance_after_loss
+                || !catalogue.defer_catalogue(now, exact_ready || inventory_peer.is_some()));
+        let maintenance_available = eligible
+            && (owe_maintenance_after_loss || !review_schedule.deferral.defer(now, exact_ready));
         let retry_ready = loss_retry.as_ref().is_some_and(|retry| {
             retry
                 .preferred_index(
@@ -928,11 +1045,12 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         // review even with no approved ordinary archive peers. The local
         // catalogue preparation still checks the original selected prefix.
         // It does not wait for the founder's own outbox discovery.
-        if early_discovery.is_none()
-            && maintenance_available
-            && (!candidates.is_empty() || row.needs_removed_review_catalogue_cached())
-            && catalogue_due <= now
-        {
+        if catalogue.admit_catalogue(
+            catalogue_available,
+            early_discovery.is_some(),
+            catalogue_due <= now
+                && (!candidates.is_empty() || row.needs_removed_review_catalogue_cached()),
+        ) {
             let channel = source.channel();
             let updated = with_row_until(
                 &state,
@@ -958,11 +1076,13 @@ pub(super) async fn recover<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source
         // paid reply it leaves for replay. Already running work keeps its
         // custody. A due review can start before we launch the next exact.
         let review_available = early_discovery.is_none() && maintenance_available && !review_frozen;
-        if inventory.is_empty() && review_available {
+        if review_available {
             let ordinary_due = peers.iter().any(|sweep| {
                 sweep.due_turn(now, true, can_open_page) == Some(HistoryTurn::Discovery)
             });
-            if let Some(check_tip) = review_schedule.start(now, ordinary_due) {
+            if let Some(check_tip) =
+                review_schedule.start_if_free(now, ordinary_due, inventory.is_empty())
+            {
                 let app = app.clone();
                 let source = source.clone();
                 let cached = review_contact.take();
@@ -1302,6 +1422,15 @@ async fn reconcile_archive_change(
         source,
         (Some(local_turn_deadline()), TURN, None),
         move |original, row, local, scope| {
+            // The timer can observe a reservation mid-write and wait
+            // behind the very selector that clears it. Recheck under
+            // that same permit before paying for another physical proof.
+            // Interrupted writes (including invalidated ones) remain due.
+            if !local.archive_change_pending(change) {
+                #[cfg(test)]
+                eprintln!("chat history skipped settled write {:?}", change.action);
+                return None;
+            }
             let selected =
                 original.selected_archive_target_data(&row, channel, change.action, &scope);
             #[cfg(test)]
@@ -2401,8 +2530,9 @@ async fn resume_entry(
         #[cfg(test)]
         let blocking_started = SystemClock.monotonic_ms();
         let _permit = permit;
-        // Closure captures outlive locals. Bind the metadata owner here so
-        // early exits also release it before handing off the row.
+        // The preparation owns the single metadata slot. Move it out of the
+        // closure's captures into a local *after* the permit so early returns
+        // also release the slot before waking the next row waiter.
         let prepared = original;
         if SystemClock.monotonic_ms() >= work.deadline {
             #[cfg(test)]
@@ -2606,6 +2736,8 @@ async fn with_row_until<T: Send + 'static>(
             }
         }
     };
+    #[cfg(test)]
+    let queued_at = SystemClock.monotonic_ms();
     let wait = time_remaining(deadline, maximum_wait);
     if wait.is_zero() {
         return None;
@@ -2620,23 +2752,30 @@ async fn with_row_until<T: Send + 'static>(
         );
     }
     let (permit, original, row) = admitted.ok()??;
+    #[cfg(test)]
+    let admitted_at = SystemClock.monotonic_ms();
     let source = source.clone();
     tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let preparation = original;
         if time_remaining(deadline, TURN).is_zero() {
             #[cfg(test)]
             {
-                drop(permit);
+                drop(preparation);
+                drop(_permit);
                 eprintln!("chat history reached its original deadline before the blocking cut");
             }
             return None;
         }
-        let _permit = permit;
-        Some(perform(
-            original,
-            row,
-            source.member_work(),
-            source.negative(),
-        ))
+        let result = perform(preparation, row, source.member_work(), source.negative());
+        drop(_permit);
+        #[cfg(test)]
+        eprintln!(
+            "chat history row {:p} queued {queued_at}, admitted {admitted_at}, finished {} ms",
+            Arc::as_ptr(source.member_work()),
+            SystemClock.monotonic_ms()
+        );
+        Some(result)
     })
     .await
     .ok()
@@ -3177,7 +3316,8 @@ mod tests {
         }));
         let (finish, capture_ready) = tokio::sync::oneshot::channel();
         let mut admission = std::pin::pin!(admit_replay_row(&clock, 550, &mut row_wait, async {
-            Ok(capture_ready.await.unwrap())
+            capture_ready.await.unwrap();
+            Ok(())
         }));
         let mut cx = Context::from_waker(Waker::noop());
         assert!(admission.as_mut().poll(&mut cx).is_pending());
@@ -3228,6 +3368,92 @@ mod tests {
             local.try_lock_owned().is_ok(),
             "the paid turn released its row"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_subscriptions_resume_on_release_or_one_request_window() {
+        use catcoms_rt::ManualClock;
+        use std::task::Poll;
+
+        for release in [true, false] {
+            let clock = ManualClock::default();
+            let (sender, receiver) = tokio::sync::oneshot::channel();
+            let mut wait = std::pin::pin!(initial_turn(receiver, &clock));
+            std::future::poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_pending());
+                Poll::Ready(())
+            })
+            .await;
+            if release {
+                drop(sender);
+            } else {
+                clock.advance_ms(REQUEST.as_millis() as u64);
+            }
+            std::future::poll_fn(|cx| {
+                assert!(wait.as_mut().poll(cx).is_ready());
+                Poll::Ready(())
+            })
+            .await;
+        }
+    }
+
+    #[test]
+    fn catalogue_yields_to_a_short_batch_but_not_to_continuous_inventory() {
+        let mut catalogue = MaintenanceDeferral::default();
+        for tick in 0..8 {
+            assert!(catalogue.defer_catalogue(tick * 500, true));
+        }
+        assert!(!catalogue.defer_catalogue(4000, true));
+        assert!(!catalogue.admit_catalogue(true, true, true));
+        assert!(
+            !catalogue.defer_catalogue(4100, true),
+            "loss won, debt survives"
+        );
+        assert!(catalogue.admit_catalogue(true, false, true));
+        assert!(catalogue.defer_catalogue(4500, true));
+        assert!(!catalogue.defer_catalogue(4500 + RESCAN_MS, true));
+        assert!(!catalogue.admit_catalogue(true, false, false));
+        assert!(catalogue.defer_catalogue(5000 + RESCAN_MS, true));
+        assert!(!catalogue.defer_catalogue(5500 + RESCAN_MS, false));
+    }
+
+    #[test]
+    fn due_review_retains_priority_when_inventory_slot_is_busy() {
+        let mut review = ReviewPollSchedule::new(100);
+        for now in [100, 600, 1100] {
+            assert!(review.deferral.defer(now, true));
+        }
+        assert!(!review.deferral.defer(1600, true));
+        assert_eq!(review.start_if_free(1600, false, false), None);
+        assert!(!review.deferral.defer(2100, true));
+        assert_eq!(review.start_if_free(2100, false, true), Some(false));
+        assert!(review.deferral.defer(2600, true));
+
+        // Time exhaustion also survives an owed ordinary discovery.
+        let due = 2600 + 2 * REVIEW_POLL_MS;
+        assert!(!review.deferral.defer(due, true));
+        assert_eq!(review.start_if_free(due, true, true), None);
+        review.owe_ordinary = false;
+        assert!(!review.deferral.defer(due + 500, true));
+        assert_eq!(review.start_if_free(due + 500, false, true), Some(false));
+    }
+
+    #[test]
+    fn ready_history_only_defers_maintenance_for_a_bounded_run() {
+        let mut maintenance = MaintenanceDeferral::default();
+        for now in [100, 600, 1100] {
+            assert!(maintenance.defer(now, true));
+        }
+        assert!(!maintenance.defer(1600, true));
+        assert!(!maintenance.defer(1700, true));
+        maintenance = MaintenanceDeferral::default(); // admitted
+        assert!(maintenance.defer(2100, true));
+        assert!(!maintenance.defer(2100 + 2 * REVIEW_POLL_MS, true));
+        assert!(!maintenance.defer(15000, true));
+        maintenance = MaintenanceDeferral::default(); // admitted
+        assert!(maintenance.defer(15000, true));
+        assert!(!maintenance.defer(15500, false));
+        assert!(!maintenance.defer(30000, true));
     }
 
     #[test]

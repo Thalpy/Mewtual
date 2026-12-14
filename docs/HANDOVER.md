@@ -1,5 +1,237 @@
 # Mewtual; Handover
 
+## Native provider replacement and CI
+
+At `0e7b63d`, the [Windows native trace](https://github.com/Thalpy/Mewtual/actions/runs/48950124700/job/150555129851)
+shows six outbox selections and the carried Edit and Delete. Preparation of
+the seventh outbox request finished just before the 45-second cutoff. The
+trace does not establish a lost reply. Two rejoin tests also exhausted the
+capture budget before reporting registration.
+
+For an installed invitation, the parked-runtime check, registration and
+selection now share one original row turn. Each capture retains its
+existing budget and the turn ends before publication or TCP. The mounted
+vault has one joined runtime. Its row context differs from the invitation token. Registration still checks the original
+invitation and token, and publication checks the exact membership.
+The reconnect fixtures observe the actual FIFO registration and keep a
+second waiter queued through all three proofs. Separate attempts retire
+an additional cancellation gate while queued and inside the parked check.
+The successful reconnect goes first with the original account and row
+lifetimes. The same-vault and startup replacement cases run under live
+startup load. In the linked review cases continuous replay can enqueue
+more than two seconds of physical work behind the fixture's simulated
+history turn. When that turn has to queue, the fixture lets existing
+waiters drain and delays new arrivals during setup until Join queues.
+It releases those arrivals before the history guard. Join still waits
+on the actual mutex. A separate invocation against a continuously held
+row must return Busy without publishing. No routed Join is retried.
+Queued retirement uses the router.
+The blocking refusal transfers a real acquired guard directly into the
+admitted proof to isolate retirement from the pre-admission timeout.
+With the joined row installed and startup still paused, a separate routed
+invocation stops the blocking worker just before registered selection. Dropping its observer must leave the successor
+queued until the real proof finishes, with no IPC reply, new server
+instance allocation or change of installed row.
+On cold founder restart the duplicate attachment check runs before the
+explicit TCP reconnect. It pays a physical proof before checking the
+lane, so live requests could otherwise consume its ten-second budget
+while the provider was already serving them. The signed parent exchange
+still runs after reconnect and has its own original deadline.
+Governing polls release metadata before the row, including a fresh negative
+route observation and an abandoned capture.
+
+While verified entries are ready, history can defer review for three
+eligible scheduling opportunities or ten seconds, whichever comes first.
+Relay catalogue refresh can wait for eight such opportunities or thirty
+seconds, including ticks waiting for ordinary inventory. Each limit is
+checked on the next eligible turn. Once exhausted, a due review retains
+priority across an occupied inventory slot or an owed ordinary discovery.
+Catalogue work retains its separate priority if a loss hint wins first.
+Admission starts the next budget. Existing cooldowns still apply after
+an unsuccessful attempt. This batches index updates while a peer
+is catching up and can delay when newly received entries become relayable.
+In-flight work retains its original bounds. The scheduler keeps the
+existing wire cadence, paid replay, loss-hint debt and selection checks.
+A ready peer gets an initial inventory opportunity before maintenance.
+At `990a3f76`, the first provider run passed with 9.6 seconds to spare.
+On repeat, opening the first page and preparing the first exact fetch
+waited about four seconds combined in the newcomer FIFO. Two writes
+each took over 2.8 seconds. The provider finished serving the deepest
+reply with only 146 ms left for transport and durable selection.
+
+With a peer already approved at joined startup, the workspace subscription
+and passive discovery (including Files and Studio services) now give the
+first history exchange up to one three-second request window to progress.
+An empty or failed first inventory or completion of the first exact turn
+ends this wait early. This can delay workspace traffic and passive discovery.
+The dependency provider, live chat, outbox and governing workers start as
+before. No row is held for the wait, and cancellation retires the group.
+In two ordinary-profile Windows runs, the waits to open the first page
+and prepare its first original totalled 259 ms and 465 ms. All four
+selections finished with 15.8 and 5.4 seconds left respectively. These
+are local timings and the hosted native gates still need to pass.
+During round two at `3b734f41`, one ordinary Windows run completed the
+deepest selection 44 ms late while another native build was running.
+The second exact preparation alone took 4.58 seconds. Passing runs on
+the same scheduler do not establish a worst-case bound under load.
+The ordinary Windows and Ubuntu membership jobs exercise the original
+provider case and a second case with one competing physical archive read.
+After the own Delete is selected and before the deepest reply is present,
+the new case borrows the receiver FIFO to verify the Delete's target.
+Both cases require all four signed selections by the same 45-second
+deadline and independent readback before releasing gossip.
+At `3e803fd7` the ordinary [Windows](https://github.com/Thalpy/Mewtual/actions/runs/49155098517/job/151210784592)
+and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49155098517/job/151210785014)
+membership jobs passed the original provider and both replacement cases.
+Those runs predate the extra competing read and detached selection checks.
+At `d5760918` both ordinary [Windows](https://github.com/Thalpy/Mewtual/actions/runs/49167971927/job/151251945759)
+and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49167971927/job/151251945324)
+jobs passed both provider cases, both direct replacement cases and the
+detached selection check. Both failed the linked intervening Add before
+the fixture staging described above. Windows also missed the profile
+writer's epoch deadline.
+One local Windows competing read run during three Rust suites missed
+the deadline. The final original arrived and passed ancestry, but its
+selection started with 1.125 seconds left. It took 4.396 seconds and
+returned Stale after teardown began. The two subsequent
+passes with 1.342 and 2.802 seconds left do not establish an upper bound.
+At `f9e7cc72` [Windows](https://github.com/Thalpy/Mewtual/actions/runs/49188078027/job/151316439967)
+and [Ubuntu](https://github.com/Thalpy/Mewtual/actions/runs/49188078027/job/151316439893)
+passed focused native acceptance. The linked cases with staged FIFO
+ordering do not establish recovery during unrestricted replay. A separate
+live case now holds the original row until the routed worker returns Busy.
+It observes an idle turn within 30 seconds without reserving a place or
+delaying replay. A new invocation using the same invitation must succeed
+within the normal admission budget, with the same row and context. This
+runs before and after the intervening Add. A single queued fence was
+insufficient locally because replay could enqueue behind it.
+
+Round four also adds three concurrent physical readers of the same
+already-selected Delete. A deadline miss freezes the failing result,
+then observes the same selections for up to 30 seconds before teardown.
+Gossip stays parked. Even complete late recovery still fails the test.
+In a Windows stress run, a CPU and disk loop hashed 256 KiB 80 times,
+wrote and synced 256 KiB, then slept 40 ms per iteration for up to five
+minutes. Root tests and a desktop build ran concurrently. Timings below
+are milliseconds for the deepest original. Positive slack means on time.
+
+| Readers | Prepare | Provider queue | Serve | Stage | Last ancestry slice | Selection | Slack |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | 1541 | 1402 | 320 | 524 | 351 | 853 | -12654 |
+| 1 | 254 | 783 | 223 | 358 | 268 | 611 | -4039 |
+| 3 | 259 | 218 | 267 | 375 | 265 | 614 | 8174 |
+
+In both misses the final request started after the deadline. All four
+selectors eventually appeared with the observed paid reply still at one
+attempt. The three readers queued together and waited 249, 720 and
+1405 ms. Concurrent build load varied, so these samples do not isolate
+reader cost or establish a worst-case bound. With the extra CPU and
+disk loop stopped but both full Rust suites running, the zero, one and
+three reader cases missed by 8615, 230 and 23265 ms respectively.
+All three converged with gossip parked and one observed attempt. In the
+last case the carried Delete was last, after the deepest reply.
+
+**M193-01 remains a performance follow-up.** In round five the Windows
+comparison used separate unoptimized test builds without debug symbols
+for base `9b436559` and head `5b69cc7b`. The base used its own production
+paths and TCP setup with the head's test-only reader cases and late
+observation added. Both builds logged outbox ordinals, provider service
+and selection times. The head additionally checks the replacement queues
+on the row before the recovery window. No concurrent build or suite ran.
+Each process had a companion loop targeting one iteration every 80 ms,
+hashing 256 KiB 80 times and writing and syncing a 256 KiB scratch file
+once per iteration. Order was base/head, head/base, base/head for zero,
+one and three readers, then base/head for a repeat of the one-reader pair.
+
+All times below are milliseconds. Each phase is the **maximum** across
+the seven own-outbox entries, so the columns cannot be summed. Queue
+runs from the start of provider capture to service in the blocking worker.
+Selection is the final physical selection following ancestry. Recovery
+ends at the last of the four required durable timestamps.
+
+| Build | Readers | Prepare | Queue | Serve | Final ancestry slice | Selection | Recovery |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Base | 0 | 2508 | 1184 | 479 | 284 | 1907 | 39087 |
+| Head | 0 | 2157 | 1172 | 237 | 186 | 15382 | 44231 |
+| Head | 1 | 1893 | 1344 | 332 | 267 | 7380 | 67091 (failed) |
+| Base | 1 | ? | ? | ? | ? | ? | TCP setup failed |
+| Base | 3 | 1483 | 411 | 258 | 164 | 9310 | 38734 |
+| Head | 3 | 1264 | 747 | 278 | 213 | 905 | 30472 |
+| Base repeat | 1 | 1357 | 431 | 205 | 177 | 433 | 23416 |
+| Head repeat | 1 | 1152 | 1696 | 206 | 165 | 475 | 22477 |
+
+Per-entry elapsed time from recovery start through durable selection,
+including discovery, scheduling, proofs, network and any intervening
+archive work, in original outbox order.
+
+| Build | Readers | 0 | 1 | 2 | 3 | 4 | 5 | 6 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Base | 0 | 13969 | 16466 | 20773 | 24422 | 30705 | 36536 | 39087 |
+| Head | 0 | 7332 | 27657 | 33666 | 35981 | 41892 | 42917 | 44231 |
+| Head | 1 | 4316 | 10602 | 16838 | 37523 | 58432 | 62734 | 67091 |
+| Base | 3 | 9329 | 11615 | 14296 | 17227 | 19970 | 26816 | 38734 |
+| Head | 3 | 4602 | 12905 | 17472 | 23784 | 26404 | 27965 | 30472 |
+| Base repeat | 1 | 8878 | 10130 | 12197 | 16170 | 18789 | 20997 | 23416 |
+| Head repeat | 1 | 3647 | 7976 | 12670 | 15983 | 19516 | 21237 | 22477 |
+
+The slowest measured head recovery exceeded 45 seconds by 22091 ms.
+Two interleaved archive selections alone took 9051 and 14732 ms.
+All four targets converged before gossip with one observed paid attempt.
+The base missed the contended TCP capture before its first one-reader
+window. Its longest observed recovery was 39087 ms. These small samples
+show variable physical latency and cannot establish a change in typical
+performance. The largest miss across both stress methods remains 23265 ms.
+
+The separate [Linux desktop job](https://github.com/Thalpy/Mewtual/actions/runs/49155098505/job/151210780907)
+had one failure, the three-peer Voice V2 case.
+
+A queued reconciliation rechecks the action and target under the permit
+to avoid another physical read after the original writer settled the debt.
+
+During round one, the Windows fixture measured queue waits of 778 and 744 ms
+before the parked checks. Both subsequent registration attempts exhausted
+the local budget while queuing again. With one turn the two fixtures
+reconnected on the first admitted worker. One provider run finished with 10.9
+seconds to spare. At `e02fa301` a repeat missed the final selection.
+The receiver kept its paid reply. Queue waits and physical writes consumed
+the recovery window while the peer also started scanning newly relayed
+items. This motivated separating relay index scheduling from review.
+The 45-second bound and the offline-founder and parked-gossip conditions
+remain unchanged.
+
+[Linux desktop CI at `0e7b63d`](https://github.com/Thalpy/Mewtual/actions/runs/48950124654/job/150555090037)
+failed first in the Voice V2 local-discovery refusal media test during the
+WebCrypto pump. The fixture then refused 40 further admissions, so this run
+did not establish a three-peer result. Both Voice cases remain release gates.
+
+After a membership change the joined dependency worker drops the previous
+subscription, then queues on the original row for each local attach attempt.
+It releases the turn before retrying. Initial startup still probes directly
+so the first history read can own the row while startup observes contention.
+The three-vault regression checks the queued turn before holding up attachment
+at the original TCP capture mutex.
+
+The root CI test step runs two fixtures at a time on both platforms, matching
+the dedicated Chat V2 root workflow. Linux desktop CI runs one native fixture
+at a time, as in the full native workflow. Each fixture still runs its own
+concurrent workers.
+
+The desktop job uses test opt-level 1 with debug assertions and overflow checks,
+following the [Linux scale comparison](communication-recovery/CHAT-FILES-VOICE-ACCEPTANCE.md).
+The focused native PR jobs retain their ordinary test profile. These settings
+affect neither the release build nor the fixtures' protocol deadlines.
+
+At `c31672d2`, [Linux desktop CI](https://github.com/Thalpy/Mewtual/actions/runs/48938938681/job/150519020243)
+passed 1,431 native tests, ignored five and failed only the
+[three-peer Voice V2 case](communication-recovery/VOICE-MULTIPEER-ADMISSION-NEXT.md).
+The same case failed on Windows in isolation. Two endpoints each completed
+one peer and the third completed neither. In the Windows run, the third
+endpoint's two 15-second windows expired around 16.6 and 32.5 seconds.
+The first pair started looking for another peer around 32.7 seconds.
+Local media adoption alone cannot safely stop retries of an Answer that may
+still be in transit. The [retirement requirements](communication-recovery/VOICE-NATIVE-RESULTS-NEXT.md#reviewed-operational-retirement-path-not-implemented)
+and the three-peer test remain in force.
+
 ## Combined Chat V2 integration
 
 The combined branch includes the reviewed Alpha 23 follow-ups and uses the
@@ -72,6 +304,32 @@ bounded native pages verify the intervening ordinals and exact Create receipts.
 Long sparse searches yield between pages and pause while the window is hidden.
 The provisional row shows a single local check mark after the saved receipt.
 
+The follow-up shortens the first wait for a missing visible body or explicit
+page request from 160 ms to 16 ms. A pending delivery check keeps the longer
+delay. The timeline sorts on window changes and resolves reply quotes by
+action. Unchanged text and quotes can reuse the mounted row's rendering
+while the selected revision, delivery evidence and controls update.
+
+One selection can issue up to 16 native requests when no writer is waiting.
+After a partial IPC reply, a composer press in progress or a ready deferred
+Create makes the selection yield to the existing writer effect. The partial
+result has no selected body, and the row is checked again when reading resumes.
+The App regression queues a send during the second request of a three-part scan;
+the mounted browser flow also tests the automatic wake and resumed viewport
+timer with mock IPC. Mutation batches recheck writer priority between
+targets. Own receipts invalidate stale selections immediately and wait
+for the same lane, with at most one queued notice per loaded Create.
+A receipt or viewport read leaves the ordinary sealed retry deadline armed.
+An expired wake waits for reader release and precedes the next receipt.
+The Tauri
+`native_text_history_send_during_a_populated_revision_scan` case exercises
+overlapping router calls against a temporary vault. It forces one Busy refusal
+while the reader holds admission. The focused Windows/Linux membership gate
+runs it with `--nocapture` to record scan calls, Busy retries and elapsed save time.
+These regressions are not a real desktop A/B measurement. See
+[visible history performance verification](communication-recovery/CHAT-V2-VISIBLE-HISTORY-PERFORMANCE.md)
+for the remaining native contention and Score profiling gates.
+
 ## Alpha 23 automatic peer discovery
 
 Multi-member native rows automatically discover on-link IPv4 peers and exchange
@@ -98,6 +356,14 @@ or a seek starts each note at its elapsed envelope level on the local audio
 clock. In a score with a fresh sound rack, the first pitched note adds the
 Triangle instrument. Reopening a flattened PIX frame selects its base layer
 so saved pixels can be erased.
+
+Score placement reuses a 25 × 256 occupancy grid for the shown surface.
+Picking up notes dims them immediately. Drag previews reuse the carried
+notes and stationary grid until the visible score changes. They check the
+whole destination, including off-page holds, and draw only the visible page.
+Release rebuilds the move against the current score before the existing
+layer, conflict and native admission checks. Copies reserve only successful
+destinations and leave the original model intact.
 
 The three-vault discovery regression covers founder-offline Wiki edits, restarting
 both members, and a subsequent edit from the returning founder. File bytes and
@@ -3802,11 +4068,40 @@ What changed:
 - **Score layout**: the same header as the flipnote (save state, Save) and a right-hand
   Music/History inspector with a show/hide toggle.
 
+The December Flipnote rendering pass keeps the art canvas at the document's pixel dimensions and
+uses CSS for Fit and zoom. The cursor and art combine redraw requests on the display clock. The
+grid and size-checked onion skin have separate paint dependencies, so other Studio notifications
+and brush motion do not rebuild them. Coalesced input samples still update the raster immediately,
+including the pixels that pointer-up or navigation stages for saving. Theme changes repaint artwork,
+onion skin and thumbnails only when adaptive colours are enabled and the resolved palette changes.
+Undo and Redo publish their availability to the toolbar when the snapshot stack changes.
+The art renderer reuses its flattened indexes and RGBA/ImageData for a given document size;
+the buffers are presentation-only and are released when the drawing is absent. Grid and cursor
+are SVG paths in the same logical zoom coordinates, so they no longer need zoom-sized canvas
+backings. Filled shape previews remain on a document-sized bitmap, independently invalidated.
+Fit constrains the artwork by the drawing viewport height as well as width; manual integer zoom
+retains scrolling.
+Coordinates, active layer and save status sit below the drawing. Studio reserves the
+member column for editing and preserves the chat preference. Compact tools and inspector
+tabs use two columns so Fit can show more of the artwork in a small window.
+
+The opt-in Edge scenario `FLOW_SCENARIO=studio-canvas` for `npm --prefix apps/desktop run test:flows`
+uses the Moon cat fixture to check canvas pixels, layer visibility, history, palette updates, and
+Fit alignment and both-corner visibility at 125% and 150% emulated display scaling. Inspect the
+composited screenshots in `target/studio-canvas-fit-<width>x<height>-<scale>.png` at 720 × 560,
+900 × 640, 1280 × 560 and 1280 × 900 for sampling differences between the art, guides and cursor.
+The scenario counts artwork uploads and reused ImageData, cursor path updates and preview bitmap
+clears during 96 pen moves over 12 display frames at 6× zoom, then keeps the stroke open until the five-second
+autosave attempts publication. It reports that timing separately. The fixture intercepts
+publication from before pointer-down through Redo and leaves the save pending. This checks
+rendering and autosave dispatch with synthetic input. It does not verify native pen capture
+or durable saves.
+
 Known gaps and follow-ups: unconfirmed-preview drafts are still excluded from automatic handoff
 (reconciliation needs a design); restored queued work still waits for an explicit Save after
 unlock; a retry identity minted inside a checkpoint window is not journalled ahead of dispatch;
 the Index cold-reconstruction cache (P1-PERFORMANCE) and an echo-skip for our own Save's
-`studio-updated` were not attempted; the main canvas still repaints on every session revision;
+`studio-updated` were not attempted;
 the native epoch rejection of a retired request is still untyped (the frontend no longer sends it
 after a local refusal). No new regression covers `focusBlobs` eviction or the App checkpoint wiring.
 
