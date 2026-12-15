@@ -19083,3 +19083,11 @@ button.id-pick .avatar { width: 28px; height: 28px; flex: none; }
 @keyframes studio-loading-slide { from { left: -35%; } to { left: 100%; } }
 html[data-motion="off"] .studio-loading-bar i { animation: none; left: 0; width: 100%; opacity: 0.5; }
 @media (prefers-reduced-motion: reduce) { .studio-loading-bar i { animation: none; left: 0; width: 100%; opacity: 0.5; } }
+
+/* Chat V2 member-sidebar contact controls: the same compact field rhythm as the rest of the
+   column, separated from the roster above by a rule. */
+.native-contact { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--border-soft); }
+.native-contact form { display: flex; flex-direction: column; gap: 6px; }
+.native-contact .field { gap: 2px; }
+.native-contact input[type="text"] { width: 100%; min-width: 0; }
+.native-contact .check-row { display: flex; gap: 6px; align-items: center; font-size: 0.8rem; }

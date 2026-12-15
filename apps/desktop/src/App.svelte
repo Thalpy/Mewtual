@@ -211,6 +211,7 @@
     switchboardEventRefreshDecision, withOrderedConnectivity, withOrderedRefreshedInvite,
   } from "./joinlog";
   import { joinAttemptView, type JoinStep } from "./joinroutes";
+  import { nativeJoinView } from "./native-join-view";
   import { diffLines, diffStats, type DiffLine } from "./linediff";
   import {
     buildModerationGraph, buildModerationTimeline, filterModerationTimeline, openKickCases,
@@ -581,8 +582,9 @@
   };
   let fileTrustPolicies = $state<FileTrustPolicies>({});
   // Roving-tabindex arrows for the start tabs: with two tabs, either arrow means "the other one".
+  // Chat V2 shares these tabs: each pane routes to V2 commands itself (joinNative, found's V2
+  // branch), so switching tabs never reaches a legacy join.
   function startTabArrows(e: KeyboardEvent) {
-    if(chatBackend==="text-v2")return;
     if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
     e.preventDefault();
     startTab = startTab === "join" ? "found" : "join";
@@ -2837,6 +2839,21 @@
       fallbackAllowed: joinSwitchboardConsent,
     }),
   );
+  // The Chat V2 join pane's state. V2 joins emit no `join-progress` steps and dial only the
+  // founder's address the joiner typed, so the legacy route fold above has nothing to draw for
+  // them; this folds what App does hold into the same panel. See native-join-view.ts.
+  let nativeJoin = $derived(
+    nativeJoinView({
+      invite: joinInvite,
+      host: approvedJoinHost,
+      displayName,
+      reviewing: nativeInviteReview !== null,
+      joining: nativeJoinAttempt !== null,
+      busy,
+      reviewed: !!joinPreview?.approved_host_required,
+      error: joinError,
+    }),
+  );
   // Whether the connection check fold on the start surface is open; the failure verdict's
   // "open connection check" button sets it, since that is where the addresses live.
   let startConnOpen = $state(false);
@@ -4763,6 +4780,14 @@
   const nativeSettingsRoster = $derived(nativeSettingsSnapshot && !nativeSettingsSnapshot.loading
     && !nativeSettingsSnapshot.failure && !nativeSettingsSnapshot.pendingRemoval ? nativeSettingsSnapshot : null);
   const nativeSettingsSelf = $derived(nativeSettingsRoster?.members.find(member => member.you));
+  // The member sidebar's search box, shared with the legacy list (a vault has one backend).
+  // Matches the published name and the fingerprint, the two things the row shows.
+  function nativeMemberMatches(member: NativeRosterMember): boolean {
+    const q = rosterFilter.trim().toLowerCase();
+    if (!q) return true;
+    const name = memberProfile(nativeProfiles[member.admission], member)?.name ?? "";
+    return member.fingerprint.toLowerCase().includes(q) || name.toLowerCase().includes(q);
+  }
   let nativeProfiles = $state.raw<Record<string, MemberProfile>>({});
   const nativeProfileSubject = $derived.by(() => {
     const roster = nativeSettingsRoster, self = nativeSettingsSelf;
@@ -29925,10 +29950,12 @@
     </div>
   {:else if nativeRejoinRequired}
     <section class="start gate" aria-label="Removed group membership">
+      {@render brandMark("")}
       <h2>You were removed from this group</h2>
       {#if !rejoinRestart}
-        <label class="field"><span>New invite</span><textarea bind:value={rejoinInvite} rows="3" disabled={rejoinBusy}></textarea></label>
-        <label class="field"><span>Founder’s IP address</span><input bind:value={rejoinHost} maxlength="45" autocomplete="off" disabled={rejoinBusy} /></label>
+        <p class="muted small">To come back, ask the founder for a new invite and their IP address. Your app connects to that address only, and the founder can see your IP address when it does.</p>
+        <label class="field"><span class="muted">New invite</span><textarea class="invite-code" bind:value={rejoinInvite} rows="3" placeholder="paste the new invite here" disabled={rejoinBusy}></textarea></label>
+        <label class="field"><span class="muted">Founder's IP address</span><input bind:value={rejoinHost} maxlength="45" autocomplete="off" spellcheck="false" placeholder="the address the founder sent with the invite" disabled={rejoinBusy} /></label>
         <button onclick={submitNativeRejoin} disabled={rejoinBusy || !rejoinInvite.trim() || !rejoinHost.trim()}>
           {rejoinBusy ? "Rejoining…" : "Rejoin group"}
         </button>
@@ -29941,45 +29968,33 @@
       {@render brandMark("opening your vault")}
       <p class="muted small">Loading encrypted preferences before servers can fetch shared content.</p>
     </div>
-  {:else if chatBackend === "text-v2" && (servers.length === 0 || showAdd) && !showSettings}
-    <section class="start gate" aria-label="Find or create a group">
-      {@render brandMark("your vault is ready")}
-      <h2>Find or create a group</h2>
-      <label class="field"><span>Your name</span><input bind:value={displayName} disabled={busy} /></label>
-      <h3>Create a peer-to-peer group</h3>
-      <p class="muted small">You approve new members. Connected members can chat and share files while you are offline.</p>
-      <label class="field"><span>Group name</span><input bind:value={newServerName} placeholder="Optional" /></label>
-      <button onclick={found} disabled={busy || nativeRetryGeneration !== null || !displayName.trim()}>{busy && nativeJoinAttempt === null ? "Creating…" : "Create group"}</button>
-      <h3>Join with an invite</h3>
-      <label class="field"><span>Chat V2 invite</span><textarea bind:value={joinInvite} oninput={resetJoinAttempt} rows="3" disabled={busy}></textarea></label>
-      {#if joinPreview?.approved_host_required}
-        <p class="muted small">This invite expires {fmtTime(joinPreview.expires_at_ms)}. The founder can see your IP address when you connect.</p>
-        <label class="field"><span>Founder’s IP address</span><input bind:value={approvedJoinHost} maxlength="45" autocomplete="off" disabled={busy} /></label>
-        <label class="field"><span>Group name</span><input bind:value={joinServerName} placeholder="Optional" disabled={busy} /></label>
-      {/if}
-      <button onclick={joinNative} disabled={busy || !!nativeInviteReview || !joinInvite.trim() || (!!joinPreview && (!approvedJoinHost.trim() || !displayName.trim()))}>
-        {nativeJoinAttempt !== null ? "Joining…" : nativeInviteReview ? "Reviewing invite…" : joinPreview ? "Join directly" : "Review invite"}
-      </button>
-      {#if joinError}<p role="status">{joinError}</p>{/if}
-      {#if servers.length}<button class="ghost" onclick={() => { clearJoinForm(); showAdd=false; }}>Back to saved messages</button>{/if}
-      {#if error}<p role="status">{error}</p>{/if}
-    </section>
   {:else if (servers.length === 0 || showAdd) && !showSettings}
     <!-- The start surface uses the window. It was a single 480px column stacking identity,
          the trust choice, the tabs, the pane, pairing and diagnostics, which squeezed the one
          real decision (how people connect) into two paragraphs each and pushed the primary
          action below the fold. Now: an identity band, two wide path tabs, the chosen path owning
-         the width, and the secondary panels folded in a strip at the bottom. -->
-    <div class="start start-wide">
+         the width, and the secondary panels folded in a strip at the bottom.
+
+         Chat V2 (`v2`) uses this same surface. Every control below that calls a legacy-only
+         command (pairing, the connection check, the reply code, the switchboard fallback, the
+         onboarding trust choice and the founding livery, none of which a V2 group reads) is
+         hidden for V2 rather than shown inert, and the join and found buttons route to
+         `joinNative` and the V2 branch of `found`. Legacy commands must never run for V2: the
+         native-text flow asserts that from the invoked command list. -->
+    {@const v2 = chatBackend === "text-v2"}
+    <div class="start start-wide" role={v2 ? "region" : undefined} aria-label={v2 ? "Find or create a group" : undefined}>
       <div class="st-identity">
         {@render brandMark(servers.length ? "" : "your vault is ready")}
         <label class="field st-me">
           <span class="muted">Display name</span>
-          <input bind:value={displayName} placeholder="display name" />
+          <input bind:value={displayName} placeholder="display name" disabled={v2 && busy} />
           <small class="muted">Who you are to the people in a group, not what the group is called.</small>
         </label>
         <div class="st-identity-side">
+          {#if !v2}
           <button type="button" class="ghost small" onclick={() => openSettings("pending")}>Pending messages &amp; saved drafts ({Object.keys(pendingSends).length + Object.keys(recoveredSendDrafts).length})</button>
+          {/if}
+          {#if !v2}
           <!-- Folded by default: the summary states the current answer, so folding it hides
                nothing. Opened, it is one segmented choice and one line saying what it does. -->
           <details class="start-trust">
@@ -30008,12 +30023,15 @@
               </p>
             </fieldset>
           </details>
+          {/if}
           {#if showAdd && servers.length}
-            <button class="ghost" onclick={() => (showAdd = false)}>← back to my servers</button>
+            <!-- V2 retires the whole join form on the way out: an in-flight review or join is
+                 aborted, so its late answer cannot land on a form nobody is looking at. -->
+            <button class="ghost" onclick={() => { if (v2) clearJoinForm(); showAdd = false; }}>← back to my servers</button>
           {/if}
         </div>
       </div>
-      {#if syncIntent}
+      {#if syncIntent && !v2}
         <p class="muted">
           Vault created. Now hand the pairing code below to the device you already use: it
           shows the same code, you compare them, and it approves this one.
@@ -30051,7 +30069,7 @@
           <span class="st-path-txt">
             <span class="st-path-k">path b</span>
             <span class="st-path-t">Found a server</span>
-            <span class="st-hint">I'm starting a new one: I name it, dress it, and choose how people connect.</span>
+            <span class="st-hint">{v2 ? "I'm starting a new one: I name it and invite people." : "I'm starting a new one: I name it, dress it, and choose how people connect."}</span>
           </span>
         </button>
       </div>
@@ -30066,10 +30084,26 @@
                 oninput={resetJoinAttempt}
                 rows="4"
                 placeholder="paste the invite here, or scan its QR code"
+                disabled={v2 && busy}
               ></textarea>
-              <small class="muted">Invites are single-use.</small>
+              <small class="muted">{v2 ? "Invites are single-use and expire an hour after they are made." : "Invites are single-use."}</small>
             </label>
-            {#if joinPreview}
+            {#if v2 && joinPreview?.approved_host_required}
+              <!-- A V2 invite carries no route, so the readout says so instead of counting zeroes.
+                   `approved_host_required` is what `joinNative` itself demands before it dials. -->
+              <div class="st-readout">
+                <span class="k">signature</span><span class="v ok">valid, signed by the founder's device</span>
+                <span class="k">expires</span><span class="v">{fmtTime(joinPreview.expires_at_ms)}</span>
+                <span class="k">declared mode</span><span class="v">{communicationModeLabel(joinPreview.communication_mode)}</span>
+                <span class="k">route</span><span class="v">direct to the founder's IP address</span>
+              </div>
+              <p class="muted small">The founder signed this invite. The group's authority is checked when you join.</p>
+              <label class="field">
+                <span class="muted">Founder's IP address</span>
+                <input bind:value={approvedJoinHost} maxlength="45" autocomplete="off" spellcheck="false" placeholder="the address the founder sent with the invite" disabled={busy} />
+                <small class="muted">Your app connects to this address only. The founder can see your IP address when you connect.</small>
+              </label>
+            {:else if joinPreview && !v2}
               <!-- What the invite says about itself, in kind terms: no address and no name. -->
               <div class="st-readout">
                 <span class="k">signature</span><span class="v ok">valid · signed by the inviter's device</span>
@@ -30082,7 +30116,7 @@
                 </span>
               </div>
             {/if}
-            {#if joinPreview}
+            {#if joinPreview && !v2}
               <p class="muted small">The inviter signed this mode declaration. The group's authority is checked when you join.</p>
               {#if joinPreview.communication_mode === "peer_to_peer"}
                 <p class="muted small">Members can connect directly and exchange signed history they hold. Connected members may learn your IP address.</p>
@@ -30092,7 +30126,7 @@
                 <p class="warnline">Dedicated groups are not supported by this version.</p>
               {/if}
             {/if}
-            {#if joinPreview?.switchboards}
+            {#if joinPreview?.switchboards && !v2}
               <section class="st-consent">
                 <span class="k warn">this invite offers a fallback</span>
                 <h3>Direct first. Member fallback only if you allow it.</h3>
@@ -30110,6 +30144,11 @@
               </section>
             {/if}
             <div class="pc-actions">
+              {#if v2}
+                <!-- One button, two presses: the first reads and authenticates the invite
+                     (`preview_invite`, never dials), the second joins. See joinNative. -->
+                <button onclick={joinNative} disabled={nativeJoin.button.disabled}>{nativeJoin.button.label}</button>
+              {:else}
               <button onclick={join} disabled={busy || !joinInvite.trim() || joinPreview?.communication_mode === "dedicated"}>
                 {busy
                   ? "Dialling…"
@@ -30121,23 +30160,73 @@
                       : "Join directly"
                     : "Join"}
               </button>
-              <button class="ghost" disabled={scanOpen} onclick={() => scanQr((t) => {
+              {/if}
+              <button class="ghost" disabled={scanOpen || (v2 && busy)} onclick={() => scanQr((t) => {
                 if (t) {
                   joinInvite = t;
                   resetJoinAttempt();
                 }
               })}>⛶ Scan invite QR</button>
-              {#if joinPreview?.switchboards && !joinAttemptPending && !joinSteps.length}
+              {#if (joinPreview?.switchboards && !v2) && !joinAttemptPending && !joinSteps.length}
                 <span class="aside muted small">the first press read the invite; the next one joins</span>
               {/if}
             </div>
             <label class="field">
               <span class="muted">What I want to call it <span class="faint">(optional)</span></span>
-              <input bind:value={joinServerName} placeholder="a label for your rail" />
+              <input bind:value={joinServerName} placeholder="a label for your rail" disabled={v2 && busy} />
+              {#if v2}
+                <small class="muted">The label shown on your rail. You can rename it later in Server settings.</small>
+              {:else}
               <small class="muted">An invite does not carry the group's name. If the group publishes one, it replaces this label.</small>
+              {/if}
             </label>
           </div>
           <div class="st-col">
+            {#if v2}
+              <!-- The V2 attempt panel: the same frame as the legacy one, drawing the single
+                   direct route a V2 join can take. native-join-view.ts owns the wording. -->
+              <div class="st-attempt">
+                <div class="st-attempt-head">
+                  <h3>Reaching the founder</h3>
+                  <span class="st-attempt-state" data-phase={nativeJoin.phase}>
+                    {#if nativeJoin.phase === "dialling"}<span class="st-spin"></span>{/if} {nativeJoin.status}
+                  </span>
+                </div>
+                <div class="st-wire">
+                  <svg viewBox="0 0 420 160" aria-hidden="true">
+                    <path class="st-route {nativeJoin.route.state}" d="M52 80 C 150 80, 270 80, 368 80" />
+                    <text class="st-rl {nativeJoin.route.state}" x="210" y="72" text-anchor="middle">{nativeJoin.route.label}</text>
+                    {#if nativeJoin.route.state === "active"}
+                      <circle class="st-pk" r="3.2" style="offset-path: path('M52 80 C 150 80, 270 80, 368 80')" />
+                    {/if}
+                    <circle class="st-node" cx="40" cy="80" r="13" /><text class="st-nl" x="40" y="83" text-anchor="middle">YOU</text>
+                    <circle class="st-node" cx="380" cy="80" r="13" /><text class="st-nl" x="380" y="83" text-anchor="middle">THEM</text>
+                  </svg>
+                </div>
+                {#if nativeJoin.phase === "failed"}
+                  <div class="st-verdict fail">
+                    <h3>{nativeJoin.headline}</h3>
+                    <p class="muted small">{joinError}</p>
+                    {#if !nativeJoin.failedOnInvite}
+                      <ol>
+                        <li><b>Check the address.</b> It must be the founder's IP address, exactly as they sent it.</li>
+                        <li><b>Ask them to open Mewtual.</b> The founder's app has to be running to admit you.</li>
+                        <li><b>Check the invite.</b> Each invite works once and expires after an hour. Ask for a fresh one if needed.</li>
+                      </ol>
+                    {/if}
+                  </div>
+                {/if}
+              </div>
+              <div class="st-card">
+                <span class="k">Review, then join</span>
+                <ol class="st-steps">
+                  <li><b>Review invite</b> checks its signature and when it expires.</li>
+                  <li><b>Enter the founder's IP address.</b> They send it to you with the invite.</li>
+                  <li><b>Join connects straight to the founder.</b> They can see your IP address.</li>
+                  <li><b>The founder's app admits you</b> and you land in the group.</li>
+                </ol>
+              </div>
+            {:else}
             <!-- The attempt, as it runs. `join_server` stays pending for as long as the dial, the
                  reply window and the admission take; the routes below fill in from the bridge's
                  `join-progress` snapshots, named by kind so no address or person is drawn. -->
@@ -30255,15 +30344,24 @@
                 <li><b>The inviter's app admits you</b> under the group's rules. Refusals are logged on their side.</li>
               </ol>
             </div>
+            {/if}
           </div>
         </div>
       {:else}
         <div class="start-pane st-found" role="tabpanel" id="start-panel-found" aria-labelledby="start-tab-found">
           <section class="st-sect">
             <div class="st-sect-head">
+              {#if v2}
+                <!-- V2 founding (`found` → native `found`) takes a name and connection hints only:
+                     no icon, palette or banner reaches a V2 group, so none is offered here. -->
+                <span class="k">1. name</span>
+                <h2>What do you want to call this group?</h2>
+                <span class="why muted small">The name on your rail. You can rename it later in Server settings.</span>
+              {:else}
               <span class="k">1 · name and look</span>
               <h2>What is this group called, and how should it look?</h2>
               <span class="why muted small">Published to everyone who joins. All of it can be changed later in Server settings.</span>
+              {/if}
             </div>
             <div class="st-look">
               <div class="st-look-form">
@@ -30273,6 +30371,7 @@
                     <input bind:value={newServerName} placeholder="what this group is called" />
                     <small class="muted">Left blank, it is labelled after you: "{displayName || "Your"}'s server".</small>
                   </label>
+                  {#if !v2}
                   <div class="field">
                     <span class="muted">Icon</span>
                     <div class="st-icon-row">
@@ -30293,7 +30392,9 @@
                     </div>
                     <small class="muted">Shown on everyone's rail. Resized before it is shared.</small>
                   </div>
+                  {/if}
                 </div>
+                {#if !v2}
                 <div class="field">
                   <span class="muted">Palette</span>
                   {@render liveryPalette()}
@@ -30303,15 +30404,20 @@
                   <div class="st-fold-body lv-panel">{@render liveryExtended("found")}</div>
                 </details>
                 <p class="muted small">Members can opt out of a server's livery in Settings → Appearance. Green, gold and red keep their jobs (presence, mentions, danger) under every palette.</p>
+                {/if}
               </div>
-              <div class="st-preview">{@render liveryPreview("found")}</div>
+              {#if !v2}<div class="st-preview">{@render liveryPreview("found")}</div>{/if}
             </div>
           </section>
           <section class="st-sect">
             <div class="st-sect-head">
               <span class="k">2 · how people connect</span>
               <h2>Members connect and share history</h2>
+              {#if v2}
+                <span class="why muted small">You approve each new member with an invite. Connected members can chat and share files while you are offline.</span>
+              {:else}
               <span class="why muted small">New groups use an authenticated peer-to-peer policy that remains fixed for the group.</span>
+              {/if}
             </div>
             <div class="st-topo" style="grid-template-columns: minmax(0, 1fr)">
               <article class="tcard selected">
@@ -30324,6 +30430,13 @@
                 </div>
                 <div class="tc-body">
                   <p>This group uses a fixed peer-to-peer policy. Members can connect directly and pass on the signed history they hold.</p>
+                  {#if v2}
+                  <dl class="tc-facts">
+                    <dt>Admission</dt><dd>You approve each new member. An invite works once, for an hour.</dd>
+                    <dt>Privacy</dt><dd>Connected members may learn your IP address and connection timing.</dd>
+                    <dt>Offline</dt><dd>Connected members can chat and share files while you are offline.</dd>
+                  </dl>
+                  {:else}
                   <dl class="tc-facts">
                     <dt>Privacy</dt><dd>Connected members may learn your IP address and connection timing.</dd>
                     <dt>Catch-up</dt><dd>A reachable member must hold the missing history. Another member can pass it on after reconnecting.</dd>
@@ -30331,6 +30444,7 @@
                     <dt>Files</dt><dd>Files need a reachable holder; keeping a local copy is optional.</dd>
                     <dt>Relay</dt><dd>An optional relay carries encrypted traffic. It does not provide a dedicated group or promise to retain history.</dd>
                   </dl>
+                  {/if}
                 </div>
               </article>
             </div>
@@ -30338,6 +30452,7 @@
           <details class="st-fold">
             <summary>Advanced: connectivity <span class="k">optional</span></summary>
             <div class="st-fold-body st-adv">
+              {#if !v2}
               <label class="field">
                 <span class="muted">Known address</span>
                 <input bind:value={advertise} placeholder="192.168.1.5 or example.net:7220" />
@@ -30348,6 +30463,7 @@
                 <input bind:value={rendezvous} placeholder="/ip4/…/tcp/…/p2p/…" />
                 <small class="muted">Register at a rendezvous node so people can join with <em>just the invite</em>, no address needed. Saved as your default.</small>
               </label>
+              {/if}
                 <label class="field">
                   <span class="muted">Relay node</span>
                   <input bind:value={relay} placeholder={chatBackend === "text-v2" ? "/dns4/relay.example/tcp/443/p2p/…" : "/ip4/…/udp/…/quic-v1/p2p/…"} />
@@ -30362,6 +30478,9 @@
           <div class="st-found-foot">
             <div class="st-summary">
               <span>Founding</span>
+              {#if v2}
+                <span class="chip"><b>{newServerName.trim() || `${displayName}'s server`}</b></span>
+              {:else}
               <span class="chip">
                 <span class="sw" style={`background:${liveryDraft.accent || PRESETS.find((p) => p.id === liveryDraft.preset)?.sw || "#977df2"}`}></span>
                 <b>{newServerName.trim() || `${displayName}'s server`}</b>
@@ -30369,16 +30488,28 @@
               <span class="chip">
                 {PRESETS.find((p) => p.id === liveryDraft.preset)?.name ?? "Nightshade"}{liveryDraft.accent ? " · custom accent" : ""}{foundIcon ? " · icon" : ""}{foundBanner ? " · banner" : ""}{foundCursor ? " · cursor" : ""}
               </span>
+              {/if}
               <span class="chip">peer to peer</span>
             </div>
+            {#if v2}
+              <!-- The rules the old V2 form enforced: a held retry or a nameless founder blocks
+                   founding, and the label says Creating only when this button started the work. -->
+              <button onclick={found} disabled={busy || nativeRetryGeneration !== null || !displayName.trim()}>
+                {busy && nativeJoinAttempt === null ? "Creating…" : "Create group"}
+              </button>
+            {:else}
             <button onclick={found} disabled={busy}>
               {busy ? "Working…" : "Found server"}
             </button>
+            {/if}
           </div>
         </div>
       {/if}
       <!-- The secondary strip. An inviter pastes a joiner's connection reply in Server settings,
-           Invites, where the invite came from; it has no business on the join surface. -->
+           Invites, where the invite came from; it has no business on the join surface.
+           Both folds drive legacy commands (device pairing, the legacy connection report), so a
+           V2 surface leaves the strip out entirely. -->
+      {#if !v2}
       <div class="st-secondary">
       <details open={syncIntent}>
         <summary>
@@ -30481,7 +30612,8 @@
         {/if}
       </details>
       </div>
-      {#if error}<p class="muted" style="color:#ff6b6b">{error}</p>{/if}
+      {/if}
+      {#if error}<p class="muted" style="color:#ff6b6b" role={v2 ? "status" : undefined}>{error}</p>{/if}
     </div>
   {:else}
     <div class="app">
@@ -30796,6 +30928,11 @@
         {#if !nativeSelectedRemoved}{@render contextNav(false)}{/if}
 
         {#if chatBackend !== "text-v2" && (canInvite || cur?.invite)}
+          <button class="ghost invite-quick" onclick={() => openServerSettings(null, "invites")}>＋ Invite someone</button>
+        {:else if cur?.backend === "text-v2" && cur.context && !nativeSelectedRemoved && nativeSettingsSelf?.founder}
+          <!-- Only a V2 founder can mint (the Invites page and `generateInvite` both re-check
+               `nativeSettingsSelf.founder` against the current roster), so the shortcut appears
+               once the roster has said so, and never for a removed conversation. -->
           <button class="ghost invite-quick" onclick={() => openServerSettings(null, "invites")}>＋ Invite someone</button>
         {/if}
         <div class="sidebar-utility" aria-label="Server safety and operations">
@@ -32816,8 +32953,14 @@
             {#if nativeRemovalNotice}<p class="muted small" role="status">{nativeRemovalNotice}</p>
               {#if nativeChatDebug && nativeRemovalDetail}<p class="muted small">{nativeRemovalDetail}</p>{/if}
             {/if}
+            {#if snapshot.members.length > 6}
+              <input class="list-search" bind:value={rosterFilter} placeholder="Search members…" />
+            {/if}
+            {#if rosterFilter.trim() && !snapshot.members.some(nativeMemberMatches)}
+              <p class="muted small">No matching members.</p>
+            {/if}
             <ul>
-              {#each snapshot.members as member (member.admission)}
+              {#each snapshot.members.filter(nativeMemberMatches) as member (member.admission)}
                 {@const profile = memberProfile(nativeProfiles[member.admission],member)}
                 {@const memberName = profile?.name || (member.you && cur.displayName ? cur.displayName : member.fingerprint)}
                 <li class="member-row" class:is-you={member.you}>
@@ -32844,23 +32987,32 @@
               {/key}
             {/if}
             {#if snapshot.members.some((member) => member.you && (!member.founder || snapshot.members.length > 1))}
-              <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("share")}>Create my contact code</button>
-              {#if nativeContactCode}
-                <label>My contact code <input type="text" value={nativeContactCode} readonly onfocus={(event) => event.currentTarget.select()} /></label>
-              {/if}
-              {#if nativeContactStatus && snapshot.members.some((member) => member.you && member.founder)}
-                <p class="small" role="status">{nativeContactStatus}</p>
-              {/if}
+              <!-- Member-to-member contact: a short-lived code one member shares so another can
+                   dial them directly while the founder is away. Layout only; the commands and
+                   their scoping are useNativeContact's. -->
+              <div class="native-contact">
+                <h3><span>Direct contact</span></h3>
+                <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("share")}>Create my contact code</button>
+                {#if nativeContactCode}
+                  <label class="field"><span class="muted small">My contact code</span><input type="text" value={nativeContactCode} readonly onfocus={(event) => event.currentTarget.select()} /></label>
+                  <button type="button" class="ghost small" onclick={() => copyText(nativeContactCode)}>Copy code</button>
+                {/if}
+                {#if nativeContactStatus && snapshot.members.some((member) => member.you && member.founder)}
+                  <p class="muted small" role="status">{nativeContactStatus}</p>
+                {/if}
+              </div>
             {/if}
             {#if snapshot.members.some((member) => member.you && !member.founder)}
-              <form onsubmit={(event) => { event.preventDefault(); void useNativeContact("connect"); }}>
-                <label>Member contact code <input type="text" bind:value={nativeContactInput} maxlength="512" spellcheck="false" /></label>
-                <label>Approved IP address <input type="text" bind:value={nativeContactHost} maxlength="45" spellcheck="false" /></label>
-                <label><input type="checkbox" bind:checked={nativeContactRemember} disabled={nativeContactBusy} /> Remember this contact</label>
-                <button type="submit" class="ghost small" disabled={nativeContactBusy || !nativeContactInput.trim() || !nativeContactHost.trim()}>Connect to member</button>
-              </form>
-              <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("forget")}>Forget saved contacts</button>
-              {#if nativeContactStatus}<p class="small" role="status">{nativeContactStatus}</p>{/if}
+              <div class="native-contact">
+                <form onsubmit={(event) => { event.preventDefault(); void useNativeContact("connect"); }}>
+                  <label class="field"><span class="muted small">Member contact code</span><input type="text" bind:value={nativeContactInput} maxlength="512" spellcheck="false" /></label>
+                  <label class="field"><span class="muted small">Their IP address</span><input type="text" bind:value={nativeContactHost} maxlength="45" spellcheck="false" /></label>
+                  <label class="check-row"><input type="checkbox" bind:checked={nativeContactRemember} disabled={nativeContactBusy} /> Remember this contact</label>
+                  <button type="submit" class="ghost small" disabled={nativeContactBusy || !nativeContactInput.trim() || !nativeContactHost.trim()}>Connect to member</button>
+                </form>
+                <button type="button" class="ghost small" disabled={nativeContactBusy} onclick={() => void useNativeContact("forget")}>Forget saved contacts</button>
+                {#if nativeContactStatus}<p class="muted small" role="status">{nativeContactStatus}</p>{/if}
+              </div>
             {/if}
             {#if snapshot.canRememberFounderRoute && cur.context && activeServerId !== null
               && !locked && uiStateReady && !windowCloseInFlight}
@@ -35391,48 +35543,76 @@
                   {#if cur?.context && nativeSoundKeys[cur.context]}
                     {@render serverNotificationSettings()}
                   {:else}
+                    <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // NOTIFICATIONS</div>
                     <h1>Notifications</h1>
                     <p class="muted small" role="status">{nativeSoundLoadError || "Loading sound preferences…"}</p>
                   {/if}
                 {:else if serverSettingsPage === "invites"}
+                  <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // INVITES</div>
                   <h1>Invites</h1>
                   {#if nativeSettingsSelf?.founder}
                     <section class="set-section">
-                      <button class="ghost small" disabled={mintingInvite} onclick={generateInvite}>Create invitation</button>
+                      <!-- The lifetime is native_text/invite_mint.rs INVITE_LIFETIME_MS (one hour).
+                           A V2 invite names no address, so the founder sends theirs alongside it:
+                           the joiner's app dials only what they type (`approvedHost`). -->
+                      <p class="muted small">Single-use: share it with one person to join this group. It expires an hour after you make it, so make a fresh one for each person.</p>
+                      <p class="muted small">The invite does not contain your address. Send the person your IP address with it: their app connects to that address directly, and you will see their IP address when they do.</p>
                       {#if nativeSettingsInvite}
-                        <label>Single-use invitation <input readonly value={nativeSettingsInvite} onfocus={(event) => event.currentTarget.select()} /></label>
+                        <!-- The reveal belongs to this settings visit only: selectServerSettingsPage,
+                             closeServerSettings and the effect above all clear it. -->
+                        <textarea class="invite-code" readonly rows="3" aria-label="Single-use invite" value={nativeSettingsInvite} onfocus={(event) => event.currentTarget.select()}></textarea>
+                        {#if nativeSettingsInvite.length <= QR_MAX_CHARS}
+                          <canvas class="qr-canvas" use:qr={nativeSettingsInvite}></canvas>
+                        {/if}
+                        <div class="invite-actions">
+                          <button onclick={() => copyText(nativeSettingsInvite)}>Copy invite</button>
+                          <button class="ghost" disabled={mintingInvite} onclick={generateInvite}>{mintingInvite ? "Generating…" : "Generate new invite"}</button>
+                        </div>
+                      {:else}
+                        <button disabled={mintingInvite} onclick={generateInvite}>{mintingInvite ? "Generating…" : "Generate an invite"}</button>
                       {/if}
-                      {#if nativeInviteError}<p class="muted" role="status">{nativeInviteError}</p>{/if}
+                      {#if nativeInviteError}<p class="muted small fail-t" role="status">{nativeInviteError}</p>{/if}
                     </section>
-                  {:else if nativeSettingsRoster}<p class="muted">Only the founder can create invitations.</p>
-                  {:else if nativeSettingsSnapshot?.pendingRemoval}<p class="muted">A member removal is in progress.</p>
-                  {:else}<p class="muted" role="status">Waiting for the member list…</p>{/if}
+                  {:else if nativeSettingsRoster}<p class="muted small">Only the founder can create invites in this group.</p>
+                  {:else if nativeSettingsSnapshot?.pendingRemoval}<p class="muted small">A member removal is in progress.</p>
+                  {:else}<p class="muted small" role="status">Waiting for the member list…</p>{/if}
                 {:else if serverSettingsPage === "members"}
+                  <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // MEMBERS</div>
                   <h1>Members</h1>
                   <section class="set-section">
                     {#if nativeSettingsRoster}
-                      <ul class="member-list">
+                      <!-- Same rows as the legacy page: face, published name and role. A member
+                           with no published profile yet falls back to their fingerprint, exactly
+                           as the member sidebar does. -->
+                      <ul class="role-list">
                         {#each nativeSettingsRoster.members as member (member.admission)}
-                          <li class="member-row">
-                            <span class="member-name">{member.you ? (cur?.displayName || member.fingerprint) + " (you)" : member.fingerprint}</span>
-                            {#if member.founder}<span class="role-badge owner">Founder</span>{/if}
+                          {@const profile = memberProfile(nativeProfiles[member.admission], member)}
+                          {@const memberName = profile?.name || (member.you && cur?.displayName ? cur.displayName : member.fingerprint)}
+                          <li class="member-row" title={member.identity}>
+                            {@render nativeFace(profile, memberName)}
+                            <span class="member-name">{@render nativeName(profile, memberName)}{member.you ? " (you)" : ""}</span>
+                            <span class="role-badge" class:owner={member.founder}>{member.founder ? "Founder" : "Member"}</span>
                             {#if nativeSettingsRoster.canRemove && !member.founder && !member.you}
                               {@render nativeRemovalButtons(member.admission)}
                             {/if}
                           </li>
                         {/each}
                       </ul>
+                      <p class="muted small">The founder admits every new member and is the only one who can remove members.</p>
                     {:else if nativeSettingsSnapshot?.pendingRemoval}
                       <p class="muted small" role="status">Updating members…</p>
                       {#if nativeChatDebug && nativeRemovalDetail}<p class="muted small">{nativeRemovalDetail}</p>{/if}
                     {:else}<p class="muted" role="status">{nativeChatDebug && nativeSettingsSnapshot?.failure ? nativeSettingsSnapshot.failure : "Waiting for the member list…"}</p>{/if}
                   </section>
                 {:else if serverSettingsPage === "leave"}
+                  <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // LEAVE</div>
                   <h1>Leave Server</h1>
                   <section class="set-section danger">
+                    <p class="muted small">You will be asked to confirm before anything changes.</p>
                     <button class="ghost leave" onclick={() => { const id = activeServerId; if (id !== null) { closeServerSettings(); void requestLeave(id); } }}>Leave this server</button>
                   </section>
                 {:else}
+                  <div class="stx-crumb">SERVER // {cur?.name?.toUpperCase()} // OVERVIEW</div>
                   <h1>Overview</h1>
                   {#if cur?.context && cur.admissionNames}
                     {@const context = cur.context}
