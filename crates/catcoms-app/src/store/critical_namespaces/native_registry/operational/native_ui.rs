@@ -93,6 +93,11 @@ impl NativeUiInvocationBudget {
     /// Join may wait for a healthy full account before any network work starts.
     /// Invalid or closed accounts must never schedule another admission attempt.
     pub fn prepare_join_input(&self) -> Result<NativeUiInvocationMetadata, AppError> {
+        self.prepare_retryable()
+    }
+    /// Same affine debit as `prepare`, with transient exhaustion distinguished
+    /// from a closed or invalid account for supervised background admission.
+    pub fn prepare_retryable(&self) -> Result<NativeUiInvocationMetadata, AppError> {
         let debit = self
             .pool
             .try_reserve_classified(INVOCATION_BYTES, || AppError::ChatV2RegistryBusy)?;

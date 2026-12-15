@@ -20,6 +20,7 @@ on:
       - 'crates/catcoms-app/src/store/persistence/native_registry/**'
       - '.github/workflows/chat-v2-joined-source.yml'
       - '.github/scripts/check-chat-v2-joined-source.py'
+      - '.github/scripts/check-chat-v2-completion.py'
       - '.github/scripts/check-chat-v2-native-registry.py'
       - '.github/predecessor/namespace7_gate.rs'
       - 'crates/catcoms-app/src/store/critical_namespaces/native_registry/**'
@@ -46,19 +47,16 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
   CARGO_TERM_COLOR: always
   RUST_TEST_THREADS: 2
+  COHORT_SCOPE: ${{ inputs.fresh_founder_only && 'fresh' || 'full' }}
 
 jobs:
-  focused:
-    name: Chat cohorts (${{ matrix.os }}, fresh-only=${{ inputs.fresh_founder_only || false }})
-    runs-on: ${{ matrix.os }}
-    # Head cohorts plus pinned namespace5 and ID3/ID5-aware namespace7 predecessors.
-    # Per-cohort bounds are unchanged; this only covers the additional build work.
+  current_linux:
+    name: Current Chat registry (ubuntu-latest, fresh-only=${{ inputs.fresh_founder_only || false }})
+    runs-on: ubuntu-latest
     timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
+    outputs:
+      proof: ${{ steps.completed.outputs.proof }}
+    steps: &current_steps
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.94.0
       - uses: Swatinem/rust-cache@v2
@@ -67,34 +65,10 @@ jobs:
           python-version: '3.12'
       - name: Check exact-count rejection guards without Cargo
         run: python .github/scripts/check-chat-v2-joined-source.py --self-test
-      - name: Check native-registry predecessor count guards
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-registry.py --self-test
-      - name: Execute selected exact-count regressions
-        run: python .github/scripts/check-chat-v2-joined-source.py ${{ inputs.fresh_founder_only && '--fresh-founder-only' || '' }}
-      - name: Execute member-storage regressions and the real predecessor gate
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-member-save.py
-      - name: Execute the ID3 and ID5 aware native-registry predecessor gate
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-registry.py
       - name: Check native-index2 predecessor count guards
         run: python .github/scripts/check-chat-v2-native-index2.py --self-test
-      - name: Execute the actual native1-aware index2 predecessor gate
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-index2.py
-      - name: Check native-index3 predecessor count guards
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-index3.py --self-test
-      - name: Execute the actual pre-normal-WAL index3 predecessor gate
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-index3.py
-      - name: Check native-founder predecessor count guards
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-founder.py --self-test
-      - name: Execute the actual pre-Native4 founder predecessor gate
-        if: ${{ !inputs.fresh_founder_only }}
-        run: python .github/scripts/check-chat-v2-native-founder.py
+      - name: Execute selected exact-count regressions
+        run: python .github/scripts/check-chat-v2-joined-source.py ${{ inputs.fresh_founder_only && '--fresh-founder-only' || '' }}
       - uses: actions/setup-node@v4
         if: runner.os == 'Linux'
         with:
@@ -122,10 +96,96 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: chat-v2-joined-source-${{ matrix.os }}
+          name: chat-v2-joined-source-${{ inputs.fresh_founder_only && 'fresh-' || '' }}${{ runner.os == 'Linux' && 'ubuntu-latest' || 'windows-latest' }}
+          if-no-files-found: error
           path: |
             logs/chat-v2-joined-source/
+      # Artifact upload also runs on failure. Only a successful job can
+      # emit the final record, tied to its actual runner and workflow run.
+      - &completion
+        name: Record successful completion
+        id: completed
+        if: success()
+        shell: bash
+        run: echo "proof=$GITHUB_JOB/$RUNNER_OS/$GITHUB_RUN_ID/$GITHUB_SHA/$COHORT_SCOPE/$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+  current_windows:
+    name: Current Chat registry (windows-latest, fresh-only=${{ inputs.fresh_founder_only || false }})
+    runs-on: windows-latest
+    timeout-minutes: 150
+    outputs:
+      proof: ${{ steps.completed.outputs.proof }}
+    steps: *current_steps
+
+  predecessors_linux:
+    name: Chat storage and predecessors (ubuntu-latest, fresh-only=${{ inputs.fresh_founder_only || false }})
+    if: ${{ !inputs.fresh_founder_only }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    outputs:
+      proof: ${{ steps.completed.outputs.proof }}
+    steps: &predecessors_steps
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.94.0
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check native-registry predecessor count guards
+        run: python .github/scripts/check-chat-v2-native-registry.py --self-test
+      - name: Execute member-storage regressions and the real predecessor gate
+        run: python .github/scripts/check-chat-v2-member-save.py
+      - name: Execute the ID3 and ID5 aware native-registry predecessor gate
+        run: python .github/scripts/check-chat-v2-native-registry.py
+      - name: Execute the actual native1-aware index2 predecessor gate
+        run: python .github/scripts/check-chat-v2-native-index2.py
+      - name: Check native-index3 predecessor count guards
+        run: python .github/scripts/check-chat-v2-native-index3.py --self-test
+      - name: Execute the actual pre-normal-WAL index3 predecessor gate
+        run: python .github/scripts/check-chat-v2-native-index3.py
+      - name: Check native-founder predecessor count guards
+        run: python .github/scripts/check-chat-v2-native-founder.py --self-test
+      - name: Execute the actual pre-Native4 founder predecessor gate
+        run: python .github/scripts/check-chat-v2-native-founder.py
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chat-v2-predecessors-${{ runner.os == 'Linux' && 'ubuntu-latest' || 'windows-latest' }}
+          if-no-files-found: error
+          path: |
+            logs/chat-v2-member-save/
             logs/chat-v2-native-registry/
             logs/chat-v2-native-index2/
             logs/chat-v2-native-index3/
             logs/chat-v2-native-founder/
+      - *completion
+
+  predecessors_windows:
+    name: Chat storage and predecessors (windows-latest, fresh-only=${{ inputs.fresh_founder_only || false }})
+    if: ${{ !inputs.fresh_founder_only }}
+    runs-on: windows-latest
+    timeout-minutes: 150
+    outputs:
+      proof: ${{ steps.completed.outputs.proof }}
+    steps: *predecessors_steps
+
+  # Never infer per-platform execution from a matrix conclusion. Both
+  # legacy check names require positive evidence from every selected job.
+  focused:
+    name: Chat cohorts (${{ matrix.os }}, fresh-only=${{ inputs.fresh_founder_only || false }})
+    needs: [current_linux, current_windows, predecessors_linux, predecessors_windows]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require every selected job
+        env:
+          JOB_RESULTS: ${{ toJSON(needs) }}
+        run: python3 .github/scripts/check-chat-v2-completion.py

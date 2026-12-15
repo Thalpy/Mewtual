@@ -222,9 +222,9 @@
   import { changeNativeLabel, type NativeLocalLabels, type NativeLabelField } from "./native-local-labels";
   import { MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity } from "./ui-continuity";
   import { nativeTextJournalFull, type NativeReviewChoice, type NativeTextIntent, type NativeTextIntents, type NativeTextReviewIntent } from "./native-text-intents";
-  import { createNativeTextDriver, type NativeReviewDisposition } from "./native-text-driver";
+  import { createNativeTextDriver, type NativeReviewDisposition, type NativeSaveIssue } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
-  import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
+  import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReceivedIndex, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
   import { memberProfile, initialServerProfile, type MemberProfile, type ServerProfile } from "./native-server-profile.ts";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
@@ -447,7 +447,7 @@
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
-    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean;
+    loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number; unsettled?: boolean;
   } | null>(null);
   let nativeArchiveRevision = 0;
   let nativeArchiveFirstPage = $state(false);
@@ -459,6 +459,9 @@
   let nativeInviteError = $state("");
   let nativeFailedDirection: "latest" | "forward" | "earlier" = "latest";
   let nativeArchiveReadChanges: Set<string> | null = null;
+  let nativeCapacityPending: (() => void) | null = null;
+  let nativeCapacityTimer: ReturnType<typeof setTimeout> | undefined;
+  const unsettledActions = new Set<string>();
   let nativeCursor = $state<{start:string;next:string;end:string}|null>(null);
   let nativeHistoryLoading = $state(false);
   let nativeHistoryLoaded = $state(false);
@@ -3801,6 +3804,7 @@
   let nativeWritingToken = $state<string | null>(null);
   let nativeQueueSeal = $state<symbol | null>(null);
   let nativeUnsealedCreates = $state<Record<string, boolean>>({});
+  let nativeSaveIssues = $state<Record<string, NativeSaveIssue>>({});
   let recoveredSendDrafts = $state<PendingSends>({});
   // Holds submissions/result mutations while a user's explicit resolution crosses the vault barrier.
   let pendingSendResolution = $state<string | null>(null);
@@ -3997,6 +4001,7 @@
       if (Object.keys(nativeLocalLabels).length) servers = servers.map(applyNativeLabels);
       nativeComposer.clear();
       nativeUnsealedCreates = {};
+      nativeSaveIssues = {};
       drafts = next.drafts;
       readMarks = next.readMarks;
       statusCursors = next.statusCursors;
@@ -7677,6 +7682,7 @@
     nativeComposer.clear();
     nativeWritingToken = null; nativeQueueSeal = null; nativeRetiringTokens = new SvelteSet();
     nativeUnsealedCreates = {};
+    nativeSaveIssues = {};
     nativeRemovedContexts = {};
     chatBackend = null;
     nativeOriginals = [];nativeCursor=null;nativeHistoryLoading=false;nativeHistoryRevision++;
@@ -7707,7 +7713,12 @@
     return createNativeTextDriver({
       retiring: nativeRetiringTokens,
       read:()=>nativeTextIntents,
-      replace:next=>{if(!current())throw new Error("The chat session changed.");nativeTextIntents=next;uiContinuityVersion=4;},
+      replace: next => {
+        if (!current()) throw new Error("The chat session changed.");
+        for (const token of Object.keys(nativeSaveIssues)) if (!next[token]) delete nativeSaveIssues[token];
+        nativeTextIntents = next;
+        uiContinuityVersion = 4;
+      },
       seal:()=>queueUiStateSave(()=>{if(!current())throw new Error("The chat session changed.");return continuityJson();}),
       current,
       mayDispatch: intent => nativeIntentCanRetry(intent) && (intent.kind !== "review" || nativeReviewCurrent(intent.server, intent.channel, intent.expectedContext)),
@@ -7730,6 +7741,11 @@
         if (current()) nativeChatPane?.finishEcho(intent.token, action);
       },
       createSealFailed: intent => { nativeUnsealedCreates[intent.token] = true; },
+      saveIssue: (token, issue) => {
+        if (!current()) return;
+        if (issue && nativeTextIntents[token]) nativeSaveIssues[token] = issue;
+        else delete nativeSaveIssues[token];
+      },
       token:()=>Array.from(crypto.getRandomValues(new Uint8Array(32)),byte=>byte.toString(16).padStart(2,"0")).join(""),
       invoke:async(command,args)=>{
         if(command==="found_server")return(await invokeDebugged<unknown>("found_server",args)).value;
@@ -8168,6 +8184,7 @@
           && nativeReceivedScope.context === context;
         nativeReceived = updateNativeReceived(sameScope ? nativeReceived : [], action, decodeNativeReceived(raw, action));
         nativeReceivedScope = { server, channel, context };
+        settleReceivedAction(action);
       },
     };
     nativeReceivedReads.set(action, work);
@@ -8185,6 +8202,23 @@
           catch (failure) {
             const message = failure instanceof Error ? failure.message : failure;
             busy = message === "Chat history is busy. Try again.";
+            if (message === "A received change is waiting to be saved." && work.current()
+              && nativeReceivedReads.get(action) === work) {
+              // Bound diagnostics independently of the timeline. Overflow
+              // stays uncertain until the conversation is reopened.
+              if (unsettledActions.size < 64) unsettledActions.add(action);
+              else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
+              // Subscription replacement advances nativeReceivedRevision.
+              // Diagnostics belong to the conversation, not that attachment.
+              const server = activeServerId, channel = cur?.active, context = cur?.context;
+              const session = uiStateLoadGeneration, view = viewGeneration;
+              if (server !== null && context) void recheckNativeCapacity(() =>
+                !locked && !uiSessionRetired && uiStateReady && !windowCloseInFlight
+                && session === uiStateLoadGeneration && view === viewGeneration
+                && server === activeServerId && cur?.backend === "text-v2"
+                && channel === cur.active && context === cur.context
+                && !nativeConversationRemoved(server, context));
+            }
           }
         }
         if (nativeReceivedReads.get(action) !== work) continue;
@@ -8199,6 +8233,65 @@
     }
   }
 
+  // Only a fresh checked read of this action settles a save warning.
+  // A below-cap index alone says nothing about the remaining byte budget.
+  function settleReceivedAction(action: string) {
+    if (!unsettledActions.delete(action) || unsettledActions.size) return;
+    clearTimeout(nativeCapacityTimer);
+    nativeCapacityTimer = undefined;
+    nativeCapacityPending = null;
+    if (nativeArchive) nativeArchive = { ...nativeArchive, unsettled: false };
+  }
+
+  function resumeCapacityCheck() {
+    const pending = nativeCapacityPending;
+    nativeCapacityPending = null;
+    pending?.();
+  }
+
+  // Reuse the single archive IPC slot and check only the index, preserving
+  // the reader's cursor and visible bodies even after the final page.
+  async function recheckNativeCapacity(current: () => boolean, retries = 2) {
+    const page = nativeArchive;
+    if (!current() || !page || !unsettledActions.size || page.atCapacity || page.server !== activeServerId
+      || page.channel !== cur?.active || page.context !== cur?.context) return;
+    nativeArchive = { ...page, unsettled: true };
+    if (nativeArchiveReading) {
+      nativeCapacityPending = () => void recheckNativeCapacity(current, retries);
+      return;
+    }
+    const delay = (page.capacityRetryAt ?? 0) - performance.now();
+    if (delay > 0) {
+      nativeCapacityTimer ??= setTimeout(() => {
+        nativeCapacityTimer = undefined;
+        void recheckNativeCapacity(current, retries);
+      }, Math.ceil(delay));
+      return;
+    }
+    // An event can win the race with an already due timer.
+    clearTimeout(nativeCapacityTimer);
+    nativeCapacityTimer = undefined;
+    const revision = nativeArchiveRevision;
+    const valid = () => current() && revision === nativeArchiveRevision;
+    nativeArchive = { ...nativeArchive, loading: true, capacityRetryAt: performance.now() + (retries === 2 ? 15_000 : 30_000) };
+    nativeArchiveReading = true;
+    let checked = false;
+    try {
+      const index = await readNativeReceivedIndex(invoke, page, valid, null);
+      checked = !!index?.available;
+      if (valid() && nativeArchive && index?.atCapacity) nativeArchive = { ...nativeArchive, atCapacity: true };
+    } catch {
+      // Unavailability says nothing about capacity. Retry only the index.
+    } finally {
+      if (revision === nativeArchiveRevision && nativeArchive) nativeArchive = { ...nativeArchive, loading: false };
+      nativeArchiveReading = false;
+      // A same-view rescan can invalidate this IPC result. Keep the retry
+      // budget and floor, but never let an old scope schedule work on a new one.
+      if (!checked && current() && retries > 0) nativeCapacityPending ??= () => void recheckNativeCapacity(current, retries - 1);
+      resumeCapacityCheck();
+    }
+  }
+
   function resetNativeReceived() {
     nativeReceivedRevision++;
     nativeReceived = [];
@@ -8209,13 +8302,32 @@
 
   function resetNativeArchive() {
     nativeArchiveRevision++;
+    clearTimeout(nativeCapacityTimer);
+    nativeCapacityTimer = undefined;
+    unsettledActions.clear();
     nativeArchive = null;
+    nativeCapacityPending = null;
     nativeArchiveReadChanges = null;
     nativeArchiveFirstPage = false;
   }
 
   function requestNativeArchive() {
-    resetNativeArchive();
+    const page = nativeArchive;
+    if (page && (page.server !== activeServerId || page.channel !== cur?.active || page.context !== cur?.context)) {
+      resetNativeArchive();
+    } else {
+      // EOF, live queue overflow and paging back invalidate bodies, not
+      // unresolved saves. Keep the timer and its original retry deadline.
+      // True view retirement calls resetNativeArchive independently.
+      nativeArchiveRevision++;
+      nativeArchiveReadChanges = null;
+      nativeArchive = page && unsettledActions.size ? {
+        server: page.server, channel: page.channel, context: page.context,
+        items: [], reviewed: [], after: null, reviewedAfter: null, more: false,
+        loading: false, note: null, unsettled: true, capacityRetryAt: page.capacityRetryAt,
+        atCapacity: page.atCapacity,
+      } : null;
+    }
     nativeArchiveFirstPage = true;
   }
 
@@ -8245,6 +8357,7 @@
     const base = append && nativeArchive?.server === server && nativeArchive.channel === channel && nativeArchive.context === context
       ? nativeArchive : null;
     const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false,
+      atCapacity: base?.atCapacity, capacityRetryAt: nativeArchive?.capacityRetryAt, unsettled: unsettledActions.size > 0,
       reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null };
     const changed = new Set<string>();
     nativeArchiveReadChanges = changed;
@@ -8300,7 +8413,10 @@
       const ordinaryCovered = new Set(page?.covered ?? []);
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
-      for (const action of covered) nativeReceivedReads.delete(action);
+      for (const action of covered) {
+        nativeReceivedReads.delete(action);
+        if (ordinaryCovered.has(action)) settleReceivedAction(action);
+      }
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
         nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
       }
@@ -8323,6 +8439,7 @@
         ...previous,
         items: items.slice(-64), reviewed: approved.slice(-64),
         truncated: base?.truncated || items.length > 64 || approved.length > 64,
+        atCapacity: page ? page.atCapacity : previous.atCapacity, unsettled: unsettledActions.size > 0,
         reviewedAfter,
         after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,
         more: retryPage || (!page ? previous.more : page.more),
@@ -8330,12 +8447,14 @@
         loading: false,
       };
     } catch {
-      if (current()) nativeArchive = { ...previous, items: previous.items.filter(item => !changed.has(item.action)),
+      if (current()) nativeArchive = { ...previous, unsettled: unsettledActions.size > 0,
+        items: previous.items.filter(item => !changed.has(item.action)),
         reviewed: previous.reviewed.filter(item => !changed.has(item.action)), more: !base || previous.more, truncated: base?.truncated,
         retry: true, note: "Saved received messages could not be loaded. Try again.", loading: false };
     } finally {
       if (nativeArchiveReadChanges === changed) nativeArchiveReadChanges = null;
       nativeArchiveReading = false;
+      resumeCapacityCheck();
     }
   }
   async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {
@@ -30231,8 +30350,12 @@
               </label>
                 <label class="field">
                   <span class="muted">Relay node</span>
-                  <input bind:value={relay} placeholder="/ip4/…/udp/…/quic-v1/p2p/…" />
-                  <small class="muted">An optional relay can help members connect. It carries encrypted traffic and does not change the group's peer-to-peer policy.</small>
+                  <input bind:value={relay} placeholder={chatBackend === "text-v2" ? "/dns4/relay.example/tcp/443/p2p/…" : "/ip4/…/udp/…/quic-v1/p2p/…"} />
+                  {#if chatBackend === "text-v2"}
+                    <small class="muted">During group creation, Mewtual can try a trusted TCP relay with a peer ID. Your DNS resolver can see the name. Only public DNS results are used. Invalid addresses are skipped. Connecting does not reserve a relay slot.</small>
+                  {:else}
+                    <small class="muted">An optional relay can help members connect. It carries encrypted traffic and does not change the group's peer-to-peer policy.</small>
+                  {/if}
                 </label>
             </div>
           </details>
@@ -30797,6 +30920,7 @@
                 else toast("This file is no longer listed in the group.", "info");
               }}
               diagnostic={nativeChatDiagnostic}
+              saveIssues={nativeSaveIssues}
               saveFailed={Object.keys(nativeUnsealedCreates).some(token => { const i=nativeTextIntents[token]; return i?.kind==="create" && i.server===activeServerId && i.channel===cur?.active && i.expectedContext===cur?.context; })}
               pending={Object.values(nativeTextIntents).filter(intent => (intent.kind === "create" || intent.kind === "edit" || intent.kind === "delete") && intent.server === activeServerId && intent.expectedContext === cur?.context && intent.channel === cur?.active).map(intent => intent.token)}
               earlier={!!archive?.truncated || (!!nativeCursor && nativeCursor.start !== "0")} ownStart={nativeCursor?.start} ownEnd={nativeCursor?.end}

@@ -495,6 +495,21 @@ mod tests {
         assert!(OpenedV2MemberHistoryRequest::recognizes(
             request.wire_data()
         ));
+        // A scheduling hint can match the tag even when the authenticated
+        // frame is truncated. Neither it nor another group's scope can
+        // produce a request from which the provider could seal a reply.
+        let truncated = &request.wire_data()[..request.wire_data().len() - 1];
+        assert!(OpenedV2MemberHistoryRequest::recognizes(truncated));
+        assert!(provider.open_request(route.requester, truncated).is_err());
+        let mut other_group = scope;
+        other_group.group[0] ^= 1;
+        let foreign = V2JoinedMemberHistoryAccess {
+            scope: other_group,
+            ..provider
+        };
+        assert!(foreign
+            .open_request(route.requester, request.wire_data())
+            .is_err());
         assert!(provider
             .open_request(PeerId::from_u64(3), request.wire_data())
             .is_err());

@@ -315,7 +315,8 @@ impl SharedHistoryDisk {
         if !(1..=MAX_ACTIONS_PER_PAGE).contains(&query.limit) {
             return Err(refused());
         }
-        let (actions, observation) = self.scan_actions(key, query.target, session, &payment)?;
+        let (actions, observation, at_capacity) =
+            self.scan_actions(key, query.target, session, &payment)?;
         let start = query.after.map_or(0, |cursor| {
             actions.partition_point(|action| *action <= cursor)
         });
@@ -323,6 +324,7 @@ impl SharedHistoryDisk {
         Ok(SharedHistoryActionPage {
             actions: remaining.iter().take(query.limit).copied().collect(),
             more: remaining.len() > query.limit,
+            at_capacity,
             observation,
             _payment: payment,
         })
@@ -342,7 +344,7 @@ impl SharedHistoryDisk {
             .pool
             .try_reserve(self.quota.records * std::mem::size_of::<ActionId>() + 4096)
             .map_err(|_| AppError::ChatV2ArchiveBusy)?;
-        let (actions, observation) = self.scan_actions(key, Some(create), session, &payment)?;
+        let (actions, observation, _) = self.scan_actions(key, Some(create), session, &payment)?;
         Ok(SharedHistoryTargetSnapshot {
             actions,
             observation,
@@ -356,7 +358,7 @@ impl SharedHistoryDisk {
         target: Option<ActionId>,
         session: &VaultSessionGuard,
         payment: &CatalogReadReservation,
-    ) -> Result<(Vec<ActionId>, SharedHistoryObservation), AppError> {
+    ) -> Result<(Vec<ActionId>, SharedHistoryObservation, bool), AppError> {
         payment.validate(&self.pool, self.disk_fee())?;
         self.require_key(key)?;
         let _lease = session.retain_for_physical_work();
@@ -382,12 +384,16 @@ impl SharedHistoryDisk {
             #[cfg(test)]
             indexed::run_page_final_cut();
             self.indexed.as_ref().ok_or_else(refused)?.require()?;
+            // Only a whole-conversation inventory needs the diagnostic.
+            // Keep targeted replay free of any additional Head reads.
+            let at_capacity = target.is_none() && self.indexed_at_capacity(key)?;
             return Ok((
                 actions,
                 SharedHistoryObservation {
                     gate: Arc::downgrade(&self.gate),
                     revision: *gate,
                 },
+                at_capacity,
             ));
         }
         let maximum = 2 * self.quota.records;
@@ -398,13 +404,15 @@ impl SharedHistoryDisk {
         let mut actions = Vec::with_capacity(self.quota.records);
         let mut bundles = Vec::with_capacity(self.quota.records);
         let mut selected_bundles = Vec::with_capacity(self.quota.records);
+        let mut used = 0usize;
         for name in names {
             let (leaf, role) = history_leaf(&name)?;
             let path = self.directory.child(leaf);
             match role {
                 HistoryLeaf::Wal => return Err(refused()),
                 HistoryLeaf::Bundle(manifest) => {
-                    bounded_file_length(&path, MAX_SHARED_HISTORY_BUNDLE)?;
+                    let length = bounded_file_length(&path, MAX_SHARED_HISTORY_BUNDLE)?;
+                    used = used.checked_add(length).ok_or_else(refused)?;
                     bundles.push(manifest);
                 }
                 HistoryLeaf::Selector => {
@@ -412,6 +420,7 @@ impl SharedHistoryDisk {
                         return Err(refused());
                     }
                     let (file, identity, raw) = read_bounded_held(&path, SELECTOR_BYTES, false)?;
+                    used = used.checked_add(raw.len()).ok_or_else(refused)?;
                     let selected = self.open_selector(key, &raw)?;
                     let record = selected.record;
                     if path != self.selector_path(key, record.action) {
@@ -447,6 +456,10 @@ impl SharedHistoryDisk {
                 gate: Arc::downgrade(&self.gate),
                 revision: *gate,
             },
+            // Include every selected revision, even if the returned page
+            // contains only one visible Create. Never infer free space.
+            target.is_none()
+                && (selected_bundles.len() >= self.quota.records || used >= self.quota.bytes),
         ))
     }
 
@@ -784,6 +797,7 @@ fn history_leaf(value: &std::ffi::OsStr) -> Result<(&str, HistoryLeaf), AppError
 pub(in crate::store) struct SharedHistoryActionPage {
     pub(in crate::store) actions: Vec<ActionId>,
     pub(in crate::store) more: bool,
+    pub(in crate::store) at_capacity: bool,
     pub(in crate::store) observation: SharedHistoryObservation,
     _payment: CatalogReadReservation,
 }

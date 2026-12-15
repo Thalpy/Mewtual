@@ -25,6 +25,8 @@ export type NativeTextDriverDependencies = {
   createFinished?(intent: NativeTextCreateIntent, action: string | null): void;
   /** The exact native receipt proves local durability before retry cleanup. */
   createSaved?(intent: NativeTextCreateIntent, action: string): void;
+  /** Ephemeral only. Never persist a refusal or treat one as a receipt. */
+  saveIssue?(token: string, issue: NativeSaveIssue | null): void;
   token(): string;
   invoke: (command: "found_server" | "send_message" | "edit_message" | "delete_message" | "decide_native_chat_held_post", args: Record<string, unknown>) => Promise<unknown>;
 };
@@ -34,6 +36,18 @@ export type NativeReviewSettings = Omit<NativeTextReviewIntent, "kind" | "token"
 export type NativeReviewDisposition = "saved" | "superseded";
 export type NativeSavedMessage = { disposition: "saved-local"; action: string; ordinal: string; cleanupPending: boolean };
 type ActionIntent = NativeTextCreateIntent | NativeTextMutationIntent;
+export type NativeSaveIssue = "capacity" | "unavailable" | "busy";
+
+// Only these native refusals are safe to translate into composer status.
+// A lost IPC response provides no evidence of storage or connection failure.
+function saveIssue(error: unknown): NativeSaveIssue | null {
+  switch (error instanceof Error ? error.message : error) {
+    case "The local outbox has reached a storage or queue limit.": return "capacity";
+    case "The local chat store is unavailable.": return "unavailable";
+    case "Chat is busy. Retry with the same message.": return "busy";
+    default: return null;
+  }
+}
 const same = (a: NativeTextIntent, b: NativeTextIntent) => JSON.stringify(retainNativeTextIntent({}, a)[a.token]) === JSON.stringify(retainNativeTextIntent({}, b)[b.token]);
 const object = (value: unknown): Record<string, unknown> => {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("The chat reply could not be confirmed. Retry the same request.");
@@ -93,12 +107,20 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
     if (intent.kind === "create" && deps.deferCreate?.(intent)) return { disposition: "queued" };
     const common = { server: intent.server, channel: intent.channel, expectedContext: intent.expectedContext, retryToken: intent.token };
     const mutation = intent.kind === "create" ? null : { messageId: intent.messageId, expectedRevision: intent.expectedRevision };
-    const result = intent.kind === "create"
-      ? await deps.invoke("send_message", { ...common, text: intent.text, replyTo: intent.replyTo ?? null })
-      : intent.kind === "edit"
-        ? await deps.invoke("edit_message", { ...common, ...mutation, text: intent.text })
-        : await deps.invoke("delete_message", { ...common, ...mutation });
+    let result: unknown;
+    try {
+      result = intent.kind === "create"
+        ? await deps.invoke("send_message", { ...common, text: intent.text, replyTo: intent.replyTo ?? null })
+        : intent.kind === "edit"
+          ? await deps.invoke("edit_message", { ...common, ...mutation, text: intent.text })
+          : await deps.invoke("delete_message", { ...common, ...mutation });
+    } catch (error) {
+      if (permitted(intent) && deps.read()[intent.token] && same(deps.read()[intent.token], intent))
+        deps.saveIssue?.(intent.token, saveIssue(error));
+      throw error;
+    }
     if (!deps.current()) return null;
+    deps.saveIssue?.(intent.token, null);
     const response = object(result);
     if (response.backend !== "text-v2" || response.retry_token !== intent.token) throw new Error("The message reply could not be confirmed. Retry the same message.");
     if (response.disposition === "uncertain") return { disposition: "uncertain" };

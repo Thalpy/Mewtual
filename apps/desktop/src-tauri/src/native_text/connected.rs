@@ -67,7 +67,7 @@ pub(super) async fn start_current<R: tauri::Runtime>(
 ) {
     let mut payments: [_; server_table::NATIVE_ROWS] =
         std::array::from_fn(|_| state.native_text.ui_budget.prepare().ok());
-    let mut sources: [Option<Source>; server_table::NATIVE_ROWS] = std::array::from_fn(|_| None);
+    let mut sources: [Option<_>; server_table::NATIVE_ROWS] = std::array::from_fn(|_| None);
     {
         let Ok(_commit) = require_ui_session_generation(state, generation).await else {
             return;
@@ -85,17 +85,83 @@ pub(super) async fn start_current<R: tauri::Runtime>(
         let Some(account) = keep_session::current(state, generation) else {
             return;
         };
-        for (((_, row), slot), payment) in table.native_iter().zip(&mut sources).zip(&mut payments)
+        for (((id, row), slot), payment) in table.native_iter().zip(&mut sources).zip(&mut payments)
         {
-            *slot = Source::for_installed(generation, target, row, account.clone(), payment);
+            let Some(scope) = row.scope(account.clone()) else {
+                continue;
+            };
+            if !target.same_original(&row.data().target) || scope.is_cancelled() {
+                continue;
+            }
+            // Claim even when this candidate missed its debit. Concurrent
+            // starts cannot accumulate waiters for the same installed row.
+            let Some(workers) = InstalledWorkers::claim(&row.data().member_work, generation) else {
+                continue;
+            };
+            let source = Source::for_installed(generation, target, row, account.clone(), payment);
+            *slot = Some((*id, scope, workers, source));
         }
     }
-    for source in sources.into_iter().flatten() {
-        if matches!(&source.selection, server_table::NativeSelection::Joined(_)) {
-            start_dependencies(app, state, Arc::new(source)).await;
-        } else {
-            start_founder(app, state, Arc::new(source)).await;
+    // Unused candidate slots must not compete with the receivers being installed.
+    drop(payments);
+    for (id, scope, workers, source) in sources.into_iter().flatten() {
+        if let Some(source) = source {
+            start_installed(app, state, source, workers).await;
+            continue;
         }
+        // Do not block the unlock/creation reply while the UI pool is full.
+        // Only capture a source after payment, from the exact same row.
+        let app = app.clone();
+        let target = target.clone();
+        drop(tauri::async_runtime::spawn(async move {
+            let state = app.state::<AppState>();
+            let Some(payment) =
+                retry_worker_payment(&state.native_text.ui_budget, scope, &SystemClock).await
+            else {
+                return;
+            };
+            let mut payment = Some(payment);
+            let source = {
+                let Ok(_commit) = require_ui_session_generation(&state, generation).await else {
+                    return;
+                };
+                let store = state.store.lock().await;
+                let table = state.servers.lock().await;
+                let Some(row) = table.native(&id) else { return };
+                let Some(account) = keep_session::current(&state, generation) else {
+                    return;
+                };
+                if !Arc::ptr_eq(&workers.row, &row.data().member_work)
+                    || state.native_text.sources.is_closing_cached()
+                    || !store
+                        .as_ref()
+                        .and_then(MountedVault::as_text_v2)
+                        .is_some_and(|vault| target.is_for_original_vault(vault))
+                {
+                    return;
+                }
+                Source::for_installed(generation, &target, row, account, &mut payment)
+            };
+            if let Some(source) = source {
+                start_installed(&app, &state, source, workers).await;
+            }
+        }));
+    }
+}
+
+async fn start_installed<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: Source,
+    workers: InstalledWorkers,
+) {
+    if source.scope.is_cancelled() {
+        return;
+    }
+    if matches!(&source.selection, server_table::NativeSelection::Joined(_)) {
+        start_dependencies(app, Arc::new(source), workers).await;
+    } else {
+        start_founder(app, state, Arc::new(source), workers).await;
     }
 }
 
@@ -169,10 +235,8 @@ async fn start_founder<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     source: Arc<Source>,
+    workers: InstalledWorkers,
 ) {
-    let Some(workers) = InstalledWorkers::claim(&source) else {
-        return;
-    };
     #[cfg(test)]
     {
         let probe = state
@@ -335,16 +399,16 @@ impl Source {
     pub(super) async fn take_founder_dependency_turn(
         &self,
         original: &dyn RequestAuthority,
-        discovery: bool,
-        owes_discovery: &mut bool,
+        may_yield: bool,
+        owes_turn: &mut bool,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         self.founder_join
             .take_dependency_turn(
                 &self.member_work,
                 self.negative(),
                 original,
-                discovery,
-                owes_discovery,
+                may_yield,
+                owes_turn,
             )
             .await
     }
@@ -645,35 +709,47 @@ impl Source {
     }
 }
 
-enum ProviderAttachment {
+#[derive(Clone, Copy)]
+enum ProviderPhase {
     Startup,
     Replacement,
+}
+
+impl ProviderPhase {
+    // A first attachment can precede the startup history read. After an
+    // Add, compete fairly with the already-running workers for metadata.
+    async fn acquire(
+        self,
+        work: &server_table::NativeMemberWork,
+        scope: RequestCancellation,
+    ) -> Option<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        match self {
+            Self::Startup => Some(None),
+            Self::Replacement => work.foreground(scope).await.map(Some),
+        }
+    }
 }
 
 async fn attach_joined_dependency_provider(
     state: &AppState,
     source: &Arc<Source>,
-    phase: ProviderAttachment,
+    phase: ProviderPhase,
+    mut on_pressure: impl FnMut(),
 ) -> Option<NativeTextJoinedDependencyProvider> {
     use NativeTextJoinedDependencyAttachRefusal as Attach;
     let mut scope = source.negative();
+    let mut backoff = Duration::from_millis(100);
     loop {
-        // Initial startup must be able to observe a first history read holding
-        // the metadata slot. After a membership change the other row workers
-        // are already running. Join their FIFO instead of racing them for the
-        // single slot on every retry. Retirement cancels the queued turn.
-        let mut turn = match phase {
-            ProviderAttachment::Startup => None,
-            ProviderAttachment::Replacement => {
-                let permit = source.member_work.foreground(scope.clone());
-                #[cfg(test)]
-                let permit = super::tests::observe_queued_turn(
-                    permit,
-                    &state.native_text.join_dependency_reopen_pending,
-                );
-                Some(permit.await?)
-            }
-        };
+        let mut delay = Duration::from_millis(25);
+        let turn = phase.acquire(source.member_work(), scope.clone());
+        // Startup never queues. The replacement fixture observes the real
+        // FIFO wait before it contends the physical attachment.
+        #[cfg(test)]
+        let turn = super::tests::observe_queued_turn(
+            turn,
+            &state.native_text.join_dependency_reopen_pending,
+        );
+        let mut turn = turn.await?;
         match source.try_capture_joined(state).await {
             Ok((original, row)) => {
                 if original.is_capture_busy_cached() {
@@ -682,11 +758,10 @@ async fn attach_joined_dependency_provider(
                     state.native_text.join_startup_busy.notify_one();
                 } else {
                     let original_source = source.clone();
-                    let local = turn.take();
+                    let permit = turn.take();
                     match tauri::async_runtime::spawn_blocking(move || {
-                        // Cancellation of the waiter must not free the row
-                        // while the original local attachment is still running.
-                        let _local = local;
+                        // The physical attempt owns the turn through cancellation.
+                        let _permit = permit;
                         original
                             .attach_dependency_provider_checked(&row, original_source.negative())
                     })
@@ -716,7 +791,13 @@ async fn attach_joined_dependency_provider(
                 #[cfg(test)]
                 state.native_text.join_startup_table_busy.notify_one();
             }
-            Err(JoinedCaptureRefusal::Busy) => {}
+            Err(JoinedCaptureRefusal::Busy) => {
+                // The source itself may have taken the last UI credit.
+                // Let unlock and the other rows proceed before waiting.
+                on_pressure();
+                delay = backoff;
+                backoff = (backoff * 2).min(Duration::from_secs(1));
+            }
             Err(JoinedCaptureRefusal::Stale) => return None,
         }
         drop(turn);
@@ -724,7 +805,7 @@ async fn attach_joined_dependency_provider(
         tokio::select! {
             biased;
             _ = scope.cancelled() => return None,
-            _ = SystemClock.sleep(Duration::from_millis(25)) => {},
+            _ = SystemClock.sleep(delay) => {},
         }
     }
 }
@@ -735,20 +816,15 @@ struct InstalledWorkers {
 }
 
 impl InstalledWorkers {
-    fn claim(source: &Source) -> Option<Self> {
-        if source.scope.is_cancelled() {
-            return None;
-        }
-        source
-            .member_work
-            .worker_generation
+    fn claim(row: &Arc<server_table::NativeMemberWork>, generation: u64) -> Option<Self> {
+        row.worker_generation
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |current| {
-                (current < source.generation).then_some(source.generation)
+                (current < generation).then_some(generation)
             })
             .ok()?;
         Some(Self {
-            row: source.member_work.clone(),
-            generation: source.generation,
+            row: row.clone(),
+            generation,
         })
     }
 }
@@ -767,26 +843,31 @@ impl Drop for InstalledWorkers {
 
 async fn start_dependencies<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
-    state: &AppState,
     source: Arc<Source>,
+    worker_group: InstalledWorkers,
 ) {
-    // Provider authority changes with membership while this group stays live.
-    // A second startup must not duplicate workers during provider rollover.
-    let Some(worker_group) = InstalledWorkers::claim(&source) else {
-        return;
-    };
-    let Some(provider) =
-        attach_joined_dependency_provider(state, &source, ProviderAttachment::Startup).await
-    else {
-        return;
-    };
-    let receive = match state.native_text.ui_budget.prepare() {
-        Ok(payment) => Some((super::receiving::open(state, &source).await, payment)),
-        Err(_) => None,
-    };
+    // Preserve immediate attachment before returning on normal startup.
+    // Dropping the sender also releases the caller on pressure or retirement.
+    // The same single claimed worker owns both the retry and the live lanes.
+    let (starting, ready) = tokio::sync::oneshot::channel::<()>();
     let app = app.clone();
     drop(tauri::async_runtime::spawn(async move {
         let _worker_group = worker_group;
+        let state = app.state::<AppState>();
+        let mut starting = Some(starting);
+        let Some(provider) =
+            attach_joined_dependency_provider(&state, &source, ProviderPhase::Startup, || {
+                drop(starting.take());
+            })
+            .await
+        else {
+            return;
+        };
+        let receive = match state.native_text.ui_budget.prepare() {
+            Ok(payment) => Some((super::receiving::open(&state, &source).await, payment)),
+            Err(_) => None,
+        };
+        drop(starting);
         let (first_history, startup) = tokio::sync::oneshot::channel();
         let mut scope = source.negative();
         tokio::select! {
@@ -796,6 +877,9 @@ async fn start_dependencies<R: tauri::Runtime>(
             // The covered eviction can close the dependency or receiver before
             // its blocking worker returns. Keep the membership reply alive.
             _ = async {
+                // One coalescing generation for this installation only. Both
+                // restore loops can observe the same verified connection.
+                let routes = NetworkChangeSignal::default();
                 tokio::join!(
                     serve_dependencies(app.clone(), source.clone(), provider),
                     drain_outbox(&app, &source),
@@ -808,34 +892,129 @@ async fn start_dependencies<R: tauri::Runtime>(
                         history::initial_turn(startup, &SystemClock).await;
                         tokio::join!(
                             super::workspace_delivery::joined(&app, &source),
-                            discovery::run(&app, &source),
+                            discovery::run(&app, &source, &routes),
                         );
                     },
                     super::copy_receipts::run(&app, &source, false),
                     history::recover(&app, &source, first_history),
-                    contact_recovery::restore(&app, &source),
-                    contact_recovery::restore_founder(&app, &source),
+                    contact_recovery::restore(&app, &source, &routes),
+                    contact_recovery::restore_founder(&app, &source, &routes),
                     async {
-                        if let Some((initial, payment)) = receive {
-                            #[cfg(test)]
-                            {
-                                let edge = app.state::<AppState>().native_text
-                                    .join_history_receive_edge.lock().unwrap().take();
-                                if let Some(edge) = edge {
-                                    edge.wait_once().await;
-                                }
+                        // Keep the uncontended synchronous open above. A missed
+                        // payment belongs to this worker group, so it can recover
+                        // without another start_current or a second generation.
+                        let state = app.state::<AppState>();
+                        let (initial, payment) = match receive {
+                            Some(ready) => ready,
+                            None => {
+                                let Some(payment) = retry_worker_payment(
+                                    &state.native_text.ui_budget, source.negative(), &SystemClock,
+                                ).await else { return };
+                                (super::receiving::open(&state, &source).await, payment)
                             }
-                            super::receiving::run(&app, &source, initial, payment).await;
+                        };
+                        #[cfg(test)]
+                        {
+                            let edge = state.native_text.join_history_receive_edge.lock().unwrap().take();
+                            if let Some(edge) = edge {
+                                edge.wait_once().await;
+                            }
                         }
+                        super::receiving::run(&app, &source, initial, payment).await;
                     },
                 );
                 std::future::pending::<()>().await;
             } => {}
         }
     }));
+    let _ = ready.await;
+}
+
+/// At most one credit waiter per installed worker group. Hold no table lock,
+/// row turn or preparation while waiting. Retirement takes priority.
+async fn retry_worker_payment(
+    budget: &NativeUiInvocationBudget,
+    mut scope: RequestCancellation,
+    clock: &impl Clock,
+) -> Option<NativeUiInvocationMetadata> {
+    let mut delay = Duration::from_millis(100);
+    loop {
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = clock.sleep(delay) => {}
+        }
+        match budget.prepare_retryable() {
+            Ok(payment) => return Some(payment),
+            Err(catcoms_app::AppError::ChatV2RegistryBusy) => {
+                delay = (delay * 2).min(Duration::from_secs(1));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_waiting_worker_claim_cannot_duplicate_or_retire_a_newer_group() {
+    let row = Arc::new(server_table::NativeMemberWork::new());
+    let first = InstalledWorkers::claim(&row, 1).unwrap();
+    assert!(InstalledWorkers::claim(&row, 1).is_none());
+    let replacement = InstalledWorkers::claim(&row, 2).unwrap();
+    drop(first);
+    assert!(InstalledWorkers::claim(&row, 1).is_none());
+    assert!(InstalledWorkers::claim(&row, 2).is_none());
+    drop(replacement);
+    assert!(InstalledWorkers::claim(&row, 2).is_some());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn receiver_resumes_after_pressure_and_lock_wins_over_released_credit() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let budget = NativeUiInvocationBudget::new(
+        catcoms_app::store::CriticalCatalogReadPool::new(
+            NativeUiInvocationBudget::required_capacity(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+    let mut held = Vec::new();
+    while let Ok(payment) = budget.prepare() {
+        held.push(payment);
+    }
+    let clock = catcoms_rt::ManualClock::new(0);
+    let mut cx = Context::from_waker(Waker::noop());
+    for lock in [false, true] {
+        assert!(budget.prepare().is_err());
+        let (cancel, signal) = tokio::sync::watch::channel(false);
+        let mut wait = std::pin::pin!(retry_worker_payment(
+            &budget,
+            RequestCancellation::new(signal, None),
+            &clock,
+        ));
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(100);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        drop(held.pop().unwrap());
+        clock.advance_ms(199);
+        assert!(wait.as_mut().poll(&mut cx).is_pending());
+        if lock {
+            cancel.send_replace(true);
+        }
+        clock.advance_ms(1);
+        let Poll::Ready(result) = wait.as_mut().poll(&mut cx) else {
+            panic!("the retry must finish on this turn");
+        };
+        assert_eq!(result.is_none(), lock);
+        held.push(result.unwrap_or_else(|| budget.prepare().unwrap()));
+    }
 }
 
 const OUTBOX_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(250);
+const OUTBOX_BURST: usize = 4;
 const OUTBOX_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
 const OUTBOX_IDLE_SCAN: std::time::Duration = std::time::Duration::from_secs(15);
 const GOVERNING_RETRY: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1521,6 +1700,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
     let local = &source.member_work;
     let mut scope = source.scope.clone();
     let mut turn = PublicationTurn::Retry;
+    let mut checkpointed = 0;
     #[cfg(test)]
     let mut founder_wake_observed = false;
     loop {
@@ -1585,10 +1765,16 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
                 }
             }
         }
-        tokio::select! {
-            biased;
-            _ = scope.cancelled() => return,
-            _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
+        if turn.cool_down(&mut checkpointed) {
+            tokio::select! {
+                biased;
+                _ = scope.cancelled() => return,
+                _ = SystemClock.sleep(OUTBOX_COOLDOWN) => {},
+            }
+        } else {
+            // A burst continuation yields to existing row waiters. Never
+            // hold a publication or a permit across the scheduler yield.
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -1602,8 +1788,25 @@ enum PublicationTurn {
 }
 
 impl PublicationTurn {
+    /// Only a durable checkpoint earns a prompt next turn. Preserve the
+    /// existing wake debounce and retry floor after any other result.
+    fn cool_down(self, checkpointed: &mut usize) -> bool {
+        if self == Self::Checkpointed {
+            *checkpointed += 1;
+            if *checkpointed < OUTBOX_BURST {
+                return false;
+            }
+        }
+        *checkpointed = 0;
+        true
+    }
+
     fn is_idle(self) -> bool {
         matches!(self, Self::JoinedIdle | Self::FounderIdle)
+    }
+
+    fn may_yield_to_join(self, woke: bool) -> bool {
+        !woke && self == Self::Retry
     }
 
     async fn take_permit(
@@ -1612,10 +1815,10 @@ impl PublicationTurn {
         scope: RequestCancellation,
         woke: bool,
     ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        // After an idle timer expires, use the row only if it is free.
+        // Idle probes and burst continuations take only a free row.
         // A contended probe returns Retry, whose next turn joins FIFO.
         // A save or Join notification always joins FIFO.
-        if self.is_idle() && !woke {
+        if (self.is_idle() || self == Self::Checkpointed) && !woke {
             if scope.is_cancelled() {
                 return None;
             }
@@ -1642,6 +1845,50 @@ impl PublicationTurn {
 }
 
 #[cfg(test)]
+#[test]
+fn publication_bursts_require_progress_and_stop_at_idle_or_failure() {
+    use PublicationTurn::*;
+    let mut count = 0;
+    let pauses = (0..256)
+        .filter(|_| Checkpointed.cool_down(&mut count))
+        .count();
+    assert_eq!(pauses, 64);
+    for last in [Retry, JoinedIdle, FounderIdle] {
+        assert!(!Checkpointed.cool_down(&mut count));
+        assert!(last.cool_down(&mut count));
+        assert_eq!(count, 0);
+        assert!(last.retry_interval().is_some());
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn provider_replacement_queues_once_and_cancels_behind_interactive_work() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let mut cx = Context::from_waker(Waker::noop());
+    let work = server_table::NativeMemberWork::new();
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    let scope = RequestCancellation::new(signal, None);
+    let held = work.try_background().unwrap();
+    assert!(matches!(
+        ProviderPhase::Startup.acquire(&work, scope.clone()).await,
+        Some(None)
+    ));
+    let mut interactive = std::pin::pin!(work.foreground(scope.clone()));
+    assert!(interactive.as_mut().poll(&mut cx).is_pending());
+    let mut replace = std::pin::pin!(ProviderPhase::Replacement.acquire(&work, scope));
+    assert!(replace.as_mut().poll(&mut cx).is_pending());
+    drop(held);
+    let foreground = interactive.await.unwrap();
+    assert!(replace.as_mut().poll(&mut cx).is_pending());
+    cancel.send_replace(true);
+    assert!(replace.await.is_none());
+    drop(foreground);
+    assert!(work.try_background().is_some());
+}
+
+#[cfg(test)]
 #[tokio::test]
 async fn idle_publication_timer_yields_only_before_the_retry() {
     use std::future::{poll_fn, Future};
@@ -1655,6 +1902,10 @@ async fn idle_publication_timer_yields_only_before_the_retry() {
         let scope = RequestCancellation::new(signal, None);
 
         let held = work.try_background().unwrap();
+        assert!(PublicationTurn::Checkpointed
+            .take_permit(&work, scope.clone(), false)
+            .await
+            .is_none());
         assert!(turn
             .take_permit(&work, scope.clone(), false)
             .await
@@ -1768,6 +2019,23 @@ async fn publish_debt(
     };
     let Some(preparation_guard) = permit.await else {
         return PublicationTurn::Retry;
+    };
+    // A timer retry can queue ahead of an incoming Join and spend much
+    // of its transport window proving an empty outbox. Keep save wakes
+    // and checkpoint continuations in their original order.
+    let preparation_guard = if previous.may_yield_to_join(woke)
+        && matches!(source.selection, server_table::NativeSelection::Founder(_))
+    {
+        let Some(guard) = source
+            .founder_join
+            .before_scan(local, source.negative(), preparation_guard)
+            .await
+        else {
+            return PublicationTurn::Retry;
+        };
+        guard
+    } else {
+        preparation_guard
     };
     let Some(original) = capture_publication(state, source).await else {
         return PublicationTurn::Retry;
@@ -2090,7 +2358,7 @@ async fn serve_dependencies<R: tauri::Runtime>(
             }
         }
         let Some(current) =
-            attach_joined_dependency_provider(&state, &source, ProviderAttachment::Replacement)
+            attach_joined_dependency_provider(&state, &source, ProviderPhase::Replacement, || {})
                 .await
         else {
             return;

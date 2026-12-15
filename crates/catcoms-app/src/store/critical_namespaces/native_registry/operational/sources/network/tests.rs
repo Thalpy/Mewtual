@@ -1053,6 +1053,60 @@ async fn native_sources_factory_unwind_cannot_construct_a_second_transport_for_t
     assert_eq!(TRANSPORT_CALLS.with(|calls| calls.get()), count);
 }
 
+#[cfg(any(windows, target_os = "linux"))]
+#[tokio::test]
+async fn malformed_relay_preserves_the_frozen_reservation_on_transport_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, budget) = selected(dir.path());
+    let owner = vault
+        .capture_native_sources(
+            super::super::tests::policy()
+                .prepare::<catcoms_net::MeshService, rand_chacha::ChaCha20Rng>()
+                .unwrap(),
+        )
+        .finish()
+        .unwrap();
+    let original = || {
+        let mut settings = request(1, "Original").settings;
+        settings.relay = "/dns4/relay.example/tcp/443/p2p/bad-id".into();
+        NativeTextCreationRequest::new([1; 32], settings).unwrap()
+    };
+    let prepare = || {
+        owner
+            .prepare_creation(command(&vault, &budget), original(), inputs())
+            .unwrap()
+    };
+    owner
+        .prepare_creation(command(&vault, &budget), original(), mesh_inputs(0x4123))
+        .unwrap()
+        .prepare_device()
+        .unwrap();
+    prepare().prepare_network().unwrap();
+    prepare().cover_pending_network().unwrap();
+    let job = prepare();
+    let frame = job
+        .loan
+        .body
+        .as_ref()
+        .unwrap()
+        .network
+        .as_ref()
+        .unwrap()
+        .frame
+        .clone()
+        .unwrap();
+    job.prepare_transport().unwrap();
+    prepare().prepare_transport().unwrap();
+    let retry = prepare();
+    let body = retry.loan.body.as_ref().unwrap();
+    assert_eq!(body.request.as_ref().unwrap().digest, original().digest);
+    assert_eq!(
+        body.network.as_ref().unwrap().frame.as_ref().unwrap(),
+        &frame
+    );
+    assert!(body.transport.is_some());
+}
+
 #[test]
 fn native_sources_network_retry_keeps_seed_complete_key_and_exact_initial_ciphertext() {
     let dir = tempfile::tempdir().unwrap();

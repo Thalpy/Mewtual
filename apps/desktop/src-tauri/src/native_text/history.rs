@@ -25,7 +25,7 @@ enum Preparation {
         NativeTextJoinedRowSelection,
     ),
 }
-const STALE: &str = "The chat session changed. Refresh this chat.";
+pub(super) const STALE: &str = "The chat session changed. Refresh this chat.";
 pub(super) const BUSY: &str = "Chat history is busy. Try again.";
 // Eight maximum-size texts, even with sixfold JSON escaping, fit below this
 // cap. Another MiB of the invoice covers bounded metadata and semantic-ID
@@ -960,16 +960,18 @@ async fn execute_archive(
                     .map(|id| hex::encode(id.as_bytes()))
                     .collect()
             });
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "backend": "text-v2",
                 "scope": "received-archive-index",
                 "available": page.is_some(),
                 "ids": ids,
                 "more": page.as_ref().is_some_and(|page| page.has_more()),
-            })
-            .to_string();
+            });
+            if page.as_ref().is_some_and(|page| page.at_capacity()) {
+                body["atCapacity"] = true.into();
+            }
             Ok(Response::ArchivePage(ArchivePageOutput {
-                body: Some(body),
+                body: Some(body.to_string()),
                 _payment: payment,
             }))
         }

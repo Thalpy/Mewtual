@@ -11,6 +11,7 @@ import { persistenceWarning, sendAndRefresh, sendOutcome } from "./message-send.
 import { closeContinuityAcknowledgement, NativeVaultLockCoordinator } from "./window-close.ts";
 import { VideoReviewQueue } from "./video-review.ts";
 import { createNativeTextDriver } from "./native-text-driver.ts";
+import { readNativeReceivedIndex } from "./native-text-history.ts";
 import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived } from "./native-text-history.ts";
 import { PendingSendRetry } from "./pending-send-retry.ts";
 import { decodeNativeMembershipNotice, decodeRestoredChatSession } from "./native-text-session.ts";
@@ -47,10 +48,10 @@ function productionRetryUpdate(){
 export function pendingManagerBackend(initial:unknown){return{sealed:JSON.stringify(sanitizeUiContinuity(initial)),nativeWrites:Promise.resolve(),nativeLocked:false,nativeGeneration:1};}
 /** Shared test fixture for real App save queue, hydration, decisions and submit/retry. */
 export function pendingManagerApp(initial: unknown, backend=pendingManagerBackend(initial)) {
-  const dependencies = { initial, backend, SvelteSet, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
+  const dependencies = { initial, backend, SvelteSet, readNativeReceivedIndex, nativeTextJournalFull, changeNativeLabel, addPendingSend, durableStopOriginal, durableStopTerminal, retiredStopWarning, matchingPendingMutation, matchingPendingSend, samePendingIntent, pendingSendRetryBlock, resolvePendingSend, recoverQuarantinedIntent, quarantinedPendingIntent, validateMutationPayload, validateSendPayload, pendingContinuityVersion, sendRefusedUnaccepted,
     MAX_DRAFT_CHARS, planLegacyReadMarkMigration, sanitizeUiContinuity, persistenceWarning, sendAndRefresh, sendOutcome, NativeVaultLockCoordinator, closeContinuityAcknowledgement, VideoReviewQueue, createNativeTextDriver, decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeCreateExtension, mergeNativeOriginalWindow, NATIVE_ORIGINAL_PAGE_SIZE, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReviewedArchive, updateNativeReceived, PendingSendRetry, decodeNativeMembershipNotice, decodeRestoredChatSession, sessionContinuationCurrent };
   return new Function("NativeComposer","earlierCreatePending",...Object.keys(dependencies), `
-    const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {};
+    const nativeComposer = new NativeComposer(); let nativeUnsealedCreates = {}, nativeSaveIssues = {};
     let nativeRetiringTokens = new SvelteSet();
     let nativeWritingToken = null, nativeQueueSeal = null, nativeChatPane;
 
@@ -79,7 +80,8 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     const nativeReceivedReads = new Map();
     let nativeReceivedPump = null;
     let nativeArchive = null, nativeArchiveRevision = 0, nativeArchiveFirstPage = false, nativeArchiveReading = false, nativeArchiveReadChanges = null;
-    let nativeArchivePages = [], nativeArchiveCalls = [];
+    let nativeArchivePages = [], nativeArchiveCalls = [], nativeCapacityPending = null, nativeCapacityTimer;
+    const unsettledActions = new Set(), capacityTimers = new Map();
     let nativeReviewedPages = [], nativeReviewedCalls = [];
     const untrack = read => read();
     let nativeRemovedContexts = {}, membersOpen = false, nativeRosterWanted = false, leaveConfirm = null;
@@ -121,11 +123,12 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
     const hostSetTimeout = globalThis.setTimeout, hostClearTimeout = globalThis.clearTimeout;
     const saveTimers=new Map();
     const setTimeout = (callback, delay) => {
+      if (delay >= 15000) { const key = {}; capacityTimers.set(key,callback); return key; }
       if (delay === 10000) { const key = {}; closeTimers.set(key, callback); return key; }
       if (delay === 250) { const key={};saveTimers.set(key,callback);return key; }
       return hostSetTimeout(callback, delay);
     };
-    const clearTimeout = handle => { if (!closeTimers.delete(handle)&&!saveTimers.delete(handle)) hostClearTimeout(handle); };
+    const clearTimeout = handle => { if (!capacityTimers.delete(handle)&&!closeTimers.delete(handle)&&!saveTimers.delete(handle)) hostClearTimeout(handle); };
     const retryTimers = new Map();
     const pendingSendRetry = new PendingSendRetry(async session=>{if(!locked && uiStateReady && session===uiStateLoadGeneration)await retryPendingSends(true);},
       {setTimeout(callback,delay){const key={};retryTimers.set(key,{callback,delay});return key;},clearTimeout(key){retryTimers.delete(key);}});
@@ -266,6 +269,12 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       nativeArchiveRefresh: refreshNativeArchive,
       nativeArchivePages(...pages) { nativeArchivePages = pages; },
       nativeArchiveCalls: () => nativeArchiveCalls,
+      fireCapacity() {
+        const jobs = [...capacityTimers.values()];
+        capacityTimers.clear();
+        for (const job of jobs) job();
+        return jobs.length;
+      },
       nativeReviewedPages(...pages) { nativeReviewedPages = pages; },
       nativeReviewedCalls: () => nativeReviewedCalls,
       requestNativeArchive,
@@ -307,7 +316,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       expireCloseWait() { for (const callback of [...closeTimers.values()]) callback(); },
       replaceUiGeneration() { uiStateLoadGeneration++; },
       async unlock() { await nativeVaultLock.settle(); nativeVaultLock.reset(); backend.nativeLocked = false; backend.nativeGeneration++; locked = false; uiStateLoadGeneration++; return loadUiContinuity(uiStateLoadGeneration); },
-      done() { clearTimeout(uiStateSaveTimer);pendingSendRetry.cancel(); },
+      done() { clearTimeout(nativeCapacityTimer);clearTimeout(uiStateSaveTimer);pendingSendRetry.cancel(); },
       state() { return { uiSessionRetired,busy,activeServerId,startTab,nativeHistoryLoading,nativeRetryGeneration,uiStateLoadGeneration,nativeHistoryLoaded,nativeHistoryError,nativeCursor,nativeOriginals:structuredClone(nativeOriginals),nativeHistoryCalls,nativeTextIntents: structuredClone(nativeTextIntents), uiContinuityVersion, pendingSends: structuredClone(pendingSends), recoveredSendDrafts: structuredClone(recoveredSendDrafts), drafts: structuredClone(drafts), draft, editingId, editDraft, sealed: JSON.parse(backend.sealed), writes, submissions, stops, warnings, pendingSendResolution, locked, error, closeCalls, windowCloseInFlight, destroyCalls, restartCalls, contextCalls, uiStateReady, videoScopeEpoch, unlockAttempt, vaultGateReads, videoReview: videoReviews.current }; }
     };
   `)(NativeComposer,earlierCreatePending,...Object.values(dependencies));

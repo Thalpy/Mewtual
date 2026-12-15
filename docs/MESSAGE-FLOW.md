@@ -80,6 +80,52 @@ previously empty journal. Routine confirmations preserve both cursors and idle
 deadlines. Voice runs its own signaling, admission and media negotiation.
 The desktop voice admission path currently requires a legacy server actor.
 
+The joined saved-contact and founder restore loops run their first check
+after 500 ms. An interface change or first verified Discovery confirmation
+can wake both loops after a three-second minimum wait between passes.
+Failed dials use waits of 5, 10 and then 15 seconds, plus up to a second of
+jitter. Quiet passes use the 15-second interval with jitter. Every dial still
+requires the original saved consent and an available scheduler slot.
+
+## Native Chat V2 publication and live recovery
+
+An original local save can succeed offline. The durable outbox admits up
+to 512 pending operations, subject to independent byte, object and future
+checkpoint space. Reads remain bounded to eight. The worker releases the
+row between publications, yields after success and pauses for 250 ms after
+four consecutive durable checkpoints. A continuation takes only a free row.
+Contention returns it to the paced retry path. Saved-route refreshes also
+take only a free row and defer contention until their next coalesced pass.
+A failed attempt keeps its retry
+delay. A local checkpoint alone provides no evidence of receipt.
+
+On joined startup, a missing source or receiver credit is retried after
+100 ms with exponential backoff capped at one second. The original row
+claim also covers a provider waiting for UI credit. Lock and replacement
+cancel this work. Once attached, live ingestion authenticates each frame
+and stages it under the row turn. A child waiting for dependencies can
+enter a two-place queue. One resolver rechecks the original against the
+current ledger before fetching missing parents. During a network wait
+ingress can still stage unrelated actions. A full queue or unresolved
+chain leaves a bounded history hint. The same applies to attachment loss
+during repair and local failures after authentication, including rollover.
+If only the ledger expired, a still-current original can use one fresh
+preparation. A retired carrier leaves only the publisher hint. Hints
+carry no authorization and retire with the row. Ordinary projection still requires
+verified dependencies and the applicable archive checks.
+
+The archive inventory counts selected revisions, including edits and
+deletions. A checked full page can flag the local limit. An unsettled live
+change may prompt another index read even after the last page. A failed
+check can retry twice after 15 and 30 seconds. A below-cap index cannot
+clear a pending save warning or establish that an append will fit.
+A rescan of the same conversation drops old bodies but keeps unresolved
+IDs and the diagnostic timer. A checked body read settles its ID. Lock,
+removal and view retirement clear the diagnostic state. Both ordinary
+requesters limit each sweep to the number of eight-record pages needed
+for the current 2,048-record archive. Reopening requires fresh authorization
+and starts a new sweep.
+
 ## Workspace catch-up alongside chat
 
 The native group also has a separate blinded workspace subscription on the original mesh.
@@ -98,6 +144,10 @@ the receiver's selected ordinary archive. A peer holding a separately approved
 archive can also return an exact original from a page it offered. Either kind of
 evidence can count a current admission once. Editing requires new evidence for
 the edit. Held posts, inventory IDs and local submission do not credit a peer.
+The sender keeps up to 256 inactive exact holder observations outside the
+64 actively probed revisions. A successful return makes that peer eligible
+for another revision at the next one-second probe opportunity. Negative
+answers retain the existing backoff. There is no batch receipt on the wire.
 A group with one member can save and reopen its own work
 while peer-dependent publication waits in the background.
 
@@ -118,7 +168,7 @@ their current transport connection. The founder uses the same data paths as othe
 A common founder connection alone does not introduce all the other peers. To keep working
 after the founder disconnects, an ordinary member needs a route to a remaining member.
 
-The disabled Chat V2 joined path can request a bounded page of missed action
+The native Chat V2 joined path can request a bounded page of missed action
 IDs from a current member over an existing approved connection. The
 ordinary history worker accepts a verified temporary discovery grant or a
 manually approved contact. It fetches each original on the exact dependency
@@ -271,10 +321,12 @@ poll before the row queue when its original founder is disconnected and
 no helper is approved. A connected or uncertain route still takes the
 row queue and prepares a fresh authenticated request.
 
-The founder can let an already waiting Join pass one Discovery turn at
-row admission. The same Discovery keeps its responder and deadline and
-rejoins the queue. The next live Discovery has its ordinary place even
-if the requeued request expires.
+The founder can let an already waiting Join pass one Discovery or history
+inventory turn before row capture. The same request keeps its responder
+and deadline and rejoins the queue. Each class keeps its ordinary place
+after yielding until a request of that class succeeds, even across expiry
+or provider reattachment. A background founder outbox retry can also
+requeue once before capture. Save wakes and checkpoints keep their place.
 On the original warm founder, Discovery can also defer until the first
 save binds the outbox. The joined member retries on its usual cadence
 and the grant then covers only that founder's outbox.

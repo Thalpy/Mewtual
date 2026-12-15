@@ -2,6 +2,22 @@
 use super::*;
 
 #[test]
+fn default_offline_backlog_can_still_pay_to_checkpoint_every_item() {
+    let quota = super::super::engine::MEMBER_OUTBOX_DEFAULT_QUOTA;
+    assert_eq!(quota.max_pending, 512);
+    let mut head = HeadData::initial();
+    head.next_ordinal = quota.max_pending;
+    // Model a populated outbox as well as its outstanding checkpoint debt.
+    head.live_bytes = 64 * 1024 * 1024;
+    head.live_objects = 32_768;
+    let (bytes, objects) = checkpoint_commitment_data(&head);
+    assert!(bytes.unwrap() <= quota.max_live_bytes);
+    assert!(objects.unwrap() <= quota.max_live_objects);
+    head.live_bytes = quota.max_live_bytes;
+    assert!(checkpoint_commitment_data(&head).0.unwrap() > quota.max_live_bytes);
+}
+
+#[test]
 fn checkpoint_reserve_covers_growth_and_refuses_arithmetic_exhaustion() {
     let mut before = HeadData::initial();
     before.next_ordinal = 3;

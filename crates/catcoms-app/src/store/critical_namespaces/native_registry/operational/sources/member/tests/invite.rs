@@ -1869,8 +1869,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             })
             .await;
             drop(ledger);
+            // Retire only the ledger while the authenticated child is waiting.
+            // The mounted row and original carrier remain independently live.
+            let (retire_ledger, signal) = tokio::sync::watch::channel(false);
             let mut replacement = inspect()
-                .prepare_member_ledger(&view, channel, fresh.clone())
+                .prepare_member_ledger(&view, channel, RequestCancellation::new(signal, None))
                 .unwrap();
             assert_eq!(
                 inspect()
@@ -1878,6 +1881,22 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .unwrap(),
                 V2OrdinaryReceiveStatus::WaitingForDependencies(parents.to_vec()),
             );
+            retire_ledger.send_replace(true);
+            assert!(!replacement.is_current_cached());
+            assert!(child.is_for_original_row_cached(&view));
+            assert_eq!(
+                inspect().stage_received_member_with_history(
+                    &mut replacement,
+                    &child,
+                    &fresh,
+                    &mut rng
+                ),
+                Err(crate::store::V2MemberSaveRefusal::Stale),
+            );
+            drop(replacement);
+            let mut replacement = inspect()
+                .prepare_member_ledger(&view, channel, fresh.clone())
+                .unwrap();
             assert_eq!(
                 inspect()
                     .stage_received_member_with_history(&mut replacement, &child, &fresh, &mut rng)
@@ -6773,6 +6792,15 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             assert!(archived.with_publication(|_| panic!("retired archived original escaped")).is_err());
             assert!(result.with_publication(|_| panic!("retired original view escaped")).is_err());
             assert!(!received.is_for_original_row_cached(&selection));
+            // A new caller cannot revive an authenticated but retired frame.
+            // Only a separate authorized history read can supply it again.
+            let mut stage_rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x77b0);
+            assert_eq!(
+                recovered_row().stage_received_member_with_history(
+                    &mut ledger, &received, &fresh, &mut stage_rng,
+                ),
+                Err(V2MemberSaveRefusal::Stale),
+            );
         }).await.expect("bounded joined message and exact acknowledgement over native TCP");
     } else {
         assert!(recovered_row()

@@ -1,9 +1,8 @@
-# Native TCP task lifetime (in progress; not integrated)
+# Native TCP task lifetime
 
-Chat V2 remains disabled. The Root authoring producer now uses this
-separate Net constructor under focused validation; native command integration
-is still absent. Existing transport constructors keep
-their current behavior. No native, physical-vault or remote acceptance is claimed.
+The native Chat V2 preview uses this Net constructor. The creation-time
+named relay change has had static review only. Earlier test results below
+predate that change. Remote acceptance remains open.
 
 `NativeTcpPreparation` is cached before key-bearing construction. Its original
 Actor token is armed before the Swarm is built. The same token moves into the
@@ -32,11 +31,17 @@ after count zero; the drain therefore establishes tracked-task completion, not
 physical release or SDK drainage. Canonical Root/native retirement must keep the
 same runtimes and handle interrupted retirement tasks; that integration is open.
 
-This initial constructor supports direct TCP/Noise/yamux and member-relay
-transport. DNS, WebSocket and QUIC are absent. In the locked dependency versions,
-TCP/Noise/yamux futures use Swarm's Executor. Quinn's endpoint driver spawns
-through its own runtime, so a Swarm-only tracker cannot claim its TLS/key work.
-No existing QUIC or WebSocket path is changed or credited by these checks.
+The constructor supports direct TCP/Noise/yamux and member-relay transport.
+Only the local founder's explicit creation setting enables a dial-only DNS
+branch for one exact TCP peer. The resolver receives a public-socket TCP
+dialer. Noise and yamux remain above it under Swarm's Executor. Public DNS
+helper work can outlive the tracked futures. There is no general DNS dialer
+for invitations, contact hints or restart. Dialing a relay makes no reservation.
+
+The pinned WebSocket client does not apply the listener's frame-size cap
+to inbound client frames. Quinn's endpoint driver uses its own runtime.
+Native WebSocket and QUIC remain deferred pending bounded reads and a
+verified lifetime for key-bearing work.
 
 Ordinary construction leaves automatic router mapping disabled. The explicit
 product variant can enable it. Mapping helpers hold public address/port

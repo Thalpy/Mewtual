@@ -431,6 +431,7 @@ fn indexed_archive_target_audit_preserves_the_exact_edit_delete_chain_and_quota(
         )
         .unwrap();
     assert_eq!(page.actions, vec![target]);
+    assert!(page.at_capacity, "the edit and deletion also consume slots");
     drop(page);
     let (_owner, negative) = tokio::sync::watch::channel(false);
     let caller = catcoms_rt::RequestCancellation::new(negative, None);

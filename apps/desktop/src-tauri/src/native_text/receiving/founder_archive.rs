@@ -26,7 +26,7 @@ const PAGE_MS: u64 = 90_000;
 const CURSOR_USE_MS: u64 = 270_000;
 const REFRESH_LEAD_MS: u64 =
     PAGE_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS + 5 * TURN_MS;
-const MAX_PAGES: usize = 256;
+const MAX_PAGES: usize = catcoms_app::store::NativeTextJoinedArchivedActions::MAX_INVENTORY_PAGES;
 
 struct Peer {
     holder: NativeTextFounderArchivePeer,

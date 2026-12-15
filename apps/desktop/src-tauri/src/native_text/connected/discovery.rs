@@ -10,13 +10,17 @@ use std::time::Duration;
 const TURN: Duration = Duration::from_millis(750);
 const INGRESS_TURN: Duration = Duration::from_millis(100);
 
-pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
+pub(super) async fn run<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: &Arc<Source>,
+    routes: &NetworkChangeSignal,
+) {
     // A receiver may retire with its current mesh attachment while the row
     // remains mounted. Recreate the paid session so passive discovery and the
     // Files and Studio services recover together on the replacement attachment.
     let row = source.negative();
     while !row.is_cancelled() {
-        run_attachment(app, source).await;
+        run_attachment(app, source, routes).await;
     }
 }
 
@@ -25,7 +29,7 @@ pub(super) async fn run<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &A
 /// releasing the row each time. An authenticated waiter may cancel the whole
 /// future. Only its original paid request or reply waits. The delay holds
 /// no row lock or signing authority.
-async fn capture_turn(
+pub(super) async fn capture_turn(
     state: &AppState,
     source: &Source,
     mut scope: RequestCancellation,
@@ -43,7 +47,11 @@ async fn capture_turn(
     None
 }
 
-async fn run_attachment<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc<Source>) {
+async fn run_attachment<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    source: &Arc<Source>,
+    routes: &NetworkChangeSignal,
+) {
     let state = app.state::<AppState>();
     let mut stop = source.negative();
     // Only this already installed native Text V2 row opts in. Every
@@ -80,7 +88,7 @@ async fn run_attachment<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &A
         _ = serve(&state, source, session.clone(), requests) => {},
         _ = super::super::files::remote::serve_joined(app,source,&session) => {},
         _ = super::super::studio_peers::run(app,source,&session) => {},
-        _ = scan(&state, source, session.clone()) => {},
+        _ = scan(&state, source, session.clone(), routes) => {},
     }
 }
 
@@ -146,7 +154,12 @@ async fn serve(
     }
 }
 
-async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoinedDiscovery>) {
+async fn scan(
+    state: &AppState,
+    source: &Arc<Source>,
+    session: Arc<NativeTextJoinedDiscovery>,
+    routes: &NetworkChangeSignal,
+) {
     let mut cursor = ProbeCursor::default();
     let scope = source.negative();
     loop {
@@ -296,6 +309,7 @@ async fn scan(state: &AppState, source: &Arc<Source>, session: Arc<NativeTextJoi
         }
         if matches!(accepted, Ok(Ok(true))) {
             source.member_work().request_workspace_replay();
+            routes.notify();
         }
         #[cfg(test)]
         if let Some((observer, attempt)) = probe_observer

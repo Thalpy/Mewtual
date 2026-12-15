@@ -1355,14 +1355,37 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     let found = found_request(&main, 1, "History");
     run(&queue).await;
     let found = found_value(found.await.unwrap());
-    let saved = native_send_request(&main, &found, 4, "Original");
-    run(&queue).await;
-    found_value(saved.await.unwrap());
+    // Startup may own the table before dispatch. Retry only synchronous
+    // Busy on this generation. Never retry a worker past its reply fence.
+    let (saved, write) = unpolled_request(
+        &main,
+        &queue,
+        "send_message",
+        &native_send_args(&found, 4, "Original"),
+        sending::BUSY,
+    )
+    .await;
+    write.await;
+    assert_eq!(
+        found_value(saved.await.unwrap())["disposition"],
+        "saved-local"
+    );
+    let page = serde_json::json!({
+        "server": found["server"], "channel": found["channel"],
+        "expectedContext": found["context"], "start": "0", "endExclusive": null, "limit": 8,
+    });
+    let read = || unpolled_request(&main, &queue, "get_message_page", &page, history::BUSY);
+    let require_stale = |response| {
+        let tauri::ipc::InvokeResponse::Err(error) = response else {
+            panic!("the retired history page escaped");
+        };
+        assert_eq!(error.0.as_str(), Some(history::STALE));
+    };
     let state = app.state::<AppState>();
     let edge = AdmissionBarrier::new();
     *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
-    let reply = native_history_request(&main, &found, "0", None, 8);
-    let task = tokio::spawn(queue.lock().unwrap().pop().unwrap());
+    let (reply, task) = read().await;
+    let task = tokio::spawn(task);
     timeout(Duration::from_secs(60), edge.arrived.notified())
         .await
         .unwrap();
@@ -1373,15 +1396,15 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     };
     edge.release.notify_one();
     task.await.unwrap();
-    refused(reply.await.unwrap());
+    require_stale(reply.await.unwrap());
     let replacement = {
         let mut table = state.servers.lock().await;
         std::mem::replace(&mut *table, original)
     };
     let edge = AdmissionBarrier::new();
     *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
-    let reply = native_history_request(&main, &found, "0", None, 8);
-    let task = tokio::spawn(queue.lock().unwrap().pop().unwrap());
+    let (reply, task) = read().await;
+    let task = tokio::spawn(task);
     timeout(Duration::from_secs(60), edge.arrived.notified())
         .await
         .unwrap();
@@ -1393,19 +1416,19 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     .unwrap();
     edge.release.notify_one();
     task.await.unwrap();
-    refused(reply.await.unwrap());
+    require_stale(reply.await.unwrap());
     *state.native_text.text_reply_edge.lock().unwrap() = None;
     unlock_current(&app, &main, &queue).await;
-    let retry = native_history_request(&main, &found, "0", None, 8);
-    run(&queue).await;
+    let (retry, task) = read().await;
+    task.await;
     assert_eq!(
         found_value(retry.await.unwrap())["items"][0]["body"]["text"],
         "Original"
     );
     let edge = AdmissionBarrier::new();
     *state.native_text.text_reply_edge.lock().unwrap() = Some(edge.clone());
-    let reply = native_history_request(&main, &found, "0", None, 8);
-    let task = tokio::spawn(queue.lock().unwrap().pop().unwrap());
+    let (reply, task) = read().await;
+    let task = tokio::spawn(task);
     timeout(Duration::from_secs(60), edge.arrived.notified())
         .await
         .unwrap();
@@ -1422,7 +1445,7 @@ async fn native_text_history_reply_rechecks_same_id_incarnation_and_does_not_hol
     catcoms_storage::acquire_vault_session(root.path().join("vault")).unwrap();
     edge.release.notify_one();
     task.await.unwrap();
-    refused(reply.await.unwrap());
+    require_stale(reply.await.unwrap());
     drop(close);
     drop(replacement);
 }
@@ -1957,6 +1980,9 @@ enum CommandCompletion<'a> {
     // are separate scan turns, even when the vault is otherwise idle.
     Counted(&'a mut usize),
     Reply(&'a mut tokio::task::JoinSet<()>),
+    // Preserve pre-cover retries, but return the very first IPC result
+    // after the mint probe sees a journal-covered packet, including Busy.
+    CoveredMint(&'a MembershipReplyProbe),
 }
 
 async fn command_after_busy_at(
@@ -1977,6 +2003,12 @@ async fn command_after_busy_at(
             match &mut completion {
                 CommandCompletion::Worker | CommandCompletion::Counted(_) => work.await,
                 CommandCompletion::Reply(startups) => drop(startups.spawn(work)),
+                CommandCompletion::CoveredMint(probe) => {
+                    work.await;
+                    if probe.body.lock().unwrap().is_some() {
+                        return reply.await.unwrap();
+                    }
+                }
             }
         }
         match reply.await.unwrap() {
@@ -8336,7 +8368,12 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
         request.clone(),
     )
     .await;
-    refused(failed);
+    // Busy or Stale can precede the write and cannot prove that a failed
+    // durable clear revoked the already queued restore.
+    let tauri::ipc::InvokeResponse::Err(error) = failed else {
+        panic!("the blocked consent stage must reject Forget");
+    };
+    assert_eq!(error.0, serde_json::json!(membership::FAILED));
     assert!(queued.connect(&state.endpoint_dials).await.is_err());
     assert!(
         attempt(&state, id).await.unwrap().is_none(),
@@ -9503,6 +9540,70 @@ async fn assert_cold_founder_startup_refused(path: &std::path::Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, window, queue) = app(root.path().join("vault"), None, true);
+    unlock_current(&app, &window, &queue).await;
+    let found = found_request(&window, 1, "Mint retry");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    let args = serde_json::json!({"server": found["server"], "expectedContext": found["context"]});
+    let state = app.state::<AppState>();
+    {
+        let _table = state.servers.lock().await;
+        let reply = invite_command(&window, "mint_invite_fresh", args.clone());
+        assert!(queue.lock().unwrap().is_empty());
+        let tauri::ipc::InvokeResponse::Err(error) = reply.await.unwrap() else {
+            panic!("the busy table must block dispatch");
+        };
+        assert_eq!(error.0, serde_json::json!(invite_mint::BUSY));
+    }
+
+    let probe = MembershipReplyProbe::new();
+    *state.native_text.mint_reply_probe.lock().unwrap() = Some(probe.clone());
+    let code = timeout(Duration::from_secs(15), async {
+        let mint = command_after_busy_at(
+            &window,
+            &queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            args.clone(),
+            CommandCompletion::CoveredMint(&probe),
+        );
+        tokio::pin!(mint);
+        tokio::select! {
+            _ = probe.ready.arrived.notified() => {}
+            _ = &mut mint => panic!("mint ended before covering its packet"),
+        }
+        {
+            let _table = state.servers.lock().await;
+            probe.ready.release.notify_one();
+            let tauri::ipc::InvokeResponse::Err(error) = mint.await else {
+                panic!("the covered packet escaped the busy reply fence");
+            };
+            assert_eq!(error.0, serde_json::json!(invite_mint::BUSY));
+        }
+
+        // A separate invocation must recover exactly the covered bytes.
+        command_value_after_busy(
+            &window,
+            &queue,
+            "mint_invite_fresh",
+            invite_mint::BUSY,
+            args,
+        )
+        .await
+    })
+    .await
+    .expect("the identical retry must publish the original covered invite");
+    assert!(code.is_string());
+    assert_eq!(
+        *probe.body.lock().unwrap(),
+        Some(blake3::hash(&serde_json::to_vec(&code).unwrap()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_text_connected_join_gated_route_publishes_one_original_joined_row() {
     native_text_connected_join(false).await;
 }
@@ -9581,7 +9682,7 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     let history = AdmissionBarrier::new();
     *joiner_state.native_text.join_startup_edge.lock().unwrap() = Some(startup.clone());
     let original = join("127.0.0.1", "Member");
-    let join_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
+    let mut join_task = tokio::spawn(joiner_queue.lock().unwrap().pop().unwrap());
     let initial_response = tokio::time::timeout(Duration::from_secs(30), async {
         let release = async {
             SystemClock.sleep(Duration::from_millis(100)).await;
@@ -9647,7 +9748,43 @@ async fn native_text_connected_join(block_delete_archive: bool) {
     timeout(Duration::from_secs(5), history.arrived.notified())
         .await
         .expect("first history read holds the original metadata slot");
+    // Exercise the other startup order in the delete variant. Leave just
+    // enough credit for the installed Source, with none for its provider.
+    // Unlock must be able to return while this exact row waits. The normal
+    // Join startup below must share that claim and the receiver must attach
+    // once we release the credits and the paused history read.
+    let receiver_ready = block_delete_archive.then(AdmissionBarrier::new);
+    if let Some(ready) = &receiver_ready {
+        *joiner_state
+            .native_text
+            .join_history_receive_edge
+            .lock()
+            .unwrap() = Some(ready.clone());
+        let target = joiner_state.native_text.ui_state.original_target().unwrap();
+        let mut held = Vec::new();
+        while let Ok(payment) = joiner_state.native_text.ui_budget.prepare() {
+            held.push(payment);
+        }
+        drop(held.pop().unwrap());
+        timeout(
+            Duration::from_secs(5),
+            connected::start_current(joiner.handle(), &joiner_state, generation, &target),
+        )
+        .await
+        .expect("provider budget pressure must not block startup");
+        assert!(joiner_state.native_text.ui_budget.prepare().is_err());
+        drop(held);
+    }
     startup.release.notify_one();
+    if receiver_ready.is_some() {
+        // Finish duplicate startup before taking the table below. Waiting
+        // for the probe while another start holds the UI commit would
+        // invert the order of those locks.
+        timeout(Duration::from_secs(5), &mut join_task)
+            .await
+            .expect("duplicate Join startup shares the existing worker claim")
+            .unwrap();
+    }
     timeout(
         Duration::from_secs(5),
         joiner_state.native_text.join_startup_busy.notified(),
@@ -9692,10 +9829,17 @@ async fn native_text_connected_join(block_delete_archive: bool) {
         found_value(first_history.await.unwrap())["items"],
         serde_json::json!([])
     );
-    timeout(Duration::from_secs(15), join_task)
-        .await
-        .expect("the original Join starts its workers after history drains")
-        .unwrap();
+    if let Some(ready) = receiver_ready {
+        timeout(Duration::from_secs(10), ready.arrived.notified())
+            .await
+            .expect("the receiver resumed on the same installed row");
+        ready.release.notify_one();
+    } else {
+        timeout(Duration::from_secs(15), join_task)
+            .await
+            .expect("the original Join starts its workers after history drains")
+            .unwrap();
+    }
     let state = joiner.state::<AppState>();
     let instance = state
         .servers

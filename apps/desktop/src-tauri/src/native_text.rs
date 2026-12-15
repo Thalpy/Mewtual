@@ -61,6 +61,8 @@ pub(super) struct Registry {
     // A remote preview can wait for several network windows after releasing its member turn.
     file_reads: Arc<Semaphore>,
     #[cfg(test)]
+    mint_reply_probe: StdMutex<Option<Arc<tests::MembershipReplyProbe>>>,
+    #[cfg(test)]
     founder_route_edge: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
     #[cfg(test)]
     share_prepare_busy: StdMutex<Option<Arc<tests::AdmissionBarrier>>>,
@@ -269,6 +271,8 @@ impl Default for Registry {
             studio_requests: Arc::new(Semaphore::new(1)),
             pixel_visit: Default::default(),
             file_reads: Arc::new(Semaphore::new(1)),
+            #[cfg(test)]
+            mint_reply_probe: StdMutex::new(None),
             #[cfg(test)]
             founder_route_edge: StdMutex::new(None),
             #[cfg(test)]
