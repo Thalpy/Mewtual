@@ -7,7 +7,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: chat-v2-alpha-26-release
+  group: chat-v2-preview-release
   cancel-in-progress: false
 
 env:
@@ -21,6 +21,7 @@ jobs:
     runs-on: windows-latest
     outputs:
       releaseId: ${{ steps.build.outputs.releaseId }}
+      version: ${{ steps.identity.outputs.version }}
 
     steps:
       - uses: actions/checkout@v4
@@ -36,13 +37,16 @@ jobs:
           key: chat-v2-alpha-preview
 
       - name: Check exact preview identity and version
+        id: identity
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           conf=apps/desktop/src-tauri/tauri.conf.json
-          jq -e '.version == "0.3.0-alpha.26"
+          version=$(jq -er '.version | select(test("^0[.]3[.]0-alpha[.](0|[1-9][0-9]*)$"))' "$conf")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          jq -e '.version != null
             and .productName == "Mewtual Chat V2 Preview"
             and .identifier == "com.catcoms.desktop.chat-v2-preview"
             and .mainBinaryName == "mewtual-chat-v2-preview"
@@ -55,7 +59,7 @@ jobs:
           crate=$(grep -m1 '^version = ' apps/desktop/src-tauri/Cargo.toml | cut -d'"' -f2)
           clock=$(grep -A1 'name = "mewtual-desktop"' apps/desktop/src-tauri/Cargo.lock | grep -m1 '^version = ' | cut -d'"' -f2)
           for got in "$pkg" "$lock" "$npm_root" "$crate" "$clock"; do
-            test "$got" = "0.3.0-alpha.26"
+            test "$got" = "$version"
           done
           for lockfile in Cargo.lock apps/desktop/src-tauri/Cargo.lock; do
             snow=$(grep -A1 '^name = "snow"$' "$lockfile" | grep '^version = ')
@@ -63,9 +67,9 @@ jobs:
           done
           grep -Fx 'const ENABLED: bool = true;' apps/desktop/src-tauri/src/native_text.rs
           published=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq '.[] | select(.tag_name == "v0.3.0-alpha.26" and .draft == false) | .id')
+            --jq ".[] | select(.tag_name == \"v$version\" and .draft == false) | .id")
           test -z "$published"
-          tag=$(git ls-remote origin refs/tags/v0.3.0-alpha.26)
+          tag=$(git ls-remote origin "refs/tags/v$version")
           test -z "$tag"
       - run: npm --prefix apps/desktop ci
       - run: npm --prefix apps/desktop test
@@ -202,15 +206,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_ID: ${{ needs.windows.outputs.releaseId }}
+          version: ${{ needs.windows.outputs.version }}
         run: |
           set -euo pipefail
           same_tag=$(gh api "repos/$GITHUB_REPOSITORY/releases" --paginate \
-            --jq '.[] | select(.tag_name == "v0.3.0-alpha.26") | .id')
+            --jq ".[] | select(.tag_name == \"v$version\") | .id")
           test "$same_tag" = "$RELEASE_ID"
-          tag=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" refs/tags/v0.3.0-alpha.26)
+          tag=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "refs/tags/v$version")
           test -z "$tag"
-          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -e --arg sha "$GITHUB_SHA" '
+          gh api "repos/$GITHUB_REPOSITORY/releases/$RELEASE_ID" | jq -e --arg sha "$GITHUB_SHA" --arg tag "v$version" '
             def one($suffix): [.assets[] | select(.name | endswith($suffix))] | length == 1;
-            .target_commitish == $sha and .tag_name == "v0.3.0-alpha.26" and .draft and .prerelease
+            .target_commitish == $sha and .tag_name == $tag and .draft and .prerelease
               and (.assets | length == 3 and all(.[]; .state == "uploaded" and .size > 0))
               and one("-setup.exe") and one(".AppImage") and one(".deb")'

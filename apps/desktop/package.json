@@ -15,7 +15,8 @@
     "tauri": "tauri",
     "fix-brick": "node scripts/fix-brick.mjs",
     "notices": "node scripts/gen-notices.mjs",
-    "build-and-release": "node scripts/build-and-release.mjs"
+    "build-and-release": "node scripts/build-and-release.mjs",
+    "local-release": "node scripts/local-release.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4",
