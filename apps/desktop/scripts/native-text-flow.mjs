@@ -15,7 +15,10 @@ export const nativeTextFlowExpression = String.raw`(async () => {
   };
   if (new URLSearchParams(location.search).get('nativeText') === 'empty') {
     const entry = document.querySelector('[aria-label="Find or create a group"]');
-    const localEntry = !!entry && !document.querySelector('#start-tab-join') && !!entry.querySelector('textarea');
+    // V2 shares the wide tabbed start surface (contract change, Dec 2026). A V2 vault with no
+    // groups opens on Found; the legacy-only folds (pairing, connection check) are absent.
+    const localEntry = !!entry && entry.querySelector('#start-tab-found')?.getAttribute('aria-selected') === 'true'
+      && !entry.querySelector('.st-secondary') && !entry.querySelector('.start-trust');
     const calls = [], base = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
     let holdMint = false, releaseMint, releaseFirstSelection, releaseFirstSend;
     let holdFirstSelection = true, dispatched = 0;
@@ -51,8 +54,9 @@ export const nativeTextFlowExpression = String.raw`(async () => {
       if (command === 'mint_invite_fresh' && holdMint) await new Promise(resolve => { releaseMint = resolve; });
       return result;
     };
-    const fields = entry.querySelectorAll('input'); input(fields[0], 'Rowan'); input(fields[1], 'New local group');
-    entry.querySelector('button').click();
+    input(entry.querySelector('.st-me input'), 'Rowan');
+    input(entry.querySelector('#start-panel-found input'), 'New local group');
+    [...entry.querySelectorAll('button')].find(b => b.textContent.trim() === 'Create group').click();
     await wait(() => document.querySelector('.native-saved-chat'), 'created group selected');
     await wait(() => !document.querySelector('.native-saved-rows[aria-busy="true"]'), 'created history loaded');
     await wait(() => document.querySelector('#native-member-list h3')?.textContent.includes('(1)'), 'solo founder');
@@ -124,15 +128,23 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     };
     const closeSettings = () => settings().querySelector('.stx-esc').click();
     await openInvites();
-    const mint = () => button('Create invitation');
+    const mint = () => button('Generate an invite');
     await wait(() => mint(), 'founder settings');
     mint().click();
-    await wait(() => settings()?.querySelector('input[readonly]')?.value === 'c5'.repeat(64), 'scoped invitation');
+    await wait(() => settings()?.querySelector('textarea.invite-code[readonly]')?.value === 'c5'.repeat(64), 'scoped invitation');
+    if (!button('Copy invite') || !button('Generate new invite')) throw new Error('revealed invite lacks its copy and regenerate actions');
+    closeSettings();
+    await wait(() => !settings(), 'closed settings before the sidebar shortcut');
+    // The founder's sidebar shortcut opens the same page (the roster has confirmed founder).
+    await wait(() => document.querySelector('.invite-quick'), 'founder invite shortcut');
+    document.querySelector('.invite-quick').click();
+    await wait(() => mint(), 'shortcut opens Invites');
+    if (settings().querySelector('textarea.invite-code')) throw new Error('shortcut re-exposed the earlier invitation');
     closeSettings();
     await wait(() => !settings(), 'closed settings retire the invitation reveal');
     await openInvites();
     await wait(() => mint(), 'settings reopened');
-    if (settings().querySelector('input[readonly]')) throw new Error('previous invitation exposed on reopening');
+    if (settings().querySelector('textarea.invite-code')) throw new Error('previous invitation exposed on reopening');
     holdMint = true;
     mint().click();
     await wait(() => releaseMint, 'second invitation reply held');
@@ -141,7 +153,7 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     releaseMint();
     await openInvites();
     await wait(() => mint() && !mint().disabled, 'late invitation finished after close');
-    if (settings().querySelector('input[readonly]')) throw new Error('late invitation exposed on a different settings visit');
+    if (settings().querySelector('textarea.invite-code')) throw new Error('late invitation exposed on a different settings visit');
     button('Members').click();
     await wait(() => settings()?.querySelector('.member-row')?.textContent.includes('Rowan (you)'), 'original roster in settings');
     button('Leave Server').click();

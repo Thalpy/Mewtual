@@ -74,13 +74,39 @@ test("the actual rejoin form scopes the approved host and discards a late checkp
   });
 });
 
-test("actual Native startup actions and keyboard navigation cannot enter Legacy joining or DMs",async()=>{
+test("actual Native startup actions cannot enter Legacy joining or DMs",async()=>{
  const f=new Function(`let chatBackend="text-v2",startTab="found",activeServerId=null;
-   ${["join","applyJoinReply","newDm","addFriend","openNewDm","openAddFriend","enterDmHome","openInbox","startTabArrows","addChannel","channelMenu"].map(production).join("\n")}
-   return async()=>{await join();await applyJoinReply();await newDm();await addFriend();await addChannel();if(channelMenu({id:"1",name:"general"}).length)throw new Error("Legacy channel menu");openNewDm();openAddFriend();enterDmHome();openInbox();startTabArrows({key:"ArrowLeft"});return startTab;};
+   ${["join","applyJoinReply","newDm","addFriend","openNewDm","openAddFriend","enterDmHome","openInbox","addChannel","channelMenu"].map(production).join("\n")}
+   return async()=>{await join();await applyJoinReply();await newDm();await addFriend();await addChannel();if(channelMenu({id:"1",name:"general"}).length)throw new Error("Legacy channel menu");openNewDm();openAddFriend();enterDmHome();openInbox();return startTab;};
  `)();
  assert.equal(await f(),"found");
- assert.ok(source.includes('chatBackend === "text-v2" && (servers.length === 0 || showAdd)'));
+});
+// Contract change (Dec 2026): V2 used to get its own single-column form, and the start tabs were
+// legacy-only, so arrow keys were refused for V2. V2 now shares the wide tabbed surface; the
+// safety property moved from "V2 never sees the tabs" to "every V2 control on them routes to a
+// V2 command", which the source checks below pin.
+test("Native start tabs switch with the keyboard and route to V2 commands only",()=>{
+ const focused:string[]=[];
+ const f=new Function("document",`let chatBackend="text-v2",startTab="found";
+   ${production("startTabArrows")}
+   return ()=>{const prevented=[];startTabArrows({key:"ArrowLeft",preventDefault(){prevented.push(1);}});const afterLeft=startTab;
+     startTabArrows({key:"Enter",preventDefault(){prevented.push(2);}});return {afterLeft,afterEnter:startTab,prevented};};
+ `)({getElementById:(id:string)=>({focus(){focused.push(id);}})});
+ assert.deepEqual(f(),{afterLeft:"join",afterEnter:"join",prevented:[1]});
+ assert.deepEqual(focused,["start-tab-join"]);
+ // The separate V2 form is gone; the shared surface decides per control.
+ assert.ok(!source.includes('chatBackend === "text-v2" && (servers.length === 0 || showAdd)'));
+ assert.ok(source.includes('{@const v2 = chatBackend === "text-v2"}'));
+ const start=source.indexOf('{@const v2 = chatBackend === "text-v2"}');
+ const end=source.indexOf("{:else}\n",source.indexOf('{#if error}<p class="muted" style="color:#ff6b6b"',start));
+ assert.ok(start>=0&&end>start);
+ const surface=source.slice(start,end);
+ // The V2 join button calls joinNative; the legacy `join` is only reachable from the non-V2 branch.
+ assert.match(surface,/\{#if v2\}[\s\S]*?<button onclick=\{joinNative\}/);
+ assert.match(surface,/\{:else\}\s*<button onclick=\{join\} disabled=\{busy \|\| !joinInvite/);
+ // Pairing and the connection check (legacy commands) sit behind `{#if !v2}`.
+ const strip=surface.indexOf('<div class="st-secondary">');
+ assert.ok(strip>0&&/\{#if !v2\}\s*$/.test(surface.slice(0,strip)));
 });
 test("V2 Inbox and news shortcuts cannot dispatch legacy News reads",async()=>{
  const run=new Function(`let chatBackend="text-v2",activeServerId=1,locked=false,uiStateReady=true,nativeSelectedRemoved=false;
