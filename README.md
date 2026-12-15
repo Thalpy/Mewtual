@@ -372,9 +372,25 @@ real-desktop media boundary.
 <details>
 <summary><strong>Publish a GitHub alpha (maintainers)</strong></summary>
 
-This checkout builds the isolated Chat V2 Preview. Dispatch its guarded workflow
-from the matching preview release branch. The regular-release steps below apply
-on branches with the regular bundle identity and signed updater configuration.
+**Chat V2 Preview** uses a separate release process. This checkout's workflow only
+builds the pinned preview on `release/chat-v2-alpha.24`. Dispatch it from that
+branch and skip the regular alpha script below.
+
+**Regular desktop updates** require the regular bundle identity and signed updater
+configuration. Check out the intended release branch with a clean working tree,
+sign in with `gh auth login` if needed, then run this from the repository root.
+
+```sh
+npm --prefix apps/desktop run build-and-release
+```
+
+The script runs frontend tests and checks, increments `alpha.N` automatically,
+updates the changelog and notices, and builds locally. Leave the version bump
+to the script. It edits files **before** asking for confirmation to commit, push
+and start GitHub Actions. Once the workflow finishes, follow step 4 below to
+review and publish the draft. Append `-- --help` to see options without editing files.
+
+**Manual alternative**
 
 The manual **Release desktop alpha** workflow in `.github/workflows/release.yml` runs the frontend
 checks, builds the Windows installer and the Linux `.AppImage` and `.deb` with the updater config
