@@ -5,11 +5,13 @@ catcoms_rt::redacted_debug! {
 }
 
 use super::*;
+mod voice;
 use catcoms_replication::chat::{
     owner_facts::OwnerFactId, owner_header::OwnerBodyId, owner_profile::MAX_CURRENT_MEMBERS,
     owner_state::transition::ReplayMath, V2FrozenAdmission, V2GeneralPrefixVerifier,
 };
 use critical_namespaces::{read_pool::CatalogReadReservation, refused};
+pub use voice::NativeVoicePair;
 
 #[derive(Clone, Copy, Debug)]
 pub struct NativeTextRosterMember {
@@ -26,6 +28,9 @@ impl NativeTextRosterMember {
 }
 
 pub struct NativeTextRoster {
+    // Only selected prefixes carry call comparison data. Genesis-only and
+    // pending-removal display rows cannot form a pair.
+    selection: Option<voice::Selection>,
     members: Vec<NativeTextRosterMember>,
     review_removals: Vec<NativeTextReviewRemoval>,
     can_remove: bool,
@@ -67,6 +72,7 @@ impl NativeTextRoster {
         target: OwnerBodyId,
     ) -> Result<Self, AppError> {
         Ok(Self {
+            selection: None,
             members: Vec::new(),
             review_removals: Vec::new(),
             can_remove: false,
@@ -138,7 +144,7 @@ impl NativeTextRoster {
     ) -> Result<Self, AppError> {
         replay.slot(own).ok_or_else(refused)?;
         let founder = replay.profile().spec().founder;
-        Self::prepare_with_removals(
+        let mut roster = Self::prepare_with_removals(
             store,
             replay.slots().map(|slot| NativeTextRosterMember {
                 admission: slot.image.admission,
@@ -147,7 +153,13 @@ impl NativeTextRoster {
                 you: slot.image.admission == own,
             }),
             removals,
-        )
+        )?;
+        roster.selection = Some(voice::Selection {
+            profile: replay.profile().id(),
+            header: replay.header().id(),
+            epoch: replay.mls_epoch_data(),
+        });
+        Ok(roster)
     }
 
     pub(super) fn prepare(
@@ -176,6 +188,7 @@ impl NativeTextRoster {
             return Err(refused());
         }
         Ok(Self {
+            selection: None,
             members,
             review_removals,
             can_remove: false,
