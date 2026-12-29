@@ -432,6 +432,10 @@
   let findInput = $state<HTMLInputElement>();
   let query = $state("");
   let matchIndex = $state(0);
+  // Own bodies are fetched on demand near the viewport. A zero count
+  // must not imply those unread rows were searched.
+  const unsearched = $derived(findMode === "search"
+    ? timeline.filter(row => row.original && !own[row.action]?.item).length : 0);
   const hits = $derived.by(() => {
     if (!findMode) return [];
     const term = query.trim().toLowerCase();
@@ -448,12 +452,14 @@
     followTail = false;
     gesture = null;
     document.getElementById("native-message-" + selectedHit)?.scrollIntoView({block:"center"});
+    // No scroll event fires if the last match is already visible.
+    if (viewport) followTail = !more && viewport.scrollHeight - viewport.clientHeight - viewport.scrollTop < 32;
   }
-  export function openFind(pinned = false) {
+  export function openFind(pinned = false, initial = "") {
     findMode = pinned ? "pins" : "search";
-    query = "";
+    query = initial;
     matchIndex = 0;
-    void tick().then(() => { findInput?.focus(); if (pinned) revealHit(); });
+    void tick().then(() => { findInput?.focus(); if (pinned || initial) revealHit(); });
   }
   function nextHit(step: number) {
     if (!hits.length) return;
@@ -486,7 +492,7 @@
             if (e.key === "Enter") nextHit(e.shiftKey ? -1 : 1);
           }} />
       {:else}<span>Pins in this view</span>{/if}
-      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}</small>
+      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}{#if unsearched} · {unsearched} not searched{/if}</small>
       <button type="button" class="ghost small" aria-label="Previous match" disabled={!hits.length} onclick={() => nextHit(-1)}>↑</button>
       <button type="button" class="ghost small" aria-label="Next match" disabled={!hits.length} onclick={() => nextHit(1)}>↓</button>
       <button type="button" class="ghost small" aria-label="Close search" onclick={() => findMode=null}>×</button>

@@ -128,13 +128,15 @@ The Chat V2 preview opens these seven tabs in one group per vault. Private DMs a
 multi-group navigation still need V2 support. Hover over a message tick to see its delivery state.
 
 In Chat V2, use the composer toolbar to format text, insert emoji or attach a file.
-You can also paste or drop files. Type @ to pick a member. Edits have an 8,192-byte
+You can also paste or drop files. Type @ to pick a member. Messages and edits have an 8,192-byte
 UTF-8 limit, so some emoji use more space than letters.
 
 Ctrl+F searches the messages loaded in this conversation. Pins are temporary bookmarks
 for this view. The thumbs-up button prepares a reply for you to send. Other members
 won't see your pins or a shared reaction count. Check **Settings → Pending messages**
 for outstanding V2 requests. Retry only when the conversation is available.
+After an interrupted group creation, choose **Resume creating** on the start screen
+to continue with the saved group name. Unlocking alone won't create a group.
 
 The full layout described below also covers the older chat mode. Its DMs, additional
 groups, voice calls and shared pins are unavailable in this preview.

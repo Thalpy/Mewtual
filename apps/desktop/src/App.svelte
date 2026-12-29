@@ -3569,12 +3569,13 @@
     mentionPick.q = "";
     searchPos = 0;
   }
-  function openSearch(advanced = false) {
+  function openSearch(advanced = false, initial = "") {
     if (chatBackend === "text-v2") {
       // Ctrl+F can also switch back from another tab. Wait for its keyed pane.
-      void tick().then(() => nativeChatPane?.openFind());
+      void tick().then(() => nativeChatPane?.openFind(false, initial));
       return;
     }
+    if (initial) searchQuery = initial;
     showSearch = true;
     if (advanced) showSearchAdv = true;
     // The corpus is read on demand: the open channel's live rows are only a slice of it.
@@ -3859,7 +3860,7 @@
   $effect(() => {
     pendingSendRetry.update(
       !locked && uiStateReady && !windowCloseInFlight ? uiStateLoadGeneration : null,
-      chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
+      chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && (intent.kind !== "found" || servers.length > 0) && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
       sending || (chatBackend==="text-v2" ? nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
       chatBackend === "text-v2" && (nativeHistoryLoading || nativeOwnLoading),
     );
@@ -6224,7 +6225,7 @@
   // Earlier V2 builds explicitly kept local aliases private. The editor only
   // seeds from the admitted name; a sidebar alias never enters a signed save.
   const nativeSidebarName = $derived(nativeOwnProfile?.name || cur?.displayName || nativeProfileBaseline.name);
-  const nativeMentions = $derived([mentionName(cur?.admissionNames?.personal ?? ""),mentionName(nativeOwnProfile?.name ?? "")]);
+  const nativeMentions = $derived([mentionName(cur?.admissionNames?.personal ?? ""),mentionName(nativeOwnProfile?.name ?? ""), mentionName(nativeSettingsSelf?.fingerprint ?? "")]);
   let nativeSelectedRemoved = $derived(activeServerId !== null && cur?.backend === "text-v2" && nativeConversationRemoved(activeServerId, cur.context));
   // Read once on mount even with Members closed. An interrupted founder
   // operation must recover on unlock without anyone visiting a settings page.
@@ -7874,7 +7875,7 @@
   function nativeWriterWaiting() {
     return pendingSendRetry.due || sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady);
   }
-  async function retryNativeTextRequests(firstAttemptsOnly = false) {
+  async function retryNativeTextRequests(firstAttemptsOnly = false, confirmedFound?: string) {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
     const session = uiStateLoadGeneration, retryView = viewGeneration;
     nativeRetryGeneration = session;
@@ -7885,6 +7886,10 @@
       for(const intent of Object.values(nativeTextIntents)) {
         if(locked || session!==uiStateLoadGeneration || windowCloseInFlight || chatBackend!=="text-v2")return;
         if(intent.kind==="review" || !nativeTextIntents[intent.token] || !nativeIntentCanRetry(intent))continue;
+        // A restored journal cannot tell us whether a previous group has
+        // since been left. Cleanup for an installed founder can run on its
+        // own, but creating from an empty vault needs this exact user choice.
+        if (intent.kind === "found" && !servers.length && confirmedFound !== intent.token) continue;
         if (firstAttemptsOnly && !freshNativeCreateReady(intent)) continue;
         // The prompt wake pays for one first attempt. Even a failed seal or
         // ambiguous invoke must fall back to the ordinary bounded retry timer.
@@ -8501,6 +8506,10 @@
   }
   async function sendNativeText(text:string,server:number,channel:string,manual:boolean):Promise<SendOutcome> {
     const selected=cur;if(selected?.backend!=="text-v2" || !selected.context || nativeConversationRemoved(server, selected.context))return "refused";
+    if (new TextEncoder().encode(text).length > 8192) {
+      error = "Shorten the message to 8,192 UTF-8 bytes or fewer.";
+      return "refused";
+    }
     const session=uiStateLoadGeneration,context=selected.context;
     const queueOnly = sending || nativeRetryGeneration !== null;
     const operation = queueOnly ? null : ++pendingSendNonce;
@@ -12517,7 +12526,7 @@
       { label: "Quote in reply", icon: "quote", onSelect: () => appendToDraft(m ? `> ${nameOf(m.author)}: ${trimmed}` : `> ${trimmed}`) },
     ];
     if (activeServerId !== null && cur) {
-      items.push({ label: "Search for it", icon: "search", onSelect: () => leaveStudioThen(() => { view = "chat"; openSearch(); searchQuery = trimmed; }) });
+      items.push({ label: "Search for it", icon: "search", onSelect: () => leaveStudioThen(() => { view = "chat"; openSearch(false, trimmed); }) });
     }
     items.push(...rowActions(el));
     return items;
@@ -16685,7 +16694,12 @@
     });
   }
   function onComposerKeydown(e: KeyboardEvent) {
-    if (e.isComposing || e.keyCode === 229 || (e.repeat && e.key === "Enter")) return;
+    if (e.isComposing || e.keyCode === 229) return;
+    // Native textarea repeats would edit the draft while its first seal is pending.
+    if (e.repeat && e.key === "Enter") {
+      if (!e.shiftKey || (mentionQuery !== null && mentionCandidates.length)) e.preventDefault();
+      return;
+    }
     if (mentionQuery !== null && mentionCandidates.length) {
       const n = mentionCandidates.length;
       if (e.key === "ArrowDown") { e.preventDefault(); mentionIdx = (mentionIdx + 1) % n; return; }
@@ -16699,7 +16713,9 @@
     }
     if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
-      if (!e.repeat && !uploading) void send(cur?.backend === "text-v2");
+      const native = cur?.backend === "text-v2";
+      if (native && uploading) { error = "Wait for the upload to finish before sending."; return; }
+      void send(native);
     }
   }
 
@@ -29414,7 +29430,7 @@
             {/if}
             {#if showEmoji}
               <div class="emoji-picker">
-                {#if Object.keys(emojiMap).length}
+                {#if !native && Object.keys(emojiMap).length}
                   <h4 class="emoji-set-label">server emoji</h4>
                   <div class="emoji-grid">
                     {#each Object.keys(emojiMap) as code}
@@ -30144,6 +30160,14 @@
           <small class="muted">Who you are to the people in a group, not what the group is called.</small>
         </label>
         <div class="st-identity-side">
+          {#if v2 && !servers.length}
+            {#each Object.values(nativeTextIntents) as request (request.token)}
+              {#if request.kind === "found"}
+                <button type="button" class="ghost small" disabled={busy || nativeRetryGeneration !== null || sending}
+                  onclick={() => retryNativeTextRequests(false, request.token)}>Resume creating {request.serverName}</button>
+              {/if}
+            {/each}
+          {/if}
           {#if !v2}
           <button type="button" class="ghost small" onclick={() => openSettings("pending")}>Pending messages &amp; saved drafts ({Object.keys(pendingSends).length + Object.keys(recoveredSendDrafts).length})</button>
           {/if}

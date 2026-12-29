@@ -67,6 +67,9 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     await wait(() => document.querySelector('#native-member-list h3')?.textContent.includes('(1)'), 'solo founder');
     const compose = document.querySelector('form[aria-label="Compose message"]');
     input(compose.querySelector('textarea'), 'Just me for now');
+    const repeat = new KeyboardEvent('keydown', { key: 'Enter', repeat: true, bubbles: true, cancelable: true });
+    compose.querySelector('textarea').dispatchEvent(repeat);
+    if (!repeat.defaultPrevented || dispatched) throw new Error('held Enter may not edit or send a draft');
     compose.requestSubmit();
     await wait(() => releaseFirstSend && document.querySelector('.outgoing-echo .text')?.textContent === 'Just me for now', 'immediate echo before native acknowledgement');
     if (document.querySelector('.outgoing-echo .dtick')?.textContent !== '~' || document.querySelector('.outgoing-echo button')) throw new Error('provisional echo claims a receipt or has message actions');
