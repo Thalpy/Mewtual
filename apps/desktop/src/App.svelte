@@ -7875,7 +7875,7 @@
   function nativeWriterWaiting() {
     return pendingSendRetry.due || sending || nativeQueueSeal !== null || Object.values(nativeTextIntents).some(freshNativeCreateReady);
   }
-  async function retryNativeTextRequests(firstAttemptsOnly = false, confirmedFound?: string) {
+  async function retryNativeTextRequests(firstAttemptsOnly = false, confirmedFound = "") {
     if(nativeRetryGeneration===uiStateLoadGeneration || nativeQueueSeal !== null || nativeHistoryLoading || nativeOwnLoading || busy || sending || locked || !uiStateReady || windowCloseInFlight || chatBackend!=="text-v2" || !Object.keys(nativeTextIntents).length)return;
     const session = uiStateLoadGeneration, retryView = viewGeneration;
     nativeRetryGeneration = session;
