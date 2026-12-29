@@ -10220,3 +10220,19 @@ Add or Remove. The restored path uses the actual original Source and MLS
 key, the original policy and TCP reservation, and the same selected-Head
 journal. It returns the same covered packet on a cold retry. A fresh Join
 still needs a cold Add writer. [Current contract](communication-recovery/CHAT-V2-INVITE-ISSUER.md).
+
+## Native Chat V2 call transport
+
+Connected request kind 37 reserves a separate slot on a native mesh for
+ephemeral call control. A request carries its one-byte kind and at most
+48 KiB of payload. The reply is bounded to 48 KiB. The existing connected
+exchange retains the original peer connection lifetime and cannot dial.
+There is one outgoing slot per mesh. Inbound call requests have a separate
+budget of one per mesh and eight per process. A dropped waiter does not
+make the underlying work disappear.
+
+The transport carries opaque bytes. It cannot establish room membership,
+consent, freshness or media readiness. No production call receiver is
+attached yet. An application consumer must authenticate both participants,
+check the selected room and admissions and reject stale call generations.
+Call messages must stay out of persistent chat and workspace replay.

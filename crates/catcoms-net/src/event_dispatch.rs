@@ -174,6 +174,21 @@ impl Budget {
             },
         )
     }
+    pub(super) fn native_call() -> Arc<Self> {
+        static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        Self::shared_pool(
+            &POOL,
+            Limits {
+                driver_bytes: 256 * 1024,
+                process_bytes: 2 * 1024 * 1024,
+                driver_records: 4,
+                process_records: 32,
+                driver_requests: 1,
+                process_requests: 8,
+                response_max: catcoms_rt::CHAT_V2_CALL_RESPONSE_MAX_BYTES,
+            },
+        )
+    }
     pub(super) fn native_discovery() -> Arc<Self> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         Self::shared_pool(

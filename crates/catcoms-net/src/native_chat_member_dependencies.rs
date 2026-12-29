@@ -19,6 +19,7 @@ use bytes::Bytes;
 use catcoms_rt::{
     ConnectionLease, PeerConnectionSnapshot, PeerId, ProtocolId, RequestAuthority,
     RequestCancellation, Responder, SharedRequestKeepalive, TransportError, TransportEvent,
+    CHAT_V2_CALL_KIND, CHAT_V2_CALL_REQUEST_MAX_BYTES, CHAT_V2_CALL_RESPONSE_MAX_BYTES,
     CHAT_V2_DEPENDENCY_KIND, CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES,
     CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES, CHAT_V2_DISCOVERY_KIND,
     CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES, CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,
@@ -40,6 +41,7 @@ pub struct NativeChatMemberDependencies {
     pub(super) ingress: NativeChatJoinIngress,
     pub(super) file_pages: (NativeChatJoinIngress, Weak<Semaphore>),
     pub(super) studio_pages: (NativeChatJoinIngress, Weak<Semaphore>),
+    pub(super) call_signals: (NativeChatJoinIngress, Weak<Semaphore>),
     pub(super) commands: mpsc::WeakSender<Command>,
     pub(super) connections: Weak<Connections>,
     pub(super) outbound: Weak<Semaphore>,
@@ -95,6 +97,30 @@ impl NativeChatMemberDependencies {
         let mut exchange = self.capture_request(peer)?;
         exchange.outbound = self.studio_pages.1.clone();
         Some(NativeWorkspaceStudioExchange(exchange))
+    }
+    /// Attach a single bounded receiver. Application membership, join and
+    /// replay checks are still required for every message.
+    pub fn attach_call_signals(
+        &self,
+        authority: Arc<dyn RequestAuthority>,
+    ) -> Result<NativeChatMemberDependencyRequests, NativeChatIngressAttachRefusal> {
+        let original = self.call_signals.0.clone();
+        let events = original.try_attach_checked(authority)?;
+        Ok(NativeChatMemberDependencyRequests {
+            original,
+            events,
+            kind: CHAT_V2_CALL_KIND,
+            request_bound: CHAT_V2_CALL_REQUEST_MAX_BYTES,
+            response_bound: CHAT_V2_CALL_RESPONSE_MAX_BYTES,
+        })
+    }
+    pub fn owns_call_signal(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
+        self.call_signals.0 .0.ptr_eq(&request.original.0) && request.responder.is_current()
+    }
+    pub fn capture_call_signal(&self, peer: PeerId) -> Option<NativeCallExchange> {
+        let mut exchange = self.capture_request(peer)?;
+        exchange.outbound = self.call_signals.1.clone();
+        Some(NativeCallExchange(exchange))
     }
     pub fn try_attach(
         &self,
@@ -421,6 +447,37 @@ impl NativeWorkspaceStudioExchange {
     }
 }
 
+/// A single call control exchange on the existing authenticated connection.
+/// This weak handle cannot dial or migrate to a replacement connection.
+pub struct NativeCallExchange(NativeChatMemberDependencyExchange);
+catcoms_rt::redacted_debug! {NativeCallExchange;}
+impl NativeCallExchange {
+    pub fn route_data(&self) -> (PeerId, PeerId) {
+        self.0.route_data()
+    }
+    pub fn observe_route(&self) -> NativeChatMemberDependencyObservation {
+        self.0.observe_route()
+    }
+    pub fn observe_connection(&self) -> ConnectionLease {
+        self.0.observe_connection()
+    }
+    pub async fn request(
+        self,
+        wire: &[u8],
+        scope: RequestCancellation,
+    ) -> Result<Bytes, TransportError> {
+        self.0
+            .request_bounded(
+                wire,
+                scope,
+                CHAT_V2_CALL_KIND,
+                CHAT_V2_CALL_REQUEST_MAX_BYTES,
+                CHAT_V2_CALL_RESPONSE_MAX_BYTES,
+            )
+            .await
+    }
+}
+
 pub struct NativeChatDiscoveryExchange(NativeChatMemberDependencyExchange);
 
 impl NativeChatDiscoveryExchange {
@@ -689,6 +746,7 @@ mod tests {
         let target = provider.local_peer();
         assert!(discovery.next_connected_after(None).is_none());
         assert!(discovery.capture_request(target).is_none());
+        assert!(exact.capture_call_signal(target).is_none());
         let (_ready, signal) = watch::channel(false);
         let scope = RequestCancellation::new(signal, None);
         tokio::time::timeout(Duration::from_secs(16), async {
@@ -734,6 +792,38 @@ mod tests {
                     .await,
                 Err(TransportError::Busy)
             ));
+
+            // A held discovery response cannot occupy the call lane.
+            // Demultiplex on the exact native mesh and continuous connection.
+            let mut calls = provider_exact
+                .attach_call_signals(authority.clone())
+                .unwrap();
+            let serve_call = async {
+                let signal = calls.next().await.unwrap();
+                assert!(provider_exact.owns_call_signal(&signal));
+                assert!(!provider_exact.owns_request(&signal));
+                assert!(!provider_exact.owns_studio_page(&signal));
+                assert_eq!(signal.current_data().unwrap().1, b"call control");
+                assert!(signal
+                    .observe_connection()
+                    .unwrap()
+                    .is_same(&source.observe_connection()));
+                signal
+                    .respond(
+                        Bytes::from_static(b"call reply"),
+                        authority.clone(),
+                        Arc::new(()),
+                    )
+                    .unwrap();
+            };
+            let (reply, ()) = tokio::join!(
+                exact
+                    .capture_call_signal(target)
+                    .unwrap()
+                    .request(b"call control", scope.clone()),
+                serve_call
+            );
+            assert_eq!(reply.unwrap(), Bytes::from_static(b"call reply"));
 
             let serve_exact = async {
                 let request = incoming_exact.next().await.unwrap();
