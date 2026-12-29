@@ -21,12 +21,17 @@ export const nativeTextFlowExpression = String.raw`(async () => {
       && !entry.querySelector('.st-secondary') && !entry.querySelector('.start-trust');
     const calls = [], base = window.__TAURI_INTERNALS__.invoke.bind(window.__TAURI_INTERNALS__);
     let holdMint = false, releaseMint, releaseFirstSelection, releaseFirstSend;
+    const mintScopes = [];
     let holdFirstSelection = true, dispatched = 0;
     let firstSelectionAction, releaseViewportSelection, holdViewportSelection = true;
     let releaseThirdSend, secondNotice;
     const starts = [], selectionTurns = [];
     window.__TAURI_INTERNALS__.invoke = async (command, args, options) => {
       calls.push(command);
+      if (command === 'mint_invite_fresh') {
+        mintScopes.push([args.server, args.expectedContext]);
+        if (mintScopes.length === 1) throw 'Invitations are busy. Retry the same request.';
+      }
       if (command === 'send_message') dispatched++;
       if (command === 'get_message_page' && args.start !== undefined) starts.push(args.start);
       if (command === 'get_message_page' && args.ownAction) selectionTurns.push({ action: args.ownAction, dispatched });
@@ -132,6 +137,9 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     await wait(() => mint(), 'founder settings');
     mint().click();
     await wait(() => settings()?.querySelector('textarea.invite-code[readonly]')?.value === 'c5'.repeat(64), 'scoped invitation');
+    if (mintScopes.length !== 2 || !mintScopes[0][1] || JSON.stringify(mintScopes[0]) !== JSON.stringify(mintScopes[1])) {
+      throw new Error('busy invite must retry only the original group and context');
+    }
     if (!button('Copy invite') || !button('Generate new invite')) throw new Error('revealed invite lacks its copy and regenerate actions');
     closeSettings();
     await wait(() => !settings(), 'closed settings before the sidebar shortcut');

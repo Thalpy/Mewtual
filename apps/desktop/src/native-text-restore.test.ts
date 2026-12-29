@@ -146,16 +146,26 @@ test("actual native navigation and visible-view timer never request Legacy surfa
 });
 
 test("a native invitation and a late mint error belong only to the founder's Invites visit", async () => {
-  for (const result of ["success", "failed", "closed", "closed-error", "removed", "reopened"]) {
+  for (const result of ["success", "failed", "closed", "closed-error", "removed", "reopened", "busy", "busy-close", "busy-limit"]) {
     const response = deferred<string>();
+    let attempts = 0;
     const state = {
       activeServerId: 1, cur: { backend: "text-v2", context: "mounted", invite: "" }, viewGeneration: 1,
       nativeSettingsVisit: 1, showServerSettings: true, serverSettingsPage: "invites", nativeSettingsContext: "mounted",
       windowCloseInFlight: false, unlockedViewCurrent: () => true, nativeConversationRemoved: () => false,
       nativeSettingsSelf: { founder: true }, mintingInvite: false, nativeSettingsInvite: "", nativeInviteError: "",
+      errorText: String,
+      setTimeout(done: () => void) {
+        if (result === "busy-close") state.nativeSettingsVisit++;
+        done();
+      },
       nativeChatDebug: false, invoke(command: string, args: unknown) {
+        attempts++;
         assert.equal(command, "mint_invite_fresh");
         assert.deepEqual(args, { server: 1, expectedContext: "mounted" });
+        if (result.startsWith("busy") && (attempts === 1 || result === "busy-limit")) {
+          return Promise.reject("Invitations are busy. Retry the same request.");
+        }
         return response.promise;
       },
     };
@@ -167,8 +177,9 @@ test("a native invitation and a late mint error belong only to the founder's Inv
     if (result === "failed" || result === "closed-error") response.reject(new Error("internal reason"));
     else response.resolve("single-use-bearer");
     await pending;
-    assert.equal(state.nativeSettingsInvite, result === "success" ? "single-use-bearer" : "");
-    assert.equal(!!state.nativeInviteError, result === "failed");
+    assert.equal(attempts, result === "busy-limit" ? 6 : result === "busy" ? 2 : 1);
+    assert.equal(state.nativeSettingsInvite, result === "success" || result === "busy" ? "single-use-bearer" : "");
+    assert.equal(!!state.nativeInviteError, result === "failed" || result === "busy-limit");
     assert.equal(state.cur.invite, "");
     assert.equal(state.mintingInvite, false);
   }

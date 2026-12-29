@@ -24310,8 +24310,19 @@
       try {
         // This bearer belongs to this visit. Storing it in the legacy rail's
         // server-wide invite cache would retain it after leaving this page.
-        const invite = await invoke<string>("mint_invite_fresh", { server, expectedContext: context });
-        if (current()) nativeSettingsInvite = invite;
+        // invite_mint::BUSY can also occur after publication. The backend
+        // reuses that journal entry. Only retry this explicit refusal, with
+        // the original scope, while the same founder visit is still open.
+        for (let attempt = 0; current(); attempt++) {
+          try {
+            const invite = await invoke<string>("mint_invite_fresh", { server, expectedContext: context });
+            if (current()) nativeSettingsInvite = invite;
+            return;
+          } catch (failure) {
+            if (errorText(failure) !== "Invitations are busy. Retry the same request." || attempt >= 5) throw failure;
+            await new Promise<void>(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+          }
+        }
       } catch (failure) {
         if (current()) nativeInviteError = nativeChatDebug ? errorText(failure) : "Couldn’t create an invitation. Try again.";
       } finally {
