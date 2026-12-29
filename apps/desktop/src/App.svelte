@@ -3863,7 +3863,7 @@
   $effect(() => {
     pendingSendRetry.update(
       !locked && uiStateReady && !windowCloseInFlight ? uiStateLoadGeneration : null,
-      chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(intent => intent.kind !== "review" && (intent.kind !== "found" || servers.length > 0) && nativeIntentCanRetry(intent)) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
+      chatBackend==="text-v2" ? Object.values(nativeTextIntents).some(nativeBulkRetryable) : Object.values(pendingSends).some(intent => !quarantinedPendingIntent(intent) && (intent.resolution || !intent.retryBlock)),
       sending || (chatBackend==="text-v2" ? nativeQueueSeal !== null || busy || nativeRetryGeneration===uiStateLoadGeneration : retryingPendingSends || pendingManagerOpen || pendingSendResolution !== null),
       chatBackend === "text-v2" && (nativeHistoryLoading || nativeOwnLoading),
     );
@@ -7737,6 +7737,14 @@
   function nativeConversationRemoved(server: number, context: string | undefined): boolean {
     return context !== undefined && nativeRemovedContexts[server] === context;
   }
+  // A Found without an installed group can only be resumed from Start.
+  // Keep the timer and the bulk Retry button on the same eligibility rule.
+  function nativeNeedsResume(intent: NativeTextIntent): boolean {
+    return intent.kind === "found" && !servers.length;
+  }
+  function nativeBulkRetryable(intent: NativeTextIntent): boolean {
+    return intent.kind !== "review" && !nativeNeedsResume(intent) && nativeIntentCanRetry(intent);
+  }
   function nativeIntentCanRetry(intent: NativeTextIntent): boolean {
     // A successful Found may still need cleanup after a lost reply. Only
     // its original token can match the mounted founder context. Older builds
@@ -7892,7 +7900,7 @@
         // A restored journal cannot tell us whether a previous group has
         // since been left. Cleanup for an installed founder can run on its
         // own, but creating from an empty vault needs this exact user choice.
-        if (intent.kind === "found" && !servers.length && confirmedFound !== intent.token) continue;
+        if (nativeNeedsResume(intent) && confirmedFound !== intent.token) continue;
         if (firstAttemptsOnly && !freshNativeCreateReady(intent)) continue;
         // The prompt wake pays for one first attempt. Even a failed seal or
         // ambiguous invoke must fall back to the ordinary bounded retry timer.
@@ -34670,13 +34678,13 @@
                   {#each Object.values(nativeTextIntents) as request (request.token)}
                     <p><strong>{({create:"Message", edit:"Edit", delete:"Deletion", review:"Moderation decision", found:"Group creation"})[request.kind]}</strong>
                       {#if request.kind === "review"} · Check Chat history
-                      {:else if request.kind === "found" && !servers.length}<br />Use Resume creating on the start screen.
+                      {:else if nativeNeedsResume(request)}<br />Use Resume creating on the start screen.
                       {:else if !nativeIntentCanRetry(request)} · Conversation unavailable
                       {:else if nativeUnsealedCreates[request.token]} · Waiting for a queue save
                       {:else} · Awaiting confirmation{/if}
                     </p>
                   {:else}<p>No pending requests.</p>{/each}
-                  {#if Object.values(nativeTextIntents).some(i => i.kind !== "review" && (i.kind !== "found" || servers.length > 0) && nativeIntentCanRetry(i))}
+                  {#if Object.values(nativeTextIntents).some(nativeBulkRetryable)}
                     <button type="button" disabled={busy || sending || nativeRetryGeneration !== null || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null} onclick={() => retryNativeTextRequests()}>Retry pending requests</button>
                   {/if}
                 </section>
