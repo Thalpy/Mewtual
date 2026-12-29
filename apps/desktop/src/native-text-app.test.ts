@@ -1211,8 +1211,19 @@ test("external history and a new selection wait for a send or retry's actual nat
  }
 });
 
+test("a mounted V2 group refuses another creation before retaining a retry", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7,"9",context);
+  await app.nativeFound();
+  assert.equal(app.state().submissions.length, 0);
+  assert.deepEqual(app.state().nativeTextIntents, {});
+  app.done();
+});
+
 test("a delayed old Found cannot release its replacement generation's busy owner",async()=>{
- const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);
+ // Creation now requires the empty vault screen, including after reauthentication.
+ const app=pendingManagerApp({});await app.hydrate();app.nativeEmptyVault();
  const oldReply=deferred<unknown>(),newReply=deferred<unknown>();let calls=0;
  app.answer(async()=>++calls===1?oldReply.promise:newReply.promise);
  const old=app.nativeFound();await settle();assert.equal(app.state().submissions.length,1);assert.equal(app.state().busy,true);

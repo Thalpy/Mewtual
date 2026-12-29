@@ -19,7 +19,11 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  let { rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true }: {
+  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true }: {
+    controls?: Snippet;
+    journalFull?: boolean;
+    onEmojiReply?: (action: string, emoji: string) => void;
+    openReference?: (kind: "wiki" | "event" | "status", id: string) => void;
     profileFor?: (own: boolean, admission?: string, signer?: string) => ServerProfile | undefined;
     layers?: Snippet<[ServerProfile | undefined]>;
     frameFor?: (profile:ServerProfile | undefined, own:boolean, arriving:boolean) => {bubble:string; motion:MessageFrameMotion; style:string};
@@ -50,12 +54,15 @@
   function activateText(event: MouseEvent | KeyboardEvent) {
     if (!(event.target instanceof Element)) return;
     const control = event.target.closest<HTMLElement>("[data-spoiler]:not(.revealed), [data-fx-conceal]:not(.revealed)")
-      ?? event.target.closest<HTMLElement>("[data-external-url], [data-native-file]");
+      ?? event.target.closest<HTMLElement>("[data-external-url], [data-native-file], [data-native-wiki], [data-native-status], [data-native-event]");
     if (!control || !viewport.contains(control)) return;
     const url = control.dataset.externalUrl;
     if ("key" in event && (event.repeat || !(event.key === "Enter" || (!url && event.key === " ")))) return;
     event.preventDefault();
     if (control.dataset.nativeFile) openFile?.(control.dataset.nativeFile);
+    else if (control.dataset.nativeWiki) openReference?.("wiki", control.dataset.nativeWiki);
+    else if (control.dataset.nativeStatus) openReference?.("status", control.dataset.nativeStatus);
+    else if (control.dataset.nativeEvent) openReference?.("event", control.dataset.nativeEvent);
     else if (url) openLink?.(url);
     else {
       control.classList.add("revealed");
@@ -407,13 +414,51 @@
   $effect(() => {
     if (changeTarget && own[changeTarget.action]?.item?.revision !== changeTarget.revision) cancel();
   });
+  // Never pass an oversized replacement through the persisted-request decoder.
+  // It reports a corrupt journal and cannot recover text cleared by cancel().
+  const editOversize = $derived(new TextEncoder().encode(editText).length > 8192);
   function submit() {
-    if (busy || !changeTarget || !mutate || own[changeTarget.action]?.item?.revision !== changeTarget.revision) return;
+    if (busy || journalFull || !changeTarget || !mutate || own[changeTarget.action]?.item?.revision !== changeTarget.revision) return;
     const { action, revision, editing } = changeTarget;
-    if (editing && !editText.trim()) return;
+    if (editing && (!editText.trim() || editOversize)) return;
     const value = editing ? editText : null;
     cancel();
     mutate(action, revision, value);
+  }
+  // Pins are bounded action IDs for this mounted conversation only. Never
+  // retain old bodies or expose hidden text in a search result.
+  let pins = $state<string[]>([]);
+  let findMode = $state<"search" | "pins" | null>(null);
+  let findInput = $state<HTMLInputElement>();
+  let query = $state("");
+  let matchIndex = $state(0);
+  const hits = $derived.by(() => {
+    if (!findMode) return [];
+    const term = query.trim().toLowerCase();
+    return timeline.filter(row => {
+      const body = row.original ? own[row.action]?.item?.text : row.item?.text;
+      if (!body) return false;
+      if (findMode === "pins") return pins.includes(row.action);
+      return term && nativeMessagePreview(body, body.length).toLowerCase().includes(term);
+    });
+  });
+  const selectedHit = $derived(hits[matchIndex % hits.length]?.action);
+  function revealHit() {
+    if (!selectedHit) return;
+    followTail = false;
+    gesture = null;
+    document.getElementById("native-message-" + selectedHit)?.scrollIntoView({block:"center"});
+  }
+  export function openFind(pinned = false) {
+    findMode = pinned ? "pins" : "search";
+    query = "";
+    matchIndex = 0;
+    void tick().then(() => { findInput?.focus(); if (pinned) revealHit(); });
+  }
+  function nextHit(step: number) {
+    if (!hits.length) return;
+    matchIndex = (matchIndex + step + hits.length) % hits.length;
+    revealHit();
   }
   function submitMessage() {
     if (!(composerBusy ?? busy) && text.trim()) send();
@@ -430,6 +475,22 @@
       <button onclick={() => { resume(); refresh(); }} disabled={busy || loading || archive?.loading}>Refresh local messages</button>
       {#if readArchive}<button onclick={() => { resume(); readArchive?.(false); }} disabled={busy || loading || archive?.loading}>Refresh received messages</button>{/if}
     </aside>
+  {/if}
+  {#if findMode}
+    <div class="native-find">
+      {#if findMode === "search"}
+        <input type="search" aria-label="Search loaded messages" placeholder="Search loaded messages" bind:this={findInput}
+          value={query} oninput={e => { query=e.currentTarget.value; matchIndex=0; void tick().then(revealHit); }}
+          onkeydown={e => {
+            if (e.key === "Escape") { e.stopPropagation(); findMode=null; }
+            if (e.key === "Enter") nextHit(e.shiftKey ? -1 : 1);
+          }} />
+      {:else}<span>Pins in this view</span>{/if}
+      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}</small>
+      <button type="button" class="ghost small" aria-label="Previous match" disabled={!hits.length} onclick={() => nextHit(-1)}>↑</button>
+      <button type="button" class="ghost small" aria-label="Next match" disabled={!hits.length} onclick={() => nextHit(1)}>↓</button>
+      <button type="button" class="ghost small" aria-label="Close search" onclick={() => findMode=null}>×</button>
+    </div>
   {/if}
   <ul class="native-saved-rows messages" aria-busy={loading} bind:this={viewport} use:messageControls
     onwheel={(e) => { if (e.deltaY) noteDirection(e.deltaY < 0 ? "earlier" : "newer"); }}
@@ -454,7 +515,7 @@
       {@const body = view?.text ?? row.item?.text ?? ""}
       {@const quote = parent ? own[parent]?.item?.text ?? incomingByAction.get(parent)?.text ?? "Earlier message" : null}
       {@const stamp = row.stamp}
-      <li id={"native-message-" + row.action} class:own-message={!!row.original}
+      <li id={"native-message-" + row.action} class:own-message={!!row.original} class:search-current={selectedHit === row.action}
         class={frame?.motion && frame.motion !== "none" ? "message-arrival arrival-" + frame.motion : ""}
         class:has-bubble={!!frame?.bubble} style={frame?.style}
         use:observe={row.original && readOwn && needsSelection(row.action) ? row.action : null}>
@@ -469,13 +530,21 @@
           {#if view && changeTarget?.action === row.action && changeTarget.revision === view.revision}
             <form class="msg-edit" onsubmit={(event) => { event.preventDefault(); submit(); }}>
               {#if changeTarget.editing}<textarea aria-label="Edit message" bind:value={editText}></textarea>{:else}<p>Delete this message?</p>{/if}
-              <button type="submit" disabled={busy || (changeTarget.editing && !editText.trim())}>{changeTarget.editing ? "Save edit" : "Delete message"}</button>
+              <button type="submit" disabled={busy || journalFull || (changeTarget.editing && (!editText.trim() || editOversize))}>{changeTarget.editing ? "Save edit" : "Delete message"}</button>
+              {#if journalFull}<small role="status">Wait for pending changes to save before continuing.</small>{/if}
+              {#if changeTarget.editing && editOversize}<small role="alert">Shorten the edit to 8,192 UTF-8 bytes or fewer.</small>{/if}
               <button type="button" onclick={cancel}>Cancel</button>
             </form>
           {:else if view || row.item}
             <span class="text">{@html renderNativeMessage(body, mentionName)}</span>
             <div class="msg-actions">
               {#if reply && row.item?.replyAllowed !== false}<button class="msg-action" title="Reply" aria-label="Reply" onclick={() => reply?.(row.action)} disabled={busy}>↰</button>{/if}
+              {#if onEmojiReply && row.item?.replyAllowed !== false}
+                <button type="button" class="msg-action" title="Reply with 👍 in your draft" aria-label="Emoji reply" disabled={busy || !!text || !!replyTo} onclick={() => onEmojiReply?.(row.action, "👍")}>👍</button>
+              {/if}
+              <button type="button" class="msg-action" title="Pin for this view (up to 64)" aria-label="Pin for this view"
+                aria-pressed={pins.includes(row.action)} disabled={!pins.includes(row.action) && pins.length >= 64}
+                onclick={() => pins = pins.includes(row.action) ? pins.filter(id => id !== row.action) : [...pins, row.action]}>⚑</button>
               {#if mutate && view}
                 <button class="msg-action" title="Edit" aria-label="Edit" onclick={() => begin(row.action, view.revision, view.text)} disabled={busy}>✎</button>
                 <button class="msg-action" title="Delete" aria-label="Delete" onclick={() => begin(row.action, view.revision, null)} disabled={busy}>×</button>
@@ -521,6 +590,9 @@
       <button type="button" onclick={() => reply(null)} disabled={busy}>Cancel reply</button>
     </div>
   {/if}
+  {#if controls}
+    {@render controls()}
+  {:else}
   <form class="composer" aria-label="Compose message" aria-busy={composerBusy ?? busy} onsubmit={(event) => { event.preventDefault(); submitMessage(); }}>
     <div class="composer-entry">
       <textarea class="composer-input" rows="1" aria-label="Message" placeholder={"Message #" + channel} value={text} oninput={(event) => change(event.currentTarget.value)}
@@ -529,9 +601,14 @@
     </div>
     <button type="submit" disabled={(composerBusy ?? busy) || !text.trim()}>Send</button>
   </form>
+  {/if}
 </section>
 
 <style>
+  .native-find{display:flex;align-items:center;gap:.35rem;padding:.4rem;flex-wrap:wrap}
+  .native-find input,.native-find span{flex:1;min-width:5rem}
+  .search-current{outline:1px solid var(--accent);outline-offset:-2px}
+  .msg-action[aria-pressed=true]{color:var(--accent)}
   .native-saved-chat{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
   aside{padding:.5rem;border-bottom:1px solid var(--border-soft)}
   .text{white-space:pre-wrap}.avatar.fallback{background:var(--accent-dim);color:var(--text)}

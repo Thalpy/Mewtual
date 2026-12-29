@@ -778,8 +778,16 @@
   let featureQuery = $state("");
   let filteredFeatures = $derived.by(() => {
     const q = featureQuery.trim().toLowerCase();
-    if (!q) return FEATURE_GUIDE;
-    return FEATURE_GUIDE.filter((item) =>
+    const available: FeatureGuideItem[] = chatBackend !== "text-v2" ? FEATURE_GUIDE : [
+      { group: "Conversation", title: "Chat", detail: "Messages, replies, edits, attachments, mentions and delivery ticks.", where: "Open a group → Chat", target: "surface:chat" },
+      { group: "Conversation", title: "Search and pins", detail: "Search loaded messages. Pins last until you leave this chat view.", where: "Chat → magnifier or pin", shortcut: "Ctrl+F", target: "surface:chat" },
+      { group: "Conversation", title: "Inbox", detail: "Mentions and replies in loaded messages from this group.", where: "Left rail → Inbox", target: "inbox" },
+      { group: "Conversation", title: "Pending messages", detail: "Check local saves and retry requests.", where: "Settings → Pending messages", target: "settings:pending" },
+      { group: "Community", title: "Members", detail: "View group members and the founder.", where: "Server settings → Members", target: "server:members" },
+      ...FEATURE_GUIDE.filter(item => ["surface:files","surface:downloads","surface:wiki","surface:events","settings:appearance","settings:profile","feedback","space"].includes(item.target ?? "")),
+    ];
+    if (!q) return available;
+    return available.filter((item) =>
       `${item.group} ${item.title} ${item.detail} ${item.where} ${item.shortcut ?? ""}`.toLowerCase().includes(q),
     );
   });
@@ -3562,6 +3570,11 @@
     searchPos = 0;
   }
   function openSearch(advanced = false) {
+    if (chatBackend === "text-v2") {
+      // Ctrl+F can also switch back from another tab. Wait for its keyed pane.
+      void tick().then(() => nativeChatPane?.openFind());
+      return;
+    }
     showSearch = true;
     if (advanced) showSearchAdv = true;
     // The corpus is read on demand: the open channel's live rows are only a slice of it.
@@ -3817,7 +3830,7 @@
   // A second manual press may seal a new intent while the first Create owns
   // native signing. Only the original writer and its ordered pump may dispatch.
   // Releasing a slot can re-enable Send while another native writer is still busy.
-  let nativeRetiringTokens = new SvelteSet<string>();
+  let nativeRetiringTokens = $state.raw(new SvelteSet<string>());
   let nativeWritingToken = $state<string | null>(null);
   let nativeQueueSeal = $state<symbol | null>(null);
   let nativeUnsealedCreates = $state<Record<string, boolean>>({});
@@ -7721,7 +7734,11 @@
     return context !== undefined && nativeRemovedContexts[server] === context;
   }
   function nativeIntentCanRetry(intent: NativeTextIntent): boolean {
-    return intent.kind === "found" || (!nativeConversationRemoved(intent.server, intent.expectedContext)
+    // A successful Found may still need cleanup after a lost reply. Only
+    // its original token can match the mounted founder context. Older builds
+    // also journalled impossible second groups. Never replay those here.
+    if (intent.kind === "found") return !servers.length || servers.some(row => row.context === intent.token);
+    return (!nativeConversationRemoved(intent.server, intent.expectedContext)
       && servers.some(row => row.id === intent.server && row.backend === "text-v2" && row.context === intent.expectedContext));
   }
   type NativePress = { draft: ComposerPress; manual: boolean; queueOnly: boolean };
@@ -8525,6 +8542,7 @@
 
   async function found() {
     if(uiSessionRetired)return;
+    if (chatBackend === "text-v2" && servers.length) return;
     if(chatBackend === "text-v2" && (!uiStateReady || locked || windowCloseInFlight || nativeHistoryLoading || nativeRetryGeneration===uiStateLoadGeneration || busy)) return;
     nativeInviteReview?.abort();
     busy = true;
@@ -16616,12 +16634,20 @@
   let mentionCandidates = $derived.by(() => {
     if (mentionQuery === null) return [] as { fp: string; name: string }[];
     const q = mentionQuery.toLowerCase();
+    if (cur?.backend === "text-v2") {
+      return (nativeSettingsRoster?.members ?? []).map(member => ({
+        fp: member.admission,
+        name: memberProfile(nativeProfiles[member.admission], member)?.name ||
+          (member.you && cur?.displayName ? cur.displayName : member.fingerprint),
+      })).filter(c => c.name.toLowerCase().includes(q)).slice(0, 6);
+    }
     return roster
       .map((r) => ({ fp: r.fingerprint, name: nameOf(r.fingerprint) }))
       .filter((c) => c.name.toLowerCase().includes(q))
       .slice(0, 6);
   });
   function onComposerInput(e: Event & { currentTarget: HTMLTextAreaElement }) {
+    draft = e.currentTarget.value;
     saveDraftFor(chanKey());
     const caret = e.currentTarget.selectionStart ?? draft.length;
     const m = /@([^\s@[\]]{0,30})$/.exec(draft.slice(0, caret));
@@ -16659,18 +16685,22 @@
     });
   }
   function onComposerKeydown(e: KeyboardEvent) {
+    if (e.isComposing || e.keyCode === 229 || (e.repeat && e.key === "Enter")) return;
     if (mentionQuery !== null && mentionCandidates.length) {
       const n = mentionCandidates.length;
       if (e.key === "ArrowDown") { e.preventDefault(); mentionIdx = (mentionIdx + 1) % n; return; }
       if (e.key === "ArrowUp") { e.preventDefault(); mentionIdx = (mentionIdx - 1 + n) % n; return; }
-      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pickMention(mentionCandidates[mentionIdx]); return; }
+      if (e.key === "Enter" || e.key === "Tab") { e.preventDefault(); pickMention(mentionCandidates[mentionIdx] ?? mentionCandidates[0]); return; }
       if (e.key === "Escape") { e.preventDefault(); mentionQuery = null; return; }
     }
     if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
       if (e.key === "b") { e.preventDefault(); e.stopPropagation(); wrapSelection("**"); return; }
       if (e.key === "i") { e.preventDefault(); e.stopPropagation(); wrapSelection("*"); return; }
     }
-    if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); send(); }
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      if (!e.repeat && !uploading) void send(cur?.backend === "text-v2");
+    }
   }
 
   // Mentions/replies aimed at me. `mentionChannels` holds the active server's channels with an
@@ -29351,6 +29381,116 @@
   {#if p}{@render styledName(p.name,p.color,p.font,p.effect)}{:else}{name}{/if}
 {/snippet}
 <!-- Your identity on this server, pinned to the sidebar's bottom edge → opens the profile editor. -->
+{#snippet chatComposer(native: boolean)}
+            {#if mentionQuery !== null && mentionCandidates.length}
+              <div class="mention-popup">
+                {#each mentionCandidates as c, i}
+                  <button
+                    type="button"
+                    class="mention-option"
+                    class:active={i === mentionIdx}
+                    onmousedown={(e) => { e.preventDefault(); pickMention(c); }}
+                  >
+                    {#if native}{c.name}{:else}{@render avatarTag(c.fp)}{@render nameTag(c.fp)}{/if}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+            {#if showInsert && insertTarget === "chat"}
+              {@render insertPanel()}
+            {/if}
+            {#if showEmoji}
+              <div class="emoji-picker">
+                {#if Object.keys(emojiMap).length}
+                  <h4 class="emoji-set-label">server emoji</h4>
+                  <div class="emoji-grid">
+                    {#each Object.keys(emojiMap) as code}
+                      <button class="emoji-pick" type="button" title={":" + code + ":"} onclick={() => insertEmoji(code)}>
+                        {#if emojiUrls[code]}<img src={emojiUrls[code]} alt={code} />{:else}<span class="muted">:{code}:</span>{/if}
+                      </button>
+                    {/each}
+                  </div>
+                {/if}
+                {#each EMOJI_SETS as set (set.label)}
+                  <h4 class="emoji-set-label">{set.label}</h4>
+                  <div class="emoji-grid">
+                    {#each set.list as e (e)}
+                      <button class="emoji-pick" type="button" onclick={() => insertUnicodeEmoji(e)}>{e}</button>
+                    {/each}
+                  </div>
+                {/each}
+              </div>
+            {/if}
+            {#if draftFlipnotes.length}
+              <!-- What the draft carries as flipnote embeds, as chips. The draft text stays the
+                   only source of truth (the durable send reads it as written); a chip's ✕ only
+                   edits that text, and a stale chip never cuts anything else (draft-attachments). -->
+              <div class="composer-attachments" aria-label="Attached flipnotes">
+                {#each draftFlipnotes as a (a.start)}
+                  <span class="composer-attach">
+                    <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="1"></rect><path d="M4.5 3v10M11.5 3v10M1.5 6.5h3M11.5 6.5h3M1.5 9.5h3M11.5 9.5h3"></path></svg>
+                    <span>{a.file.name}</span>
+                    <span class="meta">attached · {fmtSize(a.file.size)}</span>
+                    <button type="button" aria-label={`Remove ${a.file.name} from the message`} onclick={() => (draft = removeDraftAttachment(draft, a))}>✕</button>
+                  </span>
+                {/each}
+              </div>
+            {/if}
+            <!-- svelte-ignore a11y_no_static_element_interactions -->
+            <form
+              class="composer"
+              aria-label="Compose message"
+              aria-busy={native ? nativeManualSendBusy() : sending}
+              class:drag-over={dragOver}
+              ondragover={acceptFileDrag}
+              ondragleave={() => (dragOver = false)}
+              ondrop={(e) => onComposerDrop("chat", e)}
+              onsubmit={(e) => { e.preventDefault(); if (!native || !uploading) void send(native); }}
+            >
+              <button
+                type="button"
+                class="attach ip-toggle"
+                class:on={showInsert && insertTarget === "chat"}
+                title="Link or embed a file, one of your announcements, or a wiki page"
+                aria-label="Insert a link or embed"
+                aria-expanded={showInsert && insertTarget === "chat"}
+                onclick={() => toggleInsert("chat")}
+              >{@render icoPlus()}</button>
+              <label class="attach shift-pick" title="Attach image / video / audio (Shift+click: videos as is, without the editor)" use:shiftPick={uploadIntent}>
+                📎
+                <input
+                  type="file"
+                  accept="image/*,video/*,audio/*"
+                  multiple
+                  disabled={uploading}
+                  onchange={(e) => { embedFiles("chat", e.currentTarget.files, uploadIntent.takePick()); e.currentTarget.value = ''; }}
+                />
+              </label>
+              <div class="composer-entry">
+                <textarea
+                  aria-label="Message"
+                  bind:this={composerEl}
+                  bind:value={draft}
+                  rows="1"
+                  class="composer-input"
+                  placeholder={uploading ? "Uploading…" : dragOver ? "Drop to embed…" : "Message #" + activeName()}
+                  onpaste={(e) => onComposerPaste("chat", e)}
+                  oninput={onComposerInput}
+                  onselect={() => onTextEffectSelection("chat")}
+                  onkeydown={onComposerKeydown}
+                  onblur={() => queueMicrotask(() => (mentionQuery = null))}
+                ></textarea>
+                {#if !draft}<span class="c-hint">enter to send · shift+enter newline</span>{/if}
+              </div>
+              {@render textEffectButton("chat", "Message text effects")}
+              <button type="button" class="attach" title="Emoji" onclick={() => (showEmoji = !showEmoji)}>{@render icoCat()}</button>
+              <button type="submit" disabled={uploading || (native ? nativeManualSendBusy() || !draft.trim() : sending || retryingPendingSends)}>Send</button>
+            </form>
+{/snippet}
+{#snippet nativeComposerControls()}
+  <div class="composer-wrap">{@render chatComposer(true)}</div>
+{/snippet}
+
 {#snippet youPanel()}
   {#if cur?.backend === "text-v2"}
     <button type="button" class="you-panel" title="Edit your profile on this server" disabled={nativeSelectedRemoved} onclick={() => switchView("profile")}>
@@ -30669,7 +30809,11 @@
               {/if}
             </button>
           {/each}
+          {#if chatBackend !== "text-v2"}
           <button class="server-icon add" title="Add a server" onclick={() => leaveStudioThen(() => (showAdd = true))}>+</button>
+          {:else}
+            <button class="server-icon add" disabled title="One group per Chat V2 vault" aria-label="One group per Chat V2 vault">+</button>
+          {/if}
         </div>
         <div class="rail-fixed rail-foot">
           <div class="rail-sep"></div>
@@ -31026,12 +31170,17 @@
             : null}
           <h2 class="chan-head">
             <span class="chan-title"><span class="ch-hash">#</span>{activeName()}</span>
+            <span class="head-actions">
+              <button class="ghost icon-btn search-toggle" title="Search loaded messages (Ctrl+F)" aria-label="Search messages" onclick={() => openSearch()}>{@render icoSearch()}</button>
+              <button class="ghost icon-btn" title="Pinned in this view" aria-label="Pinned messages" onclick={() => nativeChatPane?.openFind(true)}>{@render icoPin()}</button>
+            </span>
           </h2>
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
-            <NativeSavedChat bind:this={nativeChatPane} rows={nativeOriginals} own={nativeOwnMessages}
+            <NativeSavedChat controls={nativeComposerControls} bind:this={nativeChatPane} rows={nativeOriginals} own={nativeOwnMessages}
               roster={nativeSettingsRoster?.context === cur.context ? nativeSettingsRoster?.members : undefined}
               inboxJump={nativeInboxJump}
               composerBusy={nativeManualSendBusy()}
+              journalFull={nativeTextJournalFull(nativeTextIntents, nativeRetiringTokens)}
               profileFor={nativeChatProfile} face={nativeFace} displayAuthor={nativeName}
               frameFor={(p, own, arriving) => {
                 const bubble = visibleMessageFrameStyle(p?.bubble, appearance.flat, own, CHAT_MESSAGE_FRAMES_ENABLED);
@@ -31055,6 +31204,17 @@
                 const file = filesByCid.get(cid);
                 if (file) await openFileInfo(file);
                 else toast("This file is no longer listed in the group.", "info");
+              }}
+              onEmojiReply={(action, emoji) => {
+                replyingTo = action;
+                insertUnicodeEmoji(emoji);
+                composerEl?.focus();
+              }}
+              openReference={(kind, id) => {
+                if (nativeSelectedRemoved || !cur?.context || locked || !uiStateReady) return;
+                if (kind === "event") openEventRef(id);
+                else if (kind === "status") void openStatusRef(id);
+                else { view = "wiki"; void openWikiPage(id); }
               }}
               diagnostic={nativeChatDiagnostic}
               saveIssues={nativeSaveIssues}
@@ -31534,20 +31694,6 @@
             {/if}
           </ul>
           <div class="composer-wrap">
-            {#if mentionQuery !== null && mentionCandidates.length}
-              <div class="mention-popup">
-                {#each mentionCandidates as c, i}
-                  <button
-                    type="button"
-                    class="mention-option"
-                    class:active={i === mentionIdx}
-                    onmousedown={(e) => { e.preventDefault(); pickMention(c); }}
-                  >
-                    {@render avatarTag(c.fp)}{@render nameTag(c.fp)}
-                  </button>
-                {/each}
-              </div>
-            {/if}
             {#if replyingTo}
               <div class="reply-banner">
                 <span class="reply-arrow">↰</span>
@@ -31557,31 +31703,6 @@
                   <span class="muted">Replying to a message</span>
                 {/if}
                 <button class="ghost small reply-cancel" type="button" title="Cancel reply (Esc)" onclick={cancelReply}>✕</button>
-              </div>
-            {/if}
-            {#if showInsert && insertTarget === "chat"}
-              {@render insertPanel()}
-            {/if}
-            {#if showEmoji}
-              <div class="emoji-picker">
-                {#if Object.keys(emojiMap).length}
-                  <h4 class="emoji-set-label">server emoji</h4>
-                  <div class="emoji-grid">
-                    {#each Object.keys(emojiMap) as code}
-                      <button class="emoji-pick" type="button" title={":" + code + ":"} onclick={() => insertEmoji(code)}>
-                        {#if emojiUrls[code]}<img src={emojiUrls[code]} alt={code} />{:else}<span class="muted">:{code}:</span>{/if}
-                      </button>
-                    {/each}
-                  </div>
-                {/if}
-                {#each EMOJI_SETS as set (set.label)}
-                  <h4 class="emoji-set-label">{set.label}</h4>
-                  <div class="emoji-grid">
-                    {#each set.list as e (e)}
-                      <button class="emoji-pick" type="button" onclick={() => insertUnicodeEmoji(e)}>{e}</button>
-                    {/each}
-                  </div>
-                {/each}
               </div>
             {/if}
             {#if Object.keys(pendingSends).length}
@@ -31600,68 +31721,7 @@
                 <button type="button" disabled={sending || retryingPendingSends} onclick={() => retryPendingSends()}>Retry pending messages</button>
               </details>
             {/if}
-            {#if draftFlipnotes.length}
-              <!-- What the draft carries as flipnote embeds, as chips. The draft text stays the
-                   only source of truth (the durable send reads it as written); a chip's ✕ only
-                   edits that text, and a stale chip never cuts anything else (draft-attachments). -->
-              <div class="composer-attachments" aria-label="Attached flipnotes">
-                {#each draftFlipnotes as a (a.start)}
-                  <span class="composer-attach">
-                    <svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" aria-hidden="true"><rect x="1.5" y="3" width="13" height="10" rx="1"></rect><path d="M4.5 3v10M11.5 3v10M1.5 6.5h3M11.5 6.5h3M1.5 9.5h3M11.5 9.5h3"></path></svg>
-                    <span>{a.file.name}</span>
-                    <span class="meta">attached · {fmtSize(a.file.size)}</span>
-                    <button type="button" aria-label={`Remove ${a.file.name} from the message`} onclick={() => (draft = removeDraftAttachment(draft, a))}>✕</button>
-                  </span>
-                {/each}
-              </div>
-            {/if}
-            <!-- svelte-ignore a11y_no_static_element_interactions -->
-            <form
-              class="composer"
-              class:drag-over={dragOver}
-              ondragover={acceptFileDrag}
-              ondragleave={() => (dragOver = false)}
-              ondrop={(e) => onComposerDrop("chat", e)}
-              onsubmit={(e) => { e.preventDefault(); send(); }}
-            >
-              <button
-                type="button"
-                class="attach ip-toggle"
-                class:on={showInsert && insertTarget === "chat"}
-                title="Link or embed a file, one of your announcements, or a wiki page"
-                aria-label="Insert a link or embed"
-                aria-expanded={showInsert && insertTarget === "chat"}
-                onclick={() => toggleInsert("chat")}
-              >{@render icoPlus()}</button>
-              <label class="attach shift-pick" title="Attach image / video / audio (Shift+click: videos as is, without the editor)" use:shiftPick={uploadIntent}>
-                📎
-                <input
-                  type="file"
-                  accept="image/*,video/*,audio/*"
-                  multiple
-                  disabled={uploading}
-                  onchange={(e) => { embedFiles("chat", e.currentTarget.files, uploadIntent.takePick()); e.currentTarget.value = ''; }}
-                />
-              </label>
-              <div class="composer-entry">
-                <textarea
-                  bind:this={composerEl}
-                  bind:value={draft}
-                  rows="1"
-                  class="composer-input"
-                  placeholder={uploading ? "Uploading…" : dragOver ? "Drop to embed…" : "Message #" + activeName()}
-                  onpaste={(e) => onComposerPaste("chat", e)}
-                  oninput={onComposerInput}
-                  onselect={() => onTextEffectSelection("chat")}
-                  onkeydown={onComposerKeydown}
-                  onblur={() => queueMicrotask(() => (mentionQuery = null))}
-                ></textarea>
-                {#if !draft}<span class="c-hint">enter to send · shift+enter newline</span>{/if}
-              </div>
-              {@render textEffectButton("chat", "Message text effects")}
-              <button type="button" class="attach" title="Emoji" onclick={() => (showEmoji = !showEmoji)}>{@render icoCat()}</button>
-              <button type="submit" disabled={uploading || sending || retryingPendingSends}>Send</button>
-            </form>
+            {@render chatComposer(false)}
           </div>
         {:else if view === "moderation" && canModerate}
           <div class="moderation-pane tab-pane">
@@ -34382,7 +34442,7 @@
               <input bind:value={setSearch} placeholder="Search settings" />
             </label>
             {#each ["Help", "Account", "App", "Connection"] as cat (cat)}
-              {@const pages = filterPages(USER_SET_PAGES, setSearch).filter((p) => p.cat === cat)}
+              {@const pages = filterPages(USER_SET_PAGES.filter(p => chatBackend !== "text-v2" || p.id !== "voice"), setSearch).filter((p) => p.cat === cat)}
               {#if pages.length}
                 <div class="stx-cat">{cat}</div>
                 {#each pages as p (p.id)}
@@ -34402,10 +34462,10 @@
             {#if settingsPage === "guide"}
               <div class="stx-crumb">SETTINGS // HELP // FEATURE GUIDE</div>
               <h1>Feature Guide</h1>
-              <p class="muted small">Everything currently in this build, with the shortest route to it. Search by feature, action or location.</p>
+              <p class="muted small">{chatBackend === "text-v2" ? "Chat V2 supports one group per vault. Private messages and voice calls are unavailable." : "Everything currently in this build, with the shortest route to it."} Search by feature, action or location.</p>
               <label class="feature-search">
                 <span class="muted small">Find a feature</span>
-                <input bind:value={featureQuery} placeholder="Try wiki, invite, screen share, diagnostics…" />
+                <input bind:value={featureQuery} placeholder={chatBackend === "text-v2" ? "Try search, pending messages or members…" : "Try wiki, invite, screen share, diagnostics…"} />
               </label>
               {#each FEATURE_GUIDE_GROUPS as group (group)}
                 {@const items = filteredFeatures.filter((item) => item.group === group)}
@@ -34555,12 +34615,30 @@
             {:else if settingsPage === "pending"}
               <div class="stx-crumb">SETTINGS // ACCOUNT // PENDING MESSAGES</div>
               <h1>Pending messages &amp; saved drafts</h1>
+              {#if chatBackend === "text-v2"}
+                <section class="set-section">
+                  <h3>Waiting for local confirmation</h3>
+                  <p class="muted small">These requests are stored separately from delivery receipts. Check the tick on a saved message for peer delivery.</p>
+                  {#each Object.values(nativeTextIntents) as request (request.token)}
+                    <p><strong>{({create:"Message", edit:"Edit", delete:"Deletion", review:"Moderation decision", found:"Group creation"})[request.kind]}</strong>
+                      {#if request.kind === "review"} · Check Chat history
+                      {:else if !nativeIntentCanRetry(request)} · Conversation unavailable
+                      {:else if nativeUnsealedCreates[request.token]} · Waiting for a queue save
+                      {:else} · Awaiting confirmation{/if}
+                    </p>
+                  {:else}<p>No pending requests.</p>{/each}
+                  {#if Object.values(nativeTextIntents).some(i => i.kind !== "review" && nativeIntentCanRetry(i))}
+                    <button type="button" disabled={busy || sending || nativeRetryGeneration !== null || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null} onclick={() => retryNativeTextRequests()}>Retry pending requests</button>
+                  {/if}
+                </section>
+              {:else}
               <PendingSendManager pending={pendingSends} recovered={recoveredSendDrafts}
                 ready={uiStateReady && !locked} busy={pendingSendResolution !== null}
                 conversationName={pendingConversationName}
                 activeLabel={activeServerId !== null && cur?.active ? pendingConversationName(activeServerId, cur.active) : null}
                 onresolve={resolvePendingMessage} onuse={useRecoveredSendDraft}
                 onremove={removeRecoveredSendDraft} />
+              {/if}
             {:else if settingsPage === "vault"}
               <div class="stx-crumb">SETTINGS // ACCOUNT // VAULT &amp; LOCK</div>
               <h1>Vault &amp; Lock</h1>

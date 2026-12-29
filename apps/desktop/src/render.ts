@@ -301,6 +301,11 @@ const nativeText = new Marked({
     { ...textEffect, renderer(token) {
       return token.effect === "censor" || token.effect === "blur" ? nativeConceal(token.text, token.effect) : textEffectHtml(token.effect, token.text);
     } },
+    // These controls have no href. Only the mounted V2 conversation can
+    // resolve them against its selected workspace on deliberate activation.
+    { ...wikiLink, renderer(token) {
+      return `<a role="link" tabindex="0" class="wikilink" data-native-wiki="${escAttr(token.page)}">${escText(token.text)}</a>`;
+    } },
     emoji, mention, { ...spoiler, renderer(token) { return nativeConceal(token.text); } },
   ],
   renderer: {
@@ -309,6 +314,8 @@ const nativeText = new Marked({
     link(token) {
       const file = nativeFileControl(token.href,token.text);
       if (file) return file;
+      const local = /^(status|event):([a-zA-Z0-9_-]{1,64})$/.exec(token.href);
+      if (local) return `<a role="link" tabindex="0" data-native-${local[1]}="${local[2]}">${escText(token.text)}</a>`;
       const url = token.href.replace(/^https?:\/\//i, scheme => scheme.toLowerCase());
       if (!/^https?:\/\/[^/?#]/.test(url) || /[\s\p{Cc}]/u.test(url) || new TextEncoder().encode(url).length > 4096) return escText(token.raw);
       return `<a role="link" tabindex="0" data-external-url="${escAttr(url)}">${this.parser.parseInline(token.tokens)}</a>`;
@@ -324,7 +331,7 @@ export function renderNativeMessage(text: string, me: string | readonly string[]
   const html = value.length > 2048 || value.split(/\[fx:/i, 6).length > 5
     ? nativePlainBody(value) : nativeText.parseInline(value) as string;
   return DOMPurify.sanitize(html, {
-    ...SANITIZE, ALLOWED_ATTR: [...SANITIZE.ALLOWED_ATTR, "data-external-url", "data-native-file"], ALLOW_DATA_ATTR: false,
+    ...SANITIZE, ALLOWED_ATTR: [...SANITIZE.ALLOWED_ATTR, "data-external-url", "data-native-file", "data-native-wiki", "data-native-status", "data-native-event"], ALLOW_DATA_ATTR: false,
   }) as string;
 }
 

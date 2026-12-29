@@ -217,6 +217,18 @@ export const nativeTextFlowExpression = String.raw`(async () => {
     }
     return base(command,args,options);
   };
+  if (document.querySelector('.server-icon.add:enabled') ||
+      !root.querySelector('input[type=file]') || !root.querySelector('[title="Emoji"]') ||
+      !root.querySelector('[aria-label="Insert a link or embed"]')) throw new Error('V2 composer or group controls regressed');
+  document.body.dispatchEvent(new KeyboardEvent('keydown',{key:'f',ctrlKey:true,bubbles:true,cancelable:true}));
+  await wait(() => root.querySelector('.native-find input'), 'V2 search opens');
+  input(root.querySelector('.native-find input'), 'recovered after reconnecting');
+  await wait(() => root.querySelector('.search-current')?.textContent.includes('recovered after reconnecting'), 'V2 search selects a received row');
+  root.querySelector('.search-current [aria-label="Pin for this view"]').click();
+  document.querySelector('[aria-label="Pinned messages"]').click();
+  await wait(() => root.querySelector('.native-find small')?.textContent.includes('1 / 1'), 'view pin');
+  root.querySelector('[aria-label="Close search"]').click();
+  if (calls.some(call => call.command === 'get_messages')) throw new Error('V2 search requested legacy history');
   const composer = root.querySelector('textarea'); input(composer, 'Browser Native Text save');
   root.querySelector('form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
   await wait(() => [...root.querySelectorAll('.own-message:not(.outgoing-echo)')].some(row => row.textContent.includes('Browser Native Text save')), 'new original rendered');

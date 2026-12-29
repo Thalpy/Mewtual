@@ -127,6 +127,18 @@ You're now in a shared, encrypted `#general` channel. Type and send.
 The Chat V2 preview opens these seven tabs in one group per vault. Private DMs and
 multi-group navigation still need V2 support. Hover over a message tick to see its delivery state.
 
+In Chat V2, use the composer toolbar to format text, insert emoji or attach a file.
+You can also paste or drop files. Type @ to pick a member. Edits have an 8,192-byte
+UTF-8 limit, so some emoji use more space than letters.
+
+Ctrl+F searches the messages loaded in this conversation. Pins are temporary bookmarks
+for this view. The thumbs-up button prepares a reply for you to send. Other members
+won't see your pins or a shared reaction count. Check **Settings → Pending messages**
+for outstanding V2 requests. Retry only when the conversation is available.
+
+The full layout described below also covers the older chat mode. Its DMs, additional
+groups, voice calls and shared pins are unavailable in this preview.
+
 - **Left rail**; your servers (one icon each), **DMs**, the cross-server **Inbox / News** feed,
   **Server Space** (the orbit icon), **＋** to add one, and **💬** to send feedback
   (a bug report or feature request: **File on GitHub** opens a prefilled issue on the tracker in

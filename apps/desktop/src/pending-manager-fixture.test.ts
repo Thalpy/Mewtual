@@ -288,6 +288,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       received() { return structuredClone(nativeReceived); },
       nativeRetry: retryNativeTextRequests,
       unsavedCreates() { return Object.keys(nativeUnsealedCreates); },
+      nativeEmptyVault() { chatBackend="text-v2";activeServerId=null;cur=null;servers=[]; },
       nativeFound: found,
       nativeJoin: joinNative,
       setNativeJoin(code, host, ...replies) { resetJoinAttempt(); chatBackend = "text-v2"; joinInvite = code; approvedJoinHost = host; nativeJoinReplies = replies; showAdd=true; },
