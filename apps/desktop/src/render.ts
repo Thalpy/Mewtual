@@ -259,6 +259,12 @@ function nativeConceal(text: string, effect?: string, label = "Reveal hidden tex
 // truncating inside a long spoiler cannot expose the beginning of its body.
 export function nativeMessagePreview(text: string, limit: number): string {
   if (!text.includes("||") && !/\[fx:(blur|censor)\]/i.test(text)) return text.slice(0, limit);
+  return nativeSearchText(text).slice(0, limit);
+}
+
+// Search what the reader can select, without indexing hidden content or
+// turning remote references into network requests.
+export function nativeSearchText(text: string): string {
   // Use the same parsed controls as the body. A literal delimiter inside
   // inline code must not consume the opening delimiter of a real spoiler.
   const template = document.createElement("template");
@@ -266,7 +272,7 @@ export function nativeMessagePreview(text: string, limit: number): string {
   for (const control of template.content.querySelectorAll("[data-spoiler], [data-fx-conceal]")) {
     control.replaceWith("〔Hidden text〕");
   }
-  return (template.content.textContent ?? "").slice(0, limit);
+  return template.content.textContent ?? "";
 }
 
 // A paste can contain thousands of effects. Keep the whole message readable

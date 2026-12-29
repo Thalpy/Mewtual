@@ -1119,6 +1119,9 @@
         if (initial !== "message" || !message.text.includes("@[")) return initial;
         const self = roster.members.find(member => member.you);
         if (!self) return initial;
+        // The picker uses the roster fingerprint until a profile is available.
+        const byFingerprint = incomingAlertKind(message, selfSigner, mentionName(self.fingerprint), !!mine);
+        if (byFingerprint !== "message") return byFingerprint;
         // A background group's name must come from that exact group and signer.
         // Ordinary messages and already classified mentions need no profile read.
         const own = nativeSettingsRoster === roster && nativeOwnProfileReady ? nativeOwnProfile
@@ -7905,6 +7908,7 @@
         }
         try {
           if(intent.kind==="found") {
+            if (confirmedFound === intent.token) error = "";
             // Only open a recovered first group while this original empty-view
             // navigation still owns the screen. A retry must not hijack a newer
             // selection made while its persistence/native reply was pending.
@@ -7923,7 +7927,14 @@
                 action: result.action, ordinal: result.ordinal });
             }
           }
-        }catch { /* Keep exact custody; a later scheduled retry reuses it. */ }
+        } catch (failure) {
+          // Keep the same token. A manual resume has no scheduled retry,
+          // so surface recovery instructions only to the requesting view.
+          if (intent.kind === "found" && confirmedFound === intent.token && !locked && !windowCloseInFlight
+            && session === uiStateLoadGeneration && view === viewGeneration && !servers.length) {
+            error = errorText(failure);
+          }
+        }
       }
     }finally{
       if(nativeRetryGeneration===session){
@@ -34659,12 +34670,13 @@
                   {#each Object.values(nativeTextIntents) as request (request.token)}
                     <p><strong>{({create:"Message", edit:"Edit", delete:"Deletion", review:"Moderation decision", found:"Group creation"})[request.kind]}</strong>
                       {#if request.kind === "review"} · Check Chat history
+                      {:else if request.kind === "found" && !servers.length} — Use Resume creating on the start screen
                       {:else if !nativeIntentCanRetry(request)} · Conversation unavailable
                       {:else if nativeUnsealedCreates[request.token]} · Waiting for a queue save
                       {:else} · Awaiting confirmation{/if}
                     </p>
                   {:else}<p>No pending requests.</p>{/each}
-                  {#if Object.values(nativeTextIntents).some(i => i.kind !== "review" && nativeIntentCanRetry(i))}
+                  {#if Object.values(nativeTextIntents).some(i => i.kind !== "review" && (i.kind !== "found" || servers.length > 0) && nativeIntentCanRetry(i))}
                     <button type="button" disabled={busy || sending || nativeRetryGeneration !== null || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal !== null} onclick={() => retryNativeTextRequests()}>Retry pending requests</button>
                   {/if}
                 </section>

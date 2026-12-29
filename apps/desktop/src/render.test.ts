@@ -17,7 +17,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { nativeMessagePreview, renderMessage, renderNativeMessage, renderTextDocument, renderWiki } from "./render.ts";
+import { nativeSearchText, nativeMessagePreview, renderMessage, renderNativeMessage, renderTextDocument, renderWiki } from "./render.ts";
 
 /** Every renderer, so a hole cannot be opened in one surface and missed in the others. */
 const RENDERERS: Array<[string, (s: string) => string]> = [
@@ -259,4 +259,10 @@ test("a sent native file marker can only request its full CID through an explici
   for (const marker of ["![x](cid:ed)", "<a data-native-file='" + cid + "'>fake</a>"]) {
     assert.equal(parsed(renderNativeMessage(marker)).querySelector("[data-native-file]"),null);
   }
+});
+
+test("native search matches across inline formatting without indexing spoilers", () => {
+  const body = nativeSearchText("**hello** world ||secret||");
+  assert.match(body, /hello world/);
+  assert.doesNotMatch(body, /secret/);
 });

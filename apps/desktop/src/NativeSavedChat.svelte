@@ -2,7 +2,7 @@
   import type { MessageFrameMotion } from "./message-frame.ts";
   import type { ServerProfile } from "./native-server-profile.ts";
   import { onDestroy, tick, type Snippet } from "svelte";
-  import { nativeMessagePreview, renderNativeMessage } from "./render.ts";
+  import { nativeSearchText, nativeMessagePreview, renderNativeMessage } from "./render.ts";
   import { MAX_NATIVE_TEXT_INTENTS } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
   import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, signedReplyCounts } from "./native-text-history.ts";
@@ -431,24 +431,35 @@
   let findMode = $state<"search" | "pins" | null>(null);
   let findInput = $state<HTMLInputElement>();
   let query = $state("");
-  let matchIndex = $state(0);
+  let selectedAction = $state<string>();
   // Own bodies are fetched on demand near the viewport. A zero count
   // must not imply those unread rows were searched.
   const unsearched = $derived(findMode === "search"
     ? timeline.filter(row => row.original && !own[row.action]?.item).length : 0);
+  // Cache only within the current view. Typing in the search field does
+  // not reparse every message, and closing search releases the index.
+  const searchable = $derived.by(() => {
+    if (findMode !== "search") return new Map<string,string>();
+    const index = new Map<string,string>();
+    for (const row of timeline) {
+      const body = row.original ? own[row.action]?.item?.text : row.item?.text;
+      if (body) index.set(row.action, nativeSearchText(body).toLowerCase());
+    }
+    return index;
+  });
   const hits = $derived.by(() => {
     if (!findMode) return [];
     const term = query.trim().toLowerCase();
-    return timeline.filter(row => {
-      const body = row.original ? own[row.action]?.item?.text : row.item?.text;
-      if (!body) return false;
-      if (findMode === "pins") return pins.includes(row.action);
-      return term && nativeMessagePreview(body, body.length).toLowerCase().includes(term);
-    });
+    return timeline.filter(row => findMode === "pins"
+      ? pins.includes(row.action) && !!(row.original ? own[row.action]?.item?.text : row.item?.text)
+      : term && searchable.get(row.action)?.includes(term));
   });
-  const selectedHit = $derived(hits[matchIndex % hits.length]?.action);
+  // Loading an earlier body must not move a selected result.
+  const matchIndex = $derived(Math.max(0, hits.findIndex(row => row.action === selectedAction)));
+  const selectedHit = $derived(hits[matchIndex]?.action);
   function revealHit() {
     if (!selectedHit) return;
+    selectedAction = selectedHit;
     followTail = false;
     gesture = null;
     document.getElementById("native-message-" + selectedHit)?.scrollIntoView({block:"center"});
@@ -458,12 +469,12 @@
   export function openFind(pinned = false, initial = "") {
     findMode = pinned ? "pins" : "search";
     query = initial;
-    matchIndex = 0;
+    selectedAction = undefined;
     void tick().then(() => { findInput?.focus(); if (pinned || initial) revealHit(); });
   }
   function nextHit(step: number) {
     if (!hits.length) return;
-    matchIndex = (matchIndex + step + hits.length) % hits.length;
+    selectedAction = hits[(matchIndex + step + hits.length) % hits.length].action;
     revealHit();
   }
   function submitMessage() {
@@ -486,13 +497,13 @@
     <div class="native-find">
       {#if findMode === "search"}
         <input type="search" aria-label="Search loaded messages" placeholder="Search loaded messages" bind:this={findInput}
-          value={query} oninput={e => { query=e.currentTarget.value; matchIndex=0; void tick().then(revealHit); }}
+          value={query} oninput={e => { query=e.currentTarget.value; selectedAction=undefined; void tick().then(revealHit); }}
           onkeydown={e => {
             if (e.key === "Escape") { e.stopPropagation(); findMode=null; }
             if (e.key === "Enter") nextHit(e.shiftKey ? -1 : 1);
           }} />
       {:else}<span>Pins in this view</span>{/if}
-      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}{#if unsearched} · {unsearched} not searched{/if}</small>
+      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}{#if unsearched} ({unsearched} not searched){/if}</small>
       <button type="button" class="ghost small" aria-label="Previous match" disabled={!hits.length} onclick={() => nextHit(-1)}>↑</button>
       <button type="button" class="ghost small" aria-label="Next match" disabled={!hits.length} onclick={() => nextHit(1)}>↓</button>
       <button type="button" class="ghost small" aria-label="Close search" onclick={() => findMode=null}>×</button>

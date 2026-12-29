@@ -1196,8 +1196,15 @@ test("empty Native restore requires an explicit choice before resuming a saved F
  assert.equal(app.state().submissions.length,0);
  await app.nativeRetry();
  assert.equal(app.state().submissions.length,0);
+ app.answer(async () => { throw new Error("Reopen the vault to finish setup."); });
  await app.nativeRetry(false,founder);
- assert.equal(app.state().startTab,"found");assert.equal(app.state().activeServerId,7);assert.equal(app.state().submissions.length,1);
+ assert.match(app.state().error, /Reopen the vault/);
+ assert.ok(app.state().nativeTextIntents[founder]);
+ app.answer(async()=>({backend:"text-v2",server:7,context:founder,channel:"9",is_dm:false}));
+ await app.nativeRetry(false,founder);
+ assert.equal(app.state().error, "");
+ assert.deepEqual(app.state().submissions.map((entry: {args:{requestId:string}}) => entry.args.requestId), [founder, founder]);
+ assert.equal(app.state().startTab,"found");assert.equal(app.state().activeServerId,7);assert.equal(app.state().submissions.length,2);
  assert.equal(app.state().submissions[0].command,"found_server");assert.equal(app.state().contextCalls,0);
  assert.equal(app.state().nativeHistoryLoaded,true);assert.equal(app.state().nativeHistoryCalls.length,1);app.done();
 });
