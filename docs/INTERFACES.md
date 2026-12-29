@@ -10225,9 +10225,11 @@ still needs a cold Add writer. [Current contract](communication-recovery/CHAT-V2
 
 Connected request kind 37 reserves a separate slot on a native mesh for
 ephemeral call control. A request carries its one-byte kind and at most
-48 KiB of payload. The reply is bounded to 48 KiB. The existing connected
-exchange retains the original peer connection lifetime and cannot dial.
-There is one outgoing slot per mesh. Inbound call requests have a separate
+48 KiB of payload. The reply is bounded to 48 KiB. Call senders must use
+`NativeCallExchange`. This typed exchange cannot dial and shares one
+outgoing slot per mesh. Its lease covers sibling connections to the same
+authenticated peer and expires when the last connection closes. Generic
+mesh requests do not enforce these outbound guarantees. Inbound call requests have a separate
 budget of one per mesh and eight per process. A dropped waiter does not
 make the underlying work disappear.
 

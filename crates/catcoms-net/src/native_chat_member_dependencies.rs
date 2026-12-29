@@ -798,32 +798,30 @@ mod tests {
             let mut calls = provider_exact
                 .attach_call_signals(authority.clone())
                 .unwrap();
-            let serve_call = async {
-                let signal = calls.next().await.unwrap();
-                assert!(provider_exact.owns_call_signal(&signal));
-                assert!(!provider_exact.owns_request(&signal));
-                assert!(!provider_exact.owns_studio_page(&signal));
-                assert_eq!(signal.current_data().unwrap().1, b"call control");
-                assert!(signal
-                    .observe_connection()
-                    .unwrap()
-                    .is_same(&source.observe_connection()));
-                signal
-                    .respond(
-                        Bytes::from_static(b"call reply"),
-                        authority.clone(),
-                        Arc::new(()),
-                    )
-                    .unwrap();
-            };
-            let (reply, ()) = tokio::join!(
+            let call = exact.capture_call_signal(target).unwrap();
+            let call_scope = scope.clone();
+            let client =
+                tokio::spawn(async move { call.request(b"call control", call_scope).await });
+            let signal = calls.next().await.unwrap();
+            assert!(provider_exact.owns_call_signal(&signal));
+            assert!(!provider_exact.owns_request(&signal));
+            assert!(!provider_exact.owns_studio_page(&signal));
+            assert_eq!(signal.current_data().unwrap().1, b"call control");
+            assert!(signal
+                .observe_connection()
+                .unwrap()
+                .is_same(&source.observe_connection()));
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+            // Dropping the observer cannot free the underlying exchange.
+            assert!(matches!(
                 exact
                     .capture_call_signal(target)
                     .unwrap()
-                    .request(b"call control", scope.clone()),
-                serve_call
-            );
-            assert_eq!(reply.unwrap(), Bytes::from_static(b"call reply"));
+                    .request(b"busy", scope.clone())
+                    .await,
+                Err(TransportError::Busy)
+            ));
 
             let serve_exact = async {
                 let request = incoming_exact.next().await.unwrap();
@@ -844,6 +842,40 @@ mod tests {
                 serve_exact
             );
             assert_eq!(reply.unwrap(), Bytes::from_static(b"original reply"));
+            signal
+                .respond(
+                    Bytes::from_static(b"late reply"),
+                    authority.clone(),
+                    Arc::new(()),
+                )
+                .unwrap();
+            // The driver returns the original permit after the physical reply.
+            let retry = async {
+                loop {
+                    let reply = exact
+                        .capture_call_signal(target)
+                        .unwrap()
+                        .request(b"fresh call", scope.clone())
+                        .await;
+                    if !matches!(reply, Err(TransportError::Busy)) {
+                        break reply;
+                    }
+                    SystemClock.sleep(Duration::from_millis(10)).await;
+                }
+            };
+            let serve = async {
+                let fresh = calls.next().await.unwrap();
+                assert_eq!(fresh.current_data().unwrap().1, b"fresh call");
+                fresh
+                    .respond(
+                        Bytes::from_static(b"call reply"),
+                        authority.clone(),
+                        Arc::new(()),
+                    )
+                    .unwrap();
+            };
+            let (reply, ()) = tokio::join!(retry, serve);
+            assert_eq!(reply.unwrap(), Bytes::from_static(b"call reply"));
             held.respond(
                 Bytes::from_static(b"proof reply"),
                 authority.clone(),
@@ -880,6 +912,7 @@ mod tests {
             let (reply, ()) = tokio::join!(next_probe, serve_probe);
             assert_eq!(reply.unwrap(), Bytes::from_static(b"fresh response"));
 
+            let old_call = exact.capture_call_signal(target).unwrap();
             let old = discovery.capture_request(target).unwrap();
             let generation = old.observe_connection();
             provider.evict_peer(requester.local_peer()).await.unwrap();
@@ -900,6 +933,10 @@ mod tests {
                 .unwrap()
                 .observe_connection();
             assert!(fresh.is_live() && !fresh.is_same(&generation));
+            assert!(matches!(
+                old_call.request(b"stale", scope.clone()).await,
+                Err(TransportError::Cancelled)
+            ));
             assert!(matches!(
                 old.request(b"old proof", scope).await,
                 Err(TransportError::Cancelled)
