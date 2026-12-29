@@ -115,6 +115,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(left, right);
+            for member in [a, b] {
+                assert!(left
+                    .endpoints()
+                    .contains(&(member.device_id(), member.admission)));
+            }
             assert!(left.endpoints()[0].0 < left.endpoints()[1].0);
             assert_eq!(left.selection(), (HEAD.profile, HEAD.header, HEAD.epoch));
             for changed in [
@@ -165,6 +170,11 @@ mod tests {
             assert!(resolve(HEAD, roster, b.device_id(), b.admission).is_none());
         }
         assert!(resolve(HEAD, &[a, b], a.device_id(), a.admission).is_none());
-        assert!(resolve(HEAD, &[a, rejoined], b.device_id(), rejoined.admission).is_some());
+        let original = resolve(HEAD, &[a, b], b.device_id(), b.admission).unwrap();
+        let replacement = resolve(HEAD, &[a, rejoined], b.device_id(), rejoined.admission).unwrap();
+        assert_ne!(original, replacement);
+        assert!(replacement
+            .endpoints()
+            .contains(&(b.device_id(), rejoined.admission)));
     }
 }
