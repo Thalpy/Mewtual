@@ -177,7 +177,7 @@ test("a native invitation and a late mint error belong only to the founder's Inv
     if (result === "failed" || result === "closed-error") response.reject(new Error("internal reason"));
     else response.resolve("single-use-bearer");
     await pending;
-    assert.equal(attempts, result === "busy-limit" ? 6 : result === "busy" ? 2 : 1);
+    assert.equal(attempts, result === "busy-limit" ? 9 : result === "busy" ? 2 : 1);
     assert.equal(state.nativeSettingsInvite, result === "success" || result === "busy" ? "single-use-bearer" : "");
     assert.equal(!!state.nativeInviteError, result === "failed" || result === "busy-limit");
     assert.equal(state.cur.invite, "");

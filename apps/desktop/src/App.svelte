@@ -24319,8 +24319,10 @@
             if (current()) nativeSettingsInvite = invite;
             return;
           } catch (failure) {
-            if (errorText(failure) !== "Invitations are busy. Retry the same request." || attempt >= 5) throw failure;
-            await new Promise<void>(resolve => setTimeout(resolve, 150 * (attempt + 1)));
+            if (errorText(failure) !== "Invitations are busy. Retry the same request." || attempt >= 8) throw failure;
+            // Space out retries during the initial group save (9 seconds of
+            // total backoff). Keep the button single-flight throughout.
+            await new Promise<void>(resolve => setTimeout(resolve, 250 * (attempt + 1)));
           }
         }
       } catch (failure) {
