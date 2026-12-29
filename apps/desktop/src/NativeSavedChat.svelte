@@ -438,12 +438,21 @@
     ? timeline.filter(row => row.original && !own[row.action]?.item).length : 0);
   // Cache only within the current view. Typing in the search field does
   // not reparse every message, and closing search releases the index.
+  // Weak keys do not keep retired rows alive. A receipt or neighbouring
+  // body loading should not reparse every unchanged message.
+  const searchCache = new WeakMap<object, { source: string; text: string }>();
   const searchable = $derived.by(() => {
     if (findMode !== "search") return new Map<string,string>();
     const index = new Map<string,string>();
     for (const row of timeline) {
-      const body = row.original ? own[row.action]?.item?.text : row.item?.text;
-      if (body) index.set(row.action, nativeSearchText(body).toLowerCase());
+      const item = row.original ? own[row.action]?.item : row.item;
+      if (!item?.text) continue;
+      let entry = searchCache.get(item);
+      if (entry?.source !== item.text) {
+        entry = { source: item.text, text: nativeSearchText(item.text).toLowerCase() };
+        searchCache.set(item, entry);
+      }
+      index.set(row.action, entry.text);
     }
     return index;
   });
@@ -503,7 +512,7 @@
             if (e.key === "Enter") nextHit(e.shiftKey ? -1 : 1);
           }} />
       {:else}<span>Pins in this view</span>{/if}
-      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}{#if unsearched} ({unsearched} not searched){/if}</small>
+      <small role="status">{hits.length ? (matchIndex % hits.length) + 1 : 0} / {hits.length}{#if unsearched}{" "}({unsearched} not searched){/if}</small>
       <button type="button" class="ghost small" aria-label="Previous match" disabled={!hits.length} onclick={() => nextHit(-1)}>↑</button>
       <button type="button" class="ghost small" aria-label="Next match" disabled={!hits.length} onclick={() => nextHit(1)}>↓</button>
       <button type="button" class="ghost small" aria-label="Close search" onclick={() => findMode=null}>×</button>

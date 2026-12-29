@@ -262,6 +262,7 @@ test("a sent native file marker can only request its full CID through an explici
 });
 
 test("native search matches across inline formatting without indexing spoilers", () => {
+  assert.equal(nativeSearchText("**hello**\nworld").trim(), "hello\nworld");
   const body = nativeSearchText("**hello** world ||secret||");
   assert.match(body, /hello world/);
   assert.doesNotMatch(body, /secret/);

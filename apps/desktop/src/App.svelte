@@ -34670,7 +34670,7 @@
                   {#each Object.values(nativeTextIntents) as request (request.token)}
                     <p><strong>{({create:"Message", edit:"Edit", delete:"Deletion", review:"Moderation decision", found:"Group creation"})[request.kind]}</strong>
                       {#if request.kind === "review"} · Check Chat history
-                      {:else if request.kind === "found" && !servers.length} — Use Resume creating on the start screen
+                      {:else if request.kind === "found" && !servers.length}<br />Use Resume creating on the start screen.
                       {:else if !nativeIntentCanRetry(request)} · Conversation unavailable
                       {:else if nativeUnsealedCreates[request.token]} · Waiting for a queue save
                       {:else} · Awaiting confirmation{/if}

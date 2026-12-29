@@ -272,6 +272,8 @@ export function nativeSearchText(text: string): string {
   for (const control of template.content.querySelectorAll("[data-spoiler], [data-fx-conceal]")) {
     control.replaceWith("〔Hidden text〕");
   }
+  // textContent omits line break elements, joining unrelated words.
+  for (const br of template.content.querySelectorAll("br")) br.replaceWith("\n");
   return template.content.textContent ?? "";
 }
 
