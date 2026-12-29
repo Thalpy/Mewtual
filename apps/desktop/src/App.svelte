@@ -31214,7 +31214,7 @@
                 if (nativeSelectedRemoved || !cur?.context || locked || !uiStateReady) return;
                 if (kind === "event") openEventRef(id);
                 else if (kind === "status") void openStatusRef(id);
-                else { view = "wiki"; void openWikiPage(id); }
+                else leaveStudioThen((route) => { view = "wiki"; void openWikiPage(id, {}, route); });
               }}
               diagnostic={nativeChatDiagnostic}
               saveIssues={nativeSaveIssues}
