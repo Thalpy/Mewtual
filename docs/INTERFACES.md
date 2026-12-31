@@ -10257,9 +10257,11 @@ Two limits must be settled before any sender is added:
   refuses that sender's join, dependency and governing requests until its
   mesh is rebuilt. A sender must first learn from an authenticated capability
   that the peer supports kind 37. It must never probe with the kind itself.
-- **One call at a time.** The outgoing slot is shared by every peer, and
-  cancelling a request does not free it. One stalled participant can make
-  every other call request return `Busy` for up to ten seconds. The single
-  incoming slot likewise drops all but the first of several simultaneous
-  signals. This suits a two-person call. A larger call needs one bounded slot
-  per peer and a small incoming queue first.
+- **One slot for everyone.** The outgoing slot is shared by every peer, and
+  cancelling a request does not free it. One stalled participant makes every
+  other call request return `Busy` for about ten seconds. A hostile one can
+  hold it for about twenty, which outlasts a Voice V2 packet. The incoming
+  slot is taken before any membership check, so any connected peer that keeps
+  sending can occupy it, and a real participant's signals are then dropped.
+  This affects two-person calls as well. A sender needs one bounded slot per
+  peer, a small incoming queue and a rate limit for each sender first.

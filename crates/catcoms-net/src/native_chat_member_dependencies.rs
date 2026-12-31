@@ -114,9 +114,14 @@ impl NativeChatMemberDependencies {
             response_bound: CHAT_V2_CALL_RESPONSE_MAX_BYTES,
         })
     }
+    /// Whether a request arrived through this mesh's call receiver on a
+    /// connection that is still current. It says nothing about membership.
     pub fn owns_call_signal(&self, request: &NativeChatMemberDependencyIncoming) -> bool {
         self.call_signals.0 .0.ptr_eq(&request.original.0) && request.responder.is_current()
     }
+    /// Capture the live connection to `peer` for one call request. It never
+    /// dials, and returns nothing without a connection. The peer may run a
+    /// build that does not know calls, so prove support before sending.
     pub fn capture_call_signal(&self, peer: PeerId) -> Option<NativeCallExchange> {
         let mut exchange = self.capture_request(peer)?;
         exchange.outbound = self.call_signals.1.clone();

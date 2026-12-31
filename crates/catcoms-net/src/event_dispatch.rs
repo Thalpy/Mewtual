@@ -174,6 +174,8 @@ impl Budget {
             },
         )
     }
+    /// Call control has one incoming request per mesh in its own pool. A held
+    /// call cannot spend the credits chat, history or governing requests need.
     pub(super) fn native_call() -> Arc<Self> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         Self::shared_pool(
