@@ -3652,6 +3652,11 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert_eq!((header, epoch), (third_head, third_epoch));
                 }
                 let kept_pair = roster.voice_pair(target_device, target).unwrap();
+                let attempt = crate::store::NativeVoiceAttempt::begin(
+                    fresh.clone(), request().channel, &roster, survivor_device, survivor,
+                ).unwrap();
+                let pending = attempt.recheck(request().channel, Some(&roster)).unwrap();
+                assert!(!pending.is_cancelled());
                 drop(roster);
                 assert!(capture()
                     .remove_governed_admission(old_founder, &fresh)
@@ -3679,6 +3684,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert_eq!(unfinished.members().len(), 3);
                     assert!(unfinished.voice_pair(target_device, target).is_none());
                     assert!(unfinished.voice_pair(survivor_device, survivor).is_none());
+                    assert!(attempt.recheck(request().channel, Some(&unfinished)).is_none());
+                    assert!(pending.is_cancelled());
                     drop(unfinished);
                     // A pair kept from before still names the selected tip and
                     // epoch. Only asking a new roster reveals the Remove.
@@ -3758,6 +3765,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .iter()
                     .all(|member| member.admission != target));
                 assert!(roster.voice_pair(target_device, target).is_none());
+                // Even the surviving peer needs a new attempt at the new tip.
+                assert!(attempt.recheck(request().channel, Some(&roster)).is_none());
+                assert!(pending.is_cancelled());
+                drop((attempt, pending));
                 let surviving_pair = roster.voice_pair(survivor_device, survivor).unwrap();
                 let selected = surviving_pair.selection();
                 assert_eq!((selected.1, selected.2), (removed_head, removed_epoch));

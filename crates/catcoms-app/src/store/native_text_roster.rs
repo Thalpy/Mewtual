@@ -11,7 +11,7 @@ use catcoms_replication::chat::{
     owner_state::transition::ReplayMath, V2FrozenAdmission, V2GeneralPrefixVerifier,
 };
 use critical_namespaces::{read_pool::CatalogReadReservation, refused};
-pub use voice::NativeVoicePair;
+pub use voice::{NativeVoiceAttempt, NativeVoicePair};
 
 #[derive(Clone, Copy, Debug)]
 pub struct NativeTextRosterMember {
