@@ -1381,6 +1381,12 @@ Remove is unfinished, whether the founder is live or reopened. The pair does
 not name a channel and grants no signalling, dialling or media access. No
 production caller uses it yet, and native calls remain disabled.
 
+A caller must read a new roster and ask for the pair again before every
+effect, and stop if it gets nothing or a different pair. An unchanged tip and
+epoch are not enough, because a founder that begins a Remove keeps both until
+it finishes. Equal pairs do not prove current membership either: a member that
+has not applied the Remove can still agree with the removed device.
+
 Cold startup can complete a Remove from the original signed Archive and
 Head Stage in a covered private recovery copy. It checks both outputs
 against the retained journal and membership before restoring the founder

@@ -16,8 +16,16 @@ pub(super) struct Selection {
 }
 
 /// The exact endpoints at one selected head, in increasing DeviceId order.
-/// An ordinary append can change the head without changing the epoch. Require
-/// a fresh observation after either changes, including a same-height fork.
+/// An ordinary append can change the head without changing the epoch, and a
+/// founder that begins a Remove changes neither until it finishes. Comparing
+/// `selection` values therefore cannot show that a kept pair is still good.
+/// Before every effect, read a new roster and call
+/// [`NativeTextRoster::voice_pair`] again. Stop if it returns nothing or a
+/// different pair.
+///
+/// Equal pairs on two devices show agreement, not current membership. Only the
+/// founder withholds during a Remove. A member that has not applied it yet can
+/// still agree with the removed device.
 ///
 /// The pair does not name a room: two channels of one group give equal pairs.
 /// A caller must bind the channel itself before using a pair for a call.
@@ -47,8 +55,9 @@ impl NativeVoicePair {
 impl NativeTextRoster {
     /// Resolve the original peer admission and full device together. Never
     /// retarget a stale request to the current admission of the same key.
-    /// The caller must still authenticate the peer and recheck the installed
-    /// row, channel and selection at every effect after suspension.
+    /// The caller must still authenticate the peer. At every effect after a
+    /// suspension it must recheck the installed row and channel, and call this
+    /// again on a new roster. An unchanged tip and epoch are not enough.
     pub fn voice_pair(&self, peer: DeviceId, admission: OwnerBodyId) -> Option<NativeVoicePair> {
         resolve(self.selection?, &self.members, peer, admission)
     }
