@@ -1716,7 +1716,7 @@ mod live_alert_tests {
         assert!(full.is_settled());
         assert_eq!(full.invalidation(target), None);
 
-        let receipt = |archive_full| NativeTextFounderReceived {
+        let receipt = |archive_full: bool| NativeTextFounderReceived {
             action: target,
             projection_target: target,
             archived: Some(!archive_full),
