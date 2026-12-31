@@ -1781,7 +1781,11 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
                 &record.bundle,
                 rng,
             )
-            .map_err(|_| Refusal::Failed)?;
+            .map_err(|error| match error {
+                // Nothing was written, so this is not an uncertain save.
+                AppError::ChatV2ArchiveFull => Refusal::Pressure,
+                _ => Refusal::Failed,
+            })?;
         require_archivable(ledger, original)?;
         Ok(selected)
     }

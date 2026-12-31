@@ -6,6 +6,7 @@ use crate::store::{
     NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventory,
     NativeTextFounderArchiveInventoryReply, NativeTextFounderArchivePage,
     NativeTextFounderArchivePeer, NativeTextFounderDependencyExchange,
+    NativeTextFounderOwnOutboxPosition,
 };
 
 impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> {
@@ -18,6 +19,24 @@ impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> 
         match self
             .run_archive_recovery(receiver, FounderArchiveOperation::StartInventory(holder))?
         {
+            FounderReceiveOutcome::ArchiveInventoryRequest(request) => Ok(request),
+            _ => Err(V2MemberSaveRefusal::Failed),
+        }
+    }
+
+    /// Capture a bounded page of the same holder's own outbox. Its own posts
+    /// are not in its received archive. The holder applies the same contact
+    /// approval to both lists.
+    pub fn prepare_founder_own_outbox_inventory(
+        self,
+        receiver: &NativeTextFounderMemberReceiver<R>,
+        holder: &NativeTextFounderArchivePeer,
+        resume: Option<NativeTextFounderOwnOutboxPosition>,
+    ) -> Result<NativeTextFounderArchiveInventory, V2MemberSaveRefusal> {
+        match self.run_archive_recovery(
+            receiver,
+            FounderArchiveOperation::StartOwnOutbox(holder, resume),
+        )? {
             FounderReceiveOutcome::ArchiveInventoryRequest(request) => Ok(request),
             _ => Err(V2MemberSaveRefusal::Failed),
         }

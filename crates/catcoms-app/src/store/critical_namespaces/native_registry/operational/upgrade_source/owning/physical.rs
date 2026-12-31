@@ -288,6 +288,39 @@ impl Physical {
         Ok(original)
     }
 
+    /// Diagnose the one unfinished native founder left by an interrupted
+    /// creation. This reads the same held files as cold recovery and writes
+    /// nothing. Review storage is declared only after activation, so its
+    /// presence beside a Pending row means an older index was restored. That
+    /// vault must keep the ordinary refusal and never look merely unfinished.
+    pub(super) fn has_interrupted_founder(&self) -> Result<bool, AppError> {
+        // Contention stays retryable here for the same reason as above.
+        let cell = self.cell.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => AppError::ChatV2RegistryBusy,
+            std::sync::TryLockError::Poisoned(_) => refused(),
+        })?;
+        cell.require_idle()?;
+        self.handler.require()?;
+        self.handler.require_idle_cached()?;
+        let store = self.current()?.checked_store()?;
+        if store.has_mounted_review_hold()? || store.has_declared_review_decision()? {
+            return Ok(false);
+        }
+        let inventory =
+            UpgradeInventory::capture(store, self.handler.debit(), self.handler.pool())?;
+        if inventory.seed().is_some() || inventory.index_stage().is_some() {
+            return Err(refused());
+        }
+        let interrupted = network::selected_interrupted_founder(store, &inventory)?;
+        if interrupted {
+            // A join uses its own pins and recovery path. The two histories
+            // cannot both belong to one unfinished founder.
+            store.require_empty_mounted_joined_pins()?;
+        }
+        inventory.require(store)?;
+        Ok(interrupted)
+    }
+
     pub(super) fn capture_recovered_founder_source(
         &self,
         original: &network::ColdFounderSelection,

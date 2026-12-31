@@ -192,6 +192,12 @@ pub enum AppError {
     /// The new creation was refused before a journal or network write.
     #[error("This vault already has a Chat V2 server you created.")]
     ChatV2FounderAlreadyExists,
+    /// The authenticated vault holds only a native founder row that never
+    /// reached activation. Its signing device was not saved, so a cold start
+    /// cannot resume it. This is a diagnosis: nothing was written, and it
+    /// grants no permission to finish, abandon or replace that row.
+    #[error("Creating a Chat V2 server in this vault was interrupted before it finished.")]
+    ChatV2FounderCreationInterrupted,
     /// The original joined outbox confirmed that this token selected
     /// a different request. An uncertain or unreadable lookup never returns it.
     #[error("This Chat V2 message token already belongs to a different request.")]
@@ -200,6 +206,11 @@ pub enum AppError {
     /// archive change finally has room. No live mutation was admitted.
     #[error("Chat V2 archive is busy")]
     ChatV2ArchiveBusy,
+    /// The received archive reached its record or byte limit. This is only
+    /// returned after finding no saved copy of the action and before any
+    /// write, so the caller knows that nothing durable changed.
+    #[error("Chat V2 received history is full")]
+    ChatV2ArchiveFull,
     /// Original mounted receiver released a paid hot ledger at capacity.
     #[error("Chat V2 receive ledger reached capacity")]
     ChatV2ReceiveCapacity,

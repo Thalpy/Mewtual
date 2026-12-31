@@ -458,9 +458,21 @@ fn indexed_archive_target_audit_preserves_the_exact_edit_delete_chain_and_quota(
     drop(page);
     let (over, bytes) = bundle(&create(9), OwnerFactId::from_bytes([14; 32]), &mut rng);
     let head = std::fs::read(root.child(INDEXED_HEAD_NAME)).unwrap();
-    assert!(disk
-        .prepare_save(&KEY, over, &bytes, &mut NeverRng, &session, pay())
-        .is_err());
+    // A full archive has its own refusal, decided before any WAL exists.
+    assert!(matches!(
+        disk.prepare_save(&KEY, over, &bytes, &mut NeverRng, &session, pay()),
+        Err(AppError::ChatV2ArchiveFull)
+    ));
+    assert_eq!(std::fs::read(root.child(INDEXED_HEAD_NAME)).unwrap(), head);
+    assert!(!root.child(WAL).exists());
+    // The byte limit reports the same refusal while record slots remain.
+    let used = disk.indexed_head(&KEY).unwrap().1.bytes as usize;
+    drop(disk);
+    let disk = owner(&path, &pool, SharedHistoryDiskQuota::new(8, used).unwrap()).unwrap();
+    assert!(matches!(
+        disk.prepare_save(&KEY, over, &bytes, &mut rng, &session, pay()),
+        Err(AppError::ChatV2ArchiveFull)
+    ));
     assert_eq!(std::fs::read(root.child(INDEXED_HEAD_NAME)).unwrap(), head);
     assert!(!root.child(WAL).exists());
 }

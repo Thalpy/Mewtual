@@ -329,3 +329,184 @@ async fn warm_founder_review_uncertain_decision_requires_cold_recovery_of_the_ex
     assert_eq!(std::fs::read(&current).unwrap(), exact);
     assert_eq!(std::fs::read(&net).unwrap(), exact_net);
 }
+
+/// Destroy the original device, transport and vault, as closing the app does.
+async fn close_original(
+    vault: NativeTextVault,
+    owner: NativeTextSources<catcoms_net::MeshService, rand_chacha::ChaCha20Rng>,
+) {
+    let mut retirement = owner.prepare_retirement().unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+        while retirement.try_retire().unwrap() == NativeTextSourceRetirementStatus::Pending {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    drop((retirement, owner, vault));
+}
+
+#[tokio::test]
+async fn interrupted_founder_is_named_only_beside_bytes_its_creation_could_leave() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, budget) = super::super::super::tests::selected_joined(dir.path());
+    let owner = prepared_mesh_pending(&vault, &budget, 0x15f7);
+    close_original(vault, owner).await;
+    let index = selected_index(dir.path());
+    let net = dir.path().join("servers").join("1.native-net-v1");
+    let pending = std::fs::read(&index).unwrap();
+    let frame = std::fs::read(&net).unwrap();
+    // The same calls, in the same order, as an ordinary desktop unlock.
+    let cold_refusal = || {
+        let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x15f9);
+        let storage = NativeTextJoinedStorage::open_for_native_startup(
+            dir.path(),
+            SECRET,
+            &mut rng,
+            current_policy(),
+        )
+        .unwrap();
+        assert_eq!(storage.row_count_data().unwrap(), 1);
+        assert!(!storage
+            .select_review_storage_before_founder_startup(&mut rng)
+            .unwrap());
+        assert!(storage
+            .recovered_join_registration_data()
+            .unwrap()
+            .is_none());
+        match storage.prepare_recovered_founder() {
+            Ok(_) => panic!("a lost signing device cannot be recovered"),
+            Err((_original, error)) => error,
+        }
+    };
+    // The refusal is repeatable, because the first start changed nothing.
+    for _ in 0..2 {
+        assert!(matches!(
+            cold_refusal(),
+            AppError::ChatV2FounderCreationInterrupted
+        ));
+        assert_eq!(std::fs::read(&index).unwrap(), pending);
+        assert_eq!(std::fs::read(&net).unwrap(), frame);
+    }
+
+    let mut changed = frame.clone();
+    *changed.last_mut().unwrap() ^= 1;
+    let mut longer = frame.clone();
+    longer.push(0);
+    for (case, saved, interrupted) in [
+        ("absent", None, true),
+        ("zero length", Some(Vec::new()), true),
+        (
+            "exact prefix",
+            Some(frame[..frame.len() / 2].to_vec()),
+            true,
+        ),
+        ("changed byte", Some(changed), false),
+        ("extra byte", Some(longer), false),
+        ("unrelated", Some(b"another program's file".to_vec()), false),
+    ] {
+        match &saved {
+            Some(bytes) => std::fs::write(&net, bytes).unwrap(),
+            None => std::fs::remove_file(&net).unwrap(),
+        }
+        assert_eq!(
+            matches!(cold_refusal(), AppError::ChatV2FounderCreationInterrupted),
+            interrupted,
+            "{case}"
+        );
+        assert_eq!(std::fs::read(&net).ok(), saved, "{case}");
+        assert_eq!(std::fs::read(&index).unwrap(), pending, "{case}");
+    }
+}
+
+/// Open below `NativeTextJoinedStorage`, whose own review check refuses some
+/// of these vaults before the diagnosis could run.
+fn cold_registry(
+    path: &std::path::Path,
+) -> crate::store::critical_namespaces::native_registry::operational::upgrade_source::owning::Store
+{
+    use crate::store::critical_namespaces::native_registry::{
+        lifecycle::preparation::{Policy, PREPARATION_FEE},
+        operational::upgrade_source::owning::Store,
+    };
+    let policy = Policy::new(
+        crate::store::CriticalCatalogReadPool::new(PREPARATION_FEE).unwrap(),
+        Policy::required_persistent_capacity(),
+    )
+    .unwrap();
+    Store::open_native_startup(
+        path,
+        SECRET,
+        &mut rand_chacha::ChaCha20Rng::seed_from_u64(0x15fa),
+        current_policy(),
+        policy,
+        None,
+    )
+    .unwrap()
+}
+
+#[tokio::test]
+async fn interrupted_founder_diagnosis_excludes_other_rows_and_an_older_index_beside_review() {
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, _) = super::super::super::tests::selected_joined(dir.path());
+    drop(vault);
+    assert!(
+        !cold_registry(dir.path()).has_interrupted_founder().unwrap(),
+        "an empty registry has no unfinished creation"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (vault, budget) = super::super::super::tests::selected_joined(dir.path());
+    let owner = prepared_mesh_founder(&vault, &budget, 0x15fb);
+    let index = selected_index(dir.path());
+    let pending = std::fs::read(&index).unwrap();
+    owner
+        .prepare_creation(command(&vault, &budget), request(1, "Original"), inputs())
+        .unwrap()
+        .cover_founder_activation()
+        .unwrap();
+    close_original(vault, owner).await;
+    let active = std::fs::read(&index).unwrap();
+    assert_ne!(active, pending);
+    assert!(
+        !cold_registry(dir.path()).has_interrupted_founder().unwrap(),
+        "an activated founder keeps its ordinary recovery"
+    );
+
+    // These are the exact files of a creation that saved its whole source and
+    // stopped before activation. Nothing may activate the row on a guess.
+    std::fs::write(&index, &pending).unwrap();
+    assert!(cold_registry(dir.path()).has_interrupted_founder().unwrap());
+    assert_eq!(std::fs::read(&index).unwrap(), pending);
+
+    // Declare both review namespaces, which only an active founder can have.
+    std::fs::write(&index, &active).unwrap();
+    let mut rng = rand_chacha::ChaCha20Rng::seed_from_u64(0x15fc);
+    for changed in [true, true, false] {
+        let storage = NativeTextJoinedStorage::open_for_native_startup(
+            dir.path(),
+            SECRET,
+            &mut rng,
+            current_policy(),
+        )
+        .unwrap();
+        assert_eq!(
+            storage
+                .select_review_storage_before_founder_startup(&mut rng)
+                .unwrap(),
+            changed
+        );
+    }
+    // The older index is authentic but proves a rollback, not a stopped
+    // creation. The diagnosis must refuse it even without the opener's check.
+    std::fs::write(&index, &pending).unwrap();
+    assert!(!cold_registry(dir.path()).has_interrupted_founder().unwrap());
+    assert!(NativeTextJoinedStorage::open_for_native_startup(
+        dir.path(),
+        SECRET,
+        &mut rng,
+        current_policy(),
+    )
+    .is_err());
+    assert_eq!(std::fs::read(&index).unwrap(), pending);
+}

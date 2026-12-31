@@ -84,9 +84,15 @@ fn cold_founder_registry_contention_is_retryable_and_poison_refuses() {
         physical.recovered_cold_founder(),
         Err(AppError::ChatV2RegistryBusy)
     ));
+    assert!(matches!(
+        physical.has_interrupted_founder(),
+        Err(AppError::ChatV2RegistryBusy)
+    ));
     drop(held);
     // The same read runs normally after the original holder leaves.
     assert!(physical.recovered_cold_founder().unwrap().is_none());
+    // This fixture's one row is legacy, not an unfinished native founder.
+    assert!(!physical.has_interrupted_founder().unwrap());
 
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let _held = physical.cell.lock().unwrap();
@@ -94,6 +100,10 @@ fn cold_founder_registry_contention_is_retryable_and_poison_refuses() {
     }));
     assert!(matches!(
         physical.recovered_cold_founder(),
+        Err(AppError::Invalid(_))
+    ));
+    assert!(matches!(
+        physical.has_interrupted_founder(),
         Err(AppError::Invalid(_))
     ));
 }

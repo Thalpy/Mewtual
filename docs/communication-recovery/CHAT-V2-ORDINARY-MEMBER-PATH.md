@@ -229,6 +229,8 @@ dependency from the frame's original connected carrier and retry the signed chil
 An authenticated reply can lead to another missing signed ancestor on that carrier.
 The founder attempts up to four recoveries per frame, one in flight at a time. Each
 reply and archive write requires the same live subscription and selected founder state.
+Separately, a founder can page the own outbox of a connected member that approved its
+contact, and recover that member's posts without a live frame.
 
 The desktop reply composer seals the exact target ActionId with the existing
 Create token and body. Native checks the original durable receipt first. A

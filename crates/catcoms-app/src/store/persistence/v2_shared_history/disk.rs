@@ -537,7 +537,13 @@ impl SharedHistoryDisk {
         self.directory.require()?;
         let wal_path = self.directory.child(WAL_NAME);
         require_exact_held(&wal_path, original, wal)?;
-        self.require_archive_capacity(key, selected, selector.len(), bundle.len())?;
+        // A WAL already exists here, so a limit found now says nothing about an
+        // unwritten save. Only the check before the WAL may report a full archive.
+        self.require_archive_capacity(key, selected, selector.len(), bundle.len())
+            .map_err(|error| match error {
+                AppError::ChatV2ArchiveFull => refused(),
+                error => error,
+            })?;
         let mut barrier = open_exact_write(&wal_path, WriteMode::Existing)?;
         if barrier.1 != original.1 {
             return Err(refused());
@@ -597,6 +603,8 @@ impl SharedHistoryDisk {
     /// Size the candidate from what is physically present under this owner.
     /// The two outputs of a partially installed WAL each count once at their
     /// full candidate size. One bounded WAL has its own allowance.
+    /// Reaching a limit has its own error so that receivers can stop fetching
+    /// originals they cannot save. Damage and other refusals stay generic.
     fn require_archive_capacity(
         &self,
         key: &[u8; 32],
@@ -647,7 +655,7 @@ impl SharedHistoryDisk {
         }
         if selectors > self.quota.records || bundles > self.quota.records || used > self.quota.bytes
         {
-            return Err(refused());
+            return Err(AppError::ChatV2ArchiveFull);
         }
         self.directory.require()
     }

@@ -1260,29 +1260,120 @@ mod tests {
         assert_eq!(response.unwrap().as_ref(), b"governing successor");
         drop(current);
 
-        let serve_ordinary = async {
-            while let Some(event) = server.next_event().await {
+        bounded(async {
+            while server.test_delivery_budget.peer_counts(from) != [0, 0] {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        // No production owner reads this mesh's ordinary stream. A kind without
+        // its own lane is refused instead of holding a credit there.
+        let ordinary =
+            client.request_connected(peer, ProtocolId(RR_PROTOCOL), Bytes::from_static(&[45]));
+        assert!(matches!(
+            bounded(ordinary).await,
+            Err(TransportError::NoResponse)
+        ));
+        assert_eq!(server.test_delivery_budget.peer_counts(from), [0, 0]);
+        // Connection state still uses that stream in its original order.
+        assert!(matches!(
+            bounded(server.next_event()).await,
+            Some(TransportEvent::PeerConnected(source)) if source == from
+        ));
+        let mut final_receiver = ingress.try_attach(Arc::new(Current(None))).unwrap();
+        drop(server);
+        assert!(bounded(governance.next()).await.is_none());
+        assert!(bounded(final_receiver.next()).await.is_none());
+        assert!(ingress.try_attach(Arc::new(Current(None))).is_none());
+    }
+
+    /// Nothing reads a native mesh's ordinary events, so an unlaned request
+    /// must hold no credit there. A legacy mesh still delivers the same kind.
+    #[tokio::test]
+    async fn native_mesh_refuses_a_request_kind_without_its_own_lane_before_charging() {
+        let listen: [libp2p::Multiaddr; 1] = ["/ip4/127.0.0.1/tcp/0".parse().unwrap()];
+        let mut prep = NativeTcpPreparation::new((), Arc::new(()));
+        let (native, native_id, _) = prep
+            .build(keypair_from_seed([126; 32]).unwrap(), &listen, &[])
+            .unwrap();
+        let (legacy, legacy_id, _) =
+            MeshService::new_tcp_with_key(keypair_from_seed([127; 32]).unwrap(), &listen, &[])
+                .unwrap();
+        let (client, _) = MeshService::new_tcp(None, &[]).unwrap();
+        for (server, id) in [(&native, native_id), (&legacy, legacy_id)] {
+            let address = bounded(server.next_listen_addr()).await.unwrap();
+            bounded(client.dial(format!("{address}/p2p/{id}").parse().unwrap()))
+                .await
+                .unwrap();
+            bounded(client.wait_for_peer_connected(server.local_peer()))
+                .await
+                .unwrap();
+        }
+        let from = client.local_peer();
+        let send = |peer: PeerId, wire: &'static [u8]| {
+            client.request_connected(peer, ProtocolId(RR_PROTOCOL), Bytes::from_static(wire))
+        };
+        // Empty, ordinary, reserved maintenance and unknown kinds. More than one
+        // peer's three credits, so a leak would also stop the request below.
+        let unlaned: [&'static [u8]; 6] = [&[], &[0, 1], &[2, 1], &[8, 1], &[45, 1], &[255, 1]];
+        for wire in unlaned {
+            assert!(
+                matches!(
+                    bounded(send(native.local_peer(), wire)).await,
+                    Err(TransportError::NoResponse)
+                ),
+                "{wire:?} was not refused"
+            );
+            assert_eq!(
+                native.test_delivery_budget.peer_counts(from),
+                [0, 0],
+                "{wire:?} kept a credit"
+            );
+        }
+        assert_eq!(native.test_delivery_budget.held_records(), 0);
+
+        // The same peer can still use a real lane.
+        let mut governing = native
+            .native_chat_governing_ingress()
+            .unwrap()
+            .try_attach(Arc::new(Current(None)))
+            .unwrap();
+        let serve = async {
+            let Some(TransportEvent::Request { responder, .. }) = governing.next().await else {
+                panic!("native governing request");
+            };
+            responder
+                .try_respond(Bytes::from_static(b"governing"))
+                .unwrap();
+        };
+        let (reply, ()) = bounded(async {
+            tokio::join!(
+                send(native.local_peer(), &[CHAT_V2_GOVERNING_KIND, 1]),
+                serve
+            )
+        })
+        .await;
+        assert_eq!(reply.unwrap().as_ref(), b"governing");
+
+        // A legacy mesh still charges and delivers an ordinary kind.
+        let serve = async {
+            while let Some(event) = legacy.next_event().await {
                 if let TransportEvent::Request {
                     data, responder, ..
                 } = event
                 {
-                    assert_eq!(data.as_ref(), &[45]);
+                    assert_eq!(data.as_ref(), &[45, 1]);
+                    assert_eq!(legacy.test_delivery_budget.peer_counts(from), [1, 0]);
                     responder
                         .try_respond(Bytes::from_static(b"ordinary"))
                         .unwrap();
                     return;
                 }
             }
-            panic!("ordinary ingress request");
+            panic!("legacy ordinary request");
         };
-        let ordinary =
-            client.request_connected(peer, ProtocolId(RR_PROTOCOL), Bytes::from_static(&[45]));
-        let (response, ()) = bounded(async { tokio::join!(ordinary, serve_ordinary) }).await;
-        assert_eq!(response.unwrap().as_ref(), b"ordinary");
-        let mut final_receiver = ingress.try_attach(Arc::new(Current(None))).unwrap();
-        drop(server);
-        assert!(bounded(governance.next()).await.is_none());
-        assert!(bounded(final_receiver.next()).await.is_none());
-        assert!(ingress.try_attach(Arc::new(Current(None))).is_none());
+        let (reply, ()) =
+            bounded(async { tokio::join!(send(legacy.local_peer(), &[45, 1]), serve) }).await;
+        assert_eq!(reply.unwrap().as_ref(), b"ordinary");
     }
 }

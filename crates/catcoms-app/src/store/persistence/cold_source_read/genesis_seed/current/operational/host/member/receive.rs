@@ -446,11 +446,9 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                         NativeTextFounderFrameOutcome::Unresolved,
                     ));
                 }
-                let archived = history
-                    .save(&original, &received.ledger, rng, || {
-                        require_current().map_err(|_| refused())
-                    })
-                    .unwrap_or(Some(false));
+                let archived = history.save(&original, &received.ledger, rng, || {
+                    require_current().map_err(|_| refused())
+                });
                 require_current()?;
                 Ok(FounderReceiveOutcome::Frame(
                     NativeTextFounderFrameOutcome::Retained(
@@ -557,11 +555,9 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                         NativeTextFounderFrameOutcome::Unresolved,
                     ));
                 }
-                let archived = history
-                    .save(&original, &received.ledger, rng, || {
-                        require_current().map_err(|_| refused())
-                    })
-                    .unwrap_or(Some(false));
+                let archived = history.save(&original, &received.ledger, rng, || {
+                    require_current().map_err(|_| refused())
+                });
                 require_current()?;
                 Ok(FounderReceiveOutcome::Recovered(
                     NativeTextFounderFrameOutcome::Retained(

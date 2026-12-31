@@ -252,7 +252,11 @@ impl NativeTextCreationRequest {
         // native rows and archive founder intents, before any retained entry
         // or key work. Retries hash the resulting operation, not UI spelling.
         const NAME_LIMIT: usize = super::super::data::MAX_NAME;
+        // Cold founder recovery refuses a DM row, which would lock the whole
+        // vault on its next start. Refuse before a row can exist. The setting
+        // stays in the digest below so existing request identities still hold.
         if invocation == [0; 32]
+            || settings.is_dm
             || settings.display_name.is_empty()
             || settings.display_name.len() > NAME_LIMIT
             || settings.server_name.len() > NAME_LIMIT

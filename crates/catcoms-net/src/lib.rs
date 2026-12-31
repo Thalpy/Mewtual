@@ -5575,6 +5575,12 @@ impl Actor {
                     registered.deliver(publisher, message.data, connection, &self.delivery_budget);
                     return;
                 }
+                // A native mesh has no ordinary event reader. A frame already on its way
+                // when its lane retired would hold a delivery credit until the mesh closes.
+                // Registered lanes report their own losses, so there is no wake to keep.
+                if self.native_stop.is_some() {
+                    return;
+                }
                 if let (Some(ingress), Some(credit)) = (
                     connection_leases::current(&self.connection_leases.table, carrier),
                     self.delivery_budget.charge(message.data.len(), None),
@@ -5661,6 +5667,21 @@ impl Actor {
                         ),
                         _ => None,
                     };
+                    // A native mesh serves only the lanes above. Nothing reads its
+                    // ordinary events, so a queued request would keep its credits until
+                    // the mesh closes. That would crowd out Join, dependency and
+                    // governing requests here, and legacy servers through the shared
+                    // process pool. Refuse before charging. A new native kind needs
+                    // its own arm above to pass this check.
+                    if dedicated.is_none() && self.native_stop.is_some() {
+                        tracing::trace!(
+                            ?from,
+                            ?kind,
+                            bytes = request.len(),
+                            "native request without its own lane refused"
+                        );
+                        return;
+                    }
                     let (native_slot, service) = if let Some(dedicated) = dedicated {
                         let reserved = dedicated
                             .ok_or(native_chat_join::ReserveRefusal::Unattached)

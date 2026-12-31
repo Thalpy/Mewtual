@@ -393,11 +393,13 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
     drop((relay, scratch));
 
     let (fourth, bundle) = encode(&scope, &original(&scope, 22), admission, &mut rng);
-    assert!(disk
-        .prepare_save(&KEY, fourth, &bundle, &mut rng, &session, pay())
-        .unwrap()
-        .commit(&disk, &KEY)
-        .is_err());
+    // A full archive has its own refusal, and it leaves no WAL behind.
+    assert!(matches!(
+        disk.prepare_save(&KEY, fourth, &bundle, &mut rng, &session, pay())
+            .unwrap()
+            .commit(&disk, &KEY),
+        Err(AppError::ChatV2ArchiveFull)
+    ));
     assert!(!wal_name.exists());
     assert!(!disk.bundle_path(fourth.manifest).exists());
     assert!(!disk.selector_path(&KEY, fourth.action).exists());
@@ -428,12 +430,24 @@ fn shared_history_disk_selects_exact_originals_and_finishes_only_its_authenticat
             .unwrap()
             .at_capacity
     );
-    assert!(disk
-        .prepare_save(&KEY, fourth, &bundle, &mut rng, &session, pay())
-        .unwrap()
-        .commit(&disk, &KEY)
-        .is_err());
+    assert!(matches!(
+        disk.prepare_save(&KEY, fourth, &bundle, &mut rng, &session, pay())
+            .unwrap()
+            .commit(&disk, &KEY),
+        Err(AppError::ChatV2ArchiveFull)
+    ));
     assert!(!wal_name.exists());
+    // Once a WAL exists, the same limit must not claim that nothing was
+    // written. The exact WAL stays for a later recovery.
+    let selector = disk.seal_selector(&KEY, fourth, None, &mut rng).unwrap();
+    let wal = encode_wal(&selector, &bundle).unwrap();
+    std::fs::write(&wal_name, &wal[..]).unwrap();
+    assert!(matches!(
+        disk.recover(&KEY, &session, pay()),
+        Err(AppError::Invalid(_))
+    ));
+    assert_eq!(std::fs::read(&wal_name).unwrap(), &wal[..]);
+    std::fs::remove_file(&wal_name).unwrap();
     assert_eq!(
         disk.read(&KEY, expected.action, &session, pay())
             .unwrap()

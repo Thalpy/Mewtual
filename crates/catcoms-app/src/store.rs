@@ -178,6 +178,7 @@ pub use persistence::v2_member_transport::founder_history::recovery::{
     NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventory,
     NativeTextFounderArchiveInventoryReply, NativeTextFounderArchivePage,
     NativeTextFounderArchivePeer, NativeTextFounderArchivePeers,
+    NativeTextFounderOwnOutboxPosition,
 };
 pub use persistence::v2_member_transport::{
     NativeTextArchiveCopy, NativeTextCopyHolder, NativeTextFounderAudit,

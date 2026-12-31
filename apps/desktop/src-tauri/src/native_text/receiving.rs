@@ -82,6 +82,9 @@ enum FounderFrame {
     /// Verified, but the archive did not select it. The target still needs a
     /// refresh, and the message itself still needs an archive sweep.
     Unsaved(ActionId, Option<catcoms_rt::PeerId>),
+    /// Verified, but the archive has no room for it. No saved text changed,
+    /// and a sweep could not save it either.
+    Full,
     /// The frame may have carried a message this founder still lacks. The
     /// publisher only reorders separately authorized archive sweeps.
     Lost(Option<catcoms_rt::PeerId>),
@@ -94,6 +97,9 @@ impl FounderFrame {
         publisher: Option<catcoms_rt::PeerId>,
     ) -> Self {
         let target = receipt.projection_target;
+        if receipt.archive_full {
+            return Self::Full;
+        }
         // `None` means a vault with no archive, which reads its live ledger.
         if receipt.archived == Some(false) {
             return Self::Unsaved(target, publisher);
@@ -130,6 +136,11 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                 reconcile_founder_archive_change(&state, source, &mut archive_cursor).await
             {
                 source.notify_received(app, &state, Some(target)).await;
+            }
+            // The open conversation reads the full-archive notice with its
+            // index. Tell it once, since no saved message will refresh it.
+            if source.member_work().take_archive_full_notice() {
+                source.notify_received(app, &state, None).await;
             }
         }
         let Some(mut original) = receiver.take() else {
@@ -204,22 +215,35 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                                 .await;
                         }
                         FounderFrame::Unsaved(action, publisher) => {
-                            archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
+                            note_founder_loss(
+                                &mut archive_recovery,
+                                source.member_work(),
+                                publisher,
+                                SystemClock.monotonic_ms(),
+                            );
                             source
                                 .notify_chat_change(app, &state, Some(action), false)
                                 .await;
                         }
                         // Without this the message waits for the holder's
                         // next quiet sweep, which can be a minute away.
-                        FounderFrame::Lost(publisher) => {
-                            archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
-                        }
-                        FounderFrame::Rejected => {}
+                        FounderFrame::Lost(publisher) => note_founder_loss(
+                            &mut archive_recovery,
+                            source.member_work(),
+                            publisher,
+                            SystemClock.monotonic_ms(),
+                        ),
+                        FounderFrame::Full | FounderFrame::Rejected => {}
                     }
                 }
             }
             Some(NativeChatMemberGossipEvent::RecoveryNeeded(publisher)) => {
-                archive_recovery.note_loss(publisher, SystemClock.monotonic_ms());
+                note_founder_loss(
+                    &mut archive_recovery,
+                    source.member_work(),
+                    publisher,
+                    SystemClock.monotonic_ms(),
+                );
                 receiver = Some(original);
             }
             None => {
@@ -228,6 +252,20 @@ pub(super) async fn run_founder<R: tauri::Runtime>(
                 source.notify_received(app, &state, None).await;
             }
         }
+    }
+}
+
+/// A lost message makes its holder's next sweep start sooner. While the
+/// archive is full that sweep could save nothing, so every new message would
+/// only restart another empty round. The sweep after the pause still finds it.
+fn note_founder_loss(
+    recovery: &mut founder_archive::Recovery,
+    local: &server_table::NativeMemberWork,
+    publisher: Option<catcoms_rt::PeerId>,
+    now: u64,
+) {
+    if local.archive_full_wait(now).is_none() {
+        recovery.note_loss(publisher, now);
     }
 }
 
@@ -338,7 +376,17 @@ async fn receive_founder_frame<R: tauri::Runtime>(
     // Read this before any wait. A carrier that retires while the frame is
     // held hides its publisher as well as its bytes.
     let publisher = frame.current_data().map(|(_, publisher, _)| publisher);
-    let mut remaining = DEPENDENCIES_PER_FRAME;
+    // A parent fetched for a full archive could not be saved, and neither
+    // could this message without it.
+    let archive_full = source
+        .member_work()
+        .archive_full_wait(SystemClock.monotonic_ms())
+        .is_some();
+    let mut remaining = if archive_full {
+        0
+    } else {
+        DEPENDENCIES_PER_FRAME
+    };
     loop {
         let (original, original_frame, next) = run_founder_receive(
             state,
@@ -426,6 +474,8 @@ async fn recover_founder_chain<R: tauri::Runtime>(
         .await?;
         receiver = original;
         match result {
+            // No saved text changed, so there is nothing to refresh.
+            Ok(NativeTextFounderFrameOutcome::Retained(receipt)) if receipt.archive_full => {}
             Ok(NativeTextFounderFrameOutcome::Retained(receipt)) => {
                 source
                     .notify_received(app, state, Some(receipt.projection_target))
@@ -445,8 +495,17 @@ fn note_founder_archive_change(
     local: &server_table::NativeMemberWork,
     receipt: &NativeTextFounderReceived,
 ) {
-    #[cfg(test)]
+    if receipt.archive_full {
+        local.refuse_full_archive_change(
+            receipt.action,
+            receipt.projection_target,
+            SystemClock.monotonic_ms(),
+        );
+        return;
+    }
     if receipt.archived == Some(true) {
+        local.clear_archive_full();
+        #[cfg(test)]
         local.record_archive_selection(receipt.action, SystemClock.monotonic_ms());
     }
     if receipt.archived != Some(false) {
@@ -1025,6 +1084,15 @@ async fn recover_dependency(
     if replay_local_dependency(state, source, child, action).await != Some(false) {
         return None;
     }
+    // Neither this parent nor its child could be saved now. The child's
+    // publisher stays hinted for the first sweep after the pause.
+    if source
+        .member_work()
+        .archive_full_wait(SystemClock.monotonic_ms())
+        .is_some()
+    {
+        return None;
+    }
     let original = child.clone();
     let exchange = with_row(state, source, move |selected, _, _, scope| {
         selected
@@ -1094,6 +1162,9 @@ enum JoinedApply {
     // Verified in memory, but another reader held the archive for a moment
     // and nothing was written. `finish_apply` tries the same original again.
     ArchiveBusy,
+    // Verified in memory, but the archive has reached its limit. It holds no
+    // copy and nothing was written, so no saved text changed.
+    ArchiveFull,
     // Verified in memory with no proof that the archive selected it.
     ArchiveUnconfirmed,
     // A terminal ledger refusal is not a reason to prioritize this peer.
@@ -1116,6 +1187,7 @@ impl JoinedApply {
     fn archived(refusal: &V2MemberSaveRefusal) -> Self {
         match refusal {
             V2MemberSaveRefusal::Busy => Self::ArchiveBusy,
+            V2MemberSaveRefusal::Pressure => Self::ArchiveFull,
             _ => Self::ArchiveUnconfirmed,
         }
     }
@@ -1129,7 +1201,8 @@ impl JoinedApply {
             Self::Ordinary(status) => {
                 !matches!(status, V2OrdinaryReceiveStatus::WaitingForDependencies(_))
             }
-            Self::Rejected => true,
+            // A sweep of the publisher would meet the same limit.
+            Self::Rejected | Self::ArchiveFull => true,
             Self::ArchiveBusy | Self::ArchiveUnconfirmed | Self::RetryAfterRollover => false,
         }
     }
@@ -1296,9 +1369,16 @@ fn apply_original(
         }
         Ok(Some(_)) => {
             local.settle_archive_change(action, target);
+            local.clear_archive_full();
             status.ok().map(JoinedApply::Ordinary)
         }
-        Err(refusal) => Some(JoinedApply::archived(&refusal)),
+        Err(refusal) => {
+            let applied = JoinedApply::archived(&refusal);
+            if applied == JoinedApply::ArchiveFull {
+                local.refuse_full_archive_change(action, target, SystemClock.monotonic_ms());
+            }
+            Some(applied)
+        }
     }
 }
 
@@ -1544,6 +1624,7 @@ mod live_alert_tests {
                     action: target,
                     projection_target: target,
                     archived,
+                    archive_full: false,
                 },
                 publisher,
             )
@@ -1558,6 +1639,40 @@ mod live_alert_tests {
                 FounderFrame::Changed(changed, true) if changed == target
             ));
         }
+    }
+
+    /// A full archive is known to hold no copy, so it must not look like an
+    /// uncertain save. That would refresh the view and sweep the publisher
+    /// again for every new message.
+    #[test]
+    fn a_full_archive_settles_a_message_without_a_refresh_or_another_sweep() {
+        let target = ActionId::from_bytes([1; 32]);
+        let full = JoinedApply::archived(&V2MemberSaveRefusal::Pressure);
+        assert_eq!(full, JoinedApply::ArchiveFull);
+        assert!(full.is_settled());
+        assert_eq!(full.invalidation(target), None);
+
+        let receipt = |archive_full| NativeTextFounderReceived {
+            action: target,
+            projection_target: target,
+            archived: Some(!archive_full),
+            archive_full,
+        };
+        assert!(matches!(
+            FounderFrame::received(&receipt(true), None),
+            FounderFrame::Full
+        ));
+
+        let local = server_table::NativeMemberWork::new();
+        assert_eq!(local.reserve_archive_change(target, target), Some(true));
+        note_founder_archive_change(&local, &receipt(true));
+        assert!(local.pending_archive_changes().iter().all(Option::is_none));
+        assert!(local
+            .archive_full_wait(SystemClock.monotonic_ms())
+            .is_some());
+        // Any later save proves that there is room again.
+        note_founder_archive_change(&local, &receipt(false));
+        assert!(!local.archive_full());
     }
 
     #[test]

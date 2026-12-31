@@ -1201,4 +1201,71 @@ mod tests {
         .await
         .unwrap();
     }
+
+    /// Frames already on their way when a lane retires reach the actor without
+    /// a registration. That race cannot be ordered over TCP, so a generic
+    /// subscription stands in for it. Nothing reads such frames on a native
+    /// mesh, so they must hold nothing.
+    #[tokio::test]
+    async fn native_mesh_drops_gossip_without_a_registered_lane_before_charging() {
+        let mut preparation = NativeTcpPreparation::new((), Arc::new(()));
+        let (receiver, id, _) = preparation
+            .build(
+                keypair_from_seed([125; 32]).unwrap(),
+                &["/ip4/127.0.0.1/tcp/0".parse().unwrap()],
+                &[],
+            )
+            .unwrap();
+        let (sender, _) = MeshService::new_tcp(None, &[]).unwrap();
+        let unread = Topic::new(vec![101; 32]);
+        let registered = Topic::new(vec![102; 32]);
+        let (_live, signal) = watch::channel(false);
+        tokio::time::timeout(Duration::from_secs(10), async {
+            receiver.subscribe(unread.clone()).await.unwrap();
+            let mut lane = receiver
+                .native_chat_member_ingress()
+                .unwrap()
+                .open(
+                    registered.clone(),
+                    64,
+                    RequestCancellation::new(signal, None),
+                )
+                .await
+                .unwrap();
+            let address = receiver.next_listen_addr().await.unwrap();
+            sender
+                .dial(format!("{address}/p2p/{id}").parse().unwrap())
+                .await
+                .unwrap();
+            sender
+                .wait_for_peer_connected(receiver.local_peer())
+                .await
+                .unwrap();
+            for (topic, data) in [(&unread, "unread"), (&registered, "registered")] {
+                loop {
+                    match sender
+                        .publish_once(topic.clone(), Bytes::from_static(data.as_bytes()))
+                        .await
+                    {
+                        Ok(PublishSubmission::Submitted) => break,
+                        Err(PublishOnceError::NoPeers) => {
+                            SystemClock.sleep(Duration::from_millis(20)).await
+                        }
+                        other => panic!("unexpected gossip submission {other:?}"),
+                    }
+                }
+            }
+            // Both frames used one connection in order, so the unread one has
+            // already been handled when the registered one arrives.
+            let Some(NativeChatMemberGossipEvent::Frame(frame)) = lane.next().await else {
+                panic!("expected the registered native frame")
+            };
+            assert_eq!(frame.current_data().unwrap().2, &b"registered"[..]);
+            assert_eq!(receiver.test_delivery_budget.held_records(), 1);
+            drop(frame);
+            assert_eq!(receiver.test_delivery_budget.held_records(), 0);
+        })
+        .await
+        .unwrap();
+    }
 }

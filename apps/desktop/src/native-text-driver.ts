@@ -152,6 +152,9 @@ export function createNativeTextDriver(deps: NativeTextDriverDependencies) {
   return {
     async found(settings: NativeFoundSettings): Promise<{ server: NativeTextServer; cleanupPending: boolean } | null> {
       if (!deps.current()) return null;
+      // Native refuses a DM founder. Stop before sealing an intent that could
+      // never complete and would block every later group creation.
+      if (settings.isDm) throw new Error("Direct messages are not available in Chat V2 yet.");
       if (settings.serverName.length > 256 || !settings.displayName.trim()) throw new Error("Choose a display name and a group name of at most 256 bytes.");
       // Resolve the native default BEFORE journal admission and dispatch. Retry
       // comparison and native's frozen request always see these SAME settings.

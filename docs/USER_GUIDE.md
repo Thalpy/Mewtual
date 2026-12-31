@@ -12,7 +12,7 @@ You can save messages offline. A local check mark confirms a save on this
 device. Peer confirmation requires contact with another member. If the
 outbox reaches its limit, keep the queued changes and reconnect so the app
 can retry them. A separate **Received history is full** warning means newer
-messages or edits may be missing on this device. Reconnecting alone cannot
+messages, edits or deletions may be missing on this device. Reconnecting alone cannot
 expand that archive.
 
 If Alice and Bob each join through the founder, both learn how to reach the founder. The preview does not automatically introduce Alice to Bob. If the founder closes the app before they establish another route, they lose contact with each other.

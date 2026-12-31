@@ -13,7 +13,9 @@ without a pinned peer, still goes through the existing bootstrap dialer.
 Only use trusted operator settings.
 
 For the `received-archive-index` reply to `get_message_page`, optional
-`atCapacity: true` means the checked archive reached its record or byte cap.
+`atCapacity: true` means the checked archive reached its record or byte cap, or
+that the last attempt to save a new record was refused because it would pass a
+cap. The second case clears after any successful save.
 Only an available archive can report it. Omitting the field preserves the
 ordinary reply shape and makes no promise that the next append will fit.
 An unsettled live projection can trigger an index-only check, at most once
@@ -30,6 +32,19 @@ Edit and Delete requests. They leave the original retry token in place.
 
 Neither a refusal nor an ambiguous IPC outcome establishes peer availability.
 These notices are ephemeral. The exact save receipt still controls success.
+
+`found_server` refuses `isDm: true` in Chat V2 with "Direct messages are not
+available in Chat V2 yet." It does so before it checks the request ID and before
+anything is saved. If a setup step fails, the error asks the person to keep
+Mewtual open and retry with the same request, because closing it before setup
+finishes can leave the vault unable to open.
+
+`unlock` can return "Your vault secret is correct, but creating a server in this
+vault was interrupted before it finished. This version cannot open the vault
+again yet. Its files were left in place." This appears only for one unfinished
+native founder row that the vault secret has authenticated. The check changes no
+file, and the same call can be repeated. Other failures keep the ordinary unlock
+error. No wire or saved format changes.
 
 ## Native server profiles
 
@@ -351,6 +366,13 @@ retains its wire-receipt deadline across local turns. The founder
 keeps at most two open sweeps and gives each page bounded local work.
 An aging cursor gets its turn ahead of work that could let it expire.
 Expired cursors release their slots and recovery checks that holder again.
+
+After the first served archive page, the founder also requests the holder's
+own-outbox pages in the existing member-history grammar. The holder applies the
+same contact approval. IDs from those pages use the exact own-original request,
+and the reply must carry the holder's own Admission. There is no new wire or
+saved format.
+
 The opt-in indexed backing drafts the same wire pages directly from its exact
 selected root, retaining only current and previous offers per peer. A sweep
 can advance on a newer Head of the same owner after verifying both of its
@@ -4664,6 +4686,11 @@ protects membership/finalization from two ordinary peer owners, not general requ
 The per-peer count increases from two to three: six distinct Noise identities can occupy a
 driver's sixteen aggregate slots, compared with eight before. Aggregate request, byte and
 record limits remain unchanged; no delivery guarantee follows from local notification submission.
+A mesh built by `NativeTcpPreparation` serves only request kinds that have their own native lane
+and gossip on a registered native lane. Nothing reads its ordinary events, so it refuses any other
+request kind and drops any other gossip before charging these pools. The sender sees
+`NoResponse`. A new native request kind therefore needs its own lane before it can be served.
+Other meshes accept ordinary kinds as before.
 Actual Bytes clones, responders, completed response futures and lower response sends retain their
 credits until last ownership ends. A legal 16 MiB request and its response copies fit. Overload
 drops/refuses a request honestly; it never invents an empty or signed successful response. These

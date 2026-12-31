@@ -58,6 +58,9 @@ impl NativeRowBudget {
     }
 }
 const FAILED: &str = "Vault startup did not complete. Its files have been kept.";
+/// Reached only after the secret authenticated the selected index. Do not
+/// suggest another secret, and do not claim that this build can recover it.
+pub(super) const CREATION_INTERRUPTED: &str = "Your vault secret is correct, but creating a server in this vault was interrupted before it finished. This version cannot open the vault again yet. Its files were left in place.";
 
 pub(super) fn current_policy() -> Result<V2CurrentLayoutPolicy, catcoms_app::AppError> {
     // Independent logical accounts, not allocated heaps or available disk.
@@ -200,9 +203,14 @@ impl Bootstrap {
                                     .map_err(|_| EXISTING)?
                                     .is_none()
                                 {
-                                    let founder = storage
-                                        .prepare_recovered_founder()
-                                        .map_err(|_| EXISTING)?;
+                                    let founder = storage.prepare_recovered_founder().map_err(
+                                        |(_, error)| match error {
+                                            catcoms_app::AppError::ChatV2FounderCreationInterrupted => {
+                                                CREATION_INTERRUPTED
+                                            }
+                                            _ => EXISTING,
+                                        },
+                                    )?;
                                     let name = founder.registration_data().1.to_owned();
                                     let display =
                                         founder.display_name_data().map_err(|_| EXISTING)?;

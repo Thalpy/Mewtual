@@ -536,6 +536,14 @@ fn native_sources_creation_names_match_downstream_byte_limits_and_fallback_befor
 }
 
 #[test]
+fn native_sources_creation_refuses_a_direct_message_before_any_work() {
+    let mut settings = request(1, "Alice").settings;
+    settings.is_dm = true;
+    // A cold DM founder is refused, so one must never reach the registry.
+    assert!(NativeTextCreationRequest::new([1; 32], settings).is_err());
+}
+
+#[test]
 fn native_sources_actual_device_cache_survives_post_cache_unwind_without_second_generation() {
     let dir = tempfile::tempdir().unwrap();
     let (vault, budget) = selected(dir.path());

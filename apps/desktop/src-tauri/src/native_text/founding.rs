@@ -14,6 +14,7 @@ type CreationBudget = NativeTextCreationBudget<catcoms_net::MeshService, OsCrypt
 type CreationJob = NativeTextCreationJob<catcoms_net::MeshService, OsCryptoRng>;
 pub(super) const BUSY: &str = "Chat setup is busy. Retry with the same request.";
 const SUPERSEDED: &str = "Chat setup was interrupted. Retry with the same request.";
+const NO_DIRECT_MESSAGES: &str = "Direct messages are not available in Chat V2 yet.";
 
 struct Intent {
     request: [u8; 32],
@@ -87,6 +88,12 @@ fn parse(payload: &InvokeBody) -> Result<Intent, &'static str> {
             .filter(|value| value.len() <= max)
             .ok_or("Invalid server details.")
     };
+    // Cold founder recovery refuses a DM row. Creating one would work until
+    // the app closed and then lock the whole vault. Check before the token,
+    // because older DM callers send none and need the accurate reason.
+    if object.get("isDm").and_then(serde_json::Value::as_bool) == Some(true) {
+        return Err(NO_DIRECT_MESSAGES);
+    }
     let token = field("requestId", 64)?;
     if token.len() != 64 || !token.as_bytes().iter().all(u8::is_ascii_hexdigit) {
         return Err("Keep the original server request ID when retrying.");
@@ -366,8 +373,10 @@ async fn run_setup_step<T: Send + 'static>(
             Err(error) => {
                 #[cfg(test)]
                 eprintln!("Native founder {_name} failed: {error:?}");
+                // The signing device exists only in this process. Once Pending
+                // is saved, closing the app loses the only way to finish it.
                 return Err(format!(
-                    "Server setup did not finish ({error:?}). Retry with the same request."
+                    "Server setup did not finish ({error:?}). Keep Mewtual open and retry with the same request. Closing it before setup finishes can leave this vault unable to open."
                 ));
             }
         }
@@ -390,6 +399,13 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, St
         ("review storage", CreationJob::cover_founder_review_storage),
     ];
     for (name, step) in steps {
+        #[cfg(test)]
+        {
+            let edge = state.native_text.found_step_edge.lock().unwrap().clone();
+            if let Some((_, edge)) = edge.filter(|(target, _)| *target == name) {
+                edge.wait_once().await;
+            }
+        }
         run_setup_step(state, invocation, name, step).await?;
     }
     let founder = run_setup_step(
@@ -602,5 +618,17 @@ mod tests {
             malformed[key] = value;
             assert!(parse(&InvokeBody::Json(malformed)).is_err(), "{key}");
         }
+        // The accurate reason must also reach older callers that send no token.
+        let mut direct = base.clone();
+        direct["isDm"] = serde_json::json!(true);
+        assert_eq!(
+            parse(&InvokeBody::Json(direct.clone())).err(),
+            Some("Direct messages are not available in Chat V2 yet.")
+        );
+        direct.as_object_mut().unwrap().remove("requestId");
+        assert_eq!(
+            parse(&InvokeBody::Json(direct)).err(),
+            Some("Direct messages are not available in Chat V2 yet.")
+        );
     }
 }

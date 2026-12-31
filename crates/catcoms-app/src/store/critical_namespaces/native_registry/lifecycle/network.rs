@@ -34,6 +34,39 @@ pub(in crate::store::critical_namespaces::native_registry) fn selected_cold_foun
     validate_founder_network(store, &index, row, network).map(Some)
 }
 
+/// Recognize an authenticated native founder that stopped between its Pending
+/// and Activate decisions. Only the exact single Pending row qualifies, with
+/// its own network file absent, partly written or complete. This is DATA for a
+/// truthful refusal, not a recovery receipt: the original signer existed only
+/// in the closed process.
+pub(in crate::store::critical_namespaces::native_registry) fn selected_interrupted_founder(
+    store: &ServerStore,
+    inventory: &crate::store::persistence::native_registry::lifecycle::upgrade::UpgradeInventory,
+) -> Result<bool, AppError> {
+    let (index, _) = super::preparation::decode_selected_data(store, inventory)?;
+    let [row] = index.rows.as_slice() else {
+        return Ok(false);
+    };
+    let Backend::Pending {
+        birth,
+        network_frame,
+    } = &row.backend
+    else {
+        return Ok(false);
+    };
+    if birth.kind != BirthKind::NativeFounder {
+        return Ok(false);
+    }
+    // The opener authenticates the frame inside the row but never reads this
+    // file. Refuse bytes that the stopped creation could not have written.
+    crate::store::persistence::native_registry::network::require_pending_output(
+        store,
+        row.id,
+        network_frame,
+    )?;
+    Ok(true)
+}
+
 fn checked_founder_row(index: &Index) -> Result<Option<&Row>, AppError> {
     let [row] = index.rows.as_slice() else {
         return Err(refused());

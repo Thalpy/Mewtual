@@ -234,6 +234,27 @@ after an ordinary discovery turn and the usual request backoff. An
 ordinary turn for the same outbox also uses the retry. The next
 attempt prepares a fresh request under the current approval.
 
+A joined member's own-outbox sweep starts with the first page, which proves the
+outbox's current end. If that end changed since the last complete sweep, or a
+loss hint is pending, the worker next reads up to three of the newest
+eight-entry windows. It stops early when a window offers nothing it lacks. The
+full ascending walk then covers every position up to the end proven when the
+sweep opened. A newest entry that cannot be saved yet does not defer the sweep,
+because the walk offers it again. A hint that arrives during the walk can add
+one refresh of the end and up to three newest windows. A full slice of four
+ascending pages, or the end of the walk, must come before each such detour. A
+completed sweep rests for thirty seconds, and a hint waits for that rest.
+Messages added after the sweep opened and older than the newest windows are left
+for the next sweep. Archive lists are ordered by action ID and have no newest
+end.
+
+When the received archive reaches its record or byte limit, a save is refused
+before anything is written. The row then stops fetching originals for five
+minutes and tries again with the next one it needs. Any successful save ends the
+pause at once. Archive pages are still read, because they confirm which contacts
+hold this device's own messages. A lost live frame does not bring a founder's
+next sweep forward during the pause. Nothing is evicted.
+
 A joined member with a message ready to send reserves one wire publication
 before sealing it. The original transport retains that reservation and its
 memory charge. The two local preparation slots remain available during the
@@ -248,6 +269,19 @@ archive pages and exact replies alternate on one existing outbound
 slot. Live ancestry keeps its own slot. The original receiver checks
 one paid archive response per local turn, validates the signed author
 and dependencies and selects the same durable archive used for audit.
+
+A holder's own posts are not in its received archive. After a holder serves its
+first archive page, the founder also pages that holder's own outbox and fetches
+each offered post as the holder's exact own original. The reply must carry the
+holder's own Admission. This lets a founder recover an author's post when only
+that author is online. The author must have approved the founder's contact. A
+member who only joined by invite has not done so and still refuses both lists.
+`Submitted` and a local publication checkpoint mean that the author's transport
+accepted the post. They do not show that the founder received it, and the author
+does not send it again. The two lists then alternate. One own-outbox slice reads
+at most 256 pages and the next continues from there on the same connection. A
+brief refusal gets three short retries. An own-outbox page never confirms a
+second copy.
 
 On an ordinary offered ID, local coverage and request preparation use the
 same checked physical receiver. A paid reply keeps its row queue position
@@ -311,6 +345,12 @@ single-record path, and a retired page supplies no cursor progress.
 An active exact fetch or its retained local replay defers new review
 polls and local archive catalogue maintenance. The next idle turn
 considers due maintenance before starting another exact fetch.
+A member that is itself catching up can put off its archive catalogue for
+up to thirty seconds. It refuses archive pages until the catalogue exists.
+A requester that gets such a quick refusal therefore asks again every five
+seconds for at least that long before it returns to the thirty second
+rescan. Two members that reconnect together both depend on this. A peer
+that stays silent, or has no saved posts to list, still gets three tries.
 Ordinary inventory and work already in progress keep their own turns.
 [Chat V2 discovery flow](communication-recovery/CHAT-V2-ORDINARY-MEMBER-PATH.md#discovering-missed-originals-from-a-joined-member).
 

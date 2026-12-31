@@ -62,7 +62,8 @@ names to this dialer. Resolver cleanup is outside the key-task drain guarantee.
 Network changes and verified Discovery can bring forward a saved-route
 check. Each loop coalesces notifications behind a three-second floor after
 its initial pass. Dial and consent checks remain in force. Gossip loss hints
-only reorder checks for independently eligible history peers. A stalled
+reorder checks for independently eligible history peers and can add a bounded
+look at their newest entries. A stalled
 dependency can occupy one exchange and two queued paid originals per joined
 receiver. Overflow can delay display until an authorized holder is reachable.
 At the received archive limit, unconfirmed changes can still prevent
@@ -97,6 +98,20 @@ Missing and foreign records yield the same empty encrypted answer. A positive
 response also requires a valid current signing delegation for the requester's
 admission and the exact revision. The grant confers no inventory or forwarding
 rights and never opens review-only history.
+
+## Interrupted Chat V2 creation
+
+Startup reports an interrupted creation only after the vault secret authenticates
+the selected index. The index must hold exactly one Pending native founder row,
+with no joined pins and no declared review storage. The row's network file must be
+absent, or an exact prefix or the whole of the authenticated frame. Any other bytes
+keep the ordinary refusal. The message confirms the secret to someone who already
+entered it. It grants no authority to finish, abandon or replace the row.
+
+An index rolled back to Pending before review storage was declared is not detected
+and can show the same message. After review storage is declared, that rollback keeps
+the ordinary refusal. Any later recovery action must repeat the whole proof while it
+holds the exclusive vault session, and must not rely on this message.
 
 ## Workspace document and Studio boundaries
 
@@ -379,17 +394,47 @@ its own slot. A checked reply's local window starts at wire receipt.
 The founder rechecks the live author Admission and original
 signature and selects durable ancestry before committing the original.
 
+Once a holder has served an archive page, the founder also requests that
+holder's own outbox. The holder applies the same contact approval to both lists,
+so a holder that refuses its archive gets no own-outbox request. This list shows
+the holder's total outbox length across channels and can include posts it has not
+sent yet. Approved joined members can already see this. Every current member can
+derive the reply key, so the founder accepts an own original only with the
+holder's own Admission, besides the author signature, open Admission and ancestry
+checks. The holder chooses the claimed end of its outbox. The founder reads at
+most 256 pages before that holder's archive has its next turn, and other holders
+can take turns in between. An own-outbox page earns no copy receipt. A member that
+never approved the founder's contact, including one that only joined by invite,
+still refuses both lists, so its missed posts are not recovered this way.
+
 Native member gossip keeps up to eight frames in its original inbox.
 Each frame pays for its retained bytes and a record through the shared
 driver and process delivery budgets. A full inbox or budget still leaves
 recovery work for the original receiver.
+A native mesh refuses a request kind without its own lane before it takes a
+request slot, record or byte. Nothing on a native row reads such requests, so
+queuing them would hold the budget that Join, dependency and governing
+requests need until the mesh was rebuilt. The refusal depends only on the
+kind and on the mesh being native, which a peer can already tell. It reveals
+no membership, lane or load. The transport still reads the bounded frame
+before refusing it, and strangers can still compete for the lanes themselves.
 On a native gossip drop the original joined worker retains bounded
 scheduling hints for distinct authenticated transport publishers.
 The publisher may differ from the signed message author. Repeated hints
 keep the first arrival time. At capacity the queue preserves pending
 hints, and an unapproved publisher can never take a turn.
-The hint only reorders an already due own-outbox request to a currently
+The hint can reorder an already due own-outbox request to a currently
 approved contact and leaves an ordinary discovery turn owed afterward.
+Between ascending pages it can also add one refresh and up to three requests
+for the newest windows, to the same contact and under the same route, proof,
+payment and approval checks. A full ascending slice, or the end of the walk,
+must run before another such detour, so repeated hints cannot stop the full
+walk. A window's position comes only from a verified page and never passes the
+end that page proved.
+A contact can fill the received archive with valid signed messages. Nothing is
+evicted and no limit is raised. The row reports the full archive and stops
+fetching originals for five minutes at a time, so a full archive does not cause
+continuous fetches.
 The same original route, proof, payment and retry bounds still apply.
 A timed-out nominated request leaves at most one temporary ordering
 opportunity for the same own outbox, after an ordinary discovery turn

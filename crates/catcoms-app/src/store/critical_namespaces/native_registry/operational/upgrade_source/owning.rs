@@ -504,6 +504,13 @@ impl Store {
         )))
     }
 
+    /// Read-only diagnosis for a refused founder recovery.
+    pub(in crate::store::critical_namespaces::native_registry) fn has_interrupted_founder(
+        &self,
+    ) -> Result<bool, AppError> {
+        self.physical.has_interrupted_founder()
+    }
+
     pub(in crate::store::critical_namespaces::native_registry) fn require_empty_mounted_joined_pins(
         &self,
     ) -> Result<(), AppError> {

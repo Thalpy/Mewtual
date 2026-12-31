@@ -12,12 +12,12 @@ import re
 import sys
 
 REPO = Path(__file__).resolve().parents[2]
-REGISTRY_NORMAL_COUNT = 464
+REGISTRY_NORMAL_COUNT = 467
 COHORTS = (
     ("core-read-accessors", "catcoms-replication", "v2_general::tests::read_accessors", 3),
     ("joined-facts", "catcoms-sync", "owner_v2::joined_source::tests", 4),
     ("joined-fence", "catcoms-sync", "owner_v2::joined_fence::tests", 19),
-    ("member-history-wire", "catcoms-sync", "owner_v2::member_dependencies::history::tests", 2),
+    ("member-history-wire", "catcoms-sync", "owner_v2::member_dependencies::history::tests", 3),
     # The eleven operation cases include both new V1 exclusion tests and the genuine
     # preexisting success controls, so they are not counted/run again as a separate cohort.
     ("owner-operations", "catcoms-sync", "owner_evidence::initial_tail::operation::tests", 11),
@@ -96,7 +96,7 @@ REGISTRY_PARTITIONS = (
     ("operational-cell", "operational::cell::", (), 49),
     ("operational-facade", "operational::facade::", (), 50),
     ("sources-joined", SOURCES + "join::", (), 11),
-    ("sources-network", SOURCES + "network::", (), 25),
+    ("sources-network", SOURCES + "network::", (), 27),
     # Windows completed 22 of 24 before the batch deadline. Isolate the
     # five founder cases, including the multi-vault survivor TCP fixture.
     ("sources-mounted-founders", INVITES + "mounted_founder_", (), 5),
@@ -104,7 +104,7 @@ REGISTRY_PARTITIONS = (
     ("sources-native-invites", INVITES + "native_runtime_invite_", (), 18),
     ("sources-other-invites", INVITES, (INVITES + "mounted_", INVITES + "native_runtime_invite_"), 5),
     ("sources-other-member", SOURCES + "member::", (INVITES,), 20),
-    ("sources-rest", SOURCES, (SOURCES + "join::", SOURCES + "network::", SOURCES + "member::"), 46),
+    ("sources-rest", SOURCES, (SOURCES + "join::", SOURCES + "network::", SOURCES + "member::"), 47),
     ("operational-rest", "operational::", (
         "operational::cell::", "operational::facade::", "operational::sources::"), 82),
 )

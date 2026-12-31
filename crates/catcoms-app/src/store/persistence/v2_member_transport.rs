@@ -1218,18 +1218,22 @@ pub struct NativeTextFounderReceived {
     /// Whether the selected archive covered the action. No value means this
     /// vault has no mounted shared history namespace.
     pub archived: Option<bool>,
+    /// The archive refused this action because it has reached its limit.
+    /// Nothing was written, so `archived` is then known to be `Some(false)`.
+    pub archive_full: bool,
 }
 
 impl NativeTextFounderReceived {
     pub(in crate::store) fn from_original(
         original: &SelectedV2MemberEnvelope,
-        archived: Option<bool>,
+        archived: Result<Option<bool>, AppError>,
     ) -> Self {
         let action = original.action_data();
         Self {
             action: action.id(),
             projection_target: action.spec().body.create().unwrap_or_else(|| action.id()),
-            archived,
+            archive_full: matches!(&archived, Err(AppError::ChatV2ArchiveFull)),
+            archived: archived.unwrap_or(Some(false)),
         }
     }
 }

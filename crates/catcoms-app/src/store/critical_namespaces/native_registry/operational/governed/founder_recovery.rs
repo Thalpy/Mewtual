@@ -137,7 +137,13 @@ impl NativeTextJoinedStorage {
                     index: Some(self.index),
                 })
             }
-            Ok(None) => Err((self, refused())),
+            // No activated founder exists. Name an interrupted creation, but
+            // return the same intact owner and leave every file untouched.
+            Ok(None) => match self.index.has_interrupted_founder() {
+                Ok(true) => Err((self, AppError::ChatV2FounderCreationInterrupted)),
+                Ok(false) => Err((self, refused())),
+                Err(error) => Err((self, error)),
+            },
             Err(error) => Err((self, error)),
         }
     }

@@ -645,7 +645,7 @@
       <li class="message-window-edge"><button onclick={resume}>Retry loading messages</button></li>
     {/if}
   </ul>
-  {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages and edits may be missing.</small>
+  {#if archive?.atCapacity}<small role="status">Received history is full on this device. New messages, edits and deletions may be missing.</small>
   {:else if archive?.unsettled}
     <small role="status">Received changes are waiting to be saved. Some messages may be missing.</small>
     {#if readArchive}<button class="ghost small" disabled={busy || archive.loading} onclick={() => { resume(); readArchive?.(false); }}>Refresh received messages</button>{/if}

@@ -51,6 +51,14 @@ test("native founder resolves name before sealing and dispatches those exact set
   const intent=Object.values(f.calls[0].sealed)[0];assert.equal(intent.kind,"found");if(intent.kind==="found")assert.equal(intent.serverName,"Catte");
   assert.deepEqual(f.state().intents,{});assert.deepEqual(f.state().sealed,{});assert.equal(f.state().draws,1);
 });
+test("a direct message founder is refused before a token or intent exists", async () => {
+  const f = fixture();
+  await assert.rejects(f.driver.found({ ...settings, isDm: true }), /^Error: Direct messages are not available in Chat V2 yet\.$/);
+  assert.equal(f.calls.length, 0);
+  assert.deepEqual(f.state(), { intents: {}, sealed: {}, draws: 0 });
+  // The refusal leaves the creation slot free for an ordinary group.
+  assert.equal((await f.driver.found(settings))?.server.name, "Catte");
+});
 test("failed critical seal dispatches nothing and retry keeps the original founder token",async()=>{
   const f=fixture();f.fail(true);await assert.rejects(f.driver.found(settings),/disk failure/);assert.equal(f.calls.length,0);
   const token=Object.keys(f.state().intents)[0];f.fail(false);await f.driver.found({...settings});
