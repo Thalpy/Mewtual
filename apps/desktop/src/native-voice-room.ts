@@ -14,6 +14,7 @@ export type RoomSnapshot = {
   phase: "joining" | "alone" | "syncing" | "connecting" | "connected" | "retrying";
   members: RoomMember[];
   video: boolean;
+  setupHint?: boolean;
 };
 type GroupMedia = ReturnType<ConstructorParameters<typeof NativeGroupSession>[1]["rtc"]>;
 interface Hooks {
@@ -49,6 +50,7 @@ export class NativeVoiceRoom {
   private previous = "";
   private retryAt = 0;
   private backoff = 1000;
+  private failedSetups = 0;
 
   constructor(target: RoomTarget, hooks: Hooks) {
     this.target = { ...target };
@@ -63,7 +65,10 @@ export class NativeVoiceRoom {
   };
 
   private report(phase: RoomSnapshot["phase"]) {
-    if (!this.stopped) this.hooks.state({ phase, video: this.video, members: this.members.map(m => ({ ...m })) });
+    if (!this.stopped) this.hooks.state({
+      phase, video: this.video, members: this.members.map(m => ({ ...m })),
+      ...(this.failedSetups >= 2 ? { setupHint: true } : {}),
+    });
   }
 
   mute(muted: boolean) {
@@ -85,6 +90,7 @@ export class NativeVoiceRoom {
     old?.end();
     this.retryAt = 0;
     this.backoff = 1000;
+    this.failedSetups = 0;
   }
 
   end(message = "") {
@@ -112,6 +118,10 @@ export class NativeVoiceRoom {
   async tick() {
     if (!this.fresh()) return this.end(LOST);
     if (this.members.some(member => !this.hooks.allowed(member))) this.syncing();
+    // The latest presence success says nothing about the lifetime of
+    // either media leg. Expire before all presence waits and Busy paths.
+    // Only the successful presence path below may start or poll media.
+    this.media?.checkExpiry();
     if (this.polling) return;
     this.polling = true;
     try {
@@ -170,6 +180,7 @@ export class NativeVoiceRoom {
     const [first, second] = next;
     const target = { server, expectedContext, channel, peer: first.peer, admission: first.admission, attempt,
       ...(video ? { video: true as const } : {}) };
+    let connected = false;
     const hooks = {
       now: this.hooks.now,
       request: async (request: VoiceRequest | GroupRequest): Promise<VoiceReply> => {
@@ -181,12 +192,19 @@ export class NativeVoiceRoom {
       current: (): boolean => this.fresh() && this.media === call && this.members.every(m => this.hooks.allowed(m)),
       state: (state: VoiceState) => {
         if (this.media !== call) return;
-        if (state === "connected") this.backoff = 1000;
+        if (state === "connected") {
+          connected = true;
+          this.failedSetups = 0;
+          this.backoff = 1000;
+        }
         this.report(state === "connected" ? "connected" : "connecting");
       },
       ended: () => {
         if (this.media !== call) return;
         this.media = undefined;
+        // Only count attempts that never connected. Never surface raw
+        // device or transport failures from the child in the room UI.
+        if (!connected) this.failedSetups = Math.min(2, this.failedSetups + 1);
         this.retryAt = this.hooks.now() + this.backoff;
         this.backoff = Math.min(30_000, 2 * this.backoff);
         this.report("retrying");

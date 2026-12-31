@@ -12,7 +12,7 @@ function harness(video = false) {
   let id = 0, now = 0;
   const requests: RoomRequest[] = [], states: RoomSnapshot[] = [], ended: string[] = [], events: string[] = [];
   const config = {
-    current: true, allowed: true, presence: present() as RoomPresence | Promise<RoomPresence> | string,
+    current: true, allowed: true, busyPeer: "", presence: present() as RoomPresence | Promise<RoomPresence> | string,
     media: wait as VoiceReply | Promise<VoiceReply> | string, failed: () => {},
   };
   function edge(): VoiceRtc {
@@ -32,6 +32,7 @@ function harness(video = false) {
     request: async request => {
       requests.push(request);
       if (request.action === "leave" || request.action === "end") return { phase: "ended" };
+      if ("peer" in request && request.peer === config.busyPeer) throw "Voice busy.";
       const result = request.action === "room" ? config.presence : config.media;
       if (typeof result === "string") throw result;
       return result;
@@ -193,3 +194,41 @@ test("stale media result cannot outlive a peer departure or close the next attem
   assert.equal(h.ended.length, 0);
   h.room.end();
 });
+
+for (const group of [false, true]) for (const hung of [false, true]) {
+  test(`media expires before ${hung ? "hung" : "busy"} presence on ${group ? "one group leg" : "a pair"}`, async () => {
+    const h = harness(true);
+    const roster = group ? present(a, b) : present(a);
+    h.config.presence = roster;
+    h.config.media = { phase: "answer", sdp: "offer" };
+    await h.room.tick();
+    h.config.media = { phase: "active" };
+    await h.room.tick();
+    assert.equal(h.states.at(-1)?.phase, "connected");
+
+    // Presence and (in a group) the other leg succeed at t=14. The
+    // first leg has had no successful response since t=0.
+    h.config.busyPeer = a.peer;
+    h.advance(14_000);
+    await h.room.tick();
+    assert.equal(h.states.at(-1)?.phase, "connected");
+    let release!: (p: RoomPresence) => void;
+    h.config.presence = hung ? new Promise<RoomPresence>(done => { release = done; }) : "Voice busy.";
+    const blocked = h.room.tick();
+    if (!hung) await blocked;
+    const sent = h.requests.length;
+    h.advance(1000);
+    const expiry = h.room.tick();
+    // Synchronous teardown must not wait for a presence reply or drive a
+    // new poll on a stale view. The room itself remains enrolled.
+    assert.equal(h.events.filter(event => event === "close").length, group ? 2 : 1);
+    assert.equal(h.states.at(-1)?.phase, "retrying");
+    assert.equal(h.ended.length, 0);
+    assert.ok(h.requests.slice(sent).every(r => r.action === "room" || r.action === "end"));
+    if (hung) release(roster);
+    await Promise.all([blocked, expiry]);
+    assert.equal(h.states.at(-1)?.phase, "retrying");
+    assert.equal(h.requests.filter(r => r.action === "start").length, group ? 2 : 1);
+    h.room.end();
+  });
+}

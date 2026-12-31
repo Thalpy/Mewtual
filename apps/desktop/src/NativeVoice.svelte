@@ -258,6 +258,9 @@
           · <bdi title={participant.identity}>{video && (!room || snapshot.video) ? "#" + (index + 1) + " " : ""}<bdi>{participant.name}</bdi> {participant.fingerprint}</bdi>
         {/if}
       {/each}
+      {#if room && snapshot.setupHint}
+        · Check your connection, device permissions and audio devices in Voice &amp; Calls.
+      {/if}
       {#if room && video && !snapshot.video && snapshot.members.length} · Video needs everyone’s consent{/if}
       {#if talkKey && !muted} · {held ? "Talk key held" : "Hold " + talkKey + " to speak"}{/if}
     </span>

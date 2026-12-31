@@ -5,6 +5,7 @@
 use super::*;
 use catcoms_app::store::NativeTextRoster;
 use catcoms_rt::{RequestAuthority, RequestCancellation};
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tokio::sync::{watch, Notify};
 
@@ -95,6 +96,7 @@ struct View {
     // Once three have independently confirmed this exact set, an arrival
     // must wait for a departure, even if it sorts before an incumbent.
     occupied: Option<Nonce>,
+    media: Option<Agreement>,
 }
 
 struct Cohort {
@@ -127,12 +129,11 @@ impl View {
         // ties consistently. Never trust an individual peer's assertion that
         // the room is full. Two different incumbents must corroborate it.
         let mut members = Vec::new();
-        let mut blocked = Vec::new();
+        let mut blocked = BTreeSet::new();
         let mut full = false;
         for seen in self.candidates.iter().filter_map(|entry| entry.current(at)) {
             if seen.full {
-                full |= blocked.contains(&seen.view);
-                blocked.push(seen.view);
+                full |= !blocked.insert(seen.view);
             } else if members.len() < 2 {
                 members.push(seen);
             } else if seen.joined.id.0 < self.me.id.0 {
@@ -140,10 +141,7 @@ impl View {
             }
         }
         let digest = digest(self.me, &members);
-        let agreed = !full
-            && blocked.is_empty()
-            && !members.is_empty()
-            && members.iter().all(|s| s.view == digest);
+        let agreed = !full && !members.is_empty() && members.iter().all(|s| s.view == digest);
         Cohort {
             members,
             digest,
@@ -152,12 +150,69 @@ impl View {
         }
     }
 
-    fn locked(&mut self, at: u64) -> bool {
-        let current = self.cohort(at);
+    fn locked(&mut self, current: &Cohort) -> bool {
         if current.members.len() != 2 || self.occupied != Some(current.digest) {
             self.occupied = None;
         }
         self.occupied.is_some()
+    }
+
+    // Dropping the only sender closes every observer, even if a later
+    // update restores the same digest. All transitions run under the view
+    // lock. Transport observers consult only the watch receiver and clock.
+    fn refresh_media(&mut self, current: &Cohort, at: u64) {
+        if let Some(grant) = &self.media {
+            if !current.agreed
+                || grant.digest != current.digest
+                || !grant.until.renew(at, current.expires())
+            {
+                self.media = None;
+            }
+        }
+    }
+
+    fn authority(&mut self, digest: Nonce, at: u64) -> Option<RequestCancellation> {
+        let current = self.cohort(at);
+        self.refresh_media(&current, at);
+        if !current.agreed || digest != current.digest {
+            return None;
+        }
+        let grant = self.media.get_or_insert_with(|| Agreement {
+            digest,
+            owner: watch::channel(false).0,
+            until: Arc::new(Until(AtomicU64::new(current.expires()))),
+        });
+        Some(
+            RequestCancellation::new(grant.owner.subscribe(), None)
+                .require_also(grant.until.clone()),
+        )
+    }
+
+    // Successful media control already proves liveness on the same
+    // connection, in the same cohort. Never admit, resurrect or extend a
+    // different enrollment using a stale or unconfirmed handshake.
+    fn heartbeat(&mut self, id: Endpoint, digest: Nonce, at: u64) {
+        let mut cohort = self.cohort(at);
+        if !cohort.agreed
+            || cohort.digest != digest
+            || !cohort.members.iter().any(|s| s.joined.id == id)
+        {
+            return;
+        }
+        if let Some(seen) = self
+            .candidates
+            .iter_mut()
+            .find(|e| e.id == id)
+            .and_then(|e| e.seen.as_mut())
+        {
+            seen.at = at;
+            for member in &mut cohort.members {
+                if member.joined.id == id {
+                    member.at = at;
+                }
+            }
+            self.refresh_media(&cohort, at);
+        }
     }
 
     // Preserve a lane for a current participant while the other tries a
@@ -174,7 +229,14 @@ impl View {
             .iter()
             .filter_map(|entry| {
                 let known = current.members.iter().any(|s| s.joined.id == entry.id);
-                if (locked && !known)
+                // A recent confirmed media exchange makes another presence
+                // round redundant. Still probe newcomers and disputed views.
+                if (known
+                    && current.agreed
+                    && entry
+                        .current(at)
+                        .is_some_and(|s| at.saturating_sub(s.at) < 4_000))
+                    || (locked && !known)
                     || !connected(entry.id)
                     || self.running.contains(&Some(entry.id))
                 {
@@ -251,8 +313,8 @@ impl View {
     // Called only after opening the authenticated request against the live
     // selected roster. A request is at most a scheduling hint, never a join.
     fn answer(&mut self, (peer, admission): Endpoint, wire: &[u8], at: u64) -> Option<Vec<u8>> {
-        let locked = self.locked(at);
         let cohort = self.cohort(at);
+        let locked = self.locked(&cohort);
         let full = locked
             && !cohort
                 .members
@@ -316,8 +378,11 @@ impl View {
         // A discovery probe can have been submitted before the other
         // worker confirmed the third incumbent. A late fourth reply must
         // not displace it, even if that device sorts earlier.
-        if self.locked(at) && !self.cohort(at).members.iter().any(|s| s.joined.id == id) {
-            return;
+        if self.occupied.is_some() {
+            let before = self.cohort(at);
+            if self.locked(&before) && !before.members.iter().any(|s| s.joined.id == id) {
+                return;
+            }
         }
         let Some(entry) = self.candidates.iter_mut().find(|entry| entry.id == id) else {
             return;
@@ -333,26 +398,68 @@ impl View {
             full: data[32] == 2,
         });
         let current = self.cohort(at);
+        self.refresh_media(&current, at);
         if current.members.len() == 2 && current.agreed {
             self.occupied = Some(current.digest);
         }
     }
 }
 
+impl Cohort {
+    fn expires(&self) -> u64 {
+        self.members
+            .iter()
+            .map(|s| s.at.saturating_add(LEASE))
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+struct Agreement {
+    digest: Nonce,
+    owner: watch::Sender<bool>,
+    until: Arc<Until>,
+}
+
 #[derive(Debug)]
 struct Until(AtomicU64);
+
+impl Until {
+    // Deadline zero is terminal. Never reopen an interval after an observer
+    // has seen expiry, even if a heartbeat raced that observation.
+    fn renew(&self, at: u64, until: u64) -> bool {
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |old| {
+                (at < old && at < until).then_some(until)
+            })
+            .is_ok()
+    }
+
+    fn live_at(&self, at: u64) -> bool {
+        let old = self.0.load(Ordering::Acquire);
+        if at < old {
+            return true;
+        }
+        self.0
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |last| {
+                (at >= last).then_some(0)
+            })
+            .is_err()
+    }
+}
 
 #[async_trait::async_trait]
 impl RequestAuthority for Until {
     fn authorized(&self) -> bool {
-        now() < self.0.load(Ordering::Acquire)
+        self.live_at(now())
     }
     async fn revoked(&self) {
         loop {
-            let ms = self.0.load(Ordering::Acquire).saturating_sub(now());
-            if ms == 0 {
+            let at = now();
+            if !self.live_at(at) {
                 return;
             }
+            let ms = self.0.load(Ordering::Acquire).saturating_sub(at);
             SystemClock.sleep(Duration::from_millis(ms)).await;
         }
     }
@@ -454,15 +561,20 @@ impl Room {
     // One snapshot queues at most one probe, never an unbounded per-member
     // task. The holder list is only a scheduling hint. The exchange verifies
     // the real lease and fresh governing roster before and after the request.
-    fn queue(&self, view: &mut View, roster: &NativeTextRoster, at: u64) -> Option<()> {
+    fn queue(
+        &self,
+        view: &mut View,
+        roster: &NativeTextRoster,
+        at: u64,
+        current: &Cohort,
+    ) -> Option<()> {
         let holders = self.source.copy_holders()?;
         #[cfg(test)]
         if holders.is_empty() {
             eprintln!("native room: awaiting holder");
         }
-        let locked = view.locked(at);
-        let current = view.cohort(at);
-        let (id, lane) = view.pick(&current, locked, at, |id| {
+        let locked = view.locked(current);
+        let (id, lane) = view.pick(current, locked, at, |id| {
             holders.iter().any(|h| h.admission == *id.1.as_bytes())
         })?;
         let target = view.candidates.iter_mut().find(|entry| entry.id == id)?;
@@ -534,6 +646,7 @@ impl Room {
                 queued: [None, None],
                 running: [None, None],
                 occupied: None,
+                media: None,
             });
         }
         let view = state.as_mut()?;
@@ -541,9 +654,12 @@ impl Room {
         if !self.live() {
             return None;
         }
-        self.ui.0.store(at.saturating_add(LEASE), Ordering::Release);
-        let _ = self.queue(view, roster, at);
+        if !self.ui.renew(at, at.saturating_add(LEASE)) {
+            return None;
+        }
         let cohort = view.cohort(at);
+        view.refresh_media(&cohort, at);
+        let _ = self.queue(view, roster, at, &cohort);
         let members: Vec<_> = cohort
             .members
             .iter()
@@ -559,6 +675,22 @@ impl Room {
             .collect();
         self.live()
             .then(|| serde_json::json!({"phase":"room","members":members,"full":cohort.full}))
+    }
+
+    /// Pin an uninterrupted interval of agreement. Neither retaining a
+    /// request nor restoring the same endpoints keeps the old owner alive.
+    pub(super) fn authority(&self, digest: [u8; 32]) -> Option<RequestCancellation> {
+        let gate = self.view.lock().ok()?.as_mut()?.authority(digest, now())?;
+        let scope = self.scope.clone().require_also(Arc::new(gate));
+        (!scope.is_cancelled()).then_some(scope)
+    }
+
+    pub(super) fn heartbeat(&self, peer: Endpoint, digest: Nonce) {
+        if let Ok(mut state) = self.view.lock() {
+            if let Some(view) = state.as_mut().filter(|_| self.live()) {
+                view.heartbeat(peer, digest, now());
+            }
+        }
     }
 
     pub(super) fn binding(
@@ -688,6 +820,7 @@ mod tests {
             queued: [None, None],
             running: [None, None],
             occupied: None,
+            media: None,
         }
     }
 
@@ -723,6 +856,130 @@ mod tests {
         a.stamp[0] ^= 1;
         a.record(b.me.id, &request, &reply, LEASE);
         assert!(a.cohort(LEASE).members.is_empty());
+    }
+
+    #[test]
+    fn native_room_control_refresh_requires_live_agreement_and_matching_view() {
+        let (mut a, mut b) = (participant(1), participant(2));
+        probe(&mut a, &mut b, 0);
+        let view = a.cohort(0).digest;
+        a.heartbeat(b.me.id, [0; 32], LEASE - 1);
+        assert!(!a.cohort(LEASE).agreed);
+        a.heartbeat(b.me.id, view, LEASE);
+        assert!(!a.cohort(LEASE).agreed);
+        probe(&mut a, &mut b, LEASE);
+        a.heartbeat(b.me.id, view, 2 * LEASE - 1);
+        assert!(a.cohort(2 * LEASE).agreed);
+        assert!(a
+            .pick(&a.cohort(2 * LEASE), false, 2 * LEASE, |id| id == b.me.id)
+            .is_none());
+        assert!(!a.cohort(3 * LEASE).agreed);
+    }
+
+    #[tokio::test]
+    async fn native_room_stalled_media_write_never_revives_after_disagreement() {
+        use std::{future::poll_fn, task::Poll};
+        let (mut a, mut b) = (participant(1), participant(2));
+        let at = now();
+        probe(&mut a, &mut b, at);
+        let digest = a.cohort(at).digest;
+        assert!(a.authority(EMPTY, at).is_none());
+        let old = a.authority(digest, at).unwrap();
+        assert!(old.authorized());
+        let mut stalled = old.revoked();
+        poll_fn(|cx| {
+            assert!(stalled.as_mut().poll(cx).is_pending());
+            Poll::Ready(())
+        })
+        .await;
+
+        // A valid direct response reports disagreement without changing
+        // the roster, endpoints or join nonces. Restore the same view
+        // before polling the suspended observer again.
+        let query = a.query(b.me.id, [40; 32]);
+        let mut reply = b.answer(a.me.id, &query, at + 1_000).unwrap();
+        *reply.last_mut().unwrap() ^= 1;
+        a.record(b.me.id, &query, &reply, at + 1_000);
+        assert!(!old.authorized());
+        assert!(a.authority(digest, at + 1_000).is_none());
+        probe(&mut a, &mut b, at + 2_000);
+        let fresh = a.authority(digest, at + 2_000).unwrap();
+        assert!(fresh.authorized());
+        assert!(!old.authorized());
+        poll_fn(|cx| {
+            assert!(stalled.as_mut().poll(cx).is_ready());
+            Poll::Ready(())
+        })
+        .await;
+        drop(a);
+        assert!(!fresh.authorized());
+        fresh.revoked().await;
+    }
+
+    #[test]
+    fn native_room_same_view_after_silent_expiry_gets_a_different_owner() {
+        let (mut a, mut b) = (participant(1), participant(2));
+        let at = now();
+        probe(&mut a, &mut b, at);
+        let digest = a.cohort(at).digest;
+        let old = a.authority(digest, at).unwrap();
+        // No worker or deadline observer polls during the gap.
+        probe(&mut a, &mut b, at + LEASE);
+        assert!(!old.authorized());
+        let fresh = a.authority(digest, at + LEASE).unwrap();
+        a.heartbeat(b.me.id, digest, at + 2 * LEASE - 1);
+        assert!(fresh.authorized());
+        let until = &a.media.as_ref().unwrap().until;
+        assert!(until.live_at(at + 2 * LEASE));
+        assert!(!until.live_at(at + 3 * LEASE));
+        assert!(!fresh.authorized());
+        assert!(!until.renew(at + 2 * LEASE, at + 4 * LEASE));
+        assert!(!fresh.authorized());
+    }
+
+    fn full(view: &mut View, who: u8, report: Nonce, at: u64) {
+        let query = view.query(id(who), [who; 32]);
+        let mut reply = query.clone();
+        reply.extend_from_slice(&[who; 32]);
+        reply.push(2);
+        reply.extend_from_slice(&report);
+        view.record(id(who), &query, &reply, at);
+    }
+
+    #[test]
+    fn native_room_full_needs_two_matching_reports_to_interrupt_a_pair() {
+        let (mut a, mut b) = (participant(1), participant(2));
+        let at = now();
+        probe(&mut a, &mut b, at);
+        let digest = a.cohort(at).digest;
+        let gate = a.authority(digest, at).unwrap();
+        for elapsed in [1_000, 9_000, 17_000, 25_000, 33_000] {
+            a.heartbeat(b.me.id, digest, at + elapsed);
+            full(&mut a, 3, [9; 32], at + elapsed);
+            let current = a.cohort(at + elapsed);
+            assert!(current.agreed && !current.full && current.digest == digest);
+            assert!(gate.authorized());
+        }
+        full(&mut a, 4, [9; 32], at + 34_000);
+        let current = a.cohort(at + 34_000);
+        assert!(current.full && !current.agreed);
+        assert!(!gate.authorized());
+    }
+
+    #[test]
+    fn native_room_distinct_full_reports_keep_the_same_pair_at_maximum_roster_size() {
+        let (mut a, mut b) = (participant(1), participant(2));
+        a.candidates = (2..=64).map(|n| Candidate::new(id(n))).collect();
+        probe(&mut a, &mut b, 0);
+        let original = a.cohort(0).digest;
+        for n in 3..=64 {
+            full(&mut a, n, [n; 32], 1);
+        }
+        let current = a.cohort(1);
+        assert!(current.agreed && !current.full);
+        assert_eq!(current.digest, original);
+        assert_eq!(current.members.len(), 1);
+        assert!(current.members[0].joined.id == b.me.id);
     }
 
     #[test]
@@ -762,7 +1019,9 @@ mod tests {
             probe(&mut b, &mut a, at);
             probe(&mut c, &mut a, at);
         }
-        assert!(a.locked(3_000) && b.locked(3_000) && c.locked(3_000));
+        for room in [&mut a, &mut b, &mut c] {
+            assert!(room.locked(&room.cohort(3_000)));
+        }
         let trio = a.cohort(3_000).digest;
         assert_ne!(original, trio);
         assert_eq!(trio, c.cohort(3_000).digest);

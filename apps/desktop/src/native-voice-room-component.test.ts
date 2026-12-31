@@ -1,10 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { flushSync, mount, unmount } from "svelte";
+import { NativeVoiceRtc } from "./native-voice-rtc.ts";
 import NativeVoice from "./NativeVoice.svelte";
 import type { RoomMember, RoomRequest } from "./native-voice-room.ts";
 
-for (const mode of ["solo", "voice", "video", "direct"]) test("channel Join voice: " + mode, async t => {
+for (const mode of ["solo", "voice", "video", "direct", "retry"]) test("channel Join voice: " + mode, async t => {
   const requests: RoomRequest[] = [], changes: boolean[] = [];
   const video = mode === "video";
   const members: RoomMember[] = [];
@@ -12,6 +13,8 @@ for (const mode of ["solo", "voice", "video", "direct"]) test("channel Join voic
     async invoke(command: string, args: RoomRequest) {
       assert.equal(command, "native_voice_call");
       requests.push(args);
+      if (mode === "retry" && args.action === "start") return { phase: "answer", sdp: "offer" };
+      if (mode === "retry" && args.action === "answer") return { phase: "active" };
       return args.action === "room" ? { phase: "room", members, full: false } : { phase: "waiting" };
     },
   };
@@ -56,7 +59,15 @@ for (const mode of ["solo", "voice", "video", "direct"]) test("channel Join voic
       return;
     }
     if (video) camera.click();
-    t.mock.timers.enable({ apis: ["setInterval"] });
+    t.mock.timers.enable({ apis: ["setInterval", "Date"], now: 100_000 });
+    let captures = 0;
+    if (mode === "retry") {
+      t.mock.method(NativeVoiceRtc.prototype, "answer", async () => {
+        if (++captures < 3) throw new Error("private device name");
+        return "answer";
+      });
+      t.mock.method(NativeVoiceRtc.prototype, "connected", () => true);
+    }
     button.click();
     await settle();
     const status = () => target.querySelector('[role="status"]')!.textContent!;
@@ -64,6 +75,27 @@ for (const mode of ["solo", "voice", "video", "direct"]) test("channel Join voic
     assert.equal(requests.length, 1);
     assert.deepEqual(requests[0], { server: 7, expectedContext: "f".repeat(64), channel: "9",
       attempt: requests[0].attempt, action: "room", ...(video ? { video: true } : {}) });
+    if (mode === "retry") {
+      const p = peers[0];
+      members.push({ peer: p.identity, admission: p.admission, nonce: p.identity, video: false });
+      t.mock.timers.tick(1000);
+      await settle();
+      assert.match(status(), /Retrying/);
+      assert.doesNotMatch(status(), /Voice & Calls|private device name/);
+      t.mock.timers.tick(1000);
+      await settle();
+      assert.match(status(), /permissions/);
+      assert.match(status(), /Voice & Calls/);
+      assert.doesNotMatch(target.textContent!, /private device name/);
+      for (let i = 0; i < 3; i++) {
+        t.mock.timers.tick(1000);
+        await settle();
+      }
+      assert.equal(captures, 3);
+      assert.match(status(), /Voice connected/);
+      assert.doesNotMatch(status(), /Voice & Calls|permissions/);
+      return;
+    }
     for (const p of peers) {
       members.push({ peer: p.identity, admission: p.admission, nonce: p.identity, video: true });
       t.mock.timers.tick(1000);

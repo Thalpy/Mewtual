@@ -33,6 +33,12 @@ fn local(pair: &[Endpoint; 2], remote: Endpoint) -> Option<Endpoint> {
 }
 
 impl Group {
+    pub(super) fn confirmed_edge(&self, i: usize) -> bool {
+        self.legs
+            .get(i)
+            .is_some_and(|leg| leg.peer_nonce().is_some())
+    }
+
     pub(super) fn bind_room(&mut self, view: Nonce) {
         for leg in &mut self.legs {
             leg.bind_room(view);

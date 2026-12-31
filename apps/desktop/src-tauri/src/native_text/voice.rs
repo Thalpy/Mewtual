@@ -167,6 +167,20 @@ struct Call {
 }
 
 impl Call {
+    fn heartbeat(&self, calls: &Calls, peer: (DeviceId, OwnerBodyId)) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        if let (Some(digest), Some(token)) = (self.cohort, self.key.room) {
+            if let Some(room) = calls
+                .room()
+                .filter(|room| room.token() == token && self.source.same_voice_row(room.source()))
+            {
+                room.heartbeat(peer, digest);
+            }
+        }
+    }
+
     fn recheck(
         &self,
         roster: &catcoms_app::store::NativeTextRoster,
@@ -319,7 +333,15 @@ pub(super) fn receive(
         return None;
     }
     let reply = h.respond(edge, now(), wire)?;
+    // A hello without the local nonce echo does not count as a heartbeat.
+    let confirmed = match &*h {
+        Session::Pair(h) => h.peer_nonce().is_some(),
+        Session::Group(g) => g.confirmed_edge(edge),
+    };
     drop(h);
+    if confirmed {
+        call.heartbeat(calls, (peer, admission));
+    }
     Some((
         reply,
         scope.require_also(Arc::new(Deadline(Arc::downgrade(&call.handshake)))),
@@ -363,6 +385,20 @@ async fn start<R: tauri::Runtime>(
 ) -> Result<Arc<Call>, &'static str> {
     let calls = &state.native_text.voice;
     let cohort = calls.binding(key, &source)?;
+    // Take the cancellation scope before the first suspension. A later
+    // return to the same devices must not revive this attempt. Both send
+    // and reply paths carry call.stop through transport admission.
+    let view_scope = match (cohort, key.room) {
+        (Some(view), Some(token)) => Some(
+            calls
+                .room()
+                .filter(|r| r.token() == token && r.source().same_voice_row(&source))
+                .and_then(|r| r.authority(view))
+                .ok_or(ENDED)?,
+        ),
+        (None, None) => None,
+        _ => return Err(ENDED),
+    };
     let driver = calls.driver.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let roster = voice_routes::roster(state, &source)
         .await
@@ -376,7 +412,13 @@ async fn start<R: tauri::Runtime>(
         key.admission,
     )
     .ok_or(ENDED)?;
-    let stop = attempt.recheck(key.channel, Some(&roster)).ok_or(ENDED)?;
+    let mut stop = attempt.recheck(key.channel, Some(&roster)).ok_or(ENDED)?;
+    if let Some(scope) = view_scope {
+        stop = stop.require_also(Arc::new(scope));
+        if stop.is_cancelled() {
+            return Err(ENDED);
+        }
+    }
     let mut nonce = [0; 32];
     OsCryptoRng.fill_bytes(&mut nonce);
     if nonce == [0; 32] {
@@ -500,9 +542,13 @@ async fn drive_edge(state: &AppState, call: &Call, edge: usize, peer: (DeviceId,
                     let Ok(mut h) = call.handshake.lock() else {
                         break;
                     };
-                    if !h.accept(edge, now(), &reply) {
+                    // Revocation may have raced a completed network read or
+                    // the post-response roster check. Do not advance stale SDP.
+                    if call.stop.is_cancelled() || !h.accept(edge, now(), &reply) {
                         break;
                     }
+                    drop(h);
+                    call.heartbeat(&state.native_text.voice, peer);
                 }
                 Err(voice_routes::OFFLINE | membership::BUSY) => {}
                 Err(_) => break,
