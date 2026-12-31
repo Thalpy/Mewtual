@@ -47,6 +47,7 @@ mod governing;
 mod history_discovery;
 mod removed_review;
 mod review_delivery;
+mod voice;
 mod workspace_wiki;
 pub(super) use archive_discovery::ArchiveRelayState;
 pub use contact_recovery::NativeTextJoinedSavedContactApprovals;

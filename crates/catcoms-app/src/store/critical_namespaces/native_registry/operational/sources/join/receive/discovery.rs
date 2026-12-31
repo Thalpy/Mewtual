@@ -664,6 +664,31 @@ impl DiscoveryHolder {
 }
 
 impl PassiveHistoryPeers {
+    /// A signed contact supplies no dial authority. A recovered, unpinned
+    /// founder has workspace-only access and cannot supply a call endpoint.
+    pub(super) fn voice_contact(
+        &self,
+        matches: impl Fn(PeerId, OwnerBodyId) -> bool,
+    ) -> Option<super::voice::VoiceContact> {
+        self.entries
+            .iter()
+            .chain([&self.founder_outbox])
+            .flatten()
+            .find_map(|entry| {
+                let grant = &entry.authority;
+                let peer = grant.remote.peer_data();
+                let admission = OwnerBodyId::from_bytes(*grant.remote.admission_data().as_bytes());
+                (matches(peer, admission) && !entry.signal.is_cancelled()).then(|| {
+                    super::voice::VoiceContact {
+                        peer,
+                        admission,
+                        connection: grant.connection.clone(),
+                        signal: entry.signal.clone(),
+                    }
+                })
+            })
+    }
+
     fn install(
         &mut self,
         authority: PassiveHistoryGrant,
