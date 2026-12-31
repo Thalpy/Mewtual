@@ -2964,7 +2964,45 @@ async fn native_voice_pair_matches_across_two_vaults() {
     assert_eq!(pair, right.voice_pair(a.device_id(), a.admission).unwrap());
     assert!(left.voice_pair(b.device_id(), a.admission).is_none());
     assert!(right.voice_pair(b.device_id(), b.admission).is_none());
-    drop((left, right, source));
+    // Exercise the real installed row and account authorities on both
+    // devices. The local owner stays alive across close, so dropping that
+    // owner cannot hide a broken cancellation chain.
+    let member_state = member.app.state::<AppState>();
+    let joined = member
+        .installed_source(
+            &member_state,
+            member_state.ui_session_generation.load(Ordering::SeqCst),
+        )
+        .await;
+    assert_eq!(joined.channel(), room);
+    let outgoing = catcoms_app::store::NativeVoiceAttempt::begin(
+        source.negative(),
+        room,
+        &left,
+        b.device_id(),
+        b.admission,
+    )
+    .unwrap();
+    let incoming = catcoms_app::store::NativeVoiceAttempt::begin(
+        joined.negative(),
+        room,
+        &right,
+        a.device_id(),
+        a.admission,
+    )
+    .unwrap();
+    let local = outgoing.recheck(room, Some(&left)).unwrap();
+    let remote = incoming.recheck(room, Some(&right)).unwrap();
+    drop((left, right, source, joined));
+    assert!(!local.is_cancelled());
+    assert!(!remote.is_cancelled());
+
     member.close().await;
+    assert!(remote.is_cancelled());
+    // A local row observer cannot detect a remote hangup. The signalling
+    // layer must separately enforce liveness and explicit peer withdrawal.
+    assert!(!local.is_cancelled());
     founder.close().await;
+    assert!(local.is_cancelled());
+    drop((outgoing, incoming));
 }

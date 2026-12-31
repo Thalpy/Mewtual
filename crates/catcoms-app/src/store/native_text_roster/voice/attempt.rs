@@ -137,6 +137,18 @@ mod tests {
         assert!(ended.is_cancelled());
         assert!(third.checked_scope(7, Some(&third.pair)).is_none());
 
+        // A still-open entry signal must not mask independent account
+        // revocation. Replacing the previous authority would lose this.
+        let (account, unlocked) = watch::channel(false);
+        let composed = row
+            .clone()
+            .require_also(Arc::new(RequestCancellation::new(unlocked, None)));
+        let scoped = attempt(composed, 1).unwrap();
+        let observer = scoped.checked_scope(7, Some(&scoped.pair)).unwrap();
+        account.send_replace(true);
+        assert!(observer.is_cancelled());
+        assert!(!row.is_cancelled());
+
         let mut active = second.checked_scope(7, Some(&second.pair)).unwrap();
         assert!(!active.is_cancelled());
         let mut waiting = Box::pin(active.cancelled());
