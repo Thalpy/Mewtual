@@ -18,6 +18,9 @@ pub(super) struct Selection {
 /// The exact endpoints at one selected head, in increasing DeviceId order.
 /// An ordinary append can change the head without changing the epoch. Require
 /// a fresh observation after either changes, including a same-height fork.
+///
+/// The pair does not name a room: two channels of one group give equal pairs.
+/// A caller must bind the channel itself before using a pair for a call.
 #[derive(PartialEq, Eq)]
 pub struct NativeVoicePair {
     selection: Selection,
@@ -32,8 +35,10 @@ impl NativeVoicePair {
         (s.profile, s.header, s.epoch)
     }
 
-    /// Endpoint zero is the sole offer initiator. Admissions distinguish
-    /// separate tenures of a returning signer.
+    /// Endpoint zero is the sole offer initiator, matching the lower-device
+    /// rule the existing voice confirmation and `call-identity.ts` use. The
+    /// order is the same on both sides, so it does not say which endpoint is
+    /// local. Admissions distinguish separate tenures of a returning signer.
     pub fn endpoints(&self) -> &[(DeviceId, OwnerBodyId); 2] {
         &self.endpoints
     }
@@ -115,6 +120,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(left, right);
+            for member in [a, b] {
+                assert!(left
+                    .endpoints()
+                    .contains(&(member.device_id(), member.admission)));
+            }
             assert!(left.endpoints()[0].0 < left.endpoints()[1].0);
             assert_eq!(left.selection(), (HEAD.profile, HEAD.header, HEAD.epoch));
             for changed in [
@@ -165,6 +175,11 @@ mod tests {
             assert!(resolve(HEAD, roster, b.device_id(), b.admission).is_none());
         }
         assert!(resolve(HEAD, &[a, b], a.device_id(), a.admission).is_none());
-        assert!(resolve(HEAD, &[a, rejoined], b.device_id(), rejoined.admission).is_some());
+        let original = resolve(HEAD, &[a, b], b.device_id(), b.admission).unwrap();
+        let replacement = resolve(HEAD, &[a, rejoined], b.device_id(), rejoined.admission).unwrap();
+        assert_ne!(original, replacement);
+        assert!(replacement
+            .endpoints()
+            .contains(&(b.device_id(), rejoined.admission)));
     }
 }
