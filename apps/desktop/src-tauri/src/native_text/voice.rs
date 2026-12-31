@@ -2,7 +2,7 @@
 //! polls. Nothing received from a peer can create a local attempt.
 use super::*;
 use catcoms_app::store::{NativeVoiceAttempt, NativeVoicePair};
-use catcoms_crypto::DeviceId;
+use catcoms_app::DeviceId;
 use catcoms_replication::chat::owner_header::OwnerBodyId;
 use std::time::Duration;
 
