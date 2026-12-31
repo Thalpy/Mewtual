@@ -1,6 +1,6 @@
 // Run with node scripts/native-voice-rtc-browser.mjs after npm ci.
 // Default mode uses a stub signalling transport and synthetic microphones.
-// Add --video for cameras or --group for a three-member mesh. They combine.
+// Add --video for cameras. --group uses a fixed trio. --room exercises joining and leaving.
 // --native-stdio is reserved for the Rust vault harnesses. It passes private
 // SDP via the owned debugger and anonymous pipes. Never log descriptions.
 import { createInterface } from "node:readline";
@@ -15,6 +15,8 @@ import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
 import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
 
 const group = process.argv.includes("--group");
+const room = process.argv.includes("--room");
+if (group && room) throw new Error("Choose either group or room");
 const native = process.argv.includes("--native-stdio");
 const video = process.argv.includes("--video");
 if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected vault harness");
@@ -35,10 +37,11 @@ if (!browserPath) throw new Error("Set EDGE_PATH or CHROME_PATH to a Chromium br
 const bundle = await build({ stdin: { contents: `
   export { NativeVoiceSession, voiceAttemptId } from "./src/native-voice-session.ts";
   export { NativeVoiceRtc } from "./src/native-voice-rtc.ts";
-  ${group ? `
+  ${group || room ? `
     export { createGroupRtc } from "./src/native-group-rtc.ts";
     export { NativeGroupSession } from "./src/native-group-session.ts";
   ` : ""}
+  ${room ? 'export { NativeVoiceRoom } from "./src/native-voice-room.ts";' : ""}
 `, resolveDir: desktop, loader: "ts" }, bundle: true, format: "iife",
   globalName: "VoiceRtcCheck", write: false, target: "es2022" });
 const server = createServer((_request, response) => {
@@ -54,7 +57,7 @@ const cleanup = ownedRtcBrowserCleanup({ getChild: () => browser, getSocket: () 
 const removeSignals = installRtcBrowserSignals(cleanup);
 let serial = 0;
 const pending = new Map();
-function send(method, params = {}, timeout = native ? 100_000 : 40_000) {
+function send(method, params = {}, timeout = room ? 250_000 : native ? 100_000 : 40_000) {
   return new Promise((yes, no) => {
     const id = ++serial;
     const timer = setTimeout(() => { pending.delete(id); no(new Error(`CDP ${method} timed out`)); }, timeout);
@@ -71,15 +74,29 @@ async function evaluate(expression) {
   return reply.result.result.value;
 }
 
-// The browser serializes calls. Inject replies only into the execution
-// context which requested them. Parse failures must not print SDP.
+// Room vaults run concurrently. Route out-of-order replies back to the
+// requesting execution context. Pair and fixed group calls are serialized.
+const roomContexts = new Map();
 async function relay({ payload, executionContextId }) {
+  if (room) {
+    const { id } = JSON.parse(payload);
+    if (!Number.isSafeInteger(id) || roomContexts.has(id) || roomContexts.size >= 48) throw new Error("Invalid room request");
+    const { index, request } = JSON.parse(payload);
+    roomContexts.set(id, { executionContextId, index, action: request?.action });
+  }
   process.stdout.write(payload + "\n");
   const response = await replies.next();
   if (response.done) throw new Error("Voice command pipe closed");
   const value = JSON.parse(response.value);
-  const { index, action } = JSON.parse(payload);
-  console.error("Voice bridge", index, action, value.phase);
+  if (room) {
+    const context = roomContexts.get(value.id);
+    executionContextId = context?.executionContextId;
+    console.error("Room bridge", context?.index, context?.action, value.reply?.phase ?? (value.error === "Voice busy." ? "busy" : "other"), value.reply?.members?.length ?? "-");
+    if (!roomContexts.delete(value.id)) throw new Error("Unknown room response");
+  } else {
+    const { index, action } = JSON.parse(payload);
+    console.error("Voice bridge", index, action, value.phase);
+  }
   const reply = await send("Runtime.evaluate", {
     expression: "globalThis.resolveVoice(" + JSON.stringify(value) + ")",
     contextId: executionContextId,
@@ -305,9 +322,10 @@ try {
     }
   }
 
-  const check = group ? (await import("./native-group-browser.mjs")).checkGroup : checkMedia;
+  const check = room ? (await import("./native-room-browser.mjs")).checkRoom
+    : group ? (await import("./native-group-browser.mjs")).checkGroup : checkMedia;
   const result = await evaluate(`(${check.toString()})(${native},${video})`);
-  if (group) assert.equal(result, true);
+  if (group || room) assert.equal(result, true);
   else assert.deepEqual(result, {
     tones: [440, 880], mutedAndResumed: true, failures: [], devicesStopped: true, playbackReleased: true, bothEnded: true,
     videoChecked: video, camerasStopped: true, screensReleased: true,
@@ -325,6 +343,7 @@ try {
   try { await cleanup(); } finally { removeSignals(); }
 }
 if (native) process.stdout.write(JSON.stringify({ done: true }) + "\n");
+else if (room) console.log("Joined alone, connected two then three participants, recovered the pair and left cleanly.");
 else if (group) console.log(`All six audio${video ? " and video" : ""} directions, controls and teardown passed.`);
 else if (video) console.log("Two peers exchanged distinct tones and video, muted, paused camera, resumed and released all tracks.");
 else console.log("Two browser peers received distinct audio tones, muted, resumed and released both tracks.");

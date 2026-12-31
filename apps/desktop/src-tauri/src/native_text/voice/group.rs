@@ -33,6 +33,12 @@ fn local(pair: &[Endpoint; 2], remote: Endpoint) -> Option<Endpoint> {
 }
 
 impl Group {
+    pub(super) fn bind_room(&mut self, view: Nonce) {
+        for leg in &mut self.legs {
+            leg.bind_room(view);
+        }
+    }
+
     pub(super) fn new(
         channel: u128,
         peers: [Endpoint; 2],

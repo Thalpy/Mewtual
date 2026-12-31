@@ -57,12 +57,17 @@ async fn local<T: Send + 'static>(
             membership::capture_joined_command(state, source).await?,
         ))
     };
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let _turn = turn;
+    // Keep the paid turn through the immediate installation check. If the
+    // blocking thread releases it first, the next queued reader can take the
+    // store lock before this future wakes. Under sustained traffic that
+    // discards even successful, already authenticated replies as Busy.
+    // Cancellation drops the turn with the blocking result. No guard reaches
+    // a network await or a session callback.
+    let (result, _turn) = tauri::async_runtime::spawn_blocking(move || {
         if scope.is_cancelled() {
             return Err(listing::STALE);
         }
-        work(ready, scope)
+        work(ready, scope).map(|result| (result, turn))
     })
     .await
     .map_err(|_| listing::STALE)??;
@@ -262,12 +267,15 @@ pub(super) async fn serve<R: tauri::Runtime>(
             continue;
         };
         let trust = wait.require_also(Arc::new(incoming.grant()));
-        let mut stop_work = trust.clone();
-        let Some((reply, caller)) = (tokio::select! {
-            biased;
-            _ = stop_work.cancelled() => None,
-            result = voice::receive(&state, source, peer, admission, bytes, &trust) => result,
-        }) else {
+        let Some((reply, caller)) = voice::receive(
+            &state,
+            source,
+            peer,
+            admission,
+            bytes,
+            &trust,
+            incoming.pair(),
+        ) else {
             continue;
         };
         if incoming.data().is_some() && installed(&state, source).is_ok() {

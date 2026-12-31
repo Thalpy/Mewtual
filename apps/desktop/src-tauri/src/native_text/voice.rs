@@ -7,7 +7,9 @@ use catcoms_replication::chat::owner_header::OwnerBodyId;
 use std::time::Duration;
 
 mod group;
+mod lobby;
 mod protocol;
+mod room;
 mod session;
 use protocol::{now, valid_sdp, Handshake};
 use session::Session;
@@ -19,6 +21,7 @@ const INVALID: &str = "Invalid voice request.";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
+    room: Option<[u8; 16]>,
     other: Option<(DeviceId, OwnerBodyId)>,
     video: bool,
     server: u64,
@@ -62,7 +65,13 @@ fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
     } else {
         None
     };
+    let room = if fields.contains_key("room") {
+        Some(membership::decode_exact_hex(text("room")?)?)
+    } else {
+        None
+    };
     let mut key = Key {
+        room,
         other,
         video,
         server: fields
@@ -75,7 +84,9 @@ fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
         admission: OwnerBodyId::from_bytes(membership::decode_exact_hex(text("admission")?)?),
         attempt: membership::decode_exact_hex(text("attempt")?)?,
     };
-    if key.server == 0
+    if room == Some([0; 16])
+        || room == Some(key.attempt)
+        || key.server == 0
         || key.context == [0; 32]
         || key.attempt == [0; 16]
         || channel.to_string() != text("channel")?
@@ -84,7 +95,10 @@ fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
     }
     let action = match (
         text("action")?,
-        fields.len() - usize::from(video) - 2 * usize::from(other.is_some()),
+        fields.len()
+            - usize::from(room.is_some())
+            - usize::from(video)
+            - 2 * usize::from(other.is_some()),
     ) {
         ("start", 7) => Action::Start,
         ("poll", 7) => Action::Poll,
@@ -122,6 +136,9 @@ struct Slot {
 
 pub(super) struct Calls {
     slot: StdMutex<Slot>,
+    joined: StdMutex<Option<lobby::Joined>>,
+    presence: Arc<Semaphore>,
+    room_driver: Arc<Semaphore>,
     // Never queue renderer-controlled SDP or wait behind a network turn.
     command: Arc<Semaphore>,
     driver: Arc<Semaphore>,
@@ -130,6 +147,9 @@ impl Default for Calls {
     fn default() -> Self {
         Self {
             slot: StdMutex::new(Slot::default()),
+            joined: StdMutex::default(),
+            presence: Arc::new(Semaphore::new(1)),
+            room_driver: Arc::new(Semaphore::new(1)),
             command: Arc::new(Semaphore::new(1)),
             driver: Arc::new(Semaphore::new(1)),
         }
@@ -137,6 +157,8 @@ impl Default for Calls {
 }
 
 struct Call {
+    // Pin the exact enrollments, including a restart on the same device.
+    cohort: Option<[u8; 32]>,
     key: Key,
     source: connected::Source,
     attempts: Vec<NativeVoiceAttempt>,
@@ -211,11 +233,18 @@ pub(super) fn accepts(
     source: &connected::Source,
     request: &catcoms_net::NativeChatMemberDependencyIncoming,
 ) -> Option<OwnerBodyId> {
-    let call = state.native_text.voice.current()?;
-    if !call.source.same_voice_row(source) || call.stop.is_cancelled() {
+    let (_, wire) = request.current_data()?;
+    let calls = &state.native_text.voice;
+    if let Some(id) = calls.room().and_then(|room| room.accepts(source, wire)) {
+        return Some(id);
+    }
+    let call = calls.current()?;
+    if !calls.permits(&call, source)
+        || !call.source.same_voice_row(source)
+        || call.stop.is_cancelled()
+    {
         return None;
     }
-    let (_, wire) = request.current_data()?;
     let h = call.handshake.lock().ok()?;
     let at = now();
     if h.accepts(0, at, wire) {
@@ -254,33 +283,37 @@ impl catcoms_rt::RequestAuthority for Deadline {
 }
 
 /// Invoked only after the original carrier and authenticated member grant
-/// have been checked. Reacquire membership before each response, including
-/// heartbeat-only replies. The returned scope still gates the lower write.
-pub(super) async fn receive(
+/// have been checked. Consume the fresh selection from the same paid
+/// opening turn, with no suspension or second trip through its FIFO.
+/// The returned scope still gates the lower write.
+pub(super) fn receive(
     state: &AppState,
     source: &connected::Source,
     peer: DeviceId,
     admission: OwnerBodyId,
     wire: &[u8],
     trust: &RequestCancellation,
+    selected: &NativeVoicePair,
 ) -> Option<(Vec<u8>, RequestCancellation)> {
-    let call = state.native_text.voice.current()?;
-    if !call.source.same_voice_row(source) || !call.live() {
+    let calls = &state.native_text.voice;
+    if let Some(room) = calls
+        .room()
+        .filter(|room| room.accepts(source, wire) == Some(admission))
+    {
+        return room.respond(source, peer, admission, wire, trust, selected);
+    }
+    let call = calls.current()?;
+    if !calls.permits(&call, source) || !call.source.same_voice_row(source) || !call.live() {
         return None;
     }
     let edge = call
         .attempts
         .iter()
         .position(|a| a.matches_peer(peer, admission))?;
-    let roster = match voice_routes::roster(state, source).await {
-        Ok(v) => v,
-        Err(membership::BUSY) => return None,
-        Err(_) => {
-            call.retire(state);
-            return None;
-        }
-    };
-    let scope = call.recheck(&roster)?;
+    // Both legs were captured together. Any governing edit changes the
+    // exact tip and a pending Remove prevents opening *either* leg.
+    call.attempts[edge].recheck_pair(source.channel(), selected)?;
+    let scope = call.stop.clone();
     let mut h = call.handshake.lock().ok()?;
     if trust.is_cancelled() || scope.is_cancelled() {
         return None;
@@ -293,7 +326,12 @@ pub(super) async fn receive(
     ))
 }
 
-fn capture(state: &AppState, key: &Key) -> Result<connected::Source, &'static str> {
+fn capture(
+    state: &AppState,
+    server: u64,
+    context: [u8; 32],
+    channel: u128,
+) -> Result<connected::Source, &'static str> {
     let generation = state.ui_session_generation.load(Ordering::SeqCst);
     if ui_session_closed(state) || state.native_text.sources.is_closing_cached() {
         return Err(ENDED);
@@ -302,8 +340,8 @@ fn capture(state: &AppState, key: &Key) -> Result<connected::Source, &'static st
     let account = keep_session::current(state, generation).ok_or(ENDED)?;
     let mut payment = Some(state.native_text.ui_budget.prepare().map_err(|_| BUSY)?);
     let table = state.servers.try_lock().map_err(|_| BUSY)?;
-    let row = table.native(&key.server).ok_or(ENDED)?;
-    if row.data().request != key.context || row.data().channel != key.channel {
+    let row = table.native(&server).ok_or(ENDED)?;
+    if row.data().request != context || row.data().channel != channel {
         return Err(ENDED);
     }
     connected::Source::for_installed(generation, &target, row, account, &mut payment).ok_or(ENDED)
@@ -324,6 +362,7 @@ async fn start<R: tauri::Runtime>(
     key: &Key,
 ) -> Result<Arc<Call>, &'static str> {
     let calls = &state.native_text.voice;
+    let cohort = calls.binding(key, &source)?;
     let driver = calls.driver.clone().try_acquire_owned().map_err(|_| BUSY)?;
     let roster = voice_routes::roster(state, &source)
         .await
@@ -344,7 +383,7 @@ async fn start<R: tauri::Runtime>(
         return Err(ENDED);
     }
     let mut attempts = vec![attempt];
-    let (handshake, stop) = if let Some((peer, admission)) = key.other {
+    let (mut handshake, stop) = if let Some((peer, admission)) = key.other {
         let next = roster.voice_pair(peer, admission).ok_or(ENDED)?;
         let additional =
             NativeVoiceAttempt::begin(source.negative(), key.channel, &roster, peer, admission)
@@ -378,7 +417,14 @@ async fn start<R: tauri::Runtime>(
             stop,
         )
     };
+    if let Some(view) = cohort {
+        match &mut handshake {
+            Session::Pair(h) => h.bind_room(view),
+            Session::Group(g) => g.bind_room(view),
+        }
+    }
     let call = Arc::new(Call {
+        cohort,
         key: key.clone(),
         source,
         attempts,
@@ -424,7 +470,7 @@ async fn drive<R: tauri::Runtime>(
 
 async fn drive_edge(state: &AppState, call: &Call, edge: usize, peer: (DeviceId, OwnerBodyId)) {
     let mut stop = call.stop.clone();
-    while call.live() {
+    while call.live() && state.native_text.voice.permits(call, &call.source) {
         let request = call
             .handshake
             .lock()
@@ -477,6 +523,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         invoke.resolver.reject(INVALID);
         return true;
     }
+    if matches!(invoke.message.payload(),InvokeBody::Json(body) if matches!(body.get("action").and_then(|v|v.as_str()),Some("room"|"leave")))
+    {
+        return lobby::route(invoke, spawn);
+    }
     let app = invoke.message.webview_ref().app_handle().clone();
     let (key, edge, action) = match parse(invoke.message.payload()) {
         Ok(v) => v,
@@ -504,7 +554,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let source = if matches!(action, Action::Start)
             && !(key.other.is_some() && calls.current().is_some_and(|c| c.key == key))
         {
-            let source = capture(&state, &key)?;
+            let source = capture(&state, key.server, key.context, key.channel)?;
             let mut slot = calls.slot.lock().map_err(|_| ENDED)?;
             if slot.current.is_some() {
                 return Err(BUSY);
@@ -557,7 +607,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 .map_err(|_| BUSY)?;
             let store = state.store.try_lock().map_err(|_| BUSY)?;
             let table = state.servers.try_lock().map_err(|_| BUSY)?;
-            if !call.source.still_installed(&state, &store, &table) || call.stop.is_cancelled() {
+            if !state.native_text.voice.permits(&call, &call.source)
+                || !call.source.still_installed(&state, &store, &table)
+                || call.stop.is_cancelled()
+            {
                 return Err(ENDED);
             }
             let mut handshake = call.handshake.lock().map_err(|_| ENDED)?;

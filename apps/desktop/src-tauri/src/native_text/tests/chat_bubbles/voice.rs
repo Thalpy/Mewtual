@@ -2,6 +2,7 @@
 //! The only path for the descriptions between them is the connected mesh.
 //! The opt-in browser test also exercises the live WebRTC audio path.
 mod group;
+mod room;
 use super::*;
 use tauri::ipc::InvokeResponse;
 

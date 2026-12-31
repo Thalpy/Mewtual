@@ -60,6 +60,7 @@ impl NativeVoiceExchange {
 /// A single peer-authenticated control request, never an invitation by itself.
 pub struct NativeVoiceIncoming {
     incoming: NativeChatMemberDependencyIncoming,
+    pair: NativeVoicePair,
     scope: RequestCancellation,
     device: DeviceId,
     admission: OwnerBodyId,
@@ -80,13 +81,21 @@ impl NativeVoiceIncoming {
             .find(|m| m.admission == admission)
             .ok_or(Refusal::Stale)?;
         let device = member.device_id();
-        roster.voice_pair(device, admission).ok_or(Refusal::Stale)?;
+        let pair = roster.voice_pair(device, admission).ok_or(Refusal::Stale)?;
         Ok(Self {
             incoming,
+            pair,
             scope,
             device,
             admission,
         })
+    }
+
+    /// The exact selection read while opening this request. Consume only
+    /// synchronously after checking the original installation and grant.
+    /// Re-read membership after any intervening asynchronous work.
+    pub fn pair(&self) -> &NativeVoicePair {
+        &self.pair
     }
 
     /// Combine with the request waiter to stop work while the application

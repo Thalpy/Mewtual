@@ -65,6 +65,12 @@ pub(super) struct Handshake {
 }
 
 impl Handshake {
+    // Keep direct and room consent disjoint, even for the same pair.
+    // Apply before any packets exist, preserving the original media mode.
+    pub(super) fn bind_room(&mut self, view: [u8; 32]) {
+        self.binding = [b"MV2C\x01".as_slice(), &view, &self.binding].concat();
+    }
+
     pub(super) fn new(
         channel: u128,
         peer: DeviceId,
@@ -362,6 +368,19 @@ mod tests {
         renewed.request(TTL - 2).unwrap();
         renewed.ui(TTL - 1, Action::Poll).unwrap();
         assert_eq!(renewed.remaining(TTL), TTL - 1);
+    }
+
+    #[test]
+    fn native_voice_room_requires_identical_enrollment_view() {
+        let (mut low, mut high) = pair();
+        low.bind_room([1; 32]);
+        let hello = low.request(0).unwrap();
+        assert!(high.respond(0, &hello).is_none());
+        let (_, mut previous) = pair();
+        previous.bind_room([2; 32]);
+        assert!(previous.respond(0, &hello).is_none());
+        high.bind_room([1; 32]);
+        assert!(high.respond(0, &hello).is_some());
     }
 
     #[test]
