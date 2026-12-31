@@ -1,7 +1,7 @@
 import test from "node:test";
 import { readFileSync } from "node:fs";
 import { stripTypeScriptTypes } from "node:module";
-import { parsePushToTalk, pushToTalkEvent } from "./push-to-talk.ts";
+import { keyLabel, parsePushToTalk, pushToTalkEvent } from "./push-to-talk.ts";
 import assert from "node:assert/strict";
 import { flushSync, mount, unmount } from "svelte";
 import NativeVoice from "./NativeVoice.svelte";
@@ -46,7 +46,7 @@ for (const video of [false, true]) test(`explicit ${video ? "video" : "voice"} s
     select.dispatchEvent(new window.Event("change"));
     flushSync();
     assert.match(dialog.textContent!, /network addresses/);
-    assert.equal(dialog.textContent!.includes("camera and microphone"), video);
+    assert.equal(dialog.textContent!.includes("microphone and the default camera"), video);
     assert.equal(button.textContent!.trim(), video ? "Start video" : "Start voice");
     assert.equal(target.querySelectorAll("video").length, 0);
     assert.ok(dialog.textContent!.includes(peers[1].identity));
@@ -163,4 +163,33 @@ test("native hold requires a focused trusted key, closes on release and retires 
   assert.match(app, /window\.addEventListener\("keyup", onPttKeyUp, true\)/);
   assert.match(app, /const onBlur = \(\) => \{[^}]+releasePtt\(\)/);
   assert.match(app, /if \(!documentVisible\) releasePtt\(\)/);
+});
+
+test("malformed talk key never selects open mic and saved device reset refuses live calls", () => {
+  const app = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
+  const source = app.slice(app.indexOf("  function nativeTalkKey()"), app.indexOf("  function savePushToTalk("));
+  const devices: string[] = [];
+  const scope = {
+    pushToTalk: parsePushToTalk({ mode: "ptt", key: "Key" }), keyLabel,
+    inCall: false, nativeVoiceBusy: true,
+    setMicDevice: (id: string) => devices.push("mic:" + id),
+    setSpkDevice: (id: string) => devices.push("speaker:" + id),
+  };
+  const handlers = new Function("scope", `with (scope) {
+    ${stripTypeScriptTypes(source)}
+    return {nativeTalkKey, resetSavedCallDevices};
+  }`)(scope);
+  assert.equal(keyLabel(scope.pushToTalk.key), "");
+  assert.equal(handlers.nativeTalkKey(), "your talk key");
+  assert.match(app, /talkKey=\{nativeTalkKey\(\)\}/);
+  scope.pushToTalk.mode = "open";
+  assert.equal(handlers.nativeTalkKey(), "");
+  handlers.resetSavedCallDevices();
+  scope.nativeVoiceBusy = false;
+  scope.inCall = true;
+  handlers.resetSavedCallDevices();
+  assert.equal(devices.length, 0);
+  scope.inCall = false;
+  handlers.resetSavedCallDevices();
+  assert.deepEqual(devices, ["mic:", "speaker:"]);
 });

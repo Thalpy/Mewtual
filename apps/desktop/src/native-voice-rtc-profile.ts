@@ -8,12 +8,21 @@ export type NativeCallShape = VoiceAudioSdpShape & { readonly videoMid?: string 
 
 const unsupported = (): never => { throw new Error("Unsupported video description"); };
 
-export function nativeVideoShape(text: string, offer: NativeCallShape | null): NativeCallShape {
-  if (typeof text !== "string" || text.length > 16384) return unsupported();
-  const bytes = new Uint8Array(16384);
+// Keep the session and WebRTC admission paths on the same UTF-8 budget.
+// The native command and wire decoders enforce their limits independently.
+const VIDEO_SDP_BYTES = 16 * 1024;
+const AUDIO_SDP_BYTES = 8 * 1024;
+export function validSdp(text: unknown, video = false): text is string {
+  const limit = video ? VIDEO_SDP_BYTES : AUDIO_SDP_BYTES;
+  if (typeof text !== "string" || !text.length || text.length > limit) return false;
+  const bytes = new Uint8Array(Math.min(text.length * 3, limit));
   const { read } = new TextEncoder().encodeInto(text, bytes);
   bytes.fill(0);
-  if (read !== text.length) return unsupported();
+  return read === text.length;
+}
+
+export function nativeVideoShape(text: string, offer: NativeCallShape | null): NativeCallShape {
+  if (!validSdp(text, true)) return unsupported();
 
   let mids: string[] = [];
   let section = -1, hasMid = false, mux = false, duplex = false;

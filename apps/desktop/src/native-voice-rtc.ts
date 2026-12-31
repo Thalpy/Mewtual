@@ -88,6 +88,16 @@ function deviceConstraint(id: string) {
   return id && id !== "default" ? { deviceId: { exact: id } } : {};
 }
 
+/** Optional owner of both links in a three-member call. Each link gets
+ * exclusive disabled clones and releases them on close. Only the owner
+ * controls the original capture and the group-wide transmission gate. */
+export interface GroupMedia {
+  readonly preview: boolean;
+  capture(request: () => Promise<MediaStream>): Promise<MediaStream>;
+  ready(enable: () => void): void;
+  close(): void;
+}
+
 type Phase = "new" | "negotiating" | "offered" | "ready" | "closed";
 
 export class NativeVoiceRtc {
@@ -103,13 +113,15 @@ export class NativeVoiceRtc {
   private sending = false;
   private playing = 0;
   private readonly devices: NativeCallDevices;
+  private readonly group?: GroupMedia;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private cancelGather: (() => void) | null = null;
   private readonly onFailure: (reason: string) => void;
   private readonly current: () => boolean;
 
   constructor(onFailure: (reason: string) => void, current: () => boolean = () => true,
-      video?: NativeVideoPlayers, devices?: NativeCallDevices) {
+      video?: NativeVideoPlayers, devices?: NativeCallDevices, group?: GroupMedia) {
+    this.group = group;
     this.devices = { mic: "", output: "", camera: "", ...devices };
     if (video !== undefined) {
       if (!video?.local || !video.remote || video.local === video.remote) unavailable();
@@ -259,28 +271,37 @@ export class NativeVoiceRtc {
     }, () => this.fail("Voice playback was blocked"));
   }
 
-  private async activate(pc: RTCPeerConnection): Promise<void> {
+  private async captureDevices(): Promise<MediaStream> {
     this.requireLive();
-    const endpoints = this.endpoints(pc);
-    if (endpoints.some(t => t.currentDirection !== "sendrecv") ||
-        pc.signalingState !== "stable" || requestingDevices) return unavailable();
-    for (const endpoint of endpoints) {
-      endpoint.receiver.track.onended = () => this.fail("Remote call track ended");
-    }
-    let stream: MediaStream;
+    if (requestingDevices) return unavailable();
     requestingDevices = true;
     try {
-      stream = await navigator.mediaDevices.getUserMedia({
+      return await navigator.mediaDevices.getUserMedia({
         audio: { ...deviceConstraint(this.devices.mic),
           echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         video: this.video ? { ...deviceConstraint(this.devices.camera),
           width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } } : false,
       });
+    } finally {
+      requestingDevices = false;
+    }
+  }
+
+  private async activate(pc: RTCPeerConnection): Promise<void> {
+    this.requireLive();
+    const endpoints = this.endpoints(pc);
+    if (endpoints.some(t => t.currentDirection !== "sendrecv") ||
+        pc.signalingState !== "stable") return unavailable();
+    for (const endpoint of endpoints) {
+      endpoint.receiver.track.onended = () => this.fail("Remote call track ended");
+    }
+    let stream: MediaStream;
+    try {
+      const request = () => this.captureDevices();
+      stream = await (this.group ? this.group.capture(request) : request());
     } catch {
       this.fail(this.video ? "Camera or microphone access unavailable" : "Microphone access unavailable");
       return unavailable();
-    } finally {
-      requestingDevices = false;
     }
     // A late grant still opens real devices. Never degrade to a partial
     // stream or transmit one track while the other is still attaching.
@@ -324,15 +345,22 @@ export class NativeVoiceRtc {
         player.playsInline = true;
         player.muted = true;
       }
-      this.play(local, camera);
+      if (!this.group || this.group.preview) this.play(local, camera);
       this.play(remote, endpoints[1].receiver.track);
     }
 
     this.requireLive();
-    this.sending = true;
-    mic.enabled = !this.muted;
-    if (camera) camera.enabled = this.cameraEnabled;
-    this.stopDeadlineIfConnected();
+    const enable = () => {
+      this.requireLive();
+      this.sending = true;
+      mic.enabled = !this.muted;
+      if (camera) camera.enabled = this.cameraEnabled;
+      this.stopDeadlineIfConnected();
+    };
+    // Return the answer even when our other edge is still negotiating.
+    // Waiting for both answers here would deadlock a three-way handshake.
+    if (this.group) this.group.ready(enable);
+    else enable();
   }
 
   private stopDeadlineIfConnected(): void {
@@ -356,7 +384,12 @@ export class NativeVoiceRtc {
   /** Indicates a connected transport and running player. Silence is legal. */
   connected(): boolean {
     if (!this.live()) { this.close(); return false; }
-    return this.phase === "ready" && this.sending && this.playing === (this.video ? 3 : 1) &&
+    // A resolved play() only describes startup. A WebView may pause an
+    // element later, or a new view may have replaced its owned stream.
+    for (const [player, stream] of this.players) {
+      if (player.paused || player.srcObject !== stream) return false;
+    }
+    return this.phase === "ready" && this.sending && this.playing === this.players.size &&
       this.pc?.connectionState === "connected" && this.microphone?.readyState === "live" &&
       (!this.video || this.cameraTrack?.readyState === "live");
   }
@@ -364,6 +397,7 @@ export class NativeVoiceRtc {
   close(): void {
     if (this.phase === "closed") return;
     this.phase = "closed";
+    this.group?.close();
     clearTimeout(this.timer);
     this.cancelGather?.();
     this.cancelGather = null;

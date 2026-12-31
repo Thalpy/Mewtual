@@ -10,7 +10,7 @@ use catcoms_app::store::{
     NativeTextJoinedDiscovery, NativeTextRoster, NativeVoiceAttempt, NativeWorkspaceFileProvider,
     V2MemberSaveRefusal,
 };
-use catcoms_crypto::DeviceId;
+use catcoms_app::DeviceId;
 use catcoms_replication::chat::owner_header::OwnerBodyId;
 use catcoms_rt::{Clock, OsCryptoRng, RequestCancellation, SystemClock};
 use std::{sync::Arc, time::Duration};
@@ -99,15 +99,16 @@ fn route_refusal(error: V2MemberSaveRefusal) -> &'static str {
 pub(super) async fn exchange(
     state: &AppState,
     source: &Source,
-    attempt: &NativeVoiceAttempt,
-    peer: DeviceId,
-    admission: OwnerBodyId,
+    attempts: &[NativeVoiceAttempt],
+    endpoint: (DeviceId, OwnerBodyId),
     wire: &[u8],
     deadline: Arc<dyn catcoms_rt::RequestAuthority>,
 ) -> Result<Vec<u8>, &'static str> {
-    if !attempt.matches_peer(peer, admission) {
-        return Err(listing::STALE);
-    }
+    let (peer, admission) = endpoint;
+    let attempt = attempts
+        .iter()
+        .find(|a| a.matches_peer(peer, admission))
+        .ok_or(listing::STALE)?;
     let holder = if source.is_founder() {
         Some(
             source
@@ -133,6 +134,8 @@ pub(super) async fn exchange(
         .map_err(route_refusal)
     })
     .await?;
+    // Every leg started on the same exact selected tip. Any membership
+    // change changes that tip, and a pending Remove disables *all* pairs.
     let caller = attempt
         .recheck_pair(source.channel(), route.pair())
         .ok_or(listing::STALE)?;
@@ -151,9 +154,10 @@ pub(super) async fn exchange(
             return Err(listing::STALE);
         }
     };
-    attempt
-        .recheck(source.channel(), Some(&current))
-        .ok_or(listing::STALE)?;
+    for leg in attempts {
+        leg.recheck(source.channel(), Some(&current))
+            .ok_or(listing::STALE)?;
+    }
     Ok(reply)
 }
 

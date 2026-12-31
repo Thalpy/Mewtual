@@ -86,7 +86,16 @@ impl Handshake {
         Self::fresh(binding, pair.endpoints()[1].0 == peer, own, at)
     }
 
-    fn fresh(binding: Vec<u8>, low: bool, own: Nonce, at: u64) -> Self {
+    pub(super) fn peer_nonce(&self) -> Option<[u8; 32]> {
+        (self.other != EMPTY).then_some(self.other)
+    }
+
+    pub(super) fn group_packet(&self, wire: &[u8]) -> Option<([u8; 32], [u8; 32], bool)> {
+        self.decode(wire)
+            .map(|p| (p.nonce, p.echo, !p.sdp.is_empty() || p.received))
+    }
+
+    pub(super) fn fresh(binding: Vec<u8>, low: bool, own: Nonce, at: u64) -> Self {
         Self {
             video: binding.starts_with(domain(true)),
             binding,

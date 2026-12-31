@@ -10356,3 +10356,27 @@ it has no microphone or remote playback. Otherwise both sides require
 peer contact within 15 seconds. The renderer independently limits setup to 90 seconds
 and WebRTC negotiation to 30 seconds. Local End closes media immediately.
 The other desktop learns of loss through connection failure or expiry.
+
+### Three-device calls
+
+For exactly three devices, add `otherPeer` and `otherAdmission` to every
+`native_voice_call` command. Both are full 32-byte IDs in lowercase hex.
+Each local participant uses one attempt ID and sends commands for each of
+the two remote devices, swapping the peer and other fields on the second
+leg. Both starts refer to the same slot. Ending either leg retires both.
+The two remote device IDs and admissions must be distinct, selected in
+the same roster as the caller and unchanged throughout negotiation.
+
+Each of the three direct connections carries its own bilateral packets.
+Prefix each with ASCII `MV2G`, version 1, the third device ID and admission,
+its 32-byte attempt nonce (zero until known) and a byte indicating whether
+both direct observations match both received third-device reports. Each
+device uses one new native nonce for the group. Reports cannot replace the
+direct exchange with that participant. Release descriptions to the renderer
+only after both peers also confirm the same set. The pair and group formats
+are disjoint. No forwarding, switching participants or fallback to a pair.
+
+The browser uses one shared capture, two independent WebRTC connections,
+one mute and one camera control. The session reports connected only after
+both local connections succeed. Each participant must be able to reach
+both others. This is a fixed three-way mesh without a conferencing server.
