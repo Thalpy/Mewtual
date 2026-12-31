@@ -8308,7 +8308,11 @@ peer can cause ICE connectivity checks to other hosts on the local network
 or record received audio. Host candidates can reveal network addresses
 even if media setup fails. No third-party STUN or TURN
 servers are configured. WebRTC protects media separately from Chat V2.
-The mesh carries descriptions, not microphone samples.
+The mesh carries descriptions. Audio and camera frames travel over WebRTC.
+A video call needs separate matching consent from both parties and a
+distinct signalling domain. Neither side can add a camera during voice.
+Pausing disables the video track, sending black frames while retaining the
+camera. A selected peer can record any transmitted audio or video.
 
 Membership revocation and remote hangup are not instantaneous media cutoffs.
 An existing WebRTC connection runs independently between renderer checks.

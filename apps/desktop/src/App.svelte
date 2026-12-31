@@ -30936,6 +30936,10 @@
                   disabled={inCall || !nativeVoicePeers.length || !!removingNativeAdmission}
                   title={inCall ? "Leave your current call first" : !nativeVoicePeers.length ? "No other device available" : "Choose a device for a direct voice call"}
                   onclick={() => nativeVoice?.choose()}>{@render icoPhone()} Voice</button>
+                <button type="button" class="ghost small call-start call-video btn-ico"
+                  disabled={inCall || !nativeVoicePeers.length || !!removingNativeAdmission}
+                  title={inCall ? "Leave your current call first" : !nativeVoicePeers.length ? "No other device available" : "Choose a device for a direct video call"}
+                  onclick={() => nativeVoice?.choose(true)}>{@render icoCam()} Video</button>
               </span>
             {/if}
           </h2>

@@ -1,5 +1,6 @@
 // Run with node scripts/native-voice-rtc-browser.mjs after npm ci.
 // Default mode uses a stub signalling transport and synthetic microphones.
+// Add --video to also exercise both camera directions with synthetic pixels.
 // --native-stdio is reserved for the two-vault Rust harness. It passes private
 // SDP via the owned debugger and anonymous pipes. Never log descriptions.
 import { createInterface } from "node:readline";
@@ -14,6 +15,7 @@ import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
 import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
 
 const native = process.argv.includes("--native-stdio");
+const video = process.argv.includes("--video");
 if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected two-vault harness");
 const lines = native ? createInterface({ input: process.stdin }) : null;
 const replies = lines?.[Symbol.asyncIterator]();
@@ -123,9 +125,9 @@ try {
 
   if (native) await send("Runtime.addBinding", { name: "invokeVoice" });
 
-  // Replace the physical microphones. The shipped engine owns both
-  // PeerConnections, gathered SDP, senders, receivers and audio elements.
-  async function checkAudio(useNative) {
+  // Replace physical devices only. The shipped engine owns both
+  // PeerConnections, gathered SDP, senders, receivers and playback.
+  async function checkMedia(useNative, useVideo) {
     const wait = async (predicate, label, ms = 8000) => {
       const until = performance.now() + ms;
       while (!predicate()) {
@@ -139,14 +141,43 @@ try {
       constructor() { super(); outputs.push(this); }
     };
     const frequencies = [440, 880];
+    const player = () => {
+      const element = document.createElement("video");
+      element.muted = element.playsInline = true;
+      document.body.appendChild(element);
+      return element;
+    };
+    const screens = useVideo ? [0, 1].map(() => ({ local: player(), remote: player() })) : [];
+    const cameras = [];
+    function makeCamera() {
+      const canvas = document.createElement("canvas");
+      canvas.width = 320;
+      canvas.height = 180;
+      const brush = canvas.getContext("2d");
+      // The answerer captures first (red). Animate a strip away from the
+      // sample point to keep fresh frames arriving through the encoder.
+      const colour = cameras.length ? "lime" : "red";
+      let frame = 0;
+      const paint = () => {
+        brush.fillStyle = colour;
+        brush.fillRect(0, 0, 320, 180);
+        brush.fillStyle = "white";
+        brush.fillRect((frame++ * 8) % 320, 0, 16, 16);
+      };
+      const [track] = canvas.captureStream(15).getVideoTracks();
+      paint();
+      cameras.push({ track, timer: setInterval(paint, 65) });
+      return track;
+    }
     Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
       value: async constraints => {
-        if (!constraints.audio || constraints.video || inputs.length >= 2) throw new Error("Unexpected capture");
+        if (!constraints.audio || !!constraints.video !== useVideo || inputs.length >= 2) throw new Error("Unexpected capture");
         const oscillator = context.createOscillator(), destination = context.createMediaStreamDestination();
         oscillator.frequency.value = frequencies[inputs.length];
         oscillator.connect(destination);
         oscillator.start();
         inputs.push({ oscillator, track: destination.stream.getAudioTracks()[0] });
+        if (useVideo) destination.stream.addTrack(makeCamera());
         return destination.stream;
       },
     });
@@ -166,10 +197,12 @@ try {
     const makePeer = index => new VoiceRtcCheck.NativeVoiceSession({
       server: 1, channel: "1", expectedContext: "01".repeat(32), peer: (index ? "11" : "22").repeat(32),
       admission: (index ? "33" : "44").repeat(32), attempt: VoiceRtcCheck.voiceAttemptId(),
+      ...(useVideo ? { video: true } : {}),
     }, {
-      request: async ({ action, sdp }) => {
+      request: async ({ action, sdp, video }) => {
+        if (video !== (useVideo ? true : undefined)) throw new Error("Consent mode changed");
         if (action === "end") {
-          const result = useNative ? await invoke({ index, action }) : { phase: "ended" };
+          const result = useNative ? await invoke({ index, action, video }) : { phase: "ended" };
           ended[index] = result.phase === "ended";
           return result;
         }
@@ -181,13 +214,13 @@ try {
           if (index !== 1 || answer || !sdp || inputs.length !== 1) throw new Error("Unexpected answer");
           answer = sdp;
         }
-        if (useNative) return invoke({ index, action, sdp });
+        if (useNative) return invoke({ index, action, sdp, video });
         if (index === 0) return answer ? { phase: "accept", sdp: answer } :
           { phase: offer ? "waiting" : "offer" };
         if (!offer) return { phase: "waiting" };
         return answer ? { phase: "active" } : { phase: "answer", sdp: offer };
       },
-      rtc: (failed, current) => new VoiceRtcCheck.NativeVoiceRtc(failed, current),
+      rtc: (failed, current) => new VoiceRtcCheck.NativeVoiceRtc(failed, current, screens[index]),
       now: () => performance.now(), current: () => !ended[index],
       state: value => { states[index] = value; },
       ended: message => { if (message) failures.push(message); },
@@ -222,12 +255,37 @@ try {
       await wait(() => !hears(0, 880) && hears(1, 440), "One-way mute");
       caller.mute(false);
       await wait(both, "Resume");
+      if (useVideo) {
+        // Sample decoded playback, not the generated canvases or sender tracks.
+        // Verify one camera goes black while both microphones and the other
+        // camera keep working, then require colour again after resuming.
+        const probe = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+        const shows = (element, colour) => {
+          if (element.paused || !element.muted || !element.playsInline || element.readyState < 2) return false;
+          probe.drawImage(element, element.videoWidth / 2, element.videoHeight / 2, 1, 1, 0, 0, 1, 1);
+          const [r, g, b] = probe.getImageData(0, 0, 1, 1).data;
+          if (colour === "red") return r > 170 && g < 70 && b < 70;
+          if (colour === "green") return g > 170 && r < 70 && b < 70;
+          return Math.max(r, g, b) < 40;
+        };
+        const [a, b] = screens;
+        const live = () => both() && shows(a.local, "green") && shows(a.remote, "red")
+          && shows(b.local, "red") && shows(b.remote, "green");
+        await wait(live, "Both video directions");
+        caller.camera(false);
+        await wait(() => both() && shows(a.remote, "red") && shows(b.remote, "black"), "Camera off");
+        caller.camera(true);
+        await wait(live, "Camera on");
+      }
       clearInterval(poll);
       caller.end();
       callee.end();
       await wait(() => ended.every(Boolean), "End");
       return {
         tones: frequencies, mutedAndResumed: true, failures,
+        videoChecked: useVideo,
+        camerasStopped: cameras.length === (useVideo ? 2 : 0) && cameras.every(({ track }) => track.readyState === "ended"),
+        screensReleased: screens.every(({ local, remote }) => [local, remote].every(v => v.paused && !v.srcObject)),
         devicesStopped: inputs.length === 2 && inputs.every(({ track }) => track.readyState === "ended"),
         bothEnded: ended.every(Boolean),
         playbackReleased: outputs.length === 2 && outputs.every(element => element.paused && !element.srcObject),
@@ -237,13 +295,15 @@ try {
       caller.end();
       callee.end();
       for (const { oscillator } of inputs) oscillator.stop();
+      for (const { timer } of cameras) clearInterval(timer);
       await context.close();
     }
   }
 
-  const result = await evaluate(`(${checkAudio.toString()})(${native})`);
+  const result = await evaluate(`(${checkMedia.toString()})(${native},${video})`);
   assert.deepEqual(result, {
     tones: [440, 880], mutedAndResumed: true, failures: [], devicesStopped: true, playbackReleased: true, bothEnded: true,
+    videoChecked: video, camerasStopped: true, screensReleased: true,
   });
 
 } finally {
@@ -258,4 +318,5 @@ try {
   try { await cleanup(); } finally { removeSignals(); }
 }
 if (native) process.stdout.write(JSON.stringify({ done: true }) + "\n");
+else if (video) console.log("Two peers exchanged distinct tones and video, muted, paused camera, resumed and released all tracks.");
 else console.log("Two browser peers received distinct audio tones, muted, resumed and released both tracks.");

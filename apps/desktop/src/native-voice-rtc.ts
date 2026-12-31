@@ -1,15 +1,16 @@
-/** One direct, audio-only WebRTC negotiation. Native signalling owns consent,
+/** One direct, explicitly scoped audio or audio+video WebRTC negotiation. Native signalling owns consent,
  * peer identity, freshness, membership and retirement. Only pass authenticated
  * descriptions, and close this owner synchronously when that authority ends.
  * A peer sees gathered host candidates. There are no third-party ICE servers. */
-import { voiceAudioSdpShape, type VoiceAudioSdpShape } from "./voice-audio-profile.ts";
+import { nativeVideoShape, type NativeCallShape } from "./native-voice-rtc-profile.ts";
+import { voiceAudioSdpShape } from "./voice-audio-profile.ts";
 import { voiceSdpUtf8 } from "./voice-sdp-action.ts";
 
 const unavailable = (): never => { throw new Error("Voice connection unavailable"); };
 
 // The browser permission prompt is not abortable. Even if an attempt ends,
 // avoid accumulating prompts and retained continuations across calls.
-let requestingMicrophone = false;
+let requestingDevices = false;
 
 // A signed offer is still peer-controlled input to the browser's ICE
 // implementation. Restrict both SDK paths to an intentionally small LAN
@@ -55,28 +56,34 @@ function checkCandidate(line: string, mid: string): void {
       candidate.protocol !== protocol || candidate.port !== Number(port)) unavailable();
 }
 
-function validate(text: string, offer: VoiceAudioSdpShape | null): VoiceAudioSdpShape {
-  voiceSdpUtf8(text).fill(0);
-  const shape = voiceAudioSdpShape(text, offer);
+function validate(text: string, offer: NativeCallShape | null, video: boolean): NativeCallShape {
+  if (!video) voiceSdpUtf8(text).fill(0);
+  const shape: NativeCallShape = video ? nativeVideoShape(text, offer) : voiceAudioSdpShape(text, offer);
   // This profile does not negotiate listen-only, ICE restarts or trickled
   // candidates. A peer must supply at least one direct host candidate.
-  let candidates = 0;
+  let candidates = 0, hasAudioHost = false;
+  let mid: string | undefined;
   for (const line of text.split(/\r?\n/)) {
+    if (line.startsWith("m=audio ")) mid = shape.mid;
+    if (line.startsWith("m=video ")) mid = shape.videoMid;
     if (/^a=(sendonly|recvonly|inactive)$/.test(line)) return unavailable();
     if (!line.startsWith("a=")) continue;
     if (/^a=\s|\t/.test(line)) return unavailable();
     if (!/^a=candidate/i.test(line)) continue;
-    if (++candidates > 32) return unavailable();
-    checkCandidate(line, shape.mid);
+    if (!mid || ++candidates > 32) return unavailable();
+    if (mid === shape.mid) hasAudioHost = true;
+    checkCandidate(line, mid);
   }
-  if (!candidates) return unavailable();
+  if (!hasAudioHost) return unavailable();
   return shape;
 }
 
-export type NativeCallDevices = Readonly<{ mic: string; output: string }>;
+export type NativeVideoPlayers = Readonly<{ local: HTMLVideoElement; remote: HTMLVideoElement }>;
+
+export type NativeCallDevices = Readonly<{ mic: string; output: string; camera: string }>;
 
 // Missing/default IDs use the system setting. Explicit IDs must never fall
-// back to a different microphone or speaker without consent.
+// back to a different microphone, camera or speaker without consent.
 function deviceConstraint(id: string) {
   return id && id !== "default" ? { deviceId: { exact: id } } : {};
 }
@@ -86,12 +93,15 @@ type Phase = "new" | "negotiating" | "offered" | "ready" | "closed";
 export class NativeVoiceRtc {
   private phase: Phase = "new";
   private pc: RTCPeerConnection | null = null;
-  private offerShape: VoiceAudioSdpShape | null = null;
+  private readonly video?: NativeVideoPlayers;
+  private cameraTrack: MediaStreamTrack | null = null;
+  private cameraEnabled = true;
+  private readonly players = new Map<HTMLMediaElement, MediaStream>();
+  private offerShape: NativeCallShape | null = null;
   private microphone: MediaStreamTrack | null = null;
-  private speaker: HTMLAudioElement | null = null;
   private muted = false;
   private sending = false;
-  private playing = false;
+  private playing = 0;
   private readonly devices: NativeCallDevices;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private cancelGather: (() => void) | null = null;
@@ -99,8 +109,12 @@ export class NativeVoiceRtc {
   private readonly current: () => boolean;
 
   constructor(onFailure: (reason: string) => void, current: () => boolean = () => true,
-      devices?: NativeCallDevices) {
-    this.devices = { mic: "", output: "", ...devices };
+      video?: NativeVideoPlayers, devices?: NativeCallDevices) {
+    this.devices = { mic: "", output: "", camera: "", ...devices };
+    if (video !== undefined) {
+      if (!video?.local || !video.remote || video.local === video.remote) unavailable();
+      this.video = { local: video.local, remote: video.remote };
+    }
     this.onFailure = onFailure;
     this.current = current;
   }
@@ -160,7 +174,7 @@ export class NativeVoiceRtc {
     this.requireLive();
     const desc = pc.localDescription;
     if (!desc || desc.type !== type) return unavailable();
-    const shape = validate(desc.sdp, this.offerShape);
+    const shape = validate(desc.sdp, this.offerShape, !!this.video);
     if (type === "offer") this.offerShape = shape;
     this.requireLive();
     return desc.sdp;
@@ -170,6 +184,7 @@ export class NativeVoiceRtc {
     try {
       const pc = this.begin();
       pc.addTransceiver("audio", { direction: "sendrecv" });
+      if (this.video) pc.addTransceiver("video", { direction: "sendrecv" });
       const sdp = await this.local(pc, "offer");
       this.requireLive();
       this.phase = "offered";
@@ -183,13 +198,12 @@ export class NativeVoiceRtc {
   async answer(offer: string): Promise<string> {
     try {
       this.requireLive();
-      this.offerShape = validate(offer, null);
+      this.offerShape = validate(offer, null, !!this.video);
       const pc = this.begin();
       await pc.setRemoteDescription({ type: "offer", sdp: offer });
       this.requireLive();
-      // Reuse the transceiver the offer created. Adding another audio
-      // transceiver would silently negotiate an unsupported second section.
-      this.audio(pc).direction = "sendrecv";
+      // Reuse exactly the transceivers the authorized offer created.
+      for (const endpoint of this.endpoints(pc)) endpoint.direction = "sendrecv";
       const answer = await this.local(pc, "answer");
       await this.activate(pc);
       this.requireLive();
@@ -206,7 +220,7 @@ export class NativeVoiceRtc {
       const pc = this.pc;
       if (!pc || this.phase !== "offered" || !this.offerShape) return unavailable();
       this.phase = "negotiating";
-      validate(answer, this.offerShape);
+      validate(answer, this.offerShape, !!this.video);
       this.requireLive();
       await pc.setRemoteDescription({ type: "answer", sdp: answer });
       await this.activate(pc);
@@ -217,45 +231,74 @@ export class NativeVoiceRtc {
     }
   }
 
-  private audio(pc: RTCPeerConnection): RTCRtpTransceiver {
+  private endpoints(pc: RTCPeerConnection): RTCRtpTransceiver[] {
     const all = pc.getTransceivers();
-    const audio = all[0];
-    if (all.length !== 1 || !audio || audio.mid !== this.offerShape?.mid ||
-        audio.receiver.track.kind !== "audio" || audio.receiver.track.readyState !== "live") return unavailable();
-    return audio;
+    const shape = this.offerShape;
+    if (!shape || all.length !== (this.video ? 2 : 1)) return unavailable();
+    const audio = all.find(t => t.mid === shape.mid);
+    if (!audio || audio.receiver.track.kind !== "audio" ||
+        audio.receiver.track.readyState !== "live") return unavailable();
+    if (!this.video) return [audio];
+    const video = all.find(t => t.mid === shape.videoMid);
+    if (!video || video.receiver.track.kind !== "video" ||
+        video.receiver.track.readyState !== "live") return unavailable();
+    return [audio, video];
+  }
+
+  private play(player: HTMLMediaElement, track: MediaStreamTrack): void {
+    // Use the exact track even when ontrack carried no stream. Keep local
+    // and remote video silent. Only the remote audio goes to the speaker.
+    const stream = new MediaStream([track]);
+    this.players.set(player, stream);
+    player.srcObject = stream;
+    player.onerror = () => this.fail("Call playback failed");
+    void player.play().then(() => {
+      if (!this.live()) { this.close(); return; }
+      this.playing++;
+      this.stopDeadlineIfConnected();
+    }, () => this.fail("Voice playback was blocked"));
   }
 
   private async activate(pc: RTCPeerConnection): Promise<void> {
     this.requireLive();
-    const audio = this.audio(pc);
-    if (audio.currentDirection !== "sendrecv" || pc.signalingState !== "stable" ||
-        requestingMicrophone) return unavailable();
-    const remote = audio.receiver.track;
-    remote.onended = () => this.fail("Remote voice track ended");
+    const endpoints = this.endpoints(pc);
+    if (endpoints.some(t => t.currentDirection !== "sendrecv") ||
+        pc.signalingState !== "stable" || requestingDevices) return unavailable();
+    for (const endpoint of endpoints) {
+      endpoint.receiver.track.onended = () => this.fail("Remote call track ended");
+    }
     let stream: MediaStream;
-    requestingMicrophone = true;
+    requestingDevices = true;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
         audio: { ...deviceConstraint(this.devices.mic),
-          echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false,
+          echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+        video: this.video ? { ...deviceConstraint(this.devices.camera),
+          width: { ideal: 640 }, height: { ideal: 360 }, frameRate: { ideal: 24 } } : false,
       });
     } catch {
-      this.fail("Microphone access unavailable");
+      this.fail(this.video ? "Camera or microphone access unavailable" : "Microphone access unavailable");
       return unavailable();
     } finally {
-      requestingMicrophone = false;
+      requestingDevices = false;
     }
-    // A late grant is still an actual open device. Dispose every returned
-    // track before leaving a retired attempt, including malformed streams.
+    // A late grant still opens real devices. Never degrade to a partial
+    // stream or transmit one track while the other is still attaching.
     const tracks = stream.getTracks();
-    const mic = tracks[0];
-    if (tracks.length !== 1 || !mic || mic.kind !== "audio" || mic.readyState !== "live" || !this.live()) {
+    const mic = tracks.find(t => t.kind === "audio");
+    const camera = tracks.find(t => t.kind === "video");
+    if (tracks.length !== endpoints.length || !mic || !!camera !== !!this.video ||
+        tracks.some(track => track.readyState !== "live") || !this.live()) {
       for (const track of tracks) track.stop();
       return unavailable();
     }
     this.microphone = mic;
-    mic.enabled = false;
-    mic.onended = () => this.fail("Microphone disconnected");
+    this.cameraTrack = camera ?? null;
+    const ordered = camera ? [mic, camera] : [mic];
+    for (const track of ordered) {
+      track.enabled = false;
+      track.onended = () => this.fail("Call device disconnected");
+    }
     this.requireLive();
     const speaker = new Audio();
     if (this.devices.output && this.devices.output !== "default") {
@@ -263,25 +306,32 @@ export class NativeVoiceRtc {
       this.requireLive();
       if (speaker.sinkId !== this.devices.output) return unavailable();
     }
-    await audio.sender.replaceTrack(mic);
+    for (const [index, endpoint] of endpoints.entries()) {
+      this.requireLive();
+      await endpoint.sender.replaceTrack(ordered[index]);
+    }
     this.requireLive();
-    if (this.audio(pc) !== audio || audio.currentDirection !== "sendrecv" ||
-        audio.sender.track !== mic || mic.readyState !== "live") return unavailable();
+    if (this.endpoints(pc).some((t, i) => t !== endpoints[i] || t.currentDirection !== "sendrecv" ||
+        t.sender.track !== ordered[i] || ordered[i].readyState !== "live")) return unavailable();
 
-    this.speaker = speaker;
-    speaker.srcObject = new MediaStream([remote]); // streamless ontrack is legal
-    speaker.onerror = () => this.fail("Voice playback failed");
     this.phase = "ready";
     // The answering peer cannot receive packets until its answer has gone
     // out. Awaiting play() here would deadlock both sides of the exchange.
-    void speaker.play().then(() => {
-      if (!this.live()) { this.close(); return; }
-      this.playing = true;
-      this.stopDeadlineIfConnected();
-    }, () => this.fail("Voice playback was blocked"));
+    this.play(speaker, endpoints[0].receiver.track);
+    if (this.video && camera) {
+      const { local, remote } = this.video;
+      for (const player of [local, remote]) {
+        player.playsInline = true;
+        player.muted = true;
+      }
+      this.play(local, camera);
+      this.play(remote, endpoints[1].receiver.track);
+    }
+
     this.requireLive();
     this.sending = true;
     mic.enabled = !this.muted;
+    if (camera) camera.enabled = this.cameraEnabled;
     this.stopDeadlineIfConnected();
   }
 
@@ -295,11 +345,20 @@ export class NativeVoiceRtc {
     if (this.microphone) this.microphone.enabled = this.sending && !muted;
   }
 
+  /** Gates the sender and local preview together, independently of mute.
+   * Retain ownership of the camera until the call ends. */
+  camera(enabled: boolean): void {
+    if (!this.live()) { this.close(); return; }
+    this.cameraEnabled = enabled;
+    if (this.cameraTrack) this.cameraTrack.enabled = this.sending && enabled;
+  }
+
   /** Indicates a connected transport and running player. Silence is legal. */
   connected(): boolean {
     if (!this.live()) { this.close(); return false; }
-    return this.phase === "ready" && this.sending && this.playing &&
-      this.pc?.connectionState === "connected" && this.microphone?.readyState === "live";
+    return this.phase === "ready" && this.sending && this.playing === (this.video ? 3 : 1) &&
+      this.pc?.connectionState === "connected" && this.microphone?.readyState === "live" &&
+      (!this.video || this.cameraTrack?.readyState === "live");
   }
 
   close(): void {
@@ -308,18 +367,22 @@ export class NativeVoiceRtc {
     clearTimeout(this.timer);
     this.cancelGather?.();
     this.cancelGather = null;
-    const mic = this.microphone, speaker = this.speaker, pc = this.pc;
-    this.microphone = this.speaker = this.pc = this.offerShape = null;
-    if (mic) {
-      mic.onended = null;
-      mic.enabled = false;
-      mic.stop();
+    const pc = this.pc;
+    for (const track of [this.microphone, this.cameraTrack]) {
+      if (!track) continue;
+      track.onended = null;
+      track.enabled = false;
+      track.stop();
     }
-    if (speaker) {
-      speaker.onerror = null;
-      speaker.pause();
-      speaker.srcObject = null;
+    this.microphone = this.cameraTrack = this.pc = this.offerShape = null;
+    // A newer UI generation may already own a reused video element.
+    for (const [player, stream] of this.players) {
+      if (player.srcObject !== stream) continue;
+      player.onerror = null;
+      player.pause();
+      player.srcObject = null;
     }
+    this.players.clear();
     if (pc) {
       pc.onconnectionstatechange = pc.ondatachannel = pc.onicegatheringstatechange = null;
       for (const receiver of pc.getReceivers()) receiver.track.onended = null;

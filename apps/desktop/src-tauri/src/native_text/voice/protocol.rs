@@ -6,6 +6,20 @@ use super::*;
 const TTL: u64 = 15_000;
 const WAIT: u64 = 120_000;
 const MAX: usize = 8192;
+fn limit(video: bool) -> usize {
+    if video {
+        16_384
+    } else {
+        MAX
+    }
+}
+fn domain(video: bool) -> &'static [u8; 5] {
+    if video {
+        b"MV2V\x01"
+    } else {
+        b"MV2A\x01"
+    }
+}
 type Nonce = [u8; 32];
 const EMPTY: Nonce = [0; 32];
 pub(super) fn now() -> u64 {
@@ -14,12 +28,13 @@ pub(super) fn now() -> u64 {
 
 // The browser also validates the full negotiated profile before applying
 // remote SDP. Refuse extra media sections and trickled messages here.
-pub(super) fn valid_sdp(s: &str) -> bool {
+pub(super) fn valid_sdp(s: &str, video: bool) -> bool {
     let mut media = s.lines().filter(|l| l.starts_with("m="));
-    s.len() <= MAX
+    s.len() <= limit(video)
         && s.starts_with("v=0\r\n")
         && !s.contains('\0')
         && media.next().is_some_and(|l| l.starts_with("m=audio "))
+        && (!video || media.next().is_some_and(|l| l.starts_with("m=video ")))
         && media.next().is_none()
 }
 
@@ -35,6 +50,7 @@ pub(super) struct Handshake {
     // Fixed-width domain, profile, selected tip, epoch, channel, ordered
     // (device, admission) pairs. No ambiguity from local server numbers.
     binding: Vec<u8>,
+    video: bool,
     low: bool,
     own: Nonce,
     other: Nonce,
@@ -55,9 +71,10 @@ impl Handshake {
         pair: &NativeVoicePair,
         own: Nonce,
         at: u64,
+        video: bool,
     ) -> Self {
         let (profile, tip, epoch) = pair.selection();
-        let mut binding = b"MV2A\x01".to_vec();
+        let mut binding = domain(video).to_vec();
         binding.extend_from_slice(profile.as_bytes());
         binding.extend_from_slice(tip.as_bytes());
         binding.extend_from_slice(&epoch.to_be_bytes());
@@ -71,6 +88,7 @@ impl Handshake {
 
     fn fresh(binding: Vec<u8>, low: bool, own: Nonce, at: u64) -> Self {
         Self {
+            video: binding.starts_with(domain(true)),
             binding,
             low,
             own,
@@ -120,7 +138,9 @@ impl Handshake {
 
     fn decode<'a>(&self, wire: &'a [u8]) -> Option<Packet<'a>> {
         let data = wire.strip_prefix(self.binding.as_slice())?;
-        if !(74..=74 + MAX).contains(&data.len()) || data[0] != u8::from(!self.low) || data[73] > 1
+        if !(74..=74 + limit(self.video)).contains(&data.len())
+            || data[0] != u8::from(!self.low)
+            || data[73] > 1
         {
             return None;
         }
@@ -128,7 +148,11 @@ impl Handshake {
         let echo = data[33..65].try_into().ok()?;
         let seq = u64::from_be_bytes(data[65..73].try_into().ok()?);
         let sdp = std::str::from_utf8(&data[74..]).ok()?;
-        if nonce == EMPTY || nonce == self.own || seq == 0 || (!sdp.is_empty() && !valid_sdp(sdp)) {
+        if nonce == EMPTY
+            || nonce == self.own
+            || seq == 0
+            || (!sdp.is_empty() && !valid_sdp(sdp, self.video))
+        {
             return None;
         }
         Some(Packet {
@@ -300,6 +324,22 @@ mod tests {
     }
 
     #[test]
+    fn native_voice_video_requires_separate_consent_and_exact_sections() {
+        let mut video = Handshake::fresh(domain(true).to_vec(), true, [1; 32], 0);
+        let mut audio = Handshake::fresh(domain(false).to_vec(), false, [2; 32], 0);
+        assert!(audio.respond(0, &video.request(0).unwrap()).is_none());
+        let av = format!("{OFFER}m=video 9 RTP/AVP 96\r\n");
+        assert!(valid_sdp(&av, true));
+        assert!(!valid_sdp(&av, false));
+        assert!(!valid_sdp(OFFER, true));
+        assert!(!valid_sdp(&format!("{av}m=application 9 SCTP 0\r\n"), true));
+        assert!(!valid_sdp(
+            &format!("{av}{}", "X".repeat(limit(true))),
+            true
+        ));
+    }
+
+    #[test]
     fn native_voice_preflight_and_parked_request_deadline() {
         let (mut low, high) = pair();
         let hello = low.request(TTL - 1).unwrap();
@@ -332,7 +372,10 @@ mod tests {
         assert!(!next.accept(0, &reply));
         assert!(!next.accept(TTL, &reply));
         assert!(high.ui(TTL, Action::Poll).is_err());
-        assert!(!valid_sdp(&format!("{OFFER}m=video 9 RTP/AVP 0\r\n")));
-        assert!(!valid_sdp(&format!("{OFFER}{}", "X".repeat(MAX))));
+        assert!(!valid_sdp(
+            &format!("{OFFER}m=video 9 RTP/AVP 0\r\n"),
+            false
+        ));
+        assert!(!valid_sdp(&format!("{OFFER}{}", "X".repeat(MAX)), false));
     }
 }

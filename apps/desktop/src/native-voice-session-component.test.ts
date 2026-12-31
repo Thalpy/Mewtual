@@ -8,7 +8,7 @@ import NativeVoice from "./NativeVoice.svelte";
 import { NativeVoiceRtc } from "./native-voice-rtc.ts";
 import type { VoiceRequest } from "./native-voice-session.ts";
 
-test("explicit selection routes a single voice attempt by full identity and admission, retired on unmount", async () => {
+for (const video of [false, true]) test(`explicit ${video ? "video" : "voice"} selection binds full identity and admission until unmount`, async () => {
   const requests: VoiceRequest[] = [], changes: boolean[] = [];
   const native = {
     async invoke(command: string, args: VoiceRequest) {
@@ -36,7 +36,8 @@ test("explicit selection routes a single voice attempt by full identity and admi
     const dialog = target.querySelector("dialog")!;
     dialog.showModal = () => dialog.setAttribute("open", "");
     dialog.close = () => dialog.removeAttribute("open");
-    instance.choose();
+    instance.choose(video);
+    instance.choose(!video); // A second click cannot switch a visible consent dialog.
     flushSync();
     const button = dialog.querySelector<HTMLButtonElement>("button.primary")!;
     assert.equal(button.disabled, true);
@@ -45,6 +46,9 @@ test("explicit selection routes a single voice attempt by full identity and admi
     select.dispatchEvent(new window.Event("change"));
     flushSync();
     assert.match(dialog.textContent!, /network addresses/);
+    assert.equal(dialog.textContent!.includes("camera and microphone"), video);
+    assert.equal(button.textContent!.trim(), video ? "Start video" : "Start voice");
+    assert.equal(target.querySelectorAll("video").length, 0);
     assert.ok(dialog.textContent!.includes(peers[1].identity));
     current = false;
     button.click();
@@ -56,7 +60,17 @@ test("explicit selection routes a single voice attempt by full identity and admi
     flushSync();
     assert.equal(requests.length, 1);
     assert.deepEqual(requests[0], { server: 7, expectedContext: "f".repeat(64), channel: "9",
-      peer: peers[1].identity, admission: peers[1].admission, attempt: requests[0].attempt, action: "start" });
+      peer: peers[1].identity, admission: peers[1].admission, attempt: requests[0].attempt, action: "start", ...(video ? { video: true } : {}) });
+    const streams = [...target.querySelectorAll("video")];
+    assert.equal(streams.length, video ? 2 : 0);
+    if (video) {
+      assert.ok(streams.every(stream => stream.muted && stream.playsInline));
+      const pause = [...target.querySelectorAll("button")].find(b => b.textContent === "Pause video")!;
+      pause.click();
+      flushSync();
+      assert.equal(pause.textContent, "Resume video");
+      assert.ok(streams.every(stream => stream.isConnected));
+    }
     assert.match(target.querySelector('[role="status"]')!.textContent!, /Waiting for the other device and a connection…/);
   } finally {
     await unmount(instance);
@@ -67,7 +81,7 @@ test("explicit selection routes a single voice attempt by full identity and admi
   assert.deepEqual(changes, [true, false]);
 });
 
-test("native push to talk starts silent and never overrides explicit mute", async t => {
+for (const video of [false, true]) test("native push to talk starts silent and never overrides explicit mute" + (video ? " on video" : " on voice"), async t => {
   const gates: boolean[] = [];
   const native = { async invoke(_command: string, args: VoiceRequest) {
     assert.ok(!("mic" in args) && !("output" in args));
@@ -78,7 +92,7 @@ test("native push to talk starts silent and never overrides explicit mute", asyn
   Object.defineProperty(globalThis, "MutationObserver", { value: window.MutationObserver, configurable: true });
   t.mock.method(NativeVoiceRtc.prototype, "offer", async () => "offer");
   t.mock.method(NativeVoiceRtc.prototype, "mute", (muted: boolean) => gates.push(muted));
-
+  t.mock.method(NativeVoiceRtc.prototype, "camera", () => {});
   t.mock.method(NativeVoiceRtc.prototype, "close", () => {});
   const target = document.createElement("div");
   document.body.append(target);
@@ -92,7 +106,7 @@ test("native push to talk starts silent and never overrides explicit mute", asyn
     const dialog = target.querySelector("dialog")!;
     dialog.showModal = () => dialog.setAttribute("open", "");
     dialog.close = () => dialog.removeAttribute("open");
-    instance.choose();
+    instance.choose(video);
     flushSync();
     assert.match(dialog.textContent!, /Hold Space/);
     dialog.querySelector<HTMLButtonElement>("button.primary")!.click();
