@@ -47,6 +47,7 @@ function harness(a: Reply[], b: Reply[], video = true) {
           close: () => events.push("close " + i),
         };
       },
+      startSending() { events.push("start sending"); return true; },
       close: () => events.push("close group"),
     }),
   });
@@ -67,9 +68,11 @@ test("group pins both other admissions, rotates first attempt and shares media c
   h.connected[0] = true;
   for (let i = 0; i < 3; i++) await h.call.tick();
   assert.ok(!h.states.includes("connected"));
+  assert.ok(!h.events.includes("start sending"));
   h.connected[1] = true;
   await h.call.tick();
   assert.equal(h.states.at(-1), "connected");
+  assert.ok(h.events.includes("start sending"));
   assert.deepEqual(h.requests.slice(0, 4).map(r => [r.peer, r.action]),
     [[target.peer, "start"], [target.otherPeer, "start"], [target.otherPeer, "answer"], [target.peer, "offer"]]);
   h.call.mute(false);
@@ -126,4 +129,22 @@ test("roster loss and peer departure terminate the whole group, even before medi
     assert.equal(h.ended.length, 1);
     assert.deepEqual(h.requests.slice(-2).map(r => r.peer), [target.peer, target.otherPeer]);
   }
+});
+
+test("a busy leg cannot lend a stale connected player to the other leg", async () => {
+  const busy = Promise.withResolvers();
+  const h = harness([answer, active, busy.promise], [answer, active, active]);
+  await h.call.tick();
+  h.connected[0] = true;
+  await h.call.tick();
+  const pending = h.call.tick();
+  h.connected[0] = false;
+  h.connected[1] = true;
+  busy.reject("Voice busy.");
+  await pending;
+  assert.ok(!h.states.includes("connected"));
+  assert.ok(!h.events.includes("start sending"));
+  assert.equal(h.ended.length, 1);
+  assert.ok(h.events.includes("close group"));
+  assert.ok(h.events.includes("close 0") && h.events.includes("close 1"));
 });

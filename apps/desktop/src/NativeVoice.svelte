@@ -178,12 +178,12 @@
     <div class="video-pair" class:group={!!other}>
       <figure>
         <video bind:this={remote} muted playsinline aria-label="Remote video"></video>
-        <figcaption><bdi>{peer?.name}</bdi></figcaption>
+        <figcaption title={peer?.identity}>#1 <bdi>{peer?.name}</bdi></figcaption>
       </figure>
       {#if other}
         <figure>
           <video bind:this={remoteTwo} muted playsinline aria-label="Third participant video"></video>
-          <figcaption><bdi>{other.name}</bdi></figcaption>
+          <figcaption title={other.identity}>#2 <bdi>{other.name}</bdi></figcaption>
         </figure>
       {/if}
       <figure>
@@ -193,8 +193,8 @@
     </div>
   {/if}
   <div class="voice" class:group={!!other}>
-    <span role="status">{other && phase === "waiting" ? "Waiting for both devices and connections…" : video ? videoStatus[phase] : status[phase]} · <bdi>{peer?.name}</bdi> {peer?.fingerprint}
-      {#if other} · <bdi>{other.name}</bdi> {other.fingerprint}{/if}
+    <span role="status">{other && phase === "waiting" ? "Waiting for both devices and connections…" : video ? videoStatus[phase] : status[phase]} · <bdi title={peer?.identity}>{video ? "#1 " : ""}<bdi>{peer?.name}</bdi> {peer?.fingerprint}</bdi>
+      {#if other} · <bdi title={other.identity}>{video ? "#2 " : ""}<bdi>{other.name}</bdi> {other.fingerprint}</bdi>{/if}
       {#if talkKey && !muted} · {held ? "Talk key held" : "Hold " + talkKey + " to speak"}{/if}
     </span>
     <button type="button" class="ghost small" onclick={() => {

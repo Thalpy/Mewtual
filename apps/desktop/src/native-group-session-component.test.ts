@@ -61,6 +61,16 @@ for (const video of [false, true]) test("explicit three-way selection on " + (vi
     assert.equal(requests.length, 2);
     assert.match(target.querySelector('[role="status"]')!.textContent!, /Waiting for both devices/);
     assert.equal(target.querySelectorAll("video").length, video ? 3 : 0);
+    if (video) {
+      const captions = [...target.querySelectorAll("figcaption")];
+      const labels = [...target.querySelectorAll<HTMLElement>('[role="status"] bdi[title]')];
+      peers.forEach((p, i) => {
+        assert.equal(captions[i].title, p.identity);
+        assert.equal(captions[i].textContent, "#" + (i + 1) + " Identical");
+        assert.equal(labels[i].title, p.identity);
+        assert.equal(labels[i].textContent, captions[i].textContent + " " + p.fingerprint);
+      });
+    }
     instance.talk(true);
     instance.talk(false);
     instance.end();

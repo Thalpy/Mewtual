@@ -8,6 +8,7 @@ export type GroupTarget = VoiceTarget & Third;
 export type GroupRequest = VoiceRequest & Third;
 interface GroupMedia {
   edge(index: Index, failed: () => void, fresh: () => boolean): VoiceRtc;
+  startSending(): boolean;
   close(): void;
 }
 interface Hooks {
@@ -34,6 +35,7 @@ export class NativeGroupSession {
   private media?: GroupMedia;
   private readonly edges: VoiceRtc[] = [];
   private readonly ready: Array<() => boolean> = [];
+  private readonly failed: Array<() => void> = [];
   private stopped = false;
   private polling = false;
   private first: Index = 0;
@@ -49,7 +51,8 @@ export class NativeGroupSession {
         current: this.fresh,
         now: hooks.now,
         request: request => hooks.request({ ...request, ...third }),
-        rtc: (_failed, valid) => {
+        rtc: (failed, valid) => {
+          this.failed[i] = failed;
           this.ready[i] = valid;
           return this.edges[i];
         },
@@ -57,8 +60,15 @@ export class NativeGroupSession {
           if (this.stopped) return;
           this.seen[i] = hooks.now();
           this.states[i] = state;
-          hooks.state(this.states.every(s => s === "connected") ? "connected"
-            : this.states.some(s => s === "waiting" || s === "starting") ? "waiting" : "connecting");
+          // One leg may be Busy while its previously running player has
+          // stopped. Never combine two cached states into a live group.
+          if (!this.liveEdges()) return this.end(LOST);
+          if (this.states.every(s => s === "connected")) {
+            if (!this.fresh() || !this.media?.startSending()) return this.end(LOST);
+            hooks.state("connected");
+          } else {
+            hooks.state(this.states.some(s => s === "waiting" || s === "starting") ? "waiting" : "connecting");
+          }
         },
         ended: message => this.end(message),
       });
@@ -76,8 +86,12 @@ export class NativeGroupSession {
       && this.seen.every(time => now >= time && now - time < 15_000);
   };
 
+  private liveEdges(): boolean {
+    return this.states.every((state, i) => state !== "connected" || this.edges[i].connected());
+  }
+
   async tick() {
-    if (!this.fresh()) return this.end(LOST);
+    if (!this.fresh() || !this.liveEdges()) return this.end(LOST);
     if (this.polling) return;
     this.polling = true;
     try {
@@ -86,7 +100,12 @@ export class NativeGroupSession {
         // perform no capture. Shared media enables senders only as a pair.
         this.media = this.hooks.rtc();
         for (const i of [0, 1] as const) {
-          this.edges[i] = this.media.edge(i, () => this.end(LOST), () => this.fresh() && (this.ready[i]?.() ?? true));
+          const failed = () => {
+            const notify = this.failed[i];
+            if (notify) notify();
+            else this.end(LOST);
+          };
+          this.edges[i] = this.media.edge(i, failed, () => this.fresh() && (this.ready[i]?.() ?? true));
           if (this.stopped) return;
         }
       }

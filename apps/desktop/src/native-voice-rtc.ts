@@ -157,7 +157,8 @@ export class NativeVoiceRtc {
     pc.onconnectionstatechange = () => {
       if (!this.live()) { this.close(); return; }
       this.stopDeadlineIfConnected();
-      if (["failed", "disconnected", "closed"].includes(pc.connectionState)) {
+      if ((this.group && this.sending && pc.connectionState !== "connected") ||
+          ["failed", "disconnected", "closed"].includes(pc.connectionState)) {
         this.fail("Voice connection lost");
       }
     };
@@ -364,7 +365,7 @@ export class NativeVoiceRtc {
   }
 
   private stopDeadlineIfConnected(): void {
-    if (this.connected()) clearTimeout(this.timer);
+    if (this.sending && this.connected()) clearTimeout(this.timer);
   }
 
   mute(muted: boolean): void {
@@ -389,7 +390,10 @@ export class NativeVoiceRtc {
     for (const [player, stream] of this.players) {
       if (player.paused || player.srcObject !== stream) return false;
     }
-    return this.phase === "ready" && this.sending && this.playing === this.players.size &&
+    // Group senders are deliberately disabled until both links have live
+    // playback and native acknowledgement. Silence and black frames let the
+    // player and transport become ready without first exposing real media.
+    return this.phase === "ready" && (this.sending || !!this.group) && this.playing === this.players.size &&
       this.pc?.connectionState === "connected" && this.microphone?.readyState === "live" &&
       (!this.video || this.cameraTrack?.readyState === "live");
   }

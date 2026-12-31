@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { NativeGroupSession } from "./native-group-session.ts";
 import { createGroupRtc } from "./native-group-rtc.ts";
 
 const audio = [
@@ -9,7 +10,7 @@ const audio = [
 const av = audio.replace("BUNDLE 0", "BUNDLE 0 1") +
   "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=rtcp-mux\r\na=sendrecv\r\n";
 
-function setup(t, video = true) {
+function setup(t, video = true, sessionOwnsEdges = false) {
   const state = { peers: [], prompts: 0, failures: 0, clones: [], current: [true, true] };
   const requested = Promise.withResolvers();
   function media(kind) {
@@ -82,7 +83,7 @@ function setup(t, video = true) {
   }
   const group = createGroupRtc(players, { mic: "input", camera: "camera", output: "" });
   t.after(() => group.close());
-  const [a, b] = [0, 1].map(i => group.edge(i, () => state.failures++, () => state.current[i]));
+  const [a, b] = sessionOwnsEdges ? [] : [0, 1].map(i => group.edge(i, () => state.failures++, () => state.current[i]));
   assert.equal(state.peers.length, 0);
   assert.equal(state.prompts, 0);
   return { group, state, players, a, b, originals, stream, requested: requested.promise };
@@ -92,7 +93,9 @@ test("one capture, one preview, two independent senders, no frames before both l
   const { group, a, b, originals, players, state } = setup(t);
   assert.throws(() => group.edge(0, () => {}, () => true));
   await b.answer(av);
-  assert.equal(b.connected(), false);
+  // Playback and transport can be ready independently of the send gate.
+  assert.equal(b.connected(), true);
+  assert.equal(group.startSending(), false);
   assert.equal(state.clones.length, 2);
   assert.ok([...originals, ...state.clones].every(track => !track.enabled));
   b.mute(false);
@@ -104,6 +107,7 @@ test("one capture, one preview, two independent senders, no frames before both l
   b.camera(false);
   await a.answer(av);
   assert.ok(a.connected() && b.connected());
+  assert.equal(group.startSending(), true);
   assert.equal(state.prompts, 1);
   assert.equal(state.options.audio.deviceId.exact, "input");
   assert.equal(state.options.video.deviceId.exact, "camera");
@@ -166,4 +170,57 @@ test("a malformed second offer retires already attached, disabled first-link clo
   await assert.rejects(b.answer(audio));
   assert.equal(state.failures, 1);
   assert.ok([...originals, ...state.clones].every(track => track.readyState === "ended" && !track.enabled));
+});
+
+for (const outcome of ["connected", "failed", "end"]) {
+  test(`a blocked second transport keeps both senders disabled through ${outcome}`, async t => {
+    const { group, a, b, state, originals } = setup(t);
+    const answers = Promise.all([a.answer(av), b.answer(av)]);
+    const blocked = state.peers[1];
+    blocked.connectionState = "connecting";
+    await answers; // signalling must finish independently of the blocked link
+    assert.equal(group.startSending(), false);
+    a.mute(false);
+    b.camera(true);
+    assert.equal(state.clones.length, 4);
+    assert.ok(state.clones.every(track => !track.enabled));
+    if (outcome === "end") group.close();
+    else {
+      blocked.connectionState = outcome;
+      blocked.onconnectionstatechange();
+      if (outcome === "connected") {
+        // Even both connected transports still need session acknowledgement.
+        assert.ok(state.clones.every(track => !track.enabled));
+        assert.equal(group.startSending(), true);
+        assert.ok(state.clones.every(track => track.enabled));
+        blocked.connectionState = "disconnected";
+        blocked.onconnectionstatechange();
+      }
+    }
+    assert.equal(state.failures, outcome === "end" ? 0 : 1);
+    assert.ok([...state.clones, ...originals].every(t => !t.enabled && t.readyState === "ended"));
+  });
+}
+
+test("a rejected group capture reports just the scoped, redacted device notice", async t => {
+  const { group, state, requested } = setup(t, true, true);
+  const denied = Promise.withResolvers();
+  state.permission = denied.promise;
+  const messages = [];
+  const session = new NativeGroupSession({
+    server: 1, channel: "1", expectedContext: "01".repeat(32), attempt: "02".repeat(16),
+    peer: "03".repeat(32), admission: "04".repeat(32), otherPeer: "05".repeat(32),
+    otherAdmission: "06".repeat(32), video: true,
+  }, {
+    current: () => true, now: () => 100, rtc: () => group,
+    request: async () => ({ phase: "answer", sdp: av }),
+    ended: message => messages.push(message), state: () => {},
+  });
+  await session.tick();
+  await requested;
+  denied.reject(new Error("private device identifier"));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(messages, ["Video setup failed. Check camera and microphone access and your connection."]);
+  assert.equal(state.prompts, 1);
+  assert.ok(state.peers.every(peer => peer.connectionState === "closed"));
 });

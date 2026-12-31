@@ -19,7 +19,8 @@ function unavailable(): never { throw new Error("Group call unavailable"); }
 
 /** No device or network effects until offer/answer. One permission request
  * supplies both links. No microphone or camera frames go out until both
- * sides have negotiated the expected media and attached disabled clones. */
+ * native sessions have acknowledged signalling and both transports and
+ * players are simultaneously live. */
 export function createGroupRtc(video?: GroupVideo,
     devices?: Readonly<{ mic: string; output: string; camera?: string }>) {
   const selected = { mic: devices?.mic ?? "", output: devices?.output ?? "", camera: devices?.camera ?? "" };
@@ -32,6 +33,7 @@ export function createGroupRtc(video?: GroupVideo,
   const owned = new Set<MediaStreamTrack>();
   let devicesReady: Promise<MediaStreamTrack[]> | undefined;
   let closed = false;
+  let sending = false;
 
   function current() {
     if (closed) return false;
@@ -99,13 +101,22 @@ export function createGroupRtc(video?: GroupVideo,
   function ready(index: EdgeIndex, enable: () => void) {
     const edge = edges.get(index);
     if (!edge || edge.enable || !current()) return unavailable();
+    // Attachment precedes answer submission. Register the disabled clones
+    // here and let the session release them only after both native replies.
     edge.enable = enable;
-    const first = edges.get(0)?.enable, second = edges.get(1)?.enable;
-    if (!first || !second) return;
-    // Both callbacks are synchronous. Each rechecks currentness and
-    // applies its latest mute and camera gates before enabling its clones.
-    first();
-    second();
+  }
+
+  function startSending(): boolean {
+    const first = edges.get(0), second = edges.get(1);
+    if (!current() || !first?.enable || !second?.enable ||
+        !first.rtc.connected() || !second.rtc.connected()) return false;
+    if (!sending) {
+      // No awaits between the live checks and applying the latest user gates.
+      first.enable();
+      second.enable();
+      sending = true;
+    }
+    return true;
   }
 
   function edge(index: EdgeIndex, failed: () => void, fresh: () => boolean): NativeVoiceRtc {
@@ -116,5 +127,5 @@ export function createGroupRtc(video?: GroupVideo,
     edges.set(index, { rtc, failed, fresh });
     return rtc;
   }
-  return { edge, close };
+  return { edge, startSending, close };
 }
