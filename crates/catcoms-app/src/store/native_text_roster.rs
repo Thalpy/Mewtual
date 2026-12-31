@@ -28,8 +28,8 @@ impl NativeTextRosterMember {
 }
 
 pub struct NativeTextRoster {
-    // Only selected prefixes carry call comparison data. Genesis-only and
-    // pending-removal display rows cannot form a pair.
+    // Only selected prefixes carry call comparison data. Genesis-only rows
+    // and any roster read during an unfinished Remove cannot form a pair.
     selection: Option<voice::Selection>,
     members: Vec<NativeTextRosterMember>,
     review_removals: Vec<NativeTextReviewRemoval>,
@@ -95,6 +95,19 @@ impl NativeTextRoster {
 
     pub(super) fn with_founder_removal(mut self) -> Self {
         self.can_remove = true;
+        self
+    }
+
+    /// Withhold voice pairs while a live founder has an unfinished Remove.
+    ///
+    /// Until the new Head is selected, the previous prefix still lists the
+    /// departing member, and that member derives an equal pair from the same
+    /// old tip. Comparing the two sides therefore cannot catch it. The rows
+    /// stay visible so the founder can see the group and retry the Remove.
+    pub(super) fn withholding_voice(mut self, removal_unfinished: bool) -> Self {
+        if removal_unfinished {
+            self.selection = None;
+        }
         self
     }
 

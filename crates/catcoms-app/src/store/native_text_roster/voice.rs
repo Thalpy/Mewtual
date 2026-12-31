@@ -18,6 +18,9 @@ pub(super) struct Selection {
 /// The exact endpoints at one selected head, in increasing DeviceId order.
 /// An ordinary append can change the head without changing the epoch. Require
 /// a fresh observation after either changes, including a same-height fork.
+///
+/// The pair does not name a room: two channels of one group give equal pairs.
+/// A caller must bind the channel itself before using a pair for a call.
 #[derive(PartialEq, Eq)]
 pub struct NativeVoicePair {
     selection: Selection,
@@ -32,8 +35,10 @@ impl NativeVoicePair {
         (s.profile, s.header, s.epoch)
     }
 
-    /// Endpoint zero is the sole offer initiator. Admissions distinguish
-    /// separate tenures of a returning signer.
+    /// Endpoint zero is the sole offer initiator, matching the lower-device
+    /// rule the existing voice confirmation and `call-identity.ts` use. The
+    /// order is the same on both sides, so it does not say which endpoint is
+    /// local. Admissions distinguish separate tenures of a returning signer.
     pub fn endpoints(&self) -> &[(DeviceId, OwnerBodyId); 2] {
         &self.endpoints
     }

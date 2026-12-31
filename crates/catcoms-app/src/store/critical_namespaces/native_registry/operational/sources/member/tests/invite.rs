@@ -3633,6 +3633,24 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .members()
                     .iter()
                     .any(|member| member.admission == target && !member.founder && !member.you));
+                // Voice pairs carry the real selected tip and epoch, not merely
+                // some value on which both sides happen to agree.
+                let survivor = OwnerBodyId::from_bytes(*own_add.as_bytes());
+                let device = |admission| {
+                    roster
+                        .members()
+                        .iter()
+                        .find(|member| member.admission == admission)
+                        .unwrap()
+                        .device_id()
+                };
+                let (target_device, survivor_device) = (device(target), device(survivor));
+                let founder_device = device(old_founder);
+                for (peer, admission) in [(target_device, target), (survivor_device, survivor)] {
+                    let pair = roster.voice_pair(peer, admission).unwrap();
+                    let (_, header, epoch) = pair.selection();
+                    assert_eq!((header, epoch), (third_head, third_epoch));
+                }
                 drop(roster);
                 assert!(capture()
                     .remove_governed_admission(old_founder, &fresh)
@@ -3654,6 +3672,13 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert_eq!(result, Err(V2MemberSaveRefusal::Busy));
                     assert_eq!(std::fs::read(&head).unwrap(), head_bytes);
                     assert_eq!(session_id(&std::fs::File::open(&head).unwrap()).unwrap(), head_file);
+                    // The old Head still lists the departing member, so the rows
+                    // remain, but no call may form until the Remove finishes.
+                    let unfinished = capture().governed_roster(&fresh).unwrap();
+                    assert_eq!(unfinished.members().len(), 3);
+                    assert!(unfinished.voice_pair(target_device, target).is_none());
+                    assert!(unfinished.voice_pair(survivor_device, survivor).is_none());
+                    drop(unfinished);
                     let entry = std::fs::read_dir(head.parent().unwrap())
                         .unwrap()
                         .map(|item| item.unwrap().path())
@@ -3727,6 +3752,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     .members()
                     .iter()
                     .all(|member| member.admission != target));
+                assert!(roster.voice_pair(target_device, target).is_none());
+                let surviving_pair = roster.voice_pair(survivor_device, survivor).unwrap();
+                let selected = surviving_pair.selection();
+                assert_eq!((selected.1, selected.2), (removed_head, removed_epoch));
                 drop(roster);
                 assert_eq!(
                     capture().remove_governed_admission(target, &fresh),
@@ -3879,6 +3908,12 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 assert!(survivor_roster.members().iter().any(|member| member.you
                     && member.admission.as_bytes() == own_add.as_bytes()
                     && !member.founder));
+                // The joined side reaches the same pair from its own new tip.
+                assert!(survivor_roster.voice_pair(target_device, target).is_none());
+                assert_eq!(
+                    survivor_roster.voice_pair(founder_device, old_founder),
+                    Some(surviving_pair)
+                );
                 drop(survivor_roster);
                 assert!(third_row()
                     .governed_roster(&third_selection, &fresh)

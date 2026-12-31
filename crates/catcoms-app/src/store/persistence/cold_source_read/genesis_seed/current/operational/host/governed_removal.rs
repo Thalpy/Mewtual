@@ -31,7 +31,8 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
             caller: negative,
         } = request;
         // The exclusive runtime loan covers both the selected roster check and
-        // the document mutation. An in-progress removal supplies no roster.
+        // the document mutation. Until an unfinished Remove selects its new
+        // Head, this is still the previously selected roster.
         let roster = self.governed_roster_native(layout, keys, negative)?;
         let me = roster
             .members()
@@ -122,7 +123,8 @@ impl<T: catcoms_rt::MeshTransport, R: catcoms_rt::CryptoRngCore> PreparedV2TextH
                     own,
                     &member.retired_history,
                 )?
-                .with_founder_removal();
+                .with_founder_removal()
+                .withholding_voice(self.governed_removal.is_some());
                 require()?;
                 Ok(roster)
             });

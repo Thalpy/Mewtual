@@ -1372,6 +1372,15 @@ the same `server` and `expectedContext`. A current founder command is
 required on every retry. The selected roster returns `pendingRemoval`
 as null. A completed retry returns JSON null.
 
+`NativeTextRoster::voice_pair(peer, admission)` returns comparison data for
+one possible two-person call: the signed profile, governing tip, epoch and
+both device admissions, ordered by device ID. Both members can derive an
+equal pair from their own selected roster. It returns nothing for a mismatched
+or ambiguous admission, a group with only its genesis row, or a founder whose
+Remove is unfinished, whether the founder is live or reopened. The pair does
+not name a channel and grants no signalling, dialling or media access. No
+production caller uses it yet, and native calls remain disabled.
+
 Cold startup can complete a Remove from the original signed Archive and
 Head Stage in a covered private recovery copy. It checks both outputs
 against the retained journal and membership before restoring the founder
