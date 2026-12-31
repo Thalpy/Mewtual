@@ -323,8 +323,8 @@ jobs:
         run: >-
           node --experimental-strip-types --import ./scripts/test-dom.mjs
           --import ./scripts/test-svelte.mjs --test
-          src/native-text-history.test.ts src/native-text-app.test.ts src/native-saved-chat.test.ts
-          src/native-text-driver.test.ts src/native-text-intents.test.ts src/native-text-session.test.ts
+          src/native-text-history.test.ts src/native-text-app.test.ts src/native-text-flow.test.ts
+          src/native-saved-chat.test.ts src/native-text-driver.test.ts src/native-text-intents.test.ts src/native-text-session.test.ts
           src/native-text-audit-component.test.ts src/native-text-founder-route.test.ts
           src/visual-native-text-fixture.test.ts
           src/tauri-command-security.test.ts src/studio-exit-routes.test.ts

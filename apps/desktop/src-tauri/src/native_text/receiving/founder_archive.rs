@@ -171,6 +171,7 @@ pub(super) struct Recovery {
     // The single inventory task above owns its Peer until it returns.
     requesting: Option<catcoms_rt::PeerId>,
     lost_during_sweep: LostDuringSweep,
+    unnamed_loss: UnnamedLoss,
     due: u64,
 }
 
@@ -179,7 +180,10 @@ impl Recovery {
     /// repeated hints behind the ordinary retry delay and retain active pages.
     /// A holder whose sweep is running keeps the hint until that sweep ends.
     pub(super) fn note_loss(&mut self, publisher: Option<catcoms_rt::PeerId>, now: u64) {
-        let Some(publisher) = publisher else { return };
+        let Some(publisher) = publisher else {
+            self.unnamed_loss.note();
+            return;
+        };
         let is_publisher = |peer: &Peer| peer.holder.peer() == publisher;
         let mut sweeping = self.requesting == Some(publisher)
             || self.reply.as_ref().is_some_and(|r| is_publisher(&r.peer))
@@ -194,6 +198,24 @@ impl Recovery {
         }
         if sweeping {
             self.lost_during_sweep.note(publisher);
+        }
+    }
+
+    /// Treat a loss without a publisher as a loss from every current holder,
+    /// at the same retry delay. At most one such round runs per interval.
+    fn answer_unnamed_loss(&mut self, now: u64) {
+        if !self.unnamed_loss.take_due(now) {
+            return;
+        }
+        let holders: Vec<_> = self
+            .requesting
+            .into_iter()
+            .chain(self.reply.iter().map(|reply| reply.peer.holder.peer()))
+            .chain(self.active.iter().map(|page| page.peer.holder.peer()))
+            .chain(self.peers.iter().map(|peer| peer.holder.peer()))
+            .collect();
+        for holder in holders {
+            self.note_loss(Some(holder), now);
         }
     }
 
@@ -220,6 +242,7 @@ impl Recovery {
         source: &Arc<Source>,
         receiver: FounderReceiver,
     ) -> Option<FounderReceiver> {
+        self.answer_unnamed_loss(SystemClock.monotonic_ms());
         let receiver = self.advance(app, state, source, receiver).await?;
         self.due = SystemClock.monotonic_ms().saturating_add(TURN_MS);
         Some(receiver)
@@ -696,6 +719,16 @@ fn a_frame_lost_during_a_sweep_brings_its_holder_back_without_backoff() {
     // One hint buys one early sweep. The ordinary backoff then resumes.
     let lost = recovery.lost_during_sweep.take(holder);
     assert_eq!(next_quiet_delay(MAX_QUIET_MS, lost), MAX_QUIET_MS);
+
+    // The unnamed loss above may have come from this holder too.
+    recovery.answer_unnamed_loss(0);
+    assert!(recovery.lost_during_sweep.take(holder));
+    // Another one is answered as well, but only after the interval.
+    recovery.note_loss(None, 1);
+    recovery.answer_unnamed_loss(UNNAMED_LOSS_INTERVAL_MS - 1);
+    assert!(!recovery.lost_during_sweep.take(holder));
+    recovery.answer_unnamed_loss(UNNAMED_LOSS_INTERVAL_MS);
+    assert!(recovery.lost_during_sweep.take(holder));
 }
 
 #[cfg(test)]

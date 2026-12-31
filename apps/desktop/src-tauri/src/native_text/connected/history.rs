@@ -263,13 +263,22 @@ pub(super) const LOSS_HINT_QUEUE_BYTES: usize =
 #[derive(Default)]
 pub(super) struct HistoryLossHints {
     pending: VecDeque<HistoryLossHint>,
+    unnamed: receiving::UnnamedLoss,
 }
 
 impl HistoryLossHints {
+    pub(super) fn observe_unnamed(&mut self) {
+        self.unnamed.note();
+    }
+
     pub(super) fn observe(&mut self, publisher: PeerId, now: u64) {
-        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS
-            || self.pending.iter().any(|(peer, _)| *peer == publisher)
-        {
+        if self.pending.iter().any(|(peer, _)| *peer == publisher) {
+            return;
+        }
+        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS {
+            // Invented publishers can fill this queue before the worker drops
+            // them. Count the loss instead of forgetting it.
+            self.unnamed.note();
             return;
         }
         // One fixed allocation follows the original paid worker. Repeats
@@ -278,6 +287,29 @@ impl HistoryLossHints {
             self.pending = VecDeque::with_capacity(MAX_NATIVE_HISTORY_PEERS);
         }
         self.pending.push_back((publisher, now));
+    }
+
+    /// Make room in a full queue and answer an unnamed loss. The current
+    /// contacts' own-outbox sweeps then start within the ordinary retry delay.
+    /// This changes only when they run, not which contacts may be asked.
+    ///
+    /// A publisher that is not a contact yet normally keeps its hint for a
+    /// while, since its approval may be on the way. In a full queue it would
+    /// instead keep out a contact that is already approved.
+    fn relieve(&mut self, peers: &mut VecDeque<PeerSweep>, now: u64, candidates: &[PeerId]) {
+        if self.pending.len() == MAX_NATIVE_HISTORY_PEERS {
+            self.pending.retain(|(peer, _)| candidates.contains(peer));
+        }
+        if !self.unnamed.take_due(now) {
+            return;
+        }
+        let soon = now.saturating_add(RETRY_MS);
+        for sweep in peers.iter_mut() {
+            // A sweep that holds a page is already running on its own pacing.
+            if !sweep.archive && sweep.page.is_none() {
+                sweep.due = sweep.due.min(soon);
+            }
+        }
     }
 
     fn schedule<T>(
@@ -985,6 +1017,9 @@ pub(super) async fn recover<R: tauri::Runtime>(
             {
                 peers.push_back(PeerSweep::new(peer, archive));
             }
+        }
+        if let Ok(mut hints) = source.history_loss.lock() {
+            hints.relieve(&mut peers, now, &hint_candidates);
         }
         let can_open_page = peers.iter().filter(|sweep| sweep.page.is_some()).count()
             + usize::from(exact_peer.is_some())
@@ -2993,6 +3028,50 @@ mod tests {
         assert_eq!(hints.pending.len(), MAX_NATIVE_HISTORY_PEERS);
         assert_eq!(hints.pending.front().copied(), first);
         assert_eq!(hints.pending.back().copied(), last);
+    }
+
+    /// Anyone who can publish on the topic can sign with fresh keys. That must
+    /// not switch off recovery for the members the row really knows.
+    #[test]
+    fn invented_publishers_cannot_hide_a_real_members_loss() {
+        let real = PeerId::from_u64(5_000);
+        let candidates = [real];
+        let mut peers = VecDeque::from([PeerSweep::new(real, false), PeerSweep::new(real, true)]);
+        for sweep in &mut peers {
+            sweep.due = RESCAN_MS;
+        }
+        let mut hints = HistoryLossHints::default();
+        for seed in 1..=MAX_NATIVE_HISTORY_PEERS as u64 {
+            hints.observe(PeerId::from_u64(seed), 0);
+        }
+        hints.observe(real, 0);
+        hints.relieve(&mut peers, 0, &candidates);
+        // The own outbox comes forward. The archive list keeps its own pace.
+        assert_eq!((peers[0].due, peers[1].due), (RETRY_MS, RESCAN_MS));
+        // The invented keys are gone, so the next loss has its own hint.
+        assert!(hints.pending.is_empty());
+        hints.observe(real, 1);
+        assert_eq!(hints.pending.front(), Some(&(real, 1)));
+
+        // A lasting flood cannot ask for sweeps faster than one per interval,
+        // and a loss inside that interval is still answered afterwards.
+        peers[0].due = 90_000;
+        hints.observe_unnamed();
+        hints.relieve(&mut peers, RESCAN_MS - 1, &candidates);
+        assert_eq!(peers[0].due, 90_000);
+        hints.relieve(&mut peers, RESCAN_MS, &candidates);
+        assert_eq!(peers[0].due, RESCAN_MS + RETRY_MS);
+
+        // A queue full of real contacts keeps every one of them.
+        let known: Vec<_> = (1..=MAX_NATIVE_HISTORY_PEERS as u64)
+            .map(PeerId::from_u64)
+            .collect();
+        let mut hints = HistoryLossHints::default();
+        for peer in &known {
+            hints.observe(*peer, 0);
+        }
+        hints.relieve(&mut peers, 0, &known);
+        assert_eq!(hints.pending.len(), known.len());
     }
 
     #[test]

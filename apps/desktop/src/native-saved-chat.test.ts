@@ -436,6 +436,125 @@ test("a message that never settles stops being reread", async t => {
   } finally { await unmount(app); }
 });
 
+test("scrolling a pending message out and back does not renew its rereads", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const globals = globalThis as { IntersectionObserver?: unknown };
+  const previous = globals.IntersectionObserver;
+  type Report = (entries: { isIntersecting: boolean }[]) => void;
+  const observers = new Set<Report>();
+  globals.IntersectionObserver = class {
+    #report: Report;
+    constructor(report: Report) { this.#report = report; }
+    observe() { observers.add(this.#report); }
+    disconnect() { observers.delete(this.#report); }
+  };
+  const action = "1c".repeat(32);
+  let calls = 0;
+  const app = mount(NativeSavedChat, { target: document.createElement("div"), props: {
+    rows: [ownRow(action, "pending")],
+    own: { [action]: { scanning: false, item: { revision: action, text: "Waiting", status: "pending" } } },
+    readOwn() { calls++; }, loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  const onScreen = (isIntersecting: boolean) => { for (const report of [...observers]) report([{ isIntersecting }]); flushSync(); };
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await settleTimers(); };
+  try {
+    flushSync();
+    for (let round = 0; round < 45; round++) {
+      onScreen(true);
+      await pass(61_000); // the slow poll falls due
+      await pass(200); // and the serial scheduler reads the row
+      onScreen(false);
+      await pass(200);
+    }
+    assert.equal(calls, 30);
+  } finally { globals.IntersectionObserver = previous; await unmount(app); }
+});
+
+test("one line says that older messages are loading until the scan ends, and keeps the reader's focus", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  document.body.append(target);
+  const page = (n: number, more = true) => ({ items: [], note: null, loading: false, more, after: String(n), reviewedAfter: null, limit: 128 });
+  // A wider window is not known to be too small again until the scan fills it.
+  const view = writable({ earlier: true, archive: page(1) });
+  const state = fromStore(view);
+  let answer: (() => void) | undefined, earlierReads = 0;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], received: [{ action: "1d".repeat(32), text: "Newest", certainty: "proven" }],
+    get archive() { return state.current.archive; }, get earlier() { return state.current.earlier; },
+    readArchive() {
+      view.update(now => ({ ...now, archive: { ...now.archive, loading: true } }));
+      return new Promise<void>(resolve => { answer = resolve; });
+    },
+    readEarlier() { earlierReads++; },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await settleTimers(); };
+  try {
+    flushSync();
+    const button = target.querySelector<HTMLButtonElement>(".message-window-edge button")!;
+    button.focus();
+    const loading = (when: string) => {
+      assert.equal(target.querySelector(".message-window-edge button"), button, when);
+      assert.equal(button.textContent, "Loading older messages", when);
+      assert.equal(button.getAttribute("aria-disabled"), "true", when);
+      assert.equal(document.activeElement, button, when);
+    };
+    loading("before the first page");
+    for (let n = 2; n < 6; n++) {
+      answer = undefined;
+      await pass(160);
+      assert.ok(answer, `page ${n} is being read`);
+      loading(`during page ${n}`);
+      button.click();
+      flushSync();
+      view.set({ earlier: false, archive: page(n) });
+      answer();
+      await settleTimers();
+      loading(`after page ${n}`);
+    }
+    assert.equal(earlierReads, 0, "a press during the scan asks for nothing");
+    view.set({ earlier: true, archive: page(6, false) });
+    await settleTimers();
+    assert.equal(target.querySelector(".message-window-edge button"), button);
+    assert.equal(button.textContent, "Earlier messages");
+    assert.equal(button.getAttribute("aria-disabled"), "false");
+    assert.equal(document.activeElement, button);
+    button.click();
+    flushSync();
+    await pass(16);
+    assert.equal(earlierReads, 1);
+  } finally { await unmount(app); target.remove(); }
+});
+
+test("a scan that keeps failing gives the earlier messages button back", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  let reads = 0, earlierReads = 0;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], received: [{ action: "1e".repeat(32), text: "Newest", certainty: "proven" }],
+    archive: { items: [], note: null, loading: false, more: true, retry: true, after: "1", reviewedAfter: null },
+    earlier: true, readArchive() { reads++; }, readEarlier() { earlierReads++; },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const label = () => target.querySelector(".message-window-edge button")?.textContent;
+  const pass = async (ms: number) => { t.mock.timers.tick(ms); await settleTimers(); };
+  try {
+    flushSync();
+    assert.equal(label(), "Loading older messages");
+    for (const delay of [160, 800, 3200]) await pass(delay);
+    assert.equal(reads, 3);
+    assert.equal(label(), "Earlier messages");
+    target.querySelector<HTMLButtonElement>(".message-window-edge button")!.click();
+    flushSync();
+    await pass(16);
+    assert.equal(earlierReads, 1, "the reader can ask again");
+  } finally { await unmount(app); }
+});
+
 test("the native reply control selects and clears the displayed action", async () => {
   const target = document.createElement("div");
   document.body.append(target);

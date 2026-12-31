@@ -571,37 +571,65 @@ impl MemberOutboxMount {
     /// `with_existing_outbox` still refuses a `Running` save and first recovers an owner whose
     /// last write is uncertain. Membership changes need the stricter
     /// [`Self::require_quiescent_for_add`]: they move the governing prefix, not just the head.
+    ///
+    /// `batch` is the only record that transport accepted the message, so a momentary refusal
+    /// must not destroy it. On return the slot still holds it only when nothing was written AND
+    /// a later try can pass: an occupied cell, a running save or a missing payment. Success and
+    /// every other refusal leave the slot empty. The batch is moved out before the first write,
+    /// so it can never reach a second save, not even when that write's outcome is uncertain.
     pub(in crate::store) fn checkpoint_publication_debt(
         &self,
         store: &ServerStore,
         context: MemberOutboxContextData,
         key: &[u8; 32],
-        batch: MemberDebtBatch,
+        batch: &mut Option<MemberDebtBatch>,
         rng: &mut dyn CryptoRngCore,
         is_current: impl Fn() -> bool,
     ) -> Result<MemberCheckpointSaved, MemberOutboxError> {
-        if !is_current() {
-            return Err(MemberOutboxRefusal::Stale.into());
-        }
-        let payment = self
-            .pay(MEMBER_OUTBOX_CHECKPOINT_FEE)
-            .map_err(|_| MemberOutboxRefusal::Payment)?;
-        self.with_existing_outbox(store, context, key, rng, |state, rng| {
-            let prepared = state
-                .owner
-                .as_ref()
-                .ok_or(MemberOutboxRefusal::Incomplete)?
-                .prepare_checkpoint(key, batch, rng, payment)
-                .map_err(|returned| returned.error)?;
-            if !is_current() {
+        let result = (|| -> Result<MemberCheckpointSaved, MemberOutboxError> {
+            if batch.is_none() || !is_current() {
                 return Err(MemberOutboxRefusal::Stale.into());
             }
-            let owner = state.owner.take().ok_or(MemberOutboxRefusal::Incomplete)?;
-            let run = prepared.run(owner, store._session.retain_for_physical_work());
-            state.owner = Some(run.owner);
-            run.outcome
-        })?
-        .ok_or_else(|| MemberOutboxRefusal::Incomplete.into())
+            let payment = self
+                .pay(MEMBER_OUTBOX_CHECKPOINT_FEE)
+                .map_err(|_| MemberOutboxRefusal::Payment)?;
+            self.with_existing_outbox(store, context, key, rng, |state, rng| {
+                let owner = state
+                    .owner
+                    .as_ref()
+                    .ok_or(MemberOutboxRefusal::Incomplete)?;
+                let debt = batch.take().ok_or(MemberOutboxRefusal::Stale)?;
+                let prepared = match owner.prepare_checkpoint(key, debt, rng, payment) {
+                    Ok(prepared) => prepared,
+                    Err(returned) => {
+                        // Preparation writes nothing and hands the batch back unchanged.
+                        let returned = *returned;
+                        *batch = Some(returned.batch);
+                        return Err(returned.error);
+                    }
+                };
+                if !is_current() {
+                    return Err(MemberOutboxRefusal::Stale.into());
+                }
+                let owner = state.owner.take().ok_or(MemberOutboxRefusal::Incomplete)?;
+                let run = prepared.run(owner, store._session.retain_for_physical_work());
+                state.owner = Some(run.owner);
+                run.outcome
+            })?
+            .ok_or_else(|| MemberOutboxRefusal::Incomplete.into())
+        })();
+        let momentary = matches!(
+            &result,
+            Err(MemberOutboxError::Refused(
+                MemberOutboxRefusal::Busy
+                    | MemberOutboxRefusal::NeedsRecovery
+                    | MemberOutboxRefusal::Payment
+            ))
+        );
+        if !momentary {
+            drop(batch.take());
+        }
+        result
     }
 
     /// Use under the original row's exclusive runtime after checking that

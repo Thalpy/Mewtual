@@ -31,6 +31,39 @@ const ROW_RETRY_DELAY: Duration = Duration::from_millis(25);
 const ROW_CAPTURE_ATTEMPTS: usize = 8;
 const FRAME_RETRY_MS: u64 = 2_000;
 const FOUNDER_ARCHIVE_RECONCILE_MS: u64 = 1_000;
+// One ordinary rescan interval, so answering unnamed losses can at most double
+// how often a contact is asked.
+const UNNAMED_LOSS_INTERVAL_MS: u64 = 30_000;
+
+/// Lost gossip that names no usable publisher.
+///
+/// The publisher in a loss hint is only a gossip signing key. Anyone who can
+/// publish on the topic can sign with many fresh keys and fill the bounded
+/// queues, so a real member's loss can arrive without a name. The answer is an
+/// earlier ordinary sweep of every approved contact. It is limited to one per
+/// interval, because the same flood could otherwise ask for sweeps without end.
+#[derive(Default)]
+pub(super) struct UnnamedLoss {
+    pending: bool,
+    next: u64,
+}
+
+impl UnnamedLoss {
+    pub(super) fn note(&mut self) {
+        self.pending = true;
+    }
+
+    /// Whether the ordinary sweeps should come forward now. A loss noted too
+    /// soon after the last answer stays pending and is answered later.
+    pub(super) fn take_due(&mut self, now: u64) -> bool {
+        if !self.pending || now < self.next {
+            return false;
+        }
+        self.pending = false;
+        self.next = now.saturating_add(UNNAMED_LOSS_INTERVAL_MS);
+        true
+    }
+}
 
 type FounderPreparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
 type FounderReceiver = NativeTextFounderMemberReceiver<OsCryptoRng>;
@@ -720,8 +753,9 @@ async fn run_attachment<R: tauri::Runtime>(
             let frame = match event {
                 NativeChatMemberGossipEvent::Frame(frame) => frame,
                 NativeChatMemberGossipEvent::RecoveryNeeded(publisher) => {
-                    if let Some(peer) = publisher {
-                        source.note_history_loss(peer);
+                    match publisher {
+                        Some(peer) => source.note_history_loss(peer),
+                        None => source.note_unnamed_history_loss(),
                     }
                     continue;
                 }
@@ -1212,13 +1246,17 @@ async fn apply_to_current_ledger(
     original: Arc<NativeTextJoinedReceivedOriginal>,
     may_rotate: bool,
 ) -> Option<JoinedApply> {
-    with_row(state, source, move |selected, row, local, scope| {
+    // Only a busy capture is retried here. An occupied archive has its own
+    // status, which `finish_apply` waits out.
+    with_row_while_busy(state, source, move |selected, row, local, scope| {
         let mut slot = local.received.lock().ok()?;
         apply_original(
             &selected, &row, &mut slot, &original, local, &scope, may_rotate,
         )
+        .map(Ok)
     })
-    .await
+    .await?
+    .ok()
 }
 
 fn apply_original(
@@ -1303,18 +1341,19 @@ fn apply_original(
 }
 
 /// Take the row and capture it, waiting out short contention with bounded
-/// tries. Each one queues again, so a user's own command can go first. Only a
-/// retired row stops early, since another try could never succeed.
+/// tries. Each one queues again, so a user's own command can go first. `None`
+/// means the row retired, so another try could never succeed. Running out of
+/// tries is `Busy`, which a caller with a longer wait may try again.
 async fn capture_while_busy<T, F: Future<Output = Result<T, JoinedCaptureRefusal>>>(
     clock: &impl Clock,
     work: &server_table::NativeMemberWork,
     mut scope: RequestCancellation,
     mut capture: impl FnMut() -> F,
-) -> Option<(tokio::sync::OwnedMutexGuard<()>, T)> {
+) -> Option<Result<(tokio::sync::OwnedMutexGuard<()>, T), V2MemberSaveRefusal>> {
     for attempt in 0..ROW_CAPTURE_ATTEMPTS {
         let permit = work.foreground(scope.clone()).await?;
         match capture().await {
-            Ok(captured) => return Some((permit, captured)),
+            Ok(captured) => return Some(Ok((permit, captured))),
             Err(JoinedCaptureRefusal::Stale) => return None,
             Err(JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy) => drop(permit),
         }
@@ -1327,7 +1366,7 @@ async fn capture_while_busy<T, F: Future<Output = Result<T, JoinedCaptureRefusal
             _ = clock.sleep(ROW_RETRY_DELAY) => {}
         }
     }
-    None
+    Some(Err(V2MemberSaveRefusal::Busy))
 }
 
 /// Repeat one row operation while only local contention refuses it. The
@@ -1366,11 +1405,16 @@ async fn with_row_while_busy<T: Send + 'static>(
         + 'static,
 ) -> Option<Result<T, V2MemberSaveRefusal>> {
     retry_while_busy(&SystemClock, source.negative(), move || {
-        with_row(state, source, perform.clone())
+        let attempt = attempt_row(state, source, perform.clone());
+        // A row that stayed busy and an operation that found contention both
+        // use the same wait.
+        async move { Some(attempt.await?.and_then(std::convert::identity)) }
     })
     .await
 }
 
+/// Run one operation on the captured row, for callers that do not need to know
+/// why it could not run.
 async fn with_row<T: Send + 'static>(
     state: &AppState,
     source: &Arc<Source>,
@@ -1383,22 +1427,41 @@ async fn with_row<T: Send + 'static>(
         + Send
         + 'static,
 ) -> Option<T> {
+    attempt_row(state, source, perform).await?.ok()
+}
+
+/// `Busy` means the row was never captured, so `perform` did not run.
+async fn attempt_row<T: Send + 'static>(
+    state: &AppState,
+    source: &Arc<Source>,
+    perform: impl FnOnce(
+            NativeTextJoinedSelectionPreparation<OsCryptoRng>,
+            NativeTextJoinedRowSelection,
+            &server_table::NativeMemberWork,
+            RequestCancellation,
+        ) -> Option<T>
+        + Send
+        + 'static,
+) -> Option<Result<T, V2MemberSaveRefusal>> {
     let local = source.member_work().clone();
     let scope = source.negative();
     // Dropping a frame here costs far more than a short wait. Its message
     // would stay hidden until the next history sweep.
     let current: &Source = source;
-    let (guard, (original, selected)) =
-        capture_while_busy(&SystemClock, &local, scope.clone(), move || async move {
-            let (original, selected) = current.try_capture_joined(state).await?;
-            // The capture can succeed while another reader holds the vault's
-            // metadata slot. Nothing may be read through that preparation.
-            if original.is_capture_busy_cached() {
-                return Err(JoinedCaptureRefusal::Busy);
-            }
-            Ok((original, selected))
-        })
-        .await?;
+    let captured = capture_while_busy(&SystemClock, &local, scope.clone(), move || async move {
+        let (original, selected) = current.try_capture_joined(state).await?;
+        // The capture can succeed while another reader holds the vault's
+        // metadata slot. Nothing may be read through that preparation.
+        if original.is_capture_busy_cached() {
+            return Err(JoinedCaptureRefusal::Busy);
+        }
+        Ok((original, selected))
+    })
+    .await?;
+    let (guard, (original, selected)) = match captured {
+        Ok(captured) => captured,
+        Err(refusal) => return Some(Err(refusal)),
+    };
     let source = source.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _payment = source;
@@ -1409,6 +1472,7 @@ async fn with_row<T: Send + 'static>(
     .await
     .ok()
     .flatten()
+    .map(Ok)
 }
 
 #[cfg(test)]
@@ -1629,6 +1693,7 @@ mod contention_tests {
         let (permit, captured) = poll_once(capture.as_mut())
             .await
             .flatten()
+            .and_then(Result::ok)
             .expect("the third try captured the row");
         assert_eq!(captured, "captured");
         assert!(work.try_background().is_none());
@@ -1669,7 +1734,11 @@ mod contention_tests {
                 assert!(poll_once(exhausted.as_mut()).await.is_none());
                 clock.advance_ms(25);
             }
-            assert!(matches!(poll_once(exhausted.as_mut()).await, Some(None)));
+            // Still busy is not the same as retired. A caller may wait longer.
+            assert!(matches!(
+                poll_once(exhausted.as_mut()).await,
+                Some(Some(Err(V2MemberSaveRefusal::Busy)))
+            ));
         }
         assert_eq!(tries.replace(0), ROW_CAPTURE_ATTEMPTS);
 
@@ -1681,6 +1750,35 @@ mod contention_tests {
         assert!(matches!(poll_once(cancelled.as_mut()).await, Some(None)));
         assert_eq!(tries.get(), 1);
         assert!(work.try_background().is_some());
+    }
+
+    /// One round of captures lasts about 0.2 seconds. A row that stays busy
+    /// longer must still get the frame's full wait.
+    #[tokio::test]
+    async fn a_row_busy_past_one_round_of_captures_still_admits_the_frame() {
+        let (work, _owner, scope) = row();
+        let clock = ManualClock::new(0);
+        let tries = Cell::new(0);
+        let capture = || {
+            tries.set(tries.get() + 1);
+            ready(if tries.get() <= 2 * ROW_CAPTURE_ATTEMPTS {
+                Err(JoinedCaptureRefusal::Busy)
+            } else {
+                Ok("captured")
+            })
+        };
+        let admitted = retry_while_busy(&clock, scope.clone(), || {
+            capture_while_busy(&clock, &work, scope.clone(), capture)
+        });
+        tokio::pin!(admitted);
+        for _ in 0..2 * ROW_CAPTURE_ATTEMPTS {
+            assert!(poll_once(admitted.as_mut()).await.is_none());
+            clock.advance_ms(25);
+        }
+        assert!(matches!(
+            poll_once(admitted.as_mut()).await,
+            Some(Some(Ok((_, "captured"))))
+        ));
     }
 
     #[tokio::test]

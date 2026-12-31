@@ -62,7 +62,11 @@ names to this dialer. Resolver cleanup is outside the key-task drain guarantee.
 Network changes and verified Discovery can bring forward a saved-route
 check. Each loop coalesces notifications behind a three-second floor after
 its initial pass. Dial and consent checks remain in force. Gossip loss hints
-only reorder checks for independently eligible history peers. A stalled
+only reorder checks for independently eligible history peers. Their publisher
+is a gossip signing key, which anyone able to publish on the topic can invent.
+Filling the hint queues with such keys cannot hide a member's loss: it only
+brings the ordinary sweeps of current contacts forward, at most once every 30
+seconds. A stalled
 dependency can occupy one exchange and two queued paid originals per joined
 receiver. Overflow can delay display until an authorized holder is reachable.
 At the received archive limit, unconfirmed changes can still prevent

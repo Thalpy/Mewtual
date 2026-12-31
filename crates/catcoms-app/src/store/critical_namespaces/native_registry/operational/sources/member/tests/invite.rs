@@ -70,6 +70,17 @@ fn only_named(root: &std::path::Path, name: &str) -> std::path::PathBuf {
     paths.pop().unwrap()
 }
 
+/// Leave the outbox account one byte short of a checkpoint. Smaller reads of
+/// the same account can still be paid.
+#[cfg(windows)]
+fn spend_checkpoint_credit(
+    pool: &crate::store::CriticalCatalogReadPool,
+) -> crate::store::critical_namespaces::read_pool::CatalogReadReservation {
+    let short = crate::store::persistence::v2_member_outbox::MEMBER_OUTBOX_CHECKPOINT_FEE - 1;
+    pool.try_reserve(pool.capacity() - pool.charged_for_test() - short)
+        .unwrap()
+}
+
 #[test]
 fn native_runtime_invite_join_request_requires_the_actual_signed_journal() {
     run_native_governed_add_fixture(JoinCase::Staged);
@@ -2135,11 +2146,42 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 catcoms_replication::chat::GuardedProjection::Held { .. }
             ))
             .unwrap());
+        // The reply is already on the wire. Another user of the mounted row,
+        // or of the outbox account, must not cost the receipt, or the same
+        // reply is sent again.
+        let mut receipt = Some(receipt);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            assert_eq!(
+                inspect().hold_history_runtime_for_test(|row| {
+                    row.checkpoint_member_publication(&mut receipt, &fresh, &mut rng)
+                }),
+                Err(V2MemberSaveRefusal::Busy)
+            );
+            assert!(receipt.is_some());
+        }
+        #[cfg(windows)]
+        {
+            let pool = inspect().member_outbox_pool_for_test(&view);
+            let spent = spend_checkpoint_credit(&pool);
+            assert_eq!(
+                inspect().checkpoint_member_publication(&mut receipt, &fresh, &mut rng),
+                Err(V2MemberSaveRefusal::Busy)
+            );
+            assert!(receipt.is_some());
+            drop(spent);
+        }
         assert_eq!(
             inspect()
-                .checkpoint_member_publication(receipt, &fresh, &mut rng)
+                .checkpoint_member_publication(&mut receipt, &fresh, &mut rng)
                 .unwrap(),
             1
+        );
+        assert!(receipt.is_none(), "one receipt records one publication");
+        assert_eq!(
+            inspect().checkpoint_member_publication(&mut receipt, &fresh, &mut rng),
+            Err(V2MemberSaveRefusal::Stale),
+            "a spent receipt cannot drive a second checkpoint"
         );
         if successor == Some(MountedSuccessor::ReceiveCapacity) {
             use catcoms_replication::chat::GuardedProjection;
@@ -2238,7 +2280,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
                 assert_eq!(
                     inspect()
-                        .checkpoint_member_publication(completed, &fresh, &mut rng)
+                        .checkpoint_member_publication(&mut Some(completed), &fresh, &mut rng)
                         .unwrap(),
                     ordinal + 1,
                 );
@@ -2380,7 +2422,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap();
                 assert_eq!(
                     inspect()
-                        .checkpoint_member_publication(completed, &fresh, &mut rng)
+                        .checkpoint_member_publication(&mut Some(completed), &fresh, &mut rng)
                         .unwrap(),
                     ordinal + 1,
                 );
@@ -2576,7 +2618,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 };
                 assert_eq!(
                     inspect()
-                        .checkpoint_member_publication(receipt, &fresh, &mut rng)
+                        .checkpoint_member_publication(&mut Some(receipt), &fresh, &mut rng)
                         .unwrap(),
                     ordinal + 1
                 );
@@ -3623,7 +3665,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                                 .unwrap().is_some());
                             break;
                         }
-                        third_row().checkpoint_member_publication(receipt, &fresh, &mut third_rng)
+                        third_row().checkpoint_member_publication(&mut Some(receipt), &fresh, &mut third_rng)
                             .unwrap();
                     }).await.expect("the holder selects a post the founder did not receive");
                     selected.push(action);
@@ -5427,7 +5469,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                         match send.submit().await {
                             Ok(Some(receipt)) => {
                                 let next = recovered_row()
-                                    .checkpoint_member_publication(receipt, &fresh, &mut history_rng)
+                                    .checkpoint_member_publication(&mut Some(receipt), &fresh, &mut history_rng)
                                     .unwrap();
                                 if next == ordinal + 1 {
                                     break;
@@ -6707,7 +6749,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 if text == "Original joined message"
             )).unwrap());
             let front = recovered_row()
-                .checkpoint_member_publication(receipt, &live, &mut history_rng)
+                .checkpoint_member_publication(&mut Some(receipt), &live, &mut history_rng)
                 .unwrap();
             assert_eq!(front, ordinal + 1);
             assert_ne!(std::fs::read(&head_path).unwrap(), head);
@@ -6755,7 +6797,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             let original_head = std::fs::read(&head_path).unwrap();
             retire_publication.send_replace(true);
             assert_eq!(
-                recovered_row().checkpoint_member_publication(receipt, &live, &mut history_rng),
+                recovered_row().checkpoint_member_publication(&mut Some(receipt), &live, &mut history_rng),
                 Err(V2MemberSaveRefusal::Cancelled),
             );
             assert_eq!(std::fs::read(&head_path).unwrap(), original_head);
@@ -6764,7 +6806,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .unwrap().expect("the same Delete remains pending")
                 .submit().await.unwrap().unwrap();
             assert_eq!(
-                recovered_row().checkpoint_member_publication(receipt, &live, &mut history_rng).unwrap(),
+                recovered_row().checkpoint_member_publication(&mut Some(receipt), &live, &mut history_rng).unwrap(),
                 front + 1,
             );
             drop(deleted);
@@ -7092,7 +7134,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             );
             assert_eq!(
                 original
-                    .checkpoint_member_publication(receipt, &fresh, &mut founder_rng)
+                    .checkpoint_member_publication(&mut Some(receipt), &fresh, &mut founder_rng)
                     .unwrap(),
                 ordinal + 1
             );
@@ -7364,6 +7406,8 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         probe.subscribe(member_topic).await.unwrap();
         let expected = original.registration_data().0;
         let authorized = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        #[cfg(windows)]
+        let outbox_pool = original.member_outbox_pool_for_test();
         let (vault, sources, recovered_row, authentication) = original
             .into_recovered_native_sources(
                 (
@@ -7458,9 +7502,22 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .unwrap()
             .unwrap()
             .expect("the original actor acknowledged a fresh publication");
+        // A spent outbox account must leave the receipt for the next try.
+        let mut receipt = Some(receipt);
+        #[cfg(windows)]
+        {
+            let spent = spend_checkpoint_credit(&outbox_pool);
+            assert_eq!(
+                capture().checkpoint_founder_member_publication(&mut receipt, &fresh),
+                Err(V2MemberSaveRefusal::Busy)
+            );
+            assert!(receipt.is_some());
+            drop(spent);
+        }
         assert!(capture()
-            .checkpoint_founder_member_publication(&mut Some(receipt), &fresh)
+            .checkpoint_founder_member_publication(&mut receipt, &fresh)
             .is_ok());
+        assert!(receipt.is_none(), "one receipt records one publication");
         assert!(capture()
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()

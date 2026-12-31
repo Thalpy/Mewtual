@@ -7,7 +7,7 @@ catcoms_rt::redacted_debug! {
 
 use super::*;
 use crate::store::persistence::v2_member_outbox::{
-    member_outbox_key, MemberDebtBatch, MemberDebtClass,
+    member_outbox_key, MemberDebtBatch, MemberDebtClass, MemberOutboxError,
 };
 use catcoms_rt::{PublishOnceError, PublishSubmission};
 use catcoms_sync::owner_v2::{
@@ -65,6 +65,30 @@ pub struct NativeTextJoinedMemberPublicationReceipt {
     _invocation: watch::Sender<bool>,
 }
 
+impl NativeTextJoinedMemberPublicationReceipt {
+    /// The chat row whose shown state this checkpoint can change. An edit or a
+    /// deletion settles on the message it changed, not under its own ID.
+    pub fn projection_target_data(&self) -> Option<catcoms_replication::chat::ActionId> {
+        let action = self.batch.items().first()?.action();
+        Some(action.spec().body.create().unwrap_or_else(|| action.id()))
+    }
+
+    fn require_current(&self, caller: &RequestCancellation) -> Result<(), V2MemberSaveRefusal> {
+        if caller.is_cancelled() || self.original.is_cancelled() {
+            return Err(V2MemberSaveRefusal::Cancelled);
+        }
+        if !self.selection.is_current_cached()
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|proof| !proof.is_current_cached())
+        {
+            return Err(V2MemberSaveRefusal::Stale);
+        }
+        Ok(())
+    }
+}
+
 impl NativeTextJoinedMemberPublication {
     /// Test evidence for the selected original and whether it can be sent.
     #[cfg(any(test, feature = "native-chat-test-hooks"))]
@@ -111,6 +135,26 @@ impl NativeTextJoinedMemberPublication {
 }
 
 impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
+    /// The account a checkpoint is paid from, so a test can spend it.
+    #[cfg(all(test, windows))]
+    pub(in crate::store::critical_namespaces::native_registry) fn member_outbox_pool_for_test(
+        self,
+        selection: &NativeTextJoinedRowSelection,
+    ) -> crate::store::CriticalCatalogReadPool {
+        let mounted = self.mounted.upgrade().unwrap();
+        let slot = mounted.lock().unwrap();
+        let runtime = slot.as_ref().unwrap();
+        let metadata = self.original.work.as_ref().unwrap();
+        metadata
+            .with_registered_joined_member(
+                runtime.registration_data().unwrap(),
+                runtime.registration.as_deref(),
+                selection.original.row,
+                |_, store| Ok(store.member_outbox_mount().unwrap().pool_for_test()),
+            )
+            .unwrap()
+    }
+
     pub fn prepare_member_publication(
         self,
         selection: &NativeTextJoinedRowSelection,
@@ -274,36 +318,39 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     /// Persist local transport disposition under a fresh capture of the same
     /// original row. A stale receipt or failed checkpoint leaves the selected
     /// outbox available for exact retry and recovery.
+    ///
+    /// `Busy` means exactly that nothing was recorded and the receipt is still
+    /// with the caller, who can capture the row again and retry. Losing it
+    /// would send the message a second time. The receipt is moved out only
+    /// after every lock and check has passed, and only the same batch can
+    /// restore it, so one receipt can never drive two checkpoints.
     pub fn checkpoint_member_publication(
         self,
-        receipt: NativeTextJoinedMemberPublicationReceipt,
+        receipt: &mut Option<NativeTextJoinedMemberPublicationReceipt>,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<u64, V2MemberSaveRefusal> {
         use V2MemberSaveRefusal as Refusal;
+        let retained = receipt.as_ref().ok_or(Refusal::Stale)?;
+        retained.require_current(caller)?;
+        // A capture that lost the metadata slot holds no source work, which
+        // would read as a cancelled session below.
+        if self.is_capture_busy_cached() {
+            return Err(Refusal::Busy);
+        }
         self.original
             .require_current(caller)
             .map_err(|_| Refusal::Cancelled)?;
-        let NativeTextJoinedMemberPublicationReceipt {
-            batch,
-            selection,
-            data,
-            held,
-            original,
-            _invocation,
-        } = receipt;
-        let cancelled = || caller.is_cancelled() || original.is_cancelled();
-        if cancelled() {
-            return Err(Refusal::Cancelled);
-        }
-        if !selection.is_current_cached() {
-            return Err(Refusal::Stale);
-        }
+        let (data, row) = (retained.data, retained.selection.original.row);
         let mounted = self.mounted.upgrade().ok_or(Refusal::Unavailable)?;
-        let slot = mounted.try_lock().map_err(|_| Refusal::Busy)?;
+        let slot = mounted.try_lock().map_err(|error| match error {
+            std::sync::TryLockError::WouldBlock => Refusal::Busy,
+            // A panicked owner does not recover by waiting.
+            std::sync::TryLockError::Poisoned(_) => Refusal::Unavailable,
+        })?;
         let runtime = slot
             .as_ref()
-            .filter(|runtime| runtime.matches_selection(&selection))
+            .filter(|runtime| runtime.matches_selection(&retained.selection))
             .ok_or(Refusal::Stale)?;
         if runtime.registration_data() != Some(data)
             || runtime
@@ -319,7 +366,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         metadata.with_registered_joined_member(
             data,
             runtime.registration.as_deref(),
-            selection.original.row,
+            row,
             |_, store| {
                 let mount = store
                     .member_outbox_mount()
@@ -331,26 +378,38 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
                 self.original
                     .require_current(caller)
                     .map_err(|_| Refusal::Cancelled)?;
-                if cancelled() {
-                    return Err(Refusal::Cancelled);
-                }
-                if !selection.is_current_cached()
-                    || held
-                        .as_ref()
-                        .is_some_and(|proof| !proof.is_current_cached())
-                {
-                    return Err(Refusal::Stale);
-                }
-                mount
-                    .checkpoint_publication_debt(store, context, &key, batch, rng, || {
-                        !cancelled()
-                            && selection.is_current_cached()
-                            && held
+                receipt
+                    .as_ref()
+                    .ok_or(Refusal::Stale)?
+                    .require_current(caller)?;
+                let mut sent = receipt.take().ok_or(Refusal::Stale)?;
+                let mut batch = Some(sent.batch);
+                let result = mount.checkpoint_publication_debt(
+                    store,
+                    context,
+                    &key,
+                    &mut batch,
+                    rng,
+                    || {
+                        !caller.is_cancelled()
+                            && !sent.original.is_cancelled()
+                            && sent.selection.is_current_cached()
+                            && sent
+                                .held
                                 .as_ref()
                                 .is_none_or(V2MemberPublicationObservation::is_current_cached)
-                    })
-                    .map(|saved| saved.front)
-                    .map_err(|_| Refusal::Failed)
+                    },
+                );
+                match (result, batch) {
+                    (Ok(saved), _) => Ok(saved.front),
+                    // The mount leaves the batch only after a momentary refusal.
+                    (Err(MemberOutboxError::Refused(refusal)), Some(batch)) => {
+                        sent.batch = batch;
+                        *receipt = Some(sent);
+                        Err(Refusal::from(&MemberOutboxError::from(refusal)))
+                    }
+                    (Err(_), _) => Err(Refusal::Failed),
+                }
             },
         )
     }

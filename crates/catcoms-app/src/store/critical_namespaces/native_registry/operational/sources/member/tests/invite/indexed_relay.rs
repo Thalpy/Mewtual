@@ -147,7 +147,7 @@ where
             let receipt = publication.submit().await.unwrap().unwrap();
             assert_eq!(
                 sender()
-                    .checkpoint_member_publication(receipt, caller, sender_rng)
+                    .checkpoint_member_publication(&mut Some(receipt), caller, sender_rng)
                     .unwrap(),
                 ordinal + 1,
             );

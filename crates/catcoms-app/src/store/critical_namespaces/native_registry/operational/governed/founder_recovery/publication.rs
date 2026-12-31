@@ -7,7 +7,7 @@ catcoms_rt::redacted_debug! {
 use super::*;
 use crate::store::persistence::native_registry::network::NetworkDependency;
 use crate::store::persistence::v2_member_outbox::{
-    member_outbox_key, MemberDebtBatch, MemberDebtClass,
+    member_outbox_key, MemberDebtBatch, MemberDebtClass, MemberOutboxError, MemberOutboxRefusal,
 };
 use crate::store::persistence::v2_member_transport::{FounderDebtOperation, FounderDebtOutcome};
 use catcoms_rt::{PublishOnceError, PublishSubmission};
@@ -70,6 +70,18 @@ impl NativeTextColdFounderSource {
         Ok(opened.action_data().id())
     }
 
+    /// The account a checkpoint is paid from, so a test can spend it.
+    #[cfg(all(test, windows))]
+    pub(in crate::store::critical_namespaces::native_registry) fn member_outbox_pool_for_test(
+        &self,
+    ) -> crate::store::CriticalCatalogReadPool {
+        self.work
+            .with_recovered_founder_store(&self.selection, &self.source, |store| {
+                Ok(store.member_outbox_mount()?.pool_for_test())
+            })
+            .unwrap()
+    }
+
     pub fn prepare_member_publication(
         &mut self,
         caller: RequestCancellation,
@@ -87,22 +99,34 @@ impl NativeTextColdFounderSource {
                 original: self.selection.network.clone(),
                 signal: caller.retain_custody(Arc::new(JoinFramePayment { _fee: fee })),
             })),
-            FounderDebtOutcome::Checkpointed(_) => Err(refused()),
+            FounderDebtOutcome::Checkpointed(_) | FounderDebtOutcome::Returned { .. } => {
+                Err(refused())
+            }
         }
     }
 
+    /// Prepare the oldest saved message for transport, or record that it was
+    /// sent. A checkpoint that meets a momentary shortage answers `Returned`
+    /// with its own batch. Any error is final for that batch.
     pub(in crate::store::critical_namespaces::native_registry) fn run_member_debt(
         &mut self,
         operation: FounderDebtOperation,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<FounderDebtOutcome, AppError> {
-        self.restore_first_add(caller)?;
         if let FounderDebtOperation::Checkpoint(batch) = operation {
-            return self
-                .checkpoint_member_debt(batch, caller, rng)
-                .map(FounderDebtOutcome::Checkpointed);
+            return match self.restore_first_add(caller) {
+                Ok(_) => self.checkpoint_member_debt(batch, caller, rng),
+                // An unfinished membership change still owns the live state.
+                // The outbox has not been touched yet.
+                Err(AppError::ChatV2RegistryBusy) => Ok(FounderDebtOutcome::Returned {
+                    batch,
+                    refusal: MemberOutboxRefusal::Busy,
+                }),
+                Err(error) => Err(error),
+            };
         }
+        self.restore_first_add(caller)?;
         let original = &self.selection;
         let mesh = self.actor.as_ref().ok_or_else(refused)?.borrow()?;
         let sdk = self.sdk.as_ref().ok_or_else(refused)?;
@@ -153,30 +177,43 @@ impl NativeTextColdFounderSource {
         Ok(result)
     }
 
+    /// Record that a submitted message was sent. `ChatV2RegistryBusy` leaves
+    /// the receipt with the caller for a later try. Success and every refusal
+    /// met after the checkpoint starts consume it.
     pub fn checkpoint_member_publication(
         &mut self,
-        receipt: NativeTextColdFounderPublicationReceipt,
+        receipt: &mut Option<NativeTextColdFounderPublicationReceipt>,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
     ) -> Result<u64, AppError> {
-        if !Arc::ptr_eq(&receipt.original, &self.selection.network) || receipt.signal.is_cancelled()
+        let retained = receipt.as_ref().ok_or_else(refused)?;
+        if !Arc::ptr_eq(&retained.original, &self.selection.network)
+            || retained.signal.is_cancelled()
         {
             return Err(refused());
         }
+        let NativeTextColdFounderPublicationReceipt {
+            batch,
+            original,
+            signal: sent,
+        } = receipt.take().ok_or_else(refused)?;
         let (_owner, lifetime) = watch::channel(());
         let signal = caller.clone().with_authority(Arc::new(IngressScope {
             lifetime,
-            mount: receipt.signal,
+            mount: sent.clone(),
             caller: caller.clone(),
         }));
-        let result = self.run_member_debt(
-            FounderDebtOperation::Checkpoint(receipt.batch),
-            &signal,
-            rng,
-        )?;
-        match result {
+        match self.run_member_debt(FounderDebtOperation::Checkpoint(batch), &signal, rng)? {
             FounderDebtOutcome::Checkpointed(front) => Ok(front),
-            _ => Err(refused()),
+            FounderDebtOutcome::Returned { batch, refusal: _ } => {
+                *receipt = Some(NativeTextColdFounderPublicationReceipt {
+                    batch,
+                    original,
+                    signal: sent,
+                });
+                Err(AppError::ChatV2RegistryBusy)
+            }
+            FounderDebtOutcome::Idle | FounderDebtOutcome::Prepared { .. } => Err(refused()),
         }
     }
 
@@ -185,7 +222,7 @@ impl NativeTextColdFounderSource {
         batch: MemberDebtBatch,
         caller: &RequestCancellation,
         rng: &mut impl CryptoRngCore,
-    ) -> Result<u64, AppError> {
+    ) -> Result<FounderDebtOutcome, AppError> {
         self.work
             .with_recovered_founder_store(&self.selection, &self.source, |store| {
                 if caller.is_cancelled() {
@@ -193,17 +230,23 @@ impl NativeTextColdFounderSource {
                 }
                 let mount = store.member_outbox_mount()?;
                 let key = member_outbox_key(store)?;
-                mount
-                    .checkpoint_publication_debt(
-                        store,
-                        self.outbox_context()?,
-                        &key,
-                        batch,
-                        rng,
-                        || !caller.is_cancelled(),
-                    )
-                    .map(|checkpoint| checkpoint.front)
-                    .map_err(|_| refused())
+                let mut batch = Some(batch);
+                let result = mount.checkpoint_publication_debt(
+                    store,
+                    self.outbox_context()?,
+                    &key,
+                    &mut batch,
+                    rng,
+                    || !caller.is_cancelled(),
+                );
+                match (result, batch) {
+                    (Ok(saved), _) => Ok(FounderDebtOutcome::Checkpointed(saved.front)),
+                    // The mount leaves the batch only after a momentary refusal.
+                    (Err(MemberOutboxError::Refused(refusal)), Some(batch)) => {
+                        Ok(FounderDebtOutcome::Returned { batch, refusal })
+                    }
+                    (Err(_), _) => Err(refused()),
+                }
             })
     }
 }

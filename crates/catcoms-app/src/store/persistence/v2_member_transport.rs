@@ -1041,6 +1041,13 @@ pub(in crate::store) enum FounderDebtOutcome {
         fee: CatalogReadReservation,
     },
     Checkpointed(u64),
+    /// A checkpoint met a momentary shortage before it recorded anything.
+    /// This is the same batch, to put back into its receipt for a later try.
+    /// Every other refusal is an error and does not give the batch back.
+    Returned {
+        batch: MemberDebtBatch,
+        refusal: super::v2_member_outbox::MemberOutboxRefusal,
+    },
 }
 
 #[derive(Clone)]
