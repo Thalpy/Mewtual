@@ -202,6 +202,16 @@ async fn native_voice_two_vaults_exchange_audio_sdp_only_after_mutual_join() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "requires Node, desktop npm dependencies and a Chromium browser"]
 async fn native_voice_two_vaults_browser_audio() {
+    browser_call(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires Node, desktop npm dependencies and a Chromium browser"]
+async fn native_voice_two_vaults_browser_video() {
+    browser_call(true).await;
+}
+
+async fn browser_call(video: bool) {
     use std::process::Stdio;
     use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
     use tokio::process::Command;
@@ -209,11 +219,17 @@ async fn native_voice_two_vaults_browser_audio() {
     let root = tempfile::tempdir().unwrap();
     let (founder, member) = joined_pair(root.path()).await;
     let (low, high) = participants(&founder, &member).await;
-    let peers = [low, high];
+    let mut peers = [low, high];
+    if video {
+        for peer in &mut peers {
+            peer.request["video"] = json!(true);
+        }
+    }
 
     let mut child = Command::new("node")
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .args(["../scripts/native-voice-rtc-browser.mjs", "--native-stdio"])
+        .args(video.then_some("--video"))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .kill_on_drop(true)
@@ -241,6 +257,12 @@ async fn native_voice_two_vaults_browser_audio() {
                 Some(i @ 0..=1) => i as usize,
                 _ => panic!("invalid browser endpoint"),
             };
+            // The session must repeat its exact consent mode on every action,
+            // including poll and hangup. Audio keeps the original wire shape.
+            assert_eq!(
+                msg.get("video").and_then(Value::as_bool),
+                video.then_some(true)
+            );
             let action = msg["action"].as_str().expect("browser action");
             let sdp = msg["sdp"].as_str();
             let response = match peers[index].invoke(action, sdp).await {

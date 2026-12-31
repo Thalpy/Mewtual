@@ -7,17 +7,23 @@ const sdp = [
   "a=rtcp-mux", "a=sendrecv", "a=candidate:1 1 udp 2122260223 192.168.1.2 50000 typ host", "",
 ].join("\r\n");
 
-function setup(t) {
+const av = sdp.replace("BUNDLE 0", "BUNDLE 0 1") +
+  "m=video 9 UDP/TLS/RTP/SAVPF 96\r\na=mid:1\r\na=rtcp-mux\r\na=sendrecv\r\n";
+
+function setup(t, video = false) {
   const failures = [];
   const mic = {
     kind: "audio", readyState: "live", enabled: true,
     stop() { this.readyState = "ended"; },
   };
+  const camera = { ...mic, kind: "video" };
+  const player = () => ({ play: async () => {}, pause() {}, srcObject: null });
+  const players = video ? { local: player(), remote: player() } : undefined;
   const requested = Promise.withResolvers();
   const attached = Promise.withResolvers();
   const state = {
     current: true, peers: 0, applied: 0, prompts: 0, closed: 0,
-    permission: Promise.resolve({ getTracks: () => [mic] }),
+    permission: Promise.resolve({ getTracks: () => video ? [camera, mic] : [mic] }),
     plays: 0, setOutput: async () => {},
     replace: Promise.resolve(), play: async () => {},
   };
@@ -34,6 +40,8 @@ function setup(t) {
     },
     receiver: { track: { kind: "audio", readyState: "live" } },
   };
+  const visual = { ...audio, mid: "1", sender: { ...audio.sender },
+    receiver: { track: { kind: "video", readyState: "live" } } };
   const globals = {
     RTCIceCandidate: class {
       constructor({ candidate }) {
@@ -49,11 +57,11 @@ function setup(t) {
       signalingState = "stable";
       connectionState = "connected";
       iceGatheringState = "complete";
-      getReceivers() { return [audio.receiver]; }
-      getTransceivers() { return [audio]; }
-      addTransceiver(kind) { assert.equal(kind, "audio"); return audio; }
+      getReceivers() { return this.getTransceivers().map(t => t.receiver); }
+      getTransceivers() { return video ? [audio, visual] : [audio]; }
+      addTransceiver(kind) { return kind === "audio" ? audio : visual; }
       async setRemoteDescription(desc) { state.applied++; this.remote = desc; }
-      async setLocalDescription() { this.localDescription = { type: this.remote ? "answer" : "offer", sdp }; }
+      async setLocalDescription() { this.localDescription = { type: this.remote ? "answer" : "offer", sdp: video ? av : sdp }; }
       close() { state.closed++; }
     },
     Audio: class {
@@ -65,7 +73,7 @@ function setup(t) {
     navigator: { mediaDevices: { getUserMedia(constraints) {
       state.prompts++;
       state.constraints = constraints;
-      assert.equal(constraints.video, false);
+      assert.equal(!!constraints.video, video);
       requested.resolve();
       return state.permission;
     } } },
@@ -76,11 +84,11 @@ function setup(t) {
     t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
   }
   const create = devices => {
-    const rtc = new NativeVoiceRtc(reason => failures.push(reason), () => state.current, devices);
+    const rtc = new NativeVoiceRtc(reason => failures.push(reason), () => state.current, players, devices);
     t.after(() => rtc.close());
     return rtc;
   };
-  return { state, failures, create, mic, audio, requested: requested.promise, attached: attached.promise };
+  return { state, failures, create, mic, audio, visual, camera, players, requested: requested.promise, attached: attached.promise };
 }
 
 test("rejects wrong profile, byte overflow and non-direct offers before peer construction", async t => {
@@ -232,4 +240,94 @@ test("speaker routing failure cannot play over the default device or start sendi
   assert.equal(audio.sender.track, null);
   assert.equal(state.plays, 0);
   assert.equal(mic.readyState, "ended");
+});
+
+test("video is explicit, bound to both ordered mids and never silently downgraded", async t => {
+  const { create, state } = setup(t, true);
+  for (const invalid of [
+    sdp, av.replace("BUNDLE 0 1", "BUNDLE 1 0"), av.replace("mid:1", "mid:0"),
+    av.replace("m=video", "m=audio"), av.replace("video 9", "video 0"),
+    av.replace("mid:1", "mid:1\r\na=mid:1"),
+    av.replace("a=sendrecv", "a=inactive"), av.replace("a=rtcp-mux", "a=rtcp-rsize"),
+    av + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
+    av + "a=x:" + "é".repeat(8192) + "\r\n",
+    av + "a=candidate:2 1 udp 2122260223 8.8.8.8 50000 typ host\r\n",
+  ]) await assert.rejects(create().answer(invalid));
+  assert.equal(state.peers, 0);
+  for (const answer of [
+    sdp, av.replace("BUNDLE 0 1", "BUNDLE 0 2").replace("mid:1", "mid:2"),
+    av.replace("video 9", "video 0") + "a=bundle-only\r\n",
+  ]) {
+    const rtc = create();
+    await rtc.offer();
+    await assert.rejects(rtc.accept(answer));
+  }
+  assert.equal(state.applied, 0);
+  assert.equal(state.prompts, 0);
+});
+
+test("bundled video supports 16 KiB, muted previews, independent gates and release", async t => {
+  const { create, state, mic, camera, players, visual } = setup(t, true);
+  const rtc = create({ mic: "mic-id", camera: "camera-id", output: "speaker-id" });
+  rtc.camera(false);
+  const bundled = av.replace("video 9", "video 0") + "a=bundle-only\r\na=x:";
+  await rtc.answer(bundled + "x".repeat(16384 - bundled.length - 2) + "\r\n");
+  assert.equal(rtc.connected(), true);
+  assert.equal(visual.sender.track, camera);
+  assert.equal(camera.enabled, false);
+  assert.equal(mic.enabled, true);
+  assert.deepEqual(state.constraints.video.deviceId, { exact: "camera-id" });
+  for (const element of Object.values(players)) {
+    assert.ok(element.muted && element.playsInline && element.srcObject);
+  }
+  rtc.mute(true);
+  rtc.camera(true);
+  assert.equal(camera.enabled, true);
+  assert.equal(mic.enabled, false);
+  visual.receiver.track.onended();
+  assert.equal(rtc.connected(), false);
+  assert.equal(camera.readyState, "ended");
+  assert.equal(mic.readyState, "ended");
+  for (const element of Object.values(players)) assert.equal(element.srcObject, null);
+});
+
+test("video checks the actual transceiver and direction before any capture", async t => {
+  const { create, state, visual } = setup(t, true);
+  visual.currentDirection = "sendonly";
+  await assert.rejects(create().answer(av));
+  visual.currentDirection = "sendrecv";
+  visual.receiver.track.kind = "audio";
+  await assert.rejects(create().answer(av));
+  assert.equal(state.prompts, 0);
+});
+
+test("late camera and microphone grants are both stopped on retirement", async t => {
+  const { create, state, requested, camera, mic, audio, visual } = setup(t, true);
+  const grant = Promise.withResolvers();
+  state.permission = grant.promise;
+  const rtc = create();
+  const answer = rtc.answer(av);
+  await requested;
+  rtc.close();
+  grant.resolve({ getTracks: () => [camera, mic] });
+  await assert.rejects(answer);
+  assert.equal(camera.readyState, "ended");
+  assert.equal(mic.readyState, "ended");
+  assert.equal(audio.sender.track, null);
+  assert.equal(visual.sender.track, null);
+});
+
+test("a missing camera or rejected second sender cannot leave the microphone active", async t => {
+  const { create, state, mic, visual, camera } = setup(t, true);
+  const stray = { ...mic };
+  state.permission = Promise.resolve({ getTracks: () => [stray] });
+  await assert.rejects(create().answer(av));
+  assert.equal(stray.readyState, "ended");
+  state.permission = Promise.resolve({ getTracks: () => [mic, camera] });
+  visual.sender.replaceTrack = async () => { throw new Error("refused"); };
+  await assert.rejects(create().answer(av));
+  assert.equal(mic.enabled, false);
+  assert.equal(camera.enabled, false);
+  assert.equal(mic.readyState, "ended");
+  assert.equal(camera.readyState, "ended");
 });

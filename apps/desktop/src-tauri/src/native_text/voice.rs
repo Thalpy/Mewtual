@@ -1,4 +1,4 @@
-//! Direct, mutually selected audio on a native row. Only the lower device
+//! Direct, mutually selected audio or video on a native row. Only the lower device
 //! polls. Nothing received from a peer can create a local attempt.
 use super::*;
 use catcoms_app::store::{NativeVoiceAttempt, NativeVoicePair};
@@ -16,6 +16,7 @@ const INVALID: &str = "Invalid voice request.";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
+    video: bool,
     server: u64,
     context: [u8; 32],
     channel: u128,
@@ -40,7 +41,15 @@ fn parse(body: &InvokeBody) -> Result<(Key, Action), &'static str> {
     let fields = body.as_object().ok_or(INVALID)?;
     let text = |name: &str| fields.get(name).and_then(|v| v.as_str()).ok_or(INVALID);
     let channel = text("channel")?.parse::<u128>().map_err(|_| INVALID)?;
+    // Absence is the original audio profile. Never silently downgrade
+    // malformed or unsupported video consent to a microphone-only call.
+    let video = match fields.get("video") {
+        None => false,
+        Some(v) if v.as_bool() == Some(true) => true,
+        Some(_) => return Err(INVALID),
+    };
     let key = Key {
+        video,
         server: fields
             .get("server")
             .and_then(|n| n.as_u64())
@@ -58,11 +67,11 @@ fn parse(body: &InvokeBody) -> Result<(Key, Action), &'static str> {
     {
         return Err(INVALID);
     }
-    let action = match (text("action")?, fields.len()) {
+    let action = match (text("action")?, fields.len() - usize::from(video)) {
         ("start", 7) => Action::Start,
         ("poll", 7) => Action::Poll,
         ("end", 7) => Action::End,
-        (kind @ ("offer" | "answer"), 8) if valid_sdp(text("sdp")?) => {
+        (kind @ ("offer" | "answer"), 8) if valid_sdp(text("sdp")?, video) => {
             let sdp = text("sdp")?.to_owned();
             if kind == "offer" {
                 Action::Offer(sdp)
@@ -282,7 +291,7 @@ async fn start<R: tauri::Runtime>(
     if nonce == [0; 32] {
         return Err(ENDED);
     }
-    let handshake = Handshake::new(key.channel, key.peer, &pair, nonce, now());
+    let handshake = Handshake::new(key.channel, key.peer, &pair, nonce, now(), key.video);
     let call = Arc::new(Call {
         key: key.clone(),
         source,

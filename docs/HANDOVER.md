@@ -8,8 +8,9 @@ roster data, a connected Discovery route, microphone permission and a
 direct WebRTC path. Even peers with working chat can fail to establish
 audio through NAT or a firewall. Interfaces that advertise unsupported
 addresses can prevent negotiation even if a usable private address is also
-present. There is no ringing, TURN, video or group
-calling on this path. The legacy call UI and earlier experimental voice
+present. For a camera call both people choose Video instead and grant
+camera access. Pausing video sends black frames while audio continues.
+There is no ringing, TURN or group calling on this path. The legacy call UI and earlier experimental voice
 handoff work below are separate.
 
 Start with [the IPC and packet contract](INTERFACES.md#native-chat-v2-two-person-voice)
@@ -29,6 +30,8 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml native_voice_two_va
 ```
 
 That test uses synthetic tones and checks mute, resume and cleanup.
+Use `native_voice_two_vaults_browser_video` for decoded video in both
+directions, pause, resume and continued audio with synthetic cameras.
 Running `apps/desktop/scripts/native-voice-rtc-browser.mjs` alone uses stub
 signalling. Neither test verifies physical microphones, audible output,
 WebView permission prompts or connectivity between separate machines.

@@ -8,6 +8,9 @@ export interface VoiceTarget {
   peer: string;
   admission: string;
   attempt: string;
+  // Camera is a separate bilateral choice pinned for the entire attempt.
+  // Omit this field on audio calls to retain their exact command shape.
+  video?: true;
 }
 export type VoiceRequest = VoiceTarget & {
   action: "start" | "poll" | "offer" | "answer" | "end";
@@ -24,6 +27,7 @@ export interface VoiceRtc {
   accept(answer: string): Promise<void>;
   connected(): boolean;
   mute(muted: boolean): void;
+  camera(enabled: boolean): void;
   close(): void;
 }
 interface Hooks {
@@ -39,12 +43,15 @@ export function voiceAttemptId(): string {
   return Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
 }
 
-const LOST = "Voice connection lost. Check that both members are online and try again.";
+const LOST = "Call connection lost. Check that both members are online and try again.";
 const MEDIA = "Audio setup failed. Check microphone access and your connection.";
+const VIDEO = "Video setup failed. Check camera and microphone access and your connection.";
 const WATCHDOG = 15_000;
 const SETUP_LIMIT = 90_000;
-const validSdp = (sdp: unknown): sdp is string =>
-  typeof sdp === "string" && sdp.length > 0 && sdp.length <= 8192 && new TextEncoder().encode(sdp).length <= 8192;
+function validSdp(sdp: unknown, video?: true): sdp is string {
+  const limit = video ? 16384 : 8192;
+  return typeof sdp === "string" && sdp.length > 0 && sdp.length <= limit && new TextEncoder().encode(sdp).length <= limit;
+}
 
 /**
  * One explicit attempt. tick() is driven every second, even with a browser
@@ -67,6 +74,7 @@ export class NativeVoiceSession {
   private applied = false;
   private wasConnected = false;
   private muted = false;
+  private cameraEnabled = true;
 
   constructor(target: VoiceTarget, hooks: Hooks) {
     this.target = { ...target };
@@ -84,6 +92,13 @@ export class NativeVoiceSession {
     if (!this.fresh()) return this.end(LOST);
     this.muted = muted;
     this.rtc?.mute(muted);
+  }
+
+  camera(enabled: boolean) {
+    if (!this.target.video) return;
+    if (!this.fresh()) return this.end(LOST);
+    this.cameraEnabled = enabled;
+    this.rtc?.camera(enabled);
   }
 
   end(message = "") {
@@ -138,7 +153,7 @@ export class NativeVoiceSession {
 
   private advance(reply: VoiceReply) {
     const { phase, sdp } = reply;
-    if (phase === "ended") return this.end("Voice call ended.");
+    if (phase === "ended") return this.end(this.target.video ? "Video call ended." : "Voice call ended.");
     if (phase !== "answer" && phase !== "accept" && sdp != null) return this.end(LOST);
     if (phase === "waiting") {
       // The offerer waits a second time, this time for the peer’s answer.
@@ -147,19 +162,20 @@ export class NativeVoiceSession {
       return this.hooks.state("waiting");
     }
     if (phase === "offer" || phase === "answer") {
-      if (this.submitted || (phase === "answer" && !validSdp(sdp))) return this.end(LOST);
+      if (this.submitted || (phase === "answer" && !validSdp(sdp, this.target.video))) return this.end(LOST);
       if (this.side && (this.side !== phase || this.received !== (sdp ?? undefined))) return this.end(LOST);
       if (!this.side) {
         this.side = phase;
         this.received = sdp ?? undefined;
-        const rtc = this.hooks.rtc(() => this.end(MEDIA), this.fresh);
+        const rtc = this.hooks.rtc(() => this.end(this.target.video ? VIDEO : MEDIA), this.fresh);
         if (this.stopped) return rtc.close();
         this.rtc = rtc;
         this.rtc.mute(this.muted);
+        if (this.target.video) this.rtc.camera(this.cameraEnabled);
         void this.prepare(this.rtc, phase, this.received);
       }
     } else if (phase === "accept") {
-      if (!this.submitted || this.side !== "offer" || !this.rtc || !validSdp(sdp)) return this.end(LOST);
+      if (!this.submitted || this.side !== "offer" || !this.rtc || !validSdp(sdp, this.target.video)) return this.end(LOST);
       if (this.received && this.received !== sdp) return this.end(LOST);
       if (!this.received) {
         this.received = sdp;
@@ -178,9 +194,9 @@ export class NativeVoiceSession {
   private async prepare(rtc: VoiceRtc, action: "offer" | "answer", offer?: string) {
     try {
       const sdp = await (action === "offer" ? rtc.offer() : rtc.answer(offer!));
-      if (!this.fresh() || !validSdp(sdp)) return this.end(MEDIA);
+      if (!this.fresh() || !validSdp(sdp, this.target.video)) return this.end(this.target.video ? VIDEO : MEDIA);
       this.submission = { action, sdp };
-    } catch { this.end(MEDIA); }
+    } catch { this.end(this.target.video ? VIDEO : MEDIA); }
   }
 
   private async accept(rtc: VoiceRtc, answer: string) {
@@ -188,6 +204,6 @@ export class NativeVoiceSession {
       await rtc.accept(answer);
       if (!this.fresh()) return this.end(LOST);
       this.applied = true;
-    } catch { this.end(MEDIA); }
+    } catch { this.end(this.target.video ? VIDEO : MEDIA); }
   }
 }

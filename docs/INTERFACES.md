@@ -10288,7 +10288,7 @@ The following constraints apply to each exchange.
 
 ## Native Chat V2 two-person voice
 
-Both users open Voice in the same installed channel, select the other device
+Both users open the same mode (Voice or Video) in the same channel, select the other device
 and start a call. There is one attempt per desktop. An unsolicited request
 cannot start an attempt, ring a device or open a microphone. Signalling uses
 [the connected call transport](#native-chat-v2-call-transport) with a signed
@@ -10308,7 +10308,8 @@ The main window invokes `native_voice_call` with exactly these JSON fields.
 | `peer`, `admission` | Full remote device ID and selected admission, 32 bytes each |
 | `attempt` | Fresh nonzero 16-byte renderer correlation ID |
 | `action` | `start`, `poll`, `offer`, `answer` or `end` |
-| `sdp` | Required only for `offer` and `answer`, UTF-8 string up to 8192 bytes |
+| `video` | Omit for voice. Send `true` on every video action including End. |
+| `sdp` | Required only for `offer` and `answer`, UTF-8 up to 8192 bytes for voice or 16384 for video |
 
 Byte fields use lowercase hex. Repeat the entire key for each command.
 `end` can cancel a pending start and returns phase `ended`. Retry
@@ -10328,7 +10329,9 @@ scope, because accepting a reply consumes its waiter before the write.
 Retain the original row, grant and attempt through that write.
 
 The lower device ID polls and offers. The higher ID replies and answers.
-Each packet begins with ASCII `MV2A`, version byte 1, profile and selected
+Each packet begins with ASCII `MV2A` for voice or `MV2V` for video.
+A mode mismatch cannot complete the handshake. There is no upgrade or
+downgrade during a call. Next come version byte 1, profile and selected
 tip, epoch (u64), channel (u128), then both device/admission pairs in
 ascending device order. IDs are 32 bytes and integers are big-endian.
 Next come a one-byte sender role (1 for lower, 0 for higher), a fresh
@@ -10338,7 +10341,9 @@ SDP. The first request has a zero echo and no SDP. Each reply echoes
 the request sequence. The sender repeats its one immutable description
 until the other side acknowledges receipt. ICE candidates travel in the
 gathered description. There is no trickle, renegotiation or ICE restart.
-The browser accepts a single send/receive audio section with 1–32 host
+The browser requires one send/receive audio section and, for video only,
+one following send/receive video section bundled with the audio. The
+answer must preserve both media IDs. Each description needs 1–32 host
 candidates. Each address must be canonical private IPv4 (RFC 1918,
 excluding a final octet of 255), canonical lowercase unique-local IPv6
 or a UUID-based `.local` mDNS name. The browser rejects the whole local

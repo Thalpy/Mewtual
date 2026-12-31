@@ -8,7 +8,11 @@ const target = {
   server: 4, expectedContext: "scope", channel: "9007199254740993",
   peer: "a".repeat(64), admission: "b".repeat(64), attempt: "c".repeat(32),
 };
-function harness(...steps: Array<VoiceReply | Promise<VoiceReply> | string>) {
+type Step = VoiceReply | Promise<VoiceReply> | string;
+function harness(...steps: Step[]) {
+  return makeHarness(false, ...steps);
+}
+function makeHarness(video: boolean, ...steps: Step[]) {
   let now = 0, current = true;
   const requests: VoiceRequest[] = [], events: string[] = [], states: VoiceState[] = [], ended: string[] = [];
   let failure = () => {}, fresh = () => false;
@@ -17,10 +21,11 @@ function harness(...steps: Array<VoiceReply | Promise<VoiceReply> | string>) {
     async answer(sdp) { events.push("answer " + sdp); return "local answer"; },
     async accept(sdp) { events.push("accept " + sdp); },
     mute(muted) { events.push("mute " + muted); },
+    camera(enabled) { events.push("camera " + enabled); },
     close() { events.push("close"); },
     connected: () => false,
   };
-  const call = new NativeVoiceSession(target, {
+  const call = new NativeVoiceSession(video ? { ...target, video: true } : target, {
     request: async request => {
       requests.push(request);
       if (request.action === "end") return { phase: "ended" };
@@ -179,4 +184,44 @@ test("unexpected phase, switched answer, oversize SDP and raw native errors fail
   for (let i = 0; i < 4; i++) await h.call.tick();
   assert.equal(h.events.at(-1), "close");
   assert.equal(h.events.includes("accept different"), false);
+});
+
+test("video consent persists on every action and camera pause survives setup and busy retry", async () => {
+  const h = makeHarness(true, waiting, offer, "Voice busy.", waiting, accept, accept);
+  h.rtc.offer = async () => "v".repeat(16384);
+  await h.call.tick();
+  h.call.camera(false);
+  assert.equal(h.events.length, 0);
+  await h.call.tick();
+  assert.deepEqual(h.events, ["create", "mute false", "camera false"]);
+  for (let i = 0; i < 4; i++) await h.call.tick();
+  h.call.camera(true);
+  h.call.end();
+  assert.deepEqual(h.events.slice(-3), ["accept remote answer", "camera true", "close"]);
+  assert.deepEqual(h.requests.map(r => r.action), ["start", "poll", "offer", "offer", "poll", "poll", "end"]);
+  assert.ok(h.requests.every(r => r.video === true));
+});
+
+test("video description byte limit applies in both directions, voice never enables video", async () => {
+  const large = "v".repeat(16384);
+  const h = makeHarness(true, { phase: "answer", sdp: large }, active);
+  await h.call.tick();
+  await h.call.tick();
+  assert.equal(h.requests[1].video, true);
+  assert.equal(h.requests[1].action, "answer");
+  h.call.end();
+  for (const video of [true, false]) {
+    const sdp = video ? large.slice(1) + "é" : large;
+    const oversized = makeHarness(video, { phase: "answer", sdp });
+    await oversized.call.tick();
+    assert.equal(oversized.events.length, 0);
+    assert.equal(oversized.ended.length, 1);
+    const local = makeHarness(video, offer);
+    local.rtc.offer = async () => sdp;
+    local.call.camera(true);
+    await local.call.tick();
+    assert.equal(local.events.at(-1), "close");
+    assert.deepEqual(local.requests.map(r => r.action), ["start", "end"]);
+    if (!video) assert.ok(local.events.every(e => !e.startsWith("camera")));
+  }
 });
