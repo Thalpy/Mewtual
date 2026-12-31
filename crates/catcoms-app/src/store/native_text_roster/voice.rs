@@ -1,7 +1,9 @@
 //! Matching a call participant to the selected Chat V2 membership.
 //! A pair is comparison data only. The installed native row owns the room,
 //! cancellation and policy checks. This snapshot cannot grant any RTC work.
+mod attempt;
 use super::{NativeTextRoster, NativeTextRosterMember};
+pub use attempt::NativeVoiceAttempt;
 use catcoms_crypto::DeviceId;
 use catcoms_replication::chat::{
     owner_facts::OwnerFactId,

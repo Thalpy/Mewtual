@@ -1387,6 +1387,16 @@ epoch are not enough, because a founder that begins a Remove keeps both until
 it finishes. Equal pairs do not prove current membership either: a member that
 has not applied the Remove can still agree with the removed device.
 
+`NativeVoiceAttempt` holds that local comparison for one channel. The
+native caller must supply the original installed row's cancellation and
+the channel checked against that row. Dropping the attempt ends it. Before
+each effect the caller must check the original installation, then pass a
+newly read roster and channel to `recheck`. Pass `None` on lost authority.
+A mismatch permanently cancels earlier tokens, including requests still
+queued in the transport. This cannot recall bytes already sent. A new
+attempt has an independent lifetime even for an identical pair. These
+tokens do not authorize participation or prove the peer has consented.
+
 Cold startup can complete a Remove from the original signed Archive and
 Head Stage in a covered private recovery copy. It checks both outputs
 against the retained journal and membership before restoring the founder

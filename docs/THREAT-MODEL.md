@@ -8279,3 +8279,9 @@ of room membership, microphone use and consent. Protocol selection on the
 authenticated substream only protects compatibility. A peer can negotiate
 the extension and still drop or lie in every reply. No call bytes may be
 sent over the original request protocol, even after a previous success.
+
+The local call attempt retains the original row's cancellation and an
+independent hangup signal. It cannot observe governance changes by itself.
+A consumer must arrange revalidation and retire on lost authority before
+attaching any media. A retained roster or cancellation token alone cannot
+prove that a device still belongs to the group.
