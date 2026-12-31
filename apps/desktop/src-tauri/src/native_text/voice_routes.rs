@@ -10,7 +10,7 @@ use catcoms_app::store::{
     NativeTextJoinedDiscovery, NativeTextRoster, NativeVoiceAttempt, NativeWorkspaceFileProvider,
     V2MemberSaveRefusal,
 };
-use catcoms_crypto::DeviceId;
+use catcoms_app::DeviceId;
 use catcoms_replication::chat::owner_header::OwnerBodyId;
 use catcoms_rt::{Clock, OsCryptoRng, RequestCancellation, SystemClock};
 use std::{sync::Arc, time::Duration};
