@@ -444,6 +444,13 @@ pub(super) async fn serve_founder_dependencies<R: tauri::Runtime>(
                         .await;
                 });
             }
+            if let Some((requests, voice_provider)) = provider.take_voice_requests() {
+                let app = app.clone();
+                let source = source.clone();
+                tauri::async_runtime::spawn(async move {
+                    super::voice_routes::serve(&app, &source, requests, Some(voice_provider)).await;
+                });
+            }
             let Some(request) = provider.next().await else {
                 break;
             };

@@ -14,6 +14,7 @@ mod founder_archive;
 mod governing;
 mod rollback;
 mod scale;
+mod voice;
 type Original = (OwnerFactId, [u8; 32]);
 type OriginalObservation = Result<Option<Original>, V2MemberSaveRefusal>;
 

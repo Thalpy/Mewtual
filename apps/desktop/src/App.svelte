@@ -226,6 +226,7 @@
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import { decodeNativeReceived, decodeNativeReceivedNotice, isNativeHistoryBusy, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive, readNativeReceivedIndex, readNativeReviewedArchive, updateNativeReceived, type NativeHeldPost, type NativeHistoryTarget, type NativeOriginal, type NativeOwnMessage, type NativeReceived } from "./native-text-history";
   import { memberProfile, initialServerProfile, type MemberProfile, type ServerProfile } from "./native-server-profile.ts";
+  import NativeVoice from "./NativeVoice.svelte";
   import NativeSavedChat from "./NativeSavedChat.svelte";
   import { NativeComposer, earlierCreatePending, type ComposerPress } from "./native-composer";
   import { NativeRemovalRecovery } from "./native-removal-recovery";
@@ -7470,6 +7471,7 @@
   // passphrase again. Re-entering calls `unlock`, which no-ops on an already-open vault and hands
   // back the registered servers, so no actor or transport is duplicated.
   function lockScreen(nativeAlreadyLocked = false) {
+    nativeVoice?.end();
     clearJoinForm();
     leaveConfirm = null;
     departedArchive = null;
@@ -16802,6 +16804,24 @@
     draw: DrawEdge | null;
   };
   let inCall = $state(false);
+  let nativeVoice: ReturnType<typeof NativeVoice> | undefined = $state();
+  let nativeVoiceBusy = $state(false);
+  const nativeVoicePeers = $derived(nativeSettingsRoster && nativeSettingsSelf && nativeSettingsRoster.context === cur?.context
+    ? nativeSettingsRoster.members.filter(member => !member.you && member.identity !== nativeSettingsSelf?.identity)
+        .map(member => ({ ...member, name: memberProfile(nativeProfiles[member.admission], member)?.name || "Member" }))
+    : []);
+
+  function nativeVoiceCurrent(server: number, context: string, channel: string, mount: number) {
+    return canUseNativeMemberControls() && !nativeSelectedRemoved && !inCall && !removingNativeAdmission
+      && cur?.backend === "text-v2" && activeServerId === server && view === "chat"
+      && cur.context === context && cur.active === channel && chatLedgerMount === mount;
+  }
+
+  function nativeVoiceActivity(active: boolean) {
+    // Retire any legacy join still awaiting its member list before taking the microphone.
+    if (active) callLifecycleSession.invalidate();
+    nativeVoiceBusy = active;
+  }
   let callMuted = $state(false);
   // Whether this device has a microphone in the room at all, as distinct from having muted one.
   // Being in a room without one is a supported state, not a failed join.
@@ -22977,6 +22997,7 @@
   }
   // Join (or switch to) a channel's voice room. The channel id IS the call id.
   async function joinVoice(channel: string, server: number, name: string) {
+    if (nativeVoiceBusy) return;
     if (inCall && callChannel === channel && callServer === server) return;
     if (inCall) leaveVoice();
     const joinLease = callLifecycleSession.begin();
@@ -25313,6 +25334,7 @@
           return;
         }
         windowCloseInFlight = true;
+        nativeVoice?.end();
         // A close may later be refused and clear its flag. Startup work captured
         // before that boundary must stay retired rather than become current again.
         unlockAttempt += 1;
@@ -26154,6 +26176,7 @@
     // Already-submitted native work retains its own ordering/custody. Do not
     // lock/close the vault or submit an empty continuity snapshot on remount.
     uiSessionRetired=true;
+    nativeVoice?.end();
     clearJoinForm();
     uiStateLoadGeneration++;
     uiStateHydrationAttempt++;
@@ -30889,7 +30912,21 @@
             : null}
           <h2 class="chan-head">
             <span class="chan-title"><span class="ch-hash">#</span>{activeName()}</span>
+            {#if !nativeVoiceBusy}
+              <span class="head-actions">
+                <button type="button" class="ghost small call-start btn-ico"
+                  disabled={inCall || !nativeVoicePeers.length || !!removingNativeAdmission}
+                  title={inCall ? "Leave your current call first" : !nativeVoicePeers.length ? "No other device available" : "Choose a device for a direct voice call"}
+                  onclick={() => nativeVoice?.choose()}>{@render icoPhone()} Voice</button>
+              </span>
+            {/if}
           </h2>
+          {#if activeServerId !== null && cur.context}
+            {#key `${activeServerId}:${cur.active}:${cur.context}:${chatLedgerMount}`}
+              <NativeVoice bind:this={nativeVoice} server={activeServerId} context={cur.context} channel={cur.active}
+                mount={chatLedgerMount} peers={nativeVoicePeers} current={nativeVoiceCurrent} busy={nativeVoiceActivity} />
+            {/key}
+          {/if}
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
             <NativeSavedChat bind:this={nativeChatPane} rows={nativeOriginals} own={nativeOwnMessages}
               roster={nativeSettingsRoster?.context === cur.context ? nativeSettingsRoster?.members : undefined}

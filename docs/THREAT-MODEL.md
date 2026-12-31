@@ -8282,6 +8282,37 @@ sent over the original request protocol, even after a previous success.
 
 The local call attempt retains the original row's cancellation and an
 independent hangup signal. It cannot observe governance changes by itself.
-A consumer must arrange revalidation and retire on lost authority before
-attaching any media. A retained roster or cancellation token alone cannot
-prove that a device still belongs to the group.
+The [two-person voice path](INTERFACES.md#native-chat-v2-two-person-voice)
+checks the original installation and re-reads the local roster for
+signalling and UI updates. A pending founder Remove can invalidate the
+pair even before the tip changes. Two peers with stale governance can
+still agree until they learn of a removal. Cancellation cannot recall
+bytes already admitted to transport.
+
+A signed Discovery contact binds the remote admission to a live connection.
+The native handshake binds the selected profile, tip, epoch, channel and
+both endpoints. Independent nonces, direction and sequence checks reject
+cross-attempt replies and repeated committed requests. An initial hello
+can elicit a challenge during a local attempt but cannot renew peer
+liveness or select an offer. A peer can withhold replies or exhaust
+capacity. The route grants no authority to start a local call.
+
+The desktop trusts its main renderer to obtain the user's selection, check
+the audio profile, poll native authority and stop capture and playback.
+The native command restricts SDP size and media sections. The renderer
+validates both descriptions and restricts host candidates to private
+IPv4, unique-local IPv6 or UUID-based mDNS names. These checks cannot
+establish address ownership. The renderer cannot filter mDNS resolution
+results or peer-reflexive checks inside the ICE agent. A hostile selected
+peer can cause ICE connectivity checks to other hosts on the local network
+or record received audio. Host candidates can reveal network addresses
+even if media setup fails. No third-party STUN or TURN
+servers are configured. WebRTC protects media separately from Chat V2.
+The mesh carries descriptions, not microphone samples.
+
+Membership revocation and remote hangup are not instantaneous media cutoffs.
+An existing WebRTC connection runs independently between renderer checks.
+A suspended or compromised renderer can delay or defeat local teardown.
+The browser may also complete a permission prompt after End. The renderer
+stops tracks returned to a retired attempt. Mute disables the outgoing
+track while keeping the microphone open. End releases it.

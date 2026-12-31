@@ -1,5 +1,40 @@
 # Mewtual; Handover
 
+## Chat V2 two-person voice
+
+On both desktops open the same native chat, open Voice, choose the other
+device and select Start voice. Stay in that chat. Each side needs current
+roster data, a connected Discovery route, microphone permission and a
+direct WebRTC path. Even peers with working chat can fail to establish
+audio through NAT or a firewall. Interfaces that advertise unsupported
+addresses can prevent negotiation even if a usable private address is also
+present. There is no ringing, TURN, video or group
+calling on this path. The legacy call UI and earlier experimental voice
+handoff work below are separate.
+
+Start with [the IPC and packet contract](INTERFACES.md#native-chat-v2-two-person-voice)
+and [the trust boundaries](THREAT-MODEL.md#native-chat-v2-call-control-capacity).
+The native session and handshake live in `native_text/voice.rs` and
+`voice/protocol.rs`. `voice_routes.rs` connects both row roles to the
+authenticated mesh. `NativeVoice.svelte`, `native-voice-session.ts` and
+`native-voice-rtc.ts` own explicit selection, polling and audio teardown.
+
+The Tauri test `native_voice_two_vaults_exchange_audio_sdp_only_after_mutual_join`
+uses fixed descriptions to exercise signalling. To exercise browser audio
+through both vaults, install desktop npm dependencies and a Chromium browser
+and run the opt-in test from the repository root.
+
+```sh
+cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml native_voice_two_vaults_browser_audio -- --ignored
+```
+
+That test uses synthetic tones and checks mute, resume and cleanup.
+Running `apps/desktop/scripts/native-voice-rtc-browser.mjs` alone uses stub
+signalling. Neither test verifies physical microphones, audible output,
+WebView permission prompts or connectivity between separate machines.
+For a manual check, confirm speech in both directions, mute and resume,
+then end or leave the chat and check that capture stops on both sides.
+
 ## Native provider replacement and CI
 
 At `0e7b63d`, the [Windows native trace](https://github.com/Thalpy/Mewtual/actions/runs/48950124700/job/150555129851)

@@ -14,6 +14,7 @@ test("actual close retires the open video review before a held continuity save f
   const gate = deferred(); app.holdSave(gate.promise);
   const saving = app.save(); await settle();
   const closing = app.close(); await settle();
+  assert.equal(app.state().voiceEnds, 1, "voice ends before the held continuity save completes");
   assert.equal(app.state().videoReview, null);
   assert.equal(app.state().videoScopeEpoch, 1);
   assert.deepEqual(await answer, { kind: "skip" });

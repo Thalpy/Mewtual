@@ -10,7 +10,7 @@ test("retiring a component cancels its debounce and an already queued timer cann
  const backend=pendingManagerBackend({version:4,nativeTextIntents:{}});
  const old=pendingManagerApp({},backend);await old.hydrate();old.nativeConversation(7,"9",context);old.type("old component draft");old.debounce();
  const callback=old.pendingDebounce();assert.equal(typeof callback,"function");const generation=old.state().uiStateLoadGeneration;
- old.dispose();old.dispose();assert.equal(old.state().uiStateLoadGeneration,generation+1);assert.equal(old.state().uiSessionRetired,true);assert.equal(old.pendingDebounce(),undefined);
+ old.dispose();old.dispose();assert.equal(old.state().voiceEnds,1);assert.equal(old.state().uiStateLoadGeneration,generation+1);assert.equal(old.state().uiSessionRetired,true);assert.equal(old.pendingDebounce(),undefined);
  const current=pendingManagerApp({},backend);await current.hydrate();current.nativeConversation(7,"9",context);current.type("new component draft");await current.save();
  const expected=backend.sealed;callback();await settle();assert.equal(backend.sealed,expected);
  assert.equal(JSON.parse(backend.sealed).drafts["7:9"],"new component draft");assert.equal(backend.nativeLocked,false);assert.equal(backend.nativeGeneration,1);

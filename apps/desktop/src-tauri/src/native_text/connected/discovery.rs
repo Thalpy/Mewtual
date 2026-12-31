@@ -88,6 +88,7 @@ async fn run_attachment<R: tauri::Runtime>(
         _ = serve(&state, source, session.clone(), requests) => {},
         _ = super::super::files::remote::serve_joined(app,source,&session) => {},
         _ = super::super::studio_peers::run(app,source,&session) => {},
+        _ = super::super::voice_routes::run_joined(app,source,&session) => {},
         _ = scan(&state, source, session.clone(), routes) => {},
     }
 }
