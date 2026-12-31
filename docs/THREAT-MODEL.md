@@ -8272,3 +8272,10 @@ A Noise peer can submit kind 37 before application authentication. The
 work and admission per mesh. They cannot prevent bandwidth consumption,
 multiple peer identities exhausting the queue, or a slow receiver blocking
 progress. They confer no right to ring, negotiate media or use devices.
+
+Native meshes advertise the call-capable request protocol to connected
+peers even with no active call. This reveals transport support, independent
+of room membership, microphone use and consent. Protocol selection on the
+authenticated substream only protects compatibility. A peer can negotiate
+the extension and still drop or lie in every reply. No call bytes may be
+sent over the original request protocol, even after a previous success.

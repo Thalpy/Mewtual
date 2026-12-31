@@ -328,7 +328,7 @@ impl NativeTcpPreparation {
             .map_err(|e| NetError::Build(e.to_string()))?
             .with_behaviour(move |key, relay| {
                 let mut behaviour =
-                    MeshBehaviour::new_with_port_mapping(key, relay, enable_port_mapping)?;
+                    MeshBehaviour::new_with_port_mapping(key, relay, enable_port_mapping, true)?;
                 behaviour.member_introductions = libp2p::swarm::behaviour::toggle::Toggle::from(
                     Some(super::member_introductions::behaviour()),
                 );

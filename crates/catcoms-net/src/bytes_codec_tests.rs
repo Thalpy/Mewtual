@@ -65,15 +65,20 @@ async fn new_service_rejects_oversized_headers_before_body_read_or_allocation() 
             CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES,
         ),
     ] {
+        let negotiated = if kind == CHAT_V2_CALL_KIND {
+            StreamProtocol::new(CALL_RR_PROTOCOL)
+        } else {
+            protocol()
+        };
         let mut codec = BytesCodec::default();
         let mut output = Cursor::new(Vec::new());
         codec
-            .write_request(&protocol(), &mut output, vec![kind])
+            .write_request(&negotiated, &mut output, vec![kind])
             .await
             .unwrap();
         let mut header = Cursor::new(((response_max + 1) as u32).to_be_bytes().to_vec());
         let error = codec
-            .read_response(&protocol(), &mut header)
+            .read_response(&negotiated, &mut header)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -87,7 +92,7 @@ async fn new_service_rejects_oversized_headers_before_body_read_or_allocation() 
         bytes.push(kind);
         let mut header = Cursor::new(bytes);
         let error = codec
-            .read_request(&protocol(), &mut header)
+            .read_request(&negotiated, &mut header)
             .await
             .unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
@@ -285,7 +290,10 @@ impl Codec for HostileCodec {
         p: &StreamProtocol,
         io: &mut T,
     ) -> io::Result<Vec<u8>> {
-        self.0.read_request(p, io).await
+        // Deliberately model an old reader that would accept kind 37
+        // as ordinary traffic. Do not use the new inbound guard here.
+        assert_eq!(p, &protocol());
+        read_frame(io, MAX_FRAME).await
     }
     async fn read_response<T: AsyncRead + Unpin + Send>(
         &mut self,
@@ -361,6 +369,11 @@ async fn real_tcp_substreams_preserve_new_reply_cap_against_a_hostile_writer_and
                 ..
             }) = event
             {
+                if request.first() == Some(&CHAT_V2_CALL_KIND) {
+                    // A leaked frame would produce a successful response.
+                    let _ = hostile.behaviour_mut().send_response(channel, vec![1]);
+                    continue;
+                }
                 let size =
                     FILE_SERVICE_RESPONSE_MAX_BYTES + usize::from(request.get(1) == Some(&0));
                 let response = vec![request[0]; size];
@@ -368,7 +381,9 @@ async fn real_tcp_substreams_preserve_new_reply_cap_against_a_hostile_writer_and
             }
         }
     });
-    let (client, _) = MeshService::new_tcp(None, &[]).unwrap();
+    let (client, _, _) = NativeTcpPreparation::new((), Arc::new(()))
+        .build(keypair_from_seed([232; 32]).unwrap(), &[], &[])
+        .unwrap();
     within(client.dial(format!("{address}/p2p/{peer}").parse().unwrap()))
         .await
         .unwrap();
@@ -376,6 +391,16 @@ async fn real_tcp_substreams_preserve_new_reply_cap_against_a_hostile_writer_and
     within(client.wait_for_peer_connected(target))
         .await
         .unwrap();
+    let (_live, signal) = tokio::sync::watch::channel(false);
+    let calls = client.native_chat_member_dependencies().unwrap();
+    let call = calls.capture_call_signal(target).unwrap();
+    let refused = within(call.request(
+        b"unsupported",
+        catcoms_rt::RequestCancellation::new(signal, None),
+    ))
+    .await;
+    assert!(matches!(refused, Err(TransportError::NoResponse)));
+    // Subsequent ordinary requests must still work on the same connection.
     let (new, legacy) = within(async {
         tokio::join!(
             client.request_connected(
@@ -420,4 +445,34 @@ async fn real_tcp_substreams_preserve_new_reply_cap_against_a_hostile_writer_and
     assert_eq!(legacy.unwrap().len(), FILE_SERVICE_RESPONSE_MAX_BYTES + 1);
     serving.abort();
     let _ = serving.await;
+}
+
+#[tokio::test]
+async fn legacy_stream_cannot_carry_call_bytes_in_either_direction() {
+    let mut codec = BytesCodec::default();
+    let mut output = Cursor::new(Vec::new());
+    let request = vec![CHAT_V2_CALL_KIND; CHAT_V2_CALL_REQUEST_MAX_BYTES];
+    let err = codec
+        .write_request(&protocol(), &mut output, request.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(output.get_ref().is_empty());
+    let mut input = framed(&request);
+    let err = codec
+        .read_request(&protocol(), &mut input)
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert_eq!(input.position(), 5);
+    let negotiated = StreamProtocol::new(CALL_RR_PROTOCOL);
+    codec
+        .write_request(&negotiated, &mut output, request.clone())
+        .await
+        .unwrap();
+    output.set_position(0);
+    assert_eq!(
+        codec.read_request(&negotiated, &mut output).await.unwrap(),
+        request
+    );
 }
