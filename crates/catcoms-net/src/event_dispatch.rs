@@ -185,7 +185,12 @@ impl Budget {
         Self::shared_pool(
             &POOL,
             Limits {
-                driver_bytes: native_call::PEERS * 2 * CHAT_V2_CALL_REQUEST_MAX_BYTES,
+                // A lower-owned request can overlap both copies of its reply.
+                // Each credit also pays its own fixed accounting overhead.
+                driver_bytes: native_call::PEERS
+                    * (CHAT_V2_CALL_REQUEST_MAX_BYTES
+                        + 2 * CHAT_V2_CALL_RESPONSE_MAX_BYTES
+                        + 2 * OVERHEAD),
                 process_bytes: 2 * 1024 * 1024,
                 driver_records: native_call::PEERS * 2,
                 process_records: 32,
@@ -671,7 +676,11 @@ mod tests {
         let call = Budget::native_call();
         let peer = PeerId::from_u64(59);
         let _request = call
-            .charge_request(191, peer, Some(CHAT_V2_CALL_KIND))
+            .charge_request(
+                CHAT_V2_CALL_REQUEST_MAX_BYTES,
+                peer,
+                Some(CHAT_V2_CALL_KIND),
+            )
             .unwrap();
         assert!(call
             .charge_request(191, peer, Some(CHAT_V2_CALL_KIND))
@@ -689,6 +698,15 @@ mod tests {
         assert!(call
             .charge_request(191, PeerId::from_u64(60), Some(CHAT_V2_CALL_KIND))
             .is_none());
+        let replies: Vec<_> = (0..native_call::PEERS)
+            .map(|_| {
+                call.clone()
+                    .retain(CHAT_V2_CALL_RESPONSE_MAX_BYTES)
+                    .unwrap()
+            })
+            .collect();
+        assert!(call.clone().retain(1).is_err());
+        drop(replies);
         drop(others);
         let _next = call
             .charge_request(191, PeerId::from_u64(60), Some(CHAT_V2_CALL_KIND))
