@@ -10238,3 +10238,19 @@ consent, freshness or media readiness. No production call receiver is
 attached yet. An application consumer must authenticate both participants,
 check the selected room and admissions and reject stale call generations.
 Call messages must stay out of persistent chat and workspace replay.
+
+Two limits must be settled before any sender is added:
+
+- **Older peers.** Builds up to 0.3.0-alpha.26 do not know kind 37. They put
+  it on their ordinary request queue, which a native row does not read. Each
+  envelope then waits out the ten-second timeout and keeps one of the
+  sender's two ordinary request credits on that peer. After two, the peer
+  refuses that sender's join, dependency and governing requests until its
+  mesh is rebuilt. A sender must first learn from an authenticated capability
+  that the peer supports kind 37. It must never probe with the kind itself.
+- **One call at a time.** The outgoing slot is shared by every peer, and
+  cancelling a request does not free it. One stalled participant can make
+  every other call request return `Busy` for up to ten seconds. The single
+  incoming slot likewise drops all but the first of several simultaneous
+  signals. This suits a two-person call. A larger call needs one bounded slot
+  per peer and a small incoming queue first.

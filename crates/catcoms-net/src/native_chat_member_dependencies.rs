@@ -823,9 +823,36 @@ mod tests {
                 Err(TransportError::Busy)
             ));
 
+            // One peer may hold only two ordinary requests. Fill both while the
+            // call is still held: a call charged to that shared budget would
+            // leave no credit for the governing request.
+            let mut incoming_governing = provider
+                .native_chat_governing_ingress()
+                .unwrap()
+                .try_attach(authority.clone())
+                .unwrap();
             let serve_exact = async {
                 let request = incoming_exact.next().await.unwrap();
                 assert_eq!(request.current_data().unwrap().1, b"original request");
+                let governing = exact.capture_governing(target).unwrap();
+                let serve_governing = async {
+                    let Some(TransportEvent::Request {
+                        data, responder, ..
+                    }) = incoming_governing.next().await
+                    else {
+                        panic!("a held call kept governing delivery out");
+                    };
+                    assert_eq!(data.first(), Some(&CHAT_V2_GOVERNING_KIND));
+                    responder
+                        .try_respond(Bytes::from_static(b"governing reply"))
+                        .unwrap();
+                };
+                let (reply, ()) = tokio::join!(
+                    governing.request(b"next epoch", scope.clone()),
+                    serve_governing
+                );
+                assert_eq!(reply.unwrap(), Bytes::from_static(b"governing reply"));
+                assert_eq!(signal.current_data().unwrap().1, b"call control");
                 request
                     .respond(
                         Bytes::from_static(b"original reply"),
