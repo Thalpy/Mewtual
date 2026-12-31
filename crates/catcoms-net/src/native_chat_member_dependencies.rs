@@ -41,7 +41,7 @@ pub struct NativeChatMemberDependencies {
     pub(super) ingress: NativeChatJoinIngress,
     pub(super) file_pages: (NativeChatJoinIngress, Weak<Semaphore>),
     pub(super) studio_pages: (NativeChatJoinIngress, Weak<Semaphore>),
-    pub(super) call_signals: (NativeChatJoinIngress, Weak<Semaphore>),
+    pub(super) call_signals: (NativeChatJoinIngress, Weak<super::native_call::Outbound>),
     pub(super) commands: mpsc::WeakSender<Command>,
     pub(super) connections: Weak<Connections>,
     pub(super) outbound: Weak<Semaphore>,
@@ -123,9 +123,8 @@ impl NativeChatMemberDependencies {
     /// dials, and returns nothing without a connection. The peer may run a
     /// build that does not know calls, so prove support before sending.
     pub fn capture_call_signal(&self, peer: PeerId) -> Option<NativeCallExchange> {
-        let mut exchange = self.capture_request(peer)?;
-        exchange.outbound = self.call_signals.1.clone();
-        Some(NativeCallExchange(exchange))
+        let exchange = self.capture_request(peer)?;
+        Some(NativeCallExchange(exchange, self.call_signals.1.clone()))
     }
     pub fn try_attach(
         &self,
@@ -454,7 +453,10 @@ impl NativeWorkspaceStudioExchange {
 
 /// A single call control exchange on the existing authenticated connection.
 /// This weak handle cannot dial or migrate to a replacement connection.
-pub struct NativeCallExchange(NativeChatMemberDependencyExchange);
+pub struct NativeCallExchange(
+    NativeChatMemberDependencyExchange,
+    Weak<super::native_call::Outbound>,
+);
 catcoms_rt::redacted_debug! {NativeCallExchange;}
 impl NativeCallExchange {
     pub fn route_data(&self) -> (PeerId, PeerId) {
@@ -471,7 +473,11 @@ impl NativeCallExchange {
         wire: &[u8],
         scope: RequestCancellation,
     ) -> Result<Bytes, TransportError> {
-        self.0
+        let mut exchange = self.0;
+        let pool = self.1.upgrade().ok_or(TransportError::Closed)?;
+        let slot = pool.for_peer(exchange.peer)?;
+        exchange.outbound = Arc::downgrade(&slot);
+        exchange
             .request_bounded(
                 wire,
                 scope,
