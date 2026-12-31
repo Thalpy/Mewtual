@@ -7,6 +7,29 @@ use crate::store::{
 use catcoms_crypto::DeviceId;
 use catcoms_replication::chat::owner_header::OwnerBodyId;
 
+impl<R: CryptoRngCore> NativeWorkspaceFileProvider<R> {
+    /// Cheap rejection before the row turn. Matching here never replaces
+    /// open_founder_voice's independent lane, grant and roster checks.
+    pub fn matches_voice_holder(
+        &self,
+        incoming: &NativeChatMemberDependencyIncoming,
+        expected: OwnerBodyId,
+    ) -> bool {
+        if self.signal.is_cancelled() {
+            return false;
+        }
+        let Some((peer, _)) = incoming.current_data() else {
+            return false;
+        };
+        let Some(connection) = incoming.observe_connection() else {
+            return false;
+        };
+        self.state
+            .voice_holder(peer, &connection)
+            .is_ok_and(|holder| holder.admission() == *expected.as_bytes())
+    }
+}
+
 impl<R: CryptoRngCore> NativeTextMemberPreparation<catcoms_net::MeshService, R> {
     /// Resolve the selected endpoint on the holder's original live connection.
     pub fn prepare_founder_voice(

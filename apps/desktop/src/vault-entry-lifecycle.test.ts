@@ -54,6 +54,8 @@ function entry(initialNativeGeneration = 6n) {
     const toast = (...args) => warnings.push(args), console = { warn() {} }, vaultUnlockErrorText = String, errorText = String;
     const pendingSendRetry = { cancel() {} }, callMappingSession = { resetController() {}, claimController() {} };
     const callLifecycleSession = { invalidate() {} }, micCaptureSession = callLifecycleSession, videoCaptureSession = callLifecycleSession;
+    let voiceEnds = 0;
+    const nativeVoice = { end() { voiceEnds++; } };
     const screenAudioCaptureSession = callLifecycleSession;
     let mediaUrls = {}, emojiUrls = {};
     const storageHealthCache = new Map(), imageSrcCache = new Map(), stopSearchWorker = () => {};
@@ -138,7 +140,7 @@ function entry(initialNativeGeneration = 6n) {
         departedArchive, departedArchiveOffered,
         restores, loads, resets, pairs, summons, aborts, studio, unmounts, setupFirst, syncIntent, events: [...events], nativePending, nativeDurable,
         nativeGeneration: nativeGeneration.toString(),
-        windowCloseInFlight, explicit: explicit.get("catcoms.explicit-lock") }; }
+        windowCloseInFlight, voiceEnds, explicit: explicit.get("catcoms.explicit-lock") }; }
     };
   `)(NativeVaultLockCoordinator, rows, initialNativeGeneration, decodeRestoredChatSession, openNativeDepartedArchive);
 }
@@ -170,6 +172,7 @@ test("the departed archive reauthenticates behind Lock and drops a stale open", 
   const old = app.state().nativeGeneration;
   assert.notEqual(first, old);
   app.lock();
+  assert.equal(app.state().voiceEnds, 1);
   delayed.resolve({ generation: old, canAudit: true });
   await app.finish();
   assert.equal(app.state().departedArchive, null);

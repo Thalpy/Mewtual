@@ -134,6 +134,8 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       {setTimeout(callback,delay){const key={};retryTimers.set(key,{callback,delay});return key;},clearTimeout(key){retryTimers.delete(key);}});
     const callLifecycleSession = { invalidate() {} }, micCaptureSession = callLifecycleSession;
     const videoCaptureSession = callLifecycleSession, screenAudioCaptureSession = callLifecycleSession;
+    let voiceEnds = 0;
+    const nativeVoice = { end() { voiceEnds++; } };
     const inCall = false, leaveVoice = () => {};
     const appWindow = { onCloseRequested(handler) { closeHandler = handler; }, async destroy() { destroyCalls++; } };
     const relaunch = async () => { restartCalls++; };
@@ -317,7 +319,7 @@ export function pendingManagerApp(initial: unknown, backend=pendingManagerBacken
       replaceUiGeneration() { uiStateLoadGeneration++; },
       async unlock() { await nativeVaultLock.settle(); nativeVaultLock.reset(); backend.nativeLocked = false; backend.nativeGeneration++; locked = false; uiStateLoadGeneration++; return loadUiContinuity(uiStateLoadGeneration); },
       done() { clearTimeout(nativeCapacityTimer);clearTimeout(uiStateSaveTimer);pendingSendRetry.cancel(); },
-      state() { return { uiSessionRetired,busy,activeServerId,startTab,nativeHistoryLoading,nativeRetryGeneration,uiStateLoadGeneration,nativeHistoryLoaded,nativeHistoryError,nativeCursor,nativeOriginals:structuredClone(nativeOriginals),nativeHistoryCalls,nativeTextIntents: structuredClone(nativeTextIntents), uiContinuityVersion, pendingSends: structuredClone(pendingSends), recoveredSendDrafts: structuredClone(recoveredSendDrafts), drafts: structuredClone(drafts), draft, editingId, editDraft, sealed: JSON.parse(backend.sealed), writes, submissions, stops, warnings, pendingSendResolution, locked, error, closeCalls, windowCloseInFlight, destroyCalls, restartCalls, contextCalls, uiStateReady, videoScopeEpoch, unlockAttempt, vaultGateReads, videoReview: videoReviews.current }; }
+      state() { return { uiSessionRetired,busy,activeServerId,startTab,nativeHistoryLoading,nativeRetryGeneration,uiStateLoadGeneration,nativeHistoryLoaded,nativeHistoryError,nativeCursor,nativeOriginals:structuredClone(nativeOriginals),nativeHistoryCalls,nativeTextIntents: structuredClone(nativeTextIntents), uiContinuityVersion, pendingSends: structuredClone(pendingSends), recoveredSendDrafts: structuredClone(recoveredSendDrafts), drafts: structuredClone(drafts), draft, editingId, editDraft, sealed: JSON.parse(backend.sealed), writes, submissions, stops, warnings, pendingSendResolution, locked, error, closeCalls, windowCloseInFlight, destroyCalls, restartCalls, contextCalls, uiStateReady, voiceEnds, videoScopeEpoch, unlockAttempt, vaultGateReads, videoReview: videoReviews.current }; }
     };
   `)(NativeComposer,earlierCreatePending,...Object.values(dependencies));
 }

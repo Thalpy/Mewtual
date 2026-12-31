@@ -34,6 +34,8 @@ mod studio_peers;
 #[cfg(test)]
 mod tests;
 pub(super) mod ui_state;
+mod voice;
+mod voice_routes;
 mod workspace_delivery;
 mod workspace_peer;
 
@@ -53,6 +55,7 @@ enum ReviewLayoutFixture {
 
 pub(super) struct Registry {
     pub(super) selected: bool,
+    voice: voice::Calls,
     inflight: Arc<Semaphore>,
     removed_post_checks: Arc<Semaphore>,
     founder_route_requests: Arc<Semaphore>,
@@ -265,6 +268,7 @@ impl Default for Registry {
         );
         Self {
             selected: false,
+            voice: voice::Calls::default(),
             inflight: Arc::new(Semaphore::new(1)),
             removed_post_checks: Arc::new(Semaphore::new(1)),
             founder_route_requests: Arc::new(Semaphore::new(1)),
@@ -590,6 +594,9 @@ fn router<R: tauri::Runtime>(
         if enabled && membership::handles_studio(invoke.message.command(), invoke.message.payload())
         {
             return membership::route(invoke, &spawn);
+        }
+        if enabled && voice::COMMANDS.contains(&invoke.message.command()) {
+            return voice::route(invoke, &spawn);
         }
         if enabled && membership::handles(invoke.message.command()) {
             return membership::route(invoke, &spawn);

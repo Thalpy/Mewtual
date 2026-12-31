@@ -1,0 +1,261 @@
+// Run with node scripts/native-voice-rtc-browser.mjs after npm ci.
+// Default mode uses a stub signalling transport and synthetic microphones.
+// --native-stdio is reserved for the two-vault Rust harness. It passes private
+// SDP via the owned debugger and anonymous pipes. Never log descriptions.
+import { createInterface } from "node:readline";
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
+import { createServer } from "node:http";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { build } from "esbuild";
+import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
+import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
+
+const native = process.argv.includes("--native-stdio");
+if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected two-vault harness");
+const lines = native ? createInterface({ input: process.stdin }) : null;
+const replies = lines?.[Symbol.asyncIterator]();
+if (native && (await replies.next()).value !== "READY") throw new Error("Missing two-vault harness");
+
+const desktop = fileURLToPath(new URL("..", import.meta.url));
+const target = fileURLToPath(new URL("../../../target/", import.meta.url));
+const sleep = ms => new Promise(yes => setTimeout(yes, ms));
+const browserPath = [process.env.EDGE_PATH, process.env.CHROME_PATH,
+  "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+].filter(Boolean).find(existsSync);
+if (!browserPath) throw new Error("Set EDGE_PATH or CHROME_PATH to a Chromium browser");
+
+const bundle = await build({ stdin: { contents: `
+  export { NativeVoiceSession, voiceAttemptId } from "./src/native-voice-session.ts";
+  export { NativeVoiceRtc } from "./src/native-voice-rtc.ts";
+`, resolveDir: desktop, loader: "ts" }, bundle: true, format: "iife",
+  globalName: "VoiceRtcCheck", write: false, target: "es2022" });
+const server = createServer((_request, response) => {
+  response.setHeader("Content-Type", "text/html; charset=utf-8");
+  response.end("<!doctype html><script>" + bundle.outputFiles[0].text + "</script>");
+});
+await new Promise(yes => server.listen(0, "127.0.0.1", yes));
+const url = `http://127.0.0.1:${server.address().port}/`;
+mkdirSync(target, { recursive: true });
+const profile = mkdtempSync(join(target, "voice-rtc-edge-"));
+let browser, socket;
+const cleanup = ownedRtcBrowserCleanup({ getChild: () => browser, getSocket: () => socket, server, profile, target, waitMs: 15_000 });
+const removeSignals = installRtcBrowserSignals(cleanup);
+let serial = 0;
+const pending = new Map();
+function send(method, params = {}, timeout = native ? 100_000 : 40_000) {
+  return new Promise((yes, no) => {
+    const id = ++serial;
+    const timer = setTimeout(() => { pending.delete(id); no(new Error(`CDP ${method} timed out`)); }, timeout);
+    pending.set(id, { finish(message) {
+      clearTimeout(timer);
+      if (message.error) no(new Error(`CDP ${method} refused`)); else yes(message);
+    }, reject() { clearTimeout(timer); no(new Error("Owned RTC browser disconnected")); } });
+    socket.send(JSON.stringify({ id, method, params }));
+  });
+}
+async function evaluate(expression) {
+  const reply = await send("Runtime.evaluate", { expression, userGesture: true, awaitPromise: true, returnByValue: true });
+  if (reply.result.exceptionDetails) throw new Error("RTC browser check failed: " + reply.result.exceptionDetails.text);
+  return reply.result.result.value;
+}
+
+// The browser serializes calls. Inject replies only into the execution
+// context which requested them. Parse failures must not print SDP.
+async function relay({ payload, executionContextId }) {
+  process.stdout.write(payload + "\n");
+  const response = await replies.next();
+  if (response.done) throw new Error("Voice command pipe closed");
+  const value = JSON.parse(response.value);
+  const { index, action } = JSON.parse(payload);
+  console.error("Voice bridge", index, action, value.phase);
+  const reply = await send("Runtime.evaluate", {
+    expression: "globalThis.resolveVoice(" + JSON.stringify(value) + ")",
+    contextId: executionContextId,
+  });
+  if (reply.result.exceptionDetails) throw new Error("Voice command delivery failed");
+}
+
+try {
+  browser = spawn(browserPath, ["--headless=new", "--mute-audio", "--no-first-run", "--no-default-browser-check",
+    "--disable-extensions", "--disable-background-networking", "--disable-component-update", "--disable-background-timer-throttling", "--disable-renderer-backgrounding",
+    "--disable-backgrounding-occluded-windows", "--remote-debugging-port=0", "--user-data-dir=" + profile, url,
+  ], { windowsHide: true, stdio: "ignore" });
+  let failure = null;
+  browser.on("error", error => { failure = error; });
+  browser.on("exit", () => { failure = new Error("Owned RTC browser exited"); });
+  const endpoint = await ownedDebuggerEndpoint(profile, () => failure);
+  let page = null;
+  const deadline = Date.now() + 10_000;
+  while (!page && Date.now() < deadline) {
+    if (failure) throw failure;
+    const pages = await (await fetch(endpoint + "/json/list", { signal: AbortSignal.timeout(2000) })).json();
+    page = pages.find(item => item.type === "page" && item.url === url);
+    if (!page) await sleep(50);
+  }
+  if (!page) throw new Error("Owned RTC page did not appear");
+  socket = new WebSocket(page.webSocketDebuggerUrl);
+  await new Promise((yes, no) => {
+    const timer = setTimeout(() => no(new Error("RTC debugger socket did not open")), 10_000);
+    socket.onopen = () => { clearTimeout(timer); yes(); };
+    socket.onerror = () => { clearTimeout(timer); no(new Error("RTC debugger socket refused")); };
+  });
+  socket.onmessage = event => {
+    const message = JSON.parse(event.data), original = pending.get(message.id);
+    if (native && message.method === "Runtime.bindingCalled" && message.params.name === "invokeVoice") {
+      void relay(message.params).catch(() => socket.close());
+    }
+    if (original) { pending.delete(message.id); original.finish(message); }
+  };
+  socket.onclose = () => { for (const original of pending.values()) original.reject(); pending.clear(); };
+  await send("Runtime.enable"); await send("Page.enable");
+  let ready = false;
+  const bundleDeadline = Date.now() + 10_000;
+  while (!ready && Date.now() < bundleDeadline) {
+    try { ready = await evaluate("typeof VoiceRtcCheck === 'object'"); } catch { /* navigation replaced the blank context */ }
+    if (!ready) await sleep(50);
+  }
+  if (!ready) throw new Error("Owned RTC bundle did not become ready");
+
+  if (native) await send("Runtime.addBinding", { name: "invokeVoice" });
+
+  // Replace the physical microphones. The shipped engine owns both
+  // PeerConnections, gathered SDP, senders, receivers and audio elements.
+  async function checkAudio(useNative) {
+    const wait = async (predicate, label, ms = 8000) => {
+      const until = performance.now() + ms;
+      while (!predicate()) {
+        if (failures.length || performance.now() > until) throw new Error(label + " " + states.join("/") + " " + failures.join("/"));
+        await new Promise(resolve => setTimeout(resolve, 40));
+      }
+    };
+    const context = new AudioContext(), inputs = [], outputs = [], failures = [];
+    const OriginalAudio = globalThis.Audio;
+    globalThis.Audio = class extends OriginalAudio {
+      constructor() { super(); outputs.push(this); }
+    };
+    const frequencies = [440, 880];
+    Object.defineProperty(navigator.mediaDevices, "getUserMedia", {
+      value: async constraints => {
+        if (!constraints.audio || constraints.video || inputs.length >= 2) throw new Error("Unexpected capture");
+        const oscillator = context.createOscillator(), destination = context.createMediaStreamDestination();
+        oscillator.frequency.value = frequencies[inputs.length];
+        oscillator.connect(destination);
+        oscillator.start();
+        inputs.push({ oscillator, track: destination.stream.getAudioTracks()[0] });
+        return destination.stream;
+      },
+    });
+    // Two serialized calls may overlap a poll or End at the controller.
+    // Keep just one request outstanding on the untagged pipe. The Rust
+    // harness supplies its own real row, peer, admission and attempt fields.
+    let serial = Promise.resolve();
+    function invoke(request) {
+      serial = serial.then(() => new Promise(resolve => {
+        globalThis.resolveVoice = resolve;
+        globalThis.invokeVoice(JSON.stringify(request));
+      }));
+      return serial;
+    }
+    let offer, answer;
+    const states = ["", ""], ended = [false, false];
+    const makePeer = index => new VoiceRtcCheck.NativeVoiceSession({
+      server: 1, channel: "1", expectedContext: "01".repeat(32), peer: (index ? "11" : "22").repeat(32),
+      admission: (index ? "33" : "44").repeat(32), attempt: VoiceRtcCheck.voiceAttemptId(),
+    }, {
+      request: async ({ action, sdp }) => {
+        if (action === "end") {
+          const result = useNative ? await invoke({ index, action }) : { phase: "ended" };
+          ended[index] = result.phase === "ended";
+          return result;
+        }
+        if (action === "offer") {
+          if (index !== 0 || offer || !sdp || inputs.length) throw new Error("Unexpected offer or early capture");
+          offer = sdp;
+        }
+        if (action === "answer") {
+          if (index !== 1 || answer || !sdp || inputs.length !== 1) throw new Error("Unexpected answer");
+          answer = sdp;
+        }
+        if (useNative) return invoke({ index, action, sdp });
+        if (index === 0) return answer ? { phase: "accept", sdp: answer } :
+          { phase: offer ? "waiting" : "offer" };
+        if (!offer) return { phase: "waiting" };
+        return answer ? { phase: "active" } : { phase: "answer", sdp: offer };
+      },
+      rtc: (failed, current) => new VoiceRtcCheck.NativeVoiceRtc(failed, current),
+      now: () => performance.now(), current: () => !ended[index],
+      state: value => { states[index] = value; },
+      ended: message => { if (message) failures.push(message); },
+    });
+    const caller = makePeer(0), callee = makePeer(1);
+    const poll = setInterval(() => { void caller.tick(); void callee.tick(); }, useNative ? 1000 : 100);
+    try {
+      await context.resume();
+      await wait(() => states.every(state => state === "connected"), "Connection", useNative ? 70_000 : 8000);
+      const analysers = outputs.map(output => {
+        if (output.paused || output.muted || output.volume === 0) throw new Error("Player not active");
+        const analyser = context.createAnalyser(), sink = context.createGain();
+        analyser.fftSize = 4096;
+        analyser.smoothingTimeConstant = 0;
+        sink.gain.value = 0;
+        context.createMediaStreamSource(output.srcObject).connect(analyser);
+        analyser.connect(sink).connect(context.destination);
+        return analyser;
+      });
+      // Receiver zero is the callee. A local loopback would swap the two
+      // expected frequencies and cannot satisfy the test.
+      const hears = (index, hz) => {
+        const analyser = analysers[index];
+        const bins = new Float32Array(analyser.frequencyBinCount);
+        analyser.getFloatFrequencyData(bins);
+        const at = Math.round(hz * analyser.fftSize / context.sampleRate);
+        return bins[at] > -35;
+      };
+      const both = () => hears(0, 880) && hears(1, 440);
+      await wait(both, "Two different tones");
+      caller.mute(true);
+      await wait(() => !hears(0, 880) && hears(1, 440), "One-way mute");
+      caller.mute(false);
+      await wait(both, "Resume");
+      clearInterval(poll);
+      caller.end();
+      callee.end();
+      await wait(() => ended.every(Boolean), "End");
+      return {
+        tones: frequencies, mutedAndResumed: true, failures,
+        devicesStopped: inputs.length === 2 && inputs.every(({ track }) => track.readyState === "ended"),
+        bothEnded: ended.every(Boolean),
+        playbackReleased: outputs.length === 2 && outputs.every(element => element.paused && !element.srcObject),
+      };
+    } finally {
+      clearInterval(poll);
+      caller.end();
+      callee.end();
+      for (const { oscillator } of inputs) oscillator.stop();
+      await context.close();
+    }
+  }
+
+  const result = await evaluate(`(${checkAudio.toString()})(${native})`);
+  assert.deepEqual(result, {
+    tones: [440, 880], mutedAndResumed: true, failures: [], devicesStopped: true, playbackReleased: true, bothEnded: true,
+  });
+
+} finally {
+  lines?.close();
+  if (native) process.stdin.destroy();
+  // Prefer graceful browser shutdown before the shared forced-exit fallback.
+  if (socket?.readyState === WebSocket.OPEN && browser.exitCode === null) {
+    const exited = new Promise(resolve => browser.once("exit", resolve));
+    try { await send("Browser.close", {}, 3000); } catch { /* closing the socket may win */ }
+    await Promise.race([exited, new Promise(resolve => setTimeout(resolve, 12_000).unref())]);
+  }
+  try { await cleanup(); } finally { removeSignals(); }
+}
+if (native) process.stdout.write(JSON.stringify({ done: true }) + "\n");
+else console.log("Two browser peers received distinct audio tones, muted, resumed and released both tracks.");

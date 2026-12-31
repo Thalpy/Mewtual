@@ -56,6 +56,7 @@
   { "command": "send_dm_invite", "risk": "account-write", "surfaces": ["main"] },
   { "command": "get_dm_requests", "risk": "account-read", "surfaces": ["main"] },
   { "command": "send_call_signal", "risk": "account-write", "surfaces": ["main"] },
+  { "command": "native_voice_call", "risk": "media-local", "surfaces": ["main"] },
   { "command": "call_media_key", "risk": "media-local", "surfaces": ["main"] },
   { "command": "dismiss_dm_request", "risk": "account-write", "surfaces": ["main"] },
   { "command": "begin_inline_download", "risk": "media-local", "surfaces": ["main"] },

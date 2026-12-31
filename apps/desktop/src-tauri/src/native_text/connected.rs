@@ -21,7 +21,7 @@ use catcoms_net::{NativeChatIngressAttachRefusal as AttachFounder, NativeChatJoi
 use catcoms_rt::{NativeChatKeyPurpose, RequestAuthority, RequestCancellation, TransportEvent};
 use std::sync::atomic::AtomicBool;
 
-type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
+pub(super) type Preparation = NativeTextMemberPreparation<catcoms_net::MeshService, OsCryptoRng>;
 pub(super) type JoinedPreparation = (
     NativeTextJoinedSelectionPreparation<OsCryptoRng>,
     NativeTextJoinedRowSelection,
@@ -458,6 +458,49 @@ impl Source {
                 })?;
         }
         Ok((output.ok_or(Stale)?, row.clone()))
+    }
+
+    pub(super) fn server(&self) -> u64 {
+        self.selection.id_data()
+    }
+
+    // A command and the discovery worker hold separate captures. Match the
+    // original live row, never just a server id or a reused channel name.
+    pub(super) fn same_voice_row(&self, other: &Self) -> bool {
+        self.generation == other.generation
+            && self.instance == other.instance
+            && self.channel == other.channel
+            && self.server() == other.server()
+            && self.selection.same_original(&other.selection)
+            && self.target.same_original(&other.target)
+            && Arc::ptr_eq(&self.member_work, &other.member_work)
+            && !self.scope.is_cancelled()
+            && !other.scope.is_cancelled()
+    }
+
+    pub(super) fn is_founder(&self) -> bool {
+        self.selection.founder().is_some()
+    }
+
+    pub(super) fn joined_voice_holder(
+        &self,
+        incoming: &catcoms_net::NativeChatMemberDependencyIncoming,
+        expected: catcoms_replication::chat::owner_header::OwnerBodyId,
+    ) -> bool {
+        matches!(&self.selection, server_table::NativeSelection::Joined(row)
+            if row.matches_voice_holder(incoming, expected))
+    }
+
+    pub(super) async fn voice_founder(
+        &self,
+        state: &AppState,
+    ) -> Result<Preparation, &'static str> {
+        self.try_capture_founder(state)
+            .await
+            .map_err(|error| match error {
+                AttachFounder::Contended => membership::BUSY,
+                _ => listing::STALE,
+            })
     }
 
     pub(super) fn negative(&self) -> RequestCancellation {

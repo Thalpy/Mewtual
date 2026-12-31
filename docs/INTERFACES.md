@@ -1378,8 +1378,9 @@ both device admissions, ordered by device ID. Both members can derive an
 equal pair from their own selected roster. It returns nothing for a mismatched
 or ambiguous admission, a group with only its genesis row, or a founder whose
 Remove is unfinished, whether the founder is live or reopened. The pair does
-not name a channel and grants no signalling, dialling or media access. No
-production caller uses it yet, and native calls remain disabled.
+not name a channel and grants no signalling, dialling or media access.
+[Two-person voice](#native-chat-v2-two-person-voice) uses this comparison
+alongside the installed channel, a live connection and a local selection.
 
 A caller must read a new roster and ask for the pair again before every
 effect, and stop if it gets nothing or a different pair. An unchanged tip and
@@ -10259,12 +10260,11 @@ budget of four per mesh and eight per process. A dropped waiter does not
 make the underlying work disappear.
 
 The transport carries opaque bytes. It cannot establish room membership,
-consent, freshness or media readiness. No production call receiver is
-attached yet. An application consumer must authenticate both participants,
-check the selected room and admissions and reject stale call generations.
-Call messages must stay out of persistent chat and workspace replay.
+consent, freshness or media readiness. Founder and joined desktop receivers
+attach alongside Discovery. They discard requests without a local attempt
+on the same live row. Call messages stay out of chat and workspace replay.
 
-Constraints for a future sender and receiver:
+The following constraints apply to each exchange.
 
 - **Per-stream negotiation.** Native meshes offer `/catcoms/rr/1/calls/1`
   first and `/catcoms/rr/1` second. Both carry ordinary request frames.
@@ -10285,3 +10285,69 @@ Constraints for a future sender and receiver:
   peer per fixed one-second window starting on first admission. The 64-entry
   table refuses new peers while full, retains live windows over reconnects
   and resets on mesh replacement. Adjacent windows can allow a double burst.
+
+## Native Chat V2 two-person voice
+
+Both users open Voice in the same installed channel, select the other device
+and start a call. There is one attempt per desktop. An unsolicited request
+cannot start an attempt, ring a device or open a microphone. Signalling uses
+[the connected call transport](#native-chat-v2-call-transport) with a signed
+Discovery holder on the original authenticated connection. An unavailable
+route can recover as Discovery runs. There is no call-specific dial,
+forwarding, legacy fallback or offline delivery.
+
+### Desktop command
+
+The main window invokes `native_voice_call` with exactly these JSON fields.
+
+| Field | Value |
+| --- | --- |
+| `server` | Nonzero local numeric server ID |
+| `expectedContext` | Original row context, 32 bytes |
+| `channel` | Canonical decimal string for the installed u128 channel |
+| `peer`, `admission` | Full remote device ID and selected admission, 32 bytes each |
+| `attempt` | Fresh nonzero 16-byte renderer correlation ID |
+| `action` | `start`, `poll`, `offer`, `answer` or `end` |
+| `sdp` | Required only for `offer` and `answer`, UTF-8 string up to 8192 bytes |
+
+Byte fields use lowercase hex. Repeat the entire key for each command.
+`end` can cancel a pending start and returns phase `ended`. Retry
+`Voice busy.` with the same operation while the local attempt is fresh.
+A successful reply has a `phase`. While `waiting`, poll again. At `offer`,
+create and submit the local offer. At `answer`, apply the supplied `sdp`
+and submit the answer. At `accept`, apply the supplied answer once.
+`active` means the answering side has submitted its description. Media
+readiness requires separate checks in the renderer.
+
+### Direct exchange
+
+Before opening an incoming voice request, capture its cancellation
+authority. Combine that waiter with the grant for local processing only.
+Opening the request and sending the reply require the separate delivery
+scope, because accepting a reply consumes its waiter before the write.
+Retain the original row, grant and attempt through that write.
+
+The lower device ID polls and offers. The higher ID replies and answers.
+Each packet begins with ASCII `MV2A`, version byte 1, profile and selected
+tip, epoch (u64), channel (u128), then both device/admission pairs in
+ascending device order. IDs are 32 bytes and integers are big-endian.
+Next come a one-byte sender role (1 for lower, 0 for higher), a fresh
+32-byte native attempt nonce, the 32-byte echo of the other nonce, the
+request sequence (u64), a one-byte description receipt flag and optional
+SDP. The first request has a zero echo and no SDP. Each reply echoes
+the request sequence. The sender repeats its one immutable description
+until the other side acknowledges receipt. ICE candidates travel in the
+gathered description. There is no trickle, renegotiation or ICE restart.
+The browser accepts a single send/receive audio section with 1–32 host
+candidates. Each address must be canonical private IPv4 (RFC 1918,
+excluding a final octet of 255), canonical lowercase unique-local IPv6
+or a UUID-based `.local` mDNS name. The browser rejects the whole local
+or remote description if any candidate falls outside that profile.
+
+The native attempt requires UI activity within 15 seconds and allows
+120 seconds for initial peer contact. After contact, the offerer can wait
+up to 30 seconds between replies before receiving the first answer, while
+it has no microphone or remote playback. Otherwise both sides require
+peer contact within 15 seconds. The renderer independently limits setup to 90 seconds
+and WebRTC negotiation to 30 seconds. Local End closes media immediately.
+The other desktop learns of loss through connection failure or expiry.

@@ -963,6 +963,22 @@ impl PassiveHistoryEntry {
 }
 
 #[cfg(test)]
+impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
+    /// Model a recovered row missing its optional in-memory pin, without
+    /// disturbing its authenticated TCP or manufacturing a Discovery grant.
+    pub(in crate::store) fn detach_founder_pin_for_voice_test(
+        self,
+    ) -> (PeerId, Arc<OnceLock<PeerId>>) {
+        let mounted = self.mounted.upgrade().unwrap();
+        let mut slot = mounted.try_lock().unwrap();
+        let runtime = slot.as_mut().unwrap();
+        let original = *runtime.founder_contact.get().unwrap();
+        runtime.founder_contact = Arc::new(OnceLock::new());
+        (original, runtime.founder_contact.clone())
+    }
+}
+
+#[cfg(test)]
 mod discovery_holder_tests {
     use super::*;
 

@@ -357,7 +357,7 @@ export const TAURI_COMMAND_GROUPS = {
   },
   media_key_material: {
     boundary: "Call signalling/key material exposed to the trusted webview only for the active server.",
-    commands: ["call_media_key"],
+    commands: ["call_media_key", "native_voice_call"],
   },
   router_boundary: {
     boundary: "Best-effort router port mappings for the active call's media sockets; exact caller-named ports, bounded leases, no other router state.",

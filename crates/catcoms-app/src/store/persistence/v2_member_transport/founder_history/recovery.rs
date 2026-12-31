@@ -34,6 +34,24 @@ impl NativeTextFounderArchivePeers {
         }
     }
 
+    /// Model a proof retained from a different connection of the same key.
+    /// Wait for the completed Discovery reply to release its actual grant.
+    #[cfg(test)]
+    pub(in crate::store) async fn replace_voice_lease_for_test(&self) -> ConnectionLease {
+        let state = self.state.upgrade().unwrap();
+        loop {
+            {
+                let mut contacts = state.contacts.try_lock().unwrap();
+                assert_eq!(contacts.len(), 1);
+                if let Some(grant) = Arc::get_mut(&mut contacts[0]) {
+                    grant.connection = ConnectionLease::default();
+                    return grant.connection.clone();
+                }
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+
     pub fn is_current_cached(&self) -> bool {
         self.state
             .upgrade()
