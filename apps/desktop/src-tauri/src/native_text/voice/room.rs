@@ -124,6 +124,12 @@ fn digest(me: Join, members: &[Seen]) -> Nonce {
 }
 
 impl View {
+    // A new tip can preserve both endpoint identities. A start that
+    // waited for a roster must still match the original challenge stamp.
+    fn matches_selection(&self, selected: &[u8]) -> bool {
+        !selected.is_empty() && self.stamp == selected
+    }
+
     fn cohort(&self, at: u64) -> Cohort {
         // Candidates are sorted by device. Break simultaneous fourth-join
         // ties consistently. Never trust an individual peer's assertion that
@@ -677,6 +683,14 @@ impl Room {
             .then(|| serde_json::json!({"phase":"room","members":members,"full":cohort.full}))
     }
 
+    pub(super) fn matches_selection(&self, pair: &NativeVoicePair) -> bool {
+        let expected = stamp(self.source.channel(), pair);
+        self.view.lock().is_ok_and(|v| {
+            v.as_ref()
+                .is_some_and(|view| view.matches_selection(&expected))
+        })
+    }
+
     /// Pin an uninterrupted interval of agreement. Neither retaining a
     /// request nor restoring the same endpoints keeps the old owner alive.
     pub(super) fn authority(&self, digest: [u8; 32]) -> Option<RequestCancellation> {
@@ -829,6 +843,16 @@ mod tests {
         assert!(b.incoming(&request, at) == Some(a.me.id));
         let answer = b.answer(a.me.id, &request, at).unwrap();
         a.record(b.me.id, &request, &answer, at);
+    }
+
+    #[test]
+    fn native_room_start_rejects_tip_change_after_presence() {
+        let (mut a, mut b) = (participant(1), participant(2));
+        probe(&mut a, &mut b, 0);
+        let mut selected = a.stamp.clone();
+        assert!(a.cohort(0).agreed && a.matches_selection(&selected));
+        selected[PREFIX.len() + 32] ^= 1;
+        assert!(!a.matches_selection(&selected));
     }
 
     #[test]

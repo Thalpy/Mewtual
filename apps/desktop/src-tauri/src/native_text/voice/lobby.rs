@@ -189,7 +189,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let _permit = permit;
         let state = app.state::<AppState>();
         let result = async {
-            let roster = voice_routes::roster(&state, room.source())
+            let (roster, _turn) = voice_routes::roster(&state, room.source())
                 .await
                 .map_err(refusal)?;
             let commit = state

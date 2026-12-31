@@ -135,6 +135,8 @@ struct Slot {
 }
 
 pub(super) struct Calls {
+    #[cfg(test)]
+    pub(super) force_start_busy: std::sync::atomic::AtomicBool,
     slot: StdMutex<Slot>,
     joined: StdMutex<Option<lobby::Joined>>,
     presence: Arc<Semaphore>,
@@ -146,6 +148,8 @@ pub(super) struct Calls {
 impl Default for Calls {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            force_start_busy: Default::default(),
             slot: StdMutex::new(Slot::default()),
             joined: StdMutex::default(),
             presence: Arc::new(Semaphore::new(1)),
@@ -220,6 +224,12 @@ impl Call {
 }
 
 impl Calls {
+    #[cfg(test)]
+    pub(super) fn has_attempt(&self) -> bool {
+        let slot = self.slot.lock().unwrap();
+        slot.pending.is_some() || slot.current.is_some()
+    }
+
     fn current(&self) -> Option<Arc<Call>> {
         self.slot.lock().ok()?.current.clone()
     }
@@ -377,12 +387,12 @@ fn refusal(error: &'static str) -> &'static str {
     }
 }
 
-async fn start<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+// Preparation is private. A Busy result must never publish a nonce.
+async fn start(
     state: &AppState,
     source: connected::Source,
     key: &Key,
-) -> Result<Arc<Call>, &'static str> {
+) -> Result<(Arc<Call>, Option<OwnedSemaphorePermit>, voice_routes::Turn), &'static str> {
     let calls = &state.native_text.voice;
     let cohort = calls.binding(key, &source)?;
     // Take the cancellation scope before the first suspension. A later
@@ -400,10 +410,19 @@ async fn start<R: tauri::Runtime>(
         _ => return Err(ENDED),
     };
     let driver = calls.driver.clone().try_acquire_owned().map_err(|_| BUSY)?;
-    let roster = voice_routes::roster(state, &source)
+    let (roster, turn) = voice_routes::roster(state, &source)
         .await
         .map_err(refusal)?;
     let pair = roster.voice_pair(key.peer, key.admission).ok_or(ENDED)?;
+    // Endpoints may survive a governing edit. Presence must have been
+    // established under this exact profile, tip, epoch and channel.
+    if cohort.is_some()
+        && !calls
+            .room()
+            .is_some_and(|room| room.matches_selection(&pair))
+    {
+        return Err(ENDED);
+    }
     let attempt = NativeVoiceAttempt::begin(
         source.negative(),
         key.channel,
@@ -473,21 +492,7 @@ async fn start<R: tauri::Runtime>(
         stop,
         handshake: Arc::new(StdMutex::new(handshake)),
     });
-    {
-        let mut slot = calls.slot.lock().map_err(|_| ENDED)?;
-        if slot.pending.as_ref() != Some(key) || slot.current.is_some() || call.stop.is_cancelled()
-        {
-            return Err(ENDED);
-        }
-        slot.pending = None;
-        slot.current = Some(call.clone());
-    }
-    drop(tauri::async_runtime::spawn(drive(
-        app.clone(),
-        call.clone(),
-        driver,
-    )));
-    Ok(call)
+    Ok((call, Some(driver), turn))
 }
 
 async fn drive<R: tauri::Runtime>(
@@ -626,8 +631,8 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let state = app.state::<AppState>();
         let starting = source.is_some();
         let result = async {
-            let call = if let Some(source) = source {
-                start(&app, &state, source, &key).await?
+            let (call, driver, turn) = if let Some(source) = source {
+                start(&state, source, &key).await?
             } else {
                 let call = state
                     .native_text
@@ -635,7 +640,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     .current()
                     .filter(|c| c.key == key && c.live())
                     .ok_or(ENDED)?;
-                let roster = match voice_routes::roster(&state, &call.source).await {
+                let (roster, turn) = match voice_routes::roster(&state, &call.source).await {
                     Ok(v) => v,
                     Err(membership::BUSY) => return Err(BUSY),
                     Err(_) => {
@@ -644,8 +649,20 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     }
                 };
                 call.recheck(&roster).ok_or(ENDED)?;
-                call
+                (call, None, turn)
             };
+            #[cfg(test)]
+            if starting
+                && state
+                    .native_text
+                    .voice
+                    .force_start_busy
+                    .swap(false, Ordering::SeqCst)
+            {
+                let slot = state.native_text.voice.slot.lock().unwrap();
+                assert!(slot.current.is_none() && slot.pending.as_ref() == Some(&key));
+                return Err(BUSY);
+            }
             let commit = state
                 .ui_session_commit
                 .clone()
@@ -664,11 +681,36 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             if call.stop.is_cancelled() {
                 return Err(ENDED);
             }
-            Ok((body, commit, store, table))
+            drop(handshake);
+            if starting {
+                // End can overtake any await in preparation. Check ownership
+                // again with the slot locked, after all fallible UI work.
+                let mut slot = state.native_text.voice.slot.lock().map_err(|_| ENDED)?;
+                if slot.pending.as_ref() != Some(&key)
+                    || slot.current.is_some()
+                    || call.stop.is_cancelled()
+                {
+                    return Err(ENDED);
+                }
+                slot.pending = None;
+                slot.current = Some(call.clone());
+            }
+            drop(turn);
+            Ok((body, commit, store, table, call, driver))
         }
         .await;
         match result {
-            Ok((body, _commit, _store, _table)) => resolver.resolve(body),
+            Ok((body, commit, store, table, call, driver)) => {
+                resolver.resolve(body);
+                drop((table, store, commit));
+                if let Some(driver) = driver {
+                    drop(tauri::async_runtime::spawn(drive(
+                        app.clone(),
+                        call,
+                        driver,
+                    )));
+                }
+            }
             Err(reason) => {
                 if starting || reason == ENDED {
                     state.native_text.voice.end(&key);
