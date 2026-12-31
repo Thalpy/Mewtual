@@ -51,7 +51,7 @@ use super::*;
 use crate::store::critical_namespaces::read_pool::CatalogReadReservation;
 use crate::store::persistence::v2_member_outbox::{
     canonical_member_parents, member_outbox_key, MemberDebtClass, MemberOutboxContextId,
-    MemberSignedOriginal,
+    MemberOutboxError, MemberOutboxRefusal, MemberSignedOriginal,
 };
 use crate::store::persistence::v2_member_transport::{FounderDebtOperation, FounderDebtOutcome};
 use crate::store::persistence::v2_shared_history::disk::SavedSharedOriginal;
@@ -104,6 +104,10 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 .is_some_and(|lane| lane.outbox_context().is_none())
     }
 
+    /// Prepare the oldest saved message for transport, or record that it was sent.
+    ///
+    /// A checkpoint that meets a momentary shortage answers `Returned` with its own batch.
+    /// Any error is final for that batch.
     pub(in crate::store) fn run_founder_member_debt(
         &mut self,
         layout: &V2CurrentLayoutStore,
@@ -136,14 +140,23 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
         let verifier = lane.verifier.as_ref().ok_or(Refusal::Unavailable)?;
         check_governed_member(&self.owner, governed, &lane.domain, verifier, store)
             .map_err(|_| Refusal::Stale)?;
-        let fee = store
+        let Ok(fee) = store
             .archive_bootstrap_policy
             .as_ref()
             .ok_or(Refusal::Unavailable)?
             .pending
             .pool
             .try_reserve(FOUNDER_TRANSPORT_FEE)
-            .map_err(|_| Refusal::Busy)?;
+        else {
+            // Other readers share this pool. The outbox has not been touched yet.
+            return match operation {
+                FounderDebtOperation::Prepare => Err(Refusal::Busy),
+                FounderDebtOperation::Checkpoint(batch) => Ok(FounderDebtOutcome::Returned {
+                    batch,
+                    refusal: MemberOutboxRefusal::Payment,
+                }),
+            };
+        };
         let mount = store
             .member_outbox_mount()
             .map_err(|_| Refusal::Unavailable)?;
@@ -190,12 +203,23 @@ impl<T: MeshTransport, R: CryptoRngCore> PreparedV2TextHost<T, R> {
                 if caller.is_cancelled() {
                     return Err(Refusal::Cancelled);
                 }
-                mount
-                    .checkpoint_publication_debt(store, context, &key, batch, rng, || {
-                        !caller.is_cancelled()
-                    })
-                    .map(|saved| FounderDebtOutcome::Checkpointed(saved.front))
-                    .map_err(|_| Refusal::Failed)
+                let mut batch = Some(batch);
+                let result = mount.checkpoint_publication_debt(
+                    store,
+                    context,
+                    &key,
+                    &mut batch,
+                    rng,
+                    || !caller.is_cancelled(),
+                );
+                match (result, batch) {
+                    (Ok(saved), _) => Ok(FounderDebtOutcome::Checkpointed(saved.front)),
+                    // The mount leaves the batch only after a momentary refusal.
+                    (Err(MemberOutboxError::Refused(refusal)), Some(batch)) => {
+                        Ok(FounderDebtOutcome::Returned { batch, refusal })
+                    }
+                    (Err(_), _) => Err(Refusal::Failed),
+                }
             }
         }
     }

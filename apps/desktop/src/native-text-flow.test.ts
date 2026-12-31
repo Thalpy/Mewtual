@@ -2,6 +2,8 @@
 // boundary. Each runs App's own functions through the shared fixture.
 import test from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import ts from "typescript";
 import { pendingManagerApp, deferred, settle } from "./pending-manager-fixture.test.ts";
 
 const context = "03".repeat(32), signer = "02".repeat(32);
@@ -34,6 +36,70 @@ async function scan(app: Awaited<ReturnType<typeof openChat>>, times: number[], 
   }
 }
 
+type App = Awaited<ReturnType<typeof openChat>>;
+type ArchiveCall = { archiveAfter?: string | null; archivedAction?: string };
+
+/** `count` received messages whose ActionIds say nothing about their age. */
+const records = (count: number) => new Map(Array.from({ length: count }, (_, n) => {
+  const ms = (n * 7919) % count + 1;
+  return [id(n), body(id(n), ms)] as const;
+}));
+
+/** Answer every archive read from `stored`, as native does: an index in ActionId
+ * order, and one body for each action. A deleted record has no body. */
+function serve(app: App, stored: ReadonlyMap<string, unknown>) {
+  const answer = { then(resolve: (value: unknown) => void) {
+    const { archiveAfter: after, archivedAction: action } = app.nativeArchiveCalls().at(-1) as ArchiveCall;
+    if (action) return resolve(stored.get(action) ?? { backend: "text-v2", scope: "received-archive", item: null });
+    const rest = [...stored.keys()].sort().filter(key => !after || key > after);
+    resolve(index(rest.slice(0, 8), rest.length > 8));
+  } };
+  app.nativeArchivePages(...Array.from({ length: 4_500 }, () => answer));
+}
+
+/** Let the pane's scheduler run until the scan has nothing left to read. */
+async function finishScan(app: App) {
+  let turns = 0;
+  for (let page = app.archive(); (page.more || page.fill) && turns < 600; page = app.archive()) {
+    await app.nativeArchiveRefresh(true);
+    turns++;
+  }
+  assert.ok(turns < 600, "the scan ends");
+}
+
+/** Count the reads that `work` causes. */
+async function archiveReads(app: App, work: () => Promise<unknown>) {
+  const from = app.nativeArchiveCalls().length;
+  await work();
+  const calls = app.nativeArchiveCalls().slice(from) as ArchiveCall[];
+  const bodies = calls.filter(call => "archivedAction" in call).length;
+  return { bodies, pages: calls.length - bodies };
+}
+
+/** Native's full rescan notice, followed by the scan that it asks for. */
+async function rescan(app: App) {
+  await app.receiveNotice({ server: 7, channel: "9", context, action: null });
+  assert.equal(app.archive().items.length, 0, "no remembered row is shown before native returns it");
+  await app.loadRequestedNativeArchive();
+  await finishScan(app);
+}
+
+const shownTimes = (app: App): number[] => app.archive().items
+  .map((item: { presentation: { presented_ms: string } }) => Number(item.presentation.presented_ms))
+  .sort((a: number, b: number) => b - a);
+/** The `count` newest times when `records` numbers them up to `newest`. */
+const newestTimes = (newest: number, count: number) => Array.from({ length: count }, (_, n) => newest - n);
+
+/** Press "Earlier messages" with the callback that App really gives the pane. */
+function readEarlier(app: App, background = false): Promise<void> {
+  const source = readFileSync(new URL("./App.svelte", import.meta.url), "utf8");
+  const callback = source.match(/readEarlier=\{(async \(background = false\) => \{[\s\S]*?\n {14}\})\}/);
+  assert.ok(callback, "exercise the actual App callback");
+  return new Function("nativeCursor", "refreshNativeHistory", "extendNativeArchive",
+    ts.transpile(`const read = ${callback[1]};`, { target: ts.ScriptTarget.ES2022 }) + "\nreturn read;")(
+    app.state().nativeCursor, app.nativeRefresh, app.olderArchive)(background);
+}
+
 async function openOwn(app: Awaited<ReturnType<typeof openChat>>, status = "submitted") {
   app.nativeHistory({ backend: "text-v2", scope: "own-saved-originals", next: "1", end_exclusive: "1", items: [own] });
   app.nativeOwnHistory(selected(status));
@@ -58,13 +124,150 @@ test("earlier messages widen the archive window instead of looping over the same
   const app = await openChat();
   const times = Array.from({ length: 72 }, (_, n) => n === 0 ? 9_000 : n);
   await scan(app, times, true);
+  const { after } = app.archive();
   app.olderArchive();
   assert.equal(app.archive()?.items.length, 64, "the reader keeps the rows on screen");
-  assert.equal(app.archive().after, null);
-  assert.equal(app.archive().more, true);
-  await scan(app, times);
+  assert.equal(app.archive().limit, 128);
+  assert.equal(app.archive().after, after, "the finished index is not read again");
+  assert.equal(app.archive().more, false);
+  assert.equal(app.archive().fill, true);
+  // Only the eight rows that the first window left out, newest first.
+  app.nativeArchivePages(...Array.from({ length: 8 }, (_, n) => body(id(8 - n), 8 - n)));
+  assert.deepEqual(await archiveReads(app, () => app.nativeArchiveRefresh(true)), { bodies: 8, pages: 0 });
   assert.equal(app.archive().items.length, 72);
+  assert.equal(app.archive().fill, false);
   assert.equal(app.archive().truncated, false, "nothing older is left to offer");
+  app.done();
+});
+
+test("a member with a clock far ahead cannot push current messages out of the window", async () => {
+  const app = await openChat();
+  const now = Date.now(), wrong = "0a".repeat(32);
+  const stored = new Map<string, ReturnType<typeof body>>();
+  for (let n = 0; n < 100; n++) {
+    const row = body(id(n), now + 365 * 86_400_000 + n);
+    row.item.presentation.signer = wrong;
+    stored.set(id(n), row);
+  }
+  for (let n = 100; n < 140; n++) stored.set(id(n), body(id(n), now - n));
+  serve(app, stored);
+  await app.nativeArchiveRefresh();
+  await finishScan(app);
+  const shown = app.archive().items as { text: string; presentation: { signer: string; presented_ms: string } }[];
+  assert.equal(shown.length, 64);
+  assert.equal(shown.filter(item => item.presentation.signer === signer).length, 40, "every honest row stays");
+  const far = shown.find(item => item.presentation.signer === wrong)!;
+  assert.ok(Number(far.presentation.presented_ms) > now, "the signed time that is shown is left alone");
+  app.done();
+});
+
+test("one press on earlier messages widens received history and pages the user's own", async () => {
+  const app = await openChat();
+  const own = (next: string) => ({ backend: "text-v2", scope: "own-saved-originals", next, end_exclusive: "48", items: [] });
+  app.nativeHistory(own("48"));
+  await app.nativeRefresh();
+  assert.equal(app.state().nativeCursor.start, "40");
+  serve(app, records(72));
+  await app.nativeArchiveRefresh();
+  await finishScan(app);
+  assert.equal(app.archive().items.length, 64);
+  const starts = () => app.state().nativeHistoryCalls.slice(1).map((call: { start: string }) => call.start);
+  // The pane's quiet search for an own row has no reader who asked for more.
+  app.nativeHistory(own("40"));
+  await readEarlier(app, true);
+  assert.deepEqual(starts(), ["32"]);
+  assert.equal(app.archive().limit, undefined);
+  app.nativeHistory(own("32"));
+  await readEarlier(app);
+  assert.deepEqual(starts(), ["32", "24"]);
+  assert.equal(app.archive().limit, 128, "the first press widens, not only the one after all own history");
+  await finishScan(app);
+  assert.equal(app.archive().items.length, 72);
+  app.done();
+});
+
+test("a rescan of a full archive reads only the window, and a wider window only its new rows", async () => {
+  const app = await openChat();
+  const stored = records(2_048);
+  serve(app, stored);
+  assert.deepEqual(await archiveReads(app, async () => { await app.nativeArchiveRefresh(); await finishScan(app); }),
+    { bodies: 2_048, pages: 256 });
+  assert.deepEqual(shownTimes(app), newestTimes(2_048, 64));
+  serve(app, stored);
+  assert.deepEqual(await archiveReads(app, () => rescan(app)), { bodies: 64, pages: 256 });
+  assert.deepEqual(shownTimes(app), newestTimes(2_048, 64));
+  app.olderArchive();
+  assert.deepEqual(await archiveReads(app, () => finishScan(app)), { bodies: 64, pages: 0 });
+  assert.deepEqual(shownTimes(app), newestTimes(2_048, 128));
+  assert.equal(app.archive().truncated, true);
+  // Native no longer returns the three newest. The next rows take their places.
+  for (const [action, row] of stored) if (Number(row.item.presentation.presented_ms) > 2_045) stored.delete(action);
+  serve(app, stored);
+  const { bodies } = await archiveReads(app, () => rescan(app));
+  assert.ok(bodies < 150, `${bodies} bodies`);
+  assert.deepEqual(shownTimes(app), newestTimes(2_045, 128));
+  app.done();
+});
+
+test("a rescan keeps the wider window, and leaving the conversation forgets it", async () => {
+  const app = await openChat();
+  const stored = records(72);
+  serve(app, stored);
+  await app.nativeArchiveRefresh();
+  await finishScan(app);
+  app.olderArchive();
+  await finishScan(app);
+  assert.equal(app.archive().items.length, 72);
+  await rescan(app);
+  assert.equal(app.archive().limit, 128);
+  assert.equal(app.archive().items.length, 72, "the rows the reader had opened come back");
+
+  app.switchNative(8, "10", "06".repeat(32));
+  app.requestNativeArchive();
+  assert.equal(app.archive(), null);
+  app.switchNative(7, "9", context);
+  app.requestNativeArchive();
+  serve(app, stored);
+  const again = await archiveReads(app, async () => { await app.loadRequestedNativeArchive(); await finishScan(app); });
+  assert.equal(again.bodies, 72, "no signed time is remembered across a switch");
+  assert.equal(app.archive().items.length, 64, "another visit starts at the default window");
+  app.lock();
+  assert.equal(app.archive(), null, "a lock drops the signed times too");
+  app.done();
+});
+
+test("asking for earlier messages leaves a running scan where it is", async () => {
+  const app = await openChat();
+  serve(app, records(200));
+  const reads = await archiveReads(app, async () => {
+    for (let n = 0; n < 12; n++) {
+      await app.nativeArchiveRefresh(n > 0);
+      const before = app.archive();
+      app.olderArchive();
+      assert.deepEqual(app.archive(), before);
+    }
+    assert.equal(app.archive().truncated, true, "the window was already full by then");
+    await finishScan(app);
+  });
+  assert.deepEqual(reads, { bodies: 200, pages: 25 });
+  assert.deepEqual(shownTimes(app), newestTimes(200, 64));
+  app.done();
+});
+
+test("a notice for a pending message keeps it readable and rereads only that message", async () => {
+  const app = await openChat();
+  await openOwn(app, "pending");
+  const before = app.nativeOwn().calls.length, history = app.state().nativeHistoryCalls.length;
+  app.nativeOwnHistory(selected("submitted"));
+  await app.receiveNotice({ server: 7, channel: "9", context, action: own.action });
+  assert.equal(app.nativeOwn().messages[own.action].item.text, "original");
+  assert.equal(app.nativeOwn().messages[own.action].item.status, "pending", "the notice itself proves nothing");
+  app.syncRetry();
+  await settle();
+  assert.deepEqual(app.nativeOwn().messages[own.action], { scanning: false, item: selected("submitted").item });
+  assert.equal(app.nativeOwn().calls.length, before + 1);
+  assert.equal(app.state().nativeHistoryCalls.length, history, "no received copy was held, so none is read");
+  assert.equal(app.nativeArchiveCalls().length, 0, "the archive is not scanned for it");
   app.done();
 });
 
@@ -109,6 +312,29 @@ for (const reply of [null, "05".repeat(32)]) {
     await settle();
     assert.equal(app.state().submissions[0].args.replyTo, reply);
     assert.equal(app.state().drafts["7:9"] ?? "", "", "the sent text must not come back as a draft");
+    app.done();
+  });
+}
+
+for (const target of [null, "07".repeat(32)]) {
+  test(`a reply sealed after leaving and coming back ${target ? "keeps the draft of a new reply" : "clears its draft"}`, async () => {
+    const app = await openChat();
+    const seal = deferred();
+    app.compose("original");
+    app.reply("05".repeat(32));
+    app.holdSave(seal.promise);
+    app.answer(async args => savedReply(args));
+    const sending = app.manualSend();
+    app.switchNative(8, "10", "06".repeat(32));
+    app.switchNative(7, "9", context);
+    assert.equal(app.state().draft, "original", "the switch brings the unsealed text back");
+    if (target) app.reply(target);
+    seal.resolve();
+    await sending;
+    await settle();
+    assert.equal(app.state().submissions[0].args.replyTo, "05".repeat(32));
+    assert.equal(app.state().draft, target ? "original" : "");
+    assert.equal(app.state().drafts["7:9"] ?? "", target ? "original" : "");
     app.done();
   });
 }

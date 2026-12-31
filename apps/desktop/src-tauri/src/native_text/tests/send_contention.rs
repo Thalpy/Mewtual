@@ -68,6 +68,55 @@ async fn native_text_send_retries_final_admission_and_saves_exactly_once() {
     assert_eq!(next["ordinal"], "1");
 }
 
+/// A contended send must not keep the row to itself. Only the final edge is
+/// blocked here, so the send could retry, but another user of the row that is
+/// already queued has to be served before that next try.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_contended_send_gives_the_row_to_its_next_user() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue, found) = founded(root.path().join("vault")).await;
+    let state = app.state::<AppState>();
+    let server = found["server"].as_u64().unwrap();
+    let edge = AdmissionBarrier::new();
+    *state.native_text.send_final_edge.lock().unwrap() = Some(edge.clone());
+    let args = native_send_args(&found, 7, "Saved after another turn");
+    let (reply, work) = unpolled_request(&main, &queue, "send_message", &args, sending::BUSY).await;
+    let send = tokio::spawn(work);
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .expect("the send prepared its final admission");
+
+    let row = joined_work(&state, server).await;
+    let generation = state.ui_session_generation.load(Ordering::SeqCst);
+    let scope = keep_session::current(&state, generation).unwrap();
+    // Admission alone tries this lock, so the row's own workers stay free.
+    let persist = persist_lock_for(&state, server);
+    let saving = persist.lock().await;
+    let mut reader = std::pin::pin!(row.foreground(scope));
+    assert!(
+        timeout(Duration::from_millis(50), reader.as_mut())
+            .await
+            .is_err(),
+        "the prepared send still owns the row"
+    );
+    edge.release.notify_one();
+    let turn = timeout(Duration::from_secs(10), reader)
+        .await
+        .expect("the refused send gave up the row before its pause")
+        .unwrap();
+    assert!(!send.is_finished(), "the send still owes its next try");
+    drop(saving);
+    drop(turn);
+
+    timeout(Duration::from_secs(60), send)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = found_value(reply.await.unwrap());
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "0");
+}
+
 /// UI credits run out for a moment during capture. That refusal comes from the
 /// founding helper, whose wording the composer cannot recognise as contention.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

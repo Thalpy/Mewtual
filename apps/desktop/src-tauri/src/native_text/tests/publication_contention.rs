@@ -1,18 +1,17 @@
-//! The real outbox publisher keeps its turn through brief local contention.
+//! The real outbox publisher keeps its turn through brief local contention,
+//! and tells the window once when a sent message is recorded.
 use super::*;
 use connected::PublicationTurn;
 
-/// A save wakes the publisher once. If the UI happens to hold the server table
-/// at that moment, the turn has to wait for it: ending there would leave the
-/// message for the five second timer. A solo founder has nothing to publish,
-/// so a turn that really ran reports an idle outbox and a lost one `Retry`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn native_text_publication_turn_survives_a_briefly_held_server_table() {
-    let root = tempfile::tempdir().unwrap();
-    let (app, main, queue) = app(root.path().join("vault"), None, true);
-    unlock_current(&app, &main, &queue).await;
-    let found = found_request(&main, 1, "Original");
-    run(&queue).await;
+/// Found a server and capture its installed row, as its own publisher does.
+async fn founder_source(
+    app: &tauri::App<MockRuntime>,
+    main: &tauri::WebviewWindow<MockRuntime>,
+    queue: &Queue,
+) -> (serde_json::Value, Arc<connected::Source>) {
+    unlock_current(app, main, queue).await;
+    let found = found_request(main, 1, "Original");
+    run(queue).await;
     let found = found_value(found.await.unwrap());
     let state = app.state::<AppState>();
     let generation = state.ui_session_generation.load(Ordering::SeqCst);
@@ -42,7 +41,23 @@ async fn native_text_publication_turn_survives_a_briefly_held_server_table() {
         )
         .unwrap(),
     );
+    drop(table);
+    (found, source)
+}
+
+/// A save wakes the publisher once. If the UI happens to hold the server table
+/// at that moment, the turn has to wait for it: ending there would leave the
+/// message for the five second timer. A solo founder has nothing to publish,
+/// so a turn that really ran reports an idle outbox and a lost one `Retry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_publication_turn_survives_a_briefly_held_server_table() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue) = app(root.path().join("vault"), None, true);
+    let (_, source) = founder_source(&app, &main, &queue).await;
+    let state = app.state::<AppState>();
+    let table = state.servers.lock().await;
     let publication = connected::publish_debt(
+        app.handle(),
         &state,
         &source,
         source.member_work(),
@@ -61,4 +76,57 @@ async fn native_text_publication_turn_survives_a_briefly_held_server_table() {
         .await
         .expect("the publication resumed once the table was free");
     assert_eq!(turn, PublicationTurn::FounderIdle);
+}
+
+/// An open chat shows the state it last read for its own message. The end of a
+/// publication is the only thing that can tell it to read again. This solo
+/// founder has nobody to send to, so both ends of a turn are entered directly.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_recorded_publication_asks_the_window_to_reread_it_once() {
+    use tauri::Listener;
+
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue) = app(root.path().join("vault"), None, true);
+    let (found, source) = founder_source(&app, &main, &queue).await;
+    let state = app.state::<AppState>();
+    let message = catcoms_replication::chat::ActionId::from_bytes([0x5a; 32]);
+    let (notices, mut seen) = tokio::sync::mpsc::unbounded_channel();
+    let listener = app.listen_any("chat-v2-received", move |event| {
+        let body: serde_json::Value = serde_json::from_str(event.payload()).unwrap();
+        // The row's own workers may send notices about other changes.
+        if body["action"] == hex::encode([0x5a; 32]) {
+            let _ = notices.send(body);
+        }
+    });
+    for (recorded, expected) in [
+        (false, PublicationTurn::Retry),
+        (true, PublicationTurn::Checkpointed),
+    ] {
+        let turn =
+            connected::finish_checkpoint(app.handle(), &state, &source, Some(message), recorded)
+                .await;
+        assert_eq!(turn, expected);
+        if !recorded {
+            assert!(
+                seen.try_recv().is_err(),
+                "an unrecorded send told the window to expect a new state"
+            );
+        }
+    }
+    let notice = timeout(Duration::from_secs(5), seen.recv())
+        .await
+        .expect("the recorded send reached the window")
+        .unwrap();
+    // The window rejects a notice with any other shape.
+    assert_eq!(
+        notice,
+        serde_json::json!({
+            "server": found["server"],
+            "channel": found["channel"],
+            "context": found["context"],
+            "action": hex::encode([0x5a; 32]),
+        })
+    );
+    assert!(seen.try_recv().is_err(), "one checkpoint is one notice");
+    app.unlisten(listener);
 }

@@ -452,18 +452,20 @@ export async function readNativeReceivedIndex(
   return { available: root.available, ids, more: root.more, ...(atCapacity ? { atCapacity } : {}) };
 }
 
-/** Fetch one bounded page, resolving each body under its own native guard. */
+/** Fetch one bounded page, resolving each body under its own native guard.
+ * A skipped body is not part of `covered`: nothing about it was checked. */
 export async function readNativeReceivedArchive(
   invoke: NativeInvoke,
   target: NativeHistoryTarget,
   current: () => boolean,
   after: string | null,
   onVerified?: (id: string, item: NativeReceived | null) => void,
+  skip: (id: string) => boolean = () => false,
 ) {
   const index = await readNativeReceivedIndex(invoke, target, current, after);
   if (!index || !current()) return null;
   const address = { server: target.server, channel: target.channel, expectedContext: target.context };
-  const bodies = await readNativeArchiveBodies(invoke, address, index.ids, current, onVerified);
+  const bodies = await readNativeArchiveBodies(invoke, address, index.ids, current, onVerified, skip);
   return bodies && { ...index, ...bodies };
 }
 
@@ -559,6 +561,7 @@ async function readNativeArchiveBodies(
   ids: string[],
   current: () => boolean,
   onVerified?: (id: string, item: NativeReceived | null) => void,
+  skip: (id: string) => boolean = () => false,
 ) {
   const items: NativeReceived[] = [];
   const covered: string[] = [];
@@ -566,6 +569,8 @@ async function readNativeArchiveBodies(
   let blocked = false;
   for (const id of ids) {
     if (!current()) return null;
+    // Ask just before each read. An earlier body can change what is needed.
+    if (skip(id)) continue;
     try {
       const raw = await invoke("get_message_page", { ...address, archivedAction: id, presentation: "signed-reply" });
       if (!current()) return null;
@@ -592,26 +597,91 @@ export const NATIVE_RECEIVED_WINDOW = 64;
 /** Native retains at most this many received records for a conversation. */
 export const NATIVE_RECEIVED_LIMIT = 2048;
 
-/** Bound a received window by age. Native pages by ActionId, which is a hash, so
- * neither position nor arrival says which rows are recent. A row with no signed
- * time cannot claim to be recent and leaves first. Survivors keep their order. */
-export function keepNewestReceived(rows: NativeReceived[], limit = NATIVE_RECEIVED_WINDOW): NativeReceived[] {
-  if (rows.length <= limit) return rows;
-  const aged = rows.map((row, at) => ({ at, time: BigInt(row.presentation?.presented_ms ?? "-1") }))
-    .sort((a, b) => a.time === b.time ? a.at - b.at : a.time < b.time ? -1 : 1);
-  const evicted = new Set(aged.slice(0, rows.length - limit).map(row => row.at));
-  return rows.filter((_, at) => !evicted.has(at));
+/** How far past this device's clock a signed time still counts as recent. The
+ * same grace as `CLOCK_SKEW_GRACE_MS` in `catcoms-app`. */
+export const NATIVE_CLOCK_GRACE_MS = 5 * 60_000;
+
+/** What a scan remembers about a received row: its signer and signed time, never
+ * its text. This can rank a row but cannot show one. */
+type ReceivedClaim = { signer: string | null; ms: number };
+export type NativeReceivedClaims = Map<string, ReceivedClaim>;
+// A u64 above 2^53 loses precision here, but it is far past any real clock.
+const claimOf = (row: NativeReceived): ReceivedClaim =>
+  ({ signer: row.presentation?.signer ?? null, ms: Number(row.presentation?.presented_ms ?? "-1") });
+
+/** Order rows by their claim to a window of `limit` rows, strongest first.
+ *
+ * An author signs their own time and nothing checks it, so it decides only part
+ * of the window:
+ * - A time past our clock plus the grace is no claim to be recent. Neither is a
+ *   missing time.
+ * - Half of the window is shared out equally between the authors, and each fills
+ *   their share with their own newest rows. A slow or wild clock, at either end,
+ *   therefore cannot hide everything an author wrote.
+ *
+ * An author who posts many rows with honest times can still fill the other half.
+ * Equal times go by ActionId, so that every scan makes the same choice. This
+ * order picks rows only. What the reader sees keeps the signed time. */
+function rankReceived(claims: Iterable<readonly [string, ReceivedClaim]>, limit: number, now: number): string[] {
+  type Ranked = { action: string; ms: number; shared: boolean };
+  const newestFirst = (a: Ranked, b: Ranked) => b.ms - a.ms || (a.action < b.action ? 1 : -1);
+  const authors = new Map<string | null, Ranked[]>();
+  for (const [action, { signer, ms }] of claims) {
+    const row = { action, ms, shared: false };
+    const own = authors.get(signer);
+    if (own) own.push(row); else authors.set(signer, [row]);
+  }
+  const share = Math.max(1, Math.floor(limit / 2 / authors.size));
+  for (const [signer, own] of authors) {
+    // Rows without a signed time have no known author to share with.
+    if (signer !== null) for (const row of own.sort(newestFirst).slice(0, share)) row.shared = true;
+    for (const row of own) if (row.ms > now + NATIVE_CLOCK_GRACE_MS) row.ms = -1;
+  }
+  return [...authors.values()].flat()
+    .sort((a, b) => Number(b.shared) - Number(a.shared) || newestFirst(a, b)).map(row => row.action);
 }
 
-/** Merge rows into an archive window. Remember any eviction, so that the older
- * rows stay on offer instead of silently disappearing. */
-export function mergeNativeArchive<T extends { items: NativeReceived[]; limit?: number; truncated?: boolean }>(
-  archive: T, rows: NativeReceived[],
+/** Bound a received window by age. Native pages by ActionId, which is a hash, so
+ * neither position nor arrival says which rows are recent. Survivors keep their
+ * order. */
+export function keepNewestReceived(rows: NativeReceived[], limit = NATIVE_RECEIVED_WINDOW, now = Date.now()): NativeReceived[] {
+  if (rows.length <= limit) return rows;
+  const kept = new Set(rankReceived(rows.map(row => [row.action, claimOf(row)] as const), limit, now).slice(0, limit));
+  return rows.filter(row => kept.has(row.action));
+}
+
+const sameList = (a: readonly unknown[], b: readonly unknown[]) => a.length === b.length && a.every((value, at) => value === b[at]);
+
+/** Take the `retired` actions out of an archive window, merge `rows` into it and
+ * choose the window again from everything the scan remembers.
+ *
+ * `known` is private to this conversation's archive state and is updated in
+ * place: most rows of a long scan change nothing on screen, and then the same
+ * archive object comes back so that nothing is drawn again. `wanted` lists the
+ * rows that belong in the window but have no body here. Only native can supply
+ * one. `truncated` keeps older rows on offer instead of silently dropping them. */
+export function mergeNativeArchive<T extends { items: NativeReceived[]; reviewed?: NativeReceived[]; limit?: number;
+  truncated?: boolean; known?: NativeReceivedClaims; wanted?: string[] }>(
+  archive: T, rows: NativeReceived[], retired: readonly string[] = [], now = Date.now(),
 ): T {
-  const incoming = new Set(rows.map(row => row.action));
-  const all = [...archive.items.filter(row => !incoming.has(row.action)), ...rows];
-  const items = keepNewestReceived(all, archive.limit);
-  return { ...archive, items, truncated: archive.truncated || items.length < all.length };
+  const limit = archive.limit ?? NATIVE_RECEIVED_WINDOW;
+  const known = archive.known ?? new Map(archive.items.map(row => [row.action, claimOf(row)] as const));
+  for (const action of retired) known.delete(action);
+  for (const row of rows) known.set(row.action, claimOf(row));
+  const ranked = rankReceived(known, limit, now);
+  // Native holds no more records than this for a conversation.
+  for (const action of ranked.splice(NATIVE_RECEIVED_LIMIT)) known.delete(action);
+  const window = ranked.slice(0, limit), kept = new Set(window);
+  const replaced = new Set([...retired, ...rows.map(row => row.action)]);
+  const items = [...archive.items.filter(row => !replaced.has(row.action)), ...rows].filter(row => kept.has(row.action));
+  const loaded = new Set(items.map(row => row.action));
+  const wanted = window.filter(action => !loaded.has(action));
+  const reviewed = archive.reviewed?.some(row => replaced.has(row.action))
+    ? archive.reviewed.filter(row => !replaced.has(row.action)) : archive.reviewed;
+  const truncated = !!archive.truncated || ranked.length > limit;
+  if (archive.known && archive.wanted && reviewed === archive.reviewed && truncated === !!archive.truncated
+    && sameList(items, archive.items) && sameList(wanted, archive.wanted)) return archive;
+  return { ...archive, items, known, wanted, truncated, ...(reviewed && { reviewed }) };
 }
 
 export function updateNativeReceived(rows: NativeReceived[], action: string, item: NativeReceived | null): NativeReceived[] {

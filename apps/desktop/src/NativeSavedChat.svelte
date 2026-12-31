@@ -47,7 +47,11 @@
     /** Return false when the change was not retained. The form then stays open. */
     mutate?: (action: string, revision: string, text: string | null) => unknown;
     archive?: { items: NativeReceived[]; note: string | null; loading: boolean; more: boolean;
-      after?: string | null; reviewedAfter?: string | null; retry?: boolean; unsettled?: boolean; atCapacity?: boolean } | null;
+      after?: string | null; reviewedAfter?: string | null; retry?: boolean; unsettled?: boolean; atCapacity?: boolean;
+      /** Set once the reader has widened the window. */
+      limit?: number;
+      /** Rows still waiting for a body. The first one shows the scan's progress after the index ends. */
+      wanted?: string[] } | null;
     readArchive?: (append: boolean) => void;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
@@ -172,12 +176,21 @@
   // Native serves the received archive in hash order, so the newest message can
   // be in any page. Each scan has its own budget for the whole bounded archive.
   // Neither the scroll position nor the sixteen-page budget can end it early.
-  const archivePageLimit = NATIVE_RECEIVED_LIMIT / 8;
+  // One pass over the index and one body for every row are enough for any scan.
+  const archivePageLimit = NATIVE_RECEIVED_LIMIT / 4;
   let archiveBudget = $state(archivePageLimit);
   // `more` is still false while App reads the first page, so only the cursor
-  // shows that a new scan has begun.
+  // shows that a new scan has begun. A wider window keeps the cursor and only
+  // fetches more bodies.
   const archiveStart = $derived(!archive?.after);
-  $effect(() => { if (archiveStart) archiveBudget = archivePageLimit; });
+  const archiveLimit = $derived(archive?.limit);
+  $effect(() => { void archiveStart; void archiveLimit; archiveBudget = archivePageLimit; });
+  const archiveKey = $derived(`archive:${archive?.after}/${archive?.reviewedAfter}/${archive?.wanted?.[0]}`);
+  // Older rows are on their way. This stays true between the pages of a scan and
+  // through its short retries, so the top line does not flicker. It gives way to
+  // the button when the scan stops trying, so the reader can ask again.
+  const loadingOlder = $derived(!!archive?.more && (earlier || !!archive.limit)
+    && (archive.loading || (archiveBudget > 0 && (attempts.get(archiveKey) ?? 0) < 3)));
   // Retain the previous 16 × 128 ordinal search reach for sparse own history.
   // Each smaller visit releases the native lane before scheduling another.
   const sparseSearchLimit = Number(2048n / NATIVE_ORIGINAL_PAGE_SIZE);
@@ -311,20 +324,31 @@
     return dueSelection(action) || own[action]?.item?.status === "pending";
   }
 
-  // Native can settle an outbox entry without any notice for this view. Reread
-  // visible pending rows slowly, through the same serial scheduler. Stop when
-  // they settle, the chat hides or the budget ends.
+  // Native sends a notice when an outbox entry settles, and App rereads that row
+  // at once. This slow poll is only for a notice that was lost. It rereads
+  // visible pending rows through the same serial scheduler, and stops when they
+  // settle, the chat hides or a row has used its own budget. Scrolling a row
+  // away and back does not renew that budget. Only `resume` does.
   const pollLimit = 30;
   let pollDue = $state.raw(new Set<string>());
-  let polls = $state(0);
-  const pollKey = $derived(shownOwn.filter(row => visible.has(row.action) && own[row.action]?.item?.status === "pending")
-    .map(row => row.action).join());
-  $effect(() => { void pollKey; polls = 0; });
+  let polled = $state.raw(new Map<string, number>());
+  const pollKey = $derived(shownOwn.filter(row => visible.has(row.action) && own[row.action]?.item?.status === "pending"
+    && (polled.get(row.action) ?? 0) < pollLimit).map(row => row.action).join());
   $effect(() => {
-    if (!pollKey || !readOwn || !documentVisible || polls >= pollLimit) return;
-    const actions = pollKey.split(",");
-    // Ordinary sends settle within seconds and send their own notice.
-    const timer = setTimeout(() => { pollDue = new Set(actions); polls++; }, polls ? 60000 : 20000);
+    if (!pollKey || !readOwn || !documentVisible) return;
+    const waiting = pollKey.split(","), spent = polled;
+    // Ordinary sends settle within seconds. A row's first poll comes sooner.
+    const fresh = waiting.filter(action => !spent.has(action));
+    const actions = fresh.length ? fresh : waiting;
+    const timer = setTimeout(() => {
+      pollDue = new Set(actions);
+      // Keep counts only for loaded rows that may still be waiting. That bounds
+      // the map, and a row that settled and was edited later can be polled again.
+      const open = ownRows.map(row => row.action)
+        .filter(action => { const status = own[action]?.item?.status; return !status || status === "pending"; });
+      polled = new Map(open.filter(action => spent.has(action) || pollDue.has(action))
+        .map(action => [action, (spent.get(action) ?? 0) + Number(pollDue.has(action))]));
+    }, fresh.length ? 20000 : 60000);
     return () => clearTimeout(timer);
   });
 
@@ -373,7 +397,7 @@
       jobs.push({ key: "originals:" + ownCursor, run: loadMore, page: true });
     }
     if (archive && readArchive && (archive.retry || archive.more)) {
-      jobs.push({ key: "archive:" + archive.after + "/" + archive.reviewedAfter, run: () => readArchive?.(true), archivePage: true });
+      jobs.push({ key: archiveKey, run: () => readArchive?.(true), archivePage: true });
     }
     return jobs;
   });
@@ -394,7 +418,7 @@
   // here only, so that the quiet retry below cannot keep polling them forever.
   function resume() {
     renewReads();
-    polls = 0;
+    polled = new Map();
   }
   $effect(() => {
     const job = nextRead;
@@ -569,7 +593,11 @@
     ontouchstart={(e) => { touchY = e.touches[0]?.clientY ?? 0; }}
     ontouchmove={(e) => { const y = e.touches[0]?.clientY; if (y !== undefined && y !== touchY) { noteDirection(y > touchY ? "earlier" : "newer"); touchY = y; } }}
     onscroll={scrolled}>
-    {#if earlier && readEarlier}<li class="message-window-edge"><button class="ghost small" disabled={busy || archive?.loading} onclick={() => { resume(); edgeRequest = "earlier"; }}>Earlier messages</button></li>{/if}
+    <!-- One element for both states and never disabled, so that a reader who
+         pressed it from the keyboard keeps their focus. A press during another
+         read waits its turn. -->
+    {#if (earlier || loadingOlder) && readEarlier}<li class="message-window-edge"><button class="ghost small" class:loading-older={loadingOlder} aria-disabled={loadingOlder}
+      onclick={() => { if (loadingOlder) return; resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
     {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
     {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
     {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && loaded}<li class="muted">No messages on this device yet.</li>{/if}
@@ -683,6 +711,7 @@
   .native-saved-chat{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0}
   aside{padding:.5rem;border-bottom:1px solid var(--border-soft)}
   .text{white-space:pre-wrap}.avatar.fallback{background:var(--accent-dim);color:var(--text)}
+  .loading-older,.loading-older:hover{background:none;border-color:transparent;color:var(--muted);cursor:default}
   .page-end{min-height:1px}
   .native-reply{display:flex;gap:.75rem;align-items:center;justify-content:space-between}.native-reply span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 </style>

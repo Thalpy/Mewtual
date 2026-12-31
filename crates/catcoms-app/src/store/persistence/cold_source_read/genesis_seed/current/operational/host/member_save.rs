@@ -1842,7 +1842,7 @@ impl<T, R> PreparedV2TextHost<T, R> {
             .expect("the front message is still unsent");
         batch.record_submitted(0)?;
         mount
-            .checkpoint_publication_debt(store, context(), &key, batch, rng, || true)
+            .checkpoint_publication_debt(store, context(), &key, &mut Some(batch), rng, || true)
             .map(|saved| saved.front)
     }
     /// Whether the Store cell holds an idle exclusive owner.

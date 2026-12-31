@@ -396,6 +396,16 @@ impl Source {
         }
     }
 
+    /// A frame was lost and its publisher is unknown.
+    pub(super) fn note_unnamed_history_loss(&self) {
+        if self.scope.is_cancelled() {
+            return;
+        }
+        if let Ok(mut loss) = self.history_loss.lock() {
+            loss.observe_unnamed();
+        }
+    }
+
     pub(super) async fn take_founder_dependency_turn(
         &self,
         original: &dyn RequestAuthority,
@@ -1728,6 +1738,7 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
             biased;
             _ = scope.cancelled() => return,
             advanced = publish_debt(
+                app,
                 &state,
                 source,
                 local,
@@ -2079,6 +2090,16 @@ enum PublicationReceipt {
     Joined(NativeTextJoinedMemberPublicationReceipt),
 }
 
+impl PublicationReceipt {
+    /// The message whose shown state changes once this receipt is recorded.
+    fn projection_target_data(&self) -> Option<catcoms_replication::chat::ActionId> {
+        match self {
+            Self::Founder(receipt) => receipt.projection_target_data(),
+            Self::Joined(receipt) => receipt.projection_target_data(),
+        }
+    }
+}
+
 /// Why one attempt at a publication step ended without a result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PublicationRefusal {
@@ -2154,8 +2175,8 @@ async fn capture_publication(
                         JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy => Contended,
                         JoinedCaptureRefusal::Stale => Stopped,
                     })?;
-            // A capture also succeeds without the metadata slot. It could only
-            // be refused later, after consuming the publication's receipt.
+            // A capture also succeeds without the metadata slot. Every later
+            // step would refuse it, so do not start a blocking job for it.
             if prepared.is_capture_busy_cached() {
                 return Err(Contended);
             }
@@ -2274,8 +2295,10 @@ async fn prepare_publication(
 
 /// One attempt to take back the row and record that its message was sent.
 ///
-/// The receipt stays in the caller's slot until a checkpoint really starts.
-/// `Contended` therefore always means that it is still there to try again.
+/// The store takes the receipt only for a checkpoint that can go ahead, and
+/// puts it back after a momentary refusal: an occupied lock, a running save or
+/// a spent payment account. `Contended` therefore always means that the receipt
+/// is still in the caller's slot. Any other refusal is final for it.
 async fn checkpoint_publication(
     state: &AppState,
     source: &Arc<Source>,
@@ -2292,34 +2315,65 @@ async fn checkpoint_publication(
         // Attempts run one at a time, so nothing else wants this slot. A
         // poisoned one means an earlier checkpoint panicked part way through.
         let mut receipt = receipt.lock().map_err(|_| Stopped)?;
-        match (original, receipt.take()) {
+        let result = match (original, receipt.take()) {
             (PublicationSource::Founder(original), Some(PublicationReceipt::Founder(sent))) => {
                 let mut sent = Some(sent);
                 let result = original.checkpoint_founder_member_publication(&mut sent, &work.scope);
                 *receipt = sent.map(PublicationReceipt::Founder);
-                match result {
-                    Ok(_) => Ok(()),
-                    Err(V2MemberSaveRefusal::Busy) if receipt.is_some() => Err(Contended),
-                    Err(_) => Err(Stopped),
-                }
+                result
             }
-            // The capture above already holds what this one could contend for.
             (PublicationSource::Joined(original, _), Some(PublicationReceipt::Joined(sent))) => {
-                original
-                    .checkpoint_member_publication(sent, &work.scope, &mut OsCryptoRng)
-                    .map(|_| ())
-                    .map_err(|_| Stopped)
+                let mut sent = Some(sent);
+                let result = original.checkpoint_member_publication(
+                    &mut sent,
+                    &work.scope,
+                    &mut OsCryptoRng,
+                );
+                *receipt = sent.map(PublicationReceipt::Joined);
+                result
             }
-            _ => Err(Stopped),
+            _ => return Err(Stopped),
+        };
+        match result {
+            Ok(_) => Ok(()),
+            Err(V2MemberSaveRefusal::Busy) if receipt.is_some() => Err(Contended),
+            Err(_) => Err(Stopped),
         }
     })
     .await
     .unwrap_or(Err(Stopped))
 }
 
+/// Finish a turn whose message was sent. `recorded` says whether its
+/// checkpoint is now on disk.
+///
+/// The window shows its own message with the state it last read. Nothing else
+/// tells it that the outbox moved on, so without this notice an open chat goes
+/// on showing the old state until its next slow poll. The notice asks for a new
+/// read of that one message. It is sent once per recorded checkpoint, never
+/// before one, and does not claim that anybody received the message.
+pub(super) async fn finish_checkpoint<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    source: &Source,
+    message: Option<catcoms_replication::chat::ActionId>,
+    recorded: bool,
+) -> PublicationTurn {
+    if !recorded {
+        return PublicationTurn::Retry;
+    }
+    // Every attempt has returned its row permit by now, so waiting for the UI
+    // guards inside this notice blocks nobody.
+    if message.is_some() {
+        source.notify_received(app, state, message).await;
+    }
+    PublicationTurn::Checkpointed
+}
+
 /// Send the oldest saved message and record that it was sent. Both local steps
 /// wait out short contention, and neither holds the row while it waits.
-pub(super) async fn publish_debt(
+pub(super) async fn publish_debt<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
     state: &AppState,
     source: &Arc<Source>,
     local: &server_table::NativeMemberWork,
@@ -2393,6 +2447,7 @@ pub(super) async fn publish_debt(
     // operation to release local work so this receipt can be checkpointed.
     // The receipt stays here across every retry. Dropping it would leave the
     // sent message in the outbox, to be sent again ahead of newer ones.
+    let message = receipt.projection_target_data();
     let receipt = Arc::new(std::sync::Mutex::new(Some(receipt)));
     let checkpointed = retry_publication(source.negative(), &SystemClock, || {
         checkpoint_publication(state, source, local, &receipt)
@@ -2403,11 +2458,7 @@ pub(super) async fn publish_debt(
     if let Some((_, action, _)) = &traced {
         eprintln!("chat publication row {local:p} checkpointed {action}: {checkpointed}");
     }
-    if checkpointed {
-        PublicationTurn::Checkpointed
-    } else {
-        PublicationTurn::Retry
-    }
+    finish_checkpoint(app, state, source, message, checkpointed).await
 }
 
 async fn capture_admitted_joined_request(
