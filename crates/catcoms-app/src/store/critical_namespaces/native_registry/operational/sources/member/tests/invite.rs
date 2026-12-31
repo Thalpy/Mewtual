@@ -3651,6 +3651,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     let (_, header, epoch) = pair.selection();
                     assert_eq!((header, epoch), (third_head, third_epoch));
                 }
+                let kept_pair = roster.voice_pair(target_device, target).unwrap();
                 drop(roster);
                 assert!(capture()
                     .remove_governed_admission(old_founder, &fresh)
@@ -3679,6 +3680,10 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                     assert!(unfinished.voice_pair(target_device, target).is_none());
                     assert!(unfinished.voice_pair(survivor_device, survivor).is_none());
                     drop(unfinished);
+                    // A pair kept from before still names the selected tip and
+                    // epoch. Only asking a new roster reveals the Remove.
+                    let kept = kept_pair.selection();
+                    assert_eq!((kept.1, kept.2), (third_head, third_epoch));
                     let entry = std::fs::read_dir(head.parent().unwrap())
                         .unwrap()
                         .map(|item| item.unwrap().path())
