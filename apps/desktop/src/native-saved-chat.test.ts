@@ -185,7 +185,7 @@ test("native conversation formats the selected body and opens links only on deli
       text:"**Bold** @[Rowan] ||concealed phrase|| [docs](https://example.test/a) ![picture](cid:abc) [[Home]]"},
       {action:"13".repeat(32), certainty:"proven", text:"Reply",
         presentation:{signer:"14".repeat(32),presented_ms:"2",reply_to:"12".repeat(32)}}],
-    mentionName:"Rowan", openLink:url => links.push(url), loading:false, loaded:true, failure:null, more:false,
+    mentionName:"Rowan", openReference:(kind,id) => links.push(kind + ":" + id), openLink:url => links.push(url), loading:false, loaded:true, failure:null, more:false,
     text:"", busy:false, send(){}, refresh(){}, loadMore(){}, change(){},
   }});
   try {
@@ -193,9 +193,12 @@ test("native conversation formats the selected body and opens links only on deli
     const body = target.querySelector<HTMLElement>(`[id="native-message-${"12".repeat(32)}"] .m-body .text`)!;
     assert.equal(body.querySelector("strong")?.textContent, "Bold");
     assert.equal(body.querySelector(".mention-me")?.textContent, "@Rowan");
-    assert.match(body.textContent!, /!\[picture\]\(cid:abc\).*\[\[Home\]\]/);
+    assert.match(body.textContent!, /!\[picture\]\(cid:abc\).*Home/);
+    assert.equal(body.querySelector("[data-native-wiki]")?.getAttribute("data-native-wiki"), "Home");
     assert.equal(body.querySelector("a[href], img, video, audio"), null);
     assert.deepEqual(links, []);
+    body.querySelector<HTMLElement>("[data-native-wiki]")!.click();
+    assert.deepEqual(links.splice(0), ["wiki:Home"]);
     const spoiler = body.querySelector<HTMLElement>("[data-spoiler]")!;
     for (const preview of [".native-reply", ".reply-quote"]) {
       assert.match(target.querySelector(preview)!.textContent!, /Hidden text/);
@@ -912,4 +915,38 @@ test("a mounted press shows an immediate provisional echo, preserves spoilers an
   data.set({rows:[],own:{}}); flushSync(); assert.equal(echoRows().length,1,"a verified deletion cannot resurrect on a later read");
   app.finishEcho(tokens[1],null); flushSync(); assert.equal(echoRows().length,0);
   await unmount(app); target.remove();
+});
+
+test("a rejected V2 edit stays editable and UTF-8 bytes determine the limit", async () => {
+  const target = document.createElement("div");
+  document.body.append(target);
+  const action = "11".repeat(32);
+  const changes: unknown[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows:[{ordinal:"0", action, signer:"22".repeat(32), channel:"1", presented_ms:"1",
+      status:"submitted", body:{kind:"create", text:"Before", reply_to:null}}],
+    own:{[action]:{scanning:false,item:{revision:action,text:"Before",status:"submitted"}}},
+    loading:false, loaded:true, failure:null, more:false, busy:false, text:"",
+    send(){},refresh(){},loadMore(){},change(){},mutate(...args){changes.push(args);}
+  }});
+  try {
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[aria-label="Edit"]')!.click();
+    flushSync();
+    const field = target.querySelector<HTMLTextAreaElement>(".msg-edit textarea")!;
+    for (const size of [2049,2048]) {
+      field.value = "🐱".repeat(size);
+      field.dispatchEvent(new w.Event("input", {bubbles:true}));
+      flushSync();
+      field.form!.dispatchEvent(new w.Event("submit", {bubbles:true,cancelable:true}));
+      flushSync();
+      if (size === 2049) {
+        assert.equal(changes.length,0);
+        assert.equal(target.querySelector(".msg-edit textarea"),field);
+        assert.equal(field.value,"🐱".repeat(size));
+        assert.match(target.textContent ?? "", /8,192/);
+      }
+    }
+    assert.deepEqual(changes,[[action,action,"🐱".repeat(2048)]]);
+  } finally { await unmount(app); target.remove(); }
 });

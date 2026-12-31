@@ -1230,10 +1230,14 @@ try {
     await cdp.navigate(URL_UNDER_TEST + "&nativeText=empty");
     await cdp.waitReady();
     const reviewed = await cdp.eval(`(async()=>{
+      // V2 shares the tabbed start surface: Join and Found are separate panes, so the
+      // "founding is blocked while joining" check visits the Found tab mid-join.
       const form=document.querySelector('[aria-label="Find or create a group"]');
-      const field=form.querySelector("textarea");
       const button=label=>[...form.querySelectorAll("button")].find(b=>b.textContent.trim()===label);
       const wait=async check=>{const deadline=performance.now()+8000;while(!check()){if(performance.now()>deadline)throw Error("Invite form did not settle");await new Promise(r=>setTimeout(r,10));}};
+      const tab=name=>{form.querySelector("#start-tab-"+name).click();};
+      tab("join");await wait(()=>!!form.querySelector("#start-panel-join textarea"));
+      let field=form.querySelector("#start-panel-join textarea");
       const type=code=>{field.value=code;field.dispatchEvent(new Event("input",{bubbles:true}));};
       const native=window.__TAURI_INTERNALS__, original=native.invoke;
       const calls=[];let admissions=0, connects=0, finishJoin;
@@ -1252,8 +1256,13 @@ try {
         type("old");await wait(()=>button("Review invite")&&!button("Review invite").disabled);
         button("Review invite").click();
         await wait(()=>calls.length>=2);
-        const peerGroup=[...form.querySelectorAll("h3")].some(h=>h.textContent==="Create a peer-to-peer group");
-        const editable=!!button("Reviewing invite\u2026") && !field.disabled && !!button("Create group")&&!button("Create group").disabled;
+        const peerGroup=form.querySelector("#start-tab-found .st-path-t")?.textContent==="Found a server";
+        let editable=!!button("Reviewing invite\u2026") && !field.disabled;
+        // A review never dials, so founding stays available while it runs.
+        tab("found");await wait(()=>!!button("Create group"));
+        editable=editable && !button("Create group").disabled;
+        tab("join");await wait(()=>!!form.querySelector("#start-panel-join textarea"));
+        field=form.querySelector("#start-panel-join textarea");
         type("new");await wait(()=>button("Review invite")&&!button("Review invite").disabled);
         button("Review invite").click();await wait(()=>!!button("Join directly"));
         const automaticDials=connects;
@@ -1262,7 +1271,10 @@ try {
         await wait(()=>!button("Join directly").disabled);
         button("Join directly").click();
         await wait(()=>!!button("Joining\u2026") && !!finishJoin);
-        const joining=!!button("Create group") && button("Create group").disabled;
+        tab("found");await wait(()=>!!button("Create group"));
+        const joining=button("Create group").disabled;
+        tab("join");await wait(()=>!!form.querySelector("#start-panel-join textarea"));
+        field=form.querySelector("#start-panel-join textarea");
         finishJoin();await wait(()=>!!button("Join directly"));
         return {peerGroup, editable, reviewed:calls.at(-1)==="new", automaticDials, admissions, connects, joining};
       } finally {native.invoke=original;}

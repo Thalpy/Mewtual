@@ -4,6 +4,14 @@ All notable changes to Mewtual are documented here.
 
 ## [Unreleased]
 
+- **Chat V2 composer and message tools.** Format text, mention members, insert emoji and attach files from the composer. Search loaded messages, pin them temporarily and follow group references. Oversized edits stay open for correction. Pending messages shows V2 requests and the group picker respects the one-group limit.
+
+- **Chat V2 gets the proper start screen back.** Joining and founding a group use the wide Join a server and Found a server tabs again. Review an invite to see its signature and expiry, then type the founder's IP address and join. If the join fails, you see what went wrong and what to check.
+- **Inviting in Chat V2.** Founders have the Invite someone button in the sidebar again. Server settings, Invites shows the invite with Copy and a QR code, and explains that you send your IP address with it. Members, Leave and the other V2 settings pages match the rest of settings, with names, avatars and roles.
+- The V2 member list gains search for groups of more than six, and its direct-contact controls are laid out properly.
+- **Chat V2 messages get through a busy moment.** Sending, publishing and receiving wait out a short local delay instead of dropping the attempt. When several people's messages are missed at once, each person gets a catch-up turn. A full offline outbox empties again once others are back.
+- Chat V2 shows the newest received messages in a long chat, and "Earlier messages" loads older ones. Your draft clears after a send even if you switch groups, and text stays in the box when an edit cannot be saved. One unreadable message no longer hides the ones after it.
+
 ## [0.3.0-alpha.25] - 2026-12-15
 
 - Flipnote drawing in Studio uses pixel-sized artwork and shape-preview canvases at every zoom level, reusable artwork buffers, and vector grid and cursor guides. Pen and cursor updates paint once per display frame, and the grid and onion skin redraw independently. Fit respects both the available width and height.

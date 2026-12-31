@@ -259,6 +259,12 @@ function nativeConceal(text: string, effect?: string, label = "Reveal hidden tex
 // truncating inside a long spoiler cannot expose the beginning of its body.
 export function nativeMessagePreview(text: string, limit: number): string {
   if (!text.includes("||") && !/\[fx:(blur|censor)\]/i.test(text)) return text.slice(0, limit);
+  return nativeSearchText(text).slice(0, limit);
+}
+
+// Search what the reader can select, without indexing hidden content or
+// turning remote references into network requests.
+export function nativeSearchText(text: string): string {
   // Use the same parsed controls as the body. A literal delimiter inside
   // inline code must not consume the opening delimiter of a real spoiler.
   const template = document.createElement("template");
@@ -266,7 +272,9 @@ export function nativeMessagePreview(text: string, limit: number): string {
   for (const control of template.content.querySelectorAll("[data-spoiler], [data-fx-conceal]")) {
     control.replaceWith("〔Hidden text〕");
   }
-  return (template.content.textContent ?? "").slice(0, limit);
+  // textContent omits line break elements, joining unrelated words.
+  for (const br of template.content.querySelectorAll("br")) br.replaceWith("\n");
+  return template.content.textContent ?? "";
 }
 
 // A paste can contain thousands of effects. Keep the whole message readable
@@ -301,6 +309,11 @@ const nativeText = new Marked({
     { ...textEffect, renderer(token) {
       return token.effect === "censor" || token.effect === "blur" ? nativeConceal(token.text, token.effect) : textEffectHtml(token.effect, token.text);
     } },
+    // These controls have no href. Only the mounted V2 conversation can
+    // resolve them against its selected workspace on deliberate activation.
+    { ...wikiLink, renderer(token) {
+      return `<a role="link" tabindex="0" class="wikilink" data-native-wiki="${escAttr(token.page)}">${escText(token.text)}</a>`;
+    } },
     emoji, mention, { ...spoiler, renderer(token) { return nativeConceal(token.text); } },
   ],
   renderer: {
@@ -309,6 +322,8 @@ const nativeText = new Marked({
     link(token) {
       const file = nativeFileControl(token.href,token.text);
       if (file) return file;
+      const local = /^(status|event):([a-zA-Z0-9_-]{1,64})$/.exec(token.href);
+      if (local) return `<a role="link" tabindex="0" data-native-${local[1]}="${local[2]}">${escText(token.text)}</a>`;
       const url = token.href.replace(/^https?:\/\//i, scheme => scheme.toLowerCase());
       if (!/^https?:\/\/[^/?#]/.test(url) || /[\s\p{Cc}]/u.test(url) || new TextEncoder().encode(url).length > 4096) return escText(token.raw);
       return `<a role="link" tabindex="0" data-external-url="${escAttr(url)}">${this.parser.parseInline(token.tokens)}</a>`;
@@ -324,7 +339,7 @@ export function renderNativeMessage(text: string, me: string | readonly string[]
   const html = value.length > 2048 || value.split(/\[fx:/i, 6).length > 5
     ? nativePlainBody(value) : nativeText.parseInline(value) as string;
   return DOMPurify.sanitize(html, {
-    ...SANITIZE, ALLOWED_ATTR: [...SANITIZE.ALLOWED_ATTR, "data-external-url", "data-native-file"], ALLOW_DATA_ATTR: false,
+    ...SANITIZE, ALLOWED_ATTR: [...SANITIZE.ALLOWED_ATTR, "data-external-url", "data-native-file", "data-native-wiki", "data-native-status", "data-native-event"], ALLOW_DATA_ATTR: false,
   }) as string;
 }
 
