@@ -2805,7 +2805,21 @@ async fn native_text_offline_bubbles_merge_through_the_only_remaining_tcp_bridge
     // founder lived. Neither holder has selected an action from the other.
     for (holder, absent) in [(&holder_left, &right), (&holder_right, &left)] {
         for (id, _) in absent.originals {
-            assert_eq!(holder.selected(id).await.unwrap(), None);
+            // The row is live here, so a background worker may briefly hold
+            // its metadata slot. Only Busy retries, and never for long.
+            let read = timeout(LOCAL_SELECTION, async {
+                loop {
+                    match holder.selected(id).await {
+                        Err(catcoms_app::store::V2MemberSaveRefusal::Busy) => {
+                            SystemClock.sleep(Duration::from_millis(25)).await;
+                        }
+                        read => return read,
+                    }
+                }
+            })
+            .await
+            .expect("the holder's archive becomes readable");
+            assert_eq!(read.unwrap(), None);
         }
     }
     author_left.close().await;
