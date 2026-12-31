@@ -10380,3 +10380,29 @@ The browser uses one shared capture, two independent WebRTC connections,
 one mute and one camera control. The session reports connected only after
 both local connections succeed. Each participant must be able to reach
 both others. This is a fixed three-way mesh without a conferencing server.
+
+### Joining a Chat V2 voice room
+
+Use `native_voice_call` with action `room` to join and poll, or `leave`
+to exit. Supply server, expectedContext, channel and a fresh local attempt
+token. Include video=true only for camera consent. No peer is selected.
+The room reply carries phase=room, full and members (peer, admission,
+nonce and video). Alone or awaiting agreement, members is empty. Each
+change replaces the entire media attempt. Supply the enrollment token
+as `room` alongside a distinct attempt on all child call commands.
+
+On an existing authenticated member connection, MV2R version 1 carries
+the selected profile, tip, big-endian epoch and channel, sender and
+recipient device/admission pairs, sender video byte, 32-byte enrollment
+nonce and fresh 32-byte challenge. The reply echoes that request and adds
+the responder nonce, a byte (audio 0, video 1, full 2) and the BLAKE3
+digest over MV2R/view/1 followed by the sorted device, admission, nonce
+and video byte for each participant. Room media prefixes each inner
+bilateral frame with MV2C version 1 and this 32-byte digest. The MV2G
+envelope still surrounds each three-person leg. Direct mode is unchanged.
+
+After independent challenges establish the room, an authenticated, fresh
+exchange of media control with the matching view and nonce echo can renew
+that peer's presence. An unconfirmed hello cannot renew it. Loss of agreement
+revokes the current attempt through transport admission. Even if the same
+participants agree again, they must negotiate fresh media.

@@ -8331,3 +8331,19 @@ other participants can hear or see each other. Media is never forwarded
 by the app. Ending one local leg stops both. Other devices may continue
 until they detect loss. Each participant sees the other two devices'
 direct connectivity information.
+
+Joining a channel consents to automatic connection to other eligible
+devices in the room, up to three devices including this one. The explicit
+device selection rules above apply to direct calls. An empty room opens
+no capture. Discovery can reveal interest in joining and camera preference
+to other reachable members of the channel. No central service certifies
+occupancy. A partition, a slow peer or conflicting reports may interrupt
+a call or temporarily produce different local participant lists.
+
+An incoming probe alone never enrolls its sender. Each participant must
+independently answer a local challenge on an authorized connection. The
+view digest binds media to the current enrollment nonces and permissions,
+and conveys no authority by itself. Changed views require fresh media
+negotiation. Camera capture requires unanimous opt-in. Leaving ends local
+media immediately. A remote departure can remain visible until presence
+expires, and previously delivered media cannot be recalled.

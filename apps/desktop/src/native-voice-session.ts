@@ -118,9 +118,15 @@ export class NativeVoiceSession {
     } catch { /* The view or vault may already be closed. */ }
   }
 
+  /** Enforce deadlines without starting signalling. A room can be waiting
+   * for presence and therefore unable to safely advance this attempt. */
+  checkExpiry() {
+    if (!this.fresh()) this.end(LOST);
+  }
+
   async tick() {
-    if (!this.fresh()) return this.end(LOST);
-    if (this.sending) return;
+    this.checkExpiry();
+    if (this.stopped || this.sending) return;
     this.sending = true;
     const request: VoiceRequest = this.submission
       ? { ...this.target, ...this.submission }

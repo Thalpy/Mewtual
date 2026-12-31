@@ -2,6 +2,7 @@
 //! The only path for the descriptions between them is the connected mesh.
 //! The opt-in browser test also exercises the live WebRTC audio path.
 mod group;
+mod room;
 use super::*;
 use tauri::ipc::InvokeResponse;
 
@@ -146,6 +147,57 @@ async fn participants<'a>(
     } else {
         (b, a)
     }
+}
+
+/// Busy after preparing a start must leave neither an active call nor the
+/// pending reservation behind. A renderer retries with the same attempt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_voice_busy_at_final_admission_allows_same_attempt_retry() {
+    use std::sync::atomic::Ordering;
+
+    let root = tempfile::tempdir().unwrap();
+    let (founder, member) = joined_pair(root.path()).await;
+    {
+        let caller = Participant::select(&founder, 1).await;
+        let state = founder.app.state::<AppState>();
+        let calls = &state.native_text.voice;
+        assert!(!calls.has_attempt());
+        calls.force_start_busy.store(true, Ordering::SeqCst);
+        let mut args = caller.request.clone();
+        args["action"] = json!("start");
+
+        // Bypass the usual Busy retry helper so the failed attempt can be
+        // inspected before a retry. Earlier transient refusals do not consume
+        // the hook and must not be mistaken for the final admission failure.
+        timeout(LOCAL_SELECTION, async {
+            loop {
+                let reply = invite_command(&founder.window, COMMAND, args.clone());
+                let work = founder.queue.lock().unwrap().pop();
+                if let Some(work) = work {
+                    work.await;
+                }
+                let InvokeResponse::Err(error) = reply.await.unwrap() else {
+                    panic!("start succeeded despite forced final admission refusal");
+                };
+                assert_eq!(error.0, json!(BUSY));
+                assert!(!calls.has_attempt(), "Busy left an abandoned voice attempt");
+                if !calls.force_start_busy.load(Ordering::SeqCst) {
+                    break;
+                }
+                SystemClock.sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("start reached final admission");
+
+        assert_eq!(caller.success("start", None).await["phase"], "waiting");
+        assert!(calls.has_attempt());
+        assert_eq!(caller.success("poll", None).await["phase"], "waiting");
+        assert_eq!(caller.success("end", None).await["phase"], "ended");
+        assert!(!calls.has_attempt());
+    }
+    member.close().await;
+    founder.close().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

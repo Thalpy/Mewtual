@@ -7,7 +7,9 @@ use catcoms_replication::chat::owner_header::OwnerBodyId;
 use std::time::Duration;
 
 mod group;
+mod lobby;
 mod protocol;
+mod room;
 mod session;
 use protocol::{now, valid_sdp, Handshake};
 use session::Session;
@@ -19,6 +21,7 @@ const INVALID: &str = "Invalid voice request.";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
+    room: Option<[u8; 16]>,
     other: Option<(DeviceId, OwnerBodyId)>,
     video: bool,
     server: u64,
@@ -62,7 +65,13 @@ fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
     } else {
         None
     };
+    let room = if fields.contains_key("room") {
+        Some(membership::decode_exact_hex(text("room")?)?)
+    } else {
+        None
+    };
     let mut key = Key {
+        room,
         other,
         video,
         server: fields
@@ -75,7 +84,9 @@ fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
         admission: OwnerBodyId::from_bytes(membership::decode_exact_hex(text("admission")?)?),
         attempt: membership::decode_exact_hex(text("attempt")?)?,
     };
-    if key.server == 0
+    if room == Some([0; 16])
+        || room == Some(key.attempt)
+        || key.server == 0
         || key.context == [0; 32]
         || key.attempt == [0; 16]
         || channel.to_string() != text("channel")?
@@ -84,7 +95,10 @@ fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
     }
     let action = match (
         text("action")?,
-        fields.len() - usize::from(video) - 2 * usize::from(other.is_some()),
+        fields.len()
+            - usize::from(room.is_some())
+            - usize::from(video)
+            - 2 * usize::from(other.is_some()),
     ) {
         ("start", 7) => Action::Start,
         ("poll", 7) => Action::Poll,
@@ -121,7 +135,12 @@ struct Slot {
 }
 
 pub(super) struct Calls {
+    #[cfg(test)]
+    pub(super) force_start_busy: std::sync::atomic::AtomicBool,
     slot: StdMutex<Slot>,
+    joined: StdMutex<Option<lobby::Joined>>,
+    presence: Arc<Semaphore>,
+    room_driver: Arc<Semaphore>,
     // Never queue renderer-controlled SDP or wait behind a network turn.
     command: Arc<Semaphore>,
     driver: Arc<Semaphore>,
@@ -129,7 +148,12 @@ pub(super) struct Calls {
 impl Default for Calls {
     fn default() -> Self {
         Self {
+            #[cfg(test)]
+            force_start_busy: Default::default(),
             slot: StdMutex::new(Slot::default()),
+            joined: StdMutex::default(),
+            presence: Arc::new(Semaphore::new(1)),
+            room_driver: Arc::new(Semaphore::new(1)),
             command: Arc::new(Semaphore::new(1)),
             driver: Arc::new(Semaphore::new(1)),
         }
@@ -137,6 +161,8 @@ impl Default for Calls {
 }
 
 struct Call {
+    // Pin the exact enrollments, including a restart on the same device.
+    cohort: Option<[u8; 32]>,
     key: Key,
     source: connected::Source,
     attempts: Vec<NativeVoiceAttempt>,
@@ -145,6 +171,20 @@ struct Call {
 }
 
 impl Call {
+    fn heartbeat(&self, calls: &Calls, peer: (DeviceId, OwnerBodyId)) {
+        if self.stop.is_cancelled() {
+            return;
+        }
+        if let (Some(digest), Some(token)) = (self.cohort, self.key.room) {
+            if let Some(room) = calls
+                .room()
+                .filter(|room| room.token() == token && self.source.same_voice_row(room.source()))
+            {
+                room.heartbeat(peer, digest);
+            }
+        }
+    }
+
     fn recheck(
         &self,
         roster: &catcoms_app::store::NativeTextRoster,
@@ -184,6 +224,12 @@ impl Call {
 }
 
 impl Calls {
+    #[cfg(test)]
+    pub(super) fn has_attempt(&self) -> bool {
+        let slot = self.slot.lock().unwrap();
+        slot.pending.is_some() || slot.current.is_some()
+    }
+
     fn current(&self) -> Option<Arc<Call>> {
         self.slot.lock().ok()?.current.clone()
     }
@@ -211,11 +257,18 @@ pub(super) fn accepts(
     source: &connected::Source,
     request: &catcoms_net::NativeChatMemberDependencyIncoming,
 ) -> Option<OwnerBodyId> {
-    let call = state.native_text.voice.current()?;
-    if !call.source.same_voice_row(source) || call.stop.is_cancelled() {
+    let (_, wire) = request.current_data()?;
+    let calls = &state.native_text.voice;
+    if let Some(id) = calls.room().and_then(|room| room.accepts(source, wire)) {
+        return Some(id);
+    }
+    let call = calls.current()?;
+    if !calls.permits(&call, source)
+        || !call.source.same_voice_row(source)
+        || call.stop.is_cancelled()
+    {
         return None;
     }
-    let (_, wire) = request.current_data()?;
     let h = call.handshake.lock().ok()?;
     let at = now();
     if h.accepts(0, at, wire) {
@@ -254,46 +307,63 @@ impl catcoms_rt::RequestAuthority for Deadline {
 }
 
 /// Invoked only after the original carrier and authenticated member grant
-/// have been checked. Reacquire membership before each response, including
-/// heartbeat-only replies. The returned scope still gates the lower write.
-pub(super) async fn receive(
+/// have been checked. Consume the fresh selection from the same paid
+/// opening turn, with no suspension or second trip through its FIFO.
+/// The returned scope still gates the lower write.
+pub(super) fn receive(
     state: &AppState,
     source: &connected::Source,
     peer: DeviceId,
     admission: OwnerBodyId,
     wire: &[u8],
     trust: &RequestCancellation,
+    selected: &NativeVoicePair,
 ) -> Option<(Vec<u8>, RequestCancellation)> {
-    let call = state.native_text.voice.current()?;
-    if !call.source.same_voice_row(source) || !call.live() {
+    let calls = &state.native_text.voice;
+    if let Some(room) = calls
+        .room()
+        .filter(|room| room.accepts(source, wire) == Some(admission))
+    {
+        return room.respond(source, peer, admission, wire, trust, selected);
+    }
+    let call = calls.current()?;
+    if !calls.permits(&call, source) || !call.source.same_voice_row(source) || !call.live() {
         return None;
     }
     let edge = call
         .attempts
         .iter()
         .position(|a| a.matches_peer(peer, admission))?;
-    let roster = match voice_routes::roster(state, source).await {
-        Ok(v) => v,
-        Err(membership::BUSY) => return None,
-        Err(_) => {
-            call.retire(state);
-            return None;
-        }
-    };
-    let scope = call.recheck(&roster)?;
+    // Both legs were captured together. Any governing edit changes the
+    // exact tip and a pending Remove prevents opening *either* leg.
+    call.attempts[edge].recheck_pair(source.channel(), selected)?;
+    let scope = call.stop.clone();
     let mut h = call.handshake.lock().ok()?;
     if trust.is_cancelled() || scope.is_cancelled() {
         return None;
     }
     let reply = h.respond(edge, now(), wire)?;
+    // A hello without the local nonce echo does not count as a heartbeat.
+    let confirmed = match &*h {
+        Session::Pair(h) => h.peer_nonce().is_some(),
+        Session::Group(g) => g.confirmed_edge(edge),
+    };
     drop(h);
+    if confirmed {
+        call.heartbeat(calls, (peer, admission));
+    }
     Some((
         reply,
         scope.require_also(Arc::new(Deadline(Arc::downgrade(&call.handshake)))),
     ))
 }
 
-fn capture(state: &AppState, key: &Key) -> Result<connected::Source, &'static str> {
+fn capture(
+    state: &AppState,
+    server: u64,
+    context: [u8; 32],
+    channel: u128,
+) -> Result<connected::Source, &'static str> {
     let generation = state.ui_session_generation.load(Ordering::SeqCst);
     if ui_session_closed(state) || state.native_text.sources.is_closing_cached() {
         return Err(ENDED);
@@ -302,8 +372,8 @@ fn capture(state: &AppState, key: &Key) -> Result<connected::Source, &'static st
     let account = keep_session::current(state, generation).ok_or(ENDED)?;
     let mut payment = Some(state.native_text.ui_budget.prepare().map_err(|_| BUSY)?);
     let table = state.servers.try_lock().map_err(|_| BUSY)?;
-    let row = table.native(&key.server).ok_or(ENDED)?;
-    if row.data().request != key.context || row.data().channel != key.channel {
+    let row = table.native(&server).ok_or(ENDED)?;
+    if row.data().request != context || row.data().channel != channel {
         return Err(ENDED);
     }
     connected::Source::for_installed(generation, &target, row, account, &mut payment).ok_or(ENDED)
@@ -317,18 +387,42 @@ fn refusal(error: &'static str) -> &'static str {
     }
 }
 
-async fn start<R: tauri::Runtime>(
-    app: &tauri::AppHandle<R>,
+// Preparation is private. A Busy result must never publish a nonce.
+async fn start(
     state: &AppState,
     source: connected::Source,
     key: &Key,
-) -> Result<Arc<Call>, &'static str> {
+) -> Result<(Arc<Call>, Option<OwnedSemaphorePermit>, voice_routes::Turn), &'static str> {
     let calls = &state.native_text.voice;
+    let cohort = calls.binding(key, &source)?;
+    // Take the cancellation scope before the first suspension. A later
+    // return to the same devices must not revive this attempt. Both send
+    // and reply paths carry call.stop through transport admission.
+    let view_scope = match (cohort, key.room) {
+        (Some(view), Some(token)) => Some(
+            calls
+                .room()
+                .filter(|r| r.token() == token && r.source().same_voice_row(&source))
+                .and_then(|r| r.authority(view))
+                .ok_or(ENDED)?,
+        ),
+        (None, None) => None,
+        _ => return Err(ENDED),
+    };
     let driver = calls.driver.clone().try_acquire_owned().map_err(|_| BUSY)?;
-    let roster = voice_routes::roster(state, &source)
+    let (roster, turn) = voice_routes::roster(state, &source)
         .await
         .map_err(refusal)?;
     let pair = roster.voice_pair(key.peer, key.admission).ok_or(ENDED)?;
+    // Endpoints may survive a governing edit. Presence must have been
+    // established under this exact profile, tip, epoch and channel.
+    if cohort.is_some()
+        && !calls
+            .room()
+            .is_some_and(|room| room.matches_selection(&pair))
+    {
+        return Err(ENDED);
+    }
     let attempt = NativeVoiceAttempt::begin(
         source.negative(),
         key.channel,
@@ -337,14 +431,20 @@ async fn start<R: tauri::Runtime>(
         key.admission,
     )
     .ok_or(ENDED)?;
-    let stop = attempt.recheck(key.channel, Some(&roster)).ok_or(ENDED)?;
+    let mut stop = attempt.recheck(key.channel, Some(&roster)).ok_or(ENDED)?;
+    if let Some(scope) = view_scope {
+        stop = stop.require_also(Arc::new(scope));
+        if stop.is_cancelled() {
+            return Err(ENDED);
+        }
+    }
     let mut nonce = [0; 32];
     OsCryptoRng.fill_bytes(&mut nonce);
     if nonce == [0; 32] {
         return Err(ENDED);
     }
     let mut attempts = vec![attempt];
-    let (handshake, stop) = if let Some((peer, admission)) = key.other {
+    let (mut handshake, stop) = if let Some((peer, admission)) = key.other {
         let next = roster.voice_pair(peer, admission).ok_or(ENDED)?;
         let additional =
             NativeVoiceAttempt::begin(source.negative(), key.channel, &roster, peer, admission)
@@ -378,28 +478,21 @@ async fn start<R: tauri::Runtime>(
             stop,
         )
     };
+    if let Some(view) = cohort {
+        match &mut handshake {
+            Session::Pair(h) => h.bind_room(view),
+            Session::Group(g) => g.bind_room(view),
+        }
+    }
     let call = Arc::new(Call {
+        cohort,
         key: key.clone(),
         source,
         attempts,
         stop,
         handshake: Arc::new(StdMutex::new(handshake)),
     });
-    {
-        let mut slot = calls.slot.lock().map_err(|_| ENDED)?;
-        if slot.pending.as_ref() != Some(key) || slot.current.is_some() || call.stop.is_cancelled()
-        {
-            return Err(ENDED);
-        }
-        slot.pending = None;
-        slot.current = Some(call.clone());
-    }
-    drop(tauri::async_runtime::spawn(drive(
-        app.clone(),
-        call.clone(),
-        driver,
-    )));
-    Ok(call)
+    Ok((call, Some(driver), turn))
 }
 
 async fn drive<R: tauri::Runtime>(
@@ -424,7 +517,7 @@ async fn drive<R: tauri::Runtime>(
 
 async fn drive_edge(state: &AppState, call: &Call, edge: usize, peer: (DeviceId, OwnerBodyId)) {
     let mut stop = call.stop.clone();
-    while call.live() {
+    while call.live() && state.native_text.voice.permits(call, &call.source) {
         let request = call
             .handshake
             .lock()
@@ -454,9 +547,13 @@ async fn drive_edge(state: &AppState, call: &Call, edge: usize, peer: (DeviceId,
                     let Ok(mut h) = call.handshake.lock() else {
                         break;
                     };
-                    if !h.accept(edge, now(), &reply) {
+                    // Revocation may have raced a completed network read or
+                    // the post-response roster check. Do not advance stale SDP.
+                    if call.stop.is_cancelled() || !h.accept(edge, now(), &reply) {
                         break;
                     }
+                    drop(h);
+                    call.heartbeat(&state.native_text.voice, peer);
                 }
                 Err(voice_routes::OFFLINE | membership::BUSY) => {}
                 Err(_) => break,
@@ -476,6 +573,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
     {
         invoke.resolver.reject(INVALID);
         return true;
+    }
+    if matches!(invoke.message.payload(),InvokeBody::Json(body) if matches!(body.get("action").and_then(|v|v.as_str()),Some("room"|"leave")))
+    {
+        return lobby::route(invoke, spawn);
     }
     let app = invoke.message.webview_ref().app_handle().clone();
     let (key, edge, action) = match parse(invoke.message.payload()) {
@@ -504,7 +605,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let source = if matches!(action, Action::Start)
             && !(key.other.is_some() && calls.current().is_some_and(|c| c.key == key))
         {
-            let source = capture(&state, &key)?;
+            let source = capture(&state, key.server, key.context, key.channel)?;
             let mut slot = calls.slot.lock().map_err(|_| ENDED)?;
             if slot.current.is_some() {
                 return Err(BUSY);
@@ -530,8 +631,8 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         let state = app.state::<AppState>();
         let starting = source.is_some();
         let result = async {
-            let call = if let Some(source) = source {
-                start(&app, &state, source, &key).await?
+            let (call, driver, turn) = if let Some(source) = source {
+                start(&state, source, &key).await?
             } else {
                 let call = state
                     .native_text
@@ -539,7 +640,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     .current()
                     .filter(|c| c.key == key && c.live())
                     .ok_or(ENDED)?;
-                let roster = match voice_routes::roster(&state, &call.source).await {
+                let (roster, turn) = match voice_routes::roster(&state, &call.source).await {
                     Ok(v) => v,
                     Err(membership::BUSY) => return Err(BUSY),
                     Err(_) => {
@@ -548,8 +649,20 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                     }
                 };
                 call.recheck(&roster).ok_or(ENDED)?;
-                call
+                (call, None, turn)
             };
+            #[cfg(test)]
+            if starting
+                && state
+                    .native_text
+                    .voice
+                    .force_start_busy
+                    .swap(false, Ordering::SeqCst)
+            {
+                let slot = state.native_text.voice.slot.lock().unwrap();
+                assert!(slot.current.is_none() && slot.pending.as_ref() == Some(&key));
+                return Err(BUSY);
+            }
             let commit = state
                 .ui_session_commit
                 .clone()
@@ -557,7 +670,10 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 .map_err(|_| BUSY)?;
             let store = state.store.try_lock().map_err(|_| BUSY)?;
             let table = state.servers.try_lock().map_err(|_| BUSY)?;
-            if !call.source.still_installed(&state, &store, &table) || call.stop.is_cancelled() {
+            if !state.native_text.voice.permits(&call, &call.source)
+                || !call.source.still_installed(&state, &store, &table)
+                || call.stop.is_cancelled()
+            {
                 return Err(ENDED);
             }
             let mut handshake = call.handshake.lock().map_err(|_| ENDED)?;
@@ -565,11 +681,36 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             if call.stop.is_cancelled() {
                 return Err(ENDED);
             }
-            Ok((body, commit, store, table))
+            drop(handshake);
+            if starting {
+                // End can overtake any await in preparation. Check ownership
+                // again with the slot locked, after all fallible UI work.
+                let mut slot = state.native_text.voice.slot.lock().map_err(|_| ENDED)?;
+                if slot.pending.as_ref() != Some(&key)
+                    || slot.current.is_some()
+                    || call.stop.is_cancelled()
+                {
+                    return Err(ENDED);
+                }
+                slot.pending = None;
+                slot.current = Some(call.clone());
+            }
+            drop(turn);
+            Ok((body, commit, store, table, call, driver))
         }
         .await;
         match result {
-            Ok((body, _commit, _store, _table)) => resolver.resolve(body),
+            Ok((body, commit, store, table, call, driver)) => {
+                resolver.resolve(body);
+                drop((table, store, commit));
+                if let Some(driver) = driver {
+                    drop(tauri::async_runtime::spawn(drive(
+                        app.clone(),
+                        call,
+                        driver,
+                    )));
+                }
+            }
             Err(reason) => {
                 if starting || reason == ENDED {
                     state.native_text.voice.end(&key);

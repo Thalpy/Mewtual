@@ -1,29 +1,51 @@
 # Mewtual; Handover
 
-## Chat V2 two-person voice
+## Chat V2 channel voice and video
 
-On both desktops open the same native chat, open Voice, choose the other
-device and select Start voice. Stay in that chat. Each side needs current
-roster data, a connected Discovery route, microphone permission and a
-direct WebRTC path. Even peers with working chat can fail to establish
-audio through NAT or a firewall. Interfaces that advertise unsupported
-addresses can prevent negotiation even if a usable private address is also
-present. For a camera call both people choose Video instead and grant
-camera access. Pausing video sends black frames while audio continues.
-For a three-person call, each person chooses the other two devices in the
-same channel and mode, verifies both identities and starts the group call.
-All three devices need direct connections to each other. Two connections
-to the founder alone are insufficient. If one participant leaves, the
-others lose the group and must explicitly start a new call. There is no
-ringing, TURN or support for groups of more than three devices. The legacy call UI and earlier experimental voice
-handoff work below are separate.
+In a native chat, select **Join voice** and confirm **Join room**. No device
+selection is needed. You can be first in the room. Stay in that chat to
+remain joined. **Leave voice**, navigating away or locking ends your
+participation.
+
+Up to three devices can be in the room. Other channel members can join
+without another prompt. The room shows their names and fingerprints and
+automatically connects your microphone when someone joins. Direct media
+shares network addresses. Push to talk and mute still apply. Select
+**Allow video with my default camera** before joining to opt into video.
+Video requires everyone to opt in. A voice-only participant causes a switch
+to audio, and video may resume automatically after they leave. Pausing
+video sends black frames and stays paused when the membership changes.
+Leave the room to release the camera.
+
+Each participant needs current roster data, a connected Discovery route,
+microphone permission and a direct WebRTC path to each other participant.
+Camera permission is also needed for video. Even peers with working chat
+can fail to establish audio through NAT or a firewall. Interfaces that
+advertise unsupported addresses can prevent negotiation even if a usable
+private address is also present. Presence and media are separate. Entering
+a room does not prove connectivity. A connection failure can leave the
+room joined while media retries. When the group changes, media restarts
+for the remaining devices. If a saved headset is no longer available,
+leave voice and reset the microphone and output in **Voice & Calls**.
+
+For a call restricted to selected devices, open **Join voice**, set the
+same video preference on all participating desktops and select **Choose
+devices instead**. Each person selects the other one or two devices in
+that channel, verifies the identities and starts the call. A direct group
+call ends for everyone when a participant leaves. Direct calls and channel
+rooms are separate. There is no ringing, TURN or support for more than
+three devices. The legacy call UI and earlier experimental voice handoff
+work below are separate.
 
 Start with [the IPC and packet contract](INTERFACES.md#native-chat-v2-two-person-voice)
 and [the trust boundaries](THREAT-MODEL.md#native-chat-v2-call-control-capacity).
 The native session and handshake live in `native_text/voice.rs` and
-`voice/protocol.rs`. `voice_routes.rs` connects both row roles to the
-authenticated mesh. `NativeVoice.svelte`, `native-voice-session.ts` and
-`native-voice-rtc.ts` own explicit selection, polling and audio teardown.
+`voice/protocol.rs`. Channel presence lives in `voice/room.rs`.
+`voice_routes.rs` connects both row roles to the authenticated mesh.
+`NativeVoice.svelte` presents consent and controls. `native-voice-room.ts`
+maintains room enrollment across successive `native-voice-session.ts` and
+`native-group-session.ts` attempts. `native-voice-rtc.ts` and
+`native-group-rtc.ts` own capture and media teardown.
 
 The Tauri test `native_voice_two_vaults_exchange_audio_sdp_only_after_mutual_join`
 uses fixed descriptions to exercise signalling. To exercise browser audio

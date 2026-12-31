@@ -90,9 +90,15 @@ export class NativeGroupSession {
     return this.states.every((state, i) => state !== "connected" || this.edges[i].connected());
   }
 
-  async tick() {
+  /** Check both leg deadlines even when presence or another invoke is pending. */
+  checkExpiry() {
     if (!this.fresh() || !this.liveEdges()) return this.end(LOST);
-    if (this.polling) return;
+    for (const session of this.sessions) session.checkExpiry();
+  }
+
+  async tick() {
+    this.checkExpiry();
+    if (this.stopped || this.polling) return;
     this.polling = true;
     try {
       if (!this.media) {

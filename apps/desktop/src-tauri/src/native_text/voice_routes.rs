@@ -36,7 +36,9 @@ fn installed(state: &AppState, source: &Source) -> Result<(), &'static str> {
         .ok_or(listing::STALE)
 }
 
-// A turn covers exactly the local paid read. A cancelled task may leave
+pub(super) type Turn = tokio::sync::OwnedMutexGuard<()>;
+
+// A turn covers the local paid read and its synchronous installation fence. A cancelled task may leave
 // spawn_blocking finishing that read, but never frees its turn prematurely.
 // No session callback or transport wait runs with a member guard held.
 async fn local<T: Send + 'static>(
@@ -44,7 +46,7 @@ async fn local<T: Send + 'static>(
     source: &Source,
     scope: RequestCancellation,
     work: impl FnOnce(Local, RequestCancellation) -> Result<T, &'static str> + Send + 'static,
-) -> Result<T, &'static str> {
+) -> Result<(T, Turn), &'static str> {
     let turn = source
         .member_work()
         .foreground(scope.clone())
@@ -57,23 +59,28 @@ async fn local<T: Send + 'static>(
             membership::capture_joined_command(state, source).await?,
         ))
     };
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let _turn = turn;
+    // Keep the paid turn through the immediate installation check. If the
+    // blocking thread releases it first, the next queued reader can take the
+    // store lock before this future wakes. Under sustained traffic that
+    // discards even successful, already authenticated replies as Busy.
+    // Cancellation drops the turn with the blocking result. No guard reaches
+    // a network await or a session callback.
+    let (result, turn) = tauri::async_runtime::spawn_blocking(move || {
         if scope.is_cancelled() {
             return Err(listing::STALE);
         }
-        work(ready, scope)
+        work(ready, scope).map(|result| (result, turn))
     })
     .await
     .map_err(|_| listing::STALE)??;
     installed(state, source)?;
-    Ok(result)
+    Ok((result, turn))
 }
 
 pub(super) async fn roster(
     state: &AppState,
     source: &Source,
-) -> Result<NativeTextRoster, &'static str> {
+) -> Result<(NativeTextRoster, Turn), &'static str> {
     local(state, source, source.negative(), |ready, scope| {
         match ready {
             Local::Founder(prepared) => prepared.governed_roster(&scope),
@@ -121,7 +128,7 @@ pub(super) async fn exchange(
     } else {
         None
     };
-    let route = local(state, source, source.negative(), move |ready, scope| {
+    let (route, turn) = local(state, source, source.negative(), move |ready, scope| {
         match ready {
             Local::Founder(prepared) => {
                 prepared.prepare_founder_voice(&holder.ok_or(OFFLINE)?, peer, admission, scope)
@@ -143,10 +150,11 @@ pub(super) async fn exchange(
     if caller.is_cancelled() {
         return Err(listing::STALE);
     }
+    drop(turn);
     let reply = route.request(wire, caller).await.map_err(route_refusal)?;
     // Remote suspension can span removal or readmission of the same device.
     // Recheck before the caller applies the reply to the local handshake.
-    let current = match roster(state, source).await {
+    let (current, _turn) = match roster(state, source).await {
         Ok(current) => current,
         Err(membership::BUSY) => return Err(membership::BUSY),
         Err(_) => {
@@ -257,20 +265,41 @@ pub(super) async fn serve<R: tauri::Runtime>(
             .map_err(route_refusal)
         })
         .await;
-        let Ok(incoming) = opened else { continue };
+        let Ok((incoming, turn)) = opened else {
+            continue;
+        };
+        // Acquire the final installation fence *before* mutating sequence
+        // or cooldown state. No queued reader can take the store during
+        // handoff. Only synchronous, nonblocking response admission follows.
+        let Ok(_commit) = state.ui_session_commit.try_lock() else {
+            continue;
+        };
+        let Ok(store) = state.store.try_lock() else {
+            continue;
+        };
+        let Ok(table) = state.servers.try_lock() else {
+            continue;
+        };
+        if !source.still_installed(&state, &store, &table) {
+            continue;
+        }
+        drop(turn);
         let Some((peer, admission, bytes)) = incoming.data() else {
             continue;
         };
         let trust = wait.require_also(Arc::new(incoming.grant()));
-        let mut stop_work = trust.clone();
-        let Some((reply, caller)) = (tokio::select! {
-            biased;
-            _ = stop_work.cancelled() => None,
-            result = voice::receive(&state, source, peer, admission, bytes, &trust) => result,
-        }) else {
+        let Some((reply, caller)) = voice::receive(
+            &state,
+            source,
+            peer,
+            admission,
+            bytes,
+            &trust,
+            incoming.pair(),
+        ) else {
             continue;
         };
-        if incoming.data().is_some() && installed(&state, source).is_ok() {
+        if incoming.data().is_some() {
             let _ = incoming.respond(reply, caller);
         }
     }
