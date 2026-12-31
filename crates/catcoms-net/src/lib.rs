@@ -126,6 +126,7 @@ use tokio::task::JoinHandle;
 
 mod connection_leases;
 mod event_dispatch;
+mod native_call;
 mod native_chat_join;
 pub use native_chat_join::{
     NativeChatIngressAttachRefusal, NativeChatJoinIngress, NativeChatJoinRequests,
@@ -6148,7 +6149,7 @@ pub struct MeshService {
     native_chat_governing: Option<NativeChatJoinIngress>,
     native_file_pages: Option<(NativeChatJoinIngress, Arc<Semaphore>)>,
     native_studio_pages: Option<(NativeChatJoinIngress, Arc<Semaphore>)>,
-    native_call_signals: Option<(NativeChatJoinIngress, Arc<Semaphore>)>,
+    native_call_signals: Option<(NativeChatJoinIngress, Arc<native_call::Outbound>)>,
     native_chat_discovery: Option<NativeChatJoinIngress>,
     native_chat_dependency_outbound: Option<Arc<Semaphore>>,
     native_chat_inventory_outbound: Option<Arc<Semaphore>>,
@@ -6460,11 +6461,11 @@ impl MeshService {
         });
         let call_slot = native
             .as_ref()
-            .map(|_| Arc::new(native_chat_join::Slot::default()));
+            .map(|_| Arc::new(native_chat_join::Slot::calls()));
         let native_call_signals = call_slot.as_ref().map(|slot| {
             (
                 NativeChatJoinIngress(Arc::downgrade(slot)),
-                Arc::new(Semaphore::new(1)),
+                Arc::new(native_call::Outbound::default()),
             )
         });
         let native_chat_discovery = discovery_slot

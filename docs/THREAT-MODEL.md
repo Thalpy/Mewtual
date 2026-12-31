@@ -8264,3 +8264,11 @@ the same signed bytes and shares the absolute 30-second limit. The
 founder uses its normal exact request and nonce checks for every attempt.
 Transport custody keeps its own charge until the lower request retires,
 including when the client has already stopped waiting.
+
+## Native Chat V2 call control capacity
+
+A Noise peer can submit kind 37 before application authentication. The
+[call limits](INTERFACES.md#native-chat-v2-call-transport) constrain retained
+work and admission per mesh. They cannot prevent bandwidth consumption,
+multiple peer identities exhausting the queue, or a slow receiver blocking
+progress. They confer no right to ring, negotiate media or use devices.

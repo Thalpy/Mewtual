@@ -28,6 +28,7 @@ pub(super) enum RequestClass {
     Ordinary,
     Maintenance,
     Governing,
+    Call,
 }
 impl RequestClass {
     fn for_kind(kind: Option<u8>) -> Self {
@@ -36,12 +37,13 @@ impl RequestClass {
             // share one owner: using several tags never multiplies a peer's reserved capacity.
             Some(2 | 4 | 12 | 26) => Self::Maintenance,
             Some(CHAT_V2_GOVERNING_KIND) => Self::Governing,
+            Some(CHAT_V2_CALL_KIND) => Self::Call,
             _ => Self::Ordinary,
         }
     }
     fn index(self) -> usize {
         match self {
-            Self::Ordinary => 0,
+            Self::Ordinary | Self::Call => 0,
             Self::Maintenance => 1,
             Self::Governing => 2,
         }
@@ -49,6 +51,7 @@ impl RequestClass {
     fn has_capacity(self, &[ordinary, maintenance, governing]: &[usize; 3]) -> bool {
         match self {
             Self::Ordinary => ordinary + governing < 2,
+            Self::Call => ordinary == 0,
             Self::Maintenance => maintenance == 0,
             // A governing request still occupies one of the two ordinary
             // credits. Hold this extra limit through actual lower retirement.
@@ -63,6 +66,7 @@ struct Counts {
     records: usize,
     requests: usize,
     peers: HashMap<PeerId, [usize; 3]>,
+    call_rates: native_call::Rates,
 }
 #[derive(Default)]
 struct Pool(StdMutex<Counts>);
@@ -174,18 +178,18 @@ impl Budget {
             },
         )
     }
-    /// Call control has one incoming request per mesh in its own pool. A held
+    /// Call control has one request per peer in a bounded, isolated pool. A held
     /// call cannot spend the credits chat, history or governing requests need.
     pub(super) fn native_call() -> Arc<Self> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         Self::shared_pool(
             &POOL,
             Limits {
-                driver_bytes: 256 * 1024,
+                driver_bytes: native_call::PEERS * 2 * CHAT_V2_CALL_REQUEST_MAX_BYTES,
                 process_bytes: 2 * 1024 * 1024,
-                driver_records: 4,
+                driver_records: native_call::PEERS * 2,
                 process_records: 32,
-                driver_requests: 1,
+                driver_requests: native_call::PEERS,
                 process_requests: 8,
                 response_max: catcoms_rt::CHAT_V2_CALL_RESPONSE_MAX_BYTES,
             },
@@ -266,6 +270,12 @@ impl Budget {
                 "application delivery capacity refused"
             );
             return None;
+        }
+        // Consume a rate credit only once the request has room to enter.
+        if let Some((sender, RequestClass::Call)) = peer {
+            if !driver.call_rates.admit(sender, SystemClock.monotonic_ms()) {
+                return None;
+            }
         }
         process.bytes += bytes;
         driver.bytes += bytes;
@@ -663,12 +673,26 @@ mod tests {
         let _request = call
             .charge_request(191, peer, Some(CHAT_V2_CALL_KIND))
             .unwrap();
-        // The slot belongs to the mesh, so another peer cannot take it either.
-        for other in [peer, PeerId::from_u64(60)] {
-            assert!(call
-                .charge_request(191, other, Some(CHAT_V2_CALL_KIND))
-                .is_none());
-        }
+        assert!(call
+            .charge_request(191, peer, Some(CHAT_V2_CALL_KIND))
+            .is_none());
+        let others: Vec<_> = (1..native_call::PEERS)
+            .map(|i| {
+                call.charge_request(
+                    CHAT_V2_CALL_REQUEST_MAX_BYTES,
+                    PeerId::from_u64(i as u64),
+                    Some(CHAT_V2_CALL_KIND),
+                )
+                .unwrap()
+            })
+            .collect();
+        assert!(call
+            .charge_request(191, PeerId::from_u64(60), Some(CHAT_V2_CALL_KIND))
+            .is_none());
+        drop(others);
+        let _next = call
+            .charge_request(191, PeerId::from_u64(60), Some(CHAT_V2_CALL_KIND))
+            .unwrap();
         assert!(matches!(
             call.clone().retain(CHAT_V2_CALL_RESPONSE_MAX_BYTES + 1),
             Err(TransportError::NoResponse)

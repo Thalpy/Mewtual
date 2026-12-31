@@ -38,6 +38,13 @@ impl Default for Slot {
 }
 
 impl Slot {
+    pub(super) fn calls() -> Self {
+        Self {
+            pending: super::native_call::PEERS,
+            ..Self::default()
+        }
+    }
+
     pub(super) fn governing() -> Self {
         // Allow several distinct connected peers to wait on the same lane.
         // The delivery budget charges every queued and lower-owned request.
