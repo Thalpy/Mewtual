@@ -31,11 +31,9 @@ fn actual_native_vault(path: &Path, state: &AppState, secret: &[u8]) -> NativeTe
     )
     .unwrap()
     .with_member_outbox(
-        V2MemberOutboxPolicy::new(
+        // The shipped queue limits, so these fixtures cannot drift from the application.
+        V2MemberOutboxPolicy::with_default_quota(
             CriticalCatalogReadPool::new(64 * 1024 * 1024).unwrap(),
-            256,
-            256 * 1024 * 1024,
-            1 << 20,
             1,
             1024 * 1024 * 1024,
         )

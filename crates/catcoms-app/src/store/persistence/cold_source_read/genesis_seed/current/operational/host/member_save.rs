@@ -1790,6 +1790,61 @@ impl<T, R> PreparedV2TextHost<T, R> {
         let state = cell.lock().ok()?;
         state.custody.as_ref().map(|custody| format!("{custody:?}"))
     }
+    /// Shrink the open owner's queue so that one unsent message fills it.
+    #[cfg(windows)]
+    pub(in crate::store) fn limit_member_outbox_for_test(
+        &self,
+        layout: &V2CurrentLayoutStore,
+        max_pending: u64,
+    ) {
+        let cell = self.member_cell_for_test(layout).unwrap();
+        let mut state = cell.lock().unwrap();
+        state
+            .owner
+            .as_mut()
+            .unwrap()
+            .set_max_pending_for_test(max_pending);
+    }
+    /// Publish the front message through the REAL mount calls the outbox worker makes, while
+    /// this context's next original is parked. Transport itself is replaced by the mark that
+    /// follows an accepted submission. Returns the checkpointed front.
+    #[cfg(windows)]
+    pub(in crate::store) fn checkpoint_front_beside_parked_original_for_test(
+        &self,
+        layout: &V2CurrentLayoutStore,
+        rng: &mut dyn CryptoRngCore,
+    ) -> Result<u64, MemberOutboxError> {
+        // This source signs everything under one Admission, so the parked original names the
+        // one the front must still match. The cell unlocks before the mount takes it.
+        let admission = {
+            let cell = self.member_cell_for_test(layout).unwrap();
+            let state = cell.lock().unwrap();
+            match state.custody.as_ref() {
+                Some(MemberOriginalCustody::Prepared(prepared)) => {
+                    prepared.signed_original().admission()
+                }
+                Some(MemberOriginalCustody::Unresolved { original, .. }) => original.admission(),
+                other => panic!("no original is parked beside this checkpoint: {other:?}"),
+            }
+        };
+        let store = layout.checked_store().unwrap();
+        let mount = store.member_outbox_mount().unwrap();
+        let key = member_outbox_key(store).unwrap();
+        let context = || {
+            member_outbox_context(
+                &self.owner.borrow_current().unwrap(),
+                mount.capability().current_layout_data(),
+            )
+            .unwrap()
+        };
+        let mut batch = mount
+            .read_publication_debt(store, context(), &key, admission, rng)?
+            .expect("the front message is still unsent");
+        batch.record_submitted(0)?;
+        mount
+            .checkpoint_publication_debt(store, context(), &key, batch, rng, || true)
+            .map(|saved| saved.front)
+    }
     /// Whether the Store cell holds an idle exclusive owner.
     pub(in crate::store) fn member_save_owner_idle_for_test(
         &self,

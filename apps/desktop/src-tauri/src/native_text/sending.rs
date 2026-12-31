@@ -62,6 +62,9 @@ const UNAVAILABLE: &str = "The local chat store is unavailable.";
 const STALE: &str = "The chat session changed. Retry with the same message.";
 const TEXT_LIMIT: usize = 8 * 1024;
 const SEND_CREDITS: usize = 8;
+/// How long one phase of a send waits out other local work. Past this the
+/// composer is told BUSY and repeats the same token after its own backoff.
+const CONTENTION_WINDOW_MS: u64 = 2_000;
 
 struct Payment {
     _permit: OwnedSemaphorePermit,
@@ -458,21 +461,44 @@ impl PrepareWork<Preparation> {
     }
 }
 
-async fn retry_preparation<T, F>(
-    invocation: &Invocation,
-    #[cfg(test)] state: &AppState,
+/// Turn local contention into the one refusal the retry loop waits out.
+///
+/// Capture shares its helpers with founding and membership, so the same brief
+/// contention arrives under three texts. The composer recognises only this
+/// module's BUSY: leaking either of the others both skipped the retry and
+/// hid the reason. Every other error is a real answer and passes through.
+fn retryable<T>(result: Result<T, String>) -> Result<Result<T, V2MemberSaveRefusal>, String> {
+    match result {
+        Ok(value) => Ok(Ok(value)),
+        Err(error) if [BUSY, founding::BUSY, membership::BUSY].contains(&error.as_str()) => {
+            Ok(Err(V2MemberSaveRefusal::Busy))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Repeat an attempt while it reports only `Busy`, for at most `window_ms`
+/// plus one last attempt. `attempt` must drop everything it prepared before
+/// returning `Busy`. Whole-close drains that counted Source work, so holding
+/// any of it across this sleep would make close wait on a sleeping send.
+async fn retry_contended<T, F>(
+    mut scope: RequestCancellation,
+    window_ms: u64,
+    on_busy: impl Fn(),
     attempt: impl Fn() -> F,
 ) -> Result<T, String>
 where
     F: Future<Output = Result<Result<T, V2MemberSaveRefusal>, String>> + Send,
 {
-    let deadline = SystemClock.monotonic_ms().saturating_add(2_000);
-    let mut scope = invocation.scope.clone();
+    let deadline = SystemClock.monotonic_ms().saturating_add(window_ms);
+    let mut retried = false;
     loop {
         match attempt().await? {
-            Err(V2MemberSaveRefusal::Busy) if SystemClock.monotonic_ms() < deadline => {
-                #[cfg(test)]
-                state.native_text.send_preparation_busy.notify_one();
+            // A slow disk can spend the whole window on the first attempt.
+            // One retry is always owed, or a momentary lock would still fail.
+            Err(V2MemberSaveRefusal::Busy) if !retried || SystemClock.monotonic_ms() < deadline => {
+                retried = true;
+                on_busy();
                 // The failed preparation is gone before waiting. The command
                 // still owns its original row, action and retry token.
                 tokio::select! {
@@ -486,6 +512,26 @@ where
     }
 }
 
+async fn retry_preparation<T, F>(
+    invocation: &Invocation,
+    #[cfg(test)] state: &AppState,
+    attempt: impl Fn() -> F,
+) -> Result<T, String>
+where
+    F: Future<Output = Result<Result<T, V2MemberSaveRefusal>, String>> + Send,
+{
+    retry_contended(
+        invocation.scope.clone(),
+        CONTENTION_WINDOW_MS,
+        || {
+            #[cfg(test)]
+            state.native_text.send_preparation_busy.notify_one();
+        },
+        attempt,
+    )
+    .await
+}
+
 async fn prepare(
     state: &AppState,
     invocation: &Invocation,
@@ -496,7 +542,10 @@ async fn prepare(
         #[cfg(test)]
         state,
         || async {
-            let preparation = capture(state, invocation).await?;
+            let preparation = match retryable(capture(state, invocation).await)? {
+                Ok(preparation) => preparation,
+                Err(busy) => return Ok(Err(busy)),
+            };
             let work = PrepareWork {
                 preparation,
                 input: ActionInput {
@@ -573,11 +622,17 @@ enum SaveAdmissionRefusal {
         _original: Option<NativeTextJoinedMemberFinalPreparation<OsCryptoRng>>,
     },
 }
+/// Take the final edge without waiting for any lock.
+///
+/// Either refusal proves that no SaveJob exists: the presealed original is
+/// still in the Store's cell under this token. That is what makes `Busy` safe
+/// to retry. Success hands the caller the only job, which must then run and
+/// must never lead back to another admission.
 fn admit(
     state: &AppState,
     invocation: &Invocation,
     preparation: FinalPreparation,
-) -> Result<Worker<SaveJob>, String> {
+) -> Result<Result<Worker<SaveJob>, V2MemberSaveRefusal>, String> {
     let mut attempt = Attempt {
         custody: Some(Box::new(Custody {
             persist: None,
@@ -658,19 +713,21 @@ fn admit(
         Ok(())
     })(); // Store/table guards have left before either whole owning result.
     drop(attempt); // native guards BEFORE any unentered Source preparation
-    result.map_err(str::to_owned)?;
+    if let Err(error) = result {
+        return retryable(Err(error.to_owned()));
+    }
     match admitted.job.take().unwrap() {
-        Ok(job) => Ok(Worker {
+        Ok(job) => Ok(Ok(Worker {
             value: job,
             _payment: invocation.payment.clone(),
-        }),
+        })),
         Err(failure) => {
             let reason = match &failure {
                 SaveAdmissionRefusal::Founder(original) => original.refusal(),
                 SaveAdmissionRefusal::Joined { reason, .. } => *reason,
             };
             drop(failure);
-            Err(refusal(reason))
+            Ok(Err(reason))
         }
     }
 }
@@ -690,12 +747,20 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
     let mut outcome = prepare(state, invocation, local.clone()).await?;
     if outcome == V2MemberSaveOutcome::Ready {
         let token = invocation.intent.token;
-        let preparation = retry_preparation(
+        // Prepare and admit form one retried step. The background workers take
+        // the same locks for moments at a time, and a refused admission has
+        // started nothing, so it is worth another pass and not a failed send.
+        // Only an attempt that admitted no job can repeat. The save itself
+        // runs after this loop, so one token can never save twice from here.
+        let job = retry_preparation(
             invocation,
             #[cfg(test)]
             state,
             || async {
-                let preparation = capture(state, invocation).await?;
+                let preparation = match retryable(capture(state, invocation).await)? {
+                    Ok(preparation) => preparation,
+                    Err(busy) => return Ok(Err(busy)),
+                };
                 let scope = invocation.scope.clone();
                 let worker = Worker {
                     value: preparation,
@@ -720,20 +785,24 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
                 })
                 .await
                 .map_err(|_| STALE.to_owned())?;
-                Ok(prepared.value)
+                let ready = match prepared.value {
+                    Ok(ready) => ready,
+                    Err(reason) => return Ok(Err(reason)),
+                };
+                #[cfg(test)]
+                {
+                    let edge = state.native_text.send_final_edge.lock().unwrap().clone();
+                    if let Some(edge) = edge {
+                        edge.wait_once().await;
+                    }
+                }
+                // TRY only: preparation owns counted physical Source work.
+                // Awaiting commit here would deadlock whole-close, which drains
+                // that same work. A refusal drops it before the loop sleeps.
+                admit(state, invocation, ready)
             },
         )
         .await?;
-        #[cfg(test)]
-        {
-            let edge = state.native_text.send_final_edge.lock().unwrap().clone();
-            if let Some(edge) = edge {
-                edge.wait_once().await;
-            }
-        }
-        // TRY only: preparation owns counted physical Source work. Awaiting
-        // commit here would deadlock whole-close, which drains that same work.
-        let job = admit(state, invocation, preparation)?;
         #[cfg(test)]
         let io_edge = state.native_text.send_io_edge.lock().unwrap().clone();
         let local_during_save = local.clone();
@@ -803,6 +872,91 @@ mod tests {
         for other in [ReceiveCapacity, Failed, Incomplete, Stale] {
             assert_ne!(refusal(other), PRESSURE);
         }
+    }
+
+    #[test]
+    fn capture_contention_is_retried_whichever_helper_reported_it() {
+        for busy in [BUSY, founding::BUSY, membership::BUSY] {
+            assert_eq!(
+                retryable::<()>(Err(busy.to_owned())),
+                Ok(Err(V2MemberSaveRefusal::Busy)),
+                "{busy}"
+            );
+        }
+        // A changed session or closed store is an answer. Waiting cannot help.
+        for error in [STALE, UNAVAILABLE, PRESSURE] {
+            assert_eq!(retryable::<()>(Err(error.to_owned())), Err(error.into()));
+        }
+        assert_eq!(retryable(Ok(7)), Ok(Ok(7)));
+    }
+
+    #[tokio::test]
+    async fn contended_attempts_stop_at_success_refusal_deadline_or_cancellation() {
+        let (cancel, signal) = watch::channel(false);
+        let scope = RequestCancellation::new(signal, None);
+        let attempts = AtomicUsize::new(0);
+        let count = || attempts.fetch_add(1, Ordering::SeqCst) + 1;
+
+        // Success ends the loop. For admission, another pass is a second job.
+        let saved = retry_contended(
+            scope.clone(),
+            60_000,
+            || {},
+            || async {
+                Ok(if count() < 3 {
+                    Err(V2MemberSaveRefusal::Busy)
+                } else {
+                    Ok(7)
+                })
+            },
+        )
+        .await;
+        assert_eq!(saved, Ok(7));
+        assert_eq!(attempts.swap(0, Ordering::SeqCst), 3);
+
+        // Even a spent window owes one retry, then reports the exact text the
+        // composer recognises.
+        let spent: Result<(), _> = retry_contended(
+            scope.clone(),
+            0,
+            || {},
+            || async {
+                count();
+                Ok(Err(V2MemberSaveRefusal::Busy))
+            },
+        )
+        .await;
+        assert_eq!(spent, Err(BUSY.into()));
+        assert_eq!(attempts.swap(0, Ordering::SeqCst), 2);
+
+        let refused: Result<(), _> = retry_contended(
+            scope.clone(),
+            60_000,
+            || {},
+            || async {
+                count();
+                Ok(Err(V2MemberSaveRefusal::Pressure))
+            },
+        )
+        .await;
+        assert_eq!(refused, Err(PRESSURE.into()));
+        assert_eq!(attempts.swap(0, Ordering::SeqCst), 1);
+
+        // Locking the vault ends the wait without another pass.
+        let cancelled: Result<(), _> = retry_contended(
+            scope,
+            60_000,
+            || {
+                cancel.send_replace(true);
+            },
+            || async {
+                count();
+                Ok(Err(V2MemberSaveRefusal::Busy))
+            },
+        )
+        .await;
+        assert_eq!(cancelled, Err(STALE.into()));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     pub(super) struct PaymentNotice {

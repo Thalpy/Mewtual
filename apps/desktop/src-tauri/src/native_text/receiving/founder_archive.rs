@@ -44,9 +44,35 @@ const _: () = assert!(
 );
 
 // A new connection starts with no penalty. A long-lived holder that declines
-// or offers only known history needs progressively fewer probes.
-fn next_quiet_delay(previous: u64) -> u64 {
+// or offers only known history needs progressively fewer probes. A live frame
+// lost during the sweep may be newer than its pages, so it lifts the penalty.
+fn next_quiet_delay(previous: u64, lost_live: bool) -> u64 {
+    if lost_live {
+        return RETRY_MS;
+    }
     previous.saturating_mul(2).clamp(RETRY_MS, MAX_QUIET_MS)
+}
+
+/// Publishers that lost a live frame while their own sweep was running. The
+/// pages may already be past that message, so one more sweep must follow
+/// soon. Only a holder with a sweep in progress can enter, so this never
+/// grows beyond the current candidate roster.
+#[derive(Default)]
+struct LostDuringSweep(Vec<catcoms_rt::PeerId>);
+
+impl LostDuringSweep {
+    fn note(&mut self, publisher: catcoms_rt::PeerId) {
+        if !self.0.contains(&publisher) {
+            self.0.push(publisher);
+        }
+    }
+
+    /// Settle this holder's hint, reporting whether there was one.
+    fn take(&mut self, holder: catcoms_rt::PeerId) -> bool {
+        let before = self.0.len();
+        self.0.retain(|peer| *peer != holder);
+        self.0.len() != before
+    }
 }
 
 impl Peer {
@@ -57,18 +83,17 @@ impl Peer {
         self.due = SystemClock.monotonic_ms().saturating_add(RETRY_MS);
     }
 
-    fn wait_after_quiet_sweep(&mut self) {
+    fn wait_after_sweep(&mut self, lost_live: bool) {
         self.restart();
-        self.quiet_delay = next_quiet_delay(self.quiet_delay);
+        self.quiet_delay = next_quiet_delay(self.quiet_delay, lost_live);
         self.due = SystemClock.monotonic_ms().saturating_add(self.quiet_delay);
     }
 
-    fn finish_sweep(&mut self) {
+    fn rotate_first_entry(&mut self) {
         // If a page used its local budget, start at a different entry on
         // the next sweep so the entries it missed can get a turn.
         self.first_entry =
             (self.first_entry + 1) % catcoms_sync::owner_v2::V2_ARCHIVE_HISTORY_PAGE_SIZE;
-        self.wait_after_quiet_sweep();
     }
 }
 
@@ -143,19 +168,41 @@ pub(super) struct Recovery {
     reply: Option<Reply>,
     walk: Option<Walk>,
     inventory: JoinSet<(Peer, Option<NativeTextFounderArchiveInventoryReply>)>,
+    // The single inventory task above owns its Peer until it returns.
+    requesting: Option<catcoms_rt::PeerId>,
+    lost_during_sweep: LostDuringSweep,
     due: u64,
 }
 
 impl Recovery {
     /// A lost live frame justifies a sooner sweep from that holder. Coalesce
     /// repeated hints behind the ordinary retry delay and retain active pages.
+    /// A holder whose sweep is running keeps the hint until that sweep ends.
     pub(super) fn note_loss(&mut self, publisher: Option<catcoms_rt::PeerId>, now: u64) {
-        for peer in &mut self.peers {
-            if publisher == Some(peer.holder.peer()) && peer.continuation.is_none() {
+        let Some(publisher) = publisher else { return };
+        let is_publisher = |peer: &Peer| peer.holder.peer() == publisher;
+        let mut sweeping = self.requesting == Some(publisher)
+            || self.reply.as_ref().is_some_and(|r| is_publisher(&r.peer))
+            || self.active.as_ref().is_some_and(|p| is_publisher(&p.peer));
+        for peer in self.peers.iter_mut().filter(|peer| is_publisher(peer)) {
+            if peer.continuation.is_some() {
+                sweeping = true;
+            } else {
                 peer.quiet_delay = 0;
                 peer.due = peer.due.min(now.saturating_add(RETRY_MS));
             }
         }
+        if sweeping {
+            self.lost_during_sweep.note(publisher);
+        }
+    }
+
+    /// Queue a holder whose sweep ended. A long quiet delay is safe only when
+    /// no live frame from it was lost since that sweep began.
+    fn end_sweep(&mut self, mut peer: Peer) {
+        let lost_live = self.lost_during_sweep.take(peer.holder.peer());
+        peer.wait_after_sweep(lost_live);
+        self.peers.push_back(peer);
     }
 
     pub(super) fn take_live(&mut self) -> Option<NativeChatMemberGossipEvent> {
@@ -185,12 +232,12 @@ impl Recovery {
         source: &Arc<Source>,
         receiver: FounderReceiver,
     ) -> Option<FounderReceiver> {
-        if let Some(Ok((mut peer, reply))) = self.inventory.try_join_next() {
-            if let Some(wire) = reply {
-                self.reply = Some(Reply { peer, wire });
-            } else {
-                peer.wait_after_quiet_sweep();
-                self.peers.push_back(peer);
+        if let Some(joined) = self.inventory.try_join_next() {
+            self.requesting = None;
+            match joined {
+                Ok((peer, Some(wire))) => self.reply = Some(Reply { peer, wire }),
+                Ok((peer, None)) => self.end_sweep(peer),
+                Err(_) => {}
             }
         }
         if let Some(reply) = self.reply.take() {
@@ -221,9 +268,11 @@ impl Recovery {
                 page.peer.continuation = page.checked.into_continuation();
                 page.peer.cursor_due = page.cursor_due;
                 if page.peer.continuation.is_none() || page.peer.pages == MAX_PAGES {
-                    page.peer.finish_sweep();
+                    page.peer.rotate_first_entry();
+                    self.end_sweep(page.peer);
+                } else {
+                    self.peers.push_back(page.peer);
                 }
-                self.peers.push_back(page.peer);
             }
         }
         self.start_inventory(state, source, receiver).await
@@ -281,8 +330,7 @@ impl Recovery {
             Err(_failure) => {
                 #[cfg(test)]
                 eprintln!("founder archive could not open inventory: {_failure:?}");
-                reply.peer.wait_after_quiet_sweep();
-                self.peers.push_back(reply.peer);
+                self.end_sweep(reply.peer);
             }
         }
         Some(receiver)
@@ -518,6 +566,12 @@ impl Recovery {
             }
         }
         self.peers.retain(|peer| peer.holder.is_current_cached());
+        // No page, reply or request is outstanding here, so every live sweep
+        // is in this queue. A departed holder must not leave its hint behind.
+        let peers = &self.peers;
+        self.lost_during_sweep
+            .0
+            .retain(|lost| peers.iter().any(|peer| peer.holder.peer() == *lost));
         let now = SystemClock.monotonic_ms();
         for peer in &mut self.peers {
             if peer.continuation.is_some() && now >= peer.cursor_due {
@@ -539,7 +593,7 @@ impl Recovery {
             .peers
             .remove(index)
             .expect("the scheduled holder is queued");
-        let (receiver, mut peer, request) = self
+        let (receiver, peer, request) = self
             .on_row(
                 state,
                 source,
@@ -557,6 +611,13 @@ impl Recovery {
             .await?;
         match request {
             Ok(request) => {
+                let holder = peer.holder.peer();
+                if peer.continuation.is_none() {
+                    // A first page covers every loss noted before it. Later
+                    // hints belong to this new sweep.
+                    self.lost_during_sweep.take(holder);
+                }
+                self.requesting = Some(holder);
                 self.inventory.spawn(async move {
                     let result = tokio::select! {
                         result = request.receive() => result.ok(),
@@ -566,10 +627,7 @@ impl Recovery {
                 });
             }
             Err(V2MemberSaveRefusal::Busy) => self.peers.push_back(peer),
-            Err(_) => {
-                peer.wait_after_quiet_sweep();
-                self.peers.push_back(peer);
-            }
+            Err(_) => self.end_sweep(peer),
         }
         Some(receiver)
     }
@@ -604,7 +662,7 @@ fn repeated_quiet_archive_sweeps_back_off_without_delaying_a_new_holder() {
     let mut elapsed = 0;
     let delays: Vec<_> = (0..7)
         .map(|_| {
-            elapsed = next_quiet_delay(elapsed);
+            elapsed = next_quiet_delay(elapsed, false);
             elapsed
         })
         .collect();
@@ -616,6 +674,28 @@ fn repeated_quiet_archive_sweeps_back_off_without_delaying_a_new_holder() {
         next_inventory(0, [(None, false), (None, true)].into_iter()),
         Some(1)
     );
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_lost_during_a_sweep_brings_its_holder_back_without_backoff() {
+    let holder = catcoms_rt::PeerId::from_u64(3);
+    let mut recovery = Recovery {
+        requesting: Some(holder),
+        ..Recovery::default()
+    };
+    // Repeats coalesce, and a publisher with no sweep reserves no memory.
+    for publisher in [Some(holder), Some(holder), None] {
+        recovery.note_loss(publisher, 0);
+    }
+    recovery.note_loss(Some(catcoms_rt::PeerId::from_u64(4)), 0);
+    assert_eq!(recovery.lost_during_sweep.0, [holder]);
+
+    let lost = recovery.lost_during_sweep.take(holder);
+    assert_eq!(next_quiet_delay(MAX_QUIET_MS, lost), RETRY_MS);
+    // One hint buys one early sweep. The ordinary backoff then resumes.
+    let lost = recovery.lost_during_sweep.take(holder);
+    assert_eq!(next_quiet_delay(MAX_QUIET_MS, lost), MAX_QUIET_MS);
 }
 
 #[cfg(test)]
@@ -764,7 +844,7 @@ impl Recovery {
         let mut negative = source.negative();
         let capture_window =
             Duration::from_millis(deadline.saturating_sub(SystemClock.monotonic_ms()))
-                .min(FOUNDER_CAPTURE_RETRY_DELAY);
+                .min(ROW_RETRY_DELAY);
         let prepared = tokio::select! {
             biased;
             _ = negative.cancelled() => return None,

@@ -306,6 +306,17 @@ impl HistoryLossHints {
     }
 }
 
+/// Every peer whose own outbox this row may already read. A founder known only
+/// through Discovery is approved for that and no more, so it is missing from
+/// the ordinary candidates, which also open the archive lane. Loss hints only
+/// reorder due own-outbox sweeps, so they must see the founder too. Leaving it
+/// out expired each hint for the founder's messages without a turn. Never use
+/// this list to create an archive sweep or to approve a peer.
+fn own_outbox_candidates(candidates: &[PeerId], founder_outbox: Option<PeerId>) -> Vec<PeerId> {
+    let founder = founder_outbox.filter(|founder| !candidates.contains(founder));
+    candidates.iter().copied().chain(founder).collect()
+}
+
 /// One hinted own-outbox turn may overtake the ordinary discovery queue.
 /// A normal Discovery turn is then owed even if losses keep arriving.
 fn prefer_loss_discovery(
@@ -940,6 +951,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
             continue;
         };
         let founder_outbox = row.founder_own_history_peer();
+        let hint_candidates = own_outbox_candidates(&candidates, founder_outbox);
         peers.retain(|sweep| {
             let approved = candidates.contains(&sweep.peer)
                 || (!sweep.archive && founder_outbox == Some(sweep.peer));
@@ -952,7 +964,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
         let now = SystemClock.monotonic_ms();
         if loss_retry
             .as_ref()
-            .is_some_and(|retry| !retry.is_current(now, &candidates))
+            .is_some_and(|retry| !retry.is_current(now, &hint_candidates))
         {
             loss_retry = None;
         }
@@ -1006,7 +1018,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
                     &peers,
                     now,
                     can_open_page,
-                    &candidates,
+                    &hint_candidates,
                     owe_ordinary_discovery,
                 )
                 .is_some()
@@ -1020,9 +1032,9 @@ pub(super) async fn recover<R: tauri::Runtime>(
         {
             source.history_loss.lock().ok().and_then(|mut hints| {
                 let (selected, _noted) =
-                    hints.schedule(&peers, now, can_open_page, &candidates, |hint| {
+                    hints.schedule(&peers, now, can_open_page, &hint_candidates, |hint| {
                         take_loss_before_maintenance(
-                            &peers, now, can_open_page, &candidates, hint,
+                            &peers, now, can_open_page, &hint_candidates, hint,
                             &mut owe_ordinary_discovery, &mut exact_turns,
                         )
                     });
@@ -1150,7 +1162,7 @@ pub(super) async fn recover<R: tauri::Runtime>(
                         &peers,
                         now,
                         can_open_page,
-                        &candidates,
+                        &hint_candidates,
                         owe_ordinary_discovery,
                     )
                 }) {
@@ -1158,13 +1170,13 @@ pub(super) async fn recover<R: tauri::Runtime>(
                     index = retry;
                 } else if let Ok(mut hints) = source.history_loss.lock() {
                     let (next, _resolved) =
-                        hints.schedule(&peers, now, can_open_page, &candidates, |hint| {
+                        hints.schedule(&peers, now, can_open_page, &hint_candidates, |hint| {
                             prefer_loss_discovery(
                                 index,
                                 &peers,
                                 now,
                                 can_open_page,
-                                &candidates,
+                                &hint_candidates,
                                 hint,
                                 &mut owe_ordinary_discovery,
                             )
@@ -3158,6 +3170,60 @@ mod tests {
         assert!(!LossInventoryRetry::consume_if_selected(
             &mut retry, &peers[2], due
         ));
+    }
+
+    /// A founder known only through Discovery offers its own outbox. It is no
+    /// ordinary candidate, but its lost messages need the same early turn.
+    #[test]
+    fn a_founder_known_only_by_its_own_outbox_keeps_its_loss_turn() {
+        let peer = PeerId::from_u64;
+        let founder = peer(9);
+        let members = [peer(1), peer(2)];
+        let candidates = own_outbox_candidates(&members, Some(founder));
+        assert_eq!(candidates, [peer(1), peer(2), founder]);
+        assert_eq!(
+            own_outbox_candidates(&candidates, Some(founder)),
+            candidates
+        );
+        assert_eq!(own_outbox_candidates(&members, None), members);
+
+        let mut peers = VecDeque::from([
+            PeerSweep::new(peer(1), false),
+            PeerSweep::new(peer(2), false),
+            PeerSweep::new(founder, false),
+        ]);
+        // An aged hint survives until the founder's sweep is really due.
+        let mut hints = HistoryLossHints::default();
+        hints.observe(founder, 0);
+        peers[2].due = RESCAN_MS + 1;
+        let mut owe = false;
+        let mut take = |hints: &mut HistoryLossHints, now| {
+            hints
+                .schedule(&peers, now, true, &candidates, |hint| {
+                    prefer_loss_discovery(0, &peers, now, true, &candidates, hint, &mut owe)
+                })
+                .0
+        };
+        assert_eq!(take(&mut hints, RESCAN_MS), (0, false));
+        assert_eq!(take(&mut hints, RESCAN_MS + 1), (2, true));
+
+        // The one retry after a timed out inventory applies to it as well.
+        let mut retry = None;
+        LossInventoryRetry::record_timeout(&mut retry, &peers[2], RESCAN_MS);
+        let retry = retry.unwrap();
+        let due = peers[2].due;
+        assert!(retry.is_current(due, &candidates));
+        assert_eq!(
+            retry.preferred_index(&peers, due, true, &candidates, false),
+            Some(2)
+        );
+
+        // The hint opens no archive lane, even with the founder in the list.
+        let archive = VecDeque::from([PeerSweep::new(founder, true)]);
+        assert_eq!(
+            eligible_loss_discovery(&archive, due, true, &candidates, founder),
+            None
+        );
     }
 
     #[test]

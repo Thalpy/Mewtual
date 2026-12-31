@@ -140,23 +140,33 @@ impl<T: MeshTransport, R: CryptoRngCore> NativeTextMemberPreparation<T, R> {
         }
     }
 
+    /// Record that a submitted message was sent, under a fresh capture of the
+    /// same original row.
+    ///
+    /// Another reader can briefly occupy the metadata slot or runtime. Such a
+    /// `Busy` leaves the receipt with the caller, who can capture the row again
+    /// and retry. Losing it would leave the sent message in the outbox, to be
+    /// sent a second time. The receipt is taken only with the runtime loan, so
+    /// one receipt can never drive two checkpoints.
     pub fn checkpoint_founder_member_publication(
         self,
-        receipt: NativeTextFounderMemberPublicationReceipt<T, R>,
+        receipt: &mut Option<NativeTextFounderMemberPublicationReceipt<T, R>>,
         caller: &RequestCancellation,
     ) -> Result<u64, V2MemberSaveRefusal> {
-        if !self.row.same_original(&receipt.row) {
+        let retained = receipt.as_ref().ok_or(V2MemberSaveRefusal::Stale)?;
+        if !self.row.same_original(&retained.row) {
             return Err(V2MemberSaveRefusal::Stale);
         }
         let scope = caller.clone().with_authority(Arc::new(CheckpointScope {
-            original: receipt.original,
+            original: retained.original.clone(),
             caller: caller.clone(),
         }));
         if scope.is_cancelled() {
             return Err(V2MemberSaveRefusal::Cancelled);
         }
-        match self
-            .finish()?
+        let job = self.finish()?;
+        let receipt = receipt.take().ok_or(V2MemberSaveRefusal::Stale)?;
+        match job
             .run_founder_member_debt(FounderDebtOperation::Checkpoint(receipt.batch), &scope)?
         {
             FounderDebtOutcome::Checkpointed(front) => Ok(front),

@@ -225,6 +225,25 @@ test("a live received projection binds its action and remains within the native 
   assert.equal(updateNativeReceived(inserted, item.action, null).some(row => row.action === item.action), false);
 });
 
+test("a full received window evicts by presentation time, not by arrival or ActionId order", () => {
+  const at = (n: number, ms?: number) => ({ action: n.toString(16).padStart(64, "0"), text: "post", certainty: "proven" as const,
+    ...(ms !== undefined && { presentation: { signer: item.signer, presented_ms: String(ms), reply_to: null } }) });
+  const newest = at(0, 9_000);
+  const full = [newest, ...Array.from({ length: 63 }, (_, n) => at(n + 1, 100 + n))];
+  const kept = updateNativeReceived(full, at(99, 500).action, at(99, 500));
+  assert.equal(kept.length, 64);
+  assert.ok(kept.includes(newest));
+  assert.ok(!kept.some(row => row.presentation?.presented_ms === "100"));
+  // Without a signed time a row cannot claim to be recent.
+  assert.ok(!updateNativeReceived(full, at(98).action, at(98)).some(row => !row.presentation));
+});
+
+test("an authenticated empty edit is a readable received body", () => {
+  const reply = { backend: "text-v2", scope: "received-archive", item: { action: item.action, text: "", certainty: "proven" } };
+  assert.equal(decodeNativeReceived(reply, item.action, "received-archive")?.text, "");
+  assert.throws(() => decodeNativeReceived({ ...reply, item: { ...reply.item, text: null } }, item.action, "received-archive"));
+});
+
 test("delivery disclosure requires an ordinary reply with a valid admission", () => {
   const source = "ba".repeat(32);
   const read = (meta: Record<string,unknown>, only = false) => decodeNativeReceived({

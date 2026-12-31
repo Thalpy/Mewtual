@@ -99,7 +99,9 @@ requester's exact ordinary Create or Edit. Both roles use the original Discovery
 grant and Noise connection. An empty response backs off from 15 seconds and an
 unsupported request from 30 seconds, up to 15 minutes. A fresh revision, a new
 authenticated connection or a specific new archive offer can be checked sooner.
-Unsupported peers simply leave the mark unconfirmed.
+Unsupported peers simply leave the mark unconfirmed. If this device's own request
+slot or row is busy, the peer was never asked. That attempt starts no back-off
+and is repeated at the ordinary five-second pace.
 
 ## V2 workspace surfaces
 

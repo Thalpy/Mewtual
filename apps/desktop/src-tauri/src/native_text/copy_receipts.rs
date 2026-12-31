@@ -1,5 +1,6 @@
 //! Ephemeral evidence for the exact original selected from this mounted row's own
 //! outbox. A peer's inventory only schedules work. It cannot add a confirmation.
+use super::workspace_peer::{ExchangeMiss, PeerWait};
 use catcoms_app::store::NativeTextCopyHolder;
 use catcoms_replication::chat::ActionId;
 use std::collections::VecDeque;
@@ -261,6 +262,19 @@ impl Copies {
         self.probe(channel, next, holder, now)
     }
 
+    /// Record an exchange that ended without a page. Only a peer that was
+    /// asked and stayed silent earns a quiet period. The one outbound slot is
+    /// shared with history pages, so this device is often the busy one, and
+    /// charging the peer for that would hide a tick for 30 seconds or more.
+    /// `probe` already paced this attempt, so a slot that stays busy costs
+    /// each holder one local try per `PEER_RETRY_MS`.
+    fn missed(&self, probe: Probe, peer: &NativeTextCopyHolder, now: u64, miss: ExchangeMiss) {
+        match miss {
+            ExchangeMiss::LocallyBusy => {}
+            ExchangeMiss::Unanswered => self.defer(probe, peer, now, false),
+        }
+    }
+
     /// Back off on an unchanged negative answer or a nonresponding older client.
     /// A new revision or a new authenticated connection starts fresh. A genuine
     /// archive offer has independent evidence and may still schedule an exact read.
@@ -503,9 +517,10 @@ pub(super) async fn run<R: tauri::Runtime>(
         let deadline = SystemClock
             .monotonic_ms()
             .saturating_add(lifetime.as_millis() as u64);
+        let waiting = PeerWait::default();
         let exchange = async {
             if founder {
-                super::workspace_peer::founder_exchange(
+                super::workspace_peer::founder_exchange_observed(
                     source,
                     &state,
                     peer,
@@ -514,20 +529,26 @@ pub(super) async fn run<R: tauri::Runtime>(
                         holder.clone(),
                     ),
                     None,
+                    &waiting,
                 )
                 .await
             } else {
-                joined_copy(source, &state, holder.clone(), probe.revision).await
+                joined_copy(source, &state, holder.clone(), probe.revision, &waiting).await
             }
         };
         let page = tokio::select! {
             biased;
             _ = scope.cancelled() => return,
-            result = tokio::time::timeout(lifetime, exchange) => result.ok().flatten(),
+            result = tokio::time::timeout(lifetime, exchange) => {
+                result.unwrap_or_else(|_| Err(waiting.timed_out()))
+            }
         };
-        let Some(page) = page else {
-            copies.defer(probe, holder, SystemClock.monotonic_ms(), false);
-            continue;
+        let page = match page {
+            Ok(page) => page,
+            Err(miss) => {
+                copies.missed(probe, holder, SystemClock.monotonic_ms(), miss);
+                continue;
+            }
         };
         let Some(copy) = page.author_copy() else {
             copies.defer(
@@ -569,9 +590,12 @@ async fn joined_copy(
     state: &super::AppState,
     holder: NativeTextCopyHolder,
     action: ActionId,
-) -> Option<catcoms_app::store::NativeWorkspacePage> {
+    waiting: &PeerWait,
+) -> Result<catcoms_app::store::NativeWorkspacePage, ExchangeMiss> {
     use super::files::remote::joined_turn;
-    let (turn, (ready, row)) = joined_turn(source, state).await?;
+    use catcoms_app::store::V2MemberSaveRefusal as Refusal;
+    use ExchangeMiss::{LocallyBusy, Unanswered};
+    let (turn, (ready, row)) = joined_turn(source, state).await.ok_or(Unanswered)?;
     #[cfg(test)]
     let tested = state
         .native_text
@@ -594,9 +618,12 @@ async fn joined_copy(
         )
     })
     .await
-    .ok()?
-    .ok()?;
-    let mut reply = Some(exchange.receive().await.ok()?);
+    .map_err(|_| Unanswered)?
+    .map_err(|refusal| match refusal {
+        Refusal::Busy => LocallyBusy,
+        _ => Unanswered,
+    })?;
+    let mut reply = Some(waiting.answer(exchange.receive()).await?);
     #[cfg(test)]
     if let Some(probe) = &tested {
         probe
@@ -605,7 +632,7 @@ async fn joined_copy(
     }
     let mut delay = std::time::Duration::from_millis(40);
     loop {
-        let (turn, (ready, row)) = joined_turn(source, state).await?;
+        let (turn, (ready, row)) = joined_turn(source, state).await.ok_or(Unanswered)?;
         let scope = source.negative();
         #[cfg(test)]
         let busy_once = tested
@@ -615,25 +642,25 @@ async fn joined_copy(
             let _turn = turn;
             #[cfg(test)]
             if busy_once {
-                return (Err(catcoms_app::store::V2MemberSaveRefusal::Busy), reply);
+                return (Err(Refusal::Busy), reply);
             }
             let result = ready.open_retained_history_response(&row, &mut reply, &scope);
             (result, reply)
         })
         .await
-        .ok()?;
+        .map_err(|_| Unanswered)?;
         match result {
             Ok(page) => {
-                return Some(catcoms_app::store::NativeWorkspacePage::Joined(Box::new(
+                return Ok(catcoms_app::store::NativeWorkspacePage::Joined(Box::new(
                     page,
                 )))
             }
-            Err(catcoms_app::store::V2MemberSaveRefusal::Busy) => reply = held,
-            Err(_) => return None,
+            Err(Refusal::Busy) => reply = held,
+            Err(_) => return Err(Unanswered),
         }
         super::files::wait_for_workspace(&source.negative(), &mut delay)
             .await
-            .ok()?;
+            .map_err(|_| Unanswered)?;
     }
 }
 
@@ -743,6 +770,41 @@ mod tests {
                 edit
             );
         }
+    }
+
+    /// History pages share the one outbound slot, so a probe can be refused
+    /// before anyone is asked. The holder must not be treated as silent.
+    #[test]
+    fn a_locally_busy_probe_neither_starts_nor_lengthens_a_quiet_period() {
+        let copies = Copies::default();
+        let action = ActionId::from_bytes([1; 32]);
+        let (_live, peer) = contact(3);
+        copies.observe(1, action, action, b"signed");
+        // A slot that stays busy costs one local try per holder interval.
+        for turn in 0..10 {
+            let now = turn * PEER_RETRY_MS;
+            let probe = copies.next_author_probe(1, &peer, now).unwrap();
+            copies.missed(probe, &peer, now, ExchangeMiss::LocallyBusy);
+            assert!(copies
+                .next_author_probe(1, &peer, now + PEER_RETRY_MS - 1)
+                .is_none());
+        }
+        // Real silence still waits 30 s. A busy retry afterwards leaves the
+        // next silent answer its ordinary 90 s, not a further multiple.
+        let silent = 10 * PEER_RETRY_MS;
+        let probe = copies.next_author_probe(1, &peer, silent).unwrap();
+        copies.missed(probe, &peer, silent, ExchangeMiss::Unanswered);
+        assert!(copies
+            .next_author_probe(1, &peer, silent + 29_999)
+            .is_none());
+        let busy = silent + 30_000;
+        let probe = copies.next_author_probe(1, &peer, busy).unwrap();
+        copies.missed(probe, &peer, busy, ExchangeMiss::LocallyBusy);
+        let again = busy + PEER_RETRY_MS;
+        let probe = copies.next_author_probe(1, &peer, again).unwrap();
+        copies.missed(probe, &peer, again, ExchangeMiss::Unanswered);
+        assert!(copies.next_author_probe(1, &peer, again + 89_999).is_none());
+        assert!(copies.next_author_probe(1, &peer, again + 90_000).is_some());
     }
 
     #[test]

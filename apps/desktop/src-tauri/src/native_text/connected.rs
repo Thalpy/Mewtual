@@ -1779,8 +1779,9 @@ async fn drain_outbox<R: tauri::Runtime>(app: &tauri::AppHandle<R>, source: &Arc
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PublicationTurn {
+/// What a finished publication turn proved, and so how soon the next may run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PublicationTurn {
     Checkpointed,
     JoinedIdle,
     FounderIdle,
@@ -1939,6 +1940,113 @@ async fn idle_publication_timer_yields_only_before_the_retry() {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn contended_publication_retries_within_a_bound_and_stops_when_the_row_ends() {
+    use std::cell::Cell;
+    use std::future::{ready, Future};
+    use std::task::{Context, Poll, Waker};
+    use PublicationRefusal::{Contended, Stopped};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let clock = catcoms_rt::ManualClock::new(0);
+    let (cancel, signal) = tokio::sync::watch::channel(false);
+    let scope = RequestCancellation::new(signal, None);
+    let attempts = Cell::new(0);
+    let count = || {
+        attempts.set(attempts.get() + 1);
+        attempts.get()
+    };
+
+    // Two occupied captures cost 75 ms here, not a whole outbox interval.
+    let mut brief = std::pin::pin!(retry_publication(scope.clone(), &clock, || {
+        ready(if count() < 3 { Err(Contended) } else { Ok(7) })
+    }));
+    assert!(brief.as_mut().poll(&mut cx).is_pending());
+    clock.advance_ms(24);
+    assert!(brief.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(attempts.get(), 1);
+    clock.advance_ms(1);
+    assert!(brief.as_mut().poll(&mut cx).is_pending());
+    clock.advance_ms(50);
+    assert_eq!(brief.as_mut().poll(&mut cx), Poll::Ready(Some(7)));
+
+    // Lasting contention returns to the ordinary pacing.
+    attempts.set(0);
+    let mut lasting = std::pin::pin!(retry_publication(scope.clone(), &clock, || {
+        count();
+        ready(Err::<(), _>(Contended))
+    }));
+    for pause in [25, 50, 100, 200, 400, 400, 400] {
+        assert!(lasting.as_mut().poll(&mut cx).is_pending());
+        clock.advance_ms(pause);
+    }
+    assert_eq!(lasting.as_mut().poll(&mut cx), Poll::Ready(None));
+    assert_eq!(attempts.get(), PUBLICATION_ATTEMPTS);
+
+    // A retired row is never asked twice.
+    attempts.set(0);
+    let mut stopped = std::pin::pin!(retry_publication(scope.clone(), &clock, || {
+        count();
+        ready(Err::<(), _>(Stopped))
+    }));
+    assert_eq!(stopped.as_mut().poll(&mut cx), Poll::Ready(None));
+    assert_eq!(attempts.get(), 1);
+
+    // Cancellation beats a pause that ended at the same moment.
+    attempts.set(0);
+    let mut cancelled = std::pin::pin!(retry_publication(scope, &clock, || {
+        count();
+        ready(Err::<(), _>(Contended))
+    }));
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    cancel.send_replace(true);
+    clock.advance_ms(25);
+    assert_eq!(cancelled.as_mut().poll(&mut cx), Poll::Ready(None));
+    assert_eq!(attempts.get(), 1);
+}
+
+#[cfg(test)]
+#[test]
+fn contended_publication_frees_the_row_and_a_burst_does_not_queue_for_it_again() {
+    use std::future::Future;
+    use std::task::{Context, Poll, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let clock = catcoms_rt::ManualClock::new(0);
+    let work = server_table::NativeMemberWork::new();
+    let (_cancel, signal) = tokio::sync::watch::channel(false);
+    let scope = RequestCancellation::new(signal, None);
+    for (turn, woke, queues) in [
+        (PublicationTurn::Checkpointed, false, false),
+        (PublicationTurn::Checkpointed, true, true),
+        (PublicationTurn::Retry, false, true),
+    ] {
+        let (work, permit_scope) = (&work, &scope);
+        let mut publication = std::pin::pin!(retry_publication(scope.clone(), &clock, || {
+            async move {
+                let _permit = turn
+                    .take_permit(work, permit_scope.clone(), woke)
+                    .await
+                    .ok_or(PublicationRefusal::Stopped)?;
+                Err::<(), PublicationRefusal>(PublicationRefusal::Contended)
+            }
+        }));
+        assert!(publication.as_mut().poll(&mut cx).is_pending());
+        let reader = work
+            .try_background()
+            .expect("the pause leaves the row to its other users");
+        clock.advance_ms(25);
+        let next = publication.as_mut().poll(&mut cx);
+        if queues {
+            assert!(next.is_pending(), "a queued turn waits behind the reader");
+        } else {
+            assert_eq!(next, Poll::Ready(None), "a burst takes only a free row");
+        }
+        drop(reader);
+    }
+}
+
 enum PublicationSource {
     Founder(Preparation),
     Joined(
@@ -1971,25 +2079,99 @@ enum PublicationReceipt {
     Joined(NativeTextJoinedMemberPublicationReceipt),
 }
 
-async fn capture_publication(state: &AppState, source: &Source) -> Option<PublicationSource> {
-    match &source.selection {
-        server_table::NativeSelection::Founder(_) => {
-            source.capture(state).await.map(PublicationSource::Founder)
+/// Why one attempt at a publication step ended without a result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicationRefusal {
+    /// The original row is still current, but another short operation holds
+    /// the UI budget, server table, source record or metadata slot.
+    Contended,
+    /// The row was retired, cancelled or superseded, or the step failed.
+    /// Trying again at once cannot help, so the ordinary pacing applies.
+    Stopped,
+}
+
+/// Tries for one publication step. The pauses between them double from
+/// `PUBLICATION_RETRY_FIRST` to `PUBLICATION_RETRY_LONGEST`, about 1.6 s in
+/// all. A row that stays contended then falls back to `OUTBOX_RETRY`.
+const PUBLICATION_ATTEMPTS: usize = 8;
+const PUBLICATION_RETRY_FIRST: Duration = Duration::from_millis(25);
+const PUBLICATION_RETRY_LONGEST: Duration = Duration::from_millis(400);
+
+/// Repeat one publication step across short local contention.
+///
+/// A save wakes the publisher exactly once. Ending the turn on the first
+/// occupied lock would spend that wake and leave the message for the
+/// `OUTBOX_RETRY` timer, although the lock is usually free milliseconds later.
+///
+/// Each attempt must own its row permit and captured work, so that returning
+/// `Contended` drops both. The holder it lost to can then finish during the
+/// pause. Cancellation wins over a further attempt.
+async fn retry_publication<T, F: std::future::Future<Output = Result<T, PublicationRefusal>>>(
+    mut scope: RequestCancellation,
+    clock: &impl Clock,
+    mut attempt: impl FnMut() -> F,
+) -> Option<T> {
+    let mut delay = PUBLICATION_RETRY_FIRST;
+    for remaining in (0..PUBLICATION_ATTEMPTS).rev() {
+        match attempt().await {
+            Ok(done) => return Some(done),
+            Err(PublicationRefusal::Stopped) => return None,
+            // Do not sleep after the last attempt: nothing would follow it.
+            Err(PublicationRefusal::Contended) if remaining == 0 => return None,
+            Err(PublicationRefusal::Contended) => {}
         }
-        server_table::NativeSelection::Joined(_) => source
-            .capture_joined(state)
+        tokio::select! {
+            biased;
+            _ = scope.cancelled() => return None,
+            _ = clock.sleep(delay) => {}
+        }
+        delay = (delay * 2).min(PUBLICATION_RETRY_LONGEST);
+    }
+    None
+}
+
+/// Capture the row once, keeping contention apart from retirement.
+async fn capture_publication(
+    state: &AppState,
+    source: &Source,
+) -> Result<PublicationSource, PublicationRefusal> {
+    use PublicationRefusal::{Contended, Stopped};
+    match &source.selection {
+        server_table::NativeSelection::Founder(_) => source
+            .try_capture_founder(state)
             .await
-            .map(|(prepared, row)| PublicationSource::Joined(prepared, row)),
+            .map(PublicationSource::Founder)
+            .map_err(|refusal| match refusal {
+                AttachFounder::Contended => Contended,
+                _ => Stopped,
+            }),
+        server_table::NativeSelection::Joined(_) => {
+            let (prepared, row) =
+                source
+                    .try_capture_joined(state)
+                    .await
+                    .map_err(|refusal| match refusal {
+                        JoinedCaptureRefusal::Busy | JoinedCaptureRefusal::TableBusy => Contended,
+                        JoinedCaptureRefusal::Stale => Stopped,
+                    })?;
+            // A capture also succeeds without the metadata slot. It could only
+            // be refused later, after consuming the publication's receipt.
+            if prepared.is_capture_busy_cached() {
+                return Err(Contended);
+            }
+            Ok(PublicationSource::Joined(prepared, row))
+        }
     }
 }
 
-async fn publish_debt(
-    state: &AppState,
-    source: &Arc<Source>,
+/// Take the row for one attempt to prepare a publication. `None` means the
+/// row was retired, or this turn may only use a free row and it was occupied.
+async fn take_publication_permit(
+    #[cfg(test)] state: &AppState,
+    source: &Source,
     local: &server_table::NativeMemberWork,
     (previous, woke): (PublicationTurn, bool),
-) -> PublicationTurn {
-    // No App work or UI guard is captured until the permit is held.
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     let permit = previous.take_permit(local, source.negative(), woke);
     #[cfg(test)]
     let permit = async {
@@ -2017,29 +2199,44 @@ async fn publish_debt(
             permit.await
         }
     };
-    let Some(preparation_guard) = permit.await else {
-        return PublicationTurn::Retry;
-    };
+    let permit = permit.await?;
     // A timer retry can queue ahead of an incoming Join and spend much
     // of its transport window proving an empty outbox. Keep save wakes
     // and checkpoint continuations in their original order.
-    let preparation_guard = if previous.may_yield_to_join(woke)
+    if previous.may_yield_to_join(woke)
         && matches!(source.selection, server_table::NativeSelection::Founder(_))
     {
-        let Some(guard) = source
+        source
             .founder_join
-            .before_scan(local, source.negative(), preparation_guard)
+            .before_scan(local, source.negative(), permit)
             .await
-        else {
-            return PublicationTurn::Retry;
-        };
-        guard
     } else {
-        preparation_guard
-    };
-    let Some(original) = capture_publication(state, source).await else {
-        return PublicationTurn::Retry;
-    };
+        Some(permit)
+    }
+}
+
+/// One attempt to select and seal the oldest saved message. `Ok(None)` means
+/// the outbox is empty. Nothing has reached the network and the outbox still
+/// holds the message, so a contended attempt can simply be made again.
+async fn prepare_publication(
+    state: &AppState,
+    source: &Arc<Source>,
+    local: &server_table::NativeMemberWork,
+    turn: (PublicationTurn, bool),
+) -> Result<Option<Publication>, PublicationRefusal> {
+    // No App work or UI guard is captured until the permit is held.
+    // An occupied row is not retried here. A turn that may only use a free
+    // row has to end, and any other turn has already waited in the queue.
+    let preparation_guard = take_publication_permit(
+        #[cfg(test)]
+        state,
+        source,
+        local,
+        turn,
+    )
+    .await
+    .ok_or(PublicationRefusal::Stopped)?;
+    let original = capture_publication(state, source).await?;
     let work = source.clone();
     #[cfg(test)]
     let publication_started = SystemClock.monotonic_ms();
@@ -2066,15 +2263,81 @@ async fn publish_debt(
                 .map(|outcome| outcome.as_ref().map(Option::is_some)),
         );
     }
-    let prepared = match prepared {
-        Ok(Ok(Some(prepared))) => prepared,
-        Ok(Ok(None)) => {
+    match prepared {
+        Ok(Ok(prepared)) => Ok(prepared),
+        // A founder capture does not report an occupied metadata slot. It
+        // surfaces here instead, from the lookup that starts the job.
+        Ok(Err(V2MemberSaveRefusal::Busy)) => Err(PublicationRefusal::Contended),
+        _ => Err(PublicationRefusal::Stopped),
+    }
+}
+
+/// One attempt to take back the row and record that its message was sent.
+///
+/// The receipt stays in the caller's slot until a checkpoint really starts.
+/// `Contended` therefore always means that it is still there to try again.
+async fn checkpoint_publication(
+    state: &AppState,
+    source: &Arc<Source>,
+    local: &server_table::NativeMemberWork,
+    receipt: &Arc<std::sync::Mutex<Option<PublicationReceipt>>>,
+) -> Result<(), PublicationRefusal> {
+    use PublicationRefusal::{Contended, Stopped};
+    // Always queue, even in a burst: the message has already been sent.
+    let checkpoint_guard = local.foreground(source.negative()).await.ok_or(Stopped)?;
+    let original = capture_publication(state, source).await?;
+    let (work, receipt) = (source.clone(), receipt.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _local = checkpoint_guard;
+        // Attempts run one at a time, so nothing else wants this slot. A
+        // poisoned one means an earlier checkpoint panicked part way through.
+        let mut receipt = receipt.lock().map_err(|_| Stopped)?;
+        match (original, receipt.take()) {
+            (PublicationSource::Founder(original), Some(PublicationReceipt::Founder(sent))) => {
+                let mut sent = Some(sent);
+                let result = original.checkpoint_founder_member_publication(&mut sent, &work.scope);
+                *receipt = sent.map(PublicationReceipt::Founder);
+                match result {
+                    Ok(_) => Ok(()),
+                    Err(V2MemberSaveRefusal::Busy) if receipt.is_some() => Err(Contended),
+                    Err(_) => Err(Stopped),
+                }
+            }
+            // The capture above already holds what this one could contend for.
+            (PublicationSource::Joined(original, _), Some(PublicationReceipt::Joined(sent))) => {
+                original
+                    .checkpoint_member_publication(sent, &work.scope, &mut OsCryptoRng)
+                    .map(|_| ())
+                    .map_err(|_| Stopped)
+            }
+            _ => Err(Stopped),
+        }
+    })
+    .await
+    .unwrap_or(Err(Stopped))
+}
+
+/// Send the oldest saved message and record that it was sent. Both local steps
+/// wait out short contention, and neither holds the row while it waits.
+pub(super) async fn publish_debt(
+    state: &AppState,
+    source: &Arc<Source>,
+    local: &server_table::NativeMemberWork,
+    turn: (PublicationTurn, bool),
+) -> PublicationTurn {
+    let prepared = match retry_publication(source.negative(), &SystemClock, || {
+        prepare_publication(state, source, local, turn)
+    })
+    .await
+    {
+        Some(Some(prepared)) => prepared,
+        Some(None) => {
             return match &source.selection {
                 server_table::NativeSelection::Joined(_) => PublicationTurn::JoinedIdle,
                 server_table::NativeSelection::Founder(_) => PublicationTurn::FounderIdle,
             };
         }
-        _ => return PublicationTurn::Retry,
+        None => return PublicationTurn::Retry,
     };
     #[cfg(test)]
     let traced = match &prepared {
@@ -2128,29 +2391,14 @@ async fn publish_debt(
     };
     // A confirmed send already owns an exact receipt. Wait for the user
     // operation to release local work so this receipt can be checkpointed.
-    let Some(checkpoint_guard) = local.foreground(source.scope.clone()).await else {
-        return PublicationTurn::Retry;
-    };
-    let Some(original) = capture_publication(state, source).await else {
-        return PublicationTurn::Retry;
-    };
-    let work = source.clone();
-    let checkpointed = matches!(
-        tauri::async_runtime::spawn_blocking(move || {
-            let _local = checkpoint_guard;
-            match (original, receipt) {
-                (PublicationSource::Founder(original), PublicationReceipt::Founder(receipt)) => {
-                    original.checkpoint_founder_member_publication(receipt, &work.scope)
-                }
-                (PublicationSource::Joined(original, _), PublicationReceipt::Joined(receipt)) => {
-                    original.checkpoint_member_publication(receipt, &work.scope, &mut OsCryptoRng)
-                }
-                _ => Err(catcoms_app::store::V2MemberSaveRefusal::Stale),
-            }
-        })
-        .await,
-        Ok(Ok(_))
-    );
+    // The receipt stays here across every retry. Dropping it would leave the
+    // sent message in the outbox, to be sent again ahead of newer ones.
+    let receipt = Arc::new(std::sync::Mutex::new(Some(receipt)));
+    let checkpointed = retry_publication(source.negative(), &SystemClock, || {
+        checkpoint_publication(state, source, local, &receipt)
+    })
+    .await
+    .is_some();
     #[cfg(test)]
     if let Some((_, action, _)) = &traced {
         eprintln!("chat publication row {local:p} checkpointed {action}: {checkpointed}");

@@ -63,6 +63,15 @@ reselects the affected Creates. The checked revision supplies the updated
 body, and a confirmed empty selection hides the row.
 Received archive rows appear as their individual guarded reads succeed. The
 archive cursor advances only after the full batch is checked.
+Archive pages are ordered by action hash, not by time, so the newest received
+message can be in any page. The visible chat therefore scans the whole bounded
+archive one page at a time and keeps the newest 64 rows by their signed time.
+Until that scan ends, a newer row can still appear. "Earlier messages" widens
+the window by 64 and scans again. A page that fails three times for a reason
+other than contention is passed, and its records are read again after the scan,
+up to four times each.
+A visible pending own row is read again after 20 seconds and then each minute,
+at most 30 times, because its outbox can settle without a notice.
 
 ## Chat V2 connection bootstrap
 
@@ -98,6 +107,23 @@ Contention returns it to the paced retry path. Saved-route refreshes also
 take only a free row and defer contention until their next coalesced pass.
 A failed attempt keeps its retry
 delay. A local checkpoint alone provides no evidence of receipt.
+
+A row lock, server table or metadata slot is often occupied for a few
+milliseconds. Each step waits that out before it gives up:
+
+- A send repeats capture and final admission for up to two seconds under one
+  token. A refused admission started no save, so the retry cannot store the
+  message twice. After that the composer backs off and repeats the same request.
+- The publisher repeats preparation and checkpointing for about 1.6 seconds.
+  It releases the row between tries and keeps the submitted receipt, so a
+  message already on the wire is not sent again for a busy lock.
+- The receiver repeats capture, frame open and the archive write with the same
+  original. A frame that still cannot be saved leaves a history hint.
+
+A checkpoint may run while the next message is parked as prepared or refused.
+A full outbox depends on this: only a checkpoint frees the slot that message
+needs. The parked original keeps its token and signature and is sealed again
+against the new head.
 
 On joined startup, a missing source or receiver credit is retried after
 100 ms with exponential backoff capped at one second. The original row
@@ -195,7 +221,13 @@ When several publishers lose live delivery on one row, bounded distinct
 hints keep the oldest eligible publisher's own-outbox turn. Repeated
 losses from one publisher keep its place. An unavailable publisher
 cannot block a queued eligible turn. At capacity new hints fall back
-to the ordinary sweep.
+to the ordinary sweep. The transport inbox keeps up to 64 distinct
+publishers for its receiver, so losses during one slow save stay separate.
+A message verified in memory but not saved to the archive also leaves a
+hint. On a joined row the pinned founder can be hinted for its own outbox.
+This opens no archive access to it. A founder keeps a hint that arrives
+during that holder's sweep and rechecks the holder after five seconds,
+without the longer quiet delay.
 If a live-gossip loss hint selects an own-outbox inventory whose
 request times out, the worker can prioritize that same outbox once
 after an ordinary discovery turn and the usual request backoff. An

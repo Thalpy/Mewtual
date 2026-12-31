@@ -553,6 +553,24 @@ impl MemberOutboxMount {
         .map(Option::flatten)
     }
 
+    /// Record that the front of the outbox was submitted.
+    ///
+    /// This deliberately runs while the NEXT message is parked as `Prepared` or `Unresolved`.
+    /// A full outbox parks the message it had to refuse, and only a checkpoint can free the
+    /// slot that message waits for. Refusing here would leave each waiting on the other, with
+    /// the front message sent again and again.
+    ///
+    /// The parked original is safe because a checkpoint never touches custody, never changes
+    /// `next_ordinal`, and never removes a token or action row:
+    /// * `Prepared` names the head it was sealed against. Once the head moves,
+    ///   `admissible_by` and `admit` refuse it before any IO, and `refresh_prepared` seals the
+    ///   SAME original again. The old seal was never written, so it leaves nothing behind.
+    /// * `Unresolved` is looked up by its own token before it is sealed again. If its save did
+    ///   commit, that entry is found whether or not it has been published since.
+    ///
+    /// `with_existing_outbox` still refuses a `Running` save and first recovers an owner whose
+    /// last write is uncertain. Membership changes need the stricter
+    /// [`Self::require_quiescent_for_add`]: they move the governing prefix, not just the head.
     pub(in crate::store) fn checkpoint_publication_debt(
         &self,
         store: &ServerStore,
@@ -569,14 +587,6 @@ impl MemberOutboxMount {
             .pay(MEMBER_OUTBOX_CHECKPOINT_FEE)
             .map_err(|_| MemberOutboxRefusal::Payment)?;
         self.with_existing_outbox(store, context, key, rng, |state, rng| {
-            // A checkpoint changes the selected parent. Keep a parked or
-            // unresolved original's save transition and retry path intact.
-            if matches!(
-                state.custody,
-                Some(MemberOriginalCustody::Prepared(_) | MemberOriginalCustody::Unresolved { .. })
-            ) {
-                return Err(MemberOutboxRefusal::Busy.into());
-            }
             let prepared = state
                 .owner
                 .as_ref()

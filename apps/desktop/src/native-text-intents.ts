@@ -25,6 +25,13 @@ export type NativeTextReviewIntent = Readonly<{
 export type NativeTextIntent = NativeTextFoundIntent | NativeTextCreateIntent | NativeTextMutationIntent | NativeTextReviewIntent;
 export type NativeTextIntents = Record<string, NativeTextIntent>;
 export const MAX_NATIVE_TEXT_INTENTS = 16;
+/** Native's limit for one message or edit, in UTF-8 bytes. */
+export const MAX_NATIVE_TEXT_BYTES = 8192;
+/** Check typed text before the journal. Its decoder also reads sealed state, so
+ * it can only report an oversized body as an unsupported format. */
+export function nativeTextTooLong(value: string): boolean {
+  return encoder.encode(value).length > MAX_NATIVE_TEXT_BYTES;
+}
 const encoder = new TextEncoder();
 const fail = (): never => { throw new Error("Saved chat requests have an unsupported format. The sealed copy has been kept."); };
 function record(value: unknown): Record<string, unknown> {
@@ -99,13 +106,13 @@ export function decodeNativeTextIntents(value: unknown, version: number): Native
       if (item.kind === "create") {
         const reply = Object.hasOwn(item, "replyTo") ? { replyTo: id(item.replyTo) } : {};
         exact(item, [...fields, ...Object.keys(reply)]);
-        result[key] = Object.freeze({ kind: "create", ...target, text: text(item.text, 8192, true), ...reply });
+        result[key] = Object.freeze({ kind: "create", ...target, text: text(item.text, MAX_NATIVE_TEXT_BYTES, true), ...reply });
       } else {
         const mutation = { ...target, messageId: id(item.messageId), expectedRevision: id(item.expectedRevision) };
         const identity = ["messageId", "expectedRevision"];
         if (item.kind === "edit") {
           exact(item, [...fields, ...identity]);
-          result[key] = Object.freeze({ kind: "edit", ...mutation, text: text(item.text, 8192, true) });
+          result[key] = Object.freeze({ kind: "edit", ...mutation, text: text(item.text, MAX_NATIVE_TEXT_BYTES, true) });
         } else {
           exact(item, [...fields.slice(0, -1), ...identity]);
           result[key] = Object.freeze({ kind: "delete", ...mutation });

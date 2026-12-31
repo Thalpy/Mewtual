@@ -1762,12 +1762,24 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             })
             .await
             .expect("bounded founder publication through both actual TCP actors");
+        // The message is already on the wire. Another metadata reader at this
+        // moment must not cost the receipt, or the same message is sent again.
+        let mut receipt = Some(receipt);
+        let contended = founder_capture();
+        let held_metadata = contended.work.as_ref().unwrap().metadata().unwrap();
+        assert_eq!(
+            contended.checkpoint_founder_member_publication(&mut receipt, &fresh),
+            Err(V2MemberSaveRefusal::Busy)
+        );
+        drop(held_metadata);
+        assert!(receipt.is_some());
         assert_eq!(
             founder_capture()
-                .checkpoint_founder_member_publication(receipt, &fresh)
+                .checkpoint_founder_member_publication(&mut receipt, &fresh)
                 .unwrap(),
             1
         );
+        assert!(receipt.is_none(), "one receipt records one publication");
         assert!(founder_capture()
             .prepare_founder_member_publication(fresh.clone())
             .unwrap()
@@ -1823,7 +1835,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
                 .await
                 .unwrap();
                 founder_capture()
-                    .checkpoint_founder_member_publication(receipt, &fresh)
+                    .checkpoint_founder_member_publication(&mut Some(receipt), &fresh)
                     .unwrap();
                 original
             };
@@ -1985,7 +1997,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .expect("the founder edit reached the holder before the next Add");
             assert_eq!(
                 founder_capture()
-                    .checkpoint_founder_member_publication(receipt, &fresh)
+                    .checkpoint_founder_member_publication(&mut Some(receipt), &fresh)
                     .unwrap(),
                 2
             );
@@ -7434,7 +7446,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         .expect("the original recovered actor submitted to its subscribed peer");
         stop_publication.send_replace(true);
         assert_eq!(
-            capture().checkpoint_founder_member_publication(receipt, &fresh),
+            capture().checkpoint_founder_member_publication(&mut Some(receipt), &fresh),
             Err(V2MemberSaveRefusal::Cancelled),
         );
         let retry = capture()
@@ -7447,7 +7459,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
             .unwrap()
             .expect("the original actor acknowledged a fresh publication");
         assert!(capture()
-            .checkpoint_founder_member_publication(receipt, &fresh)
+            .checkpoint_founder_member_publication(&mut Some(receipt), &fresh)
             .is_ok());
         assert!(capture()
             .prepare_founder_member_publication(fresh.clone())

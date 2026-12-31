@@ -5,7 +5,7 @@
   import { nativeMessagePreview, renderNativeMessage } from "./render.ts";
   import { MAX_NATIVE_TEXT_INTENTS } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
-  import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, signedReplyCounts } from "./native-text-history.ts";
+  import { currentOtherAdmissions, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT, signedReplyCounts } from "./native-text-history.ts";
   import type { NativeOriginal, NativeOwnMessage, NativeReceived } from "./native-text-history";
 
   // Outgoing status describes the selected revision's local outbox entry.
@@ -40,7 +40,8 @@
     saveFailed?: boolean;
     own?: Record<string, NativeOwnMessage>;
     readOwn?: (action: string) => void;
-    mutate?: (action: string, revision: string, text: string | null) => void;
+    /** Return false when the change was not retained. The form then stays open. */
+    mutate?: (action: string, revision: string, text: string | null) => unknown;
     archive?: { items: NativeReceived[]; note: string | null; loading: boolean; more: boolean;
       after?: string | null; reviewedAfter?: string | null; retry?: boolean; unsettled?: boolean; atCapacity?: boolean } | null;
     readArchive?: (append: boolean) => void;
@@ -161,6 +162,15 @@
   let visible = $state.raw(new Set<string>());
   let attempts = $state.raw(new Map<string, number>());
   let pageBudget = $state(16);
+  // Native serves the received archive in hash order, so the newest message can
+  // be in any page. Each scan has its own budget for the whole bounded archive.
+  // Neither the scroll position nor the sixteen-page budget can end it early.
+  const archivePageLimit = NATIVE_RECEIVED_LIMIT / 8;
+  let archiveBudget = $state(archivePageLimit);
+  // `more` is still false while App reads the first page, so only the cursor
+  // shows that a new scan has begun.
+  const archiveStart = $derived(!archive?.after);
+  $effect(() => { if (archiveStart) archiveBudget = archivePageLimit; });
   // Retain the previous 16 × 128 ordinal search reach for sparse own history.
   // Each smaller visit releases the native lane before scheduling another.
   const sparseSearchLimit = Number(2048n / NATIVE_ORIGINAL_PAGE_SIZE);
@@ -285,10 +295,31 @@
 
   // Fetch selected revisions only for rows near the viewport. Never render a raw
   // original as a placeholder: an edit or deletion may already supersede it.
-  function needsSelection(action: string) {
+  function dueSelection(action: string) {
     const selected = own[action];
-    return !selected || selected.scanning || selected.refreshPending;
+    return !selected || selected.scanning || selected.refreshPending || pollDue.has(action);
   }
+  // Keep watching a readable pending row too. Its tick can still change.
+  function needsSelection(action: string) {
+    return dueSelection(action) || own[action]?.item?.status === "pending";
+  }
+
+  // Native can settle an outbox entry without any notice for this view. Reread
+  // visible pending rows slowly, through the same serial scheduler. Stop when
+  // they settle, the chat hides or the budget ends.
+  const pollLimit = 30;
+  let pollDue = $state.raw(new Set<string>());
+  let polls = $state(0);
+  const pollKey = $derived(shownOwn.filter(row => visible.has(row.action) && own[row.action]?.item?.status === "pending")
+    .map(row => row.action).join());
+  $effect(() => { void pollKey; polls = 0; });
+  $effect(() => {
+    if (!pollKey || !readOwn || !documentVisible || polls >= pollLimit) return;
+    const actions = pollKey.split(",");
+    // Ordinary sends settle within seconds and send their own notice.
+    const timer = setTimeout(() => { pollDue = new Set(actions); polls++; }, polls ? 60000 : 20000);
+    return () => clearTimeout(timer);
+  });
 
   function observe(node: HTMLElement, initial: string | null) {
     let stop: (() => void) | undefined;
@@ -316,10 +347,10 @@
   // Keep physical requests serial. An unchanged cursor/revision gets three
   // spaced attempts. A stream of advancing empty pages also has a finite budget.
   const work = $derived.by(() => {
-    const jobs: { key: string; run: () => void; page?: boolean; sparseSearch?: boolean; interactive?: boolean; missingBody?: boolean }[] = [];
+    const jobs: { key: string; run: () => void; page?: boolean; archivePage?: boolean; sparseSearch?: boolean; interactive?: boolean; missingBody?: boolean }[] = [];
     if (failure) jobs.push({ key: "originals:" + (ownCursor ?? ""), run: retryFailed ?? refresh });
     for (const row of shownOwn) {
-      if (visible.has(row.action) && readOwn && needsSelection(row.action)) {
+      if (visible.has(row.action) && readOwn && dueSelection(row.action)) {
         jobs.push({ key: row.action, run: () => readOwn?.(row.action), missingBody: !own[row.action] });
       }
     }
@@ -334,22 +365,29 @@
     } else if (visible.has("next") && more && !failure && !searchedBack) {
       jobs.push({ key: "originals:" + ownCursor, run: loadMore, page: true });
     }
-    if (archive && readArchive && (archive.retry || (visible.has("next") && archive.more))) {
-      jobs.push({ key: "archive:" + archive.after + "/" + archive.reviewedAfter, run: () => readArchive?.(true), page: true });
+    if (archive && readArchive && (archive.retry || archive.more)) {
+      jobs.push({ key: "archive:" + archive.after + "/" + archive.reviewedAfter, run: () => readArchive?.(true), archivePage: true });
     }
     return jobs;
   });
   const nextRead = $derived.by(() => {
     const eligible = work.filter(job => (attempts.get(job.key) ?? 0) < 3 && (!job.page || pageBudget > 0)
-      && (!job.sparseSearch || sparseSearchBudget > 0));
+      && (!job.archivePage || archiveBudget > 0) && (!job.sparseSearch || sparseSearchBudget > 0));
     return eligible.find(job => job.interactive)
       ?? work.find(job => job.key === scanning && own[job.key]?.scanning)
       ?? eligible.filter(job => !job.sparseSearch).sort((a,b) => (attempts.get(a.key) ?? 0) - (attempts.get(b.key) ?? 0))[0]
       ?? eligible.find(job => job.sparseSearch);
   });
-  function resume() {
+  function renewReads() {
     pageBudget = 16;
+    archiveBudget = Math.max(archiveBudget, 16);
     attempts = new Map();
+  }
+  // The reader came back or asked for something. Pending rows get a new budget
+  // here only, so that the quiet retry below cannot keep polling them forever.
+  function resume() {
+    renewReads();
+    polls = 0;
   }
   $effect(() => {
     const job = nextRead;
@@ -357,7 +395,7 @@
     if (!job) {
       // Sustained contention gets a quiet, slow retry; no open dialog owns recovery.
       if (work.some(job => !job.sparseSearch || sparseSearchBudget > 0)) {
-        const timer = setTimeout(resume, 60000);
+        const timer = setTimeout(renewReads, 60000);
         return () => clearTimeout(timer);
       }
       return;
@@ -375,6 +413,9 @@
       retained.set(job.key, count + 1);
       attempts = retained;
       if (job.page) pageBudget--;
+      if (job.archivePage) archiveBudget--;
+      // One read answers a poll. A failed one waits for the next slow turn.
+      if (pollDue.has(job.key)) pollDue = new Set([...pollDue].filter(action => action !== job.key));
       if (job.sparseSearch) sparseSearchBudget--;
       try {
         await job.run();
@@ -382,7 +423,7 @@
           scanning = own[job.key]?.scanning ? job.key : "";
           // A later append can request another poll of the same pending tick.
           // Each successful selection finishes its own retry budget.
-          if (own[job.key] && !needsSelection(job.key)) {
+          if (own[job.key] && !dueSelection(job.key)) {
             const remaining = new Map(attempts);
             remaining.delete(job.key);
             attempts = remaining;
@@ -405,15 +446,19 @@
     editText = "";
   }
   $effect(() => {
-    if (changeTarget && own[changeTarget.action]?.item?.revision !== changeTarget.revision) cancel();
+    // A receipt retires the projection until it is read again. Only a completed
+    // selection of another revision, or a deletion, ends an edit in progress.
+    const selected = changeTarget && own[changeTarget.action];
+    if (selected && !selected.scanning && selected.item?.revision !== changeTarget?.revision) cancel();
   });
   function submit() {
     if (busy || !changeTarget || !mutate || own[changeTarget.action]?.item?.revision !== changeTarget.revision) return;
     const { action, revision, editing } = changeTarget;
     if (editing && !editText.trim()) return;
     const value = editing ? editText : null;
-    cancel();
-    mutate(action, revision, value);
+    // Close only after the change is retained. The queue can be full, or a read
+    // can have started since the button was drawn.
+    if (mutate(action, revision, value) !== false) cancel();
   }
   function submitMessage() {
     if (!(composerBusy ?? busy) && text.trim()) send();
@@ -465,7 +510,7 @@
             {#if stamp && Number(stamp) <= 8640000000000000}<span class="time">{formatTime(Number(stamp))}</span>{/if}
             {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
           </span>
-          {#if quote !== null}<span class="reply-quote">↰ {nativeMessagePreview(quote, 80)}</span>{/if}
+          {#if quote !== null}<span class="reply-quote">↰ {quote ? nativeMessagePreview(quote, 80) : "Empty message"}</span>{/if}
           {#if view && changeTarget?.action === row.action && changeTarget.revision === view.revision}
             <form class="msg-edit" onsubmit={(event) => { event.preventDefault(); submit(); }}>
               {#if changeTarget.editing}<textarea aria-label="Edit message" bind:value={editText}></textarea>{:else}<p>Delete this message?</p>{/if}
@@ -473,7 +518,7 @@
               <button type="button" onclick={cancel}>Cancel</button>
             </form>
           {:else if view || row.item}
-            <span class="text">{@html renderNativeMessage(body, mentionName)}</span>
+            {#if body}<span class="text">{@html renderNativeMessage(body, mentionName)}</span>{:else}<span class="text muted">Empty message</span>{/if}
             <div class="msg-actions">
               {#if reply && row.item?.replyAllowed !== false}<button class="msg-action" title="Reply" aria-label="Reply" onclick={() => reply?.(row.action)} disabled={busy}>↰</button>{/if}
               {#if mutate && view}

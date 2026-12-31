@@ -7,6 +7,8 @@ use tokio::sync::{oneshot, Notify};
 
 mod chat_bubbles;
 mod linked_rejoin_predecessor;
+mod publication_contention;
+mod send_contention;
 
 const SECRET: &str = "native text fixture secret";
 const JOIN_BUSY: &str = "Chat is busy. Retry the same invitation.";

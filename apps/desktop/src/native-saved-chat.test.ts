@@ -298,6 +298,141 @@ test("background recovery backs off on a stuck cursor and cancels when the chat 
   assert.equal(calls.length, 3);
 });
 
+test("a widened archive scan finishes while the reader is at the top, past sixteen pages", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  // The page-end marker is never on screen here.
+  const globals = globalThis as { IntersectionObserver?: unknown };
+  const previous = globals.IntersectionObserver;
+  globals.IntersectionObserver = class { observe() {} disconnect() {} };
+  const page = writable(0);
+  const state = fromStore(page);
+  const target = document.createElement("div");
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [], note: null, loading: state.current === 0, more: state.current > 0 && state.current < 200,
+      after: state.current ? String(state.current) : null, reviewedAfter: null }; },
+    readArchive() { page.update(n => n + 1); },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    for (let scan = 0; scan < 2; scan++) {
+      // App reads the first page itself, and a rescan starts over from it.
+      page.set(0); flushSync();
+      page.set(1); flushSync();
+      for (let n = 0; n < 205; n++) { t.mock.timers.tick(200); await settleTimers(); }
+      assert.equal(state.current, 200, `scan ${scan + 1} reaches the end`);
+    }
+  } finally { globals.IntersectionObserver = previous; await unmount(app); }
+});
+
+async function settleTimers() { for (let n = 0; n < 5; n++) await Promise.resolve(); flushSync(); }
+
+function ownRow(action: string, status: NativeOriginal["status"] = "submitted"): NativeOriginal {
+  return { ordinal: "0", action, signer: "22".repeat(32), channel: "1", presented_ms: "1", status,
+    body: { kind: "create", text: "Before", reply_to: null } };
+}
+
+test("an edit form keeps its text until the change is retained", async () => {
+  const target = document.createElement("div");
+  document.body.append(target);
+  const action = "17".repeat(32);
+  const readable = { [action]: { scanning: false, item: { revision: action, text: "Before", status: "submitted" as const } } };
+  const own = writable<Record<string, NativeOwnMessage>>(readable);
+  const state = fromStore(own);
+  let retained = false;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [ownRow(action)], get own() { return state.current; }, mutate: () => retained,
+    loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  const field = () => target.querySelector<HTMLTextAreaElement>(".msg-edit textarea");
+  const submit = () => { field()!.form!.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })); flushSync(); };
+  try {
+    flushSync();
+    target.querySelector<HTMLButtonElement>('[aria-label="Edit"]')!.click();
+    flushSync();
+    field()!.value = "A long considered edit";
+    field()!.dispatchEvent(new Event("input", { bubbles: true }));
+    submit();
+    assert.equal(field()?.value, "A long considered edit", "a refused change stays in the form");
+    // A delivery receipt retires the projection for a moment while it is read again.
+    own.set({}); flushSync();
+    own.set({ ...readable }); flushSync();
+    assert.equal(field()?.value, "A long considered edit", "a receipt is not a new revision");
+    retained = true;
+    submit();
+    assert.equal(field(), null);
+  } finally { await unmount(app); target.remove(); }
+});
+
+test("an empty edited message says so instead of rendering a blank row", async () => {
+  const target = document.createElement("div");
+  const parent = "18".repeat(32), reply = "19".repeat(32);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], received: [{ action: parent, text: "", certainty: "proven" },
+      { action: reply, text: "Reply", certainty: "proven", presentation: { signer: "22".repeat(32), presented_ms: "2", reply_to: parent } }],
+    loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  flushSync();
+  assert.equal(target.querySelector(`[id="native-message-${parent}"] .text`)?.textContent, "Empty message");
+  assert.match(target.querySelector(".reply-quote")?.textContent ?? "", /Empty message/);
+  await unmount(app);
+});
+
+test("a visible pending message is reread slowly until it settles, and not while hidden", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const action = "1a".repeat(32);
+  const item = { revision: action, text: "Waiting", status: "pending" as NativeOriginal["status"] };
+  const own = writable<Record<string, NativeOwnMessage>>({ [action]: { scanning: false, item } });
+  const shown = writable(true);
+  const state = fromStore(own), visible = fromStore(shown);
+  let calls = 0;
+  const target = document.createElement("div");
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [ownRow(action, "pending")], get own() { return state.current; }, get documentVisible() { return visible.current; },
+    readOwn() { calls++; own.set({ [action]: { scanning: false, item: { ...item, status: calls === 3 ? "submitted" : "pending" } } }); },
+    loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { t.mock.timers.tick(1000); await settleTimers(); } };
+  try {
+    flushSync();
+    await pass(16);
+    assert.equal(calls, 0, "ordinary settling has time to arrive first");
+    await pass(8);
+    assert.equal(calls, 1);
+    shown.set(false); flushSync();
+    await pass(300);
+    assert.equal(calls, 1, "a hidden chat does not poll");
+    shown.set(true); flushSync();
+    await pass(65);
+    assert.equal(calls, 2);
+    await pass(65);
+    assert.equal(calls, 3);
+    await pass(300);
+    assert.equal(calls, 3, "a settled message is left alone");
+  } finally { await unmount(app); }
+});
+
+test("a message that never settles stops being reread", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const action = "1b".repeat(32);
+  let calls = 0;
+  const app = mount(NativeSavedChat, { target: document.createElement("div"), props: {
+    rows: [ownRow(action, "pending")],
+    own: { [action]: { scanning: false, item: { revision: action, text: "Waiting", status: "pending" } } },
+    readOwn() { calls++; }, loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  try {
+    flushSync();
+    for (let n = 0; n < 400; n++) { t.mock.timers.tick(10_000); await settleTimers(); }
+    assert.ok(calls > 1 && calls <= 30, `${calls} rereads`);
+  } finally { await unmount(app); }
+});
+
 test("the native reply control selects and clears the displayed action", async () => {
   const target = document.createElement("div");
   document.body.append(target);

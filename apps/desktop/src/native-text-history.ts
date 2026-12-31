@@ -175,8 +175,9 @@ export function decodeNativeReceived(
   if (reviewedOnly && (row.replyAllowed !== false || row.certainty !== "proven")) return fail();
   const action = hex(row.action);
   if (action !== expectedAction || (row.certainty !== "provisional" && row.certainty !== "proven")) return fail();
+  // Native accepts an edit to an empty body, and this reply does not say whether
+  // the text came from a Create or an edit. Rejecting it would lose the row.
   const body = text(row.text);
-  if (!body) return fail();
   let presentation: NativeReceived["presentation"];
   if (hasPresentation) {
     const meta = object(row.presentation);
@@ -494,6 +495,64 @@ export async function readNativeReviewedArchive(
   return bodies && { status, next, ...bodies };
 }
 
+/** Re-read records that an earlier page had to leave behind. */
+export function readNativeArchivedActions(
+  invoke: NativeInvoke,
+  target: NativeHistoryTarget,
+  ids: string[],
+  current: () => boolean,
+  onVerified?: (id: string, item: NativeReceived | null) => void,
+) {
+  const address = { server: target.server, channel: target.channel, expectedContext: target.context };
+  return readNativeArchiveBodies(invoke, address, ids, current, onVerified);
+}
+
+type NativeArchiveRead = { covered: string[]; failed: string[]; incomplete: boolean; blocked: boolean };
+export type NativeArchiveGaps = {
+  /** Consecutive failed reads of the page at the current cursor. */
+  stalls: number;
+  /** Records left behind, oldest failure first, with their later rereads. */
+  skipped: { action: string; tries: number }[];
+  /** At least one record is no longer retried in this scan. */
+  missing: boolean;
+};
+export const NATIVE_ARCHIVE_REREADS = 8;
+
+/** Decide whether an unreadable record still holds its page. A transient failure
+ * deserves the exact cursor, but one permanently unreadable record must not hide
+ * all history behind it. Busy says nothing about a record, so it always holds. */
+export function nativeArchiveGaps(
+  prior: NativeArchiveGaps | undefined,
+  page: NativeArchiveRead | null,
+  reread: NativeArchiveRead | null,
+): NativeArchiveGaps & { hold: boolean } {
+  let { stalls, skipped, missing } = prior ?? { stalls: 0, skipped: [], missing: false };
+  let hold = false;
+  if (page?.blocked) hold = true;
+  else if (page?.incomplete) {
+    hold = ++stalls < 3;
+    if (!hold) {
+      stalls = 0;
+      skipped = [...skipped, ...page.failed.map(action => ({ action, tries: 0 }))];
+      // Keep the reread list as small as the default message window.
+      if (skipped.length > NATIVE_RECEIVED_WINDOW) {
+        skipped = skipped.slice(0, NATIVE_RECEIVED_WINDOW);
+        missing = true;
+      }
+    }
+  } else if (page) stalls = 0;
+  if (reread) {
+    const failed = new Set(reread.failed), covered = new Set(reread.covered);
+    const tried = skipped.slice(0, NATIVE_ARCHIVE_REREADS)
+      .filter(row => !covered.has(row.action))
+      .map(row => failed.has(row.action) ? { ...row, tries: row.tries + 1 } : row);
+    const again = tried.filter(row => row.tries < 4);
+    missing ||= again.length < tried.length;
+    skipped = [...skipped.slice(NATIVE_ARCHIVE_REREADS), ...again];
+  }
+  return { stalls, skipped, missing, hold };
+}
+
 async function readNativeArchiveBodies(
   invoke: NativeInvoke,
   address: Record<string, unknown>,
@@ -503,7 +562,7 @@ async function readNativeArchiveBodies(
 ) {
   const items: NativeReceived[] = [];
   const covered: string[] = [];
-  let incomplete = false;
+  const failed: string[] = [];
   let blocked = false;
   for (const id of ids) {
     if (!current()) return null;
@@ -522,15 +581,42 @@ async function readNativeArchiveBodies(
         blocked = true;
         break;
       }
-      incomplete = true;
+      failed.push(id);
     }
   }
-  return { items, covered, incomplete, blocked };
+  return { items, covered, failed, incomplete: failed.length > 0, blocked };
+}
+
+/** Rows shown at first, and added by each request for earlier messages. */
+export const NATIVE_RECEIVED_WINDOW = 64;
+/** Native retains at most this many received records for a conversation. */
+export const NATIVE_RECEIVED_LIMIT = 2048;
+
+/** Bound a received window by age. Native pages by ActionId, which is a hash, so
+ * neither position nor arrival says which rows are recent. A row with no signed
+ * time cannot claim to be recent and leaves first. Survivors keep their order. */
+export function keepNewestReceived(rows: NativeReceived[], limit = NATIVE_RECEIVED_WINDOW): NativeReceived[] {
+  if (rows.length <= limit) return rows;
+  const aged = rows.map((row, at) => ({ at, time: BigInt(row.presentation?.presented_ms ?? "-1") }))
+    .sort((a, b) => a.time === b.time ? a.at - b.at : a.time < b.time ? -1 : 1);
+  const evicted = new Set(aged.slice(0, rows.length - limit).map(row => row.at));
+  return rows.filter((_, at) => !evicted.has(at));
+}
+
+/** Merge rows into an archive window. Remember any eviction, so that the older
+ * rows stay on offer instead of silently disappearing. */
+export function mergeNativeArchive<T extends { items: NativeReceived[]; limit?: number; truncated?: boolean }>(
+  archive: T, rows: NativeReceived[],
+): T {
+  const incoming = new Set(rows.map(row => row.action));
+  const all = [...archive.items.filter(row => !incoming.has(row.action)), ...rows];
+  const items = keepNewestReceived(all, archive.limit);
+  return { ...archive, items, truncated: archive.truncated || items.length < all.length };
 }
 
 export function updateNativeReceived(rows: NativeReceived[], action: string, item: NativeReceived | null): NativeReceived[] {
   const index = rows.findIndex(row => row.action === action);
-  if (index < 0) return item ? [...rows, item].slice(-64) : rows;
+  if (index < 0) return item ? keepNewestReceived([...rows, item]) : rows;
   if (!item) return rows.filter(row => row.action !== action);
   return rows.map((row, at) => at === index ? item : row);
 }

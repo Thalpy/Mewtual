@@ -1,0 +1,120 @@
+//! A send meeting momentary local contention finishes under its original
+//! token. The composer must not have to back off for work nobody refused.
+use super::*;
+
+async fn founded(
+    path: PathBuf,
+) -> (
+    tauri::App<MockRuntime>,
+    tauri::WebviewWindow<MockRuntime>,
+    Queue,
+    serde_json::Value,
+) {
+    let (app, main, queue) = app(path, None, true);
+    unlock_current(&app, &main, &queue).await;
+    let found = found_request(&main, 1, "Original");
+    run(&queue).await;
+    let found = found_value(found.await.unwrap());
+    (app, main, queue, found)
+}
+
+/// The first pass is fully prepared when another worker takes the table. The
+/// refused admission started no job, so the same command retries and saves.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_send_retries_final_admission_and_saves_exactly_once() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue, found) = founded(root.path().join("vault")).await;
+    let state = app.state::<AppState>();
+    let edge = AdmissionBarrier::new();
+    *state.native_text.send_final_edge.lock().unwrap() = Some(edge.clone());
+    let args = native_send_args(&found, 4, "Saved after contention");
+    let (reply, work) = unpolled_request(&main, &queue, "send_message", &args, sending::BUSY).await;
+    let send = tokio::spawn(work);
+    timeout(Duration::from_secs(60), edge.arrived.notified())
+        .await
+        .expect("the send prepared its final admission");
+    let table = state.servers.lock().await;
+    // The parked send cannot signal here. Discard any permit left by an
+    // earlier phase so that the next one proves the admission itself retried.
+    let busy = &state.native_text.send_preparation_busy;
+    let _ = timeout(Duration::ZERO, busy.notified()).await;
+    edge.release.notify_one();
+    timeout(Duration::from_secs(10), busy.notified())
+        .await
+        .expect("a contended admission retries instead of refusing the send");
+    assert!(!send.is_finished());
+    drop(table);
+    timeout(Duration::from_secs(60), send)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = found_value(reply.await.unwrap());
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "0");
+    *state.native_text.send_final_edge.lock().unwrap() = None;
+
+    // The token still names that one original, and the next message takes the
+    // very next ordinal. A second append from the retry would occupy it.
+    let again = command_value_after_busy(&main, &queue, "send_message", sending::BUSY, args).await;
+    assert_eq!(again, saved);
+    let next = command_value_after_busy(
+        &main,
+        &queue,
+        "send_message",
+        sending::BUSY,
+        native_send_args(&found, 5, "Next message"),
+    )
+    .await;
+    assert_eq!(next["ordinal"], "1");
+}
+
+/// UI credits run out for a moment during capture. That refusal comes from the
+/// founding helper, whose wording the composer cannot recognise as contention.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_text_send_retries_capture_when_ui_credits_are_briefly_spent() {
+    let root = tempfile::tempdir().unwrap();
+    let (app, main, queue, found) = founded(root.path().join("vault")).await;
+    let state = app.state::<AppState>();
+    let (reply, work) = unpolled_request(
+        &main,
+        &queue,
+        "send_message",
+        &native_send_args(&found, 6, "Saved after a full budget"),
+        sending::BUSY,
+    )
+    .await;
+    // The command has paid for itself. Only its capture still needs a credit.
+    let mut held = Vec::new();
+    let mut drain = || {
+        while let Ok(credit) = state.native_text.ui_budget.prepare() {
+            held.push(credit);
+        }
+    };
+    let busy = &state.native_text.send_preparation_busy;
+    let _ = timeout(Duration::ZERO, busy.notified()).await;
+    drain();
+    let send = tokio::spawn(work);
+    timeout(Duration::from_secs(10), async {
+        // Background workers return their own credits. Keep the budget spent
+        // until the send itself has met it.
+        loop {
+            drain();
+            if timeout(Duration::from_millis(5), busy.notified())
+                .await
+                .is_ok()
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("contended capture retries instead of returning the founding text");
+    drop(held);
+    timeout(Duration::from_secs(60), send)
+        .await
+        .unwrap()
+        .unwrap();
+    let saved = found_value(reply.await.unwrap());
+    assert_eq!(saved["disposition"], "saved-local");
+    assert_eq!(saved["ordinal"], "0");
+}

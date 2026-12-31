@@ -32,6 +32,7 @@ use super::trie::{
 use crate::store::critical_namespaces::read_pool::{
     CatalogReadReservation, CriticalCatalogReadPool,
 };
+use crate::store::V2MemberOutboxPolicy;
 use crate::AppError;
 use catcoms_replication::chat::cold_actions::{
     assemble_action, ActionChunk, ActionPagesExpectation, AssembledActionOriginal,
@@ -89,6 +90,38 @@ pub(in crate::store) const MEMBER_OUTBOX_DEFAULT_QUOTA: MemberOutboxQuota = Memb
     max_live_bytes: 256 * 1024 * 1024,
     max_live_objects: 1 << 20,
 };
+
+// Here, beside the quota, so that the shipped application and the regressions on the default
+// quota read the same numbers. A quota is runtime policy only: no file records or compares
+// it, so a vault written under a different limit opens unchanged.
+impl V2MemberOutboxPolicy {
+    /// The shipped policy: the documented default quota with the caller's own accounts.
+    /// Applications use this; [`Self::new`] with other limits is for bounded regressions.
+    pub fn with_default_quota(
+        pool: CriticalCatalogReadPool,
+        max_contexts: usize,
+        persistent_capacity: usize,
+    ) -> Result<Self, AppError> {
+        let MemberOutboxQuota {
+            max_pending,
+            max_live_bytes,
+            max_live_objects,
+        } = MEMBER_OUTBOX_DEFAULT_QUOTA;
+        Self::new(
+            pool,
+            max_pending,
+            max_live_bytes,
+            max_live_objects,
+            max_contexts,
+            persistent_capacity,
+        )
+    }
+
+    /// How many saved but unsent operations one conversation's outbox accepts.
+    pub fn max_pending(&self) -> u64 {
+        self.quota.max_pending
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::store) enum MemberOutboxPressure {
@@ -1383,5 +1416,10 @@ impl MemberOutbox {
     }
     pub(super) fn head_data_for_test(&self) -> HeadData {
         self.clean().expect("clean owner").data.clone()
+    }
+    /// Shrink an open owner's queue, so a mount-level regression can fill it with one message.
+    #[cfg(windows)]
+    pub(in crate::store) fn set_max_pending_for_test(&mut self, max_pending: u64) {
+        self.quota.max_pending = max_pending;
     }
 }
