@@ -8320,3 +8320,14 @@ A suspended or compromised renderer can delay or defeat local teardown.
 The browser may also complete a permission prompt after End. The renderer
 stops tracks returned to a retired attempt. Mute disables the outgoing
 track while keeping the microphone open. End releases it.
+
+Three-person calls require explicit local selection of both other devices
+and agreement on all three fresh attempt nonces. A nonce supplied in a
+third-party report never authenticates an endpoint. Each local peer must
+independently receive it from that device on the original authenticated
+route. A participant can lie about its own confirmation or withhold it,
+disrupt the call or record both streams. There is no guarantee that the
+other participants can hear or see each other. Media is never forwarded
+by the app. Ending one local leg stops both. Other devices may continue
+until they detect loss. Each participant sees the other two devices'
+direct connectivity information.

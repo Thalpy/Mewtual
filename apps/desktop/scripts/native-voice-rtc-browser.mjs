@@ -1,7 +1,7 @@
 // Run with node scripts/native-voice-rtc-browser.mjs after npm ci.
 // Default mode uses a stub signalling transport and synthetic microphones.
-// Add --video to also exercise both camera directions with synthetic pixels.
-// --native-stdio is reserved for the two-vault Rust harness. It passes private
+// Add --video for cameras or --group for a three-member mesh. They combine.
+// --native-stdio is reserved for the Rust vault harnesses. It passes private
 // SDP via the owned debugger and anonymous pipes. Never log descriptions.
 import { createInterface } from "node:readline";
 import assert from "node:assert/strict";
@@ -14,12 +14,13 @@ import { build } from "esbuild";
 import { ownedDebuggerEndpoint } from "./flow-processes.mjs";
 import { ownedRtcBrowserCleanup, installRtcBrowserSignals } from "./voice-rtc-browser-process.mjs";
 
+const group = process.argv.includes("--group");
 const native = process.argv.includes("--native-stdio");
 const video = process.argv.includes("--video");
-if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected two-vault harness");
+if (native && (process.stdin.isTTY || process.stdout.isTTY)) throw new Error("Expected vault harness");
 const lines = native ? createInterface({ input: process.stdin }) : null;
 const replies = lines?.[Symbol.asyncIterator]();
-if (native && (await replies.next()).value !== "READY") throw new Error("Missing two-vault harness");
+if (native && (await replies.next()).value !== "READY") throw new Error("Missing vault harness");
 
 const desktop = fileURLToPath(new URL("..", import.meta.url));
 const target = fileURLToPath(new URL("../../../target/", import.meta.url));
@@ -34,6 +35,10 @@ if (!browserPath) throw new Error("Set EDGE_PATH or CHROME_PATH to a Chromium br
 const bundle = await build({ stdin: { contents: `
   export { NativeVoiceSession, voiceAttemptId } from "./src/native-voice-session.ts";
   export { NativeVoiceRtc } from "./src/native-voice-rtc.ts";
+  ${group ? `
+    export { createGroupRtc } from "./src/native-group-rtc.ts";
+    export { NativeGroupSession } from "./src/native-group-session.ts";
+  ` : ""}
 `, resolveDir: desktop, loader: "ts" }, bundle: true, format: "iife",
   globalName: "VoiceRtcCheck", write: false, target: "es2022" });
 const server = createServer((_request, response) => {
@@ -300,8 +305,10 @@ try {
     }
   }
 
-  const result = await evaluate(`(${checkMedia.toString()})(${native},${video})`);
-  assert.deepEqual(result, {
+  const check = group ? (await import("./native-group-browser.mjs")).checkGroup : checkMedia;
+  const result = await evaluate(`(${check.toString()})(${native},${video})`);
+  if (group) assert.equal(result, true);
+  else assert.deepEqual(result, {
     tones: [440, 880], mutedAndResumed: true, failures: [], devicesStopped: true, playbackReleased: true, bothEnded: true,
     videoChecked: video, camerasStopped: true, screensReleased: true,
   });
@@ -318,5 +325,6 @@ try {
   try { await cleanup(); } finally { removeSignals(); }
 }
 if (native) process.stdout.write(JSON.stringify({ done: true }) + "\n");
+else if (group) console.log(`All six audio${video ? " and video" : ""} directions, controls and teardown passed.`);
 else if (video) console.log("Two peers exchanged distinct tones and video, muted, paused camera, resumed and released all tracks.");
 else console.log("Two browser peers received distinct audio tones, muted, resumed and released both tracks.");

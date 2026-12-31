@@ -6,8 +6,11 @@ use catcoms_app::DeviceId;
 use catcoms_replication::chat::owner_header::OwnerBodyId;
 use std::time::Duration;
 
+mod group;
 mod protocol;
+mod session;
 use protocol::{now, valid_sdp, Handshake};
+use session::Session;
 
 pub(super) const COMMANDS: &[&str] = &["native_voice_call"];
 const BUSY: &str = "Voice busy.";
@@ -16,6 +19,7 @@ const INVALID: &str = "Invalid voice request.";
 
 #[derive(Clone, PartialEq, Eq)]
 struct Key {
+    other: Option<(DeviceId, OwnerBodyId)>,
     video: bool,
     server: u64,
     context: [u8; 32],
@@ -34,7 +38,7 @@ enum Action {
     End,
 }
 
-fn parse(body: &InvokeBody) -> Result<(Key, Action), &'static str> {
+fn parse(body: &InvokeBody) -> Result<(Key, usize, Action), &'static str> {
     let InvokeBody::Json(body) = body else {
         return Err(INVALID);
     };
@@ -48,7 +52,18 @@ fn parse(body: &InvokeBody) -> Result<(Key, Action), &'static str> {
         Some(v) if v.as_bool() == Some(true) => true,
         Some(_) => return Err(INVALID),
     };
-    let key = Key {
+    // Canonicalize the same three participants on both renderer legs.
+    // Both commands carry the entire selection and share one attempt id.
+    let other = if fields.contains_key("otherPeer") || fields.contains_key("otherAdmission") {
+        Some((
+            DeviceId::from_bytes(membership::decode_exact_hex(text("otherPeer")?)?),
+            OwnerBodyId::from_bytes(membership::decode_exact_hex(text("otherAdmission")?)?),
+        ))
+    } else {
+        None
+    };
+    let mut key = Key {
+        other,
         video,
         server: fields
             .get("server")
@@ -67,7 +82,10 @@ fn parse(body: &InvokeBody) -> Result<(Key, Action), &'static str> {
     {
         return Err(INVALID);
     }
-    let action = match (text("action")?, fields.len() - usize::from(video)) {
+    let action = match (
+        text("action")?,
+        fields.len() - usize::from(video) - 2 * usize::from(other.is_some()),
+    ) {
         ("start", 7) => Action::Start,
         ("poll", 7) => Action::Poll,
         ("end", 7) => Action::End,
@@ -81,7 +99,19 @@ fn parse(body: &InvokeBody) -> Result<(Key, Action), &'static str> {
         }
         _ => return Err(INVALID),
     };
-    Ok((key, action))
+    let mut edge = 0;
+    if let Some((peer, admission)) = key.other {
+        if peer == key.peer || admission == key.admission {
+            return Err(INVALID);
+        }
+        if peer < key.peer {
+            key.other = Some((key.peer, key.admission));
+            key.peer = peer;
+            key.admission = admission;
+            edge = 1;
+        }
+    }
+    Ok((key, edge, action))
 }
 
 #[derive(Default)]
@@ -109,18 +139,34 @@ impl Default for Calls {
 struct Call {
     key: Key,
     source: connected::Source,
-    attempt: NativeVoiceAttempt,
+    attempts: Vec<NativeVoiceAttempt>,
     stop: RequestCancellation,
-    handshake: Arc<StdMutex<Handshake>>,
+    handshake: Arc<StdMutex<Session>>,
 }
 
 impl Call {
+    fn recheck(
+        &self,
+        roster: &catcoms_app::store::NativeTextRoster,
+    ) -> Option<RequestCancellation> {
+        for attempt in &self.attempts {
+            attempt.recheck(self.key.channel, Some(roster))?;
+        }
+        Some(self.stop.clone())
+    }
+
+    fn end(&self) {
+        for attempt in &self.attempts {
+            attempt.end();
+        }
+    }
+
     fn live(&self) -> bool {
         !self.stop.is_cancelled() && self.handshake.lock().is_ok_and(|h| h.live(now()))
     }
 
     fn retire(&self, state: &AppState) {
-        self.attempt.end();
+        self.end();
         let mut slot = state
             .native_text
             .voice
@@ -155,7 +201,7 @@ impl Calls {
             }
         };
         if let Some(call) = retired {
-            call.attempt.end();
+            call.end();
         }
     }
 }
@@ -171,13 +217,18 @@ pub(super) fn accepts(
     }
     let (_, wire) = request.current_data()?;
     let h = call.handshake.lock().ok()?;
-    h.accepts(now(), wire).then_some(call.key.admission)
+    let at = now();
+    if h.accepts(0, at, wire) {
+        return Some(call.key.admission);
+    }
+    let (_, admission) = call.key.other?;
+    h.accepts(1, at, wire).then_some(admission)
 }
 
 /// Keep the live deadline through the actual transport write without
 /// retaining SDP. A successful UI poll can renew it during a member turn.
 #[derive(Debug)]
-struct Deadline(std::sync::Weak<StdMutex<Handshake>>);
+struct Deadline(std::sync::Weak<StdMutex<Session>>);
 impl Deadline {
     fn remaining(&self) -> u64 {
         self.0
@@ -214,12 +265,13 @@ pub(super) async fn receive(
     trust: &RequestCancellation,
 ) -> Option<(Vec<u8>, RequestCancellation)> {
     let call = state.native_text.voice.current()?;
-    if !call.source.same_voice_row(source)
-        || !call.attempt.matches_peer(peer, admission)
-        || !call.live()
-    {
+    if !call.source.same_voice_row(source) || !call.live() {
         return None;
     }
+    let edge = call
+        .attempts
+        .iter()
+        .position(|a| a.matches_peer(peer, admission))?;
     let roster = match voice_routes::roster(state, source).await {
         Ok(v) => v,
         Err(membership::BUSY) => return None,
@@ -228,12 +280,12 @@ pub(super) async fn receive(
             return None;
         }
     };
-    let scope = call.attempt.recheck(source.channel(), Some(&roster))?;
+    let scope = call.recheck(&roster)?;
     let mut h = call.handshake.lock().ok()?;
     if trust.is_cancelled() || scope.is_cancelled() {
         return None;
     }
-    let reply = h.respond(now(), wire)?;
+    let reply = h.respond(edge, now(), wire)?;
     drop(h);
     Some((
         reply,
@@ -291,11 +343,45 @@ async fn start<R: tauri::Runtime>(
     if nonce == [0; 32] {
         return Err(ENDED);
     }
-    let handshake = Handshake::new(key.channel, key.peer, &pair, nonce, now(), key.video);
+    let mut attempts = vec![attempt];
+    let (handshake, stop) = if let Some((peer, admission)) = key.other {
+        let next = roster.voice_pair(peer, admission).ok_or(ENDED)?;
+        let additional =
+            NativeVoiceAttempt::begin(source.negative(), key.channel, &roster, peer, admission)
+                .ok_or(ENDED)?;
+        let joint = stop.require_also(Arc::new(
+            additional
+                .recheck(key.channel, Some(&roster))
+                .ok_or(ENDED)?,
+        ));
+        attempts.push(additional);
+        let group = group::Group::new(
+            key.channel,
+            [(key.peer, key.admission), (peer, admission)],
+            [pair, next],
+            nonce,
+            now(),
+            key.video,
+        )
+        .ok_or(ENDED)?;
+        (Session::Group(Box::new(group)), joint)
+    } else {
+        (
+            Session::Pair(Handshake::new(
+                key.channel,
+                key.peer,
+                &pair,
+                nonce,
+                now(),
+                key.video,
+            )),
+            stop,
+        )
+    };
     let call = Arc::new(Call {
         key: key.clone(),
         source,
-        attempt,
+        attempts,
         stop,
         handshake: Arc::new(StdMutex::new(handshake)),
     });
@@ -322,22 +408,40 @@ async fn drive<R: tauri::Runtime>(
     _permit: OwnedSemaphorePermit,
 ) {
     let state = app.state::<AppState>();
+    let first = drive_edge(&state, &call, 0, (call.key.peer, call.key.admission));
+    // Independent response windows. Losing either leg retires the whole
+    // session, including the other in-flight network request.
+    if let Some(other) = call.key.other {
+        tokio::select! {
+            _=first=>{},
+            _=drive_edge(&state,&call,1,other)=>{},
+        }
+    } else {
+        first.await
+    }
+    call.retire(&state);
+}
+
+async fn drive_edge(state: &AppState, call: &Call, edge: usize, peer: (DeviceId, OwnerBodyId)) {
     let mut stop = call.stop.clone();
     while call.live() {
         let request = call
             .handshake
             .lock()
             .ok()
-            .and_then(|mut h| h.request(now()));
+            .and_then(|mut h| h.request(edge, now()));
         if let Some(request) = request {
             let exchange = voice_routes::exchange(
-                &state,
+                state,
                 &call.source,
-                &call.attempt,
-                call.key.peer,
-                call.key.admission,
+                &call.attempts,
+                peer,
                 &request,
-                Arc::new(Deadline(Arc::downgrade(&call.handshake))),
+                Arc::new(
+                    call.stop
+                        .clone()
+                        .require_also(Arc::new(Deadline(Arc::downgrade(&call.handshake)))),
+                ),
             );
             let result = tokio::select! {
                 biased;
@@ -350,7 +454,7 @@ async fn drive<R: tauri::Runtime>(
                     let Ok(mut h) = call.handshake.lock() else {
                         break;
                     };
-                    if !h.accept(now(), &reply) {
+                    if !h.accept(edge, now(), &reply) {
                         break;
                     }
                 }
@@ -363,7 +467,6 @@ async fn drive<R: tauri::Runtime>(
             _=SystemClock.sleep(Duration::from_millis(900))=>{}
         }
     }
-    call.retire(&state);
 }
 
 pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task)) -> bool {
@@ -375,7 +478,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
         return true;
     }
     let app = invoke.message.webview_ref().app_handle().clone();
-    let (key, action) = match parse(invoke.message.payload()) {
+    let (key, edge, action) = match parse(invoke.message.payload()) {
         Ok(v) => v,
         Err(_) => {
             invoke.resolver.reject(INVALID);
@@ -398,7 +501,9 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
             .clone()
             .try_acquire_owned()
             .map_err(|_| BUSY)?;
-        let source = if matches!(action, Action::Start) {
+        let source = if matches!(action, Action::Start)
+            && !(key.other.is_some() && calls.current().is_some_and(|c| c.key == key))
+        {
             let source = capture(&state, &key)?;
             let mut slot = calls.slot.lock().map_err(|_| ENDED)?;
             if slot.current.is_some() {
@@ -442,9 +547,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                         return Err(ENDED);
                     }
                 };
-                call.attempt
-                    .recheck(key.channel, Some(&roster))
-                    .ok_or(ENDED)?;
+                call.recheck(&roster).ok_or(ENDED)?;
                 call
             };
             let commit = state
@@ -458,7 +561,7 @@ pub(super) fn route<R: tauri::Runtime>(invoke: Invoke<R>, spawn: &impl Fn(Task))
                 return Err(ENDED);
             }
             let mut handshake = call.handshake.lock().map_err(|_| ENDED)?;
-            let body = handshake.ui(now(), action)?;
+            let body = handshake.ui(edge, now(), action)?;
             if call.stop.is_cancelled() {
                 return Err(ENDED);
             }

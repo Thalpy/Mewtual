@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { NativeVoiceSession } from "./native-voice-session.ts";
 import { NativeVoiceRtc } from "./native-voice-rtc.ts";
 
 const sdp = [
@@ -17,7 +18,11 @@ function setup(t, video = false) {
     stop() { this.readyState = "ended"; },
   };
   const camera = { ...mic, kind: "video" };
-  const player = () => ({ play: async () => {}, pause() {}, srcObject: null });
+  const player = () => ({
+    paused: true, srcObject: null,
+    async play() { this.paused = false; },
+    pause() { this.paused = true; },
+  });
   const players = video ? { local: player(), remote: player() } : undefined;
   const requested = Promise.withResolvers();
   const attached = Promise.withResolvers();
@@ -330,4 +335,56 @@ test("a missing camera or rejected second sender cannot leave the microphone act
   assert.equal(camera.enabled, false);
   assert.equal(mic.readyState, "ended");
   assert.equal(camera.readyState, "ended");
+});
+
+test("session and RTC share the UTF-8 limit, and a paused preview retires connected video", async t => {
+  const { create, state, players, mic, camera } = setup(t, true);
+  const prefix = av + "a=x:";
+  const exact = prefix + "x".repeat(16384 - prefix.length - 4) + "é\r\n";
+  const over = exact.replace("x:", "x:z");
+  assert.equal(Buffer.byteLength(exact), 16384);
+  assert.equal(Buffer.byteLength(over), 16385);
+  const states = [];
+  let created = 0;
+  const session = offer => new NativeVoiceSession({
+    server: 1, channel: "1", expectedContext: "01".repeat(32), peer: "02".repeat(32),
+    admission: "03".repeat(32), attempt: "04".repeat(16), video: true,
+  }, {
+    request: async ({ action }) => action === "start" ? { phase: "answer", sdp: offer } : { phase: "active" },
+    now: () => 1000, current: () => true, rtc: () => { created++; return create(); },
+    state: value => states.push(value), ended: () => states.push("ended"),
+  });
+
+  // Both checks must reject independently, before constructing a peer.
+  await assert.rejects(create().answer(over));
+  await session(over).tick();
+  assert.equal(created, 0);
+  assert.equal(state.peers, 0);
+  assert.equal(states.at(-1), "ended");
+
+  const call = session(exact);
+  t.after(() => call.end());
+  await call.tick();
+  await new Promise(resolve => setImmediate(resolve)); // finish asynchronous RTC answer
+  await call.tick();
+  assert.equal(states.at(-1), "connected");
+  players.local.pause();
+  assert.equal(state.closed, 0);
+  await call.tick();
+  assert.equal(states.at(-1), "ended");
+  assert.equal(state.closed, 1);
+  assert.equal(mic.readyState, "ended");
+  assert.equal(camera.readyState, "ended");
+});
+
+test("a replaced stream is no longer evidence of healthy playback", async t => {
+  const { create, players } = setup(t, true);
+  const rtc = create();
+  await rtc.answer(av);
+  assert.ok(rtc.connected());
+  const replacement = new MediaStream();
+  players.remote.srcObject = replacement;
+  assert.equal(rtc.connected(), false);
+  rtc.close();
+  assert.equal(players.remote.srcObject, replacement);
 });

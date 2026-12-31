@@ -1,6 +1,7 @@
 //! Two real desktop vaults, each driving just its own ACL-checked IPC.
 //! The only path for the descriptions between them is the connected mesh.
 //! The opt-in browser test also exercises the live WebRTC audio path.
+mod group;
 use super::*;
 use tauri::ipc::InvokeResponse;
 

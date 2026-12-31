@@ -10,7 +10,12 @@ audio through NAT or a firewall. Interfaces that advertise unsupported
 addresses can prevent negotiation even if a usable private address is also
 present. For a camera call both people choose Video instead and grant
 camera access. Pausing video sends black frames while audio continues.
-There is no ringing, TURN or group calling on this path. The legacy call UI and earlier experimental voice
+For a three-person call, each person chooses the other two devices in the
+same channel and mode, verifies both identities and starts the group call.
+All three devices need direct connections to each other. Two connections
+to the founder alone are insufficient. If one participant leaves, the
+others lose the group and must explicitly start a new call. There is no
+ringing, TURN or support for groups of more than three devices. The legacy call UI and earlier experimental voice
 handoff work below are separate.
 
 Start with [the IPC and packet contract](INTERFACES.md#native-chat-v2-two-person-voice)
@@ -30,6 +35,8 @@ cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml native_voice_two_va
 ```
 
 That test uses synthetic tones and checks mute, resume and cleanup.
+For three devices, the corresponding opt-in tests are
+`native_voice_three_vaults_browser_audio` and `native_voice_three_vaults_browser_video`.
 Use `native_voice_two_vaults_browser_video` for decoded video in both
 directions, pause, resume and continued audio with synthetic cameras.
 Running `apps/desktop/scripts/native-voice-rtc-browser.mjs` alone uses stub

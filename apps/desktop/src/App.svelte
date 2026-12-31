@@ -23313,6 +23313,18 @@
     try { return parsePushToTalk(JSON.parse(localStorage.getItem(PTT_KEY) ?? "null")); }
     catch { return DEFAULT_PUSH_TO_TALK; }
   }
+  // Empty means open mic to the native call UI. A malformed stored code
+  // like "Key" can render as an empty label and must still start silent.
+  function nativeTalkKey() {
+    return pushToTalk.mode === "ptt" ? keyLabel(pushToTalk.key) || "your talk key" : "";
+  }
+  function resetSavedCallDevices() {
+    // Recover from an unplugged saved headset without starting a legacy
+    // room, opening a microphone or rerouting audio during a call.
+    if (inCall || nativeVoiceBusy) return;
+    void setMicDevice("");
+    void setSpkDevice("");
+  }
   function savePushToTalk(next: PushToTalkSettings) {
     // Never carry a live native mic across a mode change, including a
     // switch to open while a talk key was held or a grant is outstanding.
@@ -30947,7 +30959,7 @@
             {#key `${activeServerId}:${cur.active}:${cur.context}:${chatLedgerMount}`}
               <NativeVoice bind:this={nativeVoice} server={activeServerId} context={cur.context} channel={cur.active}
                 mount={chatLedgerMount} peers={nativeVoicePeers} current={nativeVoiceCurrent} busy={nativeVoiceActivity}
-                talkKey={pushToTalk.mode === "ptt" ? keyLabel(pushToTalk.key) : ""} mic={micDev} output={spkDev} />
+                talkKey={nativeTalkKey()} mic={micDev} output={spkDev} />
             {/key}
           {/if}
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
@@ -34975,6 +34987,10 @@
                 </p>
                 <h3>Devices</h3>
                 <p class="muted small">Chat V2 calls use the microphone and output remembered from the call stage. Changing the talk mode or key ends a Chat V2 call.</p>
+                {#if micDev || spkDev}
+                  <p class="muted small">If your saved audio devices are unavailable, end the call and reset both to the system defaults.</p>
+                  <button type="button" class="ghost small" disabled={inCall || nativeVoiceBusy} onclick={resetSavedCallDevices}>Use default microphone and output</button>
+                {/if}
                 <p class="muted small">A MIDI keyboard for the call instrument is set up in Settings → Devices, along with a monitor for checking one that is not behaving.</p>
                 <button type="button" class="ghost small" onclick={() => (settingsPage = "devices")}>Open Devices</button>
               </section>

@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, tick } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
+  import { NativeGroupSession } from "./native-group-session.ts";
+  import { createGroupRtc } from "./native-group-rtc.ts";
   import { NativeVoiceRtc } from "./native-voice-rtc.ts";
   import { NativeVoiceSession, voiceAttemptId, type VoiceReply, type VoiceState } from "./native-voice-session.ts";
 
@@ -16,7 +18,10 @@
   let selected = $state("");
   const key = (peer: Peer) => peer.identity + ":" + peer.admission;
   const peer = $derived(peers.find(p => key(p) === selected));
-  let session = $state.raw<NativeVoiceSession>();
+  let second = $state("");
+  const other = $derived(peers.find(p => key(p) === second));
+  const validPair = $derived(!second || (!!other && peer?.identity !== other.identity && peer?.admission !== other.admission));
+  let session = $state.raw<NativeVoiceSession | NativeGroupSession>();
   let interval: ReturnType<typeof setInterval> | undefined;
   let phase = $state<VoiceState>("starting");
   let muted = $state(false);
@@ -32,6 +37,7 @@
   let cameraEnabled = $state(false);
   let local = $state<HTMLVideoElement>();
   let remote = $state<HTMLVideoElement>();
+  let remoteTwo = $state<HTMLVideoElement>();
   let notice = $state("");
   const status = {
     starting: "Starting voice…",
@@ -49,6 +55,7 @@
 
   export function choose(withVideo = false) {
     if (session || dialog.open || !current(server, context, channel, mount) || !peers.length) return;
+    second = "";
     video = withVideo;
     notice = "";
     selected = peers.length === 1 ? key(peers[0]) : "";
@@ -58,14 +65,14 @@
   export function end() {
     if (dialog?.open) dialog.close();
     session?.end();
-    selected = "";
+    selected = second = "";
   }
   onDestroy(end);
 
   // Snapshot all routing inputs at consent. A profile refresh may change
   // display names but must never retarget an in-flight call.
   function start() {
-    if (session || !dialog.open || !peer || !current(server, context, channel, mount)) return;
+    if (session || !dialog.open || !peer || !validPair || (second && !other) || !current(server, context, channel, mount)) return;
     const target = {
       server, expectedContext: context, channel, peer: peer.identity,
       admission: peer.admission, attempt: voiceAttemptId(),
@@ -73,26 +80,42 @@
     };
     const ledger = mount;
     const devices = { mic, output, camera: "" };
-    const call: NativeVoiceSession = new NativeVoiceSession(target, {
-      request: request => invoke<VoiceReply>("native_voice_call", { ...request }),
-      rtc: (failed, fresh) => {
-        // Never downgrade an agreed video call if its view has been lost.
-        if (!target.video) return new NativeVoiceRtc(failed, fresh, undefined, devices);
-        if (!local || !remote) throw new Error("Video view unavailable");
-        return new NativeVoiceRtc(failed, fresh, { local, remote }, devices);
-      },
+    const third = other && { otherPeer: other.identity, otherAdmission: other.admission };
+    const hooks = {
       now: Date.now,
-      current: () => session === call && current(target.server, target.expectedContext, target.channel, ledger)
-        && peer?.identity === target.peer && peer.admission === target.admission,
-      state: next => { phase = next; },
-      ended: message => {
+      current: (): boolean => session === call && current(target.server, target.expectedContext, target.channel, ledger)
+        && peer?.identity === target.peer && peer.admission === target.admission
+        && other?.identity === third?.otherPeer && other?.admission === third?.otherAdmission,
+      state: (next: VoiceState) => { phase = next; },
+      ended: (message: string) => {
         clearInterval(interval);
         session = undefined;
         busy(false);
-        selected = "";
+        selected = second = "";
         notice = message;
       },
-    });
+    };
+    // Bind the full participant set at confirmation. Losing a device or a
+    // video element must not silently downgrade a group to a pair.
+    const call: NativeVoiceSession | NativeGroupSession = third
+      ? new NativeGroupSession({ ...target, ...third }, {
+        ...hooks,
+        request: request => invoke<VoiceReply>("native_voice_call", { ...request }),
+        rtc: () => {
+          if (!target.video) return createGroupRtc(undefined, devices);
+          if (!local || !remote || !remoteTwo) throw new Error("Group video view unavailable");
+          return createGroupRtc({ local, remote: [remote, remoteTwo] }, devices);
+        },
+      })
+      : new NativeVoiceSession(target, {
+        ...hooks,
+        request: request => invoke<VoiceReply>("native_voice_call", { ...request }),
+        rtc: (failed, fresh) => {
+          if (!target.video) return new NativeVoiceRtc(failed, fresh, undefined, devices);
+          if (!local || !remote) throw new Error("Video view unavailable");
+          return new NativeVoiceRtc(failed, fresh, { local, remote }, devices);
+        },
+      });
     dialog.close();
     phase = "starting";
     muted = false;
@@ -107,14 +130,14 @@
   }
 
   $effect(() => {
-    if (!current(server, context, channel, mount) || (selected && !peer)) end();
+    if (!current(server, context, channel, mount) || (selected && !peer) || (second && !other)) end();
   });
 </script>
 
 <svelte:window onpagehide={end} />
 
 <dialog bind:this={dialog} aria-labelledby="native-voice-title" oncancel={end}>
-  <h2 id="native-voice-title">Two-person {video ? "video" : "voice"} call</h2>
+  <h2 id="native-voice-title">{second ? "Three-person" : "Two-person"} {video ? "video" : "voice"} call</h2>
   <label>Call a device
     <select bind:value={selected}>
       <option value="" disabled>Choose a member</option>
@@ -126,31 +149,52 @@
   {#if peer}
     <p>Device identity <code>{peer.identity}</code></p>
   {/if}
-  <p>Both of you must open {video ? "Video" : "Voice"} in this channel and choose each other. Stay in this chat during the call.</p>
-  <p>This direct call uses your {video ? "camera and microphone" : "microphone"} and shares network addresses with the other device. Some networks may block the connection.</p>
+  {#if peers.length > 1}
+    <label>Third participant (optional)
+      <select bind:value={second}>
+        <option value="">Just the two of us</option>
+        {#each peers as p (key(p))}
+          <option value={key(p)} disabled={p.identity === peer?.identity || p.admission === peer?.admission}>{p.name} · {p.fingerprint}</option>
+        {/each}
+      </select>
+    </label>
+    {#if other}
+      <p>Third device identity <code>{other.identity}</code></p>
+      {#if !validPair}<p role="alert">Choose two different devices.</p>{/if}
+    {/if}
+  {/if}
+  <p>{second ? "All three of you" : "Both of you"} must open {video ? "Video" : "Voice"} in this channel and choose {second ? "the other two devices" : "each other"}. Stay in this chat during the call.</p>
+  <p>This direct call uses your {video ? "microphone and the default camera" : "microphone"} and shares network addresses with {second ? "both other devices" : "the other device"}. Some networks may block the connection.</p>
   {#if video}<p>Pausing video sends black frames. End the call to release the camera.</p>{/if}
   {#if talkKey}<p>Push to talk is on. Hold {talkKey} to speak.</p>{/if}
   <div class="actions">
     <button type="button" class="ghost" onclick={end}>Cancel</button>
-    <button type="button" class="primary" disabled={!peer || !!session} onclick={start}>Start {video ? "video" : "voice"}</button>
+    <button type="button" class="primary" disabled={!peer || !validPair || !!session} onclick={start}>Start {second ? "group " : ""}{video ? "video" : "voice"}</button>
   </div>
 </dialog>
 
 {#if session}
   {#if video}
-    <div class="video-pair">
+    <div class="video-pair" class:group={!!other}>
       <figure>
         <video bind:this={remote} muted playsinline aria-label="Remote video"></video>
-        <figcaption><bdi>{peer?.name}</bdi></figcaption>
+        <figcaption title={peer?.identity}>#1 <bdi>{peer?.name}</bdi></figcaption>
       </figure>
+      {#if other}
+        <figure>
+          <video bind:this={remoteTwo} muted playsinline aria-label="Third participant video"></video>
+          <figcaption title={other.identity}>#2 <bdi>{other.name}</bdi></figcaption>
+        </figure>
+      {/if}
       <figure>
         <video bind:this={local} muted playsinline aria-label="Local preview"></video>
         <figcaption>{cameraEnabled ? "You" : "Video paused"}</figcaption>
       </figure>
     </div>
   {/if}
-  <div class="voice">
-    <span role="status">{video ? videoStatus[phase] : status[phase]} · <bdi>{peer?.name}</bdi> {peer?.fingerprint}
+  <div class="voice" class:group={!!other}>
+    <span role="status">{other && phase === "waiting" ? "Waiting for both devices and connections…" : video ? videoStatus[phase] : status[phase]} · <bdi title={peer?.identity}>{video ? "#1 " : ""}<bdi>{peer?.name}</bdi> {peer?.fingerprint}</bdi>
+      {#if other} · <bdi title={other.identity}>{video ? "#2 " : ""}<bdi>{other.name}</bdi> {other.fingerprint}</bdi>{/if}
       {#if talkKey && !muted} · {held ? "Talk key held" : "Hold " + talkKey + " to speak"}{/if}
     </span>
     <button type="button" class="ghost small" onclick={() => {
@@ -173,16 +217,20 @@
 {/if}
 
 <style>
-  dialog { width: min(26rem, 85vw); padding: 1.2rem; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
+  dialog { width: min(30rem, 85vw); max-height: 94vh; overflow-y: auto; padding: 1.2rem; color: inherit; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; }
   dialog::backdrop { background: #0008; }
   h2 { margin: 0 0 1rem; font-size: 1.15rem; }
+  label { display: block; margin-top: .5rem; }
   select { display: block; width: 100%; margin-top: .4rem; }
+  dialog p { margin: .65rem 0; }
   code { display: block; overflow-wrap: anywhere; user-select: text; }
   .actions, .voice { display: flex; align-items: center; justify-content: flex-end; gap: .5rem; }
   .video-pair { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: .4rem; }
+  .video-pair.group { grid-template-columns: repeat(3, minmax(0, 1fr)); }
   figure { margin: 0; position: relative; overflow: hidden; border-radius: 8px; background: #000; }
   video { display: block; width: 100%; height: clamp(6rem, 22vh, 16rem); object-fit: contain; }
   figcaption { position: absolute; left: .3rem; bottom: .3rem; max-width: 90%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; background: #000b; color: white; padding: .15rem .3rem; font-size: .8rem; }
   .voice { flex-wrap: wrap; padding: .5rem 1rem; border-bottom: 1px solid var(--border); font-size: .875rem; }
+  .voice.group span { flex-basis: 100%; }
   .voice span { flex: 1; min-width: 8rem; overflow-wrap: anywhere; }
 </style>

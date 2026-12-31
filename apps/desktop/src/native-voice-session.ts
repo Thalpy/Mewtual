@@ -1,3 +1,5 @@
+import { validSdp } from "./native-voice-rtc-profile.ts";
+
 // Native Chat V2 direct voice. The backend authenticates the exact pair and
 // owns membership and liveness. Only the scoped command carries SDP. Never
 // publish descriptions, device choices or raw invoke failures to the UI.
@@ -48,10 +50,6 @@ const MEDIA = "Audio setup failed. Check microphone access and your connection."
 const VIDEO = "Video setup failed. Check camera and microphone access and your connection.";
 const WATCHDOG = 15_000;
 const SETUP_LIMIT = 90_000;
-function validSdp(sdp: unknown, video?: true): sdp is string {
-  const limit = video ? 16384 : 8192;
-  return typeof sdp === "string" && sdp.length > 0 && sdp.length <= limit && new TextEncoder().encode(sdp).length <= limit;
-}
 
 /**
  * One explicit attempt. tick() is driven every second, even with a browser
