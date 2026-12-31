@@ -65,6 +65,19 @@ impl NativeTextFounderArchivePeers {
 #[derive(Clone)]
 pub struct NativeTextFounderArchivePeer(Arc<Grant>);
 
+impl FounderHistoryProvider {
+    /// Resolve the same signed holder in the reverse direction. A reconnect
+    /// under the same peer key must first obtain a new Discovery proof.
+    pub(in crate::store) fn voice_holder(
+        &self,
+        peer: PeerId,
+        connection: &ConnectionLease,
+    ) -> Result<NativeTextFounderArchivePeer, Refusal> {
+        self.approved(peer, connection)
+            .map(NativeTextFounderArchivePeer)
+    }
+}
+
 impl NativeTextFounderArchivePeer {
     pub fn same_original(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -101,7 +114,7 @@ impl NativeTextFounderArchivePeer {
         Ok(())
     }
 
-    pub(super) fn constrain(&self, caller: RequestCancellation) -> RequestCancellation {
+    pub(in crate::store) fn constrain(&self, caller: RequestCancellation) -> RequestCancellation {
         caller.clone().with_authority(Arc::new(ArchiveHolderScope {
             caller,
             holder: self.0.clone(),

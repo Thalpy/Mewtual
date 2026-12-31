@@ -56,6 +56,7 @@ pub use persistence::governance_layout::joined::local_departure::NativeTextDepar
 mod mounted;
 mod native_text_invite;
 mod native_text_roster;
+mod native_voice;
 pub use critical_namespaces::NativeTextInvitePublication;
 pub use critical_namespaces::NativeTextJoinedRegistrationData;
 pub use critical_namespaces::NativeTextJoinedRegistryRowData;
@@ -153,6 +154,7 @@ pub use native_text_roster::{
     NativeTextReviewRemoval, NativeTextRoster, NativeTextRosterMember, NativeVoiceAttempt,
     NativeVoicePair,
 };
+pub use native_voice::{NativeVoiceExchange, NativeVoiceIncoming};
 pub use persistence::v2_member_transport::founder_history::workspace_files::{
     NativeWorkspaceSourceRead, NativeWorkspaceSourceTask,
 };

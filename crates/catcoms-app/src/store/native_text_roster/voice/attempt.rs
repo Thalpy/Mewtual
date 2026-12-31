@@ -80,6 +80,21 @@ impl NativeVoiceAttempt {
         self.checked_scope(channel, pair.as_ref())
     }
 
+    /// Compare the exact requested remote endpoint before using a route.
+    pub fn matches_peer(&self, peer: DeviceId, admission: OwnerBodyId) -> bool {
+        self.peer == peer && self.admission == admission
+    }
+
+    /// A transport preparation can re-resolve the pair under its own store
+    /// fence. The route must separately match the original remote endpoint.
+    pub fn recheck_pair(
+        &self,
+        channel: u128,
+        pair: &NativeVoicePair,
+    ) -> Option<RequestCancellation> {
+        self.checked_scope(channel, Some(pair))
+    }
+
     fn checked_scope(
         &self,
         channel: u128,

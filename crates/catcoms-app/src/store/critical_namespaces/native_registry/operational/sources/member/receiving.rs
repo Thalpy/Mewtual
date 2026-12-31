@@ -41,6 +41,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 mod archive_recovery;
+mod voice;
 use crate::store::NativeTextFounderArchivePeers;
 
 struct IngressPayment {
@@ -126,6 +127,13 @@ struct FounderDiscoveryRequests {
     state: Arc<FounderHistoryProvider>,
     files_attached: bool,
     studio_attached: bool,
+    voice_attached: bool,
+}
+
+enum DiscoveryLane {
+    Files,
+    Studio,
+    Voice,
 }
 
 /// One file responder on the original member mesh. Losing the discovery scope
@@ -144,7 +152,7 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
         NativeChatMemberDependencyRequests,
         NativeWorkspaceFileProvider<R>,
     )> {
-        self.take_workspace_requests(false)
+        self.take_discovery_requests(DiscoveryLane::Files)
     }
     pub fn take_studio_requests(
         &mut self,
@@ -152,11 +160,20 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
         NativeChatMemberDependencyRequests,
         NativeWorkspaceFileProvider<R>,
     )> {
-        self.take_workspace_requests(true)
+        self.take_discovery_requests(DiscoveryLane::Studio)
     }
-    fn take_workspace_requests(
+    /// Attach one independent call inbox to this exact Discovery provider.
+    pub fn take_voice_requests(
         &mut self,
-        studio: bool,
+    ) -> Option<(
+        NativeChatMemberDependencyRequests,
+        NativeWorkspaceFileProvider<R>,
+    )> {
+        self.take_discovery_requests(DiscoveryLane::Voice)
+    }
+    fn take_discovery_requests(
+        &mut self,
+        kind: DiscoveryLane,
     ) -> Option<(
         NativeChatMemberDependencyRequests,
         NativeWorkspaceFileProvider<R>,
@@ -165,10 +182,10 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
             self.discovery = self.try_attach_discovery();
         }
         let discovery = self.discovery.as_mut()?;
-        let attached = if studio {
-            &mut discovery.studio_attached
-        } else {
-            &mut discovery.files_attached
+        let attached = match kind {
+            DiscoveryLane::Files => &mut discovery.files_attached,
+            DiscoveryLane::Studio => &mut discovery.studio_attached,
+            DiscoveryLane::Voice => &mut discovery.voice_attached,
         };
         if *attached {
             return None;
@@ -176,10 +193,10 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
         let signal = discovery.state.file_scope();
         let lane = self.row.original.dependency_lane.as_ref()?;
         let authority = Arc::new(DependencyScope(signal.clone(), None, None));
-        let requests = if studio {
-            lane.attach_studio_pages(authority)
-        } else {
-            lane.attach_file_pages(authority)
+        let requests = match kind {
+            DiscoveryLane::Files => lane.attach_file_pages(authority),
+            DiscoveryLane::Studio => lane.attach_studio_pages(authority),
+            DiscoveryLane::Voice => lane.attach_call_signals(authority),
         }
         .ok()?;
         *attached = true;
@@ -268,6 +285,7 @@ impl<R: CryptoRngCore> NativeTextFounderDependencyProvider<R> {
             requests,
             files_attached: false,
             studio_attached: false,
+            voice_attached: false,
             state: Arc::new(FounderHistoryProvider::new(*listener, signal, fee)),
         })
     }
