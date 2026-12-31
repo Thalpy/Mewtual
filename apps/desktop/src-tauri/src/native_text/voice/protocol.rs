@@ -89,6 +89,11 @@ impl Handshake {
     pub(super) fn live(&self, at: u64) -> bool {
         at.saturating_sub(self.ui_at) < TTL
             && match self.peer_at {
+                // The offerer has no microphone or remote media before
+                // receiving an answer. Allow a lost response and Discovery
+                // refresh in that phase, within the browser setup deadline.
+                // Never extend UI freshness or a media-bearing session.
+                Some(last) if self.low && self.remote.is_none() => at.saturating_sub(last) < 30_000,
                 Some(last) => at.saturating_sub(last) < TTL,
                 None => at.saturating_sub(self.started) < WAIT,
             }
@@ -269,6 +274,23 @@ mod tests {
         assert_eq!(high.respond(6, &ack).unwrap().len(), 75);
         assert!(high.respond(7, &hello).is_none());
         assert!(!low.live(TTL + 4));
+    }
+
+    #[test]
+    fn native_voice_lost_offer_reply_can_retry_before_media_only() {
+        let (mut low, mut high) = pair();
+        let hello = low.request(0).unwrap();
+        assert!(low.accept(0, &high.respond(0, &hello).unwrap()));
+        low.ui(1, Action::Offer(OFFER.into())).unwrap();
+        let lost = low.request(2).unwrap();
+        high.respond(2, &lost).unwrap();
+        high.ui(3, Action::Answer(ANSWER.into())).unwrap();
+        low.ui(10_000, Action::Poll).unwrap();
+        high.ui(10_000, Action::Poll).unwrap();
+        let retry = low.request(TTL).unwrap();
+        assert!(low.accept(TTL, &high.respond(TTL, &retry).unwrap()));
+        low.ui(22_000, Action::Poll).unwrap();
+        assert!(!low.live(TTL * 2));
     }
 
     #[test]

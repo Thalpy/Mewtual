@@ -10345,7 +10345,9 @@ or a UUID-based `.local` mDNS name. The browser rejects the whole local
 or remote description if any candidate falls outside that profile.
 
 The native attempt requires UI activity within 15 seconds and allows
-120 seconds for initial peer contact, then requires fresh peer contact
-within 15 seconds. The renderer independently limits setup to 90 seconds
+120 seconds for initial peer contact. After contact, the offerer can wait
+up to 30 seconds between replies before receiving the first answer, while
+it has no microphone or remote playback. Otherwise both sides require
+peer contact within 15 seconds. The renderer independently limits setup to 90 seconds
 and WebRTC negotiation to 30 seconds. Local End closes media immediately.
 The other desktop learns of loss through connection failure or expiry.
