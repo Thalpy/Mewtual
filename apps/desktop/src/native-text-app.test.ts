@@ -1189,11 +1189,22 @@ test("a restarted queued Create never consumes a subsequently saved identical dr
   app.done();
 });
 
-test("actual empty Native restore opens a recovered first Found and reads its local history",async()=>{
+test("empty Native restore requires an explicit choice before resuming a saved Found",async()=>{
  const founder="05".repeat(32);const app=pendingManagerApp({version:4,nativeTextIntents:{[founder]:{kind:"found",token:founder,displayName:"Catte",serverName:"Group",advertise:"",relay:"",rendezvous:"",isDm:false}}});
  app.answer(async()=>({backend:"text-v2",server:7,context:founder,channel:"9",is_dm:false}));
  assert.equal(app.restoreNative({backend:"text-v2",servers:[]}),true);for(let i=0;i<8;i++)await settle();
- assert.equal(app.state().startTab,"found");assert.equal(app.state().activeServerId,7);assert.equal(app.state().submissions.length,1);
+ assert.equal(app.state().submissions.length,0);
+ await app.nativeRetry();
+ assert.equal(app.state().submissions.length,0);
+ app.answer(async () => { throw new Error("Reopen the vault to finish setup."); });
+ await app.nativeRetry(false,founder);
+ assert.match(app.state().error, /Reopen the vault/);
+ assert.ok(app.state().nativeTextIntents[founder]);
+ app.answer(async()=>({backend:"text-v2",server:7,context:founder,channel:"9",is_dm:false}));
+ await app.nativeRetry(false,founder);
+ assert.equal(app.state().error, "");
+ assert.deepEqual(app.state().submissions.map((entry: {args:{requestId:string}}) => entry.args.requestId), [founder, founder]);
+ assert.equal(app.state().startTab,"found");assert.equal(app.state().activeServerId,7);assert.equal(app.state().submissions.length,2);
  assert.equal(app.state().submissions[0].command,"found_server");assert.equal(app.state().contextCalls,0);
  assert.equal(app.state().nativeHistoryLoaded,true);assert.equal(app.state().nativeHistoryCalls.length,1);app.done();
 });
@@ -1211,8 +1222,19 @@ test("external history and a new selection wait for a send or retry's actual nat
  }
 });
 
+test("a mounted V2 group refuses another creation before retaining a retry", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate();
+  app.nativeConversation(7,"9",context);
+  await app.nativeFound();
+  assert.equal(app.state().submissions.length, 0);
+  assert.deepEqual(app.state().nativeTextIntents, {});
+  app.done();
+});
+
 test("a delayed old Found cannot release its replacement generation's busy owner",async()=>{
- const app=pendingManagerApp({});await app.hydrate();app.nativeConversation(7,"9",context);
+ // Creation now requires the empty vault screen, including after reauthentication.
+ const app=pendingManagerApp({});await app.hydrate();app.nativeEmptyVault();
  const oldReply=deferred<unknown>(),newReply=deferred<unknown>();let calls=0;
  app.answer(async()=>++calls===1?oldReply.promise:newReply.promise);
  const old=app.nativeFound();await settle();assert.equal(app.state().submissions.length,1);assert.equal(app.state().busy,true);
@@ -1564,6 +1586,23 @@ test("appending the tenth message leaves a visible recheck for an older pending 
   await received; await settle();
   assert.equal(app.nativeOwn().messages[rows[0].action].item.status,"submitted");
   assert.equal(app.nativeOwn().messages[rows[0].action].refreshPending,undefined);
+  app.done();
+});
+
+test("V2 oversized sends keep the draft and do not enter the journal, including Post now", async () => {
+  const app = pendingManagerApp({});
+  await app.hydrate(); app.nativeConversation(7, "9", context);
+  app.type("🐈".repeat(2049));
+  assert.equal(await app.manualSend(), "refused");
+  assert.equal(await app.send(), "refused");
+  assert.match(app.state().error, /8,192 UTF-8 bytes/);
+  assert.equal(app.state().draft, "🐈".repeat(2049));
+  assert.deepEqual(Object.keys(app.state().nativeTextIntents), []);
+  assert.equal(app.state().submissions.length, 0);
+  app.answer(async args => saved(args));
+  app.type("🐈".repeat(2048));
+  assert.equal(await app.manualSend(), "sent");
+  assert.equal(app.state().submissions.length, 1);
   app.done();
 });
 

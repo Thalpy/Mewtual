@@ -1,5 +1,15 @@
 # Mewtual; Handover
 
+### Chat V2 desktop controls
+
+V2 shares the composer controls with legacy chat and writes to the V2 journal.
+Search covers available message bodies and reports unloaded originals. Pins last
+for the mounted view. Settings shows V2 pending requests. Empty-vault recovery
+now requires **Resume creating** for a saved Found request. An old request must
+not recreate a group after leaving. Cleanup for an existing matching founder
+can still retry automatically.
+
+
 ## Native provider replacement and CI
 
 At `0e7b63d`, the [Windows native trace](https://github.com/Thalpy/Mewtual/actions/runs/48950124700/job/150555129851)
