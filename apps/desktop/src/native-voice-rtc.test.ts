@@ -18,6 +18,7 @@ function setup(t) {
   const state = {
     current: true, peers: 0, applied: 0, prompts: 0, closed: 0,
     permission: Promise.resolve({ getTracks: () => [mic] }),
+    plays: 0, setOutput: async () => {},
     replace: Promise.resolve(), play: async () => {},
   };
   const audio = {
@@ -55,10 +56,15 @@ function setup(t) {
       async setLocalDescription() { this.localDescription = { type: this.remote ? "answer" : "offer", sdp }; }
       close() { state.closed++; }
     },
-    Audio: class { play() { return state.play(); } pause() {} },
+    Audio: class {
+      async setSinkId(id) { await state.setOutput(); this.sinkId = state.sink = id; }
+      play() { state.plays++; return state.play(); }
+      pause() {}
+    },
     MediaStream: class {},
     navigator: { mediaDevices: { getUserMedia(constraints) {
       state.prompts++;
+      state.constraints = constraints;
       assert.equal(constraints.video, false);
       requested.resolve();
       return state.permission;
@@ -69,8 +75,8 @@ function setup(t) {
     Object.defineProperty(globalThis, key, { configurable: true, value });
     t.after(() => original ? Object.defineProperty(globalThis, key, original) : delete globalThis[key]);
   }
-  const create = () => {
-    const rtc = new NativeVoiceRtc(reason => failures.push(reason), () => state.current);
+  const create = devices => {
+    const rtc = new NativeVoiceRtc(reason => failures.push(reason), () => state.current, devices);
     t.after(() => rtc.close());
     return rtc;
   };
@@ -205,4 +211,25 @@ test("blocked playback terminates capture without echoing browser errors", async
   await assert.rejects(create().answer(sdp), /^Error: Voice connection unavailable$/);
   assert.equal(mic.readyState, "ended");
   assert.deepEqual(failures, ["Voice playback was blocked"]);
+});
+
+test("applies the selected microphone and speaker before attachment", async t => {
+  const { create, state } = setup(t);
+  const devices = { mic: "chosen-mic", output: "chosen-output" };
+  const rtc = create(devices);
+  devices.mic = devices.output = "later-change";
+  await rtc.answer(sdp);
+  assert.deepEqual(state.constraints.audio.deviceId, { exact: "chosen-mic" });
+  assert.equal(state.constraints.video, false);
+  assert.equal(state.sink, "chosen-output");
+  assert.equal(rtc.connected(), true);
+});
+
+test("speaker routing failure cannot play over the default device or start sending", async t => {
+  const { create, state, mic, audio } = setup(t);
+  state.setOutput = async () => { throw new Error("device removed"); };
+  await assert.rejects(create({ mic: "", output: "removed-output" }).answer(sdp));
+  assert.equal(audio.sender.track, null);
+  assert.equal(state.plays, 0);
+  assert.equal(mic.readyState, "ended");
 });

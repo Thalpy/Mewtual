@@ -5,10 +5,11 @@
   import { NativeVoiceSession, voiceAttemptId, type VoiceReply, type VoiceState } from "./native-voice-session.ts";
 
   type Peer = { name: string; identity: string; fingerprint: string; admission: string };
-  let { server, context, channel, mount, peers, current, busy }: {
+  let { server, context, channel, mount, peers, current, busy, talkKey, mic, output }: {
     server: number; context: string; channel: string; mount: number; peers: Peer[];
     current: (server: number, context: string, channel: string, mount: number) => boolean;
     busy: (active: boolean) => void;
+    talkKey: string; mic: string; output: string;
   } = $props();
 
   let dialog: HTMLDialogElement;
@@ -19,10 +20,18 @@
   let interval: ReturnType<typeof setInterval> | undefined;
   let phase = $state<VoiceState>("starting");
   let muted = $state(false);
+  let held = $state(false);
+
+  // Always combine the explicit mute with push to talk, including the
+  // period before RTC exists and while device permission is outstanding.
+  export function talk(pressed: boolean) {
+    held = !!talkKey && pressed;
+    session?.mute(muted || (!!talkKey && !held));
+  }
   let notice = $state("");
   const status = {
     starting: "Starting voice…",
-    waiting: "Waiting for them to choose you…",
+    waiting: "Waiting for the other device and a connection…",
     connecting: "Connecting audio…",
     connected: "Voice connected",
   };
@@ -50,9 +59,10 @@
       admission: peer.admission, attempt: voiceAttemptId(),
     };
     const ledger = mount;
+    const devices = { mic, output };
     const call: NativeVoiceSession = new NativeVoiceSession(target, {
       request: request => invoke<VoiceReply>("native_voice_call", { ...request }),
-      rtc: (failed, fresh) => new NativeVoiceRtc(failed, fresh),
+      rtc: (failed, fresh) => new NativeVoiceRtc(failed, fresh, devices),
       now: Date.now,
       current: () => session === call && current(target.server, target.expectedContext, target.channel, ledger)
         && peer?.identity === target.peer && peer.admission === target.admission,
@@ -70,6 +80,7 @@
     muted = false;
     session = call;
     busy(true);
+    talk(false);
     interval = setInterval(() => void call.tick(), 1000);
     void call.tick();
   }
@@ -96,6 +107,7 @@
   {/if}
   <p>Both of you must open Voice in this channel and choose each other. Stay in this chat during the call.</p>
   <p>Direct audio uses your microphone and shares network addresses with the other device. Some networks may block the connection.</p>
+  {#if talkKey}<p>Push to talk is on. Hold {talkKey} to speak.</p>{/if}
   <div class="actions">
     <button type="button" class="ghost" onclick={end}>Cancel</button>
     <button type="button" class="primary" disabled={!peer || !!session} onclick={start}>Start voice</button>
@@ -104,10 +116,12 @@
 
 {#if session}
   <div class="voice">
-    <span role="status">{status[phase]} · <bdi>{peer?.name}</bdi> {peer?.fingerprint}</span>
+    <span role="status">{status[phase]} · <bdi>{peer?.name}</bdi> {peer?.fingerprint}
+      {#if talkKey && !muted} · {held ? "Talk key held" : "Hold " + talkKey + " to speak"}{/if}
+    </span>
     <button type="button" class="ghost small" onclick={() => {
       muted = !muted;
-      session?.mute(muted);
+      talk(held);
     }}>{muted ? "Unmute" : "Mute"}</button>
     <button type="button" class="danger small" onclick={end}>End call</button>
   </div>

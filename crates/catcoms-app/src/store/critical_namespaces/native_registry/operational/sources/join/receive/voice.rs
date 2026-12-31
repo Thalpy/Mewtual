@@ -31,6 +31,34 @@ impl VoiceContact {
     }
 }
 
+impl NativeTextJoinedRowSelection {
+    /// Negative preflight only. Refuse an unrelated holder or a replacement
+    /// connection before queueing foreground work. The selected preparation
+    /// must still authenticate this lane, lease and roster in open_joined_voice.
+    pub fn matches_voice_holder(
+        &self,
+        incoming: &NativeChatMemberDependencyIncoming,
+        expected: OwnerBodyId,
+    ) -> bool {
+        let Some((sender, _)) = incoming.current_data() else {
+            return false;
+        };
+        let Some(connection) = incoming.observe_connection() else {
+            return false;
+        };
+        self.original
+            .passive_history_peers
+            .try_lock()
+            .is_ok_and(|peers| {
+                peers
+                    .voice_contact(|peer, id| sender == peer && id == expected)
+                    .is_some_and(|holder| {
+                        holder.connection.is_same(&connection) && connection.is_live()
+                    })
+            })
+    }
+}
+
 impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
     /// Install one call inbox alongside the original Discovery worker.
     pub fn open_voice_requests(

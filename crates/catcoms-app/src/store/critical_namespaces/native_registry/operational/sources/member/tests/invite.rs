@@ -16,6 +16,7 @@ use std::time::Duration;
 mod dense_governance;
 mod indexed_relay;
 mod review_projection;
+mod voice;
 mod warm_review_authority;
 mod warm_review_mutation;
 
@@ -127,6 +128,11 @@ fn mounted_join_request_cold_recovers_the_exact_registry_stage_only_with_its_wel
 #[test]
 fn mounted_join_request_applies_the_next_governing_add_under_its_original_row() {
     run_mounted_successor(MountedSuccessor::OfflineDelivery);
+}
+
+#[test]
+fn mounted_voice_requires_a_pinned_founder_and_current_discovery_leases() {
+    run_mounted_successor(MountedSuccessor::Voice);
 }
 
 #[test]
@@ -252,6 +258,7 @@ fn run_mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucces
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MountedSuccessor {
+    Voice,
     PassiveRelay,
     PassiveIndexedRelay,
     RangesReview,
@@ -638,6 +645,7 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         (false, None) => 0xe760,
         (true, _) => 0xe770,
         (false, Some(MountedSuccessor::OfflineDelivery)) => 0xe780,
+        (false, Some(MountedSuccessor::Voice)) => 0xe910,
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Action))) => 0xe880,
         (false, Some(MountedSuccessor::IndexedRelay(IndexedRelayFixture::Ranges))) => 0xe890,
         (false, Some(MountedSuccessor::PassiveRelay)) => 0xe8a0,
@@ -1642,6 +1650,25 @@ async fn mounted_join_fixture(recover_stage: bool, successor: Option<MountedSucc
         assert_eq!(row.id, 1);
         let view = inspect().select_registered(&fresh).unwrap();
         assert!(view.is_from_original_vault_cached(&vault));
+        if successor == Some(MountedSuccessor::Voice) {
+            // The Join loan returns the TCP actor to Attached only on drop.
+            // Discovery deliberately refuses even a successfully installed loan.
+            drop(installation);
+            tokio::time::timeout(
+                Duration::from_secs(45),
+                Box::pin(voice::exercise(
+                    founder_capture,
+                    inspect,
+                    &view,
+                    request().channel,
+                    &fresh,
+                    &mut rng,
+                )),
+            )
+            .await
+            .expect("mounted call-control exchange");
+            return;
+        }
         assert_eq!(view.id_data(), row.id);
         assert_eq!(view.name_data(), "Original Room");
         assert_eq!(view.display_name_data(), Some("Original Member"));

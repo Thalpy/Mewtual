@@ -482,6 +482,15 @@ impl Source {
         self.selection.founder().is_some()
     }
 
+    pub(super) fn joined_voice_holder(
+        &self,
+        incoming: &catcoms_net::NativeChatMemberDependencyIncoming,
+        expected: catcoms_replication::chat::owner_header::OwnerBodyId,
+    ) -> bool {
+        matches!(&self.selection, server_table::NativeSelection::Joined(row)
+            if row.matches_voice_holder(incoming, expected))
+    }
+
     pub(super) async fn voice_founder(
         &self,
         state: &AppState,

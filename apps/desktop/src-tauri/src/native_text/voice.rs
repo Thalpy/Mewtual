@@ -102,7 +102,7 @@ struct Call {
     source: connected::Source,
     attempt: NativeVoiceAttempt,
     stop: RequestCancellation,
-    handshake: StdMutex<Handshake>,
+    handshake: Arc<StdMutex<Handshake>>,
 }
 
 impl Call {
@@ -151,12 +151,46 @@ impl Calls {
     }
 }
 
-pub(super) fn active(state: &AppState, source: &connected::Source) -> bool {
-    state
-        .native_text
-        .voice
-        .current()
-        .is_some_and(|call| call.source.same_voice_row(source) && call.live())
+pub(super) fn accepts(
+    state: &AppState,
+    source: &connected::Source,
+    request: &catcoms_net::NativeChatMemberDependencyIncoming,
+) -> Option<OwnerBodyId> {
+    let call = state.native_text.voice.current()?;
+    if !call.source.same_voice_row(source) || call.stop.is_cancelled() {
+        return None;
+    }
+    let (_, wire) = request.current_data()?;
+    let h = call.handshake.lock().ok()?;
+    h.accepts(now(), wire).then_some(call.key.admission)
+}
+
+/// Keep the live deadline through the actual transport write without
+/// retaining SDP. A successful UI poll can renew it during a member turn.
+#[derive(Debug)]
+struct Deadline(std::sync::Weak<StdMutex<Handshake>>);
+impl Deadline {
+    fn remaining(&self) -> u64 {
+        self.0
+            .upgrade()
+            .and_then(|h| h.lock().ok().map(|h| h.remaining(now())))
+            .unwrap_or(0)
+    }
+}
+#[async_trait::async_trait]
+impl catcoms_rt::RequestAuthority for Deadline {
+    fn authorized(&self) -> bool {
+        self.remaining() > 0
+    }
+    async fn revoked(&self) {
+        loop {
+            let ms = self.remaining();
+            if ms == 0 {
+                return;
+            }
+            SystemClock.sleep(Duration::from_millis(ms)).await;
+        }
+    }
 }
 
 /// Invoked only after the original carrier and authenticated member grant
@@ -191,7 +225,11 @@ pub(super) async fn receive(
         return None;
     }
     let reply = h.respond(now(), wire)?;
-    Some((reply, scope))
+    drop(h);
+    Some((
+        reply,
+        scope.require_also(Arc::new(Deadline(Arc::downgrade(&call.handshake)))),
+    ))
 }
 
 fn capture(state: &AppState, key: &Key) -> Result<connected::Source, &'static str> {
@@ -250,7 +288,7 @@ async fn start<R: tauri::Runtime>(
         source,
         attempt,
         stop,
-        handshake: StdMutex::new(handshake),
+        handshake: Arc::new(StdMutex::new(handshake)),
     });
     {
         let mut slot = calls.slot.lock().map_err(|_| ENDED)?;
@@ -290,6 +328,7 @@ async fn drive<R: tauri::Runtime>(
                 call.key.peer,
                 call.key.admission,
                 &request,
+                Arc::new(Deadline(Arc::downgrade(&call.handshake))),
             );
             let result = tokio::select! {
                 biased;

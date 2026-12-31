@@ -73,6 +73,14 @@ function validate(text: string, offer: VoiceAudioSdpShape | null): VoiceAudioSdp
   return shape;
 }
 
+export type NativeCallDevices = Readonly<{ mic: string; output: string }>;
+
+// Missing/default IDs use the system setting. Explicit IDs must never fall
+// back to a different microphone or speaker without consent.
+function deviceConstraint(id: string) {
+  return id && id !== "default" ? { deviceId: { exact: id } } : {};
+}
+
 type Phase = "new" | "negotiating" | "offered" | "ready" | "closed";
 
 export class NativeVoiceRtc {
@@ -84,12 +92,15 @@ export class NativeVoiceRtc {
   private muted = false;
   private sending = false;
   private playing = false;
+  private readonly devices: NativeCallDevices;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private cancelGather: (() => void) | null = null;
   private readonly onFailure: (reason: string) => void;
   private readonly current: () => boolean;
 
-  constructor(onFailure: (reason: string) => void, current: () => boolean = () => true) {
+  constructor(onFailure: (reason: string) => void, current: () => boolean = () => true,
+      devices?: NativeCallDevices) {
+    this.devices = { mic: "", output: "", ...devices };
     this.onFailure = onFailure;
     this.current = current;
   }
@@ -225,7 +236,8 @@ export class NativeVoiceRtc {
     requestingMicrophone = true;
     try {
       stream = await navigator.mediaDevices.getUserMedia({
-        audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false,
+        audio: { ...deviceConstraint(this.devices.mic),
+          echoCancellation: true, noiseSuppression: true, autoGainControl: true }, video: false,
       });
     } catch {
       this.fail("Microphone access unavailable");
@@ -245,12 +257,17 @@ export class NativeVoiceRtc {
     mic.enabled = false;
     mic.onended = () => this.fail("Microphone disconnected");
     this.requireLive();
+    const speaker = new Audio();
+    if (this.devices.output && this.devices.output !== "default") {
+      await speaker.setSinkId(this.devices.output);
+      this.requireLive();
+      if (speaker.sinkId !== this.devices.output) return unavailable();
+    }
     await audio.sender.replaceTrack(mic);
     this.requireLive();
     if (this.audio(pc) !== audio || audio.currentDirection !== "sendrecv" ||
         audio.sender.track !== mic || mic.readyState !== "live") return unavailable();
 
-    const speaker = new Audio();
     this.speaker = speaker;
     speaker.srcObject = new MediaStream([remote]); // streamless ontrack is legal
     speaker.onerror = () => this.fail("Voice playback failed");

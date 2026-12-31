@@ -86,17 +86,23 @@ impl Handshake {
         }
     }
 
+    pub(super) fn remaining(&self, at: u64) -> u64 {
+        let ui = TTL.saturating_sub(at.saturating_sub(self.ui_at));
+        // Before receiving an answer the offerer has no microphone or remote playback.
+        let (since, limit) = match self.peer_at {
+            Some(last) if self.low && self.remote.is_none() => (last, 30_000),
+            Some(last) => (last, TTL),
+            None => (self.started, WAIT),
+        };
+        ui.min(limit.saturating_sub(at.saturating_sub(since)))
+    }
     pub(super) fn live(&self, at: u64) -> bool {
-        at.saturating_sub(self.ui_at) < TTL
-            && match self.peer_at {
-                // The offerer has no microphone or remote media before
-                // receiving an answer. Allow a lost response and Discovery
-                // refresh in that phase, within the browser setup deadline.
-                // Never extend UI freshness or a media-bearing session.
-                Some(last) if self.low && self.remote.is_none() => at.saturating_sub(last) < 30_000,
-                Some(last) => at.saturating_sub(last) < TTL,
-                None => at.saturating_sub(self.started) < WAIT,
-            }
+        self.remaining(at) > 0
+    }
+
+    /// Cheap rejection before any local membership work. Never grants authority.
+    pub(super) fn accepts(&self, at: u64, wire: &[u8]) -> bool {
+        !self.low && self.live(at) && self.decode(wire).is_some_and(|p| p.seq > self.seq)
     }
 
     fn encode(&self, seq: u64, echo: Nonce) -> Vec<u8> {
@@ -291,6 +297,22 @@ mod tests {
         assert!(low.accept(TTL, &high.respond(TTL, &retry).unwrap()));
         low.ui(22_000, Action::Poll).unwrap();
         assert!(!low.live(TTL * 2));
+    }
+
+    #[test]
+    fn native_voice_preflight_and_parked_request_deadline() {
+        let (mut low, high) = pair();
+        let hello = low.request(TTL - 1).unwrap();
+        assert_eq!(low.remaining(TTL - 1), 1);
+        assert_eq!(low.remaining(TTL), 0);
+        assert!(!low.accepts(0, &hello));
+        assert!(high.accepts(0, &hello));
+        assert!(!high.accepts(0, &hello[..40]));
+        assert!(!high.accepts(TTL, &hello));
+        let (mut renewed, _) = pair();
+        renewed.request(TTL - 2).unwrap();
+        renewed.ui(TTL - 1, Action::Poll).unwrap();
+        assert_eq!(renewed.remaining(TTL), TTL - 1);
     }
 
     #[test]

@@ -16820,6 +16820,8 @@
   function nativeVoiceActivity(active: boolean) {
     // Retire any legacy join still awaiting its member list before taking the microphone.
     if (active) callLifecycleSession.invalidate();
+    // A held key from a previous call cannot open a newly selected microphone.
+    pttHeld = false;
     nativeVoiceBusy = active;
   }
   let callMuted = $state(false);
@@ -23312,6 +23314,9 @@
     catch { return DEFAULT_PUSH_TO_TALK; }
   }
   function savePushToTalk(next: PushToTalkSettings) {
+    // Never carry a live native mic across a mode change, including a
+    // switch to open while a talk key was held or a grant is outstanding.
+    nativeVoice?.end();
     pushToTalk = parsePushToTalk(next);
     try { localStorage.setItem(PTT_KEY, JSON.stringify(pushToTalk)); } catch { /* session only */ }
     pttHeld = false; // a mode or key change starts from "not talking", never mid-press
@@ -23334,7 +23339,14 @@
       return;
     }
     if (e.repeat) return; // auto-repeat is still one press
-    if (!pushToTalkEvent(pushToTalk, { code: e.code, typing: eventIsTyping(e.target), inCall })) return;
+    if (!pushToTalkEvent(pushToTalk, { code: e.code, typing: eventIsTyping(e.target), inCall: inCall || nativeVoiceBusy })) return;
+    if (nativeVoiceBusy) {
+      if (!e.isTrusted || !document.hasFocus() || document.hidden) return;
+      e.preventDefault();
+      pttHeld = true;
+      nativeVoice?.talk(true);
+      return;
+    }
     if (pttHeld) return;
     pttHeld = true;
     applyMicGate();
@@ -23350,6 +23362,10 @@
   function releasePtt() {
     if (!pttHeld) return;
     pttHeld = false;
+    if (nativeVoiceBusy) {
+      nativeVoice?.talk(false);
+      return;
+    }
     applyMicGate();
     pushInstState();
   }
@@ -26049,7 +26065,6 @@
     };
     // Melody keys are held instruments, not triggers: the lift is what commits the note value.
     const onKeyUp = (e: KeyboardEvent) => {
-      onPttKeyUp(e); // the lift closes the microphone wherever the press happened to land
       const k = e.key.toLowerCase();
       if (k === "t") spaceTrayHeld = false; // the tray is held open, not toggled
       // Release by the pinned note, not by what sits at that key now: the register may have
@@ -26066,6 +26081,8 @@
     };
     // Losing focus mid-hold would otherwise strand a sounding note and an open chord group.
     const onBlur = () => {
+      // A key held as focus leaves may never deliver its release here.
+      releasePtt();
       textEffectTarget = null;
       showTextEffectCatalog = false;
       keyNotes.clear();
@@ -26074,9 +26091,6 @@
       instKeyNotes.clear();
       instReleaseAll(); // a note stranded here keeps sounding in every other ear in the call
       spaceTrayHeld = false; // the keyup that would close it may land in another window
-      // Same reasoning, and it matters more: a talk key held as focus leaves would otherwise
-      // never see its keyup, and the microphone would stay open for the rest of the call.
-      releasePtt();
       pttCapturing = false; // an abandoned binding prompt does not wait forever
     };
     // The thumb buttons walk the same history as the title bar's arrows. They arrive as buttons
@@ -26094,6 +26108,7 @@
     // anything, and read state must not treat that as having read the log.
     const onVisibility = () => {
       documentVisible = document.visibilityState === "visible";
+      if (!documentVisible) releasePtt();
       // A player card must not keep talking to Spotify or Google from a window nobody is looking
       // at. The observer cannot see this: an occluded window still reports its rows as on screen.
       reconcileAllEmbeds();
@@ -26101,6 +26116,8 @@
     document.addEventListener("visibilitychange", onVisibility);
     onVisibility();
     window.addEventListener("keydown", onKey);
+    // Capture the release before a focused editor or dialog can swallow it.
+    window.addEventListener("keyup", onPttKeyUp, true);
     window.addEventListener("keyup", onKeyUp);
     window.addEventListener("contextmenu", onFallbackContext);
     window.addEventListener("blur", onBlur);
@@ -26145,6 +26162,7 @@
       retireUiSessionOnUnmount();
       window.removeEventListener("keydown", onKey);
       window.removeEventListener("contextmenu", onFallbackContext);
+      window.removeEventListener("keyup", onPttKeyUp, true);
       window.removeEventListener("keyup", onKeyUp);
       window.removeEventListener("blur", onBlur);
       window.removeEventListener("mousedown", onMouseNav);
@@ -30924,7 +30942,8 @@
           {#if activeServerId !== null && cur.context}
             {#key `${activeServerId}:${cur.active}:${cur.context}:${chatLedgerMount}`}
               <NativeVoice bind:this={nativeVoice} server={activeServerId} context={cur.context} channel={cur.active}
-                mount={chatLedgerMount} peers={nativeVoicePeers} current={nativeVoiceCurrent} busy={nativeVoiceActivity} />
+                mount={chatLedgerMount} peers={nativeVoicePeers} current={nativeVoiceCurrent} busy={nativeVoiceActivity}
+                talkKey={pushToTalk.mode === "ptt" ? keyLabel(pushToTalk.key) : ""} mic={micDev} output={spkDev} />
             {/key}
           {/if}
           {#key `${activeServerId}:${cur.active}:${cur.context}`}
@@ -34951,7 +34970,7 @@
                   of what you want. Muting still silences the microphone whatever the key is doing.
                 </p>
                 <h3>Devices</h3>
-                <p class="muted small">Microphone and output pickers live on the call stage (they swap live, mid-call) and are remembered here between calls.</p>
+                <p class="muted small">Chat V2 calls use the microphone and output remembered from the call stage. Changing the talk mode or key ends a Chat V2 call.</p>
                 <p class="muted small">A MIDI keyboard for the call instrument is set up in Settings → Devices, along with a monitor for checking one that is not behaving.</p>
                 <button type="button" class="ghost small" onclick={() => (settingsPage = "devices")}>Open Devices</button>
               </section>

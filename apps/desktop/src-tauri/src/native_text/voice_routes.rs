@@ -103,6 +103,7 @@ pub(super) async fn exchange(
     peer: DeviceId,
     admission: OwnerBodyId,
     wire: &[u8],
+    deadline: Arc<dyn catcoms_rt::RequestAuthority>,
 ) -> Result<Vec<u8>, &'static str> {
     if !attempt.matches_peer(peer, admission) {
         return Err(listing::STALE);
@@ -135,6 +136,10 @@ pub(super) async fn exchange(
     let caller = attempt
         .recheck_pair(source.channel(), route.pair())
         .ok_or(listing::STALE)?;
+    let caller = caller.require_also(deadline);
+    if caller.is_cancelled() {
+        return Err(listing::STALE);
+    }
     let reply = route.request(wire, caller).await.map_err(route_refusal)?;
     // Remote suspension can span removal or readmission of the same device.
     // Recheck before the caller applies the reply to the local handshake.
@@ -217,7 +222,17 @@ pub(super) async fn serve<R: tauri::Runtime>(
             _ = stop.cancelled() => return,
             request = requests.next() => match request { Some(request) => request, None => return },
         };
-        if !voice::active(&state, source) {
+        // Even a syntactically plausible poll can be copied by an unrelated
+        // member. Match its signed transport holder before taking a row turn.
+        // No result from this preflight grants access to the session.
+        let Some(selected) = voice::accepts(&state, source, &request) else {
+            continue;
+        };
+        let matches = match &provider {
+            Some(provider) => provider.matches_voice_holder(&request, selected),
+            None => source.joined_voice_holder(&request, selected),
+        };
+        if !matches {
             continue;
         }
         let provider = provider.clone();
