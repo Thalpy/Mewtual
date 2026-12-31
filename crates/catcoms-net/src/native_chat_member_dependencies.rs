@@ -121,7 +121,8 @@ impl NativeChatMemberDependencies {
     }
     /// Capture the live connection to `peer` for one call request. It never
     /// dials, and returns nothing without a connection. The peer may run a
-    /// build that does not know calls, so prove support before sending.
+    /// build that does not know calls. The codec requires the call-capable
+    /// protocol on the actual substream before writing the frame.
     pub fn capture_call_signal(&self, peer: PeerId) -> Option<NativeCallExchange> {
         let exchange = self.capture_request(peer)?;
         Some(NativeCallExchange(exchange, self.call_signals.1.clone()))

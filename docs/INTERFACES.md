@@ -10256,13 +10256,15 @@ Call messages must stay out of persistent chat and workspace replay.
 
 Constraints for a future sender and receiver:
 
-- **Older peers.** Builds up to 0.3.0-alpha.26 do not know kind 37. They put
-  it on their ordinary request queue, which a native row does not read. Each
-  envelope then waits out the ten-second timeout and keeps one of the
-  sender's two ordinary request credits on that peer. After two, the peer
-  refuses that sender's join, dependency and governing requests until its
-  mesh is rebuilt. A sender must first learn from an authenticated capability
-  that the peer supports kind 37. It must never probe with the kind itself.
+- **Per-stream negotiation.** Native meshes offer `/catcoms/rr/1/calls/1`
+  first and `/catcoms/rr/1` second. Both carry ordinary request frames.
+  General meshes offer only the latter. Fallback may cost a negotiation
+  round trip on older peers. The codec refuses kind 37 before writing even
+  the length on fallback, since older versions could park an unknown frame
+  indefinitely. The receiver checks after reading the length and kind,
+  before allocating the payload. The service reports a refused write as
+  `NoResponse`, which also covers other failures. Never retry via legacy
+  signalling or infer call readiness from a successful negotiation.
 - **Bounded concurrency.** The incoming queue has four places. Queued and
   lower-owned requests share a per-peer limit of one per mesh. A cancelled
   outbound exchange also retains its permit until the lower layer retires it.

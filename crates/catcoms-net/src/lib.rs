@@ -168,6 +168,20 @@ const MAX_DISCOVERED_PER_RESPONSE: usize = 128;
 const GOSSIP_RPC_MAX_BYTES: usize = 64 * 1024;
 
 const RR_PROTOCOL: &str = "/catcoms/rr/1";
+/// Negotiated per Noise-authenticated substream. This is the same envelope
+/// with kind 37 enabled. Never infer support from Identify, another stream,
+/// or a previously connected instance of the same peer.
+const CALL_RR_PROTOCOL: &str = "/catcoms/rr/1/calls/1";
+
+fn check_call_protocol(protocol: &StreamProtocol, kind: Option<u8>) -> io::Result<()> {
+    if kind == Some(CHAT_V2_CALL_KIND) && protocol.as_ref() != CALL_RR_PROTOCOL {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "call control not negotiated",
+        ));
+    }
+    Ok(())
+}
 
 /// Errors building or driving the mesh.
 #[derive(Debug, Error)]
@@ -543,7 +557,11 @@ impl request_response::Codec for BytesCodec {
     type Request = Vec<u8>;
     type Response = Vec<u8>;
 
-    async fn read_request<T>(&mut self, _: &StreamProtocol, io: &mut T) -> io::Result<Vec<u8>>
+    async fn read_request<T>(
+        &mut self,
+        protocol: &StreamProtocol,
+        io: &mut T,
+    ) -> io::Result<Vec<u8>>
     where
         T: AsyncRead + Unpin + Send,
     {
@@ -556,6 +574,7 @@ impl request_response::Codec for BytesCodec {
         // new-kind sender cannot force a legacy-sized body allocation before classification.
         let mut kind = [0u8; 1];
         io.read_exact(&mut kind).await?;
+        check_call_protocol(protocol, Some(kind[0]))?;
         if n > self.begin_request(Some(kind[0])) {
             return Err(oversized_frame());
         }
@@ -574,13 +593,15 @@ impl request_response::Codec for BytesCodec {
 
     async fn write_request<T>(
         &mut self,
-        _: &StreamProtocol,
+        protocol: &StreamProtocol,
         io: &mut T,
         req: Vec<u8>,
     ) -> io::Result<()>
     where
         T: AsyncWrite + Unpin + Send,
     {
+        // On fallback even the length prefix must stay off the old stream.
+        check_call_protocol(protocol, req.first().copied())?;
         let max = self.begin_request(req.first().copied());
         write_frame(io, &req, max).await
     }
@@ -676,7 +697,7 @@ impl MeshBehaviour {
         key: &libp2p::identity::Keypair,
         relay_client: relay::client::Behaviour,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        Self::new_with_port_mapping(key, relay_client, false)
+        Self::new_with_port_mapping(key, relay_client, false, false)
     }
 
     /// Router mapping is an explicit product capability, not a side effect of constructing any
@@ -686,6 +707,7 @@ impl MeshBehaviour {
         key: &libp2p::identity::Keypair,
         relay_client: relay::client::Behaviour,
         enable_port_mapping: bool,
+        native_calls: bool,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // SUB fields count toward the upstream aggregate-control ceiling too.
         // Keep the old finite whole-RPC allowance: the new16KiB default rejects
@@ -708,12 +730,19 @@ impl MeshBehaviour {
                 max_subscriptions_per_request: 2000,
             },
         )?;
+        let protocols = native_calls
+            .then_some(CALL_RR_PROTOCOL)
+            .into_iter()
+            .chain([RR_PROTOCOL])
+            .map(|name| {
+                (
+                    StreamProtocol::new(name),
+                    request_response::ProtocolSupport::Full,
+                )
+            });
         let request_response = request_response::Behaviour::with_codec(
             BytesCodec::default(),
-            [(
-                StreamProtocol::new(RR_PROTOCOL),
-                request_response::ProtocolSupport::Full,
-            )],
+            protocols,
             request_response::Config::default().with_request_timeout(catcoms_rt::REQUEST_TIMEOUT),
         );
         let dcutr = dcutr::Behaviour::new(key.public().to_peer_id());
@@ -850,7 +879,7 @@ pub fn build_tcp_swarm_with_key_and_port_mapping(
         .with_relay_client(noise::Config::new, yamux::Config::default)
         .map_err(|e| NetError::Build(e.to_string()))?
         .with_behaviour(move |key, relay| {
-            MeshBehaviour::new_with_port_mapping(key, relay, enable_port_mapping)
+            MeshBehaviour::new_with_port_mapping(key, relay, enable_port_mapping, false)
         })
         .map_err(|e| NetError::Build(e.to_string()))?
         .build())
