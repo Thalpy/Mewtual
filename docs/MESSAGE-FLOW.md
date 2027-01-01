@@ -342,10 +342,13 @@ attempt prepares a fresh request under the current approval.
 A joined member's own-outbox sweep starts with the first page, which proves the
 outbox's current end. If that end changed since the last complete sweep, or a
 loss hint is pending, the worker next reads up to three of the newest
-eight-entry windows. It stops early when a window offers nothing it lacks. The
+eight-entry windows. Without a hint it stops early when a window offers nothing it
+lacks. A hint means that something is missing, perhaps just below newer posts that
+did arrive, so it uses all three. The
 full ascending walk then covers every position up to the end proven when the
 sweep opened. A newest entry that cannot be saved yet does not defer the sweep
-while the walk can still offer it again. A hint that arrives during the walk can
+if its whole window lies below that end, because the walk offers it again. A hint
+that arrives during the walk can
 add one refresh of the end and up to three newest windows. Posts added after the
 walk reached its end are asked for in the same way. A full slice of four
 ascending pages, or the end of the walk, must come before each such detour. The
@@ -355,7 +358,14 @@ nothing newer or the walk itself reaches that end.
 An open page takes one of eight page places on the row. An own-outbox sweep gives
 its place back after about eight pages, or after three failed requests for the
 next page of its walk. It keeps its position and continues there after five
-seconds. A long outbox, or an invented end, therefore cannot keep a place. A
+seconds. A long outbox, or an invented end, therefore cannot keep a place. An
+archive sweep does keep its place until its list ends, so archive sweeps together
+can hold at most six. The other two are left for own-outbox sweeps, including one
+that a loss hint brings forward. Own-outbox sweeps can use all eight.
+An own-outbox page also expires when its connection or approval changes. The sweep
+then keeps its position, and opens that page's window again if it may have unread
+entries. If the walk had ended and a hint was being answered, a new sweep starts
+instead. The next first page is a new request with every check repeated. A
 refused page, an end that moved backwards or a full archive starts the walk over.
 A completed sweep rests for thirty seconds, or five if it left an entry behind,
 unless a hint brings it forward. Messages added after the sweep opened and older
@@ -367,7 +377,9 @@ before anything is written. The row then stops fetching originals for five
 minutes and tries again with the next one it needs. Only a save that wrote a new
 record ends the pause early and clears the notice. A message that was already
 saved still succeeds when it is offered again, even in a full archive, so it
-proves no free space and changes neither. Archive pages are still read, because
+proves no free space and changes neither. The refusal is remembered only while the
+row stays mounted. After a restart the notice returns with the next refused save,
+or at once if the archive is at a limit. Archive pages are still read, because
 they confirm which contacts hold this device's own messages. Own-outbox pages are
 not requested during the pause. A founder keeps its position in each, and a joined
 member starts each walk over. A lost live frame does not bring a founder's next
@@ -389,8 +401,11 @@ one paid archive response per local turn, validates the signed author
 and dependencies and selects the same durable archive used for audit.
 
 A holder's own posts are not in its received archive. After a holder serves its
-first archive page, the founder also pages that holder's own outbox and fetches
-each offered post as the holder's exact own original. The reply must carry the
+first archive page on a connection, the founder also pages that holder's own
+outbox and fetches each offered post as the holder's exact own original. Later
+rounds read the holder's whole archive first. A loss that names a resting holder
+lets its own outbox follow one archive page again, at most once for each completed
+archive sweep, so repeated losses cannot stop the archive. The reply must carry the
 holder's own Admission. This lets a founder recover an author's post when only
 that author is online. The author must have approved the founder's contact. A
 member who only joined by invite has not done so and still refuses both lists.

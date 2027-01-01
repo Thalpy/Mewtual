@@ -280,10 +280,14 @@ It cannot measure public relay reachability.
   A full archive now has its own refusal, returned only before any write. The
   row pauses exact fetches for five minutes, keeps confirming copies of its own
   messages and shows the full-history notice. Only a newly written record ends the
-  pause early, because a saved record is accepted again without any free space. A
+  pause early, because a saved record is accepted again without any free space. The
+  refusal is kept only in memory, so after a restart the notice returns with the next
+  refused save, or at once if the archive is at a limit. A
   child of a refused parent still leaves one uncertain change and a refresh. Both
   own-outbox sweeps, joined and founder, read up to three newest windows before the
-  full ascending walk. They remain two separate schedulers.
+  full ascending walk. They remain two separate schedulers. On a joined row, archive
+  sweeps can hold at most six of the eight page places, because they keep a place
+  until their list ends.
 * **C03** — Only the local founder's explicit creation-time TCP relay can
   use DNS. Native WSS, QUIC and restoring named relays on restart remain open.
 * **C06** — The sender retains a bounded set of inactive exact observations
@@ -609,13 +613,21 @@ The optional archive worker releases expired cursors and gives aging
 continuations priority. It keeps two open sweeps at most, so full
 archives can delay later holders even when live receive stays active.
 
-The original author alone is now enough. After its first archive page, the
-founder also reads that member's own outbox and selects its missed posts. The
-author must have approved the founder's contact. Members who only joined by
+The original author alone is now enough. After its first archive page on a
+connection, the founder also reads that member's own outbox and selects its missed
+posts. Later rounds read the whole archive first, unless a loss that names this
+member while it rests moves the own outbox forward, at most once for each completed
+archive sweep. A loss during the last pages of an own-outbox sweep still waits for
+the next whole archive. The author must have approved the founder's contact. Members who only joined by
 invite are still not covered and still refuse. Progress through a long outbox
 lasts only for one connection. A slice ends after about eight pages and leaves
 its open sweep to other holders, then continues from the same position. After 256
 pages in all, the holder's whole archive is swept again before the walk goes on.
+
+Two costs remain as follow-ups. An idle founder reads every contact's complete own
+outbox again in each round, even when nothing in it changed. While a received
+archive is full, founder and joined sweeps still read whole archive lists, even from
+a holder that has no copy left to confirm.
 
 The Windows TCP fixture passed in 168 seconds. It refused the unapproved
 inventory request, delivered fresh text while a real exact archive
@@ -2589,12 +2601,19 @@ says so at **Resume creating**.
 
 Within one attempt, `found_server` adds the advice to keep Mewtual open to every
 error between the Pending save and activation, including busy and interrupted, and
-to a failed save that may already have written the row. Errors before or after do
-not get it. The command keeps no record between calls, so a retry can be wrong in
-two ways. If it fails at a step before the save, its error lacks the advice
-although the row is saved. The first error gave it. If the server is already
-active and the retry fails at a step before activation, its error gives the
-advice although closing is harmless.
+to a failed save that may already have written the row. Errors from the steps
+before or after do not get it. The activation step can fail after it wrote the
+active row, and then gives advice that is no longer needed. The command keeps no
+record between calls, so a retry can be wrong in two ways. If it fails at a step
+before the save, its error lacks the advice although the row is saved. If the
+server is already active and the retry fails at a step before activation, its
+error gives the advice although closing is harmless.
+
+The first error can also go unseen. Locking the vault interrupts the creation, and
+the window drops an error that arrives behind the lock. The start screen therefore
+shows fixed advice beside **Resume creating** for as long as a request to create a
+group is unfinished. It does not know how far the creation got, so it can also
+appear when nothing is saved yet or the server is already safe.
 
 Cold startup now names this state with `ChatV2FounderCreationInterrupted`. It
 requires exactly one Pending native founder row, no declared review storage,

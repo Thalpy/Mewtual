@@ -137,7 +137,9 @@ pub(super) struct NativeMemberWork {
     /// Zero until the received archive refuses a new record because it is
     /// full. Afterwards the low bit is one owed notice and the other bits are
     /// the monotonic time of the next attempt. One word keeps this row inside
-    /// the fixed metadata budget checked near the end of this file.
+    /// the fixed metadata budget checked near the end of this file. It lasts
+    /// only while this row stays mounted. After a restart the next refused save
+    /// sets it again.
     archive_full: AtomicU64,
     #[cfg(test)]
     pub(super) stage_history: StdMutex<Option<tokio::sync::watch::Receiver<()>>>,

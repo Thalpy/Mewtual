@@ -157,9 +157,10 @@ impl NetworkIo {
     }
 }
 
-/// Pending is committed before its network file, so a stopped creation leaves
-/// no file, an exact prefix, or the whole frame. Other bytes were not written
-/// by that creation. This only reads, and it adopts no output for a retry.
+/// Pending is committed before its network file, so a process that stops during
+/// creation leaves no file, an exact prefix, or the whole frame. A power cut may
+/// leave something else, such as a tail of zeros, and that gets the ordinary
+/// refusal. This only reads, and it adopts no output for a retry.
 pub(in crate::store) fn require_pending_output(
     store: &ServerStore,
     row: u64,

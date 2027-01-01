@@ -30358,6 +30358,10 @@
                   onclick={() => retryNativeTextRequests(false, request.token)}>Resume creating {request.serverName}</button>
               {/if}
             {/each}
+            {#if Object.values(nativeTextIntents).some(request => request.kind === "found")}
+              <!-- Fixed text, because a lock or a reload drops the error that gives this advice. -->
+              <small>Keep Mewtual open until this group appears. Closing it first can leave this vault unable to open.</small>
+            {/if}
           {/if}
           {#if !v2}
           <button type="button" class="ghost small" onclick={() => openSettings("pending")}>Pending messages &amp; saved drafts ({Object.keys(pendingSends).length + Object.keys(recoveredSendDrafts).length})</button>

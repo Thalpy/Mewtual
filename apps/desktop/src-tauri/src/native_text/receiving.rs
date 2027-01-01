@@ -405,8 +405,9 @@ async fn retry_founder_receive<T, F: Future<Output = Option<(T, FounderReceiveRe
         }
         let result = match result {
             // Verified, but another user of the archive kept it from being
-            // written. A sweep may not find this message again, because a
-            // holder does not list its own messages in its archive.
+            // written. A sweep finds this message again only while somebody
+            // who has it is connected and approved this device, and that can
+            // take minutes. A short local wait is much cheaper.
             Ok(Retained(receipt)) if receipt.archive_busy => {
                 unsaved = Some(receipt);
                 Err(V2MemberSaveRefusal::Busy)
@@ -2238,9 +2239,10 @@ mod contention_tests {
         );
     }
 
-    /// The founder's own copy of the wait above. A sweep of the author cannot
-    /// return a message that the author wrote, so the first refusal must not
-    /// end this frame.
+    /// The founder's own copy of the wait above. The first refusal must not end
+    /// this frame. A sweep returns the message only if its author, or someone
+    /// else who has it, approved this founder and is still connected, and that
+    /// can take minutes.
     #[tokio::test]
     async fn a_founder_repeats_a_verified_frame_while_its_archive_is_busy() {
         use NativeTextFounderFrameOutcome::{Retained, Unresolved};

@@ -17,6 +17,8 @@ For the `received-archive-index` reply to `get_message_page`, optional
 that the last attempt to save a new record was refused because it would pass a
 cap. The second case clears only after a new record has been written. A record
 that was already saved still saves successfully, and proves nothing about room.
+The refusal is remembered only while this row stays mounted. After a restart the
+notice returns with the next refused save, or at once if the archive is at a cap.
 Only an available archive can report it. Omitting the field preserves the
 ordinary reply shape and makes no promise that the next append will fit.
 An unsettled live projection can trigger an index-only check, at most once
@@ -40,11 +42,14 @@ anything is saved. Other setup errors ask for a retry with the same request. An
 error after the Pending row was saved, and before the server is active, adds "Keep
 Mewtual open until setup finishes. Closing it first can leave this vault unable to
 open." So does a failed save of that row, because the row may be saved already.
-This includes the busy and interrupted errors. Errors before that save and after
-activation do not add it, because closing is harmless then. A retry repeats all
-steps and does not remember the earlier attempt. Its error follows the step that
-failed, so it can lack the advice while the row is still Pending, or give it when
-the server is already active.
+This includes the busy and interrupted errors. Errors from the steps before that
+save and after activation do not add it, because closing is harmless then. The
+activation step itself can fail after it made the server active, and its error
+still gives the advice. A retry repeats all steps and does not remember the
+earlier attempt. Its error follows the step that failed, so it can lack the
+advice while the row is still Pending, or give it when the server is already
+active. The window shows no error that arrives after a lock, so the start screen
+shows its own fixed advice beside **Resume creating**.
 
 `unlock` can return "Your vault secret is correct, but creating a server in this
 vault was interrupted before it finished. This version cannot open the vault
@@ -383,8 +388,11 @@ keeps at most two open sweeps and gives each page bounded local work.
 An aging cursor gets its turn ahead of work that could let it expire.
 Expired cursors release their slots and recovery checks that holder again.
 
-After the first served archive page, the founder also requests the holder's
-own-outbox pages in the existing member-history grammar. The holder applies the
+After the first served archive page on a connection, the founder also requests the
+holder's own-outbox pages in the existing member-history grammar. Later rounds
+finish the archive sweep first, unless a loss that names this holder while it
+rests moves the own outbox forward, at most once for each completed archive
+sweep. The holder applies the
 same contact approval to these pages. IDs from them use the exact own-original
 request, and the reply must carry the holder's own Admission. There is no new
 wire or saved format.

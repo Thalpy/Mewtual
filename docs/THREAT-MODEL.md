@@ -443,7 +443,11 @@ Admission, and records in its archive, are not served this way.
 The holder chooses the claimed end of its outbox. An own-outbox slice therefore
 ends after a fixed small number of pages on both the founder and a joined member.
 The sweep gives its place to other holders, keeps its position and continues after
-a short rest, so a long outbox or an invented end cannot keep a place. The founder
+a short rest, so a long outbox or an invented end cannot keep a place. On a joined
+member, long archive lists can hold at most six of the eight page places, so they
+cannot keep own-outbox sweeps waiting until they end. A position kept after a page
+expires only orders requests. The next page repeats the route, approval and proof
+checks. The founder
 also gives that holder's archive its next turn after 256 own-outbox pages.
 
 Native member gossip keeps up to eight frames in its original inbox.
@@ -475,7 +479,9 @@ evicted and no limit is raised. The row reports the full archive and stops
 fetching originals for five minutes at a time, so a full archive does not cause
 continuous fetches. Only a save that wrote a new record ends this pause early or
 clears the notice. Sending an already saved message again does neither, because
-that save succeeds without needing any space.
+that save succeeds without needing any space. The refusal is remembered only while
+the row stays mounted. After a restart the notice returns with the next refused
+save, or at once if the archive is at a limit.
 The same original route, proof, payment and retry bounds still apply.
 A timed-out nominated request leaves at most one temporary ordering
 opportunity for the same own outbox, after an ordinary discovery turn

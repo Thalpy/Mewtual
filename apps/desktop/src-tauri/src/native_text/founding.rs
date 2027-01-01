@@ -41,7 +41,9 @@ impl Closing {
     }
 }
 /// `keep_open` stays apart from the message, because a superseded request
-/// replaces the message and must still give the advice.
+/// replaces the message and must still give the advice. A lock supersedes the
+/// request too, and the window shows no error then. The start screen therefore
+/// keeps its own line of advice beside Resume creating.
 struct Refusal {
     message: String,
     keep_open: bool,
@@ -469,6 +471,8 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Output, Re
             CreationJob::prepare_founder,
         ),
         (
+            // This can still fail after it has written the active row. Advice
+            // that is not needed then is the safe side.
             "activation save",
             LosesSetup,
             CreationJob::cover_founder_activation,
