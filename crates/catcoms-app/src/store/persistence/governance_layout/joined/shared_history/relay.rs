@@ -41,7 +41,8 @@ impl ServerStore {
             ),
             None => None,
         };
-        let result = self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+        let strict = SelectedRead::Strict;
+        let result = self.with_selected_shared_history(scope, strict, |disk, _, key, pool| {
             let work = pool.try_reserve_classified(INDEXED_ACTION_PAGE_WORK_FEE, || {
                 AppError::ChatV2ArchiveBusy
             })?;
@@ -70,7 +71,7 @@ impl ServerStore {
         scope: SharedHistoryScope,
         page: &SelectedSharedHistoryRelayPage,
     ) -> Result<SelectedSharedHistoryRelayPage, SharedHistoryRelayPageError> {
-        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, _, key, pool| {
             let work = pool.try_reserve_classified(INDEXED_ACTION_PAGE_WORK_FEE, || {
                 AppError::ChatV2ArchiveBusy
             })?;
@@ -85,7 +86,7 @@ impl ServerStore {
         scope: SharedHistoryScope,
         page: &SelectedSharedHistoryRelayPage,
     ) -> Result<(), SharedHistoryRelayPageError> {
-        self.with_selected_shared_history(scope, None, |disk, _, key, _| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, _, key, _| {
             Ok(disk.require_indexed_relay_page(key, page, &self._session))
         })?
     }

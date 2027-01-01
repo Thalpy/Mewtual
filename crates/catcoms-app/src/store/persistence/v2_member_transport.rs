@@ -109,6 +109,11 @@ impl std::fmt::Debug for DependencyPayment {
 }
 
 impl NativeTextFounderDependencyExchange {
+    /// Wait in line for this request's outbound slot. The caller limits the wait.
+    pub async fn admit(&mut self) -> Result<(), TransportError> {
+        self.exchange.admit(&self.signal).await
+    }
+
     pub async fn receive(self) -> Result<NativeTextFounderDependencyResponse, TransportError> {
         let carrier = self.exchange.observe_route();
         let wire = self

@@ -7,7 +7,7 @@ import ts from "typescript";
 import { flushSync, mount, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import type { NativeOriginal, NativeOwnMessage } from "./native-text-history.ts";
+import { retryNativeArchiveGaps, type NativeOriginal, type NativeOwnMessage } from "./native-text-history.ts";
 import { pendingManagerApp, deferred, settle } from "./pending-manager-fixture.test.ts";
 const w = window as Window & typeof globalThis;
 Object.assign(globalThis, { HTMLMediaElement: w.HTMLMediaElement, HTMLInputElement: w.HTMLInputElement, HTMLTextAreaElement: w.HTMLTextAreaElement });
@@ -690,7 +690,8 @@ test("an approved post that cannot be read does not hide the ones behind it", as
   app.nativeArchivePages(index([], false), failure(), body(good, 2));
   app.nativeReviewedPages(approvedList([bad, good], cursor));
   await app.nativeArchiveRefresh();
-  for (let turn = 0; turn < 3; turn++) {
+  // The opening turn was the first of three: the other list had nothing further.
+  for (let turn = 1; turn < 3; turn++) {
     assert.equal(app.archive().reviewedAfter, null, "the cursor is held first");
     assert.equal(app.archive().gaps.skipped.length, 0);
     app.nativeArchivePages(failure(), body(good, 2));
@@ -738,6 +739,255 @@ for (const list of ["approved", "received"] as const) {
   });
 }
 
+test("a list that cannot be read for a while loses nothing as long as the other one moves on", async () => {
+  const cursor = (n: number) => n.toString(16).padStart(438, "0");
+  for (const list of ["approved", "received"] as const) {
+    const app = await openChat();
+    const broken = () => new Error("The saved message could not be opened.");
+    for (let n = 0; n < 20; n++) {
+      // Nine turns fail, which is more than either list may fail in a row.
+      const fails = n < 9;
+      if (list === "received") app.nativeArchivePages(fails ? broken() : index([id(1)], false), body(id(1), 1));
+      else {
+        const page = Array.from({ length: 8 }, (_, at) => n * 8 + at);
+        app.nativeArchivePages(index(page.map(id), n < 18), ...page.map(at => body(id(at), at + 1)));
+      }
+      app.nativeReviewedPages(list === "approved" && fails ? broken()
+        : approvedList([], list === "received" && n < 19 ? cursor(n + 1) : null));
+      await app.nativeArchiveRefresh(n > 0);
+      if (!scanning(app)) break;
+    }
+    assert.deepEqual([scanning(app), !!app.archive().gaps?.missing], [false, false], list);
+    assert.ok(app.archive().items.length > 0, "the rows behind the fault are there");
+    app.done();
+  }
+});
+
+/** One received row that the finished opening scan put on screen. */
+async function openReceived() {
+  const app = await openChat();
+  app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+  await app.nativeArchiveRefresh();
+  assert.equal(app.archive().items.length, 1);
+  return app;
+}
+const received = { server: 7, channel: "9", context, action: id(1) };
+
+test("a message whose read after a notice fails comes back, or the reader is told", async () => {
+  const broken = () => new Error("The saved message could not be opened.");
+  const app = await openReceived();
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  assert.deepEqual([app.archive().items.length, app.archive().retry], [0, true], "another read is asked for");
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().retry, app.archive().gaps.missing], [[1], false, false]);
+  // This time the fault lasts.
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  let turns = 0;
+  for (; app.archive().retry && turns < 20; turns++) {
+    app.nativeArchivePages(broken());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.ok(turns < 10, `${turns} bounded rereads`);
+  assert.equal(app.archive().gaps.missing, true);
+  // A reread that a later notice asked for takes the warning back.
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().gaps.missing], [[1], false]);
+  // So does a notice whose own read succeeds.
+  app.nativeHistory(broken());
+  await app.receiveNotice(received);
+  assert.equal(app.archive().retry, true);
+  app.nativeHistory(body(id(1), 1, "received-live"));
+  await app.receiveNotice(received);
+  assert.deepEqual([app.received().length, app.archive().gaps.skipped], [1, []]);
+  app.done();
+});
+
+test("a notice read that fails while an archive page is read keeps its next turn", async () => {
+  const app = await openChat();
+  app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+  await app.nativeArchiveRefresh();
+  const held = deferred<unknown>();
+  app.nativeArchivePages(held.promise, body(id(1), 1));
+  const reading = app.nativeArchiveRefresh();
+  await turn();
+  app.nativeHistory(new Error("The saved message could not be opened."));
+  await app.receiveNotice({ ...received, action: id(5) });
+  held.resolve(index([id(1)], false));
+  await reading;
+  assert.equal(app.archive().retry, true);
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(5), tries: 0 }]);
+  app.nativeArchivePages(body(id(5), 5));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual(shownTimes(app), [5, 1]);
+  app.done();
+});
+
+test("a notice read that fails during a reread of the same message keeps that message's next turn", async () => {
+  const app = await openChat();
+  // The approved list fails too, so it still has a page to read afterwards.
+  for (let n = 0; n < 3; n++) {
+    app.nativeArchivePages(index([id(1)], false), new Error("The saved message could not be opened."));
+    app.nativeReviewedPages(new Error("The approved posts could not be read."));
+    await app.nativeArchiveRefresh(n > 0);
+  }
+  assert.deepEqual(app.archive().gaps.skipped.map((row: { action: string }) => row.action), [id(1)]);
+  // The reread succeeds, and the same turn then waits for the approved posts.
+  const held = deferred<unknown>();
+  app.nativeArchivePages(body(id(1), 1));
+  app.nativeReviewedPages(held.promise);
+  const reading = app.nativeArchiveRefresh(true);
+  await turn();
+  app.nativeHistory(new Error("The saved message could not be opened."));
+  await app.receiveNotice(received);
+  held.resolve(approvedList([], null));
+  await reading;
+  assert.deepEqual([app.archive().gaps.skipped.map((row: { action: string }) => row.action), app.archive().retry], [[id(1)], true]);
+  assert.equal(app.archive().items.length, 0, "the retired answer is not shown");
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().retry], [[1], false]);
+  app.done();
+});
+
+test("a change that is still being saved does not hold its page or count as unreadable", async () => {
+  const waiting = () => new Error("A received change is waiting to be saved.");
+  const app = await openChat();
+  app.nativeArchivePages(index([id(1), id(2)], false), waiting(), body(id(2), 2));
+  await app.nativeArchiveRefresh();
+  const { after, retry, unsettled, gaps, note } = app.archive();
+  assert.deepEqual([after, retry, unsettled, gaps.missing, gaps.skipped, note], [id(2), false, true, false, [], null]);
+  assert.deepEqual(shownTimes(app), [2]);
+  // The notice that follows the save shows the message and ends the warning.
+  app.nativeHistory(body(id(1), 1, "received-live"));
+  await app.receiveNotice(received);
+  assert.deepEqual([app.received().length, app.archive().unsettled], [1, false]);
+  // A record that the scan had passed can turn out to be waiting, too.
+  app.nativeHistory(new Error("The saved message could not be opened."));
+  await app.receiveNotice(received);
+  assert.equal(app.archive().retry, true);
+  app.nativeArchivePages(waiting());
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([app.archive().retry, app.archive().gaps.skipped, app.archive().unsettled], [false, [], true]);
+  app.done();
+});
+
+test("a notice read that stays busy hands its message to the slower rereads", async () => {
+  const app = await openReceived();
+  const busy = () => new Error("Chat history is busy. Try again.");
+  const before = app.state().nativeHistoryCalls.length;
+  app.nativeHistory(...Array.from({ length: 200 }, busy));
+  await app.receiveNotice(received);
+  const reads = app.state().nativeHistoryCalls.length - before;
+  assert.ok(reads > 1 && reads <= 21, `${reads} quick reads`);
+  assert.deepEqual([app.archive().retry, app.archive().gaps.skipped], [true, [{ action: id(1), tries: 0 }]]);
+  // Contention still counts as no fault, and the row returns once it ends.
+  app.nativeArchivePages(...Array.from({ length: 4 }, busy));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([app.archive().retry, app.archive().gaps.skipped], [true, [{ action: id(1), tries: 0 }]]);
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().retry], [[1], false]);
+  app.done();
+});
+
+test("asking again for a missing message also reads the ones that wait for a save", async () => {
+  const broken = () => new Error("The saved message could not be opened.");
+  const app = await openChat();
+  for (let n = 0; n < 3; n++) {
+    app.nativeArchivePages(index([id(1), id(2)], false), broken(), new Error("A received change is waiting to be saved."));
+    await app.nativeArchiveRefresh(n > 0);
+  }
+  for (let n = 0; app.archive().retry && n < 20; n++) {
+    app.nativeArchivePages(broken());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual([app.archive().gaps.lost, app.archive().unsettled], [[id(1)], true]);
+  assert.equal(app.retryReceived(), true);
+  // The notice for the second message was lost, but its save is done.
+  app.nativeArchivePages(broken(), body(id(2), 2));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app), app.archive().unsettled], [[2], false]);
+  for (let n = 0; app.archive().retry && n < 20; n++) {
+    app.nativeArchivePages(broken());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual(app.archive().gaps.lost, [id(1)]);
+  app.done();
+});
+
+test("without an archive, a message whose notice read fails is read again among the live ones", async () => {
+  const app = await openChat();
+  app.nativeArchivePages({ ...index([], false), available: false });
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(body(id(1), 1, "received-live"));
+  await app.receiveNotice(received);
+  assert.equal(app.received().length, 1);
+  app.nativeHistory(new Error("The saved message could not be opened."));
+  await app.receiveNotice(received);
+  assert.deepEqual([app.received().length, app.archive().retry], [0, true]);
+  const archived = app.nativeArchiveCalls().length;
+  app.nativeHistory(body(id(1), 1, "received-live"));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(app.state().nativeHistoryCalls.at(-1).receivedAction, id(1));
+  assert.equal(app.nativeArchiveCalls().length, archived, "an archive read would find nothing");
+  assert.deepEqual([app.received().length, app.archive().retry, app.archive().gaps.missing], [1, false, false]);
+  // A fault that lasts still ends in the line that tells the reader.
+  app.nativeHistory(new Error("The saved message could not be opened."));
+  await app.receiveNotice(received);
+  for (let n = 0; n < 3; n++) {
+    app.nativeHistory(new Error("The saved message could not be opened."));
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual([app.archive().retry, app.archive().gaps.missing], [false, true]);
+  app.done();
+});
+
+test("a notice about an own message that is not loaded leaves the received messages alone", async () => {
+  const app = await openReceived();
+  const reads = app.state().nativeHistoryCalls.length;
+  // A peer confirmed a copy of a message that is further back than the open page.
+  await app.receiveNotice({ ...received, action: id(900), own: true });
+  await settle();
+  assert.equal(app.state().nativeHistoryCalls.length, reads);
+  assert.deepEqual([app.archive().retry, app.archive().gaps.skipped, shownTimes(app)], [false, [], [1]]);
+  app.done();
+});
+
+test("with one unreadable record, asking again does not walk the whole index again", async () => {
+  const app = await openChat();
+  const stored: Map<string, unknown> = records(512);
+  // The oldest one, so that no window ever asks for it by itself.
+  const [bad] = [...records(512)].find(([, row]) => row.item.presentation.presented_ms === "1")!;
+  stored.set(bad, Promise.reject(new Error("The saved message could not be opened.")));
+  (stored.get(bad) as Promise<unknown>).catch(() => {});
+  serve(app, stored);
+  const settleGaps = async () => {
+    await finishScan(app);
+    for (let n = 0; app.archive().retry && n < 20; n++) await app.nativeArchiveRefresh(true);
+  };
+  await app.nativeArchiveRefresh();
+  await settleGaps();
+  assert.deepEqual([app.archive().gaps.missing, app.archive().gaps.lost], [true, [bad]]);
+  // "Refresh received messages" reads the lost record by name and keeps the rest.
+  assert.equal(app.retryReceived(), true);
+  assert.deepEqual(shownTimes(app), newestTimes(512, 64));
+  assert.deepEqual(await archiveReads(app, settleGaps), { bodies: 3, pages: 0 });
+  assert.deepEqual(app.archive().gaps.lost, [bad]);
+  app.olderArchive();
+  const { pages, bodies } = await archiveReads(app, settleGaps);
+  assert.equal(pages, 0, "the index is not read again");
+  assert.equal(bodies, 64 + 3, "the new rows and the bounded rereads");
+  assert.deepEqual(shownTimes(app), newestTimes(512, 128));
+  assert.equal(app.archive().gaps.missing, true, "the reader is still told");
+  app.done();
+});
+
 test("a busy list holds the scan, however often it is retried", async () => {
   for (const list of ["approved", "received"] as const) {
     const app = await openChat();
@@ -751,6 +1001,190 @@ test("a busy list holds the scan, however often it is retried", async () => {
     }
     app.done();
   }
+});
+
+test("a turn whose retries are spent asks a busy second list once and then ends", async () => {
+  const app = await openChat();
+  const busy = (count: number) => Array.from({ length: count }, () => new Error("Chat history is busy. Try again."));
+  app.nativeArchivePages(index([id(1)], false), ...busy(4));
+  app.nativeReviewedPages(...busy(50));
+  const before = app.state().nativeHistoryCalls.length + app.nativeArchiveCalls().length;
+  await app.nativeArchiveRefresh();
+  const { loading, retry, reviewedAfter } = app.archive();
+  assert.deepEqual([loading, retry, reviewedAfter], [false, true, null]);
+  const reads = app.state().nativeHistoryCalls.length + app.nativeArchiveCalls().length - before;
+  assert.ok(reads <= 6, `${reads} reads in one turn`);
+  app.done();
+});
+
+test("a message taken off the screen by a busy notice returns while a long scan still runs", async () => {
+  const app = await openChat();
+  const broken = () => new Error("The saved message could not be opened.");
+  // Full pages of eight, each with more behind it.
+  const page = (number: number) => {
+    const ids = Array.from({ length: 8 }, (_, n) => number * 8 + n + 1);
+    return [index(ids.map(id), true), ...ids.map(at => body(id(at), at))];
+  };
+  app.nativeArchivePages(...page(0));
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(...Array.from({ length: 21 }, () => new Error("Chat history is busy. Try again.")));
+  await app.receiveNotice(received);
+  assert.equal(shownTimes(app).includes(1), false);
+  app.nativeArchivePages(...page(1), body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([shownTimes(app).includes(1), shownTimes(app).length], [true, 16]);
+  assert.deepEqual([app.archive().more, app.archive().gaps.skipped], [true, []]);
+  // One that fails there waits for the end of the scan before its next try. The
+  // read beside the page is an extra one, so all three tries are still left.
+  app.nativeHistory(...Array.from({ length: 21 }, broken));
+  await app.receiveNotice(received);
+  for (const number of [2, 3]) {
+    app.nativeArchivePages(...page(number), ...(number === 2 ? [broken()] : []));
+    await app.nativeArchiveRefresh(true);
+    assert.deepEqual(app.archive().gaps.skipped, [{ action: id(1), tries: 0, early: true }]);
+  }
+  app.nativeArchivePages(index([], false));
+  await app.nativeArchiveRefresh(true);
+  for (const answer of [broken(), broken(), body(id(1), 1)]) {
+    assert.equal(app.archive().gaps.missing, false);
+    app.nativeArchivePages(answer);
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual([shownTimes(app).includes(1), app.archive().gaps.skipped], [true, []]);
+  app.done();
+});
+
+test("a queued message that the next page brings in is read only once", async () => {
+  const app = await openChat();
+  const first = Array.from({ length: 8 }, (_, n) => n + 1);
+  app.nativeArchivePages(index(first.map(id), true), ...first.map(at => body(id(at), at)));
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(...Array.from({ length: 21 }, () => new Error("The saved message could not be opened.")));
+  await app.receiveNotice({ ...received, action: id(9) });
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(9), tries: 0 }]);
+  const before = app.nativeArchiveCalls().length;
+  app.nativeArchivePages(index([id(9)], false), body(id(9), 9));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(app.nativeArchiveCalls().length - before, 2, "one list and one body");
+  assert.deepEqual([shownTimes(app).length, app.archive().gaps.skipped, app.archive().retry], [9, [], false]);
+  app.done();
+});
+
+test("a wanted row that cannot be read does not hold back a queued message", async () => {
+  const app = await openChat();
+  const broken = () => new Error("The saved message could not be opened.");
+  const page = (first: number) => {
+    const ids = Array.from({ length: 8 }, (_, n) => first + n);
+    return [index(ids.map(id), first < 25), ...ids.map(at => body(id(at), at))];
+  };
+  const rows = (...times: number[]) => times.map(at => body(id(at), at));
+  for (const first of [1, 9, 17, 25]) {
+    app.nativeArchivePages(...page(first));
+    await app.nativeArchiveRefresh(first > 1);
+  }
+  // A new scan knows all 32 rows and, beside its pages, reads the newest first.
+  // The newest of them is broken.
+  app.nativeArchivePages(...page(1), broken(), ...rows(31, 30, 29, 28, 27, 26, 25));
+  await app.nativeArchiveRefresh();
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(32), tries: 0, early: true }]);
+  app.nativeHistory(...Array.from({ length: 21 }, broken));
+  await app.receiveNotice({ ...received, action: id(28) });
+  app.nativeArchivePages(...page(9), ...rows(24, 23, 22, 21, 20, 19, 18, 28));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(shownTimes(app).includes(28), true, "seven wanted rows leave one place");
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(32), tries: 0, early: true }]);
+  app.done();
+});
+
+test("a queued message is read once beside a long list of approved posts, and counted after it", async () => {
+  const app = await openChat();
+  const broken = () => new Error("The saved message could not be opened.");
+  const cursor = (n: number) => n.toString(16).padStart(2, "0").repeat(219);
+  app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+  app.nativeReviewedPages(approvedList([], cursor(1)));
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(...Array.from({ length: 21 }, broken));
+  await app.receiveNotice(received);
+  const before = app.nativeArchiveCalls().length;
+  for (let n = 2; n < 7; n++) {
+    if (n === 2) app.nativeArchivePages(broken());
+    app.nativeReviewedPages(approvedList([], cursor(n)));
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.equal(app.nativeArchiveCalls().length - before, 1);
+  app.nativeReviewedPages(approvedList([], null));
+  await app.nativeArchiveRefresh(true);
+  for (let turn = 0; turn < 3; turn++) {
+    assert.deepEqual([app.archive().retry, app.archive().gaps.missing], [true, false]);
+    app.nativeArchivePages(broken());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual([app.archive().gaps.missing, app.archive().gaps.skipped], [true, []]);
+  app.done();
+});
+
+test("earlier messages also reads a change that waits for its save", async () => {
+  const app = await openChat();
+  const ids = Array.from({ length: 72 }, (_, n) => n + 1);
+  for (let first = 0; first < ids.length; first += 8) {
+    const page = ids.slice(first, first + 8);
+    app.nativeArchivePages(index(page.map(id), first + 8 < ids.length),
+      ...page.map(at => at === 65 ? new Error("A received change is waiting to be saved.") : body(id(at), at)));
+    await app.nativeArchiveRefresh(first > 0);
+  }
+  assert.deepEqual([app.archive().truncated, app.archive().unsettled], [true, true]);
+  app.olderArchive();
+  assert.deepEqual(app.archive().gaps.skipped.map((row: { action: string }) => row.action), [id(65)]);
+  app.done();
+});
+
+test("names that do not fit send the lists back to their start at once", () => {
+  const names = (from: number) => Array.from({ length: 40 }, (_, n) => id(from + n));
+  const few = retryNativeArchiveGaps({ stalls: 0, skipped: [], missing: true, lost: names(1) });
+  assert.deepEqual([few.gaps?.skipped.length, few.more], [40, undefined]);
+  const many = retryNativeArchiveGaps({ stalls: 0, skipped: [], missing: true, lost: names(1) }, names(100));
+  assert.deepEqual([many.gaps?.skipped.length, many.after, many.more, many.reviewedAfter], [64, null, true, null]);
+  assert.equal(many.gaps?.missing, false, "the new pass finds the rest");
+});
+
+test("a change that waits for its save is read by name, without a new scan", async () => {
+  const app = await openChat();
+  app.nativeArchivePages(index([id(1), id(2)], false), new Error("A received change is waiting to be saved."), body(id(2), 2));
+  await app.nativeArchiveRefresh();
+  assert.deepEqual([app.archive().unsettled, !!app.archive().gaps?.missing], [true, false]);
+  assert.equal(app.retryReceived(), true);
+  assert.deepEqual(shownTimes(app), [2], "the other rows stay");
+  const before = app.nativeArchiveCalls().length;
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  const calls = app.nativeArchiveCalls().slice(before);
+  assert.deepEqual(calls.map((call: { archivedAction?: string }) => call.archivedAction), [id(1)]);
+  assert.deepEqual([shownTimes(app).sort(), app.archive().unsettled], [[1, 2], false]);
+  assert.equal(app.retryReceived(), false, "nothing is left to read by name");
+  app.done();
+});
+
+test("without an archive, earlier messages come back from the live ones", async () => {
+  const app = await openChat();
+  app.nativeArchivePages({ ...index([], false), available: false });
+  await app.nativeArchiveRefresh();
+  const all = Array.from({ length: 130 }, (_, n) => n + 1);
+  for (const at of all) {
+    app.nativeHistory(body(id(at), at, "received-live"));
+    await app.receiveNotice({ ...received, action: id(at) });
+  }
+  const shown = () => new Set([...app.received(), ...app.archive().items].map((row: { action: string }) => row.action)).size;
+  assert.ok(shown() < 130 && app.archive().truncated, `${shown()} rows before`);
+  app.olderArchive();
+  const archived = app.nativeArchiveCalls().length;
+  for (let n = 0; app.archive().fill && n < 20; n++) {
+    const wanted = app.archive().wanted.slice(0, 8);
+    app.nativeHistory(...wanted.map((action: string) => body(action, all.find(at => id(at) === action)!, "received-live")));
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.equal(app.nativeArchiveCalls().length, archived, "an archive read would find nothing");
+  assert.equal(shown(), 130);
+  app.done();
 });
 
 test("a burst of notices during a reread does not lose the record's next turn", async () => {

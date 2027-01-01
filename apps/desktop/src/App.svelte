@@ -225,8 +225,9 @@
   import { createNativeTextDriver, type NativeReviewDisposition, type NativeSaveIssue } from "./native-text-driver";
   import { decodeNativeMembershipNotice, decodeRestoredChatSession, type NativeTextServer } from "./native-text-session";
   import {
-    decodeNativeReceived, decodeNativeReceivedNotice, decodeNativeReviewRemovals, isNativeHistoryBusy, keepNewestReceived,
-    mergeNativeArchive, mergeNativeOriginalWindow, NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
+    decodeNativeReceived, decodeNativeReceivedNotice, decodeNativeReviewRemovals, foundNativeReceived, isNativeHistoryBusy,
+    isNativeSaveWaiting, keepNewestReceived, mergeNativeArchive, mergeNativeOriginalWindow, missNativeReceived, NATIVE_RECEIVED_BUSY_MS, retryNativeArchiveGaps,
+    NATIVE_ARCHIVE_REREADS, NATIVE_ORIGINAL_PAGE_SIZE, NATIVE_RECEIVED_LIMIT,
     NATIVE_RECEIVED_WINDOW, nativeArchiveGaps, nativeInboxEntries, nativeLeaveHistoryDisclosure, openNativeDepartedArchive,
     readNativeArchivedActions, readNativeCreateExtension, readNativeOriginals, readNativeOwnMessage, readNativeReceivedArchive,
     readNativeReceivedIndex, readNativeReviewedArchive, NativeTimelineOrder, removeNativeReceived,
@@ -449,13 +450,17 @@
   let nativeReceived = $state.raw<NativeReceived[]>([]);
   let nativeReceivedScope = $state.raw<{ server: number; channel: string; context: string } | null>(null);
   let nativeReceivedRevision = 0;
-  const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void> }>();
+  const nativeReceivedReads = new Map<string, { dirty: boolean; current: () => boolean; read: () => Promise<void>;
+    /** When the quick repeats of a busy read end. Set by its first busy answer. */
+    busyUntil: number | null }>();
   let nativeReceivedPump: Promise<void> | null = null;
   let nativeArchive = $state.raw<{
     server: number; channel: string; context: string; items: NativeReceived[]; reviewed: NativeReceived[];
     after: string | null; more: boolean; reviewedAfter: string | null | undefined;
     loading: boolean; note: string | null; retry?: boolean; truncated?: boolean; atCapacity?: boolean; capacityRetryAt?: number; unsettled?: boolean;
     limit?: number; gaps?: NativeArchiveGaps;
+    /** False for a group whose received messages are held in memory only. */
+    available?: boolean;
     /** The window had no room for at least one approved post that was read. */
     reviewedCut?: boolean;
     // Signed times by action, so that a rescan need not reread rows outside the
@@ -8339,23 +8344,13 @@
     const work = {
       dirty: false,
       current,
+      busyUntil: null,
       async read() {
         const raw = await invoke<unknown>("get_message_page", {
           server, channel, expectedContext: context, receivedAction: action, presentation: "signed-reply",
         });
         if (!current() || work.dirty || nativeReceivedReads.get(action) !== work) return;
-        const sameScope = nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel
-          && nativeReceivedScope.context === context;
-        const item = decodeNativeReceived(raw, action);
-        const rows = [...(sameScope ? nativeReceived : []).filter(row => row.action !== action), ...(item ? [item] : [])];
-        const kept = keepNewestReceived(rows);
-        nativeReceived = kept;
-        nativeReceivedScope = { server, channel, context };
-        // The archive cursor may already be past an evicted row. Hand it over,
-        // so it stays on screen or behind "Earlier messages".
-        if (nativeArchive && kept.length < rows.length)
-          nativeArchive = mergeNativeArchive(nativeArchive, rows.filter(row => !kept.includes(row)));
-        settleReceivedAction(action);
+        showNativeReceived({ server, channel, context }, action, decodeNativeReceived(raw, action));
       },
     };
     nativeReceivedReads.set(action, work);
@@ -8363,22 +8358,47 @@
     await nativeReceivedPump;
   }
 
+  /** Put the checked live answer for one message among the live rows. `null` is a
+   * deleted or hidden message, which then has no row and is not missing. */
+  function showNativeReceived(target: { server: number; channel: string; context: string }, action: string, item: NativeReceived | null) {
+    const sameScope = nativeReceivedScope?.server === target.server && nativeReceivedScope.channel === target.channel
+      && nativeReceivedScope.context === target.context;
+    const rows = [...(sameScope ? nativeReceived : []).filter(row => row.action !== action), ...(item ? [item] : [])];
+    const kept = keepNewestReceived(rows);
+    nativeReceived = kept;
+    nativeReceivedScope = target;
+    // The archive cursor may already be past an evicted row. Hand it over,
+    // so it stays on screen or behind "Earlier messages".
+    if (nativeArchive && kept.length < rows.length)
+      nativeArchive = mergeNativeArchive(nativeArchive, rows.filter(row => !kept.includes(row)));
+    if (nativeArchive) {
+      const gaps = foundNativeReceived(nativeArchive.gaps, action);
+      if (gaps !== nativeArchive.gaps) nativeArchive = { ...nativeArchive, gaps };
+    }
+    settleReceivedAction(action);
+  }
+
+  /** Remember that a change to this message is not saved yet. The notice that
+   * follows its save settles it. Bound this independently of the timeline: an
+   * overflow stays uncertain until the conversation is reopened. */
+  function noteUnsettledAction(action: string) {
+    if (unsettledActions.size < 64) unsettledActions.add(action);
+    else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
+  }
+
   async function drainNativeReceived() {
     try {
       for (const [action, work] of nativeReceivedReads) {
-        let busy = false;
+        let busy = false, missed = false;
         work.dirty = false;
         if (work.current()) {
           try { await work.read(); }
           catch (failure) {
-            const message = failure instanceof Error ? failure.message : failure;
-            busy = message === "Chat history is busy. Try again.";
-            if (message === "A received change is waiting to be saved." && work.current()
-              && nativeReceivedReads.get(action) === work) {
-              // Bound diagnostics independently of the timeline. Overflow
-              // stays uncertain until the conversation is reopened.
-              if (unsettledActions.size < 64) unsettledActions.add(action);
-              else if (!unsettledActions.has(action)) unsettledActions.add("overflow");
+            const waiting = isNativeSaveWaiting(failure);
+            busy = isNativeHistoryBusy(failure);
+            missed = !busy && !waiting;
+            if (waiting && work.current() && nativeReceivedReads.get(action) === work) {
+              noteUnsettledAction(action);
               // Subscription replacement advances nativeReceivedRevision.
               // Diagnostics belong to the conversation, not that attachment.
               const server = activeServerId, channel = cur?.active, context = cur?.context;
@@ -8394,9 +8414,19 @@
         }
         if (nativeReceivedReads.get(action) !== work) continue;
         nativeReceivedReads.delete(action);
-        if (work.current() && (busy || work.dirty)) {
+        // Contention normally ends within these repeats. If it lasts, the slower
+        // rereads of the scan take over, beside its next page or after its last one.
+        const now = performance.now();
+        work.busyUntil = busy ? work.busyUntil ?? now + NATIVE_RECEIVED_BUSY_MS : null;
+        const repeat = work.busyUntil !== null && now < work.busyUntil;
+        if (work.current() && (repeat || work.dirty)) {
           nativeReceivedReads.set(action, work);
           if (busy) await new Promise<void>(resolve => setTimeout(resolve, 100));
+        } else if ((missed || busy) && work.current() && nativeArchive) {
+          // The notice took this row off the screen, and the scan may already be
+          // past it. Its bounded rereads bring it back, or tell the reader. Without
+          // an archive the opening scan is still to come and finds it anyway.
+          nativeArchive = { ...nativeArchive, gaps: missNativeReceived(nativeArchive.gaps, action), retry: true };
         }
       }
     } finally {
@@ -8525,14 +8555,29 @@
   // it ends with "Earlier messages" on offer if there is more to show.
   function extendNativeArchive() {
     const page = nativeArchive;
-    if (!page?.truncated || page.loading || page.more || page.fill || nativeArchiveFirstPage) return;
+    if (!page || page.loading || page.more || page.fill || nativeArchiveFirstPage) return;
+    if (!page.truncated) { retryNativeReceived(); return; }
     nativeArchive = mergeNativeArchive({ ...page, truncated: false,
       limit: Math.min((page.limit ?? NATIVE_RECEIVED_WINDOW) + NATIVE_RECEIVED_WINDOW, NATIVE_RECEIVED_LIMIT),
       // Approved posts have no index of their own. Only another pass over their
       // list can bring back one that the narrower window had dropped.
       ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
-      // Only the two lists can name a record that an earlier scan gave up on.
-      ...(page.gaps?.missing ? { after: null, more: true, reviewedAfter: null, gaps: undefined } : {}) }, []);
+      // What an earlier scan gave up on gets another turn too, and so does a
+      // change that waits for its save. Only the first 64 of those have names.
+      ...retryNativeArchiveGaps(page.gaps, [...unsettledActions].filter(action => action !== "overflow")) }, []);
+  }
+
+  /** Give what the scan gave up on another turn, and read the changes that wait for
+   * their save, whose notice may have been lost. Every row stays on screen and the
+   * pane then asks for the reads. Returns false if only a new scan can help. */
+  function retryNativeReceived(): boolean {
+    const page = nativeArchive;
+    if (!page || page.loading || page.server !== activeServerId
+      || page.channel !== cur?.active || page.context !== cur?.context) return false;
+    // Nothing to read by name, or more changes wait than can be named.
+    if ((!page.gaps?.missing && !unsettledActions.size) || unsettledActions.has("overflow")) return false;
+    nativeArchive = { ...page, ...retryNativeArchiveGaps(page.gaps, unsettledActions) };
+    return true;
   }
 
   function loadRequestedNativeArchive() {
@@ -8568,7 +8613,7 @@
       // A burst of notices can retire this read before it ends. Skipped records
       // must still have their turn then, and only this flag asks for it.
       retry: base?.retry,
-      truncated: base?.truncated, limit: same?.limit, gaps: base?.gaps,
+      truncated: base?.truncated, limit: same?.limit, gaps: base?.gaps, available: base?.available,
       known: same?.known ?? new Map(), wanted: base?.wanted ?? [], fill: base?.fill ?? false,
       reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null, reviewedCut: base?.reviewedCut };
     const changed = new Set<string>();
@@ -8583,7 +8628,9 @@
         while (current()) {
           try { return await invoke<unknown>("get_message_page", args); }
           catch (failure) {
-            if (!isNativeHistoryBusy(failure) || retries-- === 0) throw failure;
+            // The whole turn shares these retries, so a later read can start
+            // with none left. It then gets its one try and holds its own list.
+            if (!isNativeHistoryBusy(failure) || retries-- <= 0) throw failure;
             await new Promise<void>(resolve => setTimeout(resolve, 100));
           }
         }
@@ -8623,13 +8670,31 @@
       // Read the wanted rows that no page brought in, such as the next ones after
       // a deletion or a wider window. A rescan knows them from the start, so they
       // come in newest first beside its pages instead of in the order of the index.
-      const wanted = listFailed || (page && (page.blocked || page.incomplete)) ? []
-        : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
-      const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish) : null;
+      const held = listFailed || (page && (page.blocked || page.incomplete));
+      // Records that were left behind get another turn once both lists have ended.
+      // One that had no such turn yet gets a first one beside the next page. A
+      // notice may have taken it off the screen, and a long scan runs for minutes.
+      // A record that the page itself has just read needs no second read.
+      const listing = paging || previous.reviewedAfter !== undefined;
+      const behind = held ? [] : (previous.gaps?.skipped ?? [])
+        .filter(row => !(listing && row.early) && !(paging && row.tries) && !page?.covered.includes(row.action));
+      // Beside a page both kinds share the places, and one is kept for these.
+      const wanted = held ? [] : (nativeArchive?.wanted ?? [])
+        .slice(0, NATIVE_ARCHIVE_REREADS - Number(!!page && behind.length > 0));
+      // Without an archive, known rows can only still be among the live messages.
+      const live = (page ? page.available : previous.available) === false;
+      // These belong to this window, so a live body goes there as well.
+      const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish, live) : null;
       const read = page ?? filled;
-      // The scan is over. Give the records it had to leave behind another turn.
-      const left = paging || filled ? [] : (previous.gaps?.skipped ?? []).slice(0, NATIVE_ARCHIVE_REREADS).map(row => row.action);
-      const reread = left.length ? await readNativeArchivedActions(invokePage, target, left, current, publish) : null;
+      const left = filled && (!page || filled.blocked) ? []
+        : behind.slice(0, NATIVE_ARCHIVE_REREADS - wanted.length).map(row => row.action);
+      const publishLive = (action: string, item: NativeReceived | null) => {
+        if (!current() || changed.has(action)) return;
+        nativeReceivedReads.delete(action);
+        showNativeReceived(target, action, item);
+      };
+      const again = left.length
+        ? await readNativeArchivedActions(invokePage, target, left, current, live ? publishLive : publish, live) : null;
       if (!current()) return;
       let reviewed: Awaited<ReturnType<typeof readNativeReviewedArchive>> = null;
       let reviewFailed = false, reviewBusy = false;
@@ -8644,24 +8709,40 @@
         } catch (failure) { reviewFailed = true; reviewBusy = isNativeHistoryBusy(failure); }
       }
       if (!current()) return;
-      // Archive pages can follow each other quickly, so a brief fault would use up
-      // the tries of the approved list. They count only once the archive is done.
-      const reviewUnread = reviewFailed || reviewed?.status === "stale";
+      // Nothing below waits, so `changed` is complete from here on. A notice
+      // retired the answer above for its record, and the read for that notice may
+      // have failed. Only that read may then say that the record was found.
+      const unchanged = (actions: string[]) => actions.filter(action => !changed.has(action));
+      const reread = again && { ...again, covered: unchanged(again.covered), failed: unchanged(again.failed),
+        waiting: unchanged(again.waiting) };
       const reviewTurn = previous.reviewedAfter === undefined ? null
-        : reviewBusy || (paging && (reviewUnread || reviewed?.incomplete)) ? { covered: [], failed: [], incomplete: false, blocked: true }
-        : reviewUnread ? "failed" : reviewed;
-      const ordinaryCovered = new Set([page, filled, reread].flatMap(part => part?.covered ?? []));
+        : reviewBusy ? { covered: [], failed: [], incomplete: false, blocked: true }
+        : reviewFailed || reviewed?.status === "stale" ? "failed" : reviewed;
+      // A live answer already has its row, which an archived one would replace.
+      const ordinaryCovered = new Set([page, filled, live ? null : reread].flatMap(part => part?.covered ?? []));
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
       for (const action of covered) {
         nativeReceivedReads.delete(action);
         if (ordinaryCovered.has(action)) settleReceivedAction(action);
       }
+      // An edit or a deletion of these records is not saved yet, so their old
+      // text must not stay. They are not missing: a notice follows the save.
+      const waiting = new Set(unchanged([page, filled, reread, reviewed].flatMap(part => part?.waiting ?? [])));
+      for (const action of waiting) noteUnsettledAction(action);
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
-        nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
+        nativeReceived = nativeReceived.filter(item => !covered.has(item.action) && !waiting.has(item.action));
       }
+      // A notice read can add or settle a record while this page is being read.
+      let known = nativeArchive ? nativeArchive.gaps : previous.gaps;
+      // The page may have brought a queued record in, which is then not missing.
+      for (const action of unchanged(read?.covered ?? [])) known = foundNativeReceived(known, action);
+      // A wanted row that failed beside a page joins the queue. Left in front of
+      // the other wanted rows, it would be read in vain beside every page.
+      const failedBeside = page ? unchanged(filled?.failed ?? []) : [];
+      for (const action of failedBeside) known = missNativeReceived(known, action, true);
       const { gaps, hold: retryPage, ended, holdReview: retryReview, reviewEnded } =
-        nativeArchiveGaps(previous.gaps, listFailed ? "failed" : read, reread, reviewTurn);
+        nativeArchiveGaps(known, listFailed ? "failed" : read, reread, reviewTurn);
       const more = listFailed ? !ended : page ? retryPage || page.more : previous.more;
       const note = read?.blocked ? "Saved received messages could not be loaded. Try again."
         : retryPage || gaps.skipped.length || gaps.missing ? "Some saved received messages could not be loaded."
@@ -8675,10 +8756,10 @@
       // Checked bodies, notices and evicted live rows already updated this
       // window during the read. Rebuilding it from the start would lose them.
       // Forget a record this scan now leaves to `gaps`, or it would be wanted forever.
-      const lost = retryPage ? [] : (read?.failed ?? []).filter(action => !changed.has(action));
+      const lost = [...(retryPage ? [] : unchanged(read?.failed ?? [])), ...failedBeside, ...waiting];
       const visible = mergeNativeArchive(nativeArchive ?? previous, [], lost);
       const approved = [...reviewedBase.filter(item => !reviewedCovered.has(item.action) && !ordinaryCovered.has(item.action)), ...(reviewed?.items ?? [])]
-        .filter(item => !changed.has(item.action));
+        .filter(item => !changed.has(item.action) && !waiting.has(item.action));
       const keptApproved = keepNewestReceived(approved, previous.limit);
       nativeArchive = {
         ...previous,
@@ -8687,6 +8768,7 @@
         truncated: !!visible.truncated || keptApproved.length < approved.length,
         reviewedCut: !!previous.reviewedCut || keptApproved.length < approved.length,
         atCapacity: page ? page.atCapacity : previous.atCapacity, unsettled: unsettledActions.size > 0,
+        available: page ? page.available : previous.available,
         reviewedAfter,
         after: !page || retryPage ? previous.after : page.ids.at(-1) ?? previous.after,
         more,
@@ -31483,7 +31565,7 @@
               mutate={submitNativeOwnChange}
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
-              {archive} readArchive={refreshNativeArchive}
+              {archive} archiveOwed={nativeArchiveFirstPage && !nativeSelectedRemoved} readArchive={refreshNativeArchive} retryReceived={retryNativeReceived}
               text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal!==null || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />

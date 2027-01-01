@@ -41,7 +41,8 @@ impl ServerStore {
         if previous.is_some_and(|page| page.scope != scope || page.admission != admission) {
             return Err(SharedHistoryRelayPageError::Stale);
         }
-        let result = self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+        let strict = SelectedRead::Strict;
+        let result = self.with_selected_shared_history(scope, strict, |disk, _, key, pool| {
             let work = pool.try_reserve_classified(INDEXED_ACTION_PAGE_WORK_FEE, || {
                 AppError::ChatV2ArchiveBusy
             })?;
@@ -87,7 +88,7 @@ impl ServerStore {
         if page.scope != scope || page.admission != admission {
             return Err(SharedHistoryRelayPageError::Stale);
         }
-        self.with_selected_shared_history(scope, None, |disk, _, key, _| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, _, key, _| {
             Ok(disk.require_indexed_range_page(
                 key,
                 &page.page,

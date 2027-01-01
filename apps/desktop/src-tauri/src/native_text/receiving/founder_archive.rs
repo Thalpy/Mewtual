@@ -2,11 +2,18 @@
 //! Inventory and exact archive requests alternate on an existing slot
 //! independent of live ancestry. One local checked turn borrows the
 //! original receiver and then yields to live frames.
+//!
 //! A holder's own posts are not in its received archive. Once it has served
 //! an archive page, the same holder is asked for its own outbox as well. That
 //! list is read in short slices, newest posts first, so that one long outbox
 //! delays neither its newest post nor the other holders.
+//!
+//! The copy requests of `copy_receipts` use that slot too, and one silent
+//! member can hold it for ten seconds. A request here therefore waits in line
+//! for it. If it still gets no turn, no holder was asked, and everything that
+//! led to the request is kept for another try.
 use super::*;
+use crate::native_text::copy_receipts::{Copies, Probe};
 use catcoms_app::store::{
     NativeTextFounderArchiveContinuation, NativeTextFounderArchiveInventoryReply,
     NativeTextFounderArchivePage, NativeTextFounderArchivePeer,
@@ -21,6 +28,9 @@ const TURN_MS: u64 = 1_000;
 const RETRY_MS: u64 = 5_000;
 const MAX_QUIET_MS: u64 = 60_000;
 const REPLY_LOCAL_MS: u64 = 15_000;
+// The driver retires an abandoned request after its own limit, so a request
+// that waits a little longer than that is next.
+const SLOT_WAIT_MS: u64 = catcoms_rt::REQUEST_TIMEOUT_MS + TURN_MS;
 const WALK_MS: u64 =
     DEPENDENCIES_PER_FRAME as u64 * catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS;
 // A holder's cursor expires after five idle minutes. A full roster must
@@ -28,10 +38,11 @@ const WALK_MS: u64 =
 const OPEN_SWEEPS: usize = 2;
 const PAGE_MS: u64 = 90_000;
 // Start this clock at checked open. The provider installed the cursor
-// before its ten-second wire window and our 15-second reply window.
-const CURSOR_USE_MS: u64 = 270_000;
+// before its ten-second wire window and our 15-second reply window. The
+// request that uses the cursor may still have to wait for the slot.
+const CURSOR_USE_MS: u64 = 270_000 - SLOT_WAIT_MS;
 const REFRESH_LEAD_MS: u64 =
-    PAGE_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS + 5 * TURN_MS;
+    PAGE_MS + SLOT_WAIT_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS + 5 * TURN_MS;
 const MAX_PAGES: usize = catcoms_app::store::NativeTextJoinedArchivedActions::MAX_INVENTORY_PAGES;
 // A save or a restart can keep the holder's outbox busy for a moment.
 const OWN_RETRIES: u8 = 3;
@@ -488,13 +499,40 @@ fn archive_paused(local: &server_table::NativeMemberWork) -> bool {
         .is_some()
 }
 
+/// The page's next entry, and how long this device may keep trying to ask for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Entry {
+    next: usize,
+    retry_until: u64,
+}
+
+impl Entry {
+    fn at(next: usize) -> Self {
+        Self {
+            next,
+            retry_until: local_deadline(),
+        }
+    }
+
+    /// The entry after a walk ended, while the page stood at `waiting` during
+    /// that walk. The next entry's window starts only now. One that was put back
+    /// to be asked for again keeps its first window. With a new one for each try
+    /// it could use up the page's whole time.
+    fn after_walk(self, waiting: Option<usize>) -> Self {
+        if Some(self.next) == waiting {
+            Self::at(self.next)
+        } else {
+            self
+        }
+    }
+}
+
 struct Page {
     peer: Peer,
     checked: NativeTextFounderArchivePage,
-    next: usize,
+    entry: Entry,
     // A full archive kept an own-outbox entry of this page from being saved.
     unsaved: bool,
-    retry_until: u64,
     finish_by: u64,
     cursor_due: u64,
 }
@@ -502,8 +540,8 @@ struct Page {
 impl Page {
     fn action(&self) -> Option<ActionId> {
         let actions = self.checked.actions();
-        let first = self.peer.lists.first_entry();
-        (self.next < actions.len()).then(|| actions[(first + self.next) % actions.len()])
+        let (first, next) = (self.peer.lists.first_entry(), self.entry.next);
+        (next < actions.len()).then(|| actions[(first + next) % actions.len()])
     }
 
     /// Move past the entries that a full archive could not save.
@@ -517,14 +555,16 @@ impl Page {
             })
         }) {
             self.unsaved |= own_outbox;
-            self.next += 1;
+            self.entry.next += 1;
         }
     }
 
     /// Ask for the entry of the running walk once more when that walk ends.
-    /// If it was saved after all, this costs one local check.
+    /// If it was saved after all, this costs one local check. The walk goes on
+    /// for another turn at least, so `Entry::after_walk` then sees the page at
+    /// this entry and gives it a fresh window.
     fn offer_again(&mut self) {
-        self.next = self.next.saturating_sub(1);
+        self.entry.next = self.entry.next.saturating_sub(1);
     }
 }
 
@@ -547,12 +587,14 @@ struct Reply {
     wire: NativeTextFounderArchiveInventoryReply,
 }
 
-struct Walk {
-    copy: Option<crate::native_text::copy_receipts::Probe>,
-    replies: Vec<NativeTextFounderDependencyResponse>,
+struct Walk<R = NativeTextFounderDependencyResponse> {
+    /// The page entry that this walk began with.
+    entry: Entry,
+    copy: Option<Probe>,
+    replies: Vec<R>,
     /// The verified message on top of `replies` that a busy archive refused.
     unsaved: Option<ActionId>,
-    wire: JoinSet<Option<NativeTextFounderDependencyResponse>>,
+    wire: JoinSet<Result<R, ExchangeMiss>>,
     remaining: usize,
     deadline: u64,
     // The page already has this walk's entry as its next one again.
@@ -576,10 +618,56 @@ fn keep_unsaved<T>(
     Some(receipt.action)
 }
 
+/// How long a request may wait in line for the slot. A waiting child also needs
+/// its parent before it expires, so leave room for the answer.
+fn slot_wait(left: Duration, for_a_child: bool) -> Duration {
+    let answer = if for_a_child {
+        catcoms_rt::REQUEST_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    left.saturating_sub(answer)
+        .min(Duration::from_millis(SLOT_WAIT_MS))
+}
+
+/// What a walk does after its request found this device busy.
+enum NotAsked<W> {
+    /// The verified child asks for its parent again.
+    SameParent(W),
+    /// The page visits the same entry again, inside that entry's first window.
+    SameEntry(Entry),
+}
+
+impl<R> Walk<R> {
+    /// The last request never left this device. Spend nothing on it: not the
+    /// entry, not a verified child, not a dependency credit and not the copy
+    /// probe. The entry's window and the walk's deadline still end the tries.
+    ///
+    /// `child_left` is what remains of the time in which the waiting child may
+    /// be used. If its parent could arrive too late for it, the entry starts
+    /// again and fetches both.
+    fn not_asked(mut self, copies: &Copies, child_left: Option<Duration>) -> NotAsked<Self> {
+        if let Some(probe) = self.copy.take() {
+            copies.give_back(probe);
+        }
+        if child_left.is_none_or(|left| slot_wait(left, true).is_zero()) {
+            return NotAsked::SameEntry(self.entry);
+        }
+        self.remaining += 1;
+        NotAsked::SameParent(self)
+    }
+}
+
 impl Walk {
-    fn new(exchange: NativeTextFounderDependencyExchange, page_deadline: u64) -> Self {
+    fn new(
+        exchange: NativeTextFounderDependencyExchange,
+        entry: Entry,
+        copy: Option<Probe>,
+        page_deadline: u64,
+    ) -> Self {
         let mut walk = Self {
-            copy: None,
+            entry,
+            copy,
             replies: Vec::with_capacity(DEPENDENCIES_PER_FRAME),
             unsaved: None,
             wire: JoinSet::new(),
@@ -591,21 +679,48 @@ impl Walk {
         walk
     }
 
-    fn request(&mut self, exchange: NativeTextFounderDependencyExchange) {
+    /// What remains of the first window to end among the waiting children.
+    fn child_left(&self) -> Option<Duration> {
+        let deadlines = self.replies.iter();
+        let until = deadlines.filter_map(|reply| reply.archive_deadline_ms());
+        Some(time_left(&SystemClock, until.min()?))
+    }
+
+    fn request(&mut self, mut exchange: NativeTextFounderDependencyExchange) {
         self.remaining -= 1;
         let deadline = self.deadline;
-        let wait_ms = deadline
-            .saturating_sub(SystemClock.monotonic_ms())
-            .min(catcoms_rt::REQUEST_TIMEOUT_MS);
+        let walk_left = time_left(&SystemClock, deadline);
+        let slot_limit = match self.child_left() {
+            Some(left) => slot_wait(left.min(walk_left), true),
+            None => slot_wait(walk_left, false),
+        };
         self.wire.spawn(async move {
+            wait_for_slot(&SystemClock, slot_limit, exchange.admit()).await?;
+            let answer_limit = time_left(&SystemClock, deadline).min(catcoms_rt::REQUEST_TIMEOUT);
             let mut reply = tokio::select! {
-                result = exchange.receive() => result.ok()?,
-                _ = SystemClock.sleep(Duration::from_millis(wait_ms)) => return None,
+                result = exchange.receive() => result?,
+                _ = SystemClock.sleep(answer_limit) => {
+                    return Err(ExchangeMiss::Unanswered);
+                }
             };
             reply.limit_archive_window(deadline);
-            Some(reply)
+            Ok(reply)
         });
     }
+}
+
+/// One inventory request on its way, with the loss hints that it took.
+struct InventoryTurn {
+    peer: Peer,
+    hints: TakenHints,
+    answer: Result<NativeTextFounderArchiveInventoryReply, ExchangeMiss>,
+}
+
+/// Which loss hints a first page took from its holder: a named and an unnamed one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct TakenHints {
+    named: bool,
+    unnamed: bool,
 }
 
 #[derive(Default)]
@@ -618,7 +733,7 @@ pub(super) struct Recovery {
     active: Option<Page>,
     reply: Option<Reply>,
     walk: Option<Walk>,
-    inventory: JoinSet<(Peer, Option<NativeTextFounderArchiveInventoryReply>)>,
+    inventory: JoinSet<InventoryTurn>,
     // The single inventory task above owns its Peer until it returns.
     requesting: Option<catcoms_rt::PeerId>,
     lost_during_sweep: LostDuringSweep,
@@ -676,16 +791,43 @@ impl Recovery {
         }
     }
 
+    /// A first archive page covers every loss noted before it. Later hints
+    /// belong to the sweep that it starts and to the own outbox read after it.
+    fn take_hints(&mut self, holder: catcoms_rt::PeerId) -> TakenHints {
+        TakenHints {
+            named: self.lost_during_sweep.take(holder),
+            unnamed: self.unnamed_during_sweep.take(holder),
+        }
+    }
+
+    /// Whether a page without an answer leaves its sweep as it was. That is so
+    /// if it was never requested. Its losses are then not covered yet either.
+    fn sweep_goes_on(
+        &mut self,
+        holder: catcoms_rt::PeerId,
+        hints: TakenHints,
+        miss: ExchangeMiss,
+    ) -> bool {
+        if miss != ExchangeMiss::LocallyBusy {
+            return false;
+        }
+        if hints.named {
+            self.lost_during_sweep.note(holder);
+        }
+        if hints.unnamed {
+            self.unnamed_during_sweep.note(holder);
+        }
+        true
+    }
+
     /// Queue a holder whose sweep ended, for its own outbox or for its next
     /// archive sweep. A long quiet delay is safe only when no live frame from
     /// it was lost since the archive sweep began.
     fn end_sweep(&mut self, mut peer: Peer, failed: bool, paused: bool) {
         let holder = peer.holder.peer();
         peer.end_sweep(SystemClock.monotonic_ms(), (failed, paused), || {
-            (
-                self.lost_during_sweep.take(holder),
-                self.unnamed_during_sweep.take(holder),
-            )
+            let hints = self.take_hints(holder);
+            (hints.named, hints.unnamed)
         });
         self.peers.push_back(peer);
     }
@@ -725,12 +867,20 @@ impl Recovery {
     ) -> Option<FounderReceiver> {
         if let Some(joined) = self.inventory.try_join_next() {
             self.requesting = None;
-            match joined {
-                Ok((peer, Some(wire))) => self.reply = Some(Reply { peer, wire }),
-                Ok((peer, None)) => {
-                    self.end_sweep(peer, true, archive_paused(source.member_work()));
+            if let Ok(InventoryTurn {
+                peer,
+                hints,
+                answer,
+            }) = joined
+            {
+                match answer {
+                    Ok(wire) => self.reply = Some(Reply { peer, wire }),
+                    // Queue the holder again with its cursor and quiet delay.
+                    Err(miss) if self.sweep_goes_on(peer.holder.peer(), hints, miss) => {
+                        self.peers.push_back(peer);
+                    }
+                    Err(_) => self.end_sweep(peer, true, archive_paused(source.member_work())),
                 }
-                Err(_) => {}
             }
         }
         if let Some(reply) = self.reply.take() {
@@ -742,14 +892,15 @@ impl Recovery {
                 let waiting = page.action().is_some();
                 let paused = archive_paused(source.member_work());
                 page.unsaved |= page.peer.lists.expire_page(waiting, fetching, paused);
-                page.next = page.checked.actions().len();
+                page.entry.next = page.checked.actions().len();
             }
         }
         if let Some(walk) = self.walk.take() {
+            let waiting = self.active.as_ref().map(|page| page.entry.next);
             let advanced = self.advance_walk(app, state, source, receiver, walk).await;
             if self.walk.is_none() {
                 if let Some(page) = &mut self.active {
-                    page.retry_until = local_deadline();
+                    page.entry = page.entry.after_walk(waiting);
                     // This original, or a parent it needs, met the limit.
                     page.unsaved |=
                         page.peer.lists.own_outbox && archive_paused(source.member_work());
@@ -882,9 +1033,8 @@ impl Recovery {
                 self.active = Some(Page {
                     peer: reply.peer,
                     checked,
-                    next,
+                    entry: Entry::at(next),
                     unsaved: false,
-                    retry_until: local_deadline(),
                     finish_by: opened.saturating_add(PAGE_MS),
                     cursor_due: opened.saturating_add(CURSOR_USE_MS),
                 });
@@ -917,7 +1067,7 @@ impl Recovery {
                 state,
                 source,
                 receiver,
-                page.retry_until.min(page.finish_by),
+                page.entry.retry_until.min(page.finish_by),
                 page,
                 move |prepared, receiver, data, local| {
                     // Read this under the permit. A live message may have
@@ -936,11 +1086,14 @@ impl Recovery {
                         )
                     };
                     if let Some(probe) = probe {
-                        let (request, covered) = prepared.request_founder_archive_copy(
-                            receiver,
-                            &data.checked,
-                            action,
-                        )?;
+                        let (request, covered) = prepared
+                            .request_founder_archive_copy(receiver, &data.checked, action)
+                            .inspect_err(|refused| {
+                                // This page visits the same entry again at once.
+                                if *refused == V2MemberSaveRefusal::Busy {
+                                    local.copies.give_back(probe);
+                                }
+                            })?;
                         // Uncovered originals (including our own Edit) still belong to
                         // ordinary archive recovery if the holder disconnects after answering.
                         // A full archive could not save one, so drop it unsent.
@@ -965,12 +1118,10 @@ impl Recovery {
                 }
                 #[cfg(test)]
                 eprintln!("founder archive requested {action:?}");
-                let mut walk = Walk::new(exchange, page.finish_by);
-                walk.copy = copy;
-                self.walk = Some(walk);
+                self.walk = Some(Walk::new(exchange, page.entry, copy, page.finish_by));
             }
             Err(V2MemberSaveRefusal::Busy) => {
-                if SystemClock.monotonic_ms() < page.retry_until {
+                if SystemClock.monotonic_ms() < page.entry.retry_until {
                     self.active = Some(page);
                 } else {
                     // Keep the previous cursor. An unprocessed action is
@@ -983,8 +1134,7 @@ impl Recovery {
             }
             Ok((None, _, no_room)) => {
                 page.unsaved |= no_room && page.peer.lists.own_outbox;
-                page.next += 1;
-                page.retry_until = local_deadline();
+                page.entry = Entry::at(page.entry.next + 1);
                 return Some((receiver, Some(page)));
             }
             // The cause may be a slot that is taken for a moment, so the next
@@ -994,8 +1144,7 @@ impl Recovery {
                 eprintln!("founder archive could not prepare {action:?}: {_failure:?}");
             }
         }
-        page.next += 1;
-        page.retry_until = local_deadline();
+        page.entry = Entry::at(page.entry.next + 1);
         self.active = Some(page);
         Some((receiver, None))
     }
@@ -1017,10 +1166,22 @@ impl Recovery {
             return Some(receiver);
         }
         match walk.wire.try_join_next() {
-            Some(Ok(Some(reply))) => {
+            Some(Ok(Ok(reply))) => {
                 #[cfg(test)]
                 eprintln!("founder archive received an exact reply");
                 walk.replies.push(reply);
+            }
+            Some(Ok(Err(ExchangeMiss::LocallyBusy))) => {
+                let child_left = walk.child_left();
+                match walk.not_asked(&source.member_work().copies, child_left) {
+                    NotAsked::SameParent(walk) => self.walk = Some(walk),
+                    NotAsked::SameEntry(entry) => {
+                        if let Some(page) = &mut self.active {
+                            page.entry = entry;
+                        }
+                    }
+                }
+                return Some(receiver);
             }
             Some(_) => {
                 #[cfg(test)]
@@ -1059,7 +1220,7 @@ impl Recovery {
                 )
                 .await?;
             match result {
-                Ok(Some(create)) => source.notify_received(app, state, Some(create)).await,
+                Ok(Some(create)) => source.notify_own(app, state, create).await,
                 Err(V2MemberSaveRefusal::Busy) if response.is_current_cached() => {
                     walk.replies.push(response);
                     self.walk = Some(walk);
@@ -1210,22 +1371,31 @@ impl Recovery {
             )
             .await?;
         match request {
-            Ok(request) => {
+            Ok(mut request) => {
                 let holder = peer.holder.peer();
-                if peer.continuation.is_none() && !peer.lists.own_outbox {
-                    // A first archive page covers every loss noted before it.
-                    // Later hints belong to this new sweep and to the own
-                    // outbox read that follows it.
-                    self.lost_during_sweep.take(holder);
-                    self.unnamed_during_sweep.take(holder);
-                }
+                let hints = if peer.continuation.is_none() && !peer.lists.own_outbox {
+                    self.take_hints(holder)
+                } else {
+                    TakenHints::default()
+                };
                 self.requesting = Some(holder);
                 self.inventory.spawn(async move {
-                    let result = tokio::select! {
-                        result = request.receive() => result.ok(),
-                        _ = SystemClock.sleep(catcoms_rt::REQUEST_TIMEOUT) => None,
+                    let slot_wait = Duration::from_millis(SLOT_WAIT_MS);
+                    let admitted = wait_for_slot(&SystemClock, slot_wait, request.admit()).await;
+                    let answer = match admitted {
+                        Err(miss) => Err(miss),
+                        Ok(()) => tokio::select! {
+                            result = request.receive() => result.map_err(ExchangeMiss::from),
+                            _ = SystemClock.sleep(catcoms_rt::REQUEST_TIMEOUT) => {
+                                Err(ExchangeMiss::Unanswered)
+                            }
+                        },
                     };
-                    (peer, result)
+                    InventoryTurn {
+                        peer,
+                        hints,
+                        answer,
+                    }
                 });
             }
             Err(V2MemberSaveRefusal::Busy) => self.peers.push_back(peer),
@@ -1369,6 +1539,73 @@ fn a_reply_that_met_a_busy_archive_is_saved_before_its_child() {
     // A write with an unknown result is not a brief refusal.
     let owed = keep_unsaved(&mut replies, "parent", true, &receipt(false, false));
     assert_eq!((owed, replies.len()), (None, 1));
+}
+
+/// Another request owned the slot for the whole wait, so no holder was asked.
+/// The next try must start from everything that led to this one.
+#[cfg(test)]
+#[test]
+fn a_request_that_got_no_slot_spends_nothing() {
+    let walk = |replies: Vec<&'static str>, copy| Walk {
+        entry: Entry {
+            next: 3,
+            retry_until: 900,
+        },
+        copy,
+        replies,
+        unsaved: None,
+        wire: JoinSet::new(),
+        remaining: DEPENDENCIES_PER_FRAME - 1,
+        deadline: 5_000,
+        offered_again: false,
+    };
+    let (copies, revision) = (Copies::default(), ActionId::from_bytes([2; 32]));
+    copies.observe(7, revision, revision, b"own message");
+    let probe = || copies.probe(7, revision, [1; 32], 0);
+    let taken = probe();
+    assert!(taken.is_some() && probe().is_none());
+    let NotAsked::SameEntry(entry) = walk(Vec::new(), taken).not_asked(&copies, None) else {
+        panic!("the entry itself was never requested");
+    };
+    // The same entry keeps its first window, and its copy can be asked for.
+    assert_eq!((entry.next, entry.retry_until), (3, 900));
+    assert!(probe().is_some());
+
+    let child = |left| walk(vec!["child"], None).not_asked(&copies, Some(left));
+    let whole = Duration::from_millis(REPLY_LOCAL_MS);
+    let NotAsked::SameParent(kept) = child(whole) else {
+        panic!("a verified child was waiting for its parent");
+    };
+    assert_eq!(kept.replies, ["child"]);
+    assert_eq!(kept.remaining, DEPENDENCIES_PER_FRAME);
+    assert_eq!(kept.deadline, 5_000);
+    // A child may be used for fifteen seconds and its parent's answer can take
+    // ten, so the slot gets the other five. After that both are fetched again.
+    assert_eq!(slot_wait(whole, true), Duration::from_secs(5));
+    assert_eq!(slot_wait(whole, false).as_millis() as u64, SLOT_WAIT_MS);
+    let NotAsked::SameEntry(entry) = child(whole - Duration::from_secs(5)) else {
+        panic!("the parent could arrive after its child has expired");
+    };
+    assert_eq!((entry.next, entry.retry_until), (3, 900));
+
+    // While that entry was asked for, the page already stood at the next one.
+    assert_eq!(entry.after_walk(Some(4)), entry);
+    let next = Entry {
+        next: 4,
+        retry_until: 0,
+    };
+    assert!(next.after_walk(Some(4)).retry_until > 0);
+
+    let holder = catcoms_rt::PeerId::from_u64(3);
+    let mut recovery = Recovery::default();
+    recovery.lost_during_sweep.note(holder);
+    let hints = recovery.take_hints(holder);
+    assert!(hints.named && !hints.unnamed);
+    assert_eq!(recovery.take_hints(holder), TakenHints::default());
+    assert!(!recovery.sweep_goes_on(holder, hints, ExchangeMiss::Unanswered));
+    assert_eq!(recovery.take_hints(holder), TakenHints::default());
+    assert!(recovery.sweep_goes_on(holder, hints, ExchangeMiss::LocallyBusy));
+    assert_eq!(recovery.take_hints(holder), hints);
 }
 
 /// Anyone on the topic can cause unnamed losses for as long as they like. An
@@ -1876,7 +2113,7 @@ fn founder_archive_continues_each_holder_before_its_cursor_expires() {
         }
         // Each page can use its full local budget, a wire turn and the
         // stamped reply's open window. A large roster must still progress.
-        clock.advance_ms(PAGE_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS);
+        clock.advance_ms(PAGE_MS + SLOT_WAIT_MS + catcoms_rt::REQUEST_TIMEOUT_MS + REPLY_LOCAL_MS);
     }
     assert_eq!(completed, (0..49).collect::<Vec<_>>());
 }

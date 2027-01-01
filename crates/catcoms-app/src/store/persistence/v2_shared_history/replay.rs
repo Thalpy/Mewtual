@@ -274,8 +274,8 @@ impl SharedHistoryReplay<'_> {
             reads = reads.checked_sub(1).ok_or(Refusal::Unavailable)?;
             let archived = self
                 .store
-                .read_selected_shared_history_record(self.scope, action)
-                .map_err(|_| Refusal::Failed)?;
+                .read_displayed_shared_history_record(self.scope, action)
+                .map_err(|error| Refusal::from_store(&error, Refusal::Failed))?;
             let status = if let Some(original) = archived {
                 let signed = original.original.action();
                 let target = signed.spec().body.create().unwrap_or(action);

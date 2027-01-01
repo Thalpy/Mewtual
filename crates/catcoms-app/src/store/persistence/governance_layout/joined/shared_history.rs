@@ -11,7 +11,7 @@ use crate::store::persistence::v2_member_outbox::{
 };
 use crate::store::persistence::v2_shared_history::{
     disk::{
-        PreparedSharedHistorySave, SavedSharedOriginal, SelectedHistoryRecord,
+        PreparedSharedHistorySave, SavedSharedOriginal, SelectedHistoryRecord, SelectedRead,
         SelectedSharedHistoryAuditPage, SharedHistoryDisk, SharedHistoryDiskQuota,
         SharedHistoryRelayIndex, RELAY_INDEX_FEE,
     },
@@ -39,7 +39,7 @@ pub(in crate::store) const CLAIM_STAGE_NAME: &str = "chat-critical-namespaces.sh
 pub(in crate::store) use crate::store::persistence::v2_shared_history::disk::fail_next_history_wal_write_for_test;
 const _: () = assert!(history::MAX_SEED_FRAME <= governance::codec::MAX_SEED_FRAME);
 
-/// Test only: what stands in the way of the next ancestor read or save.
+/// Test only: what stands in the way of the next archive step of one kind.
 #[cfg(all(test, any(windows, target_os = "linux")))]
 #[derive(Clone, Copy, Debug)]
 pub(in crate::store) enum AncestorFault {
@@ -59,6 +59,20 @@ std::thread_local! {
         const { std::cell::Cell::new(None) };
     static SAVE_FAULT: std::cell::Cell<Option<AncestorFault>> =
         const { std::cell::Cell::new(None) };
+    static DISPLAY_FAULT: std::cell::Cell<Option<AncestorFault>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test only: the same for the first list page, message body or receiver lookup
+/// that this device reads for itself inside `run`.
+#[cfg(all(test, any(windows, target_os = "linux")))]
+pub(in crate::store) fn with_display_fault_for_test<T>(
+    fault: AncestorFault,
+    run: impl FnOnce() -> T,
+) -> (T, bool) {
+    DISPLAY_FAULT.set(Some(fault));
+    let result = run();
+    (result, DISPLAY_FAULT.take().is_none())
 }
 
 /// Test only: let the first ancestor read inside `run` meet `fault`, which
@@ -384,13 +398,23 @@ impl ServerStore {
             })
     }
 
+    /// Look a record up for this device's own receiver, which may finish a
+    /// pending save first. The receiver repeats a lookup that met a busy archive
+    /// and counts any other refusal against the peer's page, so a held lock and
+    /// a short account are named here as they are for the chat below.
     pub(in crate::store) fn read_shared_history_record(
         &self,
         scope: SharedHistoryScope,
         action: ActionId,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(fault) = DISPLAY_FAULT.take() {
+            return self.with_archive_fault_for_test(fault, || {
+                self.read_shared_history_record(scope, action)
+            });
+        }
         self.with_shared_history(scope, |disk, _, _, key, payment, _| {
-            disk.read(key, action, &self._session, payment)
+            disk.read_as(SelectedRead::Display, key, action, &self._session, payment)
         })
     }
 
@@ -401,13 +425,36 @@ impl ServerStore {
         scope: SharedHistoryScope,
         action: ActionId,
     ) -> Result<Option<SavedSharedOriginal>, AppError> {
-        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, _, key, pool| {
             disk.read(
                 key,
                 action,
                 &self._session,
                 pool.try_reserve(disk.disk_fee())?,
             )
+        })
+    }
+
+    /// Read a selected record for this device's own chat. The chat repeats a
+    /// read that met a busy archive and gives a faulty record up, so a held
+    /// lock and a short account are named here. Nothing else differs from the
+    /// strict read above, and no peer sees this answer.
+    pub(in crate::store) fn read_displayed_shared_history_record(
+        &self,
+        scope: SharedHistoryScope,
+        action: ActionId,
+    ) -> Result<Option<SavedSharedOriginal>, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(fault) = DISPLAY_FAULT.take() {
+            return self.with_archive_fault_for_test(fault, || {
+                self.read_displayed_shared_history_record(scope, action)
+            });
+        }
+        let reader = SelectedRead::Display;
+        self.with_selected_shared_history(scope, reader, |disk, _, key, pool| {
+            let payment =
+                pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
+            disk.read_as(reader, key, action, &self._session, payment)
         })
     }
 
@@ -425,7 +472,8 @@ impl ServerStore {
                 self.read_selected_shared_history_ancestor(scope, action)
             });
         }
-        self.with_selected_shared_history(scope, Some(action), |disk, _, key, pool| {
+        let reader = SelectedRead::Ancestor(action);
+        self.with_selected_shared_history(scope, reader, |disk, _, key, pool| {
             let payment =
                 pool.try_reserve_classified(disk.disk_fee(), || AppError::ChatV2ArchiveBusy)?;
             disk.read_ancestor(key, action, &self._session, payment)
@@ -500,7 +548,7 @@ impl ServerStore {
         scope: SharedHistoryScope,
         mut inspect: impl FnMut(ArchiveRelayEntry),
     ) -> Result<bool, AppError> {
-        self.with_selected_shared_history(scope, None, |disk, relay, _, _| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, relay, _, _| {
             disk.require_clean_relay()?;
             let Some(entries) = relay.and_then(SharedHistoryRelayIndex::entries) else {
                 return Ok(false);
@@ -519,7 +567,7 @@ impl ServerStore {
         require_current: impl Fn() -> Result<(), AppError>,
         visit: impl FnMut(ArchiveRelayEntry, &SignedAction) -> Result<(), AppError>,
     ) -> Result<(), AppError> {
-        self.with_selected_shared_history(scope, None, |disk, _, key, pool| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, _, key, pool| {
             disk.visit_relay_page(
                 key,
                 &self._session,
@@ -534,7 +582,7 @@ impl ServerStore {
     pub(super) fn with_selected_shared_history<T>(
         &self,
         scope: SharedHistoryScope,
-        local_ancestor: Option<ActionId>,
+        reader: SelectedRead,
         perform: impl FnOnce(
             &SharedHistoryDisk,
             Option<&SharedHistoryRelayIndex>,
@@ -549,20 +597,15 @@ impl ServerStore {
         let slot = self
             .shared_history_mount
             .try_lock()
-            .map_err(|error| match error {
-                // A local dependency may be retried after this mount's current
-                // turn. Ambiguous or invalid archive state stays a refusal.
-                std::sync::TryLockError::WouldBlock if local_ancestor.is_some() => {
-                    AppError::ChatV2ArchiveBusy
-                }
-                _ => denied(),
-            })?;
+            // A local reader may try again after this mount's current turn.
+            // Ambiguous or invalid archive state stays a refusal.
+            .map_err(|error| reader.lock_refusal(error))?;
         let mounted = slot.as_ref().ok_or_else(denied)?;
         mounted.require(self)?;
         if mounted
             .pending
             .as_ref()
-            .is_some_and(|pending| local_ancestor.is_none_or(|action| action == pending.action()))
+            .is_some_and(|pending| reader.is_blocked_by(pending.action()))
         {
             return Err(denied());
         }
@@ -600,6 +643,12 @@ impl ServerStore {
         scope: SharedHistoryScope,
         query: SharedHistoryActionQuery,
     ) -> Result<SharedHistoryActionPage, AppError> {
+        #[cfg(all(test, any(windows, target_os = "linux")))]
+        if let Some(fault) = DISPLAY_FAULT.take() {
+            return self.with_archive_fault_for_test(fault, || {
+                self.shared_history_action_page(scope, query)
+            });
+        }
         self.with_shared_history(scope, |disk, _, _, key, payment, _| {
             disk.action_page(key, query, &self._session, payment)
         })
@@ -616,7 +665,7 @@ impl ServerStore {
         if !self.has_mounted_shared_history()? {
             return Ok(None);
         }
-        self.with_selected_shared_history(scope, None, |disk, _, key, _| {
+        self.with_selected_shared_history(scope, SelectedRead::Strict, |disk, _, key, _| {
             disk.selected_audit_page(key, query, &self._session, caller)
                 .map(Some)
         })

@@ -46,7 +46,8 @@ export function mergeNativeOriginalWindow(previous: OriginalWindow | null, page:
 type CreateReceipt = { action: string; ordinal: string };
 const CREATE_EXTENSION_PAGES = 4;
 export type NativeReceivedTarget = { server: number; channel: string; context: string; action: string | null;
-  /** Native recorded a checkpoint of the user's own message. Nothing was received. */
+  /** The state of the user's own message may have changed, after an outbox checkpoint
+   * was tried or a peer confirmed a copy. No message was received. */
   own?: true };
 export type NativeReceived = { action: string; text: string; certainty: "provisional" | "proven"; replyAllowed?: false;
   presentation?: { signer: string; presented_ms: string; reply_to: string | null; reply_admission?: string; author_admission?: string } };
@@ -433,6 +434,13 @@ export function isNativeHistoryBusy(failure: unknown): boolean {
   return (failure instanceof Error ? failure.message : failure) === "Chat history is busy. Try again.";
 }
 
+/** A change to this message has arrived but is not on disk yet, for example
+ * because the archive is full. The message is neither unreadable nor missing, and
+ * native sends a notice once the change is saved. */
+export function isNativeSaveWaiting(failure: unknown): boolean {
+  return (failure instanceof Error ? failure.message : failure) === "A received change is waiting to be saved.";
+}
+
 /** Read the checked inventory without taking ownership of any message bodies. */
 export async function readNativeReceivedIndex(
   invoke: NativeInvoke,
@@ -505,19 +513,28 @@ export async function readNativeReviewedArchive(
   return bodies && { status, next, ...bodies };
 }
 
-/** Re-read records that an earlier page had to leave behind. */
+/** Re-read records that an earlier page had to leave behind. A group without an
+ * archive holds its received messages in memory only. An archive read would then
+ * find nothing, so `live` asks for the message itself, as a notice does. */
 export function readNativeArchivedActions(
   invoke: NativeInvoke,
   target: NativeHistoryTarget,
   ids: string[],
   current: () => boolean,
   onVerified?: (id: string, item: NativeReceived | null) => void,
+  live = false,
 ) {
   const address = { server: target.server, channel: target.channel, expectedContext: target.context };
-  return readNativeArchiveBodies(invoke, address, ids, current, onVerified);
+  return readNativeArchiveBodies(invoke, address, ids, current, onVerified, undefined, live);
 }
 
-type NativeArchiveRead = { covered: string[]; failed: string[]; incomplete: boolean; blocked: boolean };
+type NativeArchiveRead = { covered: string[]; failed: string[]; incomplete: boolean; blocked: boolean;
+  /** Records with a change that is not saved yet. They hold no page and are not missing. */
+  waiting?: string[];
+  /** Whether the received list has a further page. */
+  more?: boolean;
+  /** The cursor of the next page of approved posts, or null after the last one. */
+  next?: string | null };
 /** One turn of a paged list. `"failed"` means that the list itself could not be
  * read for a reason other than contention, so nobody knows its next page. */
 type NativeArchiveTurn = NativeArchiveRead | "failed" | null;
@@ -526,10 +543,18 @@ export type NativeArchiveGaps = {
   stalls: number;
   /** The same for the list of approved posts, which has its own cursor. */
   reviewStalls?: number;
-  /** Records left behind, oldest failure first, with their later rereads. */
-  skipped: { action: string; tries: number }[];
+  /** Records left behind, oldest failure first, with their later rereads. `early`
+   * marks one that was already read in vain beside a page of a running scan. It
+   * waits for the end of both lists, where its tries are counted. */
+  skipped: { action: string; tries: number; early?: boolean }[];
   /** At least one record is no longer retried in this scan. */
   missing: boolean;
+  /** The records behind `missing`, as far as they have a name and fit. */
+  lost?: string[];
+  /** More is missing than `lost` can name, so only the list can find it again. */
+  relist?: boolean;
+  /** The same for the list of approved posts. */
+  relistReviewed?: boolean;
 };
 export const NATIVE_ARCHIVE_REREADS = 8;
 /** Failed turns before a page is passed, and failed rereads before a record is
@@ -550,39 +575,99 @@ function archiveStall(stalls: number, turn: NativeArchiveTurn) {
   return { stalls: 0, hold, ended: turn === "failed", passed: turn === "failed" ? passed : turn.failed };
 }
 
+/** Whether a turn took its list to a further page. Every list ends, so this cannot
+ * go on for ever. */
+const moved = (turn: NativeArchiveTurn) => !!turn && turn !== "failed" && !turn.blocked && !turn.incomplete
+  && turn.more !== false && turn.next !== null;
+/** The same turn without its failure. Like contention, it holds and counts nothing. */
+const excused = (turn: NativeArchiveTurn): NativeArchiveTurn =>
+  turn === "failed" || turn?.incomplete ? { covered: [], failed: [], incomplete: false, blocked: true } : turn;
+
+/** Queue records for a later reread. The queue stays as small as the default
+ * message window. What does not fit can only be found in the lists again. */
+function leaveBehind(gaps: NativeArchiveGaps, actions: Iterable<string>): NativeArchiveGaps {
+  const added = new Set(actions);
+  for (const { action } of gaps.skipped) added.delete(action);
+  if (!added.size) return gaps;
+  const skipped = [...gaps.skipped, ...[...added].map(action => ({ action, tries: 0 }))];
+  return skipped.length <= NATIVE_RECEIVED_WINDOW ? { ...gaps, skipped }
+    : { ...gaps, skipped: skipped.slice(0, NATIVE_RECEIVED_WINDOW), missing: true, relist: true, relistReviewed: true };
+}
+
+/** How long the read after a notice repeats quickly while it meets contention. */
+export const NATIVE_RECEIVED_BUSY_MS = 2_000;
+
+/** A notice took this record off the screen and its own read then failed. The
+ * scan may be past it, so give it the same bounded rereads as a skipped one.
+ * `early` says that it was read in vain beside a page of a running scan. */
+export function missNativeReceived(gaps: NativeArchiveGaps | undefined, action: string, early = false): NativeArchiveGaps {
+  const queued = leaveBehind(gaps ?? { stalls: 0, skipped: [], missing: false }, [action]);
+  return early ? { ...queued, skipped: queued.skipped.map(row => row.action === action ? { ...row, early } : row) } : queued;
+}
+
+/** A checked read answered for this record, so it is not missing any more. */
+export function foundNativeReceived(gaps: NativeArchiveGaps | undefined, action: string): NativeArchiveGaps | undefined {
+  if (!gaps?.lost?.includes(action) && !gaps?.skipped.some(row => row.action === action)) return gaps;
+  const lost = gaps.lost?.filter(other => other !== action);
+  return { ...gaps, lost, skipped: gaps.skipped.filter(row => row.action !== action),
+    missing: !!lost?.length || !!gaps.relist || !!gaps.relistReviewed };
+}
+
+/** The reader asked for more, so everything that was given up gets another turn.
+ * Known records are read by name. Only a list that was itself given up, or that
+ * holds more than could be remembered, starts over: a full one has 256 pages.
+ * `waiting` names records that wait for their save and get a read as well. */
+export function retryNativeArchiveGaps(gaps: NativeArchiveGaps | undefined, waiting: Iterable<string> = []) {
+  const names = [...gaps?.lost ?? [], ...waiting];
+  if (!gaps?.missing && !names.length) return {};
+  const queued = leaveBehind({ stalls: 0, skipped: gaps?.skipped ?? [], missing: false }, names);
+  // The names may not all fit. The lists that start over now will find the rest.
+  return { gaps: { stalls: 0, skipped: queued.skipped, missing: false }, retry: true,
+    ...(gaps?.relist || queued.relist ? { after: null, more: true } : {}),
+    ...(gaps?.relistReviewed || queued.relistReviewed ? { reviewedAfter: null } : {}) };
+}
+
 /** Decide whether an unreadable record still holds its page. A transient failure
  * deserves the exact cursor, but one permanently unreadable record must not hide
  * all history behind it. Busy says nothing about a record, so it always holds.
  * The list of approved posts follows the same rule beside the archive. Without
- * it, one bad entry there would keep the opening scan running for ever. */
+ * it, one bad entry there would keep the opening scan running for ever.
+ *
+ * The chat pane waits longer after each turn that changed nothing. A turn in
+ * which one list moved on is followed at once, so a fault of the other list would
+ * use up its tries within a second. Such a turn therefore counts no failure. */
 export function nativeArchiveGaps(
   prior: NativeArchiveGaps | undefined,
   page: NativeArchiveTurn,
   reread: NativeArchiveRead | null,
   reviewed: NativeArchiveTurn = null,
 ): { gaps: NativeArchiveGaps; hold: boolean; ended: boolean; holdReview: boolean; reviewEnded: boolean } {
-  let { skipped, missing } = prior ?? { skipped: [], missing: false };
-  const main = archiveStall(prior?.stalls ?? 0, page), review = archiveStall(prior?.reviewStalls ?? 0, reviewed);
-  missing ||= main.ended || review.ended;
-  const passed = new Set([...main.passed, ...review.passed]);
-  for (const { action } of skipped) passed.delete(action);
-  skipped = [...skipped, ...[...passed].map(action => ({ action, tries: 0 }))];
-  // Keep the reread list as small as the default message window.
-  if (skipped.length > NATIVE_RECEIVED_WINDOW) {
-    skipped = skipped.slice(0, NATIVE_RECEIVED_WINDOW);
-    missing = true;
-  }
+  const archiveMoved = moved(page) || !!reread?.covered.length, reviewMoved = moved(reviewed);
+  const main = archiveStall(prior?.stalls ?? 0, reviewMoved ? excused(page) : page);
+  const review = archiveStall(prior?.reviewStalls ?? 0, archiveMoved ? excused(reviewed) : reviewed);
+  let gaps = leaveBehind({ ...(prior ?? { skipped: [], missing: false }), stalls: main.stalls, reviewStalls: review.stalls },
+    [...main.passed, ...review.passed]);
+  if (main.ended) gaps = { ...gaps, missing: true, relist: true };
+  if (review.ended) gaps = { ...gaps, missing: true, relistReviewed: true };
   if (reread) {
-    const failed = new Set(reread.failed), covered = new Set(reread.covered);
-    const tried = skipped.slice(0, NATIVE_ARCHIVE_REREADS)
-      .filter(row => !covered.has(row.action))
-      .map(row => failed.has(row.action) ? { ...row, tries: row.tries + 1 } : row);
+    for (const action of [...reread.covered, ...reread.waiting ?? []]) gaps = foundNativeReceived(gaps, action) ?? gaps;
+    // The records that were read and failed go to the end of the queue, wherever
+    // they stood in it. Those that contention kept from being read stay in front.
+    const failed = new Set(reread.failed);
+    // A read beside a page of either list is an extra one. Counting it would
+    // leave the record fewer tries after the scan, where the pauses grow.
+    const tried = gaps.skipped.filter(row => failed.has(row.action))
+      .map(row => page || reviewMoved ? { ...row, early: true } : { ...row, tries: row.tries + 1 });
     const again = tried.filter(row => row.tries < ARCHIVE_TRIES);
-    missing ||= again.length < tried.length;
-    skipped = [...skipped.slice(NATIVE_ARCHIVE_REREADS), ...again];
+    gaps = { ...gaps, skipped: [...gaps.skipped.filter(row => !failed.has(row.action)), ...again] };
+    const given = tried.filter(row => row.tries >= ARCHIVE_TRIES).map(row => row.action);
+    if (given.length) {
+      const lost = [...new Set([...gaps.lost ?? [], ...given])], full = lost.length > NATIVE_RECEIVED_WINDOW;
+      gaps = { ...gaps, missing: true, lost: lost.slice(0, NATIVE_RECEIVED_WINDOW),
+        ...(full && { relist: true, relistReviewed: true }) };
+    }
   }
-  return { gaps: { stalls: main.stalls, reviewStalls: review.stalls, skipped, missing },
-    hold: main.hold, ended: main.ended, holdReview: review.hold, reviewEnded: review.ended };
+  return { gaps, hold: main.hold, ended: main.ended, holdReview: review.hold, reviewEnded: review.ended };
 }
 
 async function readNativeArchiveBodies(
@@ -592,19 +677,22 @@ async function readNativeArchiveBodies(
   current: () => boolean,
   onVerified?: (id: string, item: NativeReceived | null) => void,
   skip: (id: string) => boolean = () => false,
+  live = false,
 ) {
   const items: NativeReceived[] = [];
   const covered: string[] = [];
   const failed: string[] = [];
+  const waiting: string[] = [];
   let blocked = false;
   for (const id of ids) {
     if (!current()) return null;
     // Ask just before each read. An earlier body can change what is needed.
     if (skip(id)) continue;
     try {
-      const raw = await invoke("get_message_page", { ...address, archivedAction: id, presentation: "signed-reply" });
+      const raw = await invoke("get_message_page",
+        { ...address, [live ? "receivedAction" : "archivedAction"]: id, presentation: "signed-reply" });
       if (!current()) return null;
-      const item = decodeNativeReceived(raw, id, "received-archive");
+      const item = decodeNativeReceived(raw, id, live ? "received-live" : "received-archive");
       if (item) items.push(item);
       covered.push(id);
       onVerified?.(id, item);
@@ -616,10 +704,11 @@ async function readNativeArchiveBodies(
         blocked = true;
         break;
       }
-      failed.push(id);
+      if (isNativeSaveWaiting(failure)) waiting.push(id);
+      else failed.push(id);
     }
   }
-  return { items, covered, failed, incomplete: failed.length > 0, blocked };
+  return { items, covered, failed, waiting, incomplete: failed.length > 0, blocked };
 }
 
 /** Rows shown at first, and added by each request for earlier messages. */

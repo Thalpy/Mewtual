@@ -119,9 +119,11 @@ current roster. A scoped `chat-v2-received` notice makes the UI reselect the
 affected message. Its event payload cannot itself credit a peer.
 
 The payload of `chat-v2-received` is `server`, `channel`, `context` and `action`,
-where a null action asks for a rescan. Native also sends the notice after each
-outbox checkpoint of the user's own message, and only then adds `own: true`. In
-every other notice the field is left out. `chat-v2-live-create` never carries
+where a null action asks for a rescan. Native adds `own: true` to two kinds of
+notice about the user's own message: one after each outbox checkpoint that was
+recorded or whose outcome is unknown, and one when a peer confirms a copy. In
+every other notice the field is left out, also when a sweep recovers the user's
+own edit from another member's archive. `chat-v2-live-create` never carries
 it. The window refuses any other value of `own`, and `own` with a null action.
 With `own: true` it reselects the message if that row is loaded, and starts no
 received-message read unless it holds a received copy. The event stays between
@@ -136,8 +138,10 @@ grant and Noise connection. An empty response backs off from 15 seconds and an
 unsupported request from 30 seconds, up to 15 minutes. A fresh revision, a new
 authenticated connection or a specific new archive offer can be checked sooner.
 Unsupported peers simply leave the mark unconfirmed. If this device's own request
-slot or row is busy, the peer was never asked. That attempt starts no back-off
-and is repeated at the ordinary five-second pace.
+slot or row is busy before the request leaves, the peer was never asked. That
+attempt starts no back-off and is repeated at the ordinary five-second pace. A
+reply that arrives but cannot be opened in time backs off like an empty one,
+because asking again makes the peer answer again.
 
 ## V2 workspace surfaces
 
@@ -335,6 +339,17 @@ connection generation and cancellation custody through lower retirement.
 The desktop waits for the existing ten-second transport bound. Dropping
 its waiter earlier would leave paid network and responder work outstanding.
 Exact history, history inventory and discovery each keep their own slot.
+A prepared exact or inventory exchange can wait in line for its slot with
+`admit` before it is sent. Waiters are served in order, and a request that
+does not wait is refused as `Busy` instead of overtaking them. The founder's
+archive worker waits up to eleven seconds, because its copy requests to silent
+members use the same slot. A joined device waits up to two seconds for the
+request of a live frame's missing parent, because its history worker uses that
+slot too. The founder's live receiver does not wait. It is the only reader of
+its inbox, so a taken slot leaves a recovery hint at once. A wait that runs out
+has asked no holder, so the archive worker keeps its cursor, its page entry and
+the replies it has. A reply can be used for fifteen seconds. If its parent could
+arrive later than that, the worker asks for the same entry again.
 For a history inventory page the desktop also waits for the original
 exchange up to the existing ten-second transport bound.
 Passive discovery waits for its original exchange within that same

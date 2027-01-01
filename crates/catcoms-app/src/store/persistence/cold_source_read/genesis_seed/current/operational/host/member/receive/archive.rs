@@ -70,7 +70,7 @@ impl<'a> FounderHistory<'a> {
         self.store
             .shared_history_action_page(self.scope, query)
             .map(Some)
-            .map_err(|_| V2MemberSaveRefusal::Failed)
+            .map_err(|error| V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Failed))
     }
 
     pub(super) fn save(

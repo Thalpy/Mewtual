@@ -52,8 +52,10 @@ then shows that it is loading until its new revision is read. While a change to
 the revision on screen is queued, Edit and Delete are disabled on that message,
 because a second change would name the revision that the first one is about to
 replace.
-Native marks the notice after a checkpoint of the user's own message with
-`own: true`. It moves the tick to "sent" and says nothing about peer receipt.
+Native marks a notice about the user's own message with `own: true`. It sends one
+after trying the outbox checkpoint, unless that certainly changed nothing, and
+one when a peer confirms a copy. The notice only asks for a new read, and that
+read decides the tick.
 When this view holds no received copy of that message, the app reads and
 changes nothing else for it, and a running archive scan keeps its progress.
 The app coalesces pending own receipts by loaded Create and
@@ -111,8 +113,10 @@ rows and all other rows keep the order of their signed times. Inbox entries are
 still ordered by signed time.
 
 The scan remembers signers and signed times, never text, for the open
-conversation. A rescan reads only bodies that are new or belong in the window.
-Beside each index page it also reads up to eight rows of the window, newest
+conversation. A rescan reads only bodies that are new or belong in the window,
+and those of deleted or hidden messages. It does not remember the latter as
+empty: it often follows a lost notice, and that notice could have made one
+visible. Beside each index page it also reads up to eight rows of the window, newest
 first, so the messages that were on screen return first. A switch, lock or
 removal forgets the remembered times. Chat V2 shows one group with one channel
 per vault so far, so choosing that group again is the only such switch.
@@ -125,12 +129,32 @@ between two scan pages. If own history has nothing older, the press waits until
 the scan ends and is dropped if there is nothing more to show. The wider window
 survives a rescan of the same conversation. A page that fails three times for a
 reason other than contention is passed, and its records are read again after
-the scan, up to three times each. Pages of approved posts follow the same rule,
-which starts to count once the archive pages are done. If one of the two lists
-itself cannot be read six times in a row, the scan gives up the rest of that
-list. If anything is still missing then, a line under the chat says "Some
-received messages could not be loaded." and offers a refresh. Contention never
-counts, and deleted and hidden messages are not missing.
+the scan, up to three times each. Pages of approved posts follow the same rule.
+If one of the two lists itself cannot be read six times in a row, the scan gives
+up the rest of that list. A failure counts only in a turn in which the other
+list did not move on. Such turns follow each other within a second, and a brief
+fault would otherwise use up every try. A message whose read after a notice
+fails joins the same rereads, because that notice took its row off the screen.
+So does one whose read has met nothing but contention for two seconds. A record
+that had no such read yet gets one beside the next page of the scan, unless the
+page itself brings it in, so a long scan does not keep it off the screen. That
+early read does not count as one of the three, which wait until both lists end.
+If anything is still missing then, a line under the chat says "Some received
+messages could not be loaded." and offers a refresh. That button and "Earlier
+messages" try those records again by name, along with those that wait for a save,
+and the rows on screen stay. They go through a list again only if that list was
+given up, or if the names of both kinds do not fit into 64 places. Only 64
+changes that wait for a save keep a name. With more of them, "Earlier messages"
+in a cut off chat reads those 64, and the refresh button starts a new scan, in
+which the rows leave the screen until they are read again. Contention
+never counts, and deleted and hidden messages are not missing. Nor is a message
+whose edit or deletion is not saved yet: it holds no page, and the line "Received
+changes are waiting to be saved." covers it until the notice that follows the save.
+A group of the older layout has no archive. There the reads by name, also those
+for "Earlier messages", look among the live messages instead. A scan that has used
+up its quick tries waits a minute, whatever else the chat reads meanwhile. The
+line then says "Some received messages are still to come. Trying again soon."
+and the button goes on at once.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader
@@ -195,11 +219,12 @@ milliseconds. Each step waits that out before it gives up:
   each. It releases the row between tries. A busy lock, a running save or a
   spent payment account leaves the submitted receipt with the publisher, so
   within that time a message already on the wire is not sent again. After a
-  recorded checkpoint it asks the window to read that one message again. The
-  notice does not say that anybody received it. One exception cuts these tries
-  short: inside a burst, a message after the first takes the row only if it is
-  free. If another job has the row at such a try, the message waits for the
-  ordinary five-second retry, so that a burst cannot hold up other work.
+  checkpoint that was recorded, or whose outcome is unknown, it asks the window
+  to read that one message again. The notice does not say that anybody received
+  it. One exception cuts these tries short: inside a burst, a message after the
+  first takes the row only if it is free. If another job has the row at such a
+  try, the message waits for the ordinary five-second retry, so that a burst
+  cannot hold up other work.
 - A joined receiver repeats its local steps with the same frame or original. Each
   step has its own limit of about two seconds. Opening the frame and staging the
   message in the live ledger are one step, so a parent lookup that meets a busy

@@ -237,6 +237,11 @@ impl NativeTextJoinedDependencyProvider {
 }
 
 impl NativeTextJoinedDependencyExchange {
+    /// Wait in line for the exact request slot. The caller limits the wait.
+    pub async fn admit(&mut self) -> Result<(), TransportError> {
+        self.exchange.admit(&self.signal).await
+    }
+
     pub async fn receive(self) -> Result<NativeTextJoinedDependencyResponse, TransportError> {
         let observation = self.exchange.observe_route();
         let wire = self

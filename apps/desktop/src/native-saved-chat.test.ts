@@ -448,6 +448,29 @@ test("a visible pending message is reread slowly until it settles, and not while
   } finally { await unmount(app); }
 });
 
+test("the poll of a pending message does not put off the retry of a stalled scan", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const action = "1e".repeat(32);
+  let scans = 0, polls = 0;
+  const app = mount(NativeSavedChat, { target: document.createElement("div"), props: {
+    rows: [ownRow(action, "pending")],
+    own: { [action]: { scanning: false, item: { revision: action, text: "Waiting", status: "pending" } } },
+    archive: { items: [], note: null, loading: false, more: true, after: null }, readArchive() { scans++; },
+    readOwn() { polls++; }, loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { t.mock.timers.tick(1000); await settleTimers(); } };
+  try {
+    flushSync();
+    await pass(10);
+    assert.equal(scans, 3);
+    await pass(40);
+    assert.deepEqual([scans, polls], [3, 1], "the scan rests while the poll goes on");
+    await pass(50);
+    assert.equal(scans, 6, "one minute is one minute");
+  } finally { await unmount(app); }
+});
+
 test("a message that never settles stops being reread", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const action = "1b".repeat(32);
@@ -716,6 +739,119 @@ test("messages that the scan gave up on are announced, with a button to try agai
   } finally { await unmount(app); }
 });
 
+test("a scan that waits a minute says so, and its button goes on at once without losing the focus", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  document.body.append(target);
+  const view = writable({ more: true, loading: false, missing: false });
+  const state = fromStore(view);
+  const ownRead = writable(false), busy = fromStore(ownRead);
+  const reads: boolean[] = [];
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [], note: null, loading: state.current.loading, more: state.current.more, after: null,
+      gaps: { stalls: 0, skipped: [], missing: state.current.missing } }; },
+    readArchive(append) { reads.push(!!append); if (!append) view.set({ more: false, loading: true, missing: false }); },
+    loaded: true, loading: false, failure: null, more: false, text: "", get busy() { return busy.current; },
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { t.mock.timers.tick(1000); await settleTimers(); } };
+  const says = (text: string) => [...target.querySelectorAll('[role="status"]')].some(node => node.textContent === text);
+  const button = () => [...target.querySelectorAll("button")].find(node => node.textContent === "Refresh received messages");
+  try {
+    flushSync();
+    assert.equal(button(), undefined, "a scan that is still trying says nothing");
+    await pass(10);
+    assert.equal(reads.length, 3);
+    assert.ok(says("Some received messages are still to come. Trying again soon."), target.textContent ?? "");
+    button()!.focus();
+    button()!.click(); flushSync();
+    assert.ok(says("Loading received messages"));
+    assert.equal(document.activeElement, button(), "the reader keeps their place");
+    await pass(10);
+    assert.deepEqual(reads, Array(6).fill(true), "the scan goes on instead of starting over");
+    assert.ok(says("Some received messages are still to come. Trying again soon."));
+    // The same button starts a new scan once this one has given up.
+    view.set({ more: false, loading: false, missing: true }); flushSync();
+    const pressed = button()!;
+    assert.ok(says("Some received messages could not be loaded."));
+    pressed.click(); flushSync();
+    assert.equal(reads.at(-1), false);
+    assert.ok(says("Loading received messages"));
+    assert.deepEqual([button() === pressed, pressed.disabled, document.activeElement === pressed], [true, false, true]);
+    // Between two pages the chat may read one of the reader's own rows.
+    ownRead.set(true); flushSync();
+    assert.deepEqual([pressed.disabled, document.activeElement === pressed], [false, true]);
+    ownRead.set(false); flushSync();
+    pressed.click(); flushSync();
+    assert.equal(reads.length, 7, "a second press during the scan does nothing");
+    const line = [...target.querySelectorAll('[role="status"]')].find(node => node.textContent === "Loading received messages");
+    view.set({ more: false, loading: false, missing: false }); flushSync();
+    assert.equal(button(), undefined);
+    const list = target.querySelector<HTMLElement>(".native-saved-rows")!;
+    assert.equal(document.activeElement, list, "the reader goes to the messages, not to the top of the app");
+    assert.equal(line!.textContent, "Received messages loaded", "the same line says how it ended");
+    list.blur();
+    assert.equal(list.hasAttribute("tabindex"), false);
+    await pass(6);
+    assert.equal(line!.textContent, "");
+  } finally { await unmount(app); target.remove(); }
+});
+
+test("a chat does not look empty while its first scan is still to come", async () => {
+  const target = document.createElement("div");
+  const owed = writable(true), state = fromStore(owed);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], archive: null, get archiveOwed() { return state.current; }, readArchive() {},
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: true,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    assert.match(target.textContent ?? "", /Loading messages/);
+    assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
+    owed.set(false); flushSync();
+    assert.match(target.textContent ?? "", /No messages on this device yet/);
+  } finally { await unmount(app); }
+});
+
+test("an empty chat says that it is loading between the tries of its first scan", async () => {
+  const target = document.createElement("div");
+  const scan = writable({ more: true, retry: true }), state = fromStore(scan);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [], note: null, loading: false, ...state.current }; }, readArchive() {},
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: true,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    assert.match(target.textContent ?? "", /Loading messages/);
+    scan.set({ more: false, retry: false }); flushSync();
+    assert.match(target.textContent ?? "", /No messages on this device yet/);
+  } finally { await unmount(app); }
+});
+
+test("the refresh button reads messages that were given up again before it starts a new scan", async () => {
+  const target = document.createElement("div");
+  for (const named of [true, false]) {
+    const reads: boolean[] = [];
+    let retries = 0;
+    const app = mount(NativeSavedChat, { target, props: {
+      rows: [], archive: { items: [post(1, "1", "readable")], note: null, loading: false, more: false, retry: false,
+        gaps: { stalls: 0, skipped: [], missing: true } },
+      readArchive(append) { reads.push(!!append); },
+      retryReceived() { retries++; return named; },
+      loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+      change() {}, send() {}, refresh() {}, loadMore() {},
+    } });
+    try {
+      flushSync();
+      [...target.querySelectorAll("button")].find(node => node.textContent === "Refresh received messages")!.click();
+      flushSync();
+      assert.deepEqual([retries, reads], [1, named ? [] : [false]], "a full scan is only for what has no name");
+    } finally { await unmount(app); }
+  }
+});
+
 test("rereads that make progress go on, and one that does not backs off", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const target = document.createElement("div");
@@ -740,6 +876,28 @@ test("rereads that make progress go on, and one that does not backs off", async 
     gaps.set({ stalls: 0, skipped: skipped(5), missing: false }); flushSync();
     await pass(50);
     assert.equal(reads, 3);
+  } finally { await unmount(app); }
+});
+
+test("a reread that succeeded leaves the quick tries of a later fault alone", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const target = document.createElement("div");
+  const skipped = writable<{ action: string; tries: number }[]>([]);
+  const state = fromStore(skipped);
+  let reads = 0;
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [post(1, "1", "readable")], note: null, loading: false, more: false,
+      retry: state.current.length > 0, gaps: { stalls: 0, skipped: state.current, missing: false } }; },
+    readArchive() { reads++; skipped.set([]); },
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    for (let fault = 1; fault <= 5; fault++) {
+      skipped.set([{ action: "0e".repeat(32), tries: 0 }]); flushSync();
+      t.mock.timers.tick(200); await settleTimers();
+      assert.equal(reads, fault, `fault ${fault} is read again at once`);
+    }
   } finally { await unmount(app); }
 });
 
@@ -800,8 +958,9 @@ test("a chat in which no saved message could be loaded does not say that there a
   const target = document.createElement("div");
   const gaps = writable<NativeArchiveGaps>({ stalls: 0, skipped: [], missing: true });
   const state = fromStore(gaps);
+  const waiting = writable({ unsettled: false, atCapacity: false }), save = fromStore(waiting);
   const app = mount(NativeSavedChat, { target, props: {
-    rows: [], get archive() { return { items: [], note: null, loading: false, more: false, retry: false, gaps: state.current }; },
+    rows: [], get archive() { return { items: [], note: null, loading: false, more: false, retry: false, gaps: state.current, ...save.current }; },
     readArchive() {},
     loaded: true, loading: false, failure: null, more: false, text: "", busy: false,
     change() {}, send() {}, refresh() {}, loadMore() {},
@@ -811,7 +970,14 @@ test("a chat in which no saved message could be loaded does not say that there a
     assert.match(target.textContent ?? "", /Some received messages could not be loaded\./);
     assert.match(target.textContent ?? "", /Refresh received messages/);
     assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
-    gaps.set({ stalls: 0, skipped: [], missing: false }); flushSync();
+    gaps.set({ stalls: 0, skipped: [], missing: false });
+    // Its only message has a change that is not saved yet.
+    for (const atCapacity of [false, true]) {
+      waiting.set({ unsettled: true, atCapacity }); flushSync();
+      assert.match(target.textContent ?? "", atCapacity ? /Received history is full/ : /waiting to be saved/);
+      assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
+    }
+    waiting.set({ unsettled: false, atCapacity: false }); flushSync();
     assert.match(target.textContent ?? "", /No messages on this device yet/, "a chat that really is empty still says so");
   } finally { await unmount(app); }
 });

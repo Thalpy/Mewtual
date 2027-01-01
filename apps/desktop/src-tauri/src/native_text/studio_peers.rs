@@ -718,6 +718,7 @@ async fn exchange(
             peer,
             NativeWorkspaceQuery::Studio(pull),
             prior,
+            super::workspace_peer::LocalWait::Limited,
         )
         .await
         .map(Arc::new);

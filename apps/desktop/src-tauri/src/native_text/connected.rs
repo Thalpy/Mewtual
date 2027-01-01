@@ -39,10 +39,11 @@ enum ChatNotice {
     Received,
     /// Also wakes the local sound policy.
     LiveCreate,
-    /// The user's own message moved on in the outbox. Marked `own`, so that a
+    /// The state of the user's own message may have changed: its outbox
+    /// checkpoint was tried, or a peer confirmed a copy. Marked `own`, so that a
     /// window which has not loaded that row need not look for it among the
     /// received messages.
-    OwnCheckpoint,
+    Own,
 }
 
 pub(super) struct Source {
@@ -509,6 +510,18 @@ impl Source {
         self.notify_chat_change(app, state, action, false).await;
     }
 
+    /// Ask the window to read one of the user's own messages again. The notice
+    /// carries no state and does not claim that anybody received the message.
+    pub(super) async fn notify_own<R: tauri::Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+        state: &AppState,
+        create: catcoms_replication::chat::ActionId,
+    ) {
+        self.emit_chat_notice(app, state, Some(create), ChatNotice::Own)
+            .await;
+    }
+
     /// Direct gossip can also wake the local sound policy for an incoming Create. Archive
     /// catch-up, receipts and transient invalidations use only the ordinary cache notice.
     pub(super) async fn notify_chat_change<R: tauri::Runtime>(
@@ -549,7 +562,7 @@ impl Source {
                     "context": hex::encode(row.data().request),
                     "action": action.map(|action| hex::encode(action.as_bytes())),
             });
-            if kind == ChatNotice::OwnCheckpoint {
+            if kind == ChatNotice::Own {
                 notice["own"] = true.into();
             }
             let _ = app.emit_to("main", "chat-v2-received", &notice);
@@ -2379,32 +2392,42 @@ async fn checkpoint_publication(
     .unwrap_or(Err(Stopped))
 }
 
-/// Finish a turn whose message was sent. `recorded` says whether its
-/// checkpoint is now on disk.
+/// What is known about the checkpoint of a message that was sent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Checkpoint {
+    /// It is on disk.
+    Recorded,
+    /// Nothing was written, and the receipt is still unused.
+    NotRecorded,
+    /// The receipt was spent, but the step ended with an error. A check after
+    /// the write can fail, so the outbox may have moved on.
+    Unknown,
+}
+
+/// Finish a turn whose message was sent.
 ///
 /// The window shows its own message with the state it last read. Nothing else
 /// tells it that the outbox moved on, so without this notice an open chat goes
-/// on showing the old state until its next slow poll. The notice asks for a new
-/// read of that one message. It is sent once per recorded checkpoint, never
-/// before one, and does not claim that anybody received the message.
+/// on showing the old state until its next slow poll. The notice only asks for a
+/// new read of that one message, so it is also right when the outcome is not
+/// known. It is sent at most once per publication attempt, never before the
+/// checkpoint was tried, and does not claim that anybody received the message.
 pub(super) async fn finish_checkpoint<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
     source: &Source,
     message: Option<catcoms_replication::chat::ActionId>,
-    recorded: bool,
+    checkpoint: Checkpoint,
 ) -> PublicationTurn {
-    if !recorded {
-        return PublicationTurn::Retry;
-    }
     // Every attempt has returned its row permit by now, so waiting for the UI
     // guards inside this notice blocks nobody.
-    if message.is_some() {
-        source
-            .emit_chat_notice(app, state, message, ChatNotice::OwnCheckpoint)
-            .await;
+    if let (Some(message), true) = (message, checkpoint != Checkpoint::NotRecorded) {
+        source.notify_own(app, state, message).await;
     }
-    PublicationTurn::Checkpointed
+    match checkpoint {
+        Checkpoint::Recorded => PublicationTurn::Checkpointed,
+        Checkpoint::NotRecorded | Checkpoint::Unknown => PublicationTurn::Retry,
+    }
 }
 
 /// Send the oldest saved message and record that it was sent. Both local steps
@@ -2495,7 +2518,14 @@ pub(super) async fn publish_debt<R: tauri::Runtime>(
     if let Some((_, action, _)) = &traced {
         eprintln!("chat publication row {local:p} checkpointed {action}: {checkpointed}");
     }
-    finish_checkpoint(app, state, source, message, checkpointed).await
+    let checkpoint = if checkpointed {
+        Checkpoint::Recorded
+    } else if receipt.lock().is_ok_and(|unused| unused.is_some()) {
+        Checkpoint::NotRecorded
+    } else {
+        Checkpoint::Unknown
+    };
+    finish_checkpoint(app, state, source, message, checkpoint).await
 }
 
 async fn capture_admitted_joined_request(

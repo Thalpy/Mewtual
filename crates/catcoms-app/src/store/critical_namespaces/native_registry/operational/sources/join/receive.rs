@@ -1153,7 +1153,7 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
             source
                 .store
                 .selected_shared_history_target(source.history_scope(channel), action)
-                .map_err(|_| Refusal::Failed)
+                .map_err(|error| Refusal::from_store(&error, Refusal::Failed))
         })
     }
 
@@ -1500,7 +1500,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         self.store
             .shared_history_action_page(self.history_scope(channel), query)
             .map(Some)
-            .map_err(|_| Refusal::Failed)
+            .map_err(|error| Refusal::from_store(&error, Refusal::Failed))
     }
 
     fn replay_archived_target(

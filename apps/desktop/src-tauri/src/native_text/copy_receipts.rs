@@ -268,9 +268,14 @@ impl Copies {
     /// charging the peer for that would hide a tick for 30 seconds or more.
     /// `probe` already paced this attempt, so a slot that stays busy costs
     /// each holder one local try per `PEER_RETRY_MS`.
+    ///
+    /// A reply that this device could not open in time did cost the holder an
+    /// answer. Asking again at once would make it work for nothing as long as
+    /// this device stays slow, so it gets the wait of an answered peer.
     fn missed(&self, probe: Probe, peer: &NativeTextCopyHolder, now: u64, miss: ExchangeMiss) {
         match miss {
             ExchangeMiss::LocallyBusy => {}
+            ExchangeMiss::Unopened => self.defer(probe, peer, now, true),
             ExchangeMiss::Unanswered => self.defer(probe, peer, now, false),
         }
     }
@@ -384,6 +389,26 @@ impl Copies {
             holder,
             started: now,
         })
+    }
+
+    /// Give a probe back that asked nobody, because this device was too busy to
+    /// send its request. An archive lane comes back to the same entry within the
+    /// second. Without its turn it would take the entry as covered by the outbox
+    /// and only ask for the copy in a later sweep. A turn that somebody took
+    /// since then stays theirs.
+    pub(crate) fn give_back(&self, probe: Probe) {
+        let Ok(mut slot) = self.0.lock() else { return };
+        let Some(window) = slot.as_mut() else { return };
+        if let Some(attempt) = window.attempts.iter_mut().find(|attempt| {
+            attempt.holder == probe.holder
+                && attempt.revision == probe.revision
+                && attempt.due == probe.started.saturating_add(PEER_RETRY_MS)
+        }) {
+            attempt.due = probe.started;
+            if window.next == probe.started.saturating_add(NEXT_PROBE_MS) {
+                window.next = probe.started;
+            }
+        }
     }
 
     /// The caller has opened an exact original from the same live archive
@@ -529,6 +554,8 @@ pub(super) async fn run<R: tauri::Runtime>(
                         holder.clone(),
                     ),
                     None,
+                    // The select below ends this exchange after its lifetime.
+                    super::workspace_peer::LocalWait::UntilCallerStops,
                     &waiting,
                 )
                 .await
@@ -570,7 +597,7 @@ pub(super) async fn run<R: tauri::Runtime>(
             (*admission.as_bytes(), revision, digest),
             now,
         ) {
-            source.notify_received(app, &state, Some(create)).await;
+            source.notify_own(app, &state, create).await;
         }
     }
 }
@@ -807,6 +834,23 @@ mod tests {
         assert!(copies.next_author_probe(1, &peer, again + 90_000).is_some());
     }
 
+    /// The holder did answer, and this device was too slow to open the reply.
+    #[test]
+    fn an_unopened_reply_waits_as_long_as_an_answered_one() {
+        let copies = Copies::default();
+        let action = ActionId::from_bytes([1; 32]);
+        let (_live, peer) = contact(3);
+        copies.observe(1, action, action, b"signed");
+        let mut now = 0;
+        for wait in [15_000, 45_000] {
+            let probe = copies.next_author_probe(1, &peer, now).unwrap();
+            copies.missed(probe, &peer, now, ExchangeMiss::Unopened);
+            assert!(copies.next_author_probe(1, &peer, now + wait - 1).is_none());
+            now += wait;
+        }
+        assert!(copies.next_author_probe(1, &peer, now).is_some());
+    }
+
     #[test]
     fn a_different_signature_on_the_same_action_quiets_the_peer_without_receipt() {
         let copies = Copies::default();
@@ -872,6 +916,39 @@ mod tests {
         assert_eq!(budget.available_permits(), WINDOW_BYTES as usize);
         other.observe(1, revision, revision, b"other row");
         assert!(other.wanted(1, revision, [1; 32]));
+    }
+
+    #[test]
+    fn a_probe_that_asked_nobody_is_given_back_and_a_sent_one_still_waits() {
+        let copies = Copies::default();
+        let (first, second) = (ActionId::from_bytes([1; 32]), ActionId::from_bytes([2; 32]));
+        let (holder, other) = ([3; 32], [4; 32]);
+        for (id, bytes) in [(first, b"first".as_slice()), (second, b"second")] {
+            assert!(copies.observe(1, id, id, bytes).is_empty());
+        }
+        let unsent = copies.probe(1, first, holder, 10).unwrap();
+        assert!(copies.probe(1, first, holder, 510).is_none());
+        copies.give_back(unsent);
+        // The same entry has its turn again after the short local retry.
+        let sent = copies.probe(1, first, holder, 510).unwrap();
+        assert!(copies
+            .probe(1, first, holder, 509 + PEER_RETRY_MS)
+            .is_none());
+        // A late return of the old probe changes nothing for the new one, for
+        // another holder's turn or for the slot that all holders share.
+        copies.give_back(unsent);
+        assert!(copies
+            .probe(1, first, holder, 509 + PEER_RETRY_MS)
+            .is_none());
+        let next = 510 + NEXT_PROBE_MS;
+        assert!(copies.probe(1, second, other, next).is_some());
+        copies.give_back(sent);
+        assert!(copies
+            .probe(1, first, holder, next + NEXT_PROBE_MS - 1)
+            .is_none());
+        assert!(copies
+            .probe(1, first, holder, next + NEXT_PROBE_MS)
+            .is_some());
     }
 
     #[test]

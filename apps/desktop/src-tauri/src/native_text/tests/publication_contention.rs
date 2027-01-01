@@ -98,25 +98,31 @@ async fn native_text_recorded_publication_asks_the_window_to_reread_it_once() {
             let _ = notices.send(body);
         }
     });
-    for (recorded, expected) in [
-        (false, PublicationTurn::Retry),
-        (true, PublicationTurn::Checkpointed),
+    use connected::Checkpoint;
+    let mut notice = serde_json::Value::Null;
+    for (checkpoint, expected) in [
+        (Checkpoint::NotRecorded, PublicationTurn::Retry),
+        // The write may have happened before its last check failed.
+        (Checkpoint::Unknown, PublicationTurn::Retry),
+        (Checkpoint::Recorded, PublicationTurn::Checkpointed),
     ] {
         let turn =
-            connected::finish_checkpoint(app.handle(), &state, &source, Some(message), recorded)
+            connected::finish_checkpoint(app.handle(), &state, &source, Some(message), checkpoint)
                 .await;
         assert_eq!(turn, expected);
-        if !recorded {
+        if checkpoint == Checkpoint::NotRecorded {
             assert!(
                 seen.try_recv().is_err(),
                 "an unrecorded send told the window to expect a new state"
             );
+            continue;
         }
+        notice = timeout(Duration::from_secs(5), seen.recv())
+            .await
+            .unwrap_or_else(|_| panic!("{checkpoint:?} did not reach the window"))
+            .unwrap();
+        assert!(seen.try_recv().is_err(), "one checkpoint is one notice");
     }
-    let notice = timeout(Duration::from_secs(5), seen.recv())
-        .await
-        .expect("the recorded send reached the window")
-        .unwrap();
     // The window rejects a notice with any other shape. `own` tells it not to
     // look for this message among the received ones.
     let mut expected = serde_json::json!({
