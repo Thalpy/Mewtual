@@ -678,6 +678,106 @@ test("archive paging passes a record that keeps failing, retries it later and th
   app.done();
 });
 
+const approvedList = (ids: string[], next: string | null) =>
+  ({ backend: "text-v2", scope: "reviewed-archive-index", status: "current", ids, next });
+/** What App tells the chat pane: the scan runs while either list has a cursor. */
+const scanning = (app: App) => app.archive().more || app.archive().fill || app.archive().reviewedAfter !== undefined;
+
+test("an approved post that cannot be read does not hide the ones behind it", async () => {
+  const app = await openChat();
+  const cursor = "17".repeat(219), bad = id(1), good = id(2), later = id(3);
+  const failure = () => new Error("The saved message could not be opened.");
+  app.nativeArchivePages(index([], false), failure(), body(good, 2));
+  app.nativeReviewedPages(approvedList([bad, good], cursor));
+  await app.nativeArchiveRefresh();
+  for (let turn = 0; turn < 3; turn++) {
+    assert.equal(app.archive().reviewedAfter, null, "the cursor is held first");
+    assert.equal(app.archive().gaps.skipped.length, 0);
+    app.nativeArchivePages(failure(), body(good, 2));
+    app.nativeReviewedPages(approvedList([bad, good], cursor));
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.equal(app.archive().reviewedAfter, cursor);
+  assert.deepEqual(app.archive().gaps.skipped.map((row: { action: string }) => row.action), [bad]);
+  // The passed post has its first reread beside the next page of the list.
+  app.nativeArchivePages(failure(), body(later, 3));
+  app.nativeReviewedPages(approvedList([later], null));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(scanning(app), false);
+  assert.deepEqual(app.archive().reviewed.map((item: { action: string }) => item.action), [good, later]);
+  let turns = 0;
+  for (; app.archive().retry && turns < 20; turns++) {
+    app.nativeArchivePages(failure());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.ok(turns < 10, `${turns} bounded rereads`);
+  assert.deepEqual([app.archive().gaps.missing, app.archive().gaps.skipped], [true, []], "the reader is told");
+  app.done();
+});
+
+for (const list of ["approved", "received"] as const) {
+  test(`the scan ends when the ${list} list can never be read, and a new one tries again`, async () => {
+    const app = await openChat();
+    const broken = () => new Error(list === "approved" ? "Approved posts could not be read." : "Chat history could not be read. Try again.");
+    const answer = () => {
+      if (list === "approved") { app.nativeArchivePages(index([], false)); app.nativeReviewedPages(broken()); }
+      else { app.nativeArchivePages(broken()); app.nativeReviewedPages(approvedList([], null)); }
+    };
+    answer();
+    await app.nativeArchiveRefresh();
+    assert.equal(scanning(app), true, "a fault may pass, so it is tried again");
+    let turns = 1;
+    for (; scanning(app) && turns < 40; turns++) { answer(); await app.nativeArchiveRefresh(true); }
+    assert.ok(turns >= 6 && turns < 10, `${turns} bounded turns`);
+    assert.deepEqual([app.archive().retry, app.archive().gaps.missing, app.archive().gaps.skipped], [false, true, []]);
+    app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+    app.nativeReviewedPages(approvedList([], null));
+    await app.nativeArchiveRefresh();
+    assert.deepEqual([scanning(app), app.archive().gaps.missing, app.archive().items.length], [false, false, 1]);
+    app.done();
+  });
+}
+
+test("a busy list holds the scan, however often it is retried", async () => {
+  for (const list of ["approved", "received"] as const) {
+    const app = await openChat();
+    const busy = Array.from({ length: 8 }, () => new Error("Chat history is busy. Try again."));
+    for (let turn = 0; turn < 8; turn++) {
+      app.nativeArchivePages(...(list === "received" ? busy : [index([], false)]));
+      app.nativeReviewedPages(...(list === "approved" ? busy : [approvedList([], null)]));
+      await app.nativeArchiveRefresh(turn > 0);
+      assert.equal(scanning(app), true, `${list}, turn ${turn}`);
+      assert.equal(!!app.archive().gaps?.missing, false);
+    }
+    app.done();
+  }
+});
+
+test("a burst of notices during a reread does not lose the record's next turn", async () => {
+  const app = await openChat();
+  for (let turn = 0; turn < 3; turn++) {
+    app.nativeArchivePages(index([id(1)], false), new Error("The saved message could not be opened."));
+    await app.nativeArchiveRefresh(turn > 0);
+  }
+  assert.equal(app.archive().retry, true);
+  const held = deferred();
+  app.nativeArchivePages(held.promise);
+  const reading = app.nativeArchiveRefresh(true);
+  await turn();
+  // Each targeted read ends before the next notice, so no rescan is asked for.
+  for (let n = 0; n < 65; n++) {
+    app.nativeHistory({ backend: "text-v2", scope: "received-live", item: null });
+    await app.receiveNotice({ server: 7, channel: "9", context, action: id(100 + n) });
+  }
+  held.resolve(body(id(1), 1));
+  await reading;
+  assert.equal(app.archive().retry, true, "the retired read leaves its request behind");
+  app.nativeArchivePages(body(id(1), 1));
+  await app.nativeArchiveRefresh(true);
+  assert.deepEqual([app.archive().items.length, app.archive().retry], [1, false]);
+  app.done();
+});
+
 test("a passed record appears once a later retry succeeds", async () => {
   const app = await openChat();
   for (let turn = 0; turn < 3; turn++) {

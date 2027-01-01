@@ -85,6 +85,7 @@ time. A time more than five minutes ahead of this device's clock counts as no
 claim to be recent. Such rows rank below the others, and among themselves by
 signed time, so a reader with a slow clock still gets the newest messages. Half
 of the window is shared equally between authors, each with their own newest rows.
+With more authors than places in that half, it goes to the newest of those rows.
 Until the scan ends, a newer row can still appear. When an edit, a deletion or a
 newer row leaves a place in the window without its text, the app reads that
 message by itself.
@@ -101,10 +102,11 @@ ahead, so it gets a place of its own:
 Places are provisional until the opening scan ends. After that they stay as they
 are while the conversation is selected, through rescans, a wider window and
 visits to the Inbox, files or wiki. Nothing stores them. Choosing a group in the
-server list, a channel switch, a lock or a removal forgets them, so such a row
-can sit elsewhere after that. The row still shows its signed time of day, with a
-small mark that says "This sender's clock looks wrong". The label of the mark
-also gives the full signed date, unless no calendar can show it. The user's own
+server list, a lock or a removal forgets them, so such a row
+can sit elsewhere after that. If this device's own clock is fast, such a row can
+stay below newer messages until the real time reaches its place. The row still
+shows its signed time of day, and the signed date beside it unless no calendar
+can show it. A small mark says "This sender's clock looks wrong". The user's own
 rows and all other rows keep the order of their signed times. Inbox entries are
 still ordered by signed time.
 
@@ -112,7 +114,8 @@ The scan remembers signers and signed times, never text, for the open
 conversation. A rescan reads only bodies that are new or belong in the window.
 Beside each index page it also reads up to eight rows of the window, newest
 first, so the messages that were on screen return first. A switch, lock or
-removal forgets the remembered times.
+removal forgets the remembered times. Chat V2 shows one group with one channel
+per vault so far, so choosing that group again is the only such switch.
 
 "Earlier messages" widens the window by 64 and reads only those bodies, along
 with the next page of own history. Approved posts that were already read are
@@ -122,9 +125,12 @@ between two scan pages. If own history has nothing older, the press waits until
 the scan ends and is dropped if there is nothing more to show. The wider window
 survives a rescan of the same conversation. A page that fails three times for a
 reason other than contention is passed, and its records are read again after
-the scan, up to four times each. If some still cannot be read, a line under the
-chat says "Some received messages could not be loaded." and offers a refresh.
-Deleted and hidden messages are not counted.
+the scan, up to three times each. Pages of approved posts follow the same rule,
+which starts to count once the archive pages are done. If one of the two lists
+itself cannot be read six times in a row, the scan gives up the rest of that
+list. If anything is still missing then, a line under the chat says "Some
+received messages could not be loaded." and offers a refresh. Contention never
+counts, and deleted and hidden messages are not missing.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader
@@ -332,7 +338,8 @@ hint. On a joined row the pinned founder can be hinted for its own outbox.
 This opens no archive access to it. A founder keeps a hint that arrives
 during that holder's sweep and rechecks the holder after five seconds,
 without the longer quiet delay. A loss without a name buys each holder one
-early sweep in the same way, but does not restart its quiet delay.
+early sweep in the same way, but does not restart its quiet delay. An early
+sweep that gets no answer counts as that sweep.
 If a live-gossip loss hint selects an own-outbox inventory whose
 request times out, the worker can prioritize that same outbox once
 after an ordinary discovery turn and the usual request backoff. An

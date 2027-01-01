@@ -56,6 +56,12 @@ pub const WORKSPACE_STUDIO_PAGE_KIND: u8 = 36;
 pub const WORKSPACE_STUDIO_REQUEST_MAX_BYTES: usize = 3 * 1024;
 pub const WORKSPACE_STUDIO_RESPONSE_MAX_BYTES: usize = 512 * 1024 + 256;
 
+/// Ephemeral call control on a connected native row. Allow one maximum
+/// Voice V2 envelope plus the request kind. Media never travels on this lane.
+pub const CHAT_V2_CALL_KIND: u8 = 37;
+pub const CHAT_V2_CALL_REQUEST_MAX_BYTES: usize = 1 + 48 * 1024;
+pub const CHAT_V2_CALL_RESPONSE_MAX_BYTES: usize = 48 * 1024;
+
 /// A stable peer identifier. In production this is derived from a libp2p public
 /// key; here it is an opaque 32-byte value so tests need no real keys.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]

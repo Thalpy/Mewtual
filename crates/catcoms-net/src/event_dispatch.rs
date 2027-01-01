@@ -179,6 +179,23 @@ impl Budget {
             },
         )
     }
+    /// Call control has one incoming request per mesh in its own pool. A held
+    /// call cannot spend the credits chat, history or governing requests need.
+    pub(super) fn native_call() -> Arc<Self> {
+        static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
+        Self::shared_pool(
+            &POOL,
+            Limits {
+                driver_bytes: 256 * 1024,
+                process_bytes: 2 * 1024 * 1024,
+                driver_records: 4,
+                process_records: 32,
+                driver_requests: 1,
+                process_requests: 8,
+                response_max: catcoms_rt::CHAT_V2_CALL_RESPONSE_MAX_BYTES,
+            },
+        )
+    }
     pub(super) fn native_discovery() -> Arc<Self> {
         static POOL: OnceLock<Arc<Pool>> = OnceLock::new();
         Self::shared_pool(
@@ -640,6 +657,34 @@ mod tests {
         assert!(ordinary
             .retain(CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES)
             .is_ok());
+    }
+
+    #[test]
+    fn native_call_limits_request_and_response_independently_of_ordinary_delivery() {
+        use catcoms_rt::{CHAT_V2_CALL_KIND, CHAT_V2_CALL_RESPONSE_MAX_BYTES};
+        let ordinary = budget(&Arc::new(Pool::default()));
+        let call = Budget::native_call();
+        let peer = PeerId::from_u64(59);
+        let _request = call
+            .charge_request(191, peer, Some(CHAT_V2_CALL_KIND))
+            .unwrap();
+        // The slot belongs to the mesh, so another peer cannot take it either.
+        for other in [peer, PeerId::from_u64(60)] {
+            assert!(call
+                .charge_request(191, other, Some(CHAT_V2_CALL_KIND))
+                .is_none());
+        }
+        assert!(matches!(
+            call.clone().retain(CHAT_V2_CALL_RESPONSE_MAX_BYTES + 1),
+            Err(TransportError::NoResponse)
+        ));
+        let _response = call.retain(CHAT_V2_CALL_RESPONSE_MAX_BYTES).unwrap();
+        let _first = ordinary
+            .charge_request(256, peer, Some(CHAT_V2_DEPENDENCY_KIND))
+            .unwrap();
+        let _second = ordinary
+            .charge_request(256, peer, Some(CHAT_V2_DEPENDENCY_KIND))
+            .unwrap();
     }
 
     #[test]

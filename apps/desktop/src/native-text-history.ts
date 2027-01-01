@@ -518,49 +518,71 @@ export function readNativeArchivedActions(
 }
 
 type NativeArchiveRead = { covered: string[]; failed: string[]; incomplete: boolean; blocked: boolean };
+/** One turn of a paged list. `"failed"` means that the list itself could not be
+ * read for a reason other than contention, so nobody knows its next page. */
+type NativeArchiveTurn = NativeArchiveRead | "failed" | null;
 export type NativeArchiveGaps = {
   /** Consecutive failed reads of the page at the current cursor. */
   stalls: number;
+  /** The same for the list of approved posts, which has its own cursor. */
+  reviewStalls?: number;
   /** Records left behind, oldest failure first, with their later rereads. */
   skipped: { action: string; tries: number }[];
   /** At least one record is no longer retried in this scan. */
   missing: boolean;
 };
 export const NATIVE_ARCHIVE_REREADS = 8;
+/** Failed turns before a page is passed, and failed rereads before a record is
+ * given up. The chat pane makes this many tries before its long pause. */
+const ARCHIVE_TRIES = 3;
+/** Failed turns before a list is given up. Nothing behind it can be read then, so
+ * it gets a second round of tries after the pause of the chat pane. */
+const ARCHIVE_LIST_TRIES = 2 * ARCHIVE_TRIES;
+
+/** Count one turn of a list. `hold` keeps its cursor, `passed` names the records
+ * to leave behind, and `ended` gives up the rest of the list. */
+function archiveStall(stalls: number, turn: NativeArchiveTurn) {
+  const passed: string[] = [];
+  if (!turn || (turn !== "failed" && turn.blocked)) return { stalls, hold: !!turn, ended: false, passed };
+  if (turn !== "failed" && !turn.incomplete) return { stalls: 0, hold: false, ended: false, passed };
+  const next = stalls + 1, hold = next < (turn === "failed" ? ARCHIVE_LIST_TRIES : ARCHIVE_TRIES);
+  if (hold) return { stalls: next, hold, ended: false, passed };
+  return { stalls: 0, hold, ended: turn === "failed", passed: turn === "failed" ? passed : turn.failed };
+}
 
 /** Decide whether an unreadable record still holds its page. A transient failure
  * deserves the exact cursor, but one permanently unreadable record must not hide
- * all history behind it. Busy says nothing about a record, so it always holds. */
+ * all history behind it. Busy says nothing about a record, so it always holds.
+ * The list of approved posts follows the same rule beside the archive. Without
+ * it, one bad entry there would keep the opening scan running for ever. */
 export function nativeArchiveGaps(
   prior: NativeArchiveGaps | undefined,
-  page: NativeArchiveRead | null,
+  page: NativeArchiveTurn,
   reread: NativeArchiveRead | null,
-): NativeArchiveGaps & { hold: boolean } {
-  let { stalls, skipped, missing } = prior ?? { stalls: 0, skipped: [], missing: false };
-  let hold = false;
-  if (page?.blocked) hold = true;
-  else if (page?.incomplete) {
-    hold = ++stalls < 3;
-    if (!hold) {
-      stalls = 0;
-      skipped = [...skipped, ...page.failed.map(action => ({ action, tries: 0 }))];
-      // Keep the reread list as small as the default message window.
-      if (skipped.length > NATIVE_RECEIVED_WINDOW) {
-        skipped = skipped.slice(0, NATIVE_RECEIVED_WINDOW);
-        missing = true;
-      }
-    }
-  } else if (page) stalls = 0;
+  reviewed: NativeArchiveTurn = null,
+): { gaps: NativeArchiveGaps; hold: boolean; ended: boolean; holdReview: boolean; reviewEnded: boolean } {
+  let { skipped, missing } = prior ?? { skipped: [], missing: false };
+  const main = archiveStall(prior?.stalls ?? 0, page), review = archiveStall(prior?.reviewStalls ?? 0, reviewed);
+  missing ||= main.ended || review.ended;
+  const passed = new Set([...main.passed, ...review.passed]);
+  for (const { action } of skipped) passed.delete(action);
+  skipped = [...skipped, ...[...passed].map(action => ({ action, tries: 0 }))];
+  // Keep the reread list as small as the default message window.
+  if (skipped.length > NATIVE_RECEIVED_WINDOW) {
+    skipped = skipped.slice(0, NATIVE_RECEIVED_WINDOW);
+    missing = true;
+  }
   if (reread) {
     const failed = new Set(reread.failed), covered = new Set(reread.covered);
     const tried = skipped.slice(0, NATIVE_ARCHIVE_REREADS)
       .filter(row => !covered.has(row.action))
       .map(row => failed.has(row.action) ? { ...row, tries: row.tries + 1 } : row);
-    const again = tried.filter(row => row.tries < 4);
+    const again = tried.filter(row => row.tries < ARCHIVE_TRIES);
     missing ||= again.length < tried.length;
     skipped = [...skipped.slice(NATIVE_ARCHIVE_REREADS), ...again];
   }
-  return { stalls, skipped, missing, hold };
+  return { gaps: { stalls: main.stalls, reviewStalls: review.stalls, skipped, missing },
+    hold: main.hold, ended: main.ended, holdReview: review.hold, reviewEnded: review.ended };
 }
 
 async function readNativeArchiveBodies(
@@ -626,7 +648,9 @@ const claimOf = (row: NativeReceived): ReceivedClaim =>
  *   signed time: for a reader whose own clock is slow they are the recent ones.
  * - Half of the window is shared out equally between the authors, and each fills
  *   their share with their own newest rows. A slow or wild clock, at either end,
- *   therefore cannot hide everything an author wrote.
+ *   therefore cannot hide everything an author wrote. With more authors than
+ *   places in that half, it goes to the newest rows among the authors' own newest
+ *   ones, so people who left long ago cannot push out the current conversation.
  *
  * An author who posts many rows with honest times can still fill the other half.
  * Equal times go by ActionId, so that every scan makes the same choice. This
@@ -634,19 +658,22 @@ const claimOf = (row: NativeReceived): ReceivedClaim =>
 function rankReceived(claims: Iterable<readonly [string, ReceivedClaim]>, limit: number, now: number): string[] {
   type Ranked = { action: string; ms: number; shared: boolean; ahead: boolean };
   const newestFirst = (a: Ranked, b: Ranked) => b.ms - a.ms || (a.action < b.action ? 1 : -1);
+  const byTime = (a: Ranked, b: Ranked) => Number(a.ahead) - Number(b.ahead) || newestFirst(a, b);
   const authors = new Map<string | null, Ranked[]>();
   for (const [action, { signer, ms }] of claims) {
     const row = { action, ms, shared: false, ahead: ms > now + NATIVE_CLOCK_GRACE_MS };
     const own = authors.get(signer);
     if (own) own.push(row); else authors.set(signer, [row]);
   }
-  const share = Math.max(1, Math.floor(limit / 2 / authors.size));
+  const half = Math.floor(limit / 2), share = Math.max(1, Math.floor(half / authors.size));
+  const shares: Ranked[] = [];
   for (const [signer, own] of authors) {
     // Rows without a signed time have no known author to share with.
-    if (signer !== null) for (const row of own.sort(newestFirst).slice(0, share)) row.shared = true;
+    if (signer !== null) shares.push(...own.sort(newestFirst).slice(0, share));
   }
+  for (const row of shares.sort(byTime).slice(0, half)) row.shared = true;
   return [...authors.values()].flat()
-    .sort((a, b) => Number(b.shared) - Number(a.shared) || Number(a.ahead) - Number(b.ahead) || newestFirst(a, b))
+    .sort((a, b) => Number(b.shared) - Number(a.shared) || byTime(a, b))
     .map(row => row.action);
 }
 
@@ -782,7 +809,12 @@ export function mergeNativeArchive<T extends { items: NativeReceived[]; reviewed
   const replaced = new Set([...retired, ...rows.map(row => row.action)]);
   const items = [...archive.items.filter(row => !replaced.has(row.action)), ...rows].filter(row => kept.has(row.action));
   const loaded = new Set(items.map(row => row.action));
-  const wanted = window.filter(action => !loaded.has(action)), fill = wanted.length > 0;
+  // Read the missing rows newest first. The shares come first in the ranking, and
+  // one of them can be much older than the rows that the reader looks at.
+  const msOf = (action: string) => known.get(action)!.ms;
+  const ahead = (action: string) => Number(msOf(action) > now + NATIVE_CLOCK_GRACE_MS);
+  const wanted = window.filter(action => !loaded.has(action)).sort((a, b) => ahead(a) - ahead(b) || msOf(b) - msOf(a));
+  const fill = wanted.length > 0;
   const reviewed = archive.reviewed?.some(row => replaced.has(row.action))
     ? archive.reviewed.filter(row => !replaced.has(row.action)) : archive.reviewed;
   const truncated = !!archive.truncated || ranked.length > limit;

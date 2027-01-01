@@ -843,8 +843,10 @@ fn a_same_token_retry_with_changed_data_is_a_conflict_in_every_custody_state() {
 /// its mount lives, so that send must be told the truth instead of waiting.
 #[test]
 fn a_full_context_table_is_unavailable_and_a_short_account_is_busy() {
+    use crate::store::critical_namespaces::archive_bootstrap::founder::FounderAccess;
     use crate::store::persistence::v2_member_outbox::{
-        MemberOutboxContextId, MEMBER_OUTBOX_LOOKUP_FEE,
+        MemberHistoryRead, MemberOutboxContextId, MEMBER_OUTBOX_HISTORY_FEE,
+        MEMBER_OUTBOX_LOOKUP_FEE,
     };
     let mut f = saving(0x7fbc8);
     let live = session();
@@ -856,6 +858,19 @@ fn a_full_context_table_is_unavailable_and_a_short_account_is_busy() {
         .member_outbox_mount()
         .unwrap();
     let dispatches = member_sign_dispatches_for_test();
+    // Reading this member's own messages needs the same table entry.
+    let read = |f: &mut SaveFixture, read| {
+        f.host
+            .prepare_member_history_with_access(
+                &f.layout,
+                read,
+                &live.cancellation,
+                &mut f.rng,
+                FounderAccess::Library,
+            )
+            .map(|_| ())
+    };
+    let latest = || MemberHistoryRead::Latest { maximum: 1 };
 
     // Leave exactly enough for the lookup, so that only the table entry is unpaid.
     let pool = mount.pool_for_test();
@@ -866,6 +881,9 @@ fn a_full_context_table_is_unavailable_and_a_short_account_is_busy() {
         Err(V2MemberSaveRefusal::Busy)
     );
     drop(held);
+    let held = pool.try_reserve(free - MEMBER_OUTBOX_HISTORY_FEE).unwrap();
+    assert_eq!(read(&mut f, latest()), Err(V2MemberSaveRefusal::Busy));
+    drop(held);
 
     let full = (1..=u8::MAX)
         .find_map(|n| mount.cell(MemberOutboxContextId::from_bytes([n; 32])).err())
@@ -873,6 +891,10 @@ fn a_full_context_table_is_unavailable_and_a_short_account_is_busy() {
     assert!(full.refusal().is_none(), "the table is full, not unpaid");
     assert_eq!(
         f.prepare([0xf3; 32], &body, &live),
+        Err(V2MemberSaveRefusal::Unavailable)
+    );
+    assert_eq!(
+        read(&mut f, latest()),
         Err(V2MemberSaveRefusal::Unavailable)
     );
     assert_eq!(member_sign_dispatches_for_test(), dispatches);

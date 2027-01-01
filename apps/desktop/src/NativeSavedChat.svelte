@@ -19,11 +19,17 @@
     provisional: { g: "?", cls: "d-part", tip: "Received on this device. Verification is provisional." },
     proven: { g: "✓", cls: "d-ok", tip: "Received and verified on this device." },
   } as const;
-  /** The row itself shows only hours and minutes, which would hide a wrong date. */
+  // The wire allows times that no calendar can show.
+  const LAST_DATE_MS = 8640000000000000;
+  /** An ordinary row shows only hours and minutes, which would hide a wrong date.
+   * Not every reader can reach the title of the mark, so the date is beside it. */
+  function claimedDate(stamp: string | undefined) {
+    const ms = Number(stamp);
+    return ms <= LAST_DATE_MS ? new Date(ms).toLocaleDateString(undefined, { dateStyle: "medium" }) : null;
+  }
   function clockNote(stamp: string | undefined) {
     const note = "This sender's clock looks wrong", ms = Number(stamp);
-    // The wire allows times that no calendar can show.
-    if (!(ms <= 8640000000000000)) return note;
+    if (!(ms <= LAST_DATE_MS)) return note;
     return `${note}. It says ${new Date(ms).toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })}.`;
   }
   let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true, changing = [], order = new NativeTimelineOrder() }: {
@@ -197,7 +203,9 @@
   const archiveStart = $derived(!archive?.after);
   const archiveLimit = $derived(archive?.limit);
   $effect(() => { void archiveStart; void archiveLimit; archiveBudget = archivePageLimit; });
-  const archiveKey = $derived(`archive:${archive?.after}/${archive?.reviewedAfter}/${archive?.wanted?.[0]}`);
+  // The number of skipped records is part of the key, so rereads that succeed do
+  // not use up the tries. A read that fails or is busy keeps its back-off.
+  const archiveKey = $derived(`archive:${archive?.after}/${archive?.reviewedAfter}/${archive?.wanted?.[0]}/${archive?.gaps?.skipped.length ?? 0}`);
   // Older rows are on their way. This stays true between the pages of a scan and
   // through its short retries, so the top line does not flicker. It gives way to
   // the button when the scan stops trying, so the reader can ask again.
@@ -660,8 +668,8 @@
         <div class="m-body">
           {#if frame?.bubble && layers}{@render layers(profile)}{/if}
           <span class="author"><strong title={signer}>{#if displayAuthor}{@render displayAuthor(profile,name)}{:else}{name}{/if}</strong>
-            {#if stamp && Number(stamp) <= 8640000000000000}<span class="time">{formatTime(Number(stamp))}</span>{/if}
-            {#if row.misdated}{@const note = clockNote(stamp)}<span class="clock-mark" role="img" aria-label={note} title={note}>◷</span>{/if}
+            {#if stamp && Number(stamp) <= LAST_DATE_MS}<span class="time">{formatTime(Number(stamp))}</span>{/if}
+            {#if row.misdated}{@const note = clockNote(stamp)}{@const date = claimedDate(stamp)}{#if date}<span class="time">{date}</span>{/if}<span class="clock-mark" role="img" aria-label={note} title={note}>◷</span>{/if}
             {#if mark}<span class={"dtick " + mark.cls} role="img" aria-label={mark.tip} title={mark.tip}>{mark.g}</span>{/if}
           </span>
           {#if quote !== null}<span class="reply-quote">↰ {quote ? nativeMessagePreview(quote, 80) : "Empty message"}</span>{/if}

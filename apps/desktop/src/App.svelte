@@ -8531,8 +8531,8 @@
       // Approved posts have no index of their own. Only another pass over their
       // list can bring back one that the narrower window had dropped.
       ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
-      // Only the index can name a record that an earlier scan gave up on.
-      ...(page.gaps?.missing ? { after: null, more: true, gaps: undefined } : {}) }, []);
+      // Only the two lists can name a record that an earlier scan gave up on.
+      ...(page.gaps?.missing ? { after: null, more: true, reviewedAfter: null, gaps: undefined } : {}) }, []);
   }
 
   function loadRequestedNativeArchive() {
@@ -8565,6 +8565,9 @@
     // reader's window size and the signed times.
     const previous = { server, channel, context, items: base?.items ?? [], after: base?.after ?? null, more: base?.more ?? false,
       atCapacity: base?.atCapacity, capacityRetryAt: nativeArchive?.capacityRetryAt, unsettled: unsettledActions.size > 0,
+      // A burst of notices can retire this read before it ends. Skipped records
+      // must still have their turn then, and only this flag asks for it.
+      retry: base?.retry,
       truncated: base?.truncated, limit: same?.limit, gaps: base?.gaps,
       known: same?.known ?? new Map(), wanted: base?.wanted ?? [], fill: base?.fill ?? false,
       reviewed: base?.reviewed ?? [], reviewedAfter: base ? base.reviewedAfter : null, reviewedCut: base?.reviewedCut };
@@ -8608,11 +8611,19 @@
         return !!visible?.known.has(action) && !visible.wanted.includes(action) && !unsettledActions.has(action);
       };
       const paging = !base || previous.more;
-      const page = paging ? await readNativeReceivedArchive(invokePage, target, current, previous.after, publish, skip) : null;
+      let page: Awaited<ReturnType<typeof readNativeReceivedArchive>> = null, listFailed = false;
+      if (paging) {
+        try { page = await readNativeReceivedArchive(invokePage, target, current, previous.after, publish, skip); }
+        catch (failure) {
+          // Contention says nothing about the list. It holds the scan below.
+          if (isNativeHistoryBusy(failure)) throw failure;
+          listFailed = true;
+        }
+      }
       // Read the wanted rows that no page brought in, such as the next ones after
       // a deletion or a wider window. A rescan knows them from the start, so they
       // come in newest first beside its pages instead of in the order of the index.
-      const wanted = page && (page.blocked || page.incomplete) ? []
+      const wanted = listFailed || (page && (page.blocked || page.incomplete)) ? []
         : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
       const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish) : null;
       const read = page ?? filled;
@@ -8621,7 +8632,7 @@
       const reread = left.length ? await readNativeArchivedActions(invokePage, target, left, current, publish) : null;
       if (!current()) return;
       let reviewed: Awaited<ReturnType<typeof readNativeReviewedArchive>> = null;
-      let reviewFailed = false;
+      let reviewFailed = false, reviewBusy = false;
       let resetReviewed = false;
       if (previous.reviewedAfter !== undefined) {
         try {
@@ -8630,9 +8641,15 @@
             resetReviewed = true;
             reviewed = await readNativeReviewedArchive(invokePage, target, current, null);
           }
-        } catch { reviewFailed = true; }
+        } catch (failure) { reviewFailed = true; reviewBusy = isNativeHistoryBusy(failure); }
       }
       if (!current()) return;
+      // Archive pages can follow each other quickly, so a brief fault would use up
+      // the tries of the approved list. They count only once the archive is done.
+      const reviewUnread = reviewFailed || reviewed?.status === "stale";
+      const reviewTurn = previous.reviewedAfter === undefined ? null
+        : reviewBusy || (paging && (reviewUnread || reviewed?.incomplete)) ? { covered: [], failed: [], incomplete: false, blocked: true }
+        : reviewUnread ? "failed" : reviewed;
       const ordinaryCovered = new Set([page, filled, reread].flatMap(part => part?.covered ?? []));
       const reviewedCovered = new Set(reviewed?.covered ?? []);
       const covered = new Set([...ordinaryCovered, ...reviewedCovered].filter(action => !changed.has(action)));
@@ -8643,16 +8660,16 @@
       if (nativeReceivedScope?.server === server && nativeReceivedScope.channel === channel && nativeReceivedScope.context === context) {
         nativeReceived = nativeReceived.filter(item => !covered.has(item.action));
       }
-      const { hold: retryPage, ...gaps } = nativeArchiveGaps(previous.gaps, read, reread);
-      const more = page ? retryPage || page.more : previous.more;
-      const retryReview = !!(reviewFailed || reviewed?.blocked || reviewed?.incomplete || reviewed?.status === "stale");
+      const { gaps, hold: retryPage, ended, holdReview: retryReview, reviewEnded } =
+        nativeArchiveGaps(previous.gaps, listFailed ? "failed" : read, reread, reviewTurn);
+      const more = listFailed ? !ended : page ? retryPage || page.more : previous.more;
       const note = read?.blocked ? "Saved received messages could not be loaded. Try again."
         : retryPage || gaps.skipped.length || gaps.missing ? "Some saved received messages could not be loaded."
         : reviewFailed || reviewed?.blocked || reviewed?.incomplete ? "Some approved posts could not be loaded."
         : page && !page.available ? "This group has no received-message archive available."
         : null;
       const reviewedBase = resetReviewed || reviewed?.status === "unavailable" ? [] : previous.reviewed;
-      const reviewedAfter = reviewed?.status === "unavailable" ? undefined
+      const reviewedAfter = reviewEnded || reviewed?.status === "unavailable" ? undefined
         : reviewed?.status === "current" && !retryReview ? reviewed.next ?? undefined
         : resetReviewed ? null : previous.reviewedAfter;
       // Checked bodies, notices and evicted live rows already updated this

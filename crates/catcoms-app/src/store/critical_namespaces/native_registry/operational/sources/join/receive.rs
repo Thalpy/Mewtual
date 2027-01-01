@@ -963,10 +963,9 @@ impl<R: CryptoRngCore> NativeTextJoinedSelectionPreparation<R> {
         caller: &RequestCancellation,
     ) -> Result<bool, V2MemberSaveRefusal> {
         self.with_member_receiver(selection, caller, |source| {
-            source
-                .store
-                .has_mounted_shared_history()
-                .map_err(|_| V2MemberSaveRefusal::Unavailable)
+            source.store.has_mounted_shared_history().map_err(|error| {
+                V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Unavailable)
+            })
         })
     }
 
@@ -1552,7 +1551,7 @@ impl<R: CryptoRngCore> ReceiverSource<'_, R> {
         let mount = self
             .store
             .member_outbox_mount()
-            .map_err(|_| Refusal::Unavailable)?;
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?;
         let key = member_outbox_key(self.store).map_err(|_| Refusal::Unavailable)?;
         let context = self
             .registration

@@ -311,6 +311,34 @@ test("a flood of honest times cannot take the other authors' share, and ties are
   assert.deepEqual(keepNewestReceived(crowd, 64, NOW), crowd.slice(0, 64));
 });
 
+test("many silent authors cannot push the current conversation out of the window", () => {
+  const signer = (n: number) => n.toString(16).padStart(64, "c");
+  // Sixty people wrote once, a year ago. Two others talk now.
+  const silent = range(60, n => n).flatMap(n => posts(n, signer(n), [NOW - 31_536_000_000 - n]));
+  const talk = [...posts(1_000, honest, range(20, n => NOW - 2 * n)), ...posts(2_000, other, range(20, n => NOW - 2 * n - 1))];
+  const kept = keepNewestReceived([...silent, ...talk], 64, NOW);
+  assert.equal(kept.length, 64);
+  // Two of the 32 shared places are theirs. They win the unshared half by time.
+  const times = [...by(kept, honest), ...by(kept, other)].map(row => Number(row.presentation!.presented_ms)).sort((a, b) => b - a);
+  assert.deepEqual(times, range(34, n => NOW - n));
+  // With as many authors as shared places, everyone still has one.
+  const fewer = [...silent.slice(0, 30), ...talk];
+  const all = keepNewestReceived(fewer, 64, NOW);
+  assert.equal(new Set(all.map(row => row.presentation!.signer)).size, 32);
+});
+
+test("missing rows are read newest first, not in the order of the shares", () => {
+  const busy = posts(0, honest, range(60, n => NOW - n));
+  const silent = posts(1_000, other, range(3, n => NOW - 31_536_000_000 - n));
+  const ahead = posts(2_000, "c0".repeat(32), [NOW + 86_400_000]);
+  const rows = [...silent, ...ahead, ...busy];
+  const start = { items: [] as NativeReceived[], known: new Map() as NativeReceivedClaims, wanted: [] as string[], truncated: false };
+  const read = mergeNativeArchive(start, rows, [], NOW);
+  // A rescan starts from the remembered times alone.
+  const again = mergeNativeArchive({ ...start, known: read.known }, [], [], NOW);
+  assert.deepEqual(again.wanted, [...busy, ...silent, ...ahead].map(row => row.action));
+});
+
 test("merging one body at a time ends at the window that all of the signed times give", () => {
   const rows = [...posts(0, honest, range(150, n => NOW - (n * 7919) % 150)), ...posts(500, other, range(30, n => NOW - 86_400_000 - n)),
     ...posts(800, "c0".repeat(32), range(5, n => NOW + 86_400_000 + n))];

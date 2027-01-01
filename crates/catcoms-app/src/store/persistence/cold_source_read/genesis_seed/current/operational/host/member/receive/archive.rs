@@ -62,11 +62,9 @@ impl<'a> FounderHistory<'a> {
         &self,
         query: SharedHistoryActionQuery,
     ) -> Result<Option<SharedHistoryActionPage>, V2MemberSaveRefusal> {
-        if !self
-            .store
-            .has_mounted_shared_history()
-            .map_err(|_| V2MemberSaveRefusal::Busy)?
-        {
+        if !self.store.has_mounted_shared_history().map_err(|error| {
+            V2MemberSaveRefusal::from_store(&error, V2MemberSaveRefusal::Unavailable)
+        })? {
             return Ok(None);
         }
         self.store
@@ -121,7 +119,7 @@ impl<'a> FounderHistory<'a> {
         if !self
             .store
             .has_mounted_shared_history()
-            .map_err(|_| Refusal::Busy)?
+            .map_err(|error| Refusal::from_store(&error, Refusal::Unavailable))?
         {
             return Ok(None);
         }

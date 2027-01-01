@@ -149,7 +149,9 @@ pub use native_text_invite::{
     NativeTextInvitePacketData, NativeTextInviteRecovery, NativeTextSavedInvite,
     NativeTextSavedJoinResponse, MAX_NATIVE_TEXT_INVITE_PACKET_BYTES,
 };
-pub use native_text_roster::{NativeTextReviewRemoval, NativeTextRoster, NativeTextRosterMember};
+pub use native_text_roster::{
+    NativeTextReviewRemoval, NativeTextRoster, NativeTextRosterMember, NativeVoicePair,
+};
 pub use persistence::v2_member_transport::founder_history::workspace_files::{
     NativeWorkspaceSourceRead, NativeWorkspaceSourceTask,
 };

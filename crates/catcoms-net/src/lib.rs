@@ -87,7 +87,8 @@ use catcoms_rt::{
     Clock, ConnectionDirection, ConnectionFamily, ConnectionPath, ConnectionTransport,
     CryptoRngCore, DiscoveredPeer, MeshTransport, OsCryptoRng, PeerConnectionSnapshot, PeerId,
     ProtocolId, RendezvousRegistration, RequestCancellation, Responder, SharedRequestKeepalive,
-    SystemClock, Topic, TransportError, TransportEvent, CHAT_V2_DEPENDENCY_KIND,
+    SystemClock, Topic, TransportError, TransportEvent, CHAT_V2_CALL_KIND,
+    CHAT_V2_CALL_REQUEST_MAX_BYTES, CHAT_V2_CALL_RESPONSE_MAX_BYTES, CHAT_V2_DEPENDENCY_KIND,
     CHAT_V2_DEPENDENCY_REQUEST_MAX_BYTES, CHAT_V2_DEPENDENCY_RESPONSE_MAX_BYTES,
     CHAT_V2_DISCOVERY_KIND, CHAT_V2_DISCOVERY_REQUEST_MAX_BYTES,
     CHAT_V2_DISCOVERY_RESPONSE_MAX_BYTES, CHAT_V2_GOVERNING_KIND,
@@ -143,8 +144,8 @@ pub use native_chat_members::{
 };
 mod native_chat_member_dependencies;
 pub use native_chat_member_dependencies::{
-    NativeChatDiscovery, NativeChatDiscoveryExchange, NativeChatGoverningExchange,
-    NativeChatMemberDependencies, NativeChatMemberDependencyExchange,
+    NativeCallExchange, NativeChatDiscovery, NativeChatDiscoveryExchange,
+    NativeChatGoverningExchange, NativeChatMemberDependencies, NativeChatMemberDependencyExchange,
     NativeChatMemberDependencyIncoming, NativeChatMemberDependencyObservation,
     NativeChatMemberDependencyRequests, NativeChatMemberInventoryExchange,
     NativeWorkspaceFileExchange, NativeWorkspaceStudioExchange,
@@ -473,6 +474,10 @@ impl BytesCodec {
             Some(WORKSPACE_STUDIO_PAGE_KIND) => (
                 WORKSPACE_STUDIO_REQUEST_MAX_BYTES,
                 WORKSPACE_STUDIO_RESPONSE_MAX_BYTES,
+            ),
+            Some(CHAT_V2_CALL_KIND) => (
+                CHAT_V2_CALL_REQUEST_MAX_BYTES,
+                CHAT_V2_CALL_RESPONSE_MAX_BYTES,
             ),
             Some(CHAT_V2_JOIN_KIND) => (
                 CHAT_V2_JOIN_REQUEST_MAX_BYTES,
@@ -3742,6 +3747,7 @@ struct Actor {
     native_chat_governing: Option<Arc<native_chat_join::Slot>>,
     native_file_pages: Option<(Arc<native_chat_join::Slot>, Arc<event_dispatch::Budget>)>,
     native_studio_pages: Option<(Arc<native_chat_join::Slot>, Arc<event_dispatch::Budget>)>,
+    native_call_signals: Option<(Arc<native_chat_join::Slot>, Arc<event_dispatch::Budget>)>,
     native_chat_discovery: Option<(Arc<native_chat_join::Slot>, Arc<event_dispatch::Budget>)>,
     native_member_gossip: [Option<native_chat_members::Registration>; 2],
     delivery: event_dispatch::Dispatcher,
@@ -5655,6 +5661,11 @@ impl Actor {
                                 .as_ref()
                                 .map(|(slot, _)| slot.as_ref()),
                         ),
+                        Some(CHAT_V2_CALL_KIND) => Some(
+                            self.native_call_signals
+                                .as_ref()
+                                .map(|(slot, _)| slot.as_ref()),
+                        ),
                         Some(CHAT_V2_JOIN_KIND) => Some(self.native_chat_join.as_deref()),
                         Some(CHAT_V2_DEPENDENCY_KIND) => {
                             Some(self.native_chat_dependencies.as_deref())
@@ -5720,6 +5731,11 @@ impl Actor {
                             return;
                         };
                         budget
+                    } else if kind == Some(CHAT_V2_CALL_KIND) {
+                        let Some((_, budget)) = &self.native_call_signals else {
+                            return;
+                        };
+                        budget
                     } else if kind == Some(CHAT_V2_DISCOVERY_KIND) {
                         let Some((_, budget)) = &self.native_chat_discovery else {
                             return;
@@ -5754,6 +5770,7 @@ impl Actor {
                                 | CHAT_V2_DISCOVERY_KIND
                                 | WORKSPACE_FILE_PAGE_KIND
                                 | WORKSPACE_STUDIO_PAGE_KIND
+                                | CHAT_V2_CALL_KIND
                         )
                     ) {
                         responder.with_original_connection(ingress.clone())
@@ -6152,6 +6169,7 @@ pub struct MeshService {
     native_chat_governing: Option<NativeChatJoinIngress>,
     native_file_pages: Option<(NativeChatJoinIngress, Arc<Semaphore>)>,
     native_studio_pages: Option<(NativeChatJoinIngress, Arc<Semaphore>)>,
+    native_call_signals: Option<(NativeChatJoinIngress, Arc<Semaphore>)>,
     native_chat_discovery: Option<NativeChatJoinIngress>,
     native_chat_dependency_outbound: Option<Arc<Semaphore>>,
     native_chat_inventory_outbound: Option<Arc<Semaphore>>,
@@ -6461,6 +6479,15 @@ impl MeshService {
                 Arc::new(Semaphore::new(1)),
             )
         });
+        let call_slot = native
+            .as_ref()
+            .map(|_| Arc::new(native_chat_join::Slot::default()));
+        let native_call_signals = call_slot.as_ref().map(|slot| {
+            (
+                NativeChatJoinIngress(Arc::downgrade(slot)),
+                Arc::new(Semaphore::new(1)),
+            )
+        });
         let native_chat_discovery = discovery_slot
             .as_ref()
             .map(|slot| NativeChatJoinIngress(Arc::downgrade(slot)));
@@ -6518,6 +6545,8 @@ impl MeshService {
                 .map(|slot| (slot, event_dispatch::Budget::workspace_files())),
             native_studio_pages: studio_slot
                 .map(|slot| (slot, event_dispatch::Budget::workspace_studio())),
+            native_call_signals: call_slot
+                .map(|slot| (slot, event_dispatch::Budget::native_call())),
             native_chat_discovery: discovery_slot
                 .map(|slot| (slot, event_dispatch::Budget::native_discovery())),
             native_member_gossip: [None, None],
@@ -6600,6 +6629,7 @@ impl MeshService {
             native_chat_discovery,
             native_file_pages,
             native_studio_pages,
+            native_call_signals,
             native_chat_dependency_outbound,
             native_chat_inventory_outbound,
             native_chat_governing_outbound,
@@ -6648,6 +6678,10 @@ impl MeshService {
                 .map(|(slot, send)| (slot.clone(), Arc::downgrade(send)))?,
             studio_pages: self
                 .native_studio_pages
+                .as_ref()
+                .map(|(slot, send)| (slot.clone(), Arc::downgrade(send)))?,
+            call_signals: self
+                .native_call_signals
                 .as_ref()
                 .map(|(slot, send)| (slot.clone(), Arc::downgrade(send)))?,
             commands: self.cmd_tx.downgrade(),

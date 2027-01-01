@@ -327,13 +327,16 @@ wrong or dishonest clock can:
 Such a member cannot keep a message at the end of an open conversation: a row
 dated more than five minutes ahead keeps a fixed place, and newer messages go
 below it. Visits to the Inbox, files or wiki do not change that place. Choosing
-a group in the server list, a channel switch and a lock do forget it. Nor can
-such a member take the share of the 64 row window that is kept for the other
-authors, or change what is verified, delivered or allowed. The reader sees
-the signed time of day and a mark that the sender's clock looks wrong. The label
-of the mark gives the full signed date when it can be shown. The mark compares
-that time with the reader's own clock, so a reader whose clock is slow can see it
-on honest messages. It is no evidence of bad intent.
+a group in the server list and a lock do forget it. Nor can such a member take
+the share of the 64 row window that is kept for the other authors, or change
+what is verified, delivered or allowed. In a chat with more authors than places
+in the shared half, not every author has a share. The reader sees
+the signed time of day, the signed date when a calendar can show it, and a mark
+that the sender's clock looks wrong. The mark compares that time with the
+reader's own clock, so a reader whose clock is slow can see it on honest
+messages. It is no evidence of bad intent. For a reader whose clock is fast, the
+fixed place is ahead of the true time, so such a row can stay below newer
+messages until the real time reaches it.
 
 Staging a paid own-outbox reply can also read one bounded slice of the
 selected local ancestry. The first-admission path holds and rechecks its
