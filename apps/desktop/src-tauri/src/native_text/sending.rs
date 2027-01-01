@@ -893,6 +893,13 @@ async fn execute(state: &AppState, invocation: &Invocation) -> Result<Reply, Str
         // below. Without this wake it could wait for the publisher's own timer.
         // The publisher still queues for the row behind this send.
         invocation.member_work.publication_wake.notify_one();
+        #[cfg(test)]
+        {
+            let edge = state.native_text.send_receipt_edge.lock().unwrap().clone();
+            if let Some(edge) = edge {
+                edge.wait_once().await;
+            }
+        }
         // Read the exact saved receipt. The first try still has the turn that
         // saved it. A later try has given that turn up and queues for its own.
         let mut kept = Some(turn);

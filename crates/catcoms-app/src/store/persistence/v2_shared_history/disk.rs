@@ -73,13 +73,15 @@ pub(in crate::store::persistence) struct SelectedHistoryRecord {
     pub(in crate::store::persistence) manifest: PrivateChatPageId,
 }
 
-/// Who reads an already selected record. No reader finishes a pending write.
+/// Who reads an already selected record. The read itself never finishes a pending
+/// write. A local caller that owns the archive may have done so just before.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(in crate::store::persistence) enum SelectedRead {
     /// An answer for a peer, an audit or a review. Every refusal looks alike.
     Strict,
-    /// This device's own chat. It repeats a read that only met a busy archive,
-    /// so that case keeps its name. Everything else stays as strict.
+    /// This device's own use, for its chat and for its receiver, and never an
+    /// answer to a peer. Both repeat a read that only met a busy archive, so
+    /// that case keeps its name. Everything else stays as strict.
     Display,
     /// A private check of this dependency. It may also pass a pending write of
     /// another record.

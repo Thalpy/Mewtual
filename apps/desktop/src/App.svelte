@@ -8415,7 +8415,7 @@
         if (nativeReceivedReads.get(action) !== work) continue;
         nativeReceivedReads.delete(action);
         // Contention normally ends within these repeats. If it lasts, the slower
-        // rereads below take over, which also tell the reader that one is waited for.
+        // rereads of the scan take over, beside its next page or after its last one.
         const now = performance.now();
         work.busyUntil = busy ? work.busyUntil ?? now + NATIVE_RECEIVED_BUSY_MS : null;
         const repeat = work.busyUntil !== null && now < work.busyUntil;
@@ -8566,15 +8566,15 @@
       ...retryNativeArchiveGaps(page.gaps) }, []);
   }
 
-  /** Give what the scan gave up on another turn and keep every row on screen. The
+  /** Give what the scan gave up on another turn, and read the changes that wait for
+   * their save, whose notice may have been lost. Every row stays on screen and the
    * pane then asks for the reads. Returns false if only a new scan can help. */
   function retryNativeReceived(): boolean {
     const page = nativeArchive;
-    if (!page?.gaps?.missing || page.loading || page.server !== activeServerId
+    if (!page || page.loading || page.server !== activeServerId
       || page.channel !== cur?.active || page.context !== cur?.context) return false;
-    // The same button belongs to changes that wait for their save. The notice for
-    // one may have been lost, so read those by name too, unless some have no name.
-    if (unsettledActions.has("overflow")) return false;
+    // Nothing to read by name, or more changes wait than can be named.
+    if ((!page.gaps?.missing && !unsettledActions.size) || unsettledActions.has("overflow")) return false;
     nativeArchive = { ...page, ...retryNativeArchiveGaps(page.gaps, unsettledActions) };
     return true;
   }
@@ -8627,7 +8627,9 @@
         while (current()) {
           try { return await invoke<unknown>("get_message_page", args); }
           catch (failure) {
-            if (!isNativeHistoryBusy(failure) || retries-- === 0) throw failure;
+            // The whole turn shares these retries, so a later read can start
+            // with none left. It then gets its one try and holds its own list.
+            if (!isNativeHistoryBusy(failure) || retries-- <= 0) throw failure;
             await new Promise<void>(resolve => setTimeout(resolve, 100));
           }
         }
@@ -8667,14 +8669,18 @@
       // Read the wanted rows that no page brought in, such as the next ones after
       // a deletion or a wider window. A rescan knows them from the start, so they
       // come in newest first beside its pages instead of in the order of the index.
-      const wanted = listFailed || (page && (page.blocked || page.incomplete)) ? []
-        : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
-      const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish) : null;
+      const held = listFailed || (page && (page.blocked || page.incomplete));
+      const wanted = held ? [] : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
+      // Without an archive, known rows can only still be among the live messages.
+      const live = (page ? page.available : previous.available) === false;
+      // These belong to this window, so a live body goes there as well.
+      const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish, live) : null;
       const read = page ?? filled;
-      // The scan is over. Give the records it had to leave behind another turn.
-      const left = paging || filled ? [] : (previous.gaps?.skipped ?? []).slice(0, NATIVE_ARCHIVE_REREADS).map(row => row.action);
-      // Without an archive they can only still be among the live messages.
-      const live = previous.available === false;
+      // Give the records that were left behind another turn once the scan is over.
+      // One that had no such turn yet gets its first beside the next page. A notice
+      // may have taken it off the screen, and a long scan runs for minutes.
+      const left = held || filled ? [] : (previous.gaps?.skipped ?? []).filter(row => !paging || !row.tries)
+        .slice(0, NATIVE_ARCHIVE_REREADS).map(row => row.action);
       const publishLive = (action: string, item: NativeReceived | null) => {
         if (!current() || changed.has(action)) return;
         nativeReceivedReads.delete(action);
@@ -31541,7 +31547,7 @@
               mutate={submitNativeOwnChange}
               received={nativeReceivedScope !== null && nativeReceivedScope.server === activeServerId && nativeReceivedScope.channel === cur.active && nativeReceivedScope.context === cur.context ? nativeReceived : []}
               loading={nativeHistoryLoading} loaded={nativeHistoryLoaded} failure={nativeHistoryError} more={!!nativeCursor && nativeCursor.next!==nativeCursor.end}
-              {archive} readArchive={refreshNativeArchive} retryReceived={retryNativeReceived}
+              {archive} archiveOwed={nativeArchiveFirstPage && !nativeSelectedRemoved} readArchive={refreshNativeArchive} retryReceived={retryNativeReceived}
               text={draft} busy={busy || sending || nativeHistoryLoading || nativeOwnLoading || nativeQueueSeal!==null || nativeRetryGeneration!==null} send={()=>{void send(true);}} refresh={()=>refreshNativeHistory()} loadMore={()=>refreshNativeHistory(true)}
               replyTo={replyingTo || null} reply={(action)=>{replyingTo=action ?? "";}}
               change={(value)=>{draft=value;saveDraftFor(chanKey());}} />

@@ -809,7 +809,9 @@ fn collect_chat_notices(desktop: &Desktop) -> Arc<std::sync::Mutex<Vec<Value>>> 
 
 /// A confirmed copy tells the author's window to read its own message again.
 /// Without the mark the window would look for it among the received ones. Any of
-/// the receipt and archive lanes may have sent these, and the rule is one.
+/// the receipt and archive lanes may have sent these, and the rule is one. It
+/// holds while the message has no edit: an archive sweep recovers the author's
+/// own edit like any other change and announces that without the mark.
 fn assert_own_notices(seen: &std::sync::Mutex<Vec<Value>>, create: ActionId) {
     let seen = seen.lock().unwrap();
     let id = id_hex(create);
@@ -965,6 +967,7 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
         busy_open.attempts.load(Ordering::SeqCst) >= 2,
         "the busy opener replayed that reply"
     );
+    assert_own_notices(&author_notices, post);
     founder.close().await;
     let edit = author
         .save(
@@ -974,7 +977,6 @@ async fn silent_holders_confirm_the_exact_outbox_revision_without_posting_replie
         )
         .await;
     await_silent_copies(&author, post, edit, &holders[1..]).await;
-    assert_own_notices(&author_notices, post);
     reader.close().await;
     author.close().await;
 }

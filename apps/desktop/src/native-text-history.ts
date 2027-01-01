@@ -614,11 +614,11 @@ export function foundNativeReceived(gaps: NativeArchiveGaps | undefined, action:
  * holds more than could be remembered, starts over: a full one has 256 pages.
  * `waiting` names records that wait for their save and get a read as well. */
 export function retryNativeArchiveGaps(gaps: NativeArchiveGaps | undefined, waiting: Iterable<string> = []) {
-  if (!gaps?.missing) return {};
-  const skipped = leaveBehind({ stalls: 0, skipped: gaps.skipped, missing: false }, [...gaps.lost ?? [], ...waiting]);
-  return { gaps: skipped, retry: true,
-    ...(gaps.relist ? { after: null, more: true } : {}),
-    ...(gaps.relistReviewed ? { reviewedAfter: null } : {}) };
+  const names = [...gaps?.lost ?? [], ...waiting];
+  if (!gaps?.missing && !names.length) return {};
+  return { gaps: leaveBehind({ stalls: 0, skipped: gaps?.skipped ?? [], missing: false }, names), retry: true,
+    ...(gaps?.relist ? { after: null, more: true } : {}),
+    ...(gaps?.relistReviewed ? { reviewedAfter: null } : {}) };
 }
 
 /** Decide whether an unreadable record still holds its page. A transient failure
@@ -645,11 +645,13 @@ export function nativeArchiveGaps(
   if (review.ended) gaps = { ...gaps, missing: true, relistReviewed: true };
   if (reread) {
     for (const action of [...reread.covered, ...reread.waiting ?? []]) gaps = foundNativeReceived(gaps, action) ?? gaps;
-    const failed = new Set(reviewMoved ? [] : reread.failed);
-    const tried = gaps.skipped.slice(0, NATIVE_ARCHIVE_REREADS)
-      .map(row => failed.has(row.action) ? { ...row, tries: row.tries + 1 } : row);
+    // The records that were read and failed go to the end of the queue, wherever
+    // they stood in it. Those that contention kept from being read stay in front.
+    const failed = new Set(reread.failed);
+    const tried = gaps.skipped.filter(row => failed.has(row.action))
+      .map(row => reviewMoved ? row : { ...row, tries: row.tries + 1 });
     const again = tried.filter(row => row.tries < ARCHIVE_TRIES);
-    gaps = { ...gaps, skipped: [...gaps.skipped.slice(NATIVE_ARCHIVE_REREADS), ...again] };
+    gaps = { ...gaps, skipped: [...gaps.skipped.filter(row => !failed.has(row.action)), ...again] };
     const given = tried.filter(row => row.tries >= ARCHIVE_TRIES).map(row => row.action);
     if (given.length) {
       const lost = [...new Set([...gaps.lost ?? [], ...given])], full = lost.length > NATIVE_RECEIVED_WINDOW;

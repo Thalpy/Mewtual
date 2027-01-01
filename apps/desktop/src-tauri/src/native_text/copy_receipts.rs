@@ -391,6 +391,26 @@ impl Copies {
         })
     }
 
+    /// Give a probe back that asked nobody, because this device was too busy to
+    /// send its request. An archive lane comes back to the same entry within the
+    /// second. Without its turn it would take the entry as covered by the outbox
+    /// and only ask for the copy in a later sweep. A turn that somebody took
+    /// since then stays theirs.
+    pub(crate) fn give_back(&self, probe: Probe) {
+        let Ok(mut slot) = self.0.lock() else { return };
+        let Some(window) = slot.as_mut() else { return };
+        if let Some(attempt) = window.attempts.iter_mut().find(|attempt| {
+            attempt.holder == probe.holder
+                && attempt.revision == probe.revision
+                && attempt.due == probe.started.saturating_add(PEER_RETRY_MS)
+        }) {
+            attempt.due = probe.started;
+            if window.next == probe.started.saturating_add(NEXT_PROBE_MS) {
+                window.next = probe.started;
+            }
+        }
+    }
+
     /// The caller has opened an exact original from the same live archive
     /// page and connection. A different signature, holder or revision cannot
     /// credit the target. Disconnect after verification preserves the observation.
@@ -896,6 +916,39 @@ mod tests {
         assert_eq!(budget.available_permits(), WINDOW_BYTES as usize);
         other.observe(1, revision, revision, b"other row");
         assert!(other.wanted(1, revision, [1; 32]));
+    }
+
+    #[test]
+    fn a_probe_that_asked_nobody_is_given_back_and_a_sent_one_still_waits() {
+        let copies = Copies::default();
+        let (first, second) = (ActionId::from_bytes([1; 32]), ActionId::from_bytes([2; 32]));
+        let (holder, other) = ([3; 32], [4; 32]);
+        for (id, bytes) in [(first, b"first".as_slice()), (second, b"second")] {
+            assert!(copies.observe(1, id, id, bytes).is_empty());
+        }
+        let unsent = copies.probe(1, first, holder, 10).unwrap();
+        assert!(copies.probe(1, first, holder, 510).is_none());
+        copies.give_back(unsent);
+        // The same entry has its turn again after the short local retry.
+        let sent = copies.probe(1, first, holder, 510).unwrap();
+        assert!(copies
+            .probe(1, first, holder, 509 + PEER_RETRY_MS)
+            .is_none());
+        // A late return of the old probe changes nothing for the new one, for
+        // another holder's turn or for the slot that all holders share.
+        copies.give_back(unsent);
+        assert!(copies
+            .probe(1, first, holder, 509 + PEER_RETRY_MS)
+            .is_none());
+        let next = 510 + NEXT_PROBE_MS;
+        assert!(copies.probe(1, second, other, next).is_some());
+        copies.give_back(sent);
+        assert!(copies
+            .probe(1, first, holder, next + NEXT_PROBE_MS - 1)
+            .is_none());
+        assert!(copies
+            .probe(1, first, holder, next + NEXT_PROBE_MS)
+            .is_some());
     }
 
     #[test]

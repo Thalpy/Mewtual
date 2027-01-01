@@ -208,16 +208,18 @@ async fn native_text_saved_send_wakes_its_publisher_without_a_receipt() {
     // for one. That send answers normally, so try another.
     for ordinal in 0..10_u8 {
         let args = native_send_args(&found, 80 + ordinal, "Saved before its receipt was read");
-        let (saving, release) = BlockingIoBarrier::new();
-        *state.native_text.send_io_edge.lock().unwrap() = Some(saving.clone());
+        // The send returns its own credit when its save ends. Stop it there, or
+        // it would mostly win that credit back before the test can take it.
+        let saving = AdmissionBarrier::new();
+        *state.native_text.send_receipt_edge.lock().unwrap() = Some(saving.clone());
+        let _ = woken().await;
         let (reply, work) =
             unpolled_request(&main, &queue, "send_message", &args, sending::BUSY).await;
         let send = tokio::spawn(work);
         timeout(Duration::from_secs(60), saving.arrived.notified())
             .await
-            .expect("the send entered its save");
-        *state.native_text.send_io_edge.lock().unwrap() = None;
-        let _ = woken().await;
+            .expect("the send ended its save");
+        *state.native_text.send_receipt_edge.lock().unwrap() = None;
         // Spend the command's two seconds here. Its receipt read then gets its
         // first try and the one it is always owed.
         SystemClock.sleep(Duration::from_millis(2_100)).await;
@@ -228,7 +230,7 @@ async fn native_text_saved_send_wakes_its_publisher_without_a_receipt() {
             }
         };
         drain();
-        drop(release);
+        saving.release.notify_one();
         timeout(Duration::from_secs(60), async {
             while !send.is_finished() {
                 drain();

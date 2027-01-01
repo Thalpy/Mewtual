@@ -1,7 +1,7 @@
 <script lang="ts">
   import type { MessageFrameMotion } from "./message-frame.ts";
   import type { ServerProfile } from "./native-server-profile.ts";
-  import { onDestroy, tick, type Snippet } from "svelte";
+  import { onDestroy, tick, untrack, type Snippet } from "svelte";
   import { nativeSearchText, nativeMessagePreview, renderNativeMessage } from "./render.ts";
   import { MAX_NATIVE_TEXT_INTENTS, nativeTextTooLong } from "./native-text-intents.ts";
   import { deliveryClass, deliveryGlyph } from "./delivery.ts";
@@ -32,7 +32,7 @@
     if (!(ms <= LAST_DATE_MS)) return note;
     return `${note}. It says ${new Date(ms).toLocaleString(undefined, { dateStyle: "full", timeStyle: "short" })}.`;
   }
-  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, readArchive, retryReceived, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true, changing = [], order = new NativeTimelineOrder() }: {
+  let { controls, journalFull = false, onEmojiReply, openReference, rows, roster, profileFor, face, displayAuthor, frameFor, layers, openAuthor, own = {}, readOwn, mutate, received = [], archive = null, archiveOwed = false, readArchive, retryReceived, loading, loaded, failure, more, text, busy, composerBusy, send, refresh, loadMore, change, replyTo = null, reply, debug = false, ownCursor, author = "You", mentionName = "", openLink, openFile, channel = "general", formatTime = () => "", earlier = false, ownStart, ownEnd, readEarlier, retryFailed, diagnostic = "", pending = [], inboxJump = null, saveFailed = false, saveIssues = {}, documentVisible = true, changing = [], order = new NativeTimelineOrder() }: {
     controls?: Snippet;
     journalFull?: boolean;
     onEmojiReply?: (action: string, emoji: string) => void;
@@ -71,8 +71,11 @@
       wanted?: string[];
       /** What the scan could not read, and whether it stopped trying for any of it. */
       gaps?: NativeArchiveGaps } | null;
+    /** A scan from the first page is still to come. A waiting message goes before it. */
+    archiveOwed?: boolean;
     readArchive?: (append: boolean) => void;
-    /** Ask again for the messages that the last scan gave up. False if there are none. */
+    /** Ask again for the messages that the last scan gave up and for those that
+     * wait for a save. False if only a new scan can find them. */
     retryReceived?: () => boolean;
     send: () => void; refresh: () => void; loadMore: () => void; change: (value: string) => void;
     replyTo?: string | null; reply?: (action: string | null) => void;
@@ -241,10 +244,39 @@
     && ((attempts.get(archiveKey) ?? 0) >= 3 || archiveBudget <= 0));
   // The reader pressed the refresh button and that scan has not ended yet.
   let refreshing = $state(false);
-  $effect(() => { if (!archive?.loading && (!unfinishedScan || stalled)) refreshing = false; });
+  // That scan brought everything in. Said for a moment, then the line is empty.
+  let refreshed = $state(false);
+  // What the button is for, besides its own scan.
+  const needsRefresh = $derived(unreadable || stalled || (!!archive?.unsettled && !archive.atCapacity));
+  let refreshButton = $state<HTMLButtonElement>();
+  $effect(() => {
+    if (archive?.loading || (unfinishedScan && !stalled)) return;
+    const done = !needsRefresh, complete = done && !!archive && !archive.unsettled && !archiveOwed;
+    untrack(() => {
+      if (!refreshing) return;
+      // The button goes now. Its focus would fall back to the top of the app, so
+      // hand it to the message list. That has to happen before the next line.
+      if (done && refreshButton && document.activeElement === refreshButton) focusMessages();
+      refreshed = complete;
+      refreshing = false;
+    });
+  });
+  function focusMessages() {
+    const list = viewport;
+    // Focusable for this one visit only, so that Tab finds the list as before.
+    list.tabIndex = -1;
+    list.addEventListener("blur", () => list.removeAttribute("tabindex"), { once: true });
+    list.focus({ preventScroll: true });
+  }
+  $effect(() => {
+    if (!refreshed) return;
+    const timer = setTimeout(() => { refreshed = false; }, 5000);
+    return () => clearTimeout(timer);
+  });
   function refreshReceived() {
     if (refreshing) return;
     refreshing = true;
+    refreshed = false;
     // A stalled scan goes on from where it is. One that gave messages up reads
     // those again and keeps the rest on screen. Any other one starts over.
     const resumed = stalled;
@@ -665,7 +697,7 @@
     {#if (earlier || loadingOlder) && readEarlier}<li class="message-window-edge"><button class="ghost small" class:loading-older={loadingOlder} aria-busy={loadingOlder}
       onclick={() => { resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
     {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
-    {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading)}<li class="muted">Loading messages…</li>
+    {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading || archiveOwed)}<li class="muted">Loading messages…</li>
     {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && !archive?.unsettled && !unreadable && loaded}<li class="muted">No messages on this device yet.</li>{/if}
     {#each timeline as row (row.action)}
       {@const view = row.original ? own[row.action]?.item : null}
@@ -747,12 +779,15 @@
   {:else if archive?.unsettled}
     <small role="status">Received changes are waiting to be saved. Some messages may be missing.</small>
   {/if}
-  {#if refreshing || unreadable || stalled}<small class="muted" role="status">{refreshing ? "Loading received messages"
-    : unreadable ? "Some received messages could not be loaded." : "Some received messages are still loading."}</small>{/if}
+  <!-- Always in the page, and empty at most times. A screen reader only announces
+       a change inside an element that it already knows. -->
+  <small class="muted" role="status">{refreshing ? "Loading received messages"
+    : unreadable ? "Some received messages could not be loaded." : stalled ? "Some received messages are still loading."
+    : refreshed ? "Received messages loaded" : ""}</small>
   <!-- The button stays enabled during its own scan, so that a reader who pressed
        it from the keyboard keeps their focus. -->
-  {#if (refreshing || unreadable || stalled || (archive?.unsettled && !archive.atCapacity)) && readArchive}
-    <button class="ghost small" aria-busy={refreshing} disabled={!refreshing && (busy || archive?.loading)}
+  {#if (refreshing || needsRefresh) && readArchive}
+    <button class="ghost small" bind:this={refreshButton} aria-busy={refreshing} disabled={!refreshing && (busy || archive?.loading)}
       onclick={refreshReceived}>Refresh received messages</button>
   {/if}
   {#if saveFailed}<small class="muted" role="status">Couldn’t update the message queue on this device. Retrying automatically.</small>

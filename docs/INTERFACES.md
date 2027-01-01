@@ -92,10 +92,11 @@ current roster. A scoped `chat-v2-received` notice makes the UI reselect the
 affected message. Its event payload cannot itself credit a peer.
 
 The payload of `chat-v2-received` is `server`, `channel`, `context` and `action`,
-where a null action asks for a rescan. Native adds `own: true` to a notice about
-the user's own message. It sends one after each outbox checkpoint that was
+where a null action asks for a rescan. Native adds `own: true` to two kinds of
+notice about the user's own message: one after each outbox checkpoint that was
 recorded or whose outcome is unknown, and one when a peer confirms a copy. In
-every other notice the field is left out. `chat-v2-live-create` never carries
+every other notice the field is left out, also when a sweep recovers the user's
+own edit from another member's archive. `chat-v2-live-create` never carries
 it. The window refuses any other value of `own`, and `own` with a null action.
 With `own: true` it reselects the message if that row is loaded, and starts no
 received-message read unless it holds a received copy. The event stays between

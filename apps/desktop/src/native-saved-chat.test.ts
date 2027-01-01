@@ -732,9 +732,34 @@ test("a scan that waits a minute says so, and its button goes on at once without
     ownRead.set(false); flushSync();
     pressed.click(); flushSync();
     assert.equal(reads.length, 7, "a second press during the scan does nothing");
+    const line = [...target.querySelectorAll('[role="status"]')].find(node => node.textContent === "Loading received messages");
     view.set({ more: false, loading: false, missing: false }); flushSync();
     assert.equal(button(), undefined);
+    const list = target.querySelector<HTMLElement>(".native-saved-rows")!;
+    assert.equal(document.activeElement, list, "the reader goes to the messages, not to the top of the app");
+    assert.equal(line!.textContent, "Received messages loaded", "the same line says how it ended");
+    list.blur();
+    assert.equal(list.hasAttribute("tabindex"), false);
+    await pass(6);
+    assert.equal(line!.textContent, "");
   } finally { await unmount(app); target.remove(); }
+});
+
+test("a chat does not look empty while its first scan is still to come", async () => {
+  const target = document.createElement("div");
+  const owed = writable(true), state = fromStore(owed);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], archive: null, get archiveOwed() { return state.current; }, readArchive() {},
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: true,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    assert.match(target.textContent ?? "", /Loading messages/);
+    assert.doesNotMatch(target.textContent ?? "", /No messages on this device yet/);
+    owed.set(false); flushSync();
+    assert.match(target.textContent ?? "", /No messages on this device yet/);
+  } finally { await unmount(app); }
 });
 
 test("the refresh button reads messages that were given up again before it starts a new scan", async () => {

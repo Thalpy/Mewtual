@@ -135,16 +135,19 @@ up the rest of that list. A failure counts only in a turn in which the other
 list did not move on. Such turns follow each other within a second, and a brief
 fault would otherwise use up every try. A message whose read after a notice
 fails joins the same rereads, because that notice took its row off the screen.
-So does one whose read has met nothing but contention for two seconds.
+So does one whose read has met nothing but contention for two seconds. A record
+that had no such read yet gets its first one beside the next page of the scan,
+so a long scan does not keep it off the screen.
 If anything is still missing then, a line under the chat says "Some received
 messages could not be loaded." and offers a refresh. That button and "Earlier
-messages" try those records again by name, and the rows on screen stay. They go
-through a list again only if that list was given up, or if more than 64 records
-are missing. Contention never counts, and deleted and hidden messages are not
-missing. Nor is a message whose edit or deletion is not saved yet: it holds no
-page, and the line "Received changes are waiting to be saved." covers it until
-the notice that follows the save. A group of the older layout has no archive.
-There the later reads look among the live messages instead. A scan that has used
+messages" try those records again by name, along with those that wait for a save,
+and the rows on screen stay. They go through a list again only if that list was
+given up, or if more than 64 records are missing or wait for a save. Contention
+never counts, and deleted and hidden messages are not missing. Nor is a message
+whose edit or deletion is not saved yet: it holds no page, and the line "Received
+changes are waiting to be saved." covers it until the notice that follows the save.
+A group of the older layout has no archive. There the reads by name, also those
+for "Earlier messages", look among the live messages instead. A scan that has used
 up its quick tries waits a minute. Meanwhile the line says "Some received
 messages are still loading." and the button goes on at once.
 

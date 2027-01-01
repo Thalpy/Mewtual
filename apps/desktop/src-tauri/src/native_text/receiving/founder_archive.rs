@@ -441,11 +441,14 @@ impl Recovery {
                         SystemClock.monotonic_ms(),
                     );
                     if let Some(probe) = probe {
-                        let (request, covered) = prepared.request_founder_archive_copy(
-                            receiver,
-                            &data.checked,
-                            action,
-                        )?;
+                        let (request, covered) = prepared
+                            .request_founder_archive_copy(receiver, &data.checked, action)
+                            .inspect_err(|refused| {
+                                // This page visits the same entry again at once.
+                                if *refused == V2MemberSaveRefusal::Busy {
+                                    local.copies.give_back(probe);
+                                }
+                            })?;
                         // Uncovered originals (including our own Edit) still belong to
                         // ordinary archive recovery if the holder disconnects after answering.
                         Ok((request, covered.then_some(probe)))

@@ -2085,6 +2085,13 @@ async fn fetch_entry(
             .copies
             .probe(channel, action, admission, SystemClock.monotonic_ms())
     });
+    // No request left this device and the entry is tried again soon.
+    let locally_busy = move || {
+        if let Some(probe) = copy_probe {
+            source.member_work().copies.give_back(probe);
+        }
+        Some(EntryResult::LocallyBusy)
+    };
     let covered_prefix = covered_prefix.filter(|start| {
         !holder.is_some_and(|admission| {
             (1..=2)
@@ -2180,7 +2187,7 @@ async fn fetch_entry(
     let Some(fetch) = fetched else {
         #[cfg(test)]
         eprintln!("chat history exact fetch could not use its original row");
-        return Some(EntryResult::LocallyBusy);
+        return locally_busy();
     };
     let prepared_at = SystemClock.monotonic_ms();
     #[cfg(test)]
@@ -2205,7 +2212,7 @@ async fn fetch_entry(
         Err(V2MemberSaveRefusal::Busy) => {
             #[cfg(test)]
             eprintln!("chat history exact fetch preparation was busy");
-            return Some(EntryResult::LocallyBusy);
+            return locally_busy();
         }
         Err(failure) => {
             #[cfg(test)]
@@ -2240,7 +2247,7 @@ async fn fetch_entry(
     if matches!(&requested, Ok(Err(TransportError::Busy))) {
         #[cfg(test)]
         eprintln!("chat history exact fetch transport was busy");
-        return Some(EntryResult::LocallyBusy);
+        return locally_busy();
     }
     #[cfg(test)]
     let probe = state
