@@ -312,6 +312,13 @@ connection generation and cancellation custody through lower retirement.
 The desktop waits for the existing ten-second transport bound. Dropping
 its waiter earlier would leave paid network and responder work outstanding.
 Exact history, history inventory and discovery each keep their own slot.
+A prepared exact or inventory exchange can wait in line for its slot with
+`admit` before it is sent. Waiters are served in order, and a request that
+does not wait is refused as `Busy` instead of overtaking them. The founder's
+archive worker waits up to eleven seconds, because its copy requests to silent
+members use the same slot. The request for a live frame's missing parent waits
+up to two seconds. A wait that runs out has asked no holder, so the archive
+worker keeps its cursor, its page entry and the replies it has.
 For a history inventory page the desktop also waits for the original
 exchange up to the existing ten-second transport bound.
 Passive discovery waits for its original exchange within that same

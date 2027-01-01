@@ -762,6 +762,22 @@ test("a chat does not look empty while its first scan is still to come", async (
   } finally { await unmount(app); }
 });
 
+test("an empty chat says that it is loading between the tries of its first scan", async () => {
+  const target = document.createElement("div");
+  const scan = writable({ more: true, retry: true }), state = fromStore(scan);
+  const app = mount(NativeSavedChat, { target, props: {
+    rows: [], get archive() { return { items: [], note: null, loading: false, ...state.current }; }, readArchive() {},
+    loaded: true, loading: false, failure: null, more: false, text: "", busy: true,
+    change() {}, send() {}, refresh() {}, loadMore() {},
+  } });
+  try {
+    flushSync();
+    assert.match(target.textContent ?? "", /Loading messages/);
+    scan.set({ more: false, retry: false }); flushSync();
+    assert.match(target.textContent ?? "", /No messages on this device yet/);
+  } finally { await unmount(app); }
+});
+
 test("the refresh button reads messages that were given up again before it starts a new scan", async () => {
   const target = document.createElement("div");
   for (const named of [true, false]) {

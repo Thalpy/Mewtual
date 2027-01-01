@@ -543,8 +543,9 @@ export type NativeArchiveGaps = {
   stalls: number;
   /** The same for the list of approved posts, which has its own cursor. */
   reviewStalls?: number;
-  /** Records left behind, oldest failure first, with their later rereads. */
-  skipped: { action: string; tries: number }[];
+  /** Records left behind, oldest failure first, with their later rereads. `early`
+   * marks one that was already read in vain beside a page of a running scan. */
+  skipped: { action: string; tries: number; early?: boolean }[];
   /** At least one record is no longer retried in this scan. */
   missing: boolean;
   /** The records behind `missing`, as far as they have a name and fit. */
@@ -616,9 +617,11 @@ export function foundNativeReceived(gaps: NativeArchiveGaps | undefined, action:
 export function retryNativeArchiveGaps(gaps: NativeArchiveGaps | undefined, waiting: Iterable<string> = []) {
   const names = [...gaps?.lost ?? [], ...waiting];
   if (!gaps?.missing && !names.length) return {};
-  return { gaps: leaveBehind({ stalls: 0, skipped: gaps?.skipped ?? [], missing: false }, names), retry: true,
-    ...(gaps?.relist ? { after: null, more: true } : {}),
-    ...(gaps?.relistReviewed ? { reviewedAfter: null } : {}) };
+  const queued = leaveBehind({ stalls: 0, skipped: gaps?.skipped ?? [], missing: false }, names);
+  // The names may not all fit. The lists that start over now will find the rest.
+  return { gaps: { stalls: 0, skipped: queued.skipped, missing: false }, retry: true,
+    ...(gaps?.relist || queued.relist ? { after: null, more: true } : {}),
+    ...(gaps?.relistReviewed || queued.relistReviewed ? { reviewedAfter: null } : {}) };
 }
 
 /** Decide whether an unreadable record still holds its page. A transient failure
@@ -648,8 +651,10 @@ export function nativeArchiveGaps(
     // The records that were read and failed go to the end of the queue, wherever
     // they stood in it. Those that contention kept from being read stay in front.
     const failed = new Set(reread.failed);
+    // A read beside a page is an extra one. Counting it would leave the record
+    // fewer tries after the scan, where the pauses between them grow.
     const tried = gaps.skipped.filter(row => failed.has(row.action))
-      .map(row => reviewMoved ? row : { ...row, tries: row.tries + 1 });
+      .map(row => page ? { ...row, early: true } : reviewMoved ? row : { ...row, tries: row.tries + 1 });
     const again = tried.filter(row => row.tries < ARCHIVE_TRIES);
     gaps = { ...gaps, skipped: [...gaps.skipped.filter(row => !failed.has(row.action)), ...again] };
     const given = tried.filter(row => row.tries >= ARCHIVE_TRIES).map(row => row.action);

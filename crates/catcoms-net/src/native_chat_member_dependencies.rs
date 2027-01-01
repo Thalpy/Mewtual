@@ -248,6 +248,7 @@ impl NativeChatMemberDependencies {
             peer,
             observation: NativeChatMemberDependencyObservation { connection, frame },
             outbound: self.outbound.clone(),
+            slot: None,
         }
     }
 }
@@ -387,6 +388,7 @@ impl NativeChatDiscovery {
                     frame: None,
                 },
                 outbound: self.outbound.clone(),
+                slot: None,
             },
         ))
     }
@@ -517,6 +519,8 @@ pub struct NativeChatMemberDependencyExchange {
     peer: PeerId,
     observation: NativeChatMemberDependencyObservation,
     outbound: Weak<Semaphore>,
+    /// Filled by `admit`, for a caller that waited for its turn.
+    slot: Option<OwnedSemaphorePermit>,
 }
 
 /// An outbound inventory can remain in the driver after its upper await
@@ -530,6 +534,11 @@ impl NativeChatMemberInventoryExchange {
 
     pub fn observe_connection(&self) -> ConnectionLease {
         self.0.observe_connection()
+    }
+
+    /// Wait in line for the inventory slot, as the exact exchange can.
+    pub async fn admit(&mut self, caller: &RequestCancellation) -> Result<(), TransportError> {
+        self.0.admit(caller).await
     }
 
     pub async fn request(
@@ -585,6 +594,32 @@ impl NativeChatMemberDependencyExchange {
         self.observation.connection.clone()
     }
 
+    /// Wait in line for this lane's one outbound slot. Nothing is sent. The
+    /// request that follows uses the slot, so it cannot be refused as `Busy`
+    /// because of another request.
+    ///
+    /// Waiters are served in order, and a request that did not wait cannot
+    /// overtake them. That matters where two workers share a slot: one that
+    /// only tries now and then could miss every short gap of the other. The
+    /// slot of an abandoned request stays taken until the driver retires it,
+    /// so the caller must limit this wait. Send as soon as it ends, because
+    /// the slot is held from then on.
+    pub async fn admit(&mut self, caller: &RequestCancellation) -> Result<(), TransportError> {
+        if self.slot.is_some() {
+            return Ok(());
+        }
+        let outbound = self.outbound.upgrade().ok_or(TransportError::Closed)?;
+        let mut caller = caller.clone();
+        let slot = tokio::select! {
+            biased;
+            _ = caller.cancelled() => return Err(TransportError::Cancelled),
+            _ = self.observation.revoked() => return Err(TransportError::Cancelled),
+            slot = outbound.acquire_owned() => slot.map_err(|_| TransportError::Closed)?,
+        };
+        self.slot = Some(slot);
+        Ok(())
+    }
+
     pub async fn request(
         self,
         sealed: &[u8],
@@ -618,15 +653,18 @@ impl NativeChatMemberDependencyExchange {
         if !authority.authorized() {
             return Err(TransportError::Cancelled);
         }
-        let slot = self
-            .outbound
-            .upgrade()
-            .ok_or(TransportError::Closed)?
-            .try_acquire_owned()
-            .map_err(|error| match error {
-                tokio::sync::TryAcquireError::Closed => TransportError::Closed,
-                tokio::sync::TryAcquireError::NoPermits => TransportError::Busy,
-            })?;
+        let slot = match self.slot {
+            Some(slot) => slot,
+            None => self
+                .outbound
+                .upgrade()
+                .ok_or(TransportError::Closed)?
+                .try_acquire_owned()
+                .map_err(|error| match error {
+                    tokio::sync::TryAcquireError::Closed => TransportError::Closed,
+                    tokio::sync::TryAcquireError::NoPermits => TransportError::Busy,
+                })?,
+        };
         let commands = self.commands.upgrade().ok_or(TransportError::Closed)?;
         let mut cancel = caller
             .with_authority(authority)
@@ -1159,12 +1197,56 @@ mod tests {
                 held.current_data().is_some(),
                 "the stalled request still holds its original responder"
             );
-            held.respond(
-                Bytes::from_static(b"discarded inventory reply"),
-                authority_a,
-                Arc::new(()),
-            )
-            .unwrap();
+            // A request can wait in line instead. It gets the slot as soon as
+            // the abandoned one retires, before anyone who only tries.
+            let mut ended = lane.capture_inventory(b).unwrap();
+            let (stop, signal) = watch::channel(false);
+            stop.send(true).unwrap();
+            assert!(matches!(
+                ended.admit(&RequestCancellation::new(signal, None)).await,
+                Err(TransportError::Cancelled)
+            ));
+            let mut waiting = lane.capture_inventory(b).unwrap();
+            {
+                let admission = waiting.admit(&scope);
+                tokio::pin!(admission);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(20), &mut admission)
+                        .await
+                        .is_err(),
+                    "the abandoned request still owns the slot"
+                );
+                held.respond(
+                    Bytes::from_static(b"discarded inventory reply"),
+                    authority_a,
+                    Arc::new(()),
+                )
+                .unwrap();
+                admission.await.unwrap();
+            }
+            assert!(matches!(
+                lane.capture_inventory(b)
+                    .unwrap()
+                    .request(b"impatient inventory", scope.clone())
+                    .await,
+                Err(TransportError::Busy)
+            ));
+            let serve_waiting = async {
+                let incoming = requests_b.next().await.unwrap();
+                assert_eq!(incoming.current_data().unwrap().1, b"patient inventory");
+                incoming
+                    .respond(
+                        Bytes::from_static(b"patient page"),
+                        authority_b.clone(),
+                        Arc::new(()),
+                    )
+                    .unwrap();
+            };
+            let (page, ()) = tokio::join!(
+                waiting.request(b"patient inventory", scope.clone()),
+                serve_waiting
+            );
+            assert_eq!(page.unwrap(), Bytes::from_static(b"patient page"));
             let next_inventory = async {
                 loop {
                     let result = lane

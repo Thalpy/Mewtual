@@ -8562,8 +8562,9 @@
       // Approved posts have no index of their own. Only another pass over their
       // list can bring back one that the narrower window had dropped.
       ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
-      // What an earlier scan gave up on gets another turn too.
-      ...retryNativeArchiveGaps(page.gaps) }, []);
+      // What an earlier scan gave up on gets another turn too, and so does a
+      // change that waits for its save. Too many of those have no names.
+      ...retryNativeArchiveGaps(page.gaps, unsettledActions.has("overflow") ? [] : unsettledActions) }, []);
   }
 
   /** Give what the scan gave up on another turn, and read the changes that wait for
@@ -8679,7 +8680,9 @@
       // Give the records that were left behind another turn once the scan is over.
       // One that had no such turn yet gets its first beside the next page. A notice
       // may have taken it off the screen, and a long scan runs for minutes.
-      const left = held || filled ? [] : (previous.gaps?.skipped ?? []).filter(row => !paging || !row.tries)
+      // A record that the page itself has just read needs no second read.
+      const left = held || filled ? [] : (previous.gaps?.skipped ?? [])
+        .filter(row => !(paging && (row.early || row.tries)) && !page?.covered.includes(row.action))
         .slice(0, NATIVE_ARCHIVE_REREADS).map(row => row.action);
       const publishLive = (action: string, item: NativeReceived | null) => {
         if (!current() || changed.has(action)) return;
@@ -8727,8 +8730,11 @@
         nativeReceived = nativeReceived.filter(item => !covered.has(item.action) && !waiting.has(item.action));
       }
       // A notice read can add or settle a record while this page is being read.
+      let known = nativeArchive ? nativeArchive.gaps : previous.gaps;
+      // The page may have brought a queued record in, which is then not missing.
+      for (const action of unchanged(read?.covered ?? [])) known = foundNativeReceived(known, action);
       const { gaps, hold: retryPage, ended, holdReview: retryReview, reviewEnded } =
-        nativeArchiveGaps(nativeArchive ? nativeArchive.gaps : previous.gaps, listFailed ? "failed" : read, reread, reviewTurn);
+        nativeArchiveGaps(known, listFailed ? "failed" : read, reread, reviewTurn);
       const more = listFailed ? !ended : page ? retryPage || page.more : previous.more;
       const note = read?.blocked ? "Saved received messages could not be loaded. Try again."
         : retryPage || gaps.skipped.length || gaps.missing ? "Some saved received messages could not be loaded."

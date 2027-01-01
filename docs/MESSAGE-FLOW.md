@@ -136,8 +136,9 @@ list did not move on. Such turns follow each other within a second, and a brief
 fault would otherwise use up every try. A message whose read after a notice
 fails joins the same rereads, because that notice took its row off the screen.
 So does one whose read has met nothing but contention for two seconds. A record
-that had no such read yet gets its first one beside the next page of the scan,
-so a long scan does not keep it off the screen.
+that had no such read yet gets one beside the next page of the scan, unless the
+page itself brings it in, so a long scan does not keep it off the screen. That
+early read does not count as one of the three.
 If anything is still missing then, a line under the chat says "Some received
 messages could not be loaded." and offers a refresh. That button and "Earlier
 messages" try those records again by name, along with those that wait for a save,

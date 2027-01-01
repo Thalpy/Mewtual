@@ -130,12 +130,15 @@ impl NativeTextColdFounderSource {
         if let FounderDebtOperation::Checkpoint(batch) = operation {
             return match self.restore_first_add(caller) {
                 Ok(_) => self.checkpoint_member_debt(batch, caller, rng),
-                // An unfinished membership change still owns the live state.
-                // The outbox has not been touched yet.
-                Err(AppError::ChatV2RegistryBusy) => Ok(FounderDebtOutcome::Returned {
-                    batch,
-                    refusal: MemberOutboxRefusal::Busy,
-                }),
+                // An unfinished membership change still owns the live state, or
+                // another reader has the archive. The outbox has not been
+                // touched yet. `checkpoint_member_debt` names the same two.
+                Err(AppError::ChatV2RegistryBusy | AppError::ChatV2ArchiveBusy) => {
+                    Ok(FounderDebtOutcome::Returned {
+                        batch,
+                        refusal: MemberOutboxRefusal::Busy,
+                    })
+                }
                 Err(error) => Err(error),
             };
         }

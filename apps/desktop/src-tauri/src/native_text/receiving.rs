@@ -3,6 +3,7 @@
 use super::{
     connected::{JoinedCaptureRefusal, Source},
     sending::{CONTENTION_PAUSE, CONTENTION_PAUSE_LONGEST},
+    workspace_peer::ExchangeMiss,
     *,
 };
 use catcoms_app::store::{
@@ -17,7 +18,7 @@ use catcoms_net::{
     NativeChatMemberGossipEvent,
 };
 use catcoms_replication::chat::{ActionId, ActionState, V2OrdinaryReceiveStatus};
-use catcoms_rt::RequestCancellation;
+use catcoms_rt::{RequestCancellation, TransportError};
 use std::time::Duration;
 
 mod founder_archive;
@@ -402,6 +403,20 @@ fn time_left(clock: &impl Clock, deadline: u64) -> Duration {
     Duration::from_millis(deadline.saturating_sub(clock.monotonic_ms()))
 }
 
+/// Wait for a request's turn on its outbound slot. Running out of time means
+/// that this device was busy. No peer has been asked.
+async fn wait_for_slot(
+    clock: &impl Clock,
+    limit: Duration,
+    admission: impl Future<Output = Result<(), TransportError>>,
+) -> Result<(), ExchangeMiss> {
+    tokio::select! {
+        biased;
+        admitted = admission => admitted.map_err(ExchangeMiss::from),
+        _ = clock.sleep(limit) => Err(ExchangeMiss::LocallyBusy),
+    }
+}
+
 /// One try. A row that stayed busy or has retired returns the input unused.
 async fn attempt_founder_receive<O: Send + 'static, I: Send + 'static>(
     state: &AppState,
@@ -505,11 +520,18 @@ async fn recover_founder_chain<R: tauri::Runtime>(
     let mut next = Some(first);
     let mut waiting = Vec::with_capacity(*remaining);
     loop {
-        if let Some(exchange) = next.take() {
+        if let Some(mut exchange) = next.take() {
             let Some(budget) = remaining.checked_sub(1) else {
                 break;
             };
             *remaining = budget;
+            // An earlier request that its caller gave up can still own the slot.
+            if wait_for_slot(&SystemClock, DEPENDENCY_TIMEOUT, exchange.admit())
+                .await
+                .is_err()
+            {
+                break;
+            }
             let Ok(Ok(response)) =
                 tokio::time::timeout(DEPENDENCY_TIMEOUT, exchange.receive()).await
             else {
@@ -1176,7 +1198,7 @@ async fn recover_dependency(
     // Each local step waits out short contention. A try only prepares, so
     // the one request goes out after a try has succeeded.
     let original = child.clone();
-    let exchange = with_row_while_busy(state, source, move |selected, _, _, scope| {
+    let mut exchange = with_row_while_busy(state, source, move |selected, _, _, scope| {
         Some(selected.prepare_received_dependency_exchange(
             &original,
             action,
@@ -1186,6 +1208,11 @@ async fn recover_dependency(
     })
     .await?
     .ok()?;
+    // The history worker uses the same slot for its exact requests. Wait for
+    // our turn first, so that its slow holder costs no time of this request.
+    wait_for_slot(&SystemClock, DEPENDENCY_TIMEOUT, exchange.admit())
+        .await
+        .ok()?;
     let response = tokio::time::timeout(DEPENDENCY_TIMEOUT, exchange.receive())
         .await
         .ok()?
@@ -1915,6 +1942,38 @@ mod contention_tests {
             owner,
             RequestCancellation::new(signal, None),
         )
+    }
+
+    /// A taken slot is this device's own business until the wait runs out, and
+    /// even then it says nothing about the peer.
+    #[tokio::test]
+    async fn a_request_waits_for_its_slot_and_blames_no_peer_when_it_gets_none() {
+        let clock = ManualClock::new(0);
+        let slot = Arc::new(tokio::sync::Semaphore::new(1));
+        let admit = || async {
+            let turn = slot.clone().acquire_owned().await;
+            turn.map(drop).map_err(|_| TransportError::Closed)
+        };
+        let abandoned = slot.clone().try_acquire_owned().unwrap();
+        {
+            let waiting = wait_for_slot(&clock, DEPENDENCY_TIMEOUT, admit());
+            tokio::pin!(waiting);
+            assert!(poll_once(waiting.as_mut()).await.is_none());
+            clock.advance_ms(200);
+            drop(abandoned);
+            assert_eq!(poll_once(waiting.as_mut()).await, Some(Ok(())));
+        }
+        let _abandoned = slot.clone().try_acquire_owned().unwrap();
+        let waiting = wait_for_slot(&clock, DEPENDENCY_TIMEOUT, admit());
+        tokio::pin!(waiting);
+        assert!(poll_once(waiting.as_mut()).await.is_none());
+        clock.advance_ms(2_000);
+        let ended = poll_once(waiting.as_mut()).await;
+        assert_eq!(ended, Some(Err(ExchangeMiss::LocallyBusy)));
+        // A connection that ended is the peer's side of it.
+        let gone = ready(Err(TransportError::Cancelled));
+        let ended = wait_for_slot(&clock, DEPENDENCY_TIMEOUT, gone).await;
+        assert_eq!(ended, Err(ExchangeMiss::Unanswered));
     }
 
     #[tokio::test]

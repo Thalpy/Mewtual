@@ -7,7 +7,7 @@ import ts from "typescript";
 import { flushSync, mount, unmount } from "svelte";
 import { fromStore, writable } from "svelte/store";
 import NativeSavedChat from "./NativeSavedChat.svelte";
-import type { NativeOriginal, NativeOwnMessage } from "./native-text-history.ts";
+import { retryNativeArchiveGaps, type NativeOriginal, type NativeOwnMessage } from "./native-text-history.ts";
 import { pendingManagerApp, deferred, settle } from "./pending-manager-fixture.test.ts";
 const w = window as Window & typeof globalThis;
 Object.assign(globalThis, { HTMLMediaElement: w.HTMLMediaElement, HTMLInputElement: w.HTMLInputElement, HTMLTextAreaElement: w.HTMLTextAreaElement });
@@ -1034,15 +1034,64 @@ test("a message taken off the screen by a busy notice returns while a long scan 
   await app.nativeArchiveRefresh(true);
   assert.deepEqual([shownTimes(app).includes(1), shownTimes(app).length], [true, 16]);
   assert.deepEqual([app.archive().more, app.archive().gaps.skipped], [true, []]);
-  // One that fails there waits for the end of the scan before its next try.
+  // One that fails there waits for the end of the scan before its next try. The
+  // read beside the page is an extra one, so all three tries are still left.
   app.nativeHistory(...Array.from({ length: 21 }, broken));
   await app.receiveNotice(received);
   for (const number of [2, 3]) {
     app.nativeArchivePages(...page(number), ...(number === 2 ? [broken()] : []));
     await app.nativeArchiveRefresh(true);
-    assert.deepEqual(app.archive().gaps.skipped, [{ action: id(1), tries: 1 }]);
+    assert.deepEqual(app.archive().gaps.skipped, [{ action: id(1), tries: 0, early: true }]);
   }
+  app.nativeArchivePages(index([], false));
+  await app.nativeArchiveRefresh(true);
+  for (const answer of [broken(), broken(), body(id(1), 1)]) {
+    assert.equal(app.archive().gaps.missing, false);
+    app.nativeArchivePages(answer);
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual([shownTimes(app).includes(1), app.archive().gaps.skipped], [true, []]);
   app.done();
+});
+
+test("a queued message that the next page brings in is read only once", async () => {
+  const app = await openChat();
+  const first = Array.from({ length: 8 }, (_, n) => n + 1);
+  app.nativeArchivePages(index(first.map(id), true), ...first.map(at => body(id(at), at)));
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(...Array.from({ length: 21 }, () => new Error("The saved message could not be opened.")));
+  await app.receiveNotice({ ...received, action: id(9) });
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(9), tries: 0 }]);
+  const before = app.nativeArchiveCalls().length;
+  app.nativeArchivePages(index([id(9)], false), body(id(9), 9));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(app.nativeArchiveCalls().length - before, 2, "one list and one body");
+  assert.deepEqual([shownTimes(app).length, app.archive().gaps.skipped, app.archive().retry], [9, [], false]);
+  app.done();
+});
+
+test("earlier messages also reads a change that waits for its save", async () => {
+  const app = await openChat();
+  const ids = Array.from({ length: 72 }, (_, n) => n + 1);
+  for (let first = 0; first < ids.length; first += 8) {
+    const page = ids.slice(first, first + 8);
+    app.nativeArchivePages(index(page.map(id), first + 8 < ids.length),
+      ...page.map(at => at === 65 ? new Error("A received change is waiting to be saved.") : body(id(at), at)));
+    await app.nativeArchiveRefresh(first > 0);
+  }
+  assert.deepEqual([app.archive().truncated, app.archive().unsettled], [true, true]);
+  app.olderArchive();
+  assert.deepEqual(app.archive().gaps.skipped.map((row: { action: string }) => row.action), [id(65)]);
+  app.done();
+});
+
+test("names that do not fit send the lists back to their start at once", () => {
+  const names = (from: number) => Array.from({ length: 40 }, (_, n) => id(from + n));
+  const few = retryNativeArchiveGaps({ stalls: 0, skipped: [], missing: true, lost: names(1) });
+  assert.deepEqual([few.gaps?.skipped.length, few.more], [40, undefined]);
+  const many = retryNativeArchiveGaps({ stalls: 0, skipped: [], missing: true, lost: names(1) }, names(100));
+  assert.deepEqual([many.gaps?.skipped.length, many.after, many.more, many.reviewedAfter], [64, null, true, null]);
+  assert.equal(many.gaps?.missing, false, "the new pass finds the rest");
 });
 
 test("a change that waits for its save is read by name, without a new scan", async () => {

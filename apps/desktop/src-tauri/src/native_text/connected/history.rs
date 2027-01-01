@@ -1704,7 +1704,11 @@ async fn turn_exact(
             if let Some(ancestry) = &mut sweep.ancestry {
                 ancestry.requests -= 1;
             }
-            sweep.due = now.saturating_add(TURN.as_millis() as u64);
+            // Read the clock again. Preparing the entry can take longer than a
+            // turn on a slow machine, and the pause would already be over.
+            sweep.due = SystemClock
+                .monotonic_ms()
+                .saturating_add(TURN.as_millis() as u64);
         }
         // Start bounded local replay on the same exact task. If it yields,
         // the main loop retains the original reply or staged proof.

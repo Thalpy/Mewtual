@@ -697,7 +697,7 @@
     {#if (earlier || loadingOlder) && readEarlier}<li class="message-window-edge"><button class="ghost small" class:loading-older={loadingOlder} aria-busy={loadingOlder}
       onclick={() => { resume(); edgeRequest = "earlier"; }}>{loadingOlder ? "Loading older messages" : "Earlier messages"}</button></li>{/if}
     {#if failure && !timeline.length && !visibleEchoes.length}<li class="muted" role="status">Couldn’t load your messages.</li>
-    {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading || archiveOwed)}<li class="muted">Loading messages…</li>
+    {:else if !timeline.length && !visibleEchoes.length && (!loaded || loading || archive?.loading || archiveOwed || (unfinishedScan && !stalled))}<li class="muted">Loading messages…</li>
     {:else if !timeline.length && !visibleEchoes.length && !earlier && !more && !archive?.more && !archive?.retry && !archive?.unsettled && !unreadable && loaded}<li class="muted">No messages on this device yet.</li>{/if}
     {#each timeline as row (row.action)}
       {@const view = row.original ? own[row.action]?.item : null}
