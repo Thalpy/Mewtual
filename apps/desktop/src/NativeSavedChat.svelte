@@ -515,17 +515,24 @@
     renewReads();
     polled = new Map();
   }
+  // Some read has used up its tries. This is a plain yes or no on purpose: the
+  // timer below starts when it turns true, and nothing else may move it. The poll
+  // of a pending message comes round as often, and would put it off each time.
+  const resting = $derived(work.some(job => {
+    const count = attempts.get(job.key) ?? 0;
+    if (job.key === scanning && unfinished(job.key) && count < scanTurns) return false;
+    return job.sparseSearch ? sparseSearchBudget > 0 && count >= 3
+      : count >= 3 || (!!job.page && pageBudget <= 0) || (!!job.archivePage && archiveBudget <= 0);
+  }));
+  $effect(() => {
+    // Sustained contention gets a quiet, slow retry; no open dialog owns recovery.
+    if (!resting || !documentVisible) return;
+    const timer = setTimeout(renewReads, 60000);
+    return () => clearTimeout(timer);
+  });
   $effect(() => {
     const job = nextRead;
-    if (!documentVisible || reading || loading || busy || archive?.loading) return;
-    if (!job) {
-      // Sustained contention gets a quiet, slow retry; no open dialog owns recovery.
-      if (work.some(job => !job.sparseSearch || sparseSearchBudget > 0)) {
-        const timer = setTimeout(renewReads, 60000);
-        return () => clearTimeout(timer);
-      }
-      return;
-    }
+    if (!job || !documentVisible || reading || loading || busy || archive?.loading) return;
     const count = attempts.get(job.key) ?? 0;
     // Yield between serial reads so a queued send can take the next turn.
     // Only the first visible body read or explicit page gesture gets the
@@ -782,7 +789,7 @@
   <!-- Always in the page, and empty at most times. A screen reader only announces
        a change inside an element that it already knows. -->
   <small class="muted" role="status">{refreshing ? "Loading received messages"
-    : unreadable ? "Some received messages could not be loaded." : stalled ? "Some received messages are still loading."
+    : unreadable ? "Some received messages could not be loaded." : stalled ? "Some received messages are still to come. Trying again soon."
     : refreshed ? "Received messages loaded" : ""}</small>
   <!-- The button stays enabled during its own scan, so that a reader who pressed
        it from the keyboard keeps their focus. -->

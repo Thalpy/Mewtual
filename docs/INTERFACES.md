@@ -316,9 +316,13 @@ A prepared exact or inventory exchange can wait in line for its slot with
 `admit` before it is sent. Waiters are served in order, and a request that
 does not wait is refused as `Busy` instead of overtaking them. The founder's
 archive worker waits up to eleven seconds, because its copy requests to silent
-members use the same slot. The request for a live frame's missing parent waits
-up to two seconds. A wait that runs out has asked no holder, so the archive
-worker keeps its cursor, its page entry and the replies it has.
+members use the same slot. A joined device waits up to two seconds for the
+request of a live frame's missing parent, because its history worker uses that
+slot too. The founder's live receiver does not wait. It is the only reader of
+its inbox, so a taken slot leaves a recovery hint at once. A wait that runs out
+has asked no holder, so the archive worker keeps its cursor, its page entry and
+the replies it has. A reply can be used for fifteen seconds. If its parent could
+arrive later than that, the worker asks for the same entry again.
 For a history inventory page the desktop also waits for the original
 exchange up to the existing ten-second transport bound.
 Passive discovery waits for its original exchange within that same

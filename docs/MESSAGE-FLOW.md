@@ -138,19 +138,23 @@ fails joins the same rereads, because that notice took its row off the screen.
 So does one whose read has met nothing but contention for two seconds. A record
 that had no such read yet gets one beside the next page of the scan, unless the
 page itself brings it in, so a long scan does not keep it off the screen. That
-early read does not count as one of the three.
+early read does not count as one of the three, which wait until both lists end.
 If anything is still missing then, a line under the chat says "Some received
 messages could not be loaded." and offers a refresh. That button and "Earlier
 messages" try those records again by name, along with those that wait for a save,
 and the rows on screen stay. They go through a list again only if that list was
-given up, or if more than 64 records are missing or wait for a save. Contention
+given up, or if the names of both kinds do not fit into 64 places. Only 64
+changes that wait for a save keep a name. With more of them, "Earlier messages"
+in a cut off chat reads those 64, and the refresh button starts a new scan, in
+which the rows leave the screen until they are read again. Contention
 never counts, and deleted and hidden messages are not missing. Nor is a message
 whose edit or deletion is not saved yet: it holds no page, and the line "Received
 changes are waiting to be saved." covers it until the notice that follows the save.
 A group of the older layout has no archive. There the reads by name, also those
 for "Earlier messages", look among the live messages instead. A scan that has used
-up its quick tries waits a minute. Meanwhile the line says "Some received
-messages are still loading." and the button goes on at once.
+up its quick tries waits a minute, whatever else the chat reads meanwhile. The
+line then says "Some received messages are still to come. Trying again soon."
+and the button goes on at once.
 
 As a fallback for a lost notice, a visible pending own row is read again after
 20 seconds and then each minute, at most 30 times per message until the reader

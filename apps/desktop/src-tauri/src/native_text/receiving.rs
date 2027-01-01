@@ -520,18 +520,16 @@ async fn recover_founder_chain<R: tauri::Runtime>(
     let mut next = Some(first);
     let mut waiting = Vec::with_capacity(*remaining);
     loop {
-        if let Some(mut exchange) = next.take() {
+        if let Some(exchange) = next.take() {
             let Some(budget) = remaining.checked_sub(1) else {
                 break;
             };
             *remaining = budget;
-            // An earlier request that its caller gave up can still own the slot.
-            if wait_for_slot(&SystemClock, DEPENDENCY_TIMEOUT, exchange.admit())
-                .await
-                .is_err()
-            {
-                break;
-            }
+            // Do not wait in line for a taken slot here. This loop is the only
+            // reader of the inbox, and the usual owner of the slot is its own
+            // earlier request to a silent peer, which can keep it for eight more
+            // seconds. Every later frame, whoever sent it, would wait as well. A
+            // refusal leaves a hint at once, and the archive lane takes it up.
             let Ok(Ok(response)) =
                 tokio::time::timeout(DEPENDENCY_TIMEOUT, exchange.receive()).await
             else {

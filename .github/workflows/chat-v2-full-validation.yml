@@ -567,8 +567,9 @@ jobs:
           if scope == 'native-membership':
               cases = membership + held_review + native_row_roles + [
                   ('native-history-send-during-scan', 'native_text::tests::native_text_history_send_during_a_populated_revision_scan', 1),
-                  # A pattern that ends in `::` runs its whole module, and the
-                  # count fails the job when a test there is renamed or removed.
+                  # A pattern that ends in `::` runs its whole module. The count
+                  # fails the job when a test is added there, removed or moved
+                  # away. Raise it with each new test. It misses a rename.
                   ('native-send-contention', 'native_text::tests::send_contention::', 5),
                   ('native-publication-contention', 'native_text::tests::publication_contention::', 2),
                   ('native-receiving-contention', 'native_text::receiving::', 27),

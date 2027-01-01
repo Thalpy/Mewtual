@@ -143,6 +143,18 @@ impl Entry {
             retry_until: local_deadline(),
         }
     }
+
+    /// The entry after a walk ended, while the page stood at `waiting` during
+    /// that walk. The next entry's window starts only now. One that was put back
+    /// to be asked for again keeps its first window. With a new one for each try
+    /// it could use up the page's whole time.
+    fn after_walk(self, waiting: Option<usize>) -> Self {
+        if Some(self.next) == waiting {
+            Self::at(self.next)
+        } else {
+            self
+        }
+    }
 }
 
 struct Page {
@@ -195,6 +207,18 @@ fn keep_unsaved<T>(
     Some(receipt.action)
 }
 
+/// How long a request may wait in line for the slot. A waiting child also needs
+/// its parent before it expires, so leave room for the answer.
+fn slot_wait(left: Duration, for_a_child: bool) -> Duration {
+    let answer = if for_a_child {
+        catcoms_rt::REQUEST_TIMEOUT
+    } else {
+        Duration::ZERO
+    };
+    left.saturating_sub(answer)
+        .min(Duration::from_millis(SLOT_WAIT_MS))
+}
+
 /// What a walk does after its request found this device busy.
 enum NotAsked<W> {
     /// The verified child asks for its parent again.
@@ -207,11 +231,15 @@ impl<R> Walk<R> {
     /// The last request never left this device. Spend nothing on it: not the
     /// entry, not a verified child, not a dependency credit and not the copy
     /// probe. The entry's window and the walk's deadline still end the tries.
-    fn not_asked(mut self, copies: &Copies) -> NotAsked<Self> {
+    ///
+    /// `child_left` is what remains of the time in which the waiting child may
+    /// be used. If its parent could arrive too late for it, the entry starts
+    /// again and fetches both.
+    fn not_asked(mut self, copies: &Copies, child_left: Option<Duration>) -> NotAsked<Self> {
         if let Some(probe) = self.copy.take() {
             copies.give_back(probe);
         }
-        if self.replies.is_empty() {
+        if child_left.is_none_or(|left| slot_wait(left, true).is_zero()) {
             return NotAsked::SameEntry(self.entry);
         }
         self.remaining += 1;
@@ -239,16 +267,27 @@ impl Walk {
         walk
     }
 
+    /// What remains of the first window to end among the waiting children.
+    fn child_left(&self) -> Option<Duration> {
+        let deadlines = self.replies.iter();
+        let until = deadlines.filter_map(|reply| reply.archive_deadline_ms());
+        Some(time_left(&SystemClock, until.min()?))
+    }
+
     fn request(&mut self, mut exchange: NativeTextFounderDependencyExchange) {
         self.remaining -= 1;
         let deadline = self.deadline;
-        let at_most =
-            move |limit: u64| time_left(&SystemClock, deadline).min(Duration::from_millis(limit));
+        let walk_left = time_left(&SystemClock, deadline);
+        let slot_limit = match self.child_left() {
+            Some(left) => slot_wait(left.min(walk_left), true),
+            None => slot_wait(walk_left, false),
+        };
         self.wire.spawn(async move {
-            wait_for_slot(&SystemClock, at_most(SLOT_WAIT_MS), exchange.admit()).await?;
+            wait_for_slot(&SystemClock, slot_limit, exchange.admit()).await?;
+            let answer_limit = time_left(&SystemClock, deadline).min(catcoms_rt::REQUEST_TIMEOUT);
             let mut reply = tokio::select! {
                 result = exchange.receive() => result?,
-                _ = SystemClock.sleep(at_most(catcoms_rt::REQUEST_TIMEOUT_MS)) => {
+                _ = SystemClock.sleep(answer_limit) => {
                     return Err(ExchangeMiss::Unanswered);
                 }
             };
@@ -354,14 +393,24 @@ impl Recovery {
         }
     }
 
-    /// That page was never requested, so the losses are not covered yet.
-    fn return_hints(&mut self, holder: catcoms_rt::PeerId, hints: TakenHints) {
+    /// Whether a page without an answer leaves its sweep as it was. That is so
+    /// if it was never requested. Its losses are then not covered yet either.
+    fn sweep_goes_on(
+        &mut self,
+        holder: catcoms_rt::PeerId,
+        hints: TakenHints,
+        miss: ExchangeMiss,
+    ) -> bool {
+        if miss != ExchangeMiss::LocallyBusy {
+            return false;
+        }
         if hints.named {
             self.lost_during_sweep.note(holder);
         }
         if hints.unnamed {
             self.unnamed_during_sweep.note(holder);
         }
+        true
     }
 
     /// Queue a holder whose sweep ended. A long quiet delay is safe only when
@@ -415,10 +464,8 @@ impl Recovery {
             {
                 match answer {
                     Ok(wire) => self.reply = Some(Reply { peer, wire }),
-                    Err(ExchangeMiss::LocallyBusy) => {
-                        // The holder was not asked. Keep its cursor and its
-                        // quiet delay, and take its next turn.
-                        self.return_hints(peer.holder.peer(), hints);
+                    // Queue the holder again with its cursor and quiet delay.
+                    Err(miss) if self.sweep_goes_on(peer.holder.peer(), hints, miss) => {
                         self.peers.push_back(peer);
                     }
                     Err(_) => self.end_sweep(peer),
@@ -438,12 +485,8 @@ impl Recovery {
             let waiting = self.active.as_ref().map(|page| page.entry.next);
             let advanced = self.advance_walk(app, state, source, receiver, walk).await;
             if self.walk.is_none() {
-                // The next entry's window starts when the walk before it ends.
-                // An entry that must be asked again has its own window left.
                 if let Some(page) = &mut self.active {
-                    if Some(page.entry.next) == waiting {
-                        page.entry = Entry::at(page.entry.next);
-                    }
+                    page.entry = page.entry.after_walk(waiting);
                 }
             }
             return advanced;
@@ -620,7 +663,8 @@ impl Recovery {
                 walk.replies.push(reply);
             }
             Some(Ok(Err(ExchangeMiss::LocallyBusy))) => {
-                match walk.not_asked(&source.member_work().copies) {
+                let child_left = walk.child_left();
+                match walk.not_asked(&source.member_work().copies, child_left) {
                     NotAsked::SameParent(walk) => self.walk = Some(walk),
                     NotAsked::SameEntry(entry) => {
                         if let Some(page) = &mut self.active {
@@ -995,19 +1039,37 @@ fn a_request_that_got_no_slot_spends_nothing() {
     let probe = || copies.probe(7, revision, [1; 32], 0);
     let taken = probe();
     assert!(taken.is_some() && probe().is_none());
-    let NotAsked::SameEntry(entry) = walk(Vec::new(), taken).not_asked(&copies) else {
+    let NotAsked::SameEntry(entry) = walk(Vec::new(), taken).not_asked(&copies, None) else {
         panic!("the entry itself was never requested");
     };
     // The same entry keeps its first window, and its copy can be asked for.
     assert_eq!((entry.next, entry.retry_until), (3, 900));
     assert!(probe().is_some());
 
-    let NotAsked::SameParent(kept) = walk(vec!["child"], None).not_asked(&copies) else {
+    let child = |left| walk(vec!["child"], None).not_asked(&copies, Some(left));
+    let whole = Duration::from_millis(REPLY_LOCAL_MS);
+    let NotAsked::SameParent(kept) = child(whole) else {
         panic!("a verified child was waiting for its parent");
     };
     assert_eq!(kept.replies, ["child"]);
     assert_eq!(kept.remaining, DEPENDENCIES_PER_FRAME);
     assert_eq!(kept.deadline, 5_000);
+    // A child may be used for fifteen seconds and its parent's answer can take
+    // ten, so the slot gets the other five. After that both are fetched again.
+    assert_eq!(slot_wait(whole, true), Duration::from_secs(5));
+    assert_eq!(slot_wait(whole, false).as_millis() as u64, SLOT_WAIT_MS);
+    let NotAsked::SameEntry(entry) = child(whole - Duration::from_secs(5)) else {
+        panic!("the parent could arrive after its child has expired");
+    };
+    assert_eq!((entry.next, entry.retry_until), (3, 900));
+
+    // While that entry was asked for, the page already stood at the next one.
+    assert_eq!(entry.after_walk(Some(4)), entry);
+    let next = Entry {
+        next: 4,
+        retry_until: 0,
+    };
+    assert!(next.after_walk(Some(4)).retry_until > 0);
 
     let holder = catcoms_rt::PeerId::from_u64(3);
     let mut recovery = Recovery::default();
@@ -1015,7 +1077,9 @@ fn a_request_that_got_no_slot_spends_nothing() {
     let hints = recovery.take_hints(holder);
     assert!(hints.named && !hints.unnamed);
     assert_eq!(recovery.take_hints(holder), TakenHints::default());
-    recovery.return_hints(holder, hints);
+    assert!(!recovery.sweep_goes_on(holder, hints, ExchangeMiss::Unanswered));
+    assert_eq!(recovery.take_hints(holder), TakenHints::default());
+    assert!(recovery.sweep_goes_on(holder, hints, ExchangeMiss::LocallyBusy));
     assert_eq!(recovery.take_hints(holder), hints);
 }
 

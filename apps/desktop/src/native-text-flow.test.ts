@@ -1070,6 +1070,59 @@ test("a queued message that the next page brings in is read only once", async ()
   app.done();
 });
 
+test("a wanted row that cannot be read does not hold back a queued message", async () => {
+  const app = await openChat();
+  const broken = () => new Error("The saved message could not be opened.");
+  const page = (first: number) => {
+    const ids = Array.from({ length: 8 }, (_, n) => first + n);
+    return [index(ids.map(id), first < 25), ...ids.map(at => body(id(at), at))];
+  };
+  const rows = (...times: number[]) => times.map(at => body(id(at), at));
+  for (const first of [1, 9, 17, 25]) {
+    app.nativeArchivePages(...page(first));
+    await app.nativeArchiveRefresh(first > 1);
+  }
+  // A new scan knows all 32 rows and, beside its pages, reads the newest first.
+  // The newest of them is broken.
+  app.nativeArchivePages(...page(1), broken(), ...rows(31, 30, 29, 28, 27, 26, 25));
+  await app.nativeArchiveRefresh();
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(32), tries: 0, early: true }]);
+  app.nativeHistory(...Array.from({ length: 21 }, broken));
+  await app.receiveNotice({ ...received, action: id(28) });
+  app.nativeArchivePages(...page(9), ...rows(24, 23, 22, 21, 20, 19, 18, 28));
+  await app.nativeArchiveRefresh(true);
+  assert.equal(shownTimes(app).includes(28), true, "seven wanted rows leave one place");
+  assert.deepEqual(app.archive().gaps.skipped, [{ action: id(32), tries: 0, early: true }]);
+  app.done();
+});
+
+test("a queued message is read once beside a long list of approved posts, and counted after it", async () => {
+  const app = await openChat();
+  const broken = () => new Error("The saved message could not be opened.");
+  const cursor = (n: number) => n.toString(16).padStart(2, "0").repeat(219);
+  app.nativeArchivePages(index([id(1)], false), body(id(1), 1));
+  app.nativeReviewedPages(approvedList([], cursor(1)));
+  await app.nativeArchiveRefresh();
+  app.nativeHistory(...Array.from({ length: 21 }, broken));
+  await app.receiveNotice(received);
+  const before = app.nativeArchiveCalls().length;
+  for (let n = 2; n < 7; n++) {
+    if (n === 2) app.nativeArchivePages(broken());
+    app.nativeReviewedPages(approvedList([], cursor(n)));
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.equal(app.nativeArchiveCalls().length - before, 1);
+  app.nativeReviewedPages(approvedList([], null));
+  await app.nativeArchiveRefresh(true);
+  for (let turn = 0; turn < 3; turn++) {
+    assert.deepEqual([app.archive().retry, app.archive().gaps.missing], [true, false]);
+    app.nativeArchivePages(broken());
+    await app.nativeArchiveRefresh(true);
+  }
+  assert.deepEqual([app.archive().gaps.missing, app.archive().gaps.skipped], [true, []]);
+  app.done();
+});
+
 test("earlier messages also reads a change that waits for its save", async () => {
   const app = await openChat();
   const ids = Array.from({ length: 72 }, (_, n) => n + 1);

@@ -419,6 +419,29 @@ test("a visible pending message is reread slowly until it settles, and not while
   } finally { await unmount(app); }
 });
 
+test("the poll of a pending message does not put off the retry of a stalled scan", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const action = "1e".repeat(32);
+  let scans = 0, polls = 0;
+  const app = mount(NativeSavedChat, { target: document.createElement("div"), props: {
+    rows: [ownRow(action, "pending")],
+    own: { [action]: { scanning: false, item: { revision: action, text: "Waiting", status: "pending" } } },
+    archive: { items: [], note: null, loading: false, more: true, after: null }, readArchive() { scans++; },
+    readOwn() { polls++; }, loading: false, loaded: true, failure: null, more: false, busy: false, text: "",
+    send() {}, refresh() {}, loadMore() {}, change() {},
+  } });
+  const pass = async (seconds: number) => { for (let n = 0; n < seconds; n++) { t.mock.timers.tick(1000); await settleTimers(); } };
+  try {
+    flushSync();
+    await pass(10);
+    assert.equal(scans, 3);
+    await pass(40);
+    assert.deepEqual([scans, polls], [3, 1], "the scan rests while the poll goes on");
+    await pass(50);
+    assert.equal(scans, 6, "one minute is one minute");
+  } finally { await unmount(app); }
+});
+
 test("a message that never settles stops being reread", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const action = "1b".repeat(32);
@@ -710,14 +733,14 @@ test("a scan that waits a minute says so, and its button goes on at once without
     assert.equal(button(), undefined, "a scan that is still trying says nothing");
     await pass(10);
     assert.equal(reads.length, 3);
-    assert.ok(says("Some received messages are still loading."), target.textContent ?? "");
+    assert.ok(says("Some received messages are still to come. Trying again soon."), target.textContent ?? "");
     button()!.focus();
     button()!.click(); flushSync();
     assert.ok(says("Loading received messages"));
     assert.equal(document.activeElement, button(), "the reader keeps their place");
     await pass(10);
     assert.deepEqual(reads, Array(6).fill(true), "the scan goes on instead of starting over");
-    assert.ok(says("Some received messages are still loading."));
+    assert.ok(says("Some received messages are still to come. Trying again soon."));
     // The same button starts a new scan once this one has given up.
     view.set({ more: false, loading: false, missing: true }); flushSync();
     const pressed = button()!;

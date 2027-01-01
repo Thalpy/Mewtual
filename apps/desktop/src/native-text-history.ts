@@ -544,7 +544,8 @@ export type NativeArchiveGaps = {
   /** The same for the list of approved posts, which has its own cursor. */
   reviewStalls?: number;
   /** Records left behind, oldest failure first, with their later rereads. `early`
-   * marks one that was already read in vain beside a page of a running scan. */
+   * marks one that was already read in vain beside a page of a running scan. It
+   * waits for the end of both lists, where its tries are counted. */
   skipped: { action: string; tries: number; early?: boolean }[];
   /** At least one record is no longer retried in this scan. */
   missing: boolean;
@@ -597,9 +598,11 @@ function leaveBehind(gaps: NativeArchiveGaps, actions: Iterable<string>): Native
 export const NATIVE_RECEIVED_BUSY_MS = 2_000;
 
 /** A notice took this record off the screen and its own read then failed. The
- * scan may be past it, so give it the same bounded rereads as a skipped one. */
-export function missNativeReceived(gaps: NativeArchiveGaps | undefined, action: string): NativeArchiveGaps {
-  return leaveBehind(gaps ?? { stalls: 0, skipped: [], missing: false }, [action]);
+ * scan may be past it, so give it the same bounded rereads as a skipped one.
+ * `early` says that it was read in vain beside a page of a running scan. */
+export function missNativeReceived(gaps: NativeArchiveGaps | undefined, action: string, early = false): NativeArchiveGaps {
+  const queued = leaveBehind(gaps ?? { stalls: 0, skipped: [], missing: false }, [action]);
+  return early ? { ...queued, skipped: queued.skipped.map(row => row.action === action ? { ...row, early } : row) } : queued;
 }
 
 /** A checked read answered for this record, so it is not missing any more. */
@@ -651,10 +654,10 @@ export function nativeArchiveGaps(
     // The records that were read and failed go to the end of the queue, wherever
     // they stood in it. Those that contention kept from being read stay in front.
     const failed = new Set(reread.failed);
-    // A read beside a page is an extra one. Counting it would leave the record
-    // fewer tries after the scan, where the pauses between them grow.
+    // A read beside a page of either list is an extra one. Counting it would
+    // leave the record fewer tries after the scan, where the pauses grow.
     const tried = gaps.skipped.filter(row => failed.has(row.action))
-      .map(row => page ? { ...row, early: true } : reviewMoved ? row : { ...row, tries: row.tries + 1 });
+      .map(row => page || reviewMoved ? { ...row, early: true } : { ...row, tries: row.tries + 1 });
     const again = tried.filter(row => row.tries < ARCHIVE_TRIES);
     gaps = { ...gaps, skipped: [...gaps.skipped.filter(row => !failed.has(row.action)), ...again] };
     const given = tried.filter(row => row.tries >= ARCHIVE_TRIES).map(row => row.action);

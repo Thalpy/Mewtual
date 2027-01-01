@@ -8563,8 +8563,8 @@
       // list can bring back one that the narrower window had dropped.
       ...(page.reviewedCut ? { reviewedAfter: null, reviewedCut: false } : {}),
       // What an earlier scan gave up on gets another turn too, and so does a
-      // change that waits for its save. Too many of those have no names.
-      ...retryNativeArchiveGaps(page.gaps, unsettledActions.has("overflow") ? [] : unsettledActions) }, []);
+      // change that waits for its save. Only the first 64 of those have names.
+      ...retryNativeArchiveGaps(page.gaps, [...unsettledActions].filter(action => action !== "overflow")) }, []);
   }
 
   /** Give what the scan gave up on another turn, and read the changes that wait for
@@ -8671,19 +8671,23 @@
       // a deletion or a wider window. A rescan knows them from the start, so they
       // come in newest first beside its pages instead of in the order of the index.
       const held = listFailed || (page && (page.blocked || page.incomplete));
-      const wanted = held ? [] : (nativeArchive?.wanted ?? []).slice(0, NATIVE_ARCHIVE_REREADS);
+      // Records that were left behind get another turn once both lists have ended.
+      // One that had no such turn yet gets a first one beside the next page. A
+      // notice may have taken it off the screen, and a long scan runs for minutes.
+      // A record that the page itself has just read needs no second read.
+      const listing = paging || previous.reviewedAfter !== undefined;
+      const behind = held ? [] : (previous.gaps?.skipped ?? [])
+        .filter(row => !(listing && row.early) && !(paging && row.tries) && !page?.covered.includes(row.action));
+      // Beside a page both kinds share the places, and one is kept for these.
+      const wanted = held ? [] : (nativeArchive?.wanted ?? [])
+        .slice(0, NATIVE_ARCHIVE_REREADS - Number(!!page && behind.length > 0));
       // Without an archive, known rows can only still be among the live messages.
       const live = (page ? page.available : previous.available) === false;
       // These belong to this window, so a live body goes there as well.
       const filled = wanted.length ? await readNativeArchivedActions(invokePage, target, wanted, current, publish, live) : null;
       const read = page ?? filled;
-      // Give the records that were left behind another turn once the scan is over.
-      // One that had no such turn yet gets its first beside the next page. A notice
-      // may have taken it off the screen, and a long scan runs for minutes.
-      // A record that the page itself has just read needs no second read.
-      const left = held || filled ? [] : (previous.gaps?.skipped ?? [])
-        .filter(row => !(paging && (row.early || row.tries)) && !page?.covered.includes(row.action))
-        .slice(0, NATIVE_ARCHIVE_REREADS).map(row => row.action);
+      const left = filled && (!page || filled.blocked) ? []
+        : behind.slice(0, NATIVE_ARCHIVE_REREADS - wanted.length).map(row => row.action);
       const publishLive = (action: string, item: NativeReceived | null) => {
         if (!current() || changed.has(action)) return;
         nativeReceivedReads.delete(action);
@@ -8733,6 +8737,10 @@
       let known = nativeArchive ? nativeArchive.gaps : previous.gaps;
       // The page may have brought a queued record in, which is then not missing.
       for (const action of unchanged(read?.covered ?? [])) known = foundNativeReceived(known, action);
+      // A wanted row that failed beside a page joins the queue. Left in front of
+      // the other wanted rows, it would be read in vain beside every page.
+      const failedBeside = page ? unchanged(filled?.failed ?? []) : [];
+      for (const action of failedBeside) known = missNativeReceived(known, action, true);
       const { gaps, hold: retryPage, ended, holdReview: retryReview, reviewEnded } =
         nativeArchiveGaps(known, listFailed ? "failed" : read, reread, reviewTurn);
       const more = listFailed ? !ended : page ? retryPage || page.more : previous.more;
@@ -8748,7 +8756,7 @@
       // Checked bodies, notices and evicted live rows already updated this
       // window during the read. Rebuilding it from the start would lose them.
       // Forget a record this scan now leaves to `gaps`, or it would be wanted forever.
-      const lost = [...(retryPage ? [] : unchanged(read?.failed ?? [])), ...waiting];
+      const lost = [...(retryPage ? [] : unchanged(read?.failed ?? [])), ...failedBeside, ...waiting];
       const visible = mergeNativeArchive(nativeArchive ?? previous, [], lost);
       const approved = [...reviewedBase.filter(item => !reviewedCovered.has(item.action) && !ordinaryCovered.has(item.action)), ...(reviewed?.items ?? [])]
         .filter(item => !changed.has(item.action) && !waiting.has(item.action));
