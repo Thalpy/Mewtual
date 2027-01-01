@@ -52,6 +52,16 @@ impl AdmissionBarrier {
     }
 }
 
+/// Hold only the next joined row's outbound governing poll. Inbound
+/// handlers, saved-route restoration and the foreground IPC path stay live.
+fn park_governing_start(app: &tauri::App<MockRuntime>) -> Arc<AdmissionBarrier> {
+    let start = AdmissionBarrier::new();
+    let state = app.state::<AppState>();
+    let mut slot = state.native_text.join_governing_start.lock().unwrap();
+    assert!(slot.replace(start.clone()).is_none());
+    start
+}
+
 pub(super) struct FounderArchiveProbe {
     pub(super) denied: Notify,
     pub(super) exact: Arc<AdmissionBarrier>,
@@ -369,6 +379,19 @@ fn app_with_policy(
     (app, main, queue)
 }
 
+/// Mock windows and native workers can retain AppState beyond the test's
+/// local App handle. Drain the original owners while the runtime and vault
+/// directory still exist. A detached Drop task could race TempDir cleanup.
+async fn close_fixture_vault(app: &tauri::App<MockRuntime>) {
+    let state = app.state::<AppState>();
+    let _close = register_vault_close(&state).await.unwrap();
+    sources::close_server_rows(&state, &SystemClock)
+        .await
+        .unwrap();
+    assert!(state.store.lock().await.is_none());
+    assert!(state.servers.lock().await.is_empty());
+}
+
 fn request(
     window: &tauri::WebviewWindow<MockRuntime>,
     generation: &str,
@@ -563,6 +586,9 @@ async fn native_listing_busy_reply_cannot_consume_the_actual_authenticated_ackno
             .is_none(),
         "only genuine successful restoration consumes it"
     );
+    close_fixture_vault(&app).await;
+    // Even the still-live mock window must no longer pin the session lock.
+    wait_for_first_add_vault_release(&root.path().join("vault")).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -607,6 +633,7 @@ async fn native_listing_actual_resolver_unwind_and_lost_results_drop_outside_gua
         .prepare(&state.native_text.ui_budget)
         .unwrap();
     drop((one, two));
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -756,6 +783,7 @@ async fn native_listing_empty_snapshot_cannot_omit_a_later_genuine_row_or_adopt_
             .len(),
         1
     );
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -848,6 +876,8 @@ async fn native_listing_unlock_keeps_its_actual_authentication_when_a_live_forei
             .is_some(),
         "stale listing cannot consume its acknowledgement"
     );
+    close_fixture_vault(&foreign).await;
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -886,6 +916,9 @@ async fn native_text_found_reply_rechecks_actual_mount_even_when_original_is_sti
     run(&queue).await;
     assert_eq!(found_value(retry.await.unwrap())["backend"], "text-v2");
     assert_eq!(state.servers.lock().await.len(), 1);
+    drop(target);
+    close_fixture_vault(&foreign_app).await;
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1076,6 +1109,7 @@ async fn native_text_history_reads_actual_saved_originals_and_keeps_first_end_ac
     assert!(terminal["items"].as_array().unwrap().is_empty());
     let current = range("0", None, 8).await;
     assert_eq!(current["items"].as_array().unwrap().len(), 3);
+    close_fixture_vault(&app).await;
 }
 
 /// The desktop serializes its own reader and writer. Exercise the stronger
@@ -1192,6 +1226,7 @@ async fn native_text_history_send_during_a_populated_revision_scan() {
     assert_eq!(tail["end_exclusive"], "19");
     assert_eq!(tail["items"][0]["action"], saved["message_id"]);
     eprintln!("history contention: scans={scans} read_busy={read_busy} send_busy={send_busy} send_ms={elapsed}");
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1627,6 +1662,7 @@ async fn native_text_mutations_preserve_exact_originals_and_the_observed_revisio
         audit["items"][4]["body"],
         serde_json::json!({"kind":"delete","create":target})
     );
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2763,8 +2799,10 @@ async fn workspace_files_stream_reject_stale_origin_and_reopen_verified_content(
     // request must finish first, while a second large read still meets bounded admission.
     let input =
         serde_json::json!({"server":server,"expectedContext":context,"cid":cid,"maxBytes":128});
-    let preview = invite_command(&window, "read_native_workspace_file", input.clone());
-    let parked_file = run(&queue);
+    // Admission itself can synchronously return Busy under contention.
+    // Park only the first admitted request, without polling its worker.
+    let (preview, parked_file) =
+        unpolled_membership_request(&window, &queue, "read_native_workspace_file", &input).await;
     let duplicate = invite_command(&window, "read_native_workspace_file", input);
     match duplicate.await.unwrap() {
         tauri::ipc::InvokeResponse::Err(error) => assert_eq!(error.0, membership::BUSY),
@@ -8327,6 +8365,9 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     // No route command or invitation is submitted after reopening either actor.
     let (founder, founder_window, founder_queue) = app(founder_path, None, true);
     let (joiner, joiner_window, joiner_queue) = app(joiner_path.clone(), None, true);
+    // No Add is pending. Keep the redundant at-tip poll out of the row FIFO
+    // while Forget must reach the blocked write, not just return Busy.
+    let governing = park_governing_start(&joiner);
     unlock_current(&founder, &founder_window, &founder_queue).await;
     unlock_current(&joiner, &joiner_window, &joiner_queue).await;
     let state = joiner.state::<AppState>();
@@ -8334,6 +8375,7 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     let caller = keep_session::current(&state, generation).unwrap();
     let work = joined_work(&state, id).await;
     timeout(Duration::from_secs(30), async {
+        governing.arrived.notified().await;
         loop {
             let ready = {
                 let _local = work.foreground(caller.clone()).await.unwrap();
@@ -8392,6 +8434,7 @@ async fn native_text_original_founder_address_reconnects_only_after_explicit_con
     .await;
     assert!(cleared.is_null());
     assert!(attempt(&state, id).await.unwrap().is_none());
+    governing.release.notify_one();
     close(&state).await;
     assert!(!reopened_row.knows_founder_restore_disabled(&caller));
     close(&founder.state::<AppState>()).await;
@@ -9601,6 +9644,7 @@ async fn native_mint_busy_before_dispatch_and_after_save_replays_the_same_packet
         *probe.body.lock().unwrap(),
         Some(blake3::hash(&serde_json::to_vec(&code).unwrap()))
     );
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -11087,6 +11131,8 @@ async fn native_text_found_old_unpolled_invoke_and_lost_reply_keep_exact_origina
     let row = table.native(&id).unwrap().data();
     assert_eq!(row.instance, instance);
     assert!(row.selection.same_original(&original));
+    drop((table, original));
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13281,6 +13327,7 @@ async fn native_snapshot_actual_lock_saves_and_locked_echo_cannot_replace_it() {
     assert!(snapshot_result(echo.await.unwrap())["continuity_error"].is_null());
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13298,6 +13345,7 @@ async fn native_snapshot_storage_failure_retains_exact_bytes_and_unlock_retries(
     std::fs::remove_dir(path.join("ui-state.bin")).unwrap();
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13328,6 +13376,7 @@ async fn native_snapshot_real_unpolled_job_drop_and_postwrite_panic_keep_retry_c
         assert_locked(&state).await;
         unlock_current(&app, &main, &queue).await;
         assert_eq!(read_ui(&main, &queue).await, SNAPSHOT);
+        close_fixture_vault(&app).await;
     }
 }
 
@@ -13370,6 +13419,7 @@ async fn native_snapshot_newer_unpolled_ingress_is_saved_by_older_lock() {
     assert!(newer.await.is_err());
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, NEWER_SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13405,6 +13455,7 @@ async fn native_snapshot_ordinary_actual_save_fences_a_slower_ingress_copy() {
     assert!(snapshot_result(older.await.unwrap())["continuity_error"].is_null());
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, NEWER_SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13435,6 +13486,7 @@ async fn native_snapshot_old_unpolled_close_cannot_close_a_reauthenticated_sessi
     assert!(app.get_webview_window("main").is_some());
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, NEWER_SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13535,6 +13587,7 @@ async fn native_snapshot_overloaded_close_resolves_without_destroy_and_does_not_
     std::fs::remove_dir(path.join("ui-state.bin")).unwrap();
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13574,6 +13627,7 @@ async fn native_snapshot_stale_auth_reply_cannot_consume_an_unseen_loss_warning(
     assert!(error.0.as_str().unwrap().contains("Unlock again"));
     assert_locked(&state).await;
     unlock_current(&app, &main, &queue).await; // only this explicit retry acknowledges it
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13602,6 +13656,7 @@ async fn native_snapshot_slower_ordinary_copy_cannot_supersede_a_newer_snapshot(
     assert!(snapshot_result(newer.await.unwrap())["continuity_error"].is_null());
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, NEWER_SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13624,6 +13679,7 @@ async fn native_snapshot_old_ordinary_writer_cannot_regress_a_superseding_durabl
     assert!(snapshot_result(snapshot.await.unwrap())["continuity_error"].is_null());
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, NEWER_SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13669,6 +13725,7 @@ async fn native_snapshot_lost_observer_retains_actual_io_and_unlock_waits_for_it
         .unwrap();
     success(reopened.await.unwrap());
     assert_eq!(read_ui(&main, &queue).await, SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -13736,6 +13793,7 @@ async fn native_snapshot_old_admitted_success_cannot_erase_a_newer_delayed_captu
     assert_locked(&state).await;
     unlock_current(&app, &main, &queue).await;
     assert_eq!(read_ui(&main, &queue).await, SNAPSHOT);
+    close_fixture_vault(&app).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1425,15 +1425,39 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
     // tab must find the ordinary member's state without re-authoring the score.
     let founder_contact = returned.share().await;
     member.connect_once(&founder_contact).await;
+    // Follow the renderer's invalidation path. Even a negative read on a
+    // recovered founder takes the same member turn as the background pull.
+    // Subscribe before the first list selects the channel for Studio sync.
+    let changed = Arc::new(tokio::sync::Notify::new());
+    let listener = returned.app.listen_any("studio-updated", {
+        let changed = changed.clone();
+        let server = returned.row["server"].clone();
+        let channel = returned.row["channel"].clone();
+        let score_id = object.clone();
+        move |event| {
+            if serde_json::from_str::<Value>(event.payload()).is_ok_and(|event| {
+                event["server"] == server
+                    && event["channel"] == channel
+                    && event.get("object").is_some_and(|target| {
+                        target.is_null() || target.as_str() == Some(score_id.as_str())
+                    })
+            }) {
+                // Keep a permit if the notice races a read already in progress.
+                changed.notify_one();
+            }
+        }
+    });
     let mut found_index = false;
     let mut last_title = serde_json::Value::Null;
     let recovered = timeout(Duration::from_secs(150), async {
         loop {
-            found_index = returned
-                .member_command("studio_list", membership::BUSY, list(&returned))
-                .await["content"]["objects"]
-                .get(&object)
-                .is_some();
+            if !found_index {
+                found_index = returned
+                    .member_command("studio_list", membership::BUSY, list(&returned))
+                    .await["content"]["objects"]
+                    .get(&object)
+                    .is_some();
+            }
             if found_index {
                 let object = returned
                     .member_command("studio_read", membership::BUSY, read(&returned))
@@ -1446,10 +1470,15 @@ async fn native_studio_two_members_share_new_score_without_founder_and_reopen() 
                     break;
                 }
             }
-            SystemClock.sleep(Duration::from_millis(700)).await;
+            // A missed notice must not stall the projection indefinitely.
+            tokio::select! {
+                _ = changed.notified() => {}
+                _ = SystemClock.sleep(Duration::from_secs(12)) => {}
+            }
         }
     })
     .await;
+    returned.app.unlisten(listener);
     assert!(
         recovered.is_ok(),
         "returning founder's Studio index contains Score: {found_index}, last title: {last_title}"
@@ -1806,15 +1835,7 @@ impl Desktop {
     }
 
     async fn close(self) {
-        {
-            let state = self.app.state::<AppState>();
-            let _close = register_vault_close(&state).await.unwrap();
-            sources::close_server_rows(&state, &SystemClock)
-                .await
-                .unwrap();
-            assert!(state.store.lock().await.is_none());
-            assert!(state.servers.lock().await.is_empty());
-        }
+        close_fixture_vault(&self.app).await;
         drop(self);
     }
 
