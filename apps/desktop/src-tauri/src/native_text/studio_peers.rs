@@ -558,6 +558,29 @@ impl PendingPull {
     }
 }
 
+/// An initially empty index leaves the holder's second turn unused.
+/// A newly committed local projection can supply that target. Never
+/// displace an existing turn or use the index page as an object grant.
+/// The scan still selects the object's own frontier and checks the peer.
+fn fill_object_turn(
+    sweep: &mut PeerScan,
+    turns: &mut [Option<StudioTarget>; 2],
+    index: StudioTarget,
+    candidate: Option<StudioTarget>,
+) {
+    if *turns == [Some(index), None] {
+        turns[1] = candidate.filter(|target| {
+            !matches!(target, StudioTarget::Index { .. }) && target.channel() == index.channel()
+        });
+        if turns[1].is_some() {
+            // The hint is always the first visible entry. Count its page
+            // toward the same quantum as a normal round-robin selection.
+            sweep.object_slot = 1;
+            sweep.consecutive = 1;
+        }
+    }
+}
+
 async fn scan<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     state: &AppState,
@@ -618,11 +641,11 @@ async fn scan<R: tauri::Runtime>(
             objects.len()
         );
         let sweep = sweeps.entry(peer).or_default();
-        for target in sweep
-            .pull_order(index, &objects, watched)
-            .into_iter()
-            .flatten()
-        {
+        let mut turns = sweep.pull_order(index, &objects, watched);
+        for slot in 0..2 {
+            let Some(target) = turns[slot] else {
+                continue;
+            };
             let frontier = if target == index {
                 query.clone()
             } else if let Some(ResultView::Frontier(object_query, _)) = work(
@@ -639,8 +662,10 @@ async fn scan<R: tauri::Runtime>(
                 continue;
             };
             let pass = sweep.take(frontier);
-            let next = pull(app, source, state, founder, peer, pass, &mut sweep.quiet).await;
-            sweep.park(next);
+            let first_object = pull(app, source, state, founder, peer, pass, sweep).await;
+            if slot == 0 {
+                fill_object_turn(sweep, &mut turns, index, first_object);
+            }
         }
         if objects.is_empty() {
             continue;
@@ -772,9 +797,10 @@ async fn pull<R: tauri::Runtime>(
     founder: bool,
     peer: PeerId,
     mut pass: PendingPull,
-    quiet: &mut QuietPulls,
-) -> Option<PendingPull> {
-    if quiet.waiting(&pass, SystemClock.monotonic_ms()) {
+    sweep: &mut PeerScan,
+) -> Option<StudioTarget> {
+    let mut first_object = None;
+    if sweep.quiet.waiting(&pass, SystemClock.monotonic_ms()) {
         return None;
     }
     let Some(page) = exchange(
@@ -789,7 +815,7 @@ async fn pull<R: tauri::Runtime>(
     else {
         if pass.query.cursor.is_some() && pass.common.is_some() {
             pass.restart();
-            return Some(pass);
+            sweep.park(Some(pass));
         }
         return None;
     };
@@ -816,7 +842,7 @@ async fn pull<R: tauri::Runtime>(
         StudioPageOutcome::Page(batch) => {
             if batch.operations.is_empty() {
                 if batch.next.is_none() && page.is_current_cached() {
-                    quiet.remember(&pass, SystemClock.monotonic_ms());
+                    sweep.quiet.remember(&pass, SystemClock.monotonic_ms());
                 }
                 return None;
             }
@@ -832,7 +858,7 @@ async fn pull<R: tauri::Runtime>(
                 return None;
             }
             let scope = source.negative().require_also(page.clone());
-            let ResultView::Applied((added, common)) =
+            let ResultView::Applied((added, common), hint) =
                 work(source, state, founder, Action::Ingest(page.clone()), scope).await?
             else {
                 return None;
@@ -845,20 +871,27 @@ async fn pull<R: tauri::Runtime>(
             pass.common = common;
             if added > 0 {
                 source.notify_studio(app, state, pass.query.target).await;
-                // The earlier local frontier did not include these new index entries.
-                // Re-select it immediately. Replayed or empty pages cannot wake this loop.
+                // Re-select on the next sweep even if this holder cannot
+                // supply the newly indexed object. No wake on replay.
                 if matches!(pass.query.target, StudioTarget::Index { .. }) {
+                    first_object = hint;
                     source.member_work().studio_wake.notify_one();
                 }
             }
-            pass.query.cursor = Some(next?);
+            // A complete index page needs no continuation and can still
+            // leave a document to fetch on this turn.
+            let Some(cursor) = next else {
+                return first_object;
+            };
+            pass.query.cursor = Some(cursor);
             pass.grant = Some(Arc::new(
                 Arc::try_unwrap(page).ok()?.into_studio_continuation()?,
             ));
         }
         _ => return None,
     }
-    Some(pass)
+    sweep.park(Some(pass));
+    first_object
 }
 
 #[cfg(test)]
@@ -934,6 +967,42 @@ mod tests {
         first.common = Some([1; 32]);
         first.restart();
         assert!(!holder.quiet.waiting(&first, 102));
+    }
+
+    #[test]
+    fn only_a_new_local_object_can_fill_the_unused_turn() {
+        let channel = [3; 16];
+        let index = StudioTarget::Index { channel };
+        let score = StudioTarget::Score {
+            channel,
+            object: [4; 16],
+        };
+        let other = StudioTarget::Score {
+            channel: [5; 16],
+            object: [4; 16],
+        };
+        let drawing = StudioTarget::Flipnote {
+            channel,
+            object: [6; 16],
+        };
+        let mut sweep = PeerScan::default();
+        let mut turns = sweep.pull_order(index, &[], index);
+        for invalid in [None, Some(index), Some(other)] {
+            fill_object_turn(&mut sweep, &mut turns, index, invalid);
+            assert_eq!(turns, [Some(index), None]);
+            assert_eq!((sweep.object_slot, sweep.consecutive), (0, 0));
+        }
+        fill_object_turn(&mut sweep, &mut turns, index, Some(score));
+        fill_object_turn(&mut sweep, &mut turns, index, Some(drawing));
+        assert_eq!(turns, [Some(index), Some(score)]);
+        let mut object_first = [Some(drawing), Some(index)];
+        fill_object_turn(&mut sweep, &mut object_first, index, Some(score));
+        assert_eq!(object_first, [Some(drawing), Some(index)]);
+        assert_eq!((sweep.object_slot, sweep.consecutive), (1, 1));
+        assert_eq!(
+            sweep.pull_order(index, &[score, drawing], index),
+            [Some(drawing), Some(index)]
+        );
     }
 
     #[test]
